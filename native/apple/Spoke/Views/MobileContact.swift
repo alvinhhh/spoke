@@ -164,7 +164,7 @@ struct MobileContact: View {
             .buttonStyle(.plain)
             .accessibilityLabel("Copy address, " + contact.email)
             Button { perform { model.writeTo(contact, for: visit.key) } } label: {
-                Label("Write from " + account.shortName, systemImage: "square.and.pencil")
+                Label("New message · " + account.shortName, systemImage: "square.and.pencil")
                     .lineLimit(2).truncationMode(.middle)
                     .font(.callout.weight(.semibold)).padding(.horizontal, 10)
                     .frame(maxWidth: .infinity, minHeight: 48)

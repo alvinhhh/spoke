@@ -261,6 +261,7 @@ final class Workspace {
             invalidateDraftVisit()
             sheetGeneration &+= 1
             if oldValue == .related { relatedThread = nil }
+            if oldValue == .label { filing = nil }
             if oldValue == .chooseFrom { senderChoices.removeAll() }
             guard oldValue == .drafts || oldValue == .outbox else { return }
             sideGeneration &+= 1
@@ -1130,6 +1131,41 @@ final class Workspace {
         open(rows[target].id)
         #endif
         if more && target > rows.count - 5 && !fetching { loadMore() }
+    }
+
+    // A reader menu belongs to its conversation even with other rows marked.
+    // Commands from the list belong to the selection that opened the sheet.
+    private struct Filing {
+        let keys: [MailKey]
+        let fromReader: Bool
+        let scope: UInt64
+    }
+    private var filing: Filing?
+
+    func presentFiling(for reader: MailKey? = nil) {
+        guard !working, reader == nil || reader == selection else { return }
+        let keys = reader.map { [$0] } ?? activeKeys
+        guard !keys.isEmpty else { return }
+        filing = Filing(keys: keys, fromReader: reader != nil, scope: scopeGeneration)
+        sheet = .label
+    }
+
+    var filingKeys: [MailKey] {
+        guard let filing, filing.scope == scopeGeneration, sheet == .label else { return [] }
+        if filing.fromReader {
+            guard selectedRow?.id == filing.keys.first else { return [] }
+        } else {
+            let targets = Set(filing.keys)
+            guard targets == Set(activeKeys), targets.isSubset(of: rows.lazy.map(\.id)) else { return [] }
+        }
+        return filing.keys
+    }
+
+    func file(_ action: MailAction, label: String) {
+        let keys = filingKeys
+        guard !working, !keys.isEmpty else { return }
+        change(.init(op: "mutate", keys: keys, action: action), label: label,
+               advance: marked.isEmpty && !selecting && action.kind == "archive")
     }
 
     func perform(_ action: MailAction, label: String, on keys: [MailKey]? = nil) {

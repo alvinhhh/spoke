@@ -54,6 +54,39 @@ final class InboxWindowTests: XCTestCase {
         return mail
     }
 
+    func testReaderFilingUsesVisibleAccountAndListFilingKeepsItsSelection() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let reading = try XCTUnwrap(mail.selection)
+        let other = try XCTUnwrap(mail.rows.first { $0.accountId != reading.accountId }).id
+        mail.marked = [other]
+        mail.presentFiling(for: reading)
+        XCTAssertEqual(mail.filingKeys, [reading])
+        mail.file(.star(true), label: "Starred")
+        mail.sheet = nil
+        try await ready { !mail.working && !mail.fetching }
+        XCTAssertTrue(try XCTUnwrap(mail.rows.first { $0.id == reading }).starred)
+        XCTAssertTrue(mail.filingKeys.isEmpty)
+
+        mail.marked = [reading, other]
+        mail.presentFiling()
+        XCTAssertEqual(Set(mail.filingKeys), [reading, other])
+        mail.marked = [other]
+        XCTAssertTrue(mail.filingKeys.isEmpty)
+        mail.file(.archive, label: "Archived")
+        XCTAssertFalse(mail.working)
+        mail.sheet = nil
+
+        mail.selection = reading
+        mail.presentFiling(for: reading)
+        mail.selection = other
+        XCTAssertTrue(mail.filingKeys.isEmpty)
+        mail.sheet = nil
+        mail.presentFiling(for: reading)
+        XCTAssertNil(mail.sheet)
+    }
+
     func testOverviewRejectsMismatchedDeliveryKeysAndUnexpectedDraftPreviews() throws {
         let work = DeliveryIssues(drafts: [], uncertain: [], earlier: [])
         let foreign = DeliveryIssues(drafts: [], uncertain: [.init(
@@ -1840,6 +1873,18 @@ final class InboxWindowTests: XCTestCase {
         }
     }
 
+    func testDistinguishSameNameAcrossAccountsOnly() {
+        func row(_ name: String, _ account: String, _ id: String) -> MailRow {
+            MailRow(accountId: account, threadId: id, sender: name, subject: "Estimate",
+                    preview: "Notes", at: 1, unread: false, starred: false, count: 1,
+                    hasAttachments: false, category: "", reason: "", folder: "inbox")
+        }
+        let work = [row("Maya Patel", "work", "1"), row("Theo Grant", "work", "2"),
+                    row("Maya Patel", "work", "3")]
+        XCTAssertTrue(MailRow.sharedNames(work).isEmpty)
+        XCTAssertEqual(MailRow.sharedNames(work + [row("Maya Patel", "personal", "4")]), ["Maya Patel"])
+    }
+
     func testInboxAndReaderColumnsLeaveRoomForSubjectAndMailbox() {
         let account = MailAccount(id: "a", provider: .imap, email: "alex@studio.example",
                                   name: "Alex", aliases: [], signature: "", sample: false)
@@ -1864,7 +1909,7 @@ final class InboxWindowTests: XCTestCase {
                 let unified = InboxListColumns(width: width, locale: locale, accountCount: marks.count)
                 XCTAssertEqual(single.accountWidth, 0)
                 XCTAssertEqual(unified.accountWidth, 24)
-                XCTAssertEqual(unified.sender - single.sender, unified.accountWidth)
+                XCTAssertEqual(unified.sender, single.sender, "Sender stays aligned as account labels appear")
                 XCTAssertEqual(unified.subject - single.subject, unified.accountWidth)
                 XCTAssertGreaterThanOrEqual(single.sender, 26)
                 XCTAssertLessThanOrEqual(unified.leading + unified.sender, 62)
@@ -1915,7 +1960,7 @@ final class InboxWindowTests: XCTestCase {
         }
         display("work", marked: false)
         let previous = try XCTUnwrap(button.accessibilityCustomActions())
-        XCTAssertEqual(previous.map(\.name), ["Select", "Archive", "Mark read", "Snooze"])
+        XCTAssertEqual(previous.map(\.name), ["Select", "Archive", "Mark read", "Star", "Snooze"])
         XCTAssertEqual(button.accessibilityValueDescription(), "Unread")
         display("work", marked: true)
         XCTAssertEqual(previous[0].handler?(), false)
@@ -1930,10 +1975,10 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertTrue(button.isAccessibilitySelected())
         XCTAssertEqual(previous.first?.handler?(), false)
         let actions = try XCTUnwrap(button.accessibilityCustomActions())
-        XCTAssertEqual(actions.map(\.name), ["Deselect", "Archive", "Mark unread", "Snooze"])
+        XCTAssertEqual(actions.map(\.name), ["Deselect", "Archive", "Mark unread", "Star", "Snooze"])
         for action in actions { XCTAssertEqual(action.handler?(), true) }
         button.performClick(nil)
-        XCTAssertEqual(invoked, ["personal mark", "personal archive", "personal read", "personal snooze", "personal open"])
+        XCTAssertEqual(invoked, ["personal mark", "personal archive", "personal read", "personal star", "personal snooze", "personal open"])
     }
 
     func testReusedConversationLineOnlyDrawsTheCurrentPreview() throws {
@@ -2069,7 +2114,7 @@ final class InboxWindowTests: XCTestCase {
         for compact in [false, true] {
             let layout = InboxLayout(days: days, compact: compact)
             let heading: CGFloat = 27
-            let height: CGFloat = compact ? 27 : 32
+            let height: CGFloat = compact ? 27 : 40
             let section = heading + 3 * height
             XCTAssertEqual(layout.height, section * 40)
             XCTAssertEqual(layout.day(at: layout.height), days.count)
@@ -2101,7 +2146,81 @@ final class InboxWindowTests: XCTestCase {
     }
 
     private final class InboxTestWindow: NSWindow {
-        override var mouseLocationOutsideOfEventStream: NSPoint { NSPoint(x: -1, y: -1) }
+        var pointer: NSPoint?
+
+        func movePointer(in scroll: NSScrollView, to point: NSPoint) throws {
+            pointer = point
+            let moved = try XCTUnwrap(NSEvent.mouseEvent(with: .mouseMoved, location: point,
+                modifierFlags: [], timestamp: 0, windowNumber: windowNumber, context: nil,
+                eventNumber: 0, clickCount: 0, pressure: 0))
+            scroll.mouseMoved(with: moved)
+        }
+
+        override var isKeyWindow: Bool { pointer != nil || super.isKeyWindow }
+        override var mouseLocationOutsideOfEventStream: NSPoint { pointer ?? NSPoint(x: -1, y: -1) }
+    }
+
+    func testStationaryPointerKeepsQuickActionsOnTheRowUnderItAfterScrollAndRefresh() async throws {
+        let mail = Workspace()
+        let rows = (0..<40).map { index in
+            MailRow(accountId: "work", threadId: String(index), sender: "Maya", subject: "Estimate",
+                    preview: "650", at: 1, unread: true, starred: false, count: 1,
+                    hasAttachments: false, category: "", reason: "", folder: "inbox")
+        }
+        mail.query = "estimate"
+        mail.rows = rows
+        mail.selection = rows[0].id
+        let content = NSHostingView(rootView: ConversationTable(compact: true).environment(mail))
+        let window = InboxTestWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 297),
+                                     styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        window.contentView = content
+        window.orderBack(nil)
+        defer { window.close() }
+        func rendered(_ predicate: @MainActor () -> Bool) async throws {
+            let until = ContinuousClock.now.advanced(by: .seconds(30))
+            repeat {
+                content.layoutSubtreeIfNeeded()
+                if predicate() { return }
+                await Task.yield()
+            } while ContinuousClock.now < until
+            XCTFail("Timed out waiting for inbox rendering")
+            throw MailFailure(code: "timeout")
+        }
+        func actionUnderPointer() throws -> NSButton {
+            let point = try XCTUnwrap(window.pointer)
+            return try XCTUnwrap(content.hitTest(content.superview?.convert(point, from: nil) ?? point) as? NSButton)
+        }
+        try await rendered { self.line(for: rows[0].id, in: content) != nil }
+        let first = try XCTUnwrap(line(for: rows[0].id, in: content))
+        let button = try XCTUnwrap(first.superview as? ConversationLine.RowButton)
+        let row = try XCTUnwrap(button.superview)
+        let scroll = try XCTUnwrap(first.enclosingScrollView)
+        window.pointer = row.convert(NSPoint(x: button.frame.maxX - 2.5 * InboxListColumns.toolWidth,
+                                             y: row.bounds.midY), to: nil)
+        try window.movePointer(in: scroll, to: XCTUnwrap(window.pointer))
+        XCTAssertEqual(first.content?.showTools, true)
+        XCTAssertEqual(try actionUnderPointer().accessibilityLabel(), "Star")
+
+        // No mouse event accompanies scrolling beneath the stationary pointer.
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 27))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        let next = try XCTUnwrap(line(for: rows[1].id, in: content))
+        XCTAssertEqual(first.content?.showTools, false)
+        XCTAssertEqual(next.content?.showTools, true)
+        XCTAssertTrue(try actionUnderPointer().isDescendant(of: XCTUnwrap(next.superview?.superview)))
+        XCTAssertEqual(try actionUnderPointer().accessibilityLabel(), "Star")
+
+        mail.rows[1].starred = true
+        try await rendered { next.content?.row.starred == true }
+        XCTAssertEqual(try actionUnderPointer().accessibilityLabel(), "Remove star")
+        // Move selection without launching a provider read in this isolated table.
+        _ = try XCTUnwrap(mail.beginThreadRead(rows[1].id, showMobile: false))
+        try await rendered { (next.superview as? NSButton)?.isAccessibilitySelected() == true }
+        XCTAssertEqual(mail.selection, rows[1].id)
+        XCTAssertEqual(next.content?.showTools, true)
+        XCTAssertEqual(try actionUnderPointer().accessibilityLabel(), "Remove star")
     }
 
     func testVisibleSelectionSurvivesComparisonAndDensityChanges() async throws {
@@ -2138,19 +2257,20 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertTrue(line(for: selected, in: content) === original)
 
         content.rootView = ConversationTable(compact: false).environment(mail)
-        try await ready { self.line(for: rows[5].id, in: content)?.frame.height == 32 }
-        XCTAssertEqual(scroll.contentView.bounds.minY, 38 + 10 * (32 - 27))
+        try await ready { self.line(for: rows[5].id, in: content)?.frame.height == 40 }
+        XCTAssertEqual(scroll.contentView.bounds.minY, 38 + 10 * (40 - 27))
         try assertVisible(selected, in: window)
         XCTAssertTrue(line(for: selected, in: content) === original)
 
         // With the last eight points of the selection below the clip, a refresh
         // should leave the first partially visible row exactly where it was.
-        scroll.contentView.scroll(to: NSPoint(x: 0, y: 80))
+        let partial = scroll.contentView.bounds.minY - 8
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: partial))
         scroll.reflectScrolledClipView(scroll.contentView)
         XCTAssertNotNil(line(for: selected, in: content))
         mail.rows[6].searchMatch = match
         try await ready { self.line(for: rows[6].id, in: content)?.content?.row.searchMatch != nil }
-        XCTAssertEqual(scroll.contentView.bounds.minY, 80)
+        XCTAssertEqual(scroll.contentView.bounds.minY, partial)
         XCTAssertNil(line(for: selected, in: content))
     }
 
@@ -2184,10 +2304,7 @@ final class InboxWindowTests: XCTestCase {
         try await ready { self.line(for: rows[0].id, in: content) == nil }
 
         let row = try XCTUnwrap(first.superview?.superview)
-        let entered = try XCTUnwrap(NSEvent.enterExitEvent(with: .mouseEntered, location: .zero,
-            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
-            eventNumber: 0, trackingNumber: 0, userData: nil))
-        row.mouseEntered(with: entered)
+        try window.movePointer(in: scroll, to: row.convert(NSPoint(x: 64, y: row.bounds.midY), to: nil))
         XCTAssertEqual(first.content?.showTools, true)
         func scrollTo(_ top: CGFloat) {
             scroll.contentView.scroll(to: NSPoint(x: 0, y: top))

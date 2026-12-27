@@ -72,8 +72,8 @@ struct InboxListColumns: Equatable {
         senderWidth = min(196, max(112, floor(width * 0.18)))
     }
 
-    var sender: CGFloat { Self.checkboxWidth + accountWidth }
-    var subject: CGFloat { sender + senderWidth + 14 }
+    var sender: CGFloat { Self.checkboxWidth }
+    var subject: CGFloat { sender + senderWidth + 14 + accountWidth }
     func time(in width: CGFloat) -> CGFloat { width - clock.width }
 
     func textEnd(in width: CGFloat, starred: Bool, attachment: Bool, tools: Bool) -> CGFloat {
@@ -84,6 +84,11 @@ struct InboxListColumns: Equatable {
     func hoverActions(in width: CGFloat) -> Range<CGFloat> {
         let edge = max(0, width)
         return max(0, edge - Self.toolsWidth)..<edge
+    }
+
+    func fitsActions(in width: CGFloat) -> Bool {
+        // Keep the sender and at least a short subject when space is tight.
+        hoverActions(in: width).lowerBound - 8 >= subject + 72
     }
 }
 
@@ -103,7 +108,7 @@ extension EnvironmentValues {
 struct ConversationLine {
     /// Reserve space for the day period on either side of the digits.
     struct ClockColumn: Equatable {
-        fileprivate static let timeFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+        fileprivate static let timeFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         let format: Date.FormatStyle
         let width: CGFloat
 
@@ -125,7 +130,7 @@ struct ConversationLine {
         let columns: InboxListColumns
         let time: String
         let account: String?
-        let showTools, showCheckbox: Bool
+        var showTools, showCheckbox: Bool
         var graphAccount = false
         var due = false
     }
@@ -141,6 +146,7 @@ struct ConversationLine {
         let line = Line(frame: .zero)
         private var entry: ConversationLine?
         private var actionVersion = 0
+        private var pressedRow: MailKey?
 
         override init(frame: NSRect) {
             super.init(frame: frame)
@@ -157,13 +163,25 @@ struct ConversationLine {
         @available(*, unavailable)
         required init?(coder: NSCoder) { fatalError() }
 
-        @objc private func activate() { entry?.open() }
+        override func mouseDown(with event: NSEvent) {
+            pressedRow = entry?.content.row.id
+            defer { pressedRow = nil }
+            super.mouseDown(with: event)
+        }
+
+        @objc private func activate() {
+            // A sync can recycle this button during AppKit's tracking loop.
+            guard pressedRow == nil || pressedRow == entry?.content.row.id else { return }
+            entry?.open()
+        }
 
         override func menu(for event: NSEvent) -> NSMenu? { superview?.menu(for: event) }
 
         func invalidateActions() {
             actionVersion &+= 1
             entry = nil
+            line.content = nil
+            toolTip = nil
             setAccessibilityCustomActions([])
         }
 
@@ -180,7 +198,7 @@ struct ConversationLine {
                 setAccessibilityIdentifier("thread." + row.accountId + "." + row.threadId)
             }
             guard previous?.content.row.id != row.id || previous?.marked != next.marked ||
-                  previous?.content.row.unread != row.unread else { return }
+                  previous?.content.row.unread != row.unread || previous?.content.row.starred != row.starred else { return }
             actionVersion &+= 1
             let version = actionVersion
             func action(_ name: String, _ perform: @escaping (ConversationLine) -> Void) -> NSAccessibilityCustomAction {
@@ -194,12 +212,22 @@ struct ConversationLine {
                 action(next.marked ? "Deselect" : "Select") { $0.mark() },
                 action("Archive") { $0.run(.archive) },
                 action(row.unread ? "Mark read" : "Mark unread") { $0.run(.read) },
+                action(row.starred ? "Remove star" : "Star") { $0.run(.star) },
                 action("Snooze") { $0.run(.snooze) }
             ])
         }
     }
 
     final class Line: NSView {
+        // A pointer transition does not change the row's accessibility state
+        // or require reformatting its dates and account information.
+        func showControls(tools: Bool, checkbox: Bool) {
+            guard var content else { return }
+            content.showTools = tools
+            content.showCheckbox = checkbox
+            self.content = content
+        }
+
         var content: Content? {
             didSet {
                 if content?.row.preview != oldValue?.row.preview || content?.row.searchMatch != oldValue?.row.searchMatch
@@ -221,19 +249,17 @@ struct ConversationLine {
         private static let personal = NSColor(MailColor.personal)
         private static let previewFont = NSFont.systemFont(ofSize: 12.5)
         private static let statusFont = NSFont.systemFont(ofSize: 12.5, weight: .medium)
-        private static let subject = NSFont.systemFont(ofSize: 13)
-        private static let medium = NSFont.systemFont(ofSize: 13, weight: .medium)
-        private static let strong = NSFont.systemFont(ofSize: 13, weight: .semibold)
+        private static let subject = NSFont.systemFont(ofSize: 13.5)
+        private static let medium = NSFont.systemFont(ofSize: 13.5, weight: .medium)
+        private static let strong = NSFont.systemFont(ofSize: 13.5, weight: .semibold)
         private static let ink = NSColor(MailColor.ink)
         private static let read = NSColor(MailColor.read)
         private static let muted = NSColor(MailColor.muted)
         private static let secondary = NSColor(MailColor.secondary)
-        private static let focus = NSColor(MailColor.focus)
         private static let attachment = symbol("paperclip", secondary)
         private static let star = symbol("star.fill", NSColor(MailColor.flag))
         private static let left = paragraph(.left)
         private static let right = paragraph(.right)
-        private static let centered = paragraph(.center)
         private static let draft = NSFont.systemFont(ofSize: 11.5, weight: .semibold)
 
         private static func paragraph(_ alignment: NSTextAlignment, _ mode: NSLineBreakMode = .byTruncatingTail) -> NSParagraphStyle {
@@ -256,6 +282,17 @@ struct ConversationLine {
         private static let ellipsis = CTLineCreateWithAttributedString(
             NSAttributedString(string: "…", attributes: previewStyle))
         private var preview: (width: CGFloat, line: CTLine)?
+
+        // Quartz image masks use zero for fully visible ink. Share one strip
+        // across rows so the fade needs no background color or offscreen layer.
+        private static let hoverMask: CGImage? = {
+            let width = 2048, fade = 18
+            var samples = Data(repeating: 0, count: width - fade)
+            for i in 1...fade { samples.append(UInt8(255 * i / fade)) }
+            guard let provider = CGDataProvider(data: samples as CFData) else { return nil }
+            return CGImage(maskWidth: width, height: 1, bitsPerComponent: 8, bitsPerPixel: 8,
+                           bytesPerRow: width, provider: provider, decode: nil, shouldInterpolate: true)
+        }()
 
         private func matchedPreview(_ match: SearchMatch, latest: Date, width: CGFloat) -> NSAttributedString {
             let context = match.context(latest: latest)
@@ -344,21 +381,16 @@ struct ConversationLine {
             }
 
             let columns = content.columns
-            if row.unread && !content.showCheckbox {
-                Self.focus.setFill()
-                let x = InboxListColumns.checkboxWidth / 2
-                NSBezierPath(ovalIn: NSRect(x: x - 3, y: center - 3, width: 6, height: 6)).fill()
-            }
-            if let account = content.account, columns.accountWidth > 0 {
-                let tint = content.graphAccount ? Self.work : Self.personal
-                let mark = NSRect(x: InboxListColumns.checkboxWidth, y: center - 8,
-                                  width: columns.accountWidth - 8, height: 16)
-                let y = center + Self.accountFont.capHeight / 2
-                text(account, mark.minX, mark.width, Self.accountFont, tint, Self.centered, at: y.rounded())
-            }
             let senderFont = row.unread ? Self.strong : Self.subject
             let senderX = columns.sender
-            var senderWidth = columns.senderWidth
+            var senderWidth = columns.senderWidth + columns.accountWidth
+            if let account = content.account, columns.accountWidth > 0 {
+                let size = ceil((account as NSString).size(withAttributes: [.font: Self.accountFont]).width)
+                let labelWidth = min(size, senderWidth * 0.42)
+                senderWidth -= labelWidth + 7
+                text(account, senderX + senderWidth + 7, labelWidth, Self.accountFont,
+                     content.graphAccount ? Self.work : Self.personal, Self.right)
+            }
             if row.count > 1 {
                 let count = String(row.count)
                 let size = ceil((count as NSString).size(withAttributes: [.font: Self.countFont]).width)
@@ -369,8 +401,12 @@ struct ConversationLine {
             text(row.listName, senderX, senderWidth, senderFont, color)
 
             var start = columns.subject
+            let searching = row.searchMatch?.hasContext == true
+            // Inline matches trim their leading context to fit. Give them a
+            // stable width so the matched word never moves on pointer entry.
+            let reserve = searching && !compare && columns.fitsActions(in: bounds.width)
             let right = columns.textEnd(in: bounds.width, starred: row.starred,
-                                        attachment: row.hasAttachments, tools: content.showTools)
+                                        attachment: row.hasAttachments, tools: reserve)
             if !content.showTools {
                 let time = columns.time(in: bounds.width)
                 text(content.time, time, columns.clock.width, ClockColumn.timeFont,
@@ -388,18 +424,39 @@ struct ConversationLine {
                 if row.starred { accessory(Self.star) }
                 if row.hasAttachments { accessory(Self.attachment) }
             }
+            // Fit at the resting width even when the actions cover the tail.
+            // Only the first line shares vertical space with the buttons.
+            let visibleEnd = content.showTools ? columns.textEnd(in: bounds.width, starred: row.starred,
+                                                                 attachment: row.hasAttachments, tools: true) : right
+            let hoverContext = visibleEnd < right ? NSGraphicsContext.current?.cgContext : nil
+            if let context = hoverContext {
+                context.saveGState()
+                if let mask = Self.hoverMask {
+                    let width = max(CGFloat(mask.width), bounds.width)
+                    let rect = CGRect(x: visibleEnd - width, y: bounds.minY, width: width, height: bounds.height)
+                    context.clip(to: rect, mask: mask)
+                } else {
+                    context.clip(to: CGRect(x: 0, y: bounds.minY, width: max(0, visibleEnd), height: bounds.height))
+                }
+            }
             if row.hasDraft == true {
                 let label = "Draft"
                 let width = ceil((label as NSString).size(withAttributes: [.font: Self.draft]).width)
-                text(label, start, min(width, right - start), Self.draft, Self.read)
+                text(label, start, min(width, right - start), Self.draft, NSColor(MailColor.accent))
                 start += width + 7
             }
             let available = right - start
             let subject = row.subject.isEmpty ? "(No subject)" : row.subject
             let subjectFont = row.unread ? Self.medium : Self.subject
-            let searching = row.searchMatch?.hasContext == true
             let subjectRoom = searching && !compare ? min(available, max(72, available * 0.38)) : available
             text(subject, start, subjectRoom, subjectFont, color)
+            if !compare && (searching || !row.preview.isEmpty) && available > 0 {
+                let offset = min(subjectRoom, ceil((subject as NSString).size(withAttributes: [.font: subjectFont]).width)) + 12
+                if available - offset >= (searching ? 18 : InboxPreview.minimumInlineWidth) {
+                    drawPreview(row, x: start + offset, width: available - offset, baseline: baseline)
+                }
+            }
+            hoverContext?.restoreGState()
             if compare {
                 // The two prices must not compete with the subject or hover actions.
                 // Keep their left edge stable when the mouse crosses the row.
@@ -422,11 +479,6 @@ struct ConversationLine {
                                                                .paragraphStyle: Self.left])
                 }
                 drawPreview(row, x: x, width: width, baseline: baseline + 2 * step)
-            } else if (searching || !row.preview.isEmpty) && available > 0 {
-                let offset = min(subjectRoom, ceil((subject as NSString).size(withAttributes: [.font: subjectFont]).width)) + 8
-                if available - offset >= (searching ? 18 : InboxPreview.minimumInlineWidth) {
-                    drawPreview(row, x: start + offset, width: available - offset, baseline: baseline)
-                }
             }
         }
     }

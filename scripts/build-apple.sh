@@ -4,6 +4,18 @@ cd "$(dirname "$0")/../native/apple"
 platform="${1:-macos}"
 config="${2:-Release}"
 spec="${SPOKE_APPLE_SPEC:-project.yml}"
+# scripts/build-apple.sh {test|test-simulator} Debug [TestClass[/testMethod] ...]
+case "$platform" in
+  test) test_target=SpokeTests ;;
+  test-simulator) test_target=SpokeMobileTests ;;
+  *) test_target= ;;
+esac
+for selector in "${@:3}"; do
+  if [[ -z "$test_target" || ! "$selector" =~ ^[[:alnum:]_]+(/[[:alnum:]_]+)?$ ]]; then
+    echo "Use test or test-simulator with a configuration and optional TestClass[/testMethod] arguments." >&2
+    exit 2
+  fi
+done
 python3 ../../scripts/apple_registration.py "$platform" "$config"
 if [ "$platform" = test-simulator ]; then
   if [ "$config" != Debug ] || [ "$spec" != project.yml ] || [ "${SPOKE_BENCHMARK:-0}" != 0 ]; then
@@ -15,7 +27,23 @@ if [ "$platform" = test-simulator ]; then
     exit 2
   fi
 fi
-xcodegen generate --spec "$spec"
+if [[ -n "$test_target" && "$config" = Debug && "$spec" = project.yml ]]; then
+  # XcodeGen tracks spec and source changes. Also check the outputs because
+  # registered.yml and direct XcodeGen runs can replace the same project.
+  cache=../../target/apple-xcodegen.cache
+  project_checksums() {
+    shasum -a 256 "$cache" Spoke.xcodeproj/project.pbxproj Spoke.xcodeproj/xcshareddata/xcschemes/*.xcscheme
+  }
+  if ! project_checksums 2>/dev/null | cmp -s - "$cache.sha256"; then
+    rm -f "$cache"
+  fi
+  xcodegen generate --spec "$spec" --use-cache --cache-path "$cache"
+  if [ -f "$cache" ]; then
+    project_checksums > "$cache.sha256"
+  fi
+else
+  xcodegen generate --spec "$spec"
+fi
 derived="../../target/apple-$config"
 if [ "$platform" = test-simulator ]; then
   derived="../../target/apple-mobile-tests-$config"
@@ -55,8 +83,11 @@ if [ "${SPOKE_SAMPLE:-0}" = 1 ]; then
   fi
   args+=("SWIFT_ACTIVE_COMPILATION_CONDITIONS=\$(inherited) SPOKE_DEVELOPMENT SPOKE_SAMPLE" PRODUCT_BUNDLE_IDENTIFIER=org.spoke.mail.sample)
 fi
-if [ "$platform" = test ] || [ "$platform" = test-simulator ]; then
+if [ -n "$test_target" ]; then
   args+=("SWIFT_ACTIVE_COMPILATION_CONDITIONS=\$(inherited) SPOKE_TEST_HOST")
+  for selector in "${@:3}"; do
+    args+=("-only-testing:$test_target/$selector")
+  done
 fi
 if [ "$spec" = registered.yml ]; then
   resolved=Spoke.xcodeproj/project.xcworkspace/xcshareddata/swiftpm

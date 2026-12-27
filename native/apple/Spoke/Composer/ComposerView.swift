@@ -810,6 +810,7 @@ private struct ComposerContent: View {
             .menuIndicator(.hidden).fixedSize()
             // AppKit shrinks a borderless menu to its glyph, whatever the frame inside the label.
             .frame(minWidth: ComposerStyle.target, minHeight: ComposerStyle.target)
+            .pointerHighlight()
             .help(name)
             .accessibilityLabel(name)
             .accessibilityShowsLargeContentViewer { Label(name, systemImage: symbol) }
@@ -1340,9 +1341,9 @@ private struct ComposerContent: View {
                     draft.attachments.remove(at: index)
                 }
             } label: {
-                Image(systemName: "xmark").padding(4).touchTarget()
+                Image(systemName: "xmark").padding(4).touchTarget().contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ComposerToolStyle())
             .disabled(!canEdit)
             .accessibilityLabel("Remove \(attachment.name)")
         }
@@ -1561,6 +1562,7 @@ private struct ComposerContent: View {
                     suggestButton
                     Menu { extraItems } label: { menuLabel("More", "ellipsis.circle") }
                         .fixedSize()
+                        .pointerHighlight(outset: ComposerStyle.menuOutset)
                         .help("Delivery options, snippets and signature")
                 } else {
                     iconButton("Attach files", "paperclip", help: ComposerCommand.attach.help) { isPickingFiles = true }
@@ -1591,6 +1593,7 @@ private struct ComposerContent: View {
                     suggestButton
                     Menu { moreItems } label: { menuLabel("More", "ellipsis.circle") }
                         .fixedSize()
+                        .pointerHighlight(outset: ComposerStyle.menuOutset)
                         .help("Reminder, delivery options, snippets and signature")
                 }
                 .modifier(QuietTool(isTitled: true))
@@ -1739,6 +1742,7 @@ private struct ComposerContent: View {
                 menuLabel("Writing tools", "text.bubble")
             }
             .fixedSize()
+            .pointerHighlight(outset: ComposerStyle.menuOutset)
             // The shortcut only opens suggestions, so it is not promised while they are off.
             .help(host.assistance.access == .off ? "Writing tools" : "Writing tools. \(ComposerCommand.suggest.help)")
         } else if let configure = host.configureAssistance {

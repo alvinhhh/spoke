@@ -2,7 +2,7 @@ import SwiftUI
 
 struct RootView: View {
     #if os(iOS)
-    @ScaledMetric(relativeTo: .callout) private var noticeClearance: CGFloat = 76
+    @ScaledMetric(relativeTo: .callout) private var noticeClearance = MobileInboxMetrics.composeClearance
     #endif
     @Environment(Workspace.self) private var model
     private var presentedScreen: Binding<Workspace.Screen?> {
@@ -60,7 +60,7 @@ struct RootView: View {
                 .shadow(color: .black.opacity(0.10), radius: 10, y: 2)
                 .padding(.horizontal)
                 #if os(iOS)
-                .padding(.bottom, max(76, noticeClearance))
+                .padding(.bottom, max(MobileInboxMetrics.composeClearance, noticeClearance))
                 #else
                 .padding(.bottom, 16)
                 #endif
@@ -360,7 +360,18 @@ struct Sidebar: View {
                             }
                             ForEach(model.accounts) { a in
                                 line(selected: model.accountId == a.id, action: { choose(.inbox, a.id) }) {
-                                    HStack { AccountMark(account: a); Spacer() }
+                                    HStack(spacing: 9) {
+                                        Circle().fill(a.color).frame(width: 7, height: 7).frame(width: 18)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(verbatim: a.shortName)
+                                            if !a.email.isEmpty && a.shortName != a.email {
+                                                Text(verbatim: a.email).font(.footnote).foregroundStyle(MailColor.muted)
+                                            }
+                                        }.lineLimit(2).truncationMode(.middle).multilineTextAlignment(.leading)
+                                        Spacer(minLength: 1)
+                                    }
+                                    .padding(.vertical, 5)
+                                    .accessibilityElement(children: .combine)
                                 }
                             }
                         } label: { header("Accounts") }
@@ -386,7 +397,7 @@ struct Sidebar: View {
             Divider()
             VStack(spacing: 4) {
                 if model.isSample {
-                    Label("Sample inbox", systemImage: "tray.2").font(.caption).foregroundStyle(.secondary)
+                    Label("Sample inbox", systemImage: "tray.2").font(.caption).foregroundStyle(MailColor.muted)
                         .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 10)
                 }
                 nav("Settings", icon: "gearshape") { model.sheet = .options }
@@ -397,7 +408,7 @@ struct Sidebar: View {
     }
 
     private func header(_ title: String) -> some View {
-        Text(title).font(.caption.weight(.semibold)).foregroundStyle(.secondary).padding(.horizontal, 9)
+        Text(title).font(.caption.weight(.semibold)).foregroundStyle(MailColor.muted).padding(.horizontal, 9)
     }
     private func choose(_ view: MailView, _ account: String?, _ query: String = "") {
         model.navigate(view, account: account, search: query)
@@ -415,14 +426,14 @@ struct Sidebar: View {
             action()
         }) {
             HStack(spacing: 9) {
-                Image(systemName: icon).frame(width: 18).foregroundStyle(selected ? ComposerStyle.accent : .secondary)
+                Image(systemName: icon).frame(width: 18).foregroundStyle(selected ? ComposerStyle.accent : MailColor.muted)
                 Text(text).lineLimit(1)
                 Spacer(minLength: 1)
                 if let unread {
-                    Text(unread).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    Text(unread).font(.caption.monospacedDigit()).foregroundStyle(MailColor.muted)
                         .accessibilityLabel("\(unread) unread")
                 } else if count > 0 {
-                    Text(String(count)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    Text(String(count)).font(.caption.monospacedDigit()).foregroundStyle(MailColor.muted)
                 }
             }
         }

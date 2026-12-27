@@ -116,7 +116,7 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .followUpDone: if let target = model.commandFollowUp { model.changeFollowUp(target) }
         case .followUpLater: if let target = model.commandFollowUp { model.chooseFollowUpTime(target) }
         case .trash: model.perform(.trash, label: "Moved to Trash")
-        case .move: model.sheet = .label
+        case .move: model.presentFiling()
         case .undo: model.undoLast()
         case .search:
             #if os(iOS)
@@ -150,39 +150,43 @@ struct KeyMonitor: NSViewRepresentable {
             remove()
             guard window != nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self, let model = self.model, let window = self.window,
-                      window.isKeyWindow, window.attachedSheet == nil, event.window == window,
-                      model.connected, model.failure == nil, model.editor == nil, model.sheet == nil,
-                      !model.searchFocus, !model.editingSearch,
-                      !(window.firstResponder is NSText), !(window.firstResponder is NSTextField),
-                      !(window.firstResponder is NSTextInputClient) else { return event }
-                if event.keyCode == 51 && event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command {
-                    guard MailCommand.trash.available(in: model) else { return event }
-                    if !event.isARepeat { MailCommand.trash.run(in: model) }
-                    return nil
-                }
-                guard !event.modifierFlags.contains(.command), !event.modifierFlags.contains(.control),
-                      !event.modifierFlags.contains(.option), let raw = event.characters, !raw.isEmpty else { return event }
-                switch event.keyCode {
-                case 36, 76:
-                    model.readSelection()
-                    return nil
-                case 53:
-                    return model.escapeInbox() ? nil : event
-                case 125, 126:
-                    model.step(event.keyCode == 125 ? 1 : -1)
-                    return nil
-                case 49:
-                    guard !model.readerPresented, let key = model.selection else { return event }
-                    if !event.isARepeat, !model.marked.insert(key).inserted { model.marked.remove(key) }
-                    return nil
-                default: break
-                }
-                let match = event.modifierFlags.contains(.shift) && raw.lowercased() == "r" ? "⇧R" : raw.uppercased()
-                guard let command = MailCommand.allCases.first(where: { $0.spec.2 == match }) else { return event }
-                if !event.isARepeat || [.next, .previous].contains(command) { command.run(in: model) }
+                guard let self, let window = self.window,
+                      window.isKeyWindow, window.attachedSheet == nil, event.window == window else { return event }
+                return self.handle(event, firstResponder: window.firstResponder)
+            }
+        }
+        func handle(_ event: NSEvent, firstResponder: NSResponder?) -> NSEvent? {
+            guard let model, model.connected, model.failure == nil, model.editor == nil, model.sheet == nil,
+                  !model.searchFocus, !model.editingSearch,
+                  !(firstResponder is NSText), !(firstResponder is NSControl),
+                  !(firstResponder is NSTextInputClient) else { return event }
+            if event.keyCode == 51 && event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command {
+                guard MailCommand.trash.available(in: model) else { return event }
+                if !event.isARepeat { MailCommand.trash.run(in: model) }
                 return nil
             }
+            guard !event.modifierFlags.contains(.command), !event.modifierFlags.contains(.control),
+                  !event.modifierFlags.contains(.option), let raw = event.characters, !raw.isEmpty else { return event }
+            switch event.keyCode {
+            case 36, 76:
+                // Both split layouts already show the selected conversation.
+                if !model.showsSplitReader, !event.isARepeat { model.readSelection() }
+                return nil
+            case 53:
+                return model.escapeInbox() ? nil : event
+            case 125, 126:
+                model.step(event.keyCode == 125 ? 1 : -1)
+                return nil
+            case 49:
+                guard model.showsSplitReader || !model.readerPresented, let key = model.selection else { return event }
+                if !event.isARepeat, !model.marked.insert(key).inserted { model.marked.remove(key) }
+                return nil
+            default: break
+            }
+            let match = event.modifierFlags.contains(.shift) && raw.lowercased() == "r" ? "⇧R" : raw.uppercased()
+            guard let command = MailCommand.allCases.first(where: { $0.spec.2 == match }) else { return event }
+            if !event.isARepeat || [.next, .previous].contains(command) { command.run(in: model) }
+            return nil
         }
         func remove() {
             if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
@@ -196,6 +200,26 @@ struct KeyMonitor: NSViewRepresentable {
     func updateNSView(_ nsView: Events, context: Context) { nsView.model = model }
     static func dismantleNSView(_ nsView: Events, coordinator: ()) { nsView.remove() }
 }
+
+struct PaletteHover {
+    private(set) var command: MailCommand?
+    private var stationaryPoint: CGPoint?
+
+    mutating func suppress(at point: CGPoint) {
+        command = nil
+        stationaryPoint = point
+    }
+
+    mutating func enter(_ row: MailCommand, at point: CGPoint) {
+        guard point != stationaryPoint else { return }
+        stationaryPoint = nil
+        command = row
+    }
+
+    mutating func leave(_ row: MailCommand) {
+        if command == row { command = nil }
+    }
+}
 #endif
 
 struct Palette: View {
@@ -203,13 +227,21 @@ struct Palette: View {
     @State private var search = ""
     @State private var selected: MailCommand?
     #if os(macOS)
-    @State private var hover: MailCommand?
+    @State private var hover = PaletteHover()
     #else
     @FocusState private var focused: Bool
     #endif
+
+    private func clearHover() {
+        #if os(macOS)
+        hover.suppress(at: NSEvent.mouseLocation)
+        #endif
+    }
+
     private var query: Binding<String> {
         Binding(get: { search }, set: { value in
             guard search != value else { return }
+            clearHover()
             search = value
             // A field editor can send Return before SwiftUI renders the new results.
             selected = filtered.first { $0.available(in: model) }
@@ -306,7 +338,10 @@ struct Palette: View {
                     }.padding(6)
                 }
                 .onChange(of: active) { if let active { scroll.scrollTo(active.id) } }
-                .onChange(of: matches) { if let active { scroll.scrollTo(active.id) } }
+                .onChange(of: matches) {
+                    clearHover()
+                    if let active { scroll.scrollTo(active.id) }
+                }
             }
         }
         #if os(iOS)
@@ -314,6 +349,7 @@ struct Palette: View {
         #endif
         .onChange(of: enabled, initial: true) {
             // Loading a conversation can insert address choices above the current row.
+            clearHover()
             selected = active
         }
         #if os(macOS)
@@ -357,17 +393,23 @@ struct Palette: View {
         .accessibilityLabel(name).accessibilityIdentifier("commands." + command.id)
         .accessibilityAddTraits(active && enabled ? .isSelected : [])
         #if os(macOS)
-        // Scrolling new rows under a stationary pointer must never change Return's target.
-        .background(hover == command && enabled && !active ? MailColor.secondary.opacity(0.07) : .clear,
+        .background(hover.command == command && enabled && !active ? MailColor.secondary.opacity(0.07) : .clear,
                     in: RoundedRectangle(cornerRadius: 5))
-        .onHover { inside in
-            if inside { hover = command }
-            else if hover == command { hover = nil }
+        .onContinuousHover { phase in
+            // Scrolling changes row-local coordinates even when the mouse hasn't moved.
+            if case .active = phase {
+                if enabled && hover.command != command {
+                    hover.enter(command, at: NSEvent.mouseLocation)
+                }
+            } else {
+                hover.leave(command)
+            }
         }
         #endif
     }
 
     private func advance(_ delta: Int) {
+        clearHover()
         let enabled = filtered.filter { $0.available(in: model) }
         guard !enabled.isEmpty else { return }
         let index = selected.flatMap { enabled.firstIndex(of: $0) } ?? 0
@@ -377,12 +419,12 @@ struct Palette: View {
     }
 
     private func submit() {
-        guard let selected, filtered.contains(selected) else { return }
+        guard let selected else { return }
         run(selected)
     }
 
     private func run(_ command: MailCommand) {
-        guard model.sheet == .commands, command.available(in: model) else { return }
+        guard model.sheet == .commands, filtered.contains(command), command.available(in: model) else { return }
         #if os(macOS)
         model.sheet = nil
         command.run(in: model)

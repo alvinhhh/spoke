@@ -9,6 +9,8 @@ enum ComposerStyle {
     #if os(macOS)
     /// Every icon gets a target of this size. Glyphs differ in width, so equal gaps alone look uneven.
     static let target: CGFloat = 28
+    /// A borderless menu is only as wide as its label, so its hover background reaches past it.
+    static let menuOutset: CGFloat = 6
     /// 12 pt, for small facts beside a title or an address.
     static let detail = Font.callout
 
@@ -27,6 +29,7 @@ enum ComposerStyle {
     }
     #else
     static let target: CGFloat = 44
+    static let menuOutset: CGFloat = 0
     static let detail = Font.caption
     #endif
 
@@ -67,10 +70,37 @@ struct DeliveryButtonStyle: ButtonStyle {
             .frame(minHeight: 44)
             #endif
             .foregroundStyle(scheme == .dark ? Color.black : .white)
-            .background(scheme == .dark ? Color(white: 0.90) : ComposerStyle.accentFill,
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .modifier(DeliveryFill())
             .opacity(isEnabled ? (configuration.isPressed ? 0.75 : 1) : 0.48)
             .fixedSize()
+    }
+}
+
+private struct DeliveryFill: ViewModifier {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.colorScheme) private var scheme
+    #if os(macOS)
+    @State private var isHovering = false
+    #endif
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let fill = scheme == .dark ? Color(white: 0.90) : ComposerStyle.accentFill
+        #if os(macOS)
+        content
+            .background {
+                shape.fill(fill).overlay {
+                    shape.fill(scheme == .dark ? Color.black : .white)
+                        .opacity(isEnabled && isHovering ? 0.1 : 0)
+                }
+            }
+            .onHover { isHovering = $0 }
+        #else
+        content
+            .background(fill, in: shape)
+            .contentShape(.hoverEffect, shape)
+            .hoverEffect(.highlight, isEnabled: isEnabled)
+        #endif
     }
 }
 
@@ -82,8 +112,61 @@ struct ComposerToolStyle: ButtonStyle {
         #if os(macOS)
         QuietButton().makeBody(configuration: configuration).opacity(isEnabled ? 1 : 0.48)
         #else
-        configuration.label.opacity(isEnabled ? (configuration.isPressed ? 0.6 : 1) : 0.48)
+        configuration.label
+            .pointerHighlight()
+            .opacity(isEnabled ? (configuration.isPressed ? 0.6 : 1) : 0.48)
         #endif
+    }
+}
+
+/// A choice that fills the width of a sheet. Its highlight is wider than the text, which keeps
+/// the left edge of the sheet.
+struct ComposerRowStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .padding(.horizontal, 8)
+            .contentShape(Rectangle())
+            .pointerHighlight(isPressed: configuration.isPressed)
+            .padding(.horizontal, -8)
+            #if os(iOS)
+            .opacity(configuration.isPressed ? 0.6 : 1)
+            #endif
+    }
+}
+
+/// Pointer feedback for quiet controls and for menus, which have no style for it. It never changes
+/// the layout. Touch without a pointer shows nothing.
+private struct PointerHighlight: ViewModifier {
+    let isPressed: Bool
+    let outset: CGFloat
+    @Environment(\.isEnabled) private var isEnabled
+    #if os(macOS)
+    @State private var isHovering = false
+    #endif
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        #if os(macOS)
+        content
+            .background {
+                shape.fill(Color.primary.opacity(isPressed ? 0.12 : 0.06))
+                    .frame(minHeight: ComposerStyle.target)
+                    .padding(.horizontal, -outset)
+                    .opacity(isEnabled && (isHovering || isPressed) ? 1 : 0)
+                    .allowsHitTesting(false)
+            }
+            .onHover { isHovering = $0 }
+        #else
+        content
+            .contentShape(.hoverEffect, shape)
+            .hoverEffect(.highlight, isEnabled: isEnabled)
+        #endif
+    }
+}
+
+extension View {
+    func pointerHighlight(isPressed: Bool = false, outset: CGFloat = 0) -> some View {
+        modifier(PointerHighlight(isPressed: isPressed, outset: outset))
     }
 }
 

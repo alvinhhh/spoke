@@ -1,7 +1,27 @@
 import SwiftUI
+#if os(macOS)
+import QuartzCore
+#endif
 
 extension MailRow {
     var day: Date { Calendar.current.startOfDay(for: date) }
+
+    /// Emphasize the mailbox on names shared by multiple accounts. The sending
+    /// address remains explicit in the reader, accessibility label and editor.
+    static func sharedNames(_ rows: [MailRow]) -> Set<String> {
+        var owners = [String: String]()
+        var repeated = Set<String>()
+        for row in rows {
+            let name = row.listName
+            if let owner = owners[name] {
+                if owner != row.accountId { repeated.insert(name) }
+            } else {
+                owners[name] = row.accountId
+            }
+        }
+        return repeated
+    }
+
     var dayName: String { dayName(locale: .autoupdatingCurrent) }
 
     func dayName(locale: Locale) -> String {
@@ -122,7 +142,6 @@ struct SelectionTools: View {
     }
 }
 
-#if os(macOS)
 /// The inbox uses the shortest unambiguous mailbox label. The reader, help and
 /// accessibility text keep the address, as does the sending identity in a draft.
 extension MailAccount {
@@ -131,6 +150,7 @@ extension MailAccount {
         return sample ? "\(shortName), \(email)" : email
     }
 
+    #if os(macOS)
     /// Use the account menu's number when a letter alone would be ambiguous.
     /// Compute these once per account change, never while scrolling.
     static func inboxMarks(_ accounts: [MailAccount]) -> [String: String] {
@@ -151,6 +171,7 @@ extension MailAccount {
         }
         return marks
     }
+    #endif
 
     static func inboxLabels(_ accounts: [MailAccount]) -> [String: String] {
         let parsed = accounts.compactMap { account -> (id: String, local: String, domain: String)? in
@@ -175,6 +196,7 @@ extension MailAccount {
     }
 }
 
+#if os(macOS)
 struct ConversationTable: View {
     @Environment(Workspace.self) private var model
     @Environment(\.locale) private var locale
@@ -264,7 +286,7 @@ struct InboxLayout {
     init(days: [InboxDateGroup], compact: Bool) {
         self.days = days
         count = days.last?.rows.endIndex ?? 0
-        rowHeight = compact ? 27 : 32
+        rowHeight = compact ? 27 : 40
         var offsets = [CGFloat]()
         var total: CGFloat = 0
         for group in days {
@@ -403,6 +425,7 @@ private final class InboxScroll: NSScrollView {
     private var displayed: InboxViewport?
     private var columns: InboxListColumns?
     private var marks = [String: String]()
+    private var sharedNames = Set<String>()
     private var displayedLayout: InboxLayout?
     private var rows = [MailKey: InboxRow]()
     private var headings = [Date: NSHostingView<DayHeading>]()
@@ -410,6 +433,10 @@ private final class InboxScroll: NSScrollView {
     private var lastVisible: MailKey?
     private var renderedBounds: NSRect?
     private var rendering = false
+    private weak var hoveredRow: InboxRow?
+    private lazy var rowTracking = NSTrackingArea(rect: .zero, options: [
+        .mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect
+    ], owner: self, userInfo: nil)
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -418,6 +445,7 @@ private final class InboxScroll: NSScrollView {
         autohidesScrollers = true
         automaticallyAdjustsContentInsets = false
         documentView = document
+        addTrackingArea(rowTracking)
     }
 
     @available(*, unavailable)
@@ -436,6 +464,82 @@ private final class InboxScroll: NSScrollView {
     override func viewDidUnhide() {
         super.viewDidUnhide()
         refresh()
+        updateHover()
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        clearHover()
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if let window {
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didResignKeyNotification, object: window)
+            NotificationCenter.default.removeObserver(self, name: NSWindow.didBecomeKeyNotification, object: window)
+        }
+        clearHover()
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let window else { return }
+        for name in [NSWindow.didResignKeyNotification, NSWindow.didBecomeKeyNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(keyChanged), name: name, object: window)
+        }
+        updateHover()
+    }
+
+    @objc private func keyChanged(_ notification: Notification) {
+        if notification.name == NSWindow.didResignKeyNotification { clearHover() }
+        else { updateHover() }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        if event.trackingArea === rowTracking { updateHover(animated: true) }
+        else { super.mouseEntered(with: event) }
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        super.mouseMoved(with: event)
+        updateHover(animated: true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if event.trackingArea === rowTracking { clearHover() }
+        else { super.mouseExited(with: event) }
+    }
+
+    private func clearHover() {
+        hoveredRow?.setPointer(nil)
+        hoveredRow = nil
+    }
+
+    // Resolve the actual hit after positioning the pinned headings and
+    // rebinding rows. Scrolling need not deliver a mouse exit or entry.
+    private func updateHover(animated: Bool = false) {
+        guard let window, window.isKeyWindow, !isHiddenOrHasHiddenAncestor,
+              let root = window.contentView, let layout = displayedLayout else { return clearHover() }
+        let point = window.mouseLocationOutsideOfEventStream
+        let local = document.convert(point, from: nil)
+        let visible = document.visibleRect
+        let top = max(visible.minY, contentView.bounds.minY + layout.heading)
+        guard visible.contains(local), local.y >= top else { return clearHover() }
+        var hit = root.hitTest(root.superview?.convert(point, from: nil) ?? point)
+        while let view = hit, view !== document {
+            if let row = view as? InboxRow, row.superview === document {
+                // Only the first line carries controls, even on a comparison.
+                guard row.frame.minY >= top, row.frame.minY + layout.rowHeight <= visible.maxY else {
+                    return clearHover()
+                }
+                if row !== hoveredRow { clearHover() }
+                hoveredRow = row
+                row.setPointer(row.convert(local, from: document), animated: animated)
+                return
+            }
+            hit = view.superview
+        }
+        clearHover()
     }
 
     func show(_ page: InboxViewport) {
@@ -452,13 +556,19 @@ private final class InboxScroll: NSScrollView {
         let width = contentView.bounds.width
         let previous = displayed
         let accountsChanged = previous?.accounts != page.accounts || previous?.accountId != page.accountId
-        if accountsChanged { marks = page.accountId == nil ? MailAccount.inboxMarks(page.accounts) : [:] }
+        if accountsChanged {
+            let unified = page.accountId == nil && page.accounts.count > 1
+            marks = unified ? MailAccount.inboxLabels(page.accounts) : [:]
+        }
         if accountsChanged || document.frame.width != width || previous?.locale != page.locale {
             columns = InboxListColumns(width: width, locale: page.locale, accountCount: marks.count)
         }
         guard let columns else { return }
         // Only follow-ups advance the clock. It can move rows between their groups.
         let rowsChanged = previous?.rows != page.rows || previous?.now != page.now
+        if rowsChanged || accountsChanged {
+            sharedNames = marks.isEmpty ? [] : MailRow.sharedNames(page.rows)
+        }
         let layout: InboxLayout
         if !rowsChanged, previous?.compact == page.compact, let old = displayedLayout {
             layout = old
@@ -506,13 +616,6 @@ private final class InboxScroll: NSScrollView {
                         rect: CGRect, footerHeight: CGFloat) {
         let width = rect.width
         let days = layout.days
-        // A stationary pointer need not generate a tracking event when a sync,
-        // archive or scroll moves a different conversation underneath it.
-        var pointer: NSPoint?
-        if let window, window.isVisible, NSApp.isActive {
-            let point = document.convert(window.mouseLocationOutsideOfEventStream, from: nil)
-            if rect.contains(point), point.y >= rect.minY + layout.heading { pointer = point }
-        }
         var sections = [(day: Int, range: Range<Int>)]()
         var day = layout.day(at: rect.minY)
         while day < days.count && layout.start(day) < rect.maxY {
@@ -529,7 +632,7 @@ private final class InboxScroll: NSScrollView {
         for (day, range) in sections {
             let group = days[day]
             guard let first = group.rows.first else { continue }
-            let title = DayHeading(row: first, leading: columns.leading + 12, trailing: columns.trailing,
+            let title = DayHeading(row: first, leading: columns.leading + columns.sender, trailing: columns.trailing,
                                    locale: page.locale, now: page.now)
             let header = headings[group.id] ?? NSHostingView(rootView: title)
             if header.rootView != title { header.rootView = title }
@@ -548,11 +651,11 @@ private final class InboxScroll: NSScrollView {
                 view.show(TableEntry(model: page.model, row: row, due: row.followUp?.isDue(at: page.now) == true,
                                      columns: columns,
                                      account: page.accounts.first { $0.id == row.accountId },
-                                     accountMark: marks[row.accountId],
+                                     accountMark: !page.query.isEmpty || sharedNames.contains(row.listName) || page.selection == row.id
+                                         ? marks[row.accountId] : nil,
                                      selecting: page.selecting, selected: !page.selecting && page.selection == row.id,
                                      marked: page.marked.contains(row.id), enabled: page.enabled,
-                                     focused: page.selection == row.id && !page.editingSearch),
-                          hovered: pointer.map { frame.contains($0) } ?? false)
+                                     focused: page.selection == row.id && !page.editingSearch))
                 #if SPOKE_BENCHMARK
                 view.markFrame(first: index == 0, victim: page.victim, query: page.query)
                 #endif
@@ -577,6 +680,7 @@ private final class InboxScroll: NSScrollView {
         }
         document.readingOrder = order
         if document.subviews != paint { document.subviews = paint }
+        updateHover()
         let end = page.more ? page.rows.last?.id : nil
         let visible = end.flatMap { keys.contains($0) ? $0 : nil }
         if let visible, visible != lastVisible { page.model.reachedEnd(visible) }
@@ -705,67 +809,90 @@ private final class InboxAction: NSMenuItem {
     @objc private func invoke() { run() }
 }
 
-private struct InboxControls: View {
-    let entry: TableEntry
-    let tools: Bool
-    private var row: MailRow { entry.row }
-    private var marked: Bool { entry.marked }
-
-    var body: some View {
-        ZStack {
-            Button(action: entry.mark) {
-                Image(systemName: marked ? "checkmark.square.fill" : "square")
-                    .font(.system(size: 13)).foregroundStyle(marked ? MailColor.focus : MailColor.secondary)
-                    .frame(width: InboxListColumns.checkboxWidth).frame(maxHeight: .infinity).contentShape(Rectangle())
-            }
-            .buttonStyle(.plain).accessibilityLabel((marked ? "Deselect " : "Select ") + row.listName)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            if tools {
-                HStack(spacing: 0) {
-                    tool(.read, row.unread ? "Mark read" : "Mark unread")
-                    tool(.star, row.starred ? "Remove star" : "Star")
-                    tool(.snooze, "Snooze")
-                    tool(.archive, "Archive")
-                }
-                .frame(maxWidth: .infinity, alignment: .trailing)
-            }
-        }
-        .padding(.bottom, row.searchMatch?.showsLatest(in: row) == true ? InboxLayout.comparisonHeight : 0)
-        .disabled(!entry.enabled)
+/// Keep the row as the keyboard target. Each quick action has only its
+/// own hit rectangle and is also available from the row's VoiceOver actions.
+private final class InboxActionButton: NSButton {
+    private var run: (() -> Void)?
+    var hovered = false {
+        didSet { if hovered != oldValue { needsDisplay = true } }
     }
 
-    private func tool(_ action: SwipeCommand, _ label: String) -> some View {
-        Button { action.run(row, in: entry.model) } label: {
-            Image(systemName: action.icon(row)).font(.system(size: 13))
-                .frame(width: InboxListColumns.toolWidth, height: 27).contentShape(Rectangle())
-        }.buttonStyle(QuietButton()).accessibilityLabel(label).help(label)
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        title = ""
+        isBordered = false
+        refusesFirstResponder = true
+        imagePosition = .imageOnly
+        imageScaling = .scaleNone
+        target = self
+        action = #selector(activate)
+        wantsLayer = true
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    @objc private func activate() {
+        guard isEnabled, superview != nil else { return }
+        run?()
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? { superview?.menu(for: event) }
+
+    func configure(symbol: String, label: String, tint: NSColor, run: @escaping () -> Void) {
+        self.run = run
+        setAccessibilityLabel(label)
+        image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
+        contentTintColor = tint
+    }
+
+    func reveal() {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        // Animate only the glyphs. Hit regions and text are final immediately.
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.35
+        fade.toValue = 1
+        fade.duration = 0.1
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        layer?.add(fade, forKey: "reveal")
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if isEnabled && (hovered || isHighlighted) {
+            let size = min(23, bounds.width - 6, bounds.height - 2)
+            let rect = NSRect(x: floor((bounds.width - size) / 2), y: floor((bounds.height - size) / 2),
+                              width: size, height: size)
+            NSColor.labelColor.withAlphaComponent(isHighlighted ? 0.18 : 0.09).setFill()
+            NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5).fill()
+        }
+        super.draw(dirtyRect)
     }
 }
 
 private final class InboxRow: NSView {
     private let button = ConversationLine.RowButton(frame: .zero)
-    private var controls: NSHostingView<InboxControls>?
+    private var controls = [InboxActionButton]()
     private var entry: TableEntry?
     private var hover = false
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         addSubview(button)
-        button.autoresizingMask = [.width, .height]
-        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
-                                       owner: self, userInfo: nil))
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
-    override func mouseEntered(with event: NSEvent) { setHover(true) }
-    override func mouseExited(with event: NSEvent) { setHover(false) }
-
-    private func setHover(_ value: Bool) {
-        guard hover != value else { return }
-        hover = value
-        update()
+    func setPointer(_ point: NSPoint?, animated: Bool = false) {
+        let inside = point != nil && entry?.enabled == true
+        if hover != inside {
+            hover = inside
+            update(animated: animated)
+        }
+        for control in controls {
+            control.hovered = inside && point.map { control.frame.contains($0) } == true
+        }
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -773,77 +900,97 @@ private final class InboxRow: NSView {
         return entry.menu()
     }
 
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        guard frame.contains(point), !isHidden, let entry else { return nil }
-        let local = convert(point, from: superview)
-        if let controls, entry.row.searchMatch?.showsLatest(in: entry.row) != true ||
-            local.y >= InboxLayout.comparisonHeight {
-            let x = local.x - controls.frame.minX
-            if (0..<InboxListColumns.checkboxWidth).contains(x) ||
-                (controls.rootView.tools && entry.columns.hoverActions(in: controls.frame.width).contains(x)) {
-                return controls.hitTest(local)
-            }
-        }
-        return button.hitTest(local) ?? self
-    }
-
     func detach() {
         if let responder = window?.firstResponder as? NSView, responder.isDescendant(of: self) {
             window?.makeFirstResponder(nil)
         }
         button.invalidateActions()
+        for control in controls { control.removeFromSuperview() }
+        controls.removeAll()
         hover = false
         entry = nil
     }
 
-    func show(_ next: TableEntry, hovered: Bool) {
-        if entry?.matches(next) == true {
-            setHover(hovered)
-            return
-        }
-        if let entry, entry.row.id != next.row.id { detach() }
-        hover = hovered
-        entry = next
+    func show(_ next: TableEntry) {
         let columns = next.columns
         let frame = NSRect(x: columns.leading, y: 0, width: max(0, bounds.width - columns.leading - columns.trailing),
                            height: bounds.height)
+        if button.frame == frame, entry?.matches(next) == true { return }
+        if let entry, entry.row.id != next.row.id { detach() }
+        entry = next
         if button.frame != frame { button.frame = frame }
         button.isEnabled = next.enabled
-        needsDisplay = true
-        update()
+        update(rebind: true)
     }
 
-    private func update() {
+    private func update(rebind: Bool = false, animated: Bool = false) {
         guard let entry else { return }
-        let tools = hover && !entry.selecting
-        let checkbox = hover || entry.marked || entry.selecting
-        button.show(entry.line(tools: tools, checkbox: checkbox))
-        if checkbox {
-            let content = InboxControls(entry: entry, tools: tools)
-            if let controls {
-                controls.rootView = content
-                controls.frame = button.frame
-            } else {
-                let view = NSHostingView(rootView: content)
-                view.sizingOptions = []
-                view.frame = button.frame
-                view.autoresizingMask = [.width, .height]
-                addSubview(view)
-                controls = view
-            }
+        needsDisplay = true
+        let row = entry.row
+        let tools = hover && !entry.selecting && entry.columns.fitsActions(in: button.frame.width)
+        let checkbox = (hover || entry.marked || entry.selecting) && button.frame.width >= InboxListColumns.checkboxWidth
+        if rebind {
+            button.show(entry.line(tools: tools, checkbox: checkbox))
         } else {
-            controls?.removeFromSuperview()
-            controls = nil
+            button.line.showControls(tools: tools, checkbox: checkbox)
+        }
+        if !tools {
+            while controls.count > (checkbox ? 1 : 0) { controls.removeLast().removeFromSuperview() }
+        }
+        guard checkbox else { return }
+        let extra = row.searchMatch?.showsLatest(in: row) == true ? InboxLayout.comparisonHeight : 0
+        let height = bounds.height - extra
+        func control(_ index: Int, frame: NSRect) -> InboxActionButton {
+            if index == controls.count {
+                let view = InboxActionButton(frame: frame)
+                addSubview(view)
+                controls.append(view)
+                if animated { view.reveal() }
+            }
+            let view = controls[index]
+            view.isEnabled = entry.enabled
+            view.frame = frame
+            return view
+        }
+        let check = control(0, frame: NSRect(x: button.frame.minX, y: extra,
+                                             width: InboxListColumns.checkboxWidth, height: height))
+        check.configure(symbol: entry.marked ? "checkmark.square.fill" : "square",
+                        label: (entry.marked ? "Deselect " : "Select ") + row.listName,
+                        tint: NSColor(entry.marked ? MailColor.focus : MailColor.secondary), run: entry.mark)
+        guard tools else { return }
+        let start = button.frame.minX + entry.columns.hoverActions(in: button.frame.width).lowerBound
+        let width = InboxListColumns.toolWidth
+        let actions: [(SwipeCommand, String)] = [
+            (.read, row.unread ? "Mark read" : "Mark unread"),
+            (.star, row.starred ? "Remove star" : "Star"),
+            (.snooze, "Snooze"), (.archive, "Archive")
+        ]
+        for (index, item) in actions.enumerated() {
+            let (command, label) = item
+            let rect = NSRect(x: start + CGFloat(index) * width, y: extra + floor((height - 27) / 2),
+                              width: width, height: 27)
+            let tool = control(index + 1, frame: rect)
+            tool.toolTip = label
+            tool.configure(symbol: command.icon(row), label: label, tint: NSColor(MailColor.ink)) {
+                command.run(row, in: entry.model)
+            }
         }
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard let entry, entry.selected || entry.marked else { return }
-        NSColor(MailColor.inboxSelection).setFill()
-        bounds.fill()
+        guard let entry, hover || entry.selected || entry.marked else { return }
+        let highlight = bounds.insetBy(dx: min(10, entry.columns.leading), dy: 1)
+        let path = NSBezierPath(roundedRect: highlight, xRadius: 8, yRadius: 8)
+        if entry.selected || entry.marked {
+            NSColor(MailColor.inboxSelection).setFill()
+        } else {
+            NSColor.labelColor.withAlphaComponent(0.055).setFill()
+        }
+        path.fill()
         if entry.selected && entry.focused {
-            NSColor(MailColor.ink).setFill()
-            NSRect(x: 0, y: 0, width: 3, height: bounds.height).fill()
+            NSColor(MailColor.accent).setFill()
+            let mark = NSRect(x: highlight.minX, y: bounds.midY - 8, width: 3, height: 16)
+            NSBezierPath(roundedRect: mark, xRadius: 1.5, yRadius: 1.5).fill()
         }
     }
 

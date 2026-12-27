@@ -40,20 +40,17 @@ enum SwipeCommand: String, CaseIterable, Identifiable {
 }
 
 private enum InboxRowInsets {
-    #if os(iOS)
-    static let defaultPreviewLines = 2
-    #else
     static let defaultPreviewLines = 1
-    #endif
     static let leading: CGFloat = 16
     static let trailing: CGFloat = 20
     static let selectionWidth: CGFloat = 44
     static let selectionSpacing: CGFloat = 6
-    static let unreadWidth: CGFloat = 7
-    static let unreadSpacing: CGFloat = 7
+    static let portrait: CGFloat = 36
+    static let gap: CGFloat = 12
+    static let splitHorizontal: CGFloat = 14
 
     static func senderInset(selecting: Bool) -> CGFloat {
-        (selecting ? selectionWidth + selectionSpacing : leading) + unreadWidth + unreadSpacing
+        selecting ? selectionWidth + selectionSpacing : leading
     }
 }
 
@@ -122,6 +119,7 @@ struct InboxEntry: Identifiable {
     }
     let id: ID
     let index: Int
+    var dateInHeading = false
 
     static func items(_ rows: [MailRow], calendar: Calendar = .current, now: Date = Date()) -> [Self] {
         let groups = InboxDateGroup.group(rows, calendar: calendar, now: now)
@@ -130,8 +128,12 @@ struct InboxEntry: Identifiable {
         for group in groups {
             let first = group.rows.startIndex
             items.append(Self(id: .heading(rows[first].id), index: first))
+            // A row can move across a day boundary between pages and be
+            // folded into the preceding group. Keep its own date in that case.
+            let day = calendar.dateInterval(of: .day, for: rows[first].listDate)
             for i in group.rows.indices {
-                items.append(Self(id: .conversation(rows[i].id), index: i))
+                let covered = day.map { $0.start <= rows[i].listDate && rows[i].listDate < $0.end } ?? false
+                items.append(Self(id: .conversation(rows[i].id), index: i, dateInHeading: covered))
             }
         }
         return items
@@ -149,12 +151,15 @@ struct MailList: View {
     @State private var now = Date()
     #if os(iOS)
     var showsReadingPane = false
+    #elseif os(macOS)
+    @State private var quickActions = SplitActionLayout.none
+    @State private var lastArchiveClick: TimeInterval?
     #endif
 
     var body: some View {
         VStack(spacing: 0) {
             #if os(iOS)
-            InboxHeader(search: $search, searchOpen: $searchOpen)
+            MobileInboxHeader(search: $search, searchOpen: $searchOpen)
             #endif
             CoverageNotice()
             if model.rows.isEmpty && !model.fetching && !model.offline && !model.incomplete
@@ -172,16 +177,16 @@ struct MailList: View {
                 conversations
             }
             if model.selecting || !model.marked.isEmpty { SelectionTools() }
-            #if os(iOS)
-            if !model.selecting && model.marked.isEmpty {
-                InboxBar(search: $search, searchOpen: $searchOpen)
-            }
-            #endif
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(ComposerStyle.surface)
         .followUpClock(model.rows, now: $now)
         #if os(iOS)
+        .overlay(alignment: .bottomTrailing) {
+            if !model.selecting && model.marked.isEmpty && !search {
+                MobileComposeButton()
+            }
+        }
         .onChange(of: searchOpen, initial: true) { model.editingSearch = searchOpen }
         .onChange(of: model.accountId) { search = false; searchOpen = false }
         .onChange(of: model.folder) { search = false; searchOpen = false }
@@ -202,13 +207,15 @@ struct MailList: View {
                 // List can still draw a retiring cell while a newer query is
                 // pending. Its contents belong to this page, not that query.
                 let pageQuery = model.query
+                let sharedNames = model.accountId == nil && model.accounts.count > 1
+                    ? MailRow.sharedNames(page) : []
                 #if os(iOS)
                 // Rows show the time. Keep their day in view when scrolling or returning to a hit.
                 ForEach(InboxDateGroup.group(page, now: now)) { group in
                     Section {
                         ForEach(group.rows.indices.map { InboxEntry(id: .conversation(page[$0].id), index: $0) }) { entry in
                             let row = page[entry.index]
-                            entryView(entry, row: row, query: pageQuery)
+                            entryView(entry, row: row, query: pageQuery, sharedNames: sharedNames)
                                 .onGeometryChange(for: Bool.self) { proxy in
                                     let rect = proxy.frame(in: .named("mailList"))
                                     return (rect.minY <= 0 && rect.maxY > 0) || (entry.index == 0 && rect.minY >= 0)
@@ -232,7 +239,7 @@ struct MailList: View {
                 }
                 #else
                 ForEach(InboxEntry.items(page, now: now)) { entry in
-                    entryView(entry, row: page[entry.index], query: pageQuery)
+                    entryView(entry, row: page[entry.index], query: pageQuery, sharedNames: sharedNames)
                         .listRowInsets(EdgeInsets())
                         .listRowBackground(Color.clear)
                         .listRowSeparator(.hidden)
@@ -247,8 +254,11 @@ struct MailList: View {
             .environment(\.defaultMinListRowHeight, 0)
             #if os(macOS)
             .contentMargins(.horizontal, 0, for: .scrollContent)
+            .onGeometryChange(for: SplitActionLayout.self) { proxy in
+                SplitActionLayout(listWidth: proxy.size.width)
+            } action: { quickActions = $0 }
             .environment(\.splitInboxLabels, model.accountId == nil && model.accounts.count > 1
-                         ? MailAccount.inboxMarks(model.accounts) : [:])
+                         ? MailAccount.inboxLabels(model.accounts) : [:])
             .onChange(of: model.selection) {
                 if let key = model.selection { scroll.scrollTo(InboxEntry.ID.conversation(key)) }
             }
@@ -260,6 +270,7 @@ struct MailList: View {
             #endif
             .onChange(of: model.query) { if let key = model.rows.first?.id { scroll.scrollTo(InboxEntry.ID.conversation(key), anchor: .top) } }
             #if os(iOS)
+            .contentMargins(.bottom, MobileInboxMetrics.composeClearance, for: .scrollContent)
             .coordinateSpace(name: "mailList")
             .onChange(of: model.restoreScroll, initial: true) {
                 if let key = model.restoreScroll {
@@ -278,7 +289,7 @@ struct MailList: View {
     }
 
     @ViewBuilder
-    private func entryView(_ entry: InboxEntry, row: MailRow, query: String) -> some View {
+    private func entryView(_ entry: InboxEntry, row: MailRow, query: String, sharedNames: Set<String>) -> some View {
         switch entry.id {
         case .heading:
             InboxDay(row: row, first: entry.index == 0, now: now)
@@ -289,7 +300,8 @@ struct MailList: View {
                 .listRowInsets(EdgeInsets(top: 0, leading: 22, bottom: 0, trailing: 22))
                 #endif
         case .conversation:
-            messageRow(row)
+            messageRow(row, showAccount: !query.isEmpty || sharedNames.contains(row.listName),
+                       dateInHeading: entry.dateInHeading)
                 #if SPOKE_BENCHMARK
                 .background {
                     let first = entry.index == 0
@@ -303,66 +315,100 @@ struct MailList: View {
         }
     }
 
-    private func messageRow(_ row: MailRow) -> some View {
+    private func messageRow(_ row: MailRow, showAccount: Bool, dateInHeading: Bool) -> some View {
         let checked = model.marked.contains(row.id)
-        #if os(macOS)
         let account = model.accounts.first { $0.id == row.accountId }
+        #if os(macOS)
         let selected = row.id == model.selection && !model.selecting
+        let allowsActions = !model.selecting && model.marked.isEmpty
+        let vertical: CGFloat = compact ? 7 : 11
+        let spacing: CGFloat = 0
         #else
-        let account = model.accountId != nil ? nil : model.accounts.first { $0.id == row.accountId }
         let selected = showsReadingPane && row.id == model.selection && !model.selecting
+        let spacing = InboxRowInsets.selectionSpacing
         #endif
-        return HStack(alignment: .top, spacing: InboxRowInsets.selectionSpacing) {
+        return HStack(alignment: .top, spacing: spacing) {
             if model.selecting {
-                Button { mark(row) } label: {
+                Button {
+                    #if os(macOS)
+                    activateSplitRow(row)
+                    #else
+                    mark(row)
+                    #endif
+                } label: {
                     Image(systemName: checked ? "checkmark.circle.fill" : "circle").font(.title3)
                         #if os(iOS)
                         .frame(minWidth: InboxRowInsets.selectionWidth, minHeight: 56).contentShape(Rectangle())
+                        #else
+                        .padding(.leading, InboxRowInsets.splitHorizontal)
+                        .padding(.trailing, InboxRowInsets.selectionSpacing)
+                        .padding(.vertical, vertical)
+                        .frame(maxHeight: .infinity, alignment: .top)
+                        .contentShape(Rectangle())
                         #endif
-                }.buttonStyle(.plain).accessibilityLabel(checked ? "Deselect" : "Select")
+                }
+                #if os(macOS)
+                .buttonStyle(SplitInboxRowPress())
+                #else
+                .buttonStyle(.plain)
+                .hoverEffect(.highlight)
+                #endif
+                .accessibilityLabel(checked ? "Deselect" : "Select")
                 #if os(iOS)
                 .accessibilityHidden(true)
                 #endif
             }
             Button {
+                #if os(macOS)
+                activateSplitRow(row)
+                #else
                 search = false
                 if model.selecting { mark(row); return }
-                #if os(macOS)
-                if NSEvent.modifierFlags.contains(.command) { mark(row); return }
-                model.open(row.id)
-                #else
                 model.selectConversation(row.id, besideList: showsReadingPane)
                 #endif
             } label: {
                 ConversationLabel(row: row, account: account, previewLines: compact ? 0 : previewLines,
-                                  due: row.followUp?.isDue(at: now) == true)
+                                  due: row.followUp?.isDue(at: now) == true,
+                                  showAccount: model.accountId == nil && model.accounts.count > 1 && (selected || showAccount),
+                                  dateInHeading: dateInHeading)
                     .equatable()
                     #if os(iOS)
                     .padding(.leading, model.selecting ? 0 : InboxRowInsets.leading)
                     .padding(.trailing, InboxRowInsets.trailing)
-                    .padding(.vertical, !compact && previewLines == 2 ? 7 : 10)
-                    .frame(minHeight: compact || previewLines == 0 || row.preview.isEmpty ? 60 : 80)
+                    .padding(.vertical, compact ? 8 : 12)
+                    .frame(minHeight: compact || previewLines == 0 || row.preview.isEmpty ? 62 : 86)
+                    #else
+                    .padding(.leading, model.selecting ? 0 : InboxRowInsets.splitHorizontal)
+                    .padding(.trailing, InboxRowInsets.splitHorizontal)
+                    .padding(.vertical, vertical)
                     #endif
                     .contentShape(Rectangle())
-            }.buttonStyle(RowPress())
+            }
+            #if os(macOS)
+            .buttonStyle(SplitInboxRowPress())
+            .accessibilityActions {
+                if allowsActions {
+                    ForEach(SplitActionLayout.three.commands) { command in
+                        Button(command.splitTitle(row)) { activateSplitRow(row, command: command) }
+                    }
+                }
+            }
+            #else
+            .buttonStyle(RowPress())
+            .hoverEffect(.highlight)
+            #endif
             .accessibilityIdentifier("thread." + row.accountId + "." + row.threadId)
             .accessibilityAddTraits(checked || selected ? .isSelected : [])
         }
-        #if os(macOS)
-        .padding(.leading, 14).padding(.trailing, 16).padding(.vertical, compact ? 5 : 8)
-        #endif
-        .background((selected || checked) ? MailColor.selected : Color.clear)
         #if os(iOS)
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(MailColor.line).frame(height: 0.5)
-                .padding(.leading, InboxRowInsets.senderInset(selecting: model.selecting))
-                .padding(.trailing, InboxRowInsets.trailing)
-                .allowsHitTesting(false)
-        }
+        .background((selected || checked) ? MailColor.selected : Color.clear)
         #else
-        .overlay(alignment: .leading) {
-            if selected && !model.editingSearch { Rectangle().fill(MailColor.ink).frame(width: 3) }
-        }
+        .fixedSize(horizontal: false, vertical: true)
+        .modifier(SplitRowActions(row: row, layout: quickActions, enabled: allowsActions, compact: compact) {
+            activateSplitRow(row, command: $0)
+        })
+        .modifier(SplitInboxRowSurface(selected: selected || checked))
+        .padding(.horizontal, 6)
         #endif
         .contextMenu {
             Button(checked ? "Deselect" : "Select") {
@@ -382,6 +428,26 @@ struct MailList: View {
         #endif
     }
 
+    #if os(macOS)
+    private func activateSplitRow(_ row: MailRow, command: SwipeCommand? = nil) {
+        let marking = model.selecting || NSEvent.modifierFlags.contains(.command)
+        // Archive can replace the button under the pointer with a different
+        // conversation. Keep the click sequence on the list, across row removal.
+        if let event = NSApp.currentEvent, event.type == .leftMouseUp || event.type == .leftMouseDown {
+            if event.clickCount > 1, let previous = lastArchiveClick,
+               event.timestamp - previous <= NSEvent.doubleClickInterval {
+                lastArchiveClick = event.timestamp
+                return
+            }
+            lastArchiveClick = !marking && command == .archive ? event.timestamp : nil
+        }
+        endSearchEditing()
+        if marking { mark(row) }
+        else if let command { command.run(row, in: model) }
+        else { model.open(row.id) }
+    }
+    #endif
+
     private func mark(_ row: MailRow) {
         if !model.marked.insert(row.id).inserted { model.marked.remove(row.id) }
     }
@@ -391,123 +457,137 @@ struct MailList: View {
     }
 }
 
-#if os(iOS)
-private struct InboxHeader: View {
-    @Environment(Workspace.self) private var model
-    @FocusState.Binding var search: Bool
-    @Binding var searchOpen: Bool
-
-    var body: some View {
-        HStack(spacing: 6) {
-            if searchOpen || !model.query.isEmpty {
-                HStack(spacing: 9) {
-                    SearchFilterIcon { search = true }
-                    TextField("Search " + model.searchScope, text: Binding(get: { model.query }, set: { model.search($0) }))
-                        .textFieldStyle(.plain).focused($search)
-                        .accessibilityIdentifier("mail.search")
-                        .autocorrectionDisabled().textInputAutocapitalization(.never).submitLabel(.search)
-                        .onSubmit { search = false }
-                    if !model.query.isEmpty && model.accountId != nil {
-                        Button { model.sheet = .saved } label: { Image(systemName: "bookmark").touchTarget() }
-                            .buttonStyle(.plain).accessibilityLabel("Save search")
-                    }
-                }.padding(.leading, 12).frame(minHeight: 44)
-                    .background(MailColor.field, in: RoundedRectangle(cornerRadius: 11))
-                Button("Cancel") { model.search(""); search = false; searchOpen = false }.touchTarget().fixedSize()
-            } else {
-                Text(model.heading).font(.title2.weight(.semibold)).lineLimit(1)
-                    .accessibilityAddTraits(.isHeader)
-                Spacer(minLength: 0)
-                InboxActivity()
-                Button { searchOpen = true; search = true } label: { Image(systemName: "magnifyingglass").touchTarget() }
-                    .accessibilityLabel("Search").accessibilityIdentifier("search")
-                Menu {
-                    Button(model.selecting ? "Cancel selection" : "Select conversations") {
-                        model.marked.removeAll()
-                        model.selecting.toggle()
-                    }
-                    Button("Refresh") { model.reload(); model.refresh() }
-                    Menu("Message preview") { PreviewLengthPicker().pickerStyle(.inline) }
-                    Button("Commands") { model.sheet = .commands }
-                    if model.accountId != nil { Button("Saved searches") { model.sheet = .saved } }
-                    Button("Settings") { model.sheet = .options }
-                } label: { Image(systemName: "ellipsis").touchTarget() }.accessibilityLabel("Inbox options")
-            }
-        }
-        .foregroundStyle(.primary)
-        .padding(.leading, 22).padding(.trailing, 13).padding(.vertical, 2)
-    }
-}
-
-private struct InboxBar: View {
-    @Environment(Workspace.self) private var model
-    @FocusState.Binding var search: Bool
-    @Binding var searchOpen: Bool
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Button { model.sheet = .folders } label: { Image(systemName: "tray.full").touchTarget() }
-                .accessibilityLabel("Mailboxes")
-            if !model.outbox.isEmpty {
-                Button { model.sheet = .outbox } label: {
-                    Label("\(model.outbox.count)", systemImage: "tray.and.arrow.up").touchTarget()
-                }.accessibilityLabel("Outbox, \(model.outbox.count)")
-            }
-            Spacer()
-            if model.accounts.count > 1 {
-                Menu {
-                    Picker("Accounts", selection: Binding(
-                        get: { model.accountId },
-                        set: { id in
-                            guard id != model.accountId else { return }
-                            search = false
-                            searchOpen = false
-                            model.navigate(model.folder, account: id)
-                        }
-                    )) {
-                        Text("All accounts").tag(String?.none)
-                        ForEach(model.accounts) { account in
-                            Text(verbatim: account.shortName).tag(Optional(account.id))
-                        }
-                    }.pickerStyle(.inline)
-                } label: {
-                    HStack(spacing: 5) {
-                        if model.isSample && model.accountId == nil {
-                            ViewThatFits(in: .horizontal) {
-                                Text("All accounts · Sample").fixedSize()
-                                Text("Sample inbox").lineLimit(1)
-                            }
-                        } else {
-                            Text(verbatim: model.searchScope).lineLimit(1).truncationMode(.middle)
-                        }
-                        Image(systemName: "chevron.up.chevron.down").font(.caption2.weight(.semibold))
-                    }.font(.subheadline.weight(.medium)).frame(minHeight: 44).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Switch account")
-                .accessibilityValue(model.searchScope)
-                .accessibilityIdentifier("mail.account")
-            } else if let account = model.accounts.first {
-                Text(account.shortName).font(.footnote).foregroundStyle(MailColor.secondary)
-                    .lineLimit(1).truncationMode(.middle)
-            }
-            Spacer()
-            Button { model.compose() } label: { Image(systemName: "square.and.pencil").touchTarget() }
-                .accessibilityLabel("Compose").accessibilityIdentifier("compose")
-        }.padding(.horizontal, 14).frame(minHeight: 52)
-            .overlay(alignment: .top) { Rectangle().fill(MailColor.line).frame(height: 0.5) }
-            .font(.title3).foregroundStyle(.primary)
-    }
-}
-
-#endif
-
 #if os(macOS)
+private enum SplitActionLayout: Int {
+    case none = 0, two = 2, three = 3
+
+    static let target: CGFloat = 26
+
+    init(listWidth: CGFloat) {
+        // Allow for the row insets, account label, sender and message count.
+        self = listWidth >= 324 ? .three : listWidth >= 280 ? .two : .none
+    }
+
+    var commands: [SwipeCommand] {
+        switch self {
+        case .none: []
+        case .two: [.read, .archive]
+        case .three: [.read, .star, .archive]
+        }
+    }
+}
+
+private extension SwipeCommand {
+    func splitTitle(_ row: MailRow) -> String {
+        switch self {
+        case .read: row.unread ? "Mark read" : "Mark unread"
+        case .star: row.starred ? "Remove star" : "Star"
+        default: title
+        }
+    }
+}
+
+private struct SplitActionSlot: EnvironmentKey {
+    static let defaultValue = Self(width: 0, revealed: false)
+    let width: CGFloat
+    let revealed: Bool
+}
+
+private struct SplitIndicators: ViewModifier {
+    @Environment(\.splitActionSlot) private var slot
+
+    func body(content: Content) -> some View {
+        content
+            .fixedSize()
+            .frame(minWidth: slot.width, alignment: .trailing)
+            // Mask only the drawing. Keep the full spoken timestamp on the row.
+            .mask { Rectangle().opacity(slot.revealed ? 0 : 1) }
+    }
+}
+
+/// The timestamp and controls share the end of the sender line. Only the
+/// controls intercept clicks, and the conversation remains the focus target.
+private struct SplitRowActions: ViewModifier {
+    @Environment(\.appearsActive) private var active
+    @Environment(\.dynamicTypeSize) private var textSize
+    @State private var hovered = false
+    let row: MailRow
+    let layout: SplitActionLayout
+    let enabled: Bool
+    let compact: Bool
+    let run: (SwipeCommand) -> Void
+
+    func body(content: Content) -> some View {
+        let available = active && enabled && layout != .none && !textSize.isAccessibilitySize
+        let revealed = available && hovered
+        let width = CGFloat(layout.rawValue) * SplitActionLayout.target
+        content
+            .environment(\.splitActionSlot, SplitActionSlot(width: width, revealed: revealed))
+            .overlay(alignment: .topTrailing) {
+                if revealed {
+                    HStack(spacing: 0) {
+                        ForEach(layout.commands) { command in
+                            Button { run(command) } label: {
+                                Image(systemName: command.icon(row))
+                                    .font(.system(size: 13, weight: .medium))
+                                    .frame(width: SplitActionLayout.target, height: 24)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(SplitActionStyle())
+                            .focusable(false)
+                            .help(command.splitTitle(row))
+                        }
+                    }
+                    .accessibilityHidden(true)
+                    .padding(.trailing, InboxRowInsets.splitHorizontal)
+                    .padding(.top, compact ? 0 : 4)
+                    // A scroll can move the controls without a hover exit.
+                    // Only measure the row that's showing them.
+                    .background {
+                        GeometryReader { proxy in
+                            Color.clear.onChange(of: proxy.frame(in: .global).minY) { hovered = false }
+                        }
+                        .allowsHitTesting(false)
+                    }
+                    .transition(.identity)
+                }
+            }
+            .onContinuousHover { phase in
+                if case .active = phase {
+                    if available && !hovered { hovered = true }
+                } else { hovered = false }
+            }
+            .onChange(of: row.id) { hovered = false }
+            .onChange(of: available) { hovered = false }
+            .onDisappear { hovered = false }
+    }
+}
+
+private struct SplitActionStyle: ButtonStyle {
+    @State private var hovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(hovered ? MailColor.ink : MailColor.read)
+            .background {
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(MailColor.ink.opacity(configuration.isPressed ? 0.18 : hovered ? 0.09 : 0))
+                    .padding(1)
+            }
+            .onHover { hovered = $0 }
+    }
+}
+
 private struct SplitInboxLabelsKey: EnvironmentKey {
     static let defaultValue = [String: String]()
 }
 
 private extension EnvironmentValues {
+    var splitActionSlot: SplitActionSlot {
+        get { self[SplitActionSlot.self] }
+        set { self[SplitActionSlot.self] = newValue }
+    }
+
     var splitInboxLabels: [String: String] {
         get { self[SplitInboxLabelsKey.self] }
         set { self[SplitInboxLabelsKey.self] = newValue }
@@ -536,27 +616,59 @@ enum PreviewTypography {
     }
 }
 
+#if os(iOS)
+/// Keep avatars local. No remote image lookup when a sender enters the list.
+private struct SenderPortrait: View {
+    let name: String
+
+    var body: some View {
+        let first = name.first { $0.isLetter || $0.isNumber }
+        let tones = MailColor.portraitBackgrounds
+        let tone = name.utf8.prefix(64).reduce(0) { ($0 &* 31 &+ Int($1)) & 0xffff }
+        ZStack {
+            Circle().fill(tones[tone % tones.count])
+            if let first {
+                Text(verbatim: String(first.uppercased().prefix(1)))
+                    .font(.system(size: 16, weight: .medium))
+                    .lineLimit(1)
+            } else {
+                Image(systemName: "person").font(.system(size: 16))
+            }
+        }
+        .foregroundStyle(MailColor.read)
+        .frame(width: InboxRowInsets.portrait, height: InboxRowInsets.portrait)
+        .accessibilityHidden(true)
+    }
+}
+#endif
+
 struct ConversationLabel: View, Equatable {
     // Keep action closures on the current row. Only skip unchanged label
     // content when a sync page updates a different conversation.
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.row == rhs.row && lhs.account == rhs.account && lhs.previewLines == rhs.previewLines && lhs.due == rhs.due
+            && lhs.showAccount == rhs.showAccount && lhs.dateInHeading == rhs.dateInHeading
     }
 
     let row: MailRow
     let account: MailAccount?
     let previewLines: Int
     let due: Bool
+    let showAccount: Bool
+    let dateInHeading: Bool
     #if os(macOS)
     @Environment(\.splitInboxLabels) private var labels
     #endif
     @Environment(\.dynamicTypeSize) private var textSize
 
-    init(row: MailRow, account: MailAccount?, previewLines: Int, due: Bool = false) {
+    init(row: MailRow, account: MailAccount?, previewLines: Int, due: Bool = false, showAccount: Bool = true,
+         dateInHeading: Bool = false) {
         self.row = row
         self.account = account
         self.previewLines = previewLines
         self.due = due
+        self.showAccount = showAccount
+        self.dateInHeading = dateInHeading
     }
 
     private var large: Bool { textSize.isAccessibilitySize }
@@ -576,15 +688,15 @@ struct ConversationLabel: View, Equatable {
     }
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: InboxRowInsets.unreadSpacing) {
-            Circle().fill(row.unread ? MailColor.focus : .clear)
-                .frame(width: InboxRowInsets.unreadWidth, height: InboxRowInsets.unreadWidth)
-                .alignmentGuide(.firstTextBaseline) { d in d[.bottom] + 1.5 }
+        HStack(alignment: .top, spacing: InboxRowInsets.gap) {
             #if os(iOS)
+            if textSize < .xxLarge && previewLines > 0 {
+                SenderPortrait(name: row.listName)
+                    .padding(.top, 2)
+            }
             mobileSummary
             #else
-            identity
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
                     Text(row.listName).font(.body.weight(row.unread ? .semibold : .regular))
                         .lineLimit(large ? nil : 1).truncationMode(.tail)
@@ -592,7 +704,11 @@ struct ConversationLabel: View, Equatable {
                         Text("\(row.count)").monospacedDigit().font(.caption.weight(.medium)).foregroundStyle(MailColor.secondary)
                     }
                     Spacer(minLength: 3)
-                    if !large { indicators.fixedSize() }
+                    identity
+                    if !large {
+                        HStack(alignment: .firstTextBaseline, spacing: 5) { indicators }
+                            .modifier(SplitIndicators())
+                    }
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     if row.hasDraft == true {
@@ -630,9 +746,7 @@ struct ConversationLabel: View, Equatable {
         if row.unread { values.append("Unread") }
         if row.starred { values.append("Starred") }
         if row.hasAttachments { values.append("Has attachments") }
-        #if os(macOS)
         if let account { values.append(account.inboxAccessibilityName) }
-        #endif
         return values.joined(separator: ", ")
     }
 
@@ -678,7 +792,7 @@ struct ConversationLabel: View, Equatable {
 
     #if os(iOS)
     private var mobileSummary: some View {
-        VStack(alignment: .leading, spacing: large ? 4 : 1) {
+        VStack(alignment: .leading, spacing: large ? 5 : 3) {
             if large {
                 sender
                 if row.count > 1 || row.hasDraft == true {
@@ -707,15 +821,18 @@ struct ConversationLabel: View, Equatable {
                 if textSize < .xxLarge {
                     Spacer(minLength: 0)
                     marks
-                    draftMark
+                    if previewLines == 0 || row.preview.isEmpty || row.searchMatch?.hasContext == true { draftMark }
                 }
             }
             if let match = row.searchMatch, match.hasContext {
                 matchPreview(match, font: .footnote)
             } else if previewLines > 0, !row.preview.isEmpty {
-                Text(verbatim: PreviewTypography.groupedAmounts(row.preview))
-                    .font(.footnote).foregroundStyle(MailColor.secondary)
-                    .lineLimit(min(2, previewLines))
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    if textSize < .xxLarge { draftMark }
+                    Text(verbatim: PreviewTypography.groupedAmounts(row.preview))
+                        .font(.subheadline).foregroundStyle(MailColor.secondary)
+                        .lineLimit(min(2, previewLines))
+                }
             }
             if large {
                 ViewThatFits(in: .horizontal) {
@@ -758,20 +875,20 @@ struct ConversationLabel: View, Equatable {
         if row.hasDraft == true {
             Text("Draft")
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(MailColor.read)
+                .foregroundStyle(MailColor.accent)
                 .fixedSize()
                 .accessibilityLabel("Draft")
         }
     }
 
     @ViewBuilder private var accountName: some View {
-        if let account {
+        if showAccount, let account {
             Text(verbatim: account.shortName)
-                .font(.caption.weight(.semibold)).foregroundStyle(account.color)
+                .font(.caption).foregroundStyle(MailColor.secondary)
                 .lineLimit(large ? nil : 1).truncationMode(.middle)
                 .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: account.sample || textSize >= .xxLarge ? nil : 115, alignment: .leading)
-                .accessibilityLabel(Text(verbatim: account.shortName))
+                .frame(maxWidth: account.sample || textSize >= .xxLarge ? nil : 88, alignment: .leading)
+                .accessibilityHidden(true)
         }
     }
     #else
@@ -795,10 +912,11 @@ struct ConversationLabel: View, Equatable {
     }
 
     @ViewBuilder private var identity: some View {
-        if let account, let label = labels[account.id] {
+        if showAccount, let account, let label = labels[account.id] {
             Text(verbatim: label).font(.system(size: 11, weight: .medium))
-                .foregroundStyle(account.color)
-                .frame(minWidth: 14).fixedSize()
+                .foregroundStyle(MailColor.secondary)
+                .lineLimit(1).truncationMode(.middle).frame(maxWidth: 85, alignment: .trailing)
+                .fixedSize(horizontal: false, vertical: true)
                 .help(account.inboxAccessibilityName).accessibilityHidden(true)
         }
     }
@@ -832,7 +950,7 @@ struct ConversationLabel: View, Equatable {
     private func timestamp(_ date: Date) -> Text {
         #if os(macOS)
         let calendar = Calendar.autoupdatingCurrent
-        if row.followUp == nil && !calendar.isDateInToday(date) {
+        if !dateInHeading && row.followUp == nil && !calendar.isDateInToday(date) {
             if calendar.isDate(date, equalTo: .now, toGranularity: .year) {
                 return Text(date, format: .dateTime.month(.abbreviated).day())
             }

@@ -71,7 +71,7 @@ struct DraftList: View {
                     }
                     if model.moreDrafts {
                         Button("More drafts") { more() }
-                            .disabled(loadingMore).padding(16)
+                            .touchTarget().disabled(loadingMore).padding(16)
                     }
                 }
             }
@@ -113,7 +113,7 @@ struct DraftList: View {
         #endif
         return VStack(alignment: .leading, spacing: 4) {
             DraftLine(draft: draft, account: account, selected: selected,
-                      open: { open(draft) }, discard: {
+                      select: { selection.key = draft.key }, open: { open(draft) }, discard: {
                           selection.key = draft.key
                           deletion = (draft.key, draft.revision)
                       })
@@ -129,14 +129,18 @@ struct DraftList: View {
         }
         .padding(.leading, 18).padding(.trailing, 12)
         #if os(macOS)
-        .background(selected ? MailColor.inboxSelection : Color.clear)
-        .overlay(alignment: .leading) {
-            if selected { Rectangle().fill(MailColor.ink).frame(width: 2) }
+        .modifier(SplitInboxRowSurface(selected: selected))
+        .overlay {
+            RoundedRectangle(cornerRadius: 9)
+                .strokeBorder(selected && navigating ? MailColor.focus : .clear, lineWidth: 1)
+                .allowsHitTesting(false)
         }
-        #endif
+        .padding(.horizontal, 8).padding(.vertical, 2)
+        #else
         .overlay(alignment: .bottom) {
             Rectangle().fill(MailColor.line).frame(height: 0.5).padding(.leading, 18)
         }
+        #endif
     }
 
     private func open(_ draft: MailDraftRow) {
@@ -203,6 +207,7 @@ private struct ThreadDraftList: View {
     @State private var selection = DraftSelection()
     #if os(macOS)
     @FocusState private var navigating: Bool
+    @FocusState private var focusedDraft: MailDraftRow.Key?
     #endif
 
     var body: some View {
@@ -236,6 +241,9 @@ private struct ThreadDraftList: View {
             }
             .onChange(of: keys, initial: true) { old, keys in selection.refresh(from: old, to: keys) }
             #if os(macOS)
+            .onChange(of: focusedDraft) { _, key in
+                if let key { selection.key = key }
+            }
             .focusable()
             .focusEffectDisabled()
             .focused($navigating)
@@ -272,19 +280,29 @@ private struct ThreadDraftList: View {
         } label: {
             SavedReplyChoice(draft: draft, sharedSubject: sharedSubject)
         }
-        .buttonStyle(.plain)
+        #if os(macOS)
+        .buttonStyle(SplitInboxRowPress())
+        .focusEffectDisabled()
+        .focused($focusedDraft, equals: draft.key)
+        #else
+        .buttonStyle(RowPress())
+        #endif
         .disabled(model.working)
         .padding(.horizontal, 18)
         #if os(macOS)
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .background(selected ? MailColor.inboxSelection : Color.clear)
-        .overlay(alignment: .leading) {
-            if selected { Rectangle().fill(MailColor.ink).frame(width: 2) }
+        .modifier(SplitInboxRowSurface(selected: selected))
+        .overlay {
+            RoundedRectangle(cornerRadius: 9)
+                .strokeBorder((selected && navigating) || focusedDraft == draft.key ? MailColor.focus : .clear, lineWidth: 1)
+                .allowsHitTesting(false)
         }
-        #endif
+        .padding(.horizontal, 8).padding(.vertical, 2)
+        #else
         .overlay(alignment: .bottom) {
             Rectangle().fill(MailColor.line).frame(height: 0.5).padding(.leading, 18)
         }
+        #endif
     }
 
     private func more(after key: MailDraftRow.Key? = nil) {
@@ -453,9 +471,14 @@ private struct DraftLine: View {
     let draft: MailDraftRow
     let account: MailAccount?
     let selected: Bool
-    let open, discard: () -> Void
+    let select, open, discard: () -> Void
     #if os(macOS)
     @State private var hovering = false
+    @FocusState private var focusedAction: Action?
+
+    private enum Action: Hashable {
+        case open, discard
+    }
     #endif
     @Environment(\.dynamicTypeSize) private var typeSize
 
@@ -463,8 +486,9 @@ private struct DraftLine: View {
         let title = draft.subject.isEmpty ? "No subject" : draft.subject
         let recipient = draft.to.isEmpty ? (draft.copies ?? "No recipients") : draft.to
         let time = draft.editDate?.formatted(date: .abbreviated, time: .shortened)
+        let mailbox = account.map { $0.sample ? "\($0.shortName) · \($0.email)" : $0.email }
         let description = [draft.to.isEmpty ? recipient : "To \(recipient)", draft.to.isEmpty ? nil : draft.copies,
-                           account?.email, title, draft.hasAttachments ? "Has attachments" : nil,
+                           mailbox, title, draft.hasAttachments ? "Has attachments" : nil,
                            draft.preview, time.map { "Edited \($0)" }].compactMap { $0 }.joined(separator: ", ")
         let detail = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
             : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 6))
@@ -481,17 +505,16 @@ private struct DraftLine: View {
                         }
                         if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
                         if let date = draft.editDate {
-                            Text(date.formatted(date: Calendar.current.isDateInToday(date) ? .omitted : .abbreviated,
-                                                time: Calendar.current.isDateInToday(date) ? .shortened : .omitted))
+                            DraftEditTime(date: date)
                                 .font(.caption.monospacedDigit()).foregroundStyle(MailColor.secondary).layoutPriority(1)
                         }
-                    }.lineLimit(1)
+                    }
                     detail {
                         Text(verbatim: title).lineLimit(typeSize.isAccessibilitySize ? 3 : 1)
                         if draft.hasAttachments { Image(systemName: "paperclip").font(.caption).foregroundStyle(MailColor.secondary) }
                         if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
-                        if let account {
-                            Text(verbatim: account.shortName).font(.caption)
+                        if let mailbox {
+                            Text(verbatim: mailbox).font(.caption)
                                 .mailAddressLayout()
                                 .foregroundStyle(MailColor.secondary)
                                 .lineLimit(typeSize.isAccessibilitySize ? 3 : 1).truncationMode(.middle)
@@ -506,7 +529,19 @@ private struct DraftLine: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 12).contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            #if os(macOS)
+            .buttonStyle(SplitInboxRowPress())
+            .focusEffectDisabled()
+            .focused($focusedAction, equals: .open)
+            .overlay {
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(focusedAction == .open ? MailColor.focus : .clear, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+            #else
+            .buttonStyle(RowPress())
+            #endif
+            .touchTarget()
             .accessibilityLabel(Text(verbatim: description))
             .accessibilityAddTraits(selected ? .isSelected : [])
             #if os(macOS)
@@ -517,15 +552,25 @@ private struct DraftLine: View {
             }
             .buttonStyle(.plain).help("Discard draft").accessibilityLabel("Discard draft").accessibilityValue(Text(verbatim: description))
             #if os(macOS)
-            .opacity(selected || hovering ? 1 : 0)
-            .allowsHitTesting(selected || hovering)
-            .disabled(!selected && !hovering)
-            .accessibilityHidden(!selected && !hovering)
+            .focusEffectDisabled()
+            .focused($focusedAction, equals: .discard)
+            .overlay {
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(focusedAction == .discard ? MailColor.focus : .clear, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+            .opacity(selected || hovering || focusedAction != nil ? 1 : 0)
+            .allowsHitTesting(selected || hovering || focusedAction != nil)
+            .disabled(!selected && !hovering && focusedAction == nil)
+            .accessibilityHidden(!selected && !hovering && focusedAction == nil)
             #endif
         }
         #if os(macOS)
         .contentShape(Rectangle())
         .onHover { hovering = $0 }
+        .onChange(of: focusedAction) { _, action in
+            if action != nil { select() }
+        }
         #endif
     }
 }

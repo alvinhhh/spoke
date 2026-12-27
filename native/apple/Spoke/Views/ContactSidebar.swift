@@ -58,15 +58,13 @@ struct ContactSidebar: View {
                             } else {
                                 Text(verbatim: row.sender).font(.system(size: 16, weight: .semibold)).lineLimit(2)
                             }
-                            if !model.readerVisible && !files.isEmpty { attachments(files) }
-                            quickActions
                         case .files:
                             attachments(files)
                         case .actions:
                             actions(row, visit: visit)
                         }
                     }
-                    .padding(.horizontal, 18).padding(.vertical, 22)
+                    .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 20)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .id(row.id)
@@ -76,7 +74,7 @@ struct ContactSidebar: View {
         }
         .foregroundStyle(MailColor.ink)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(MailColor.paper)
+        .background(MailColor.sidebar.opacity(0.6))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Conversation sidebar")
         .task(id: lookup) {
@@ -125,7 +123,7 @@ struct ContactSidebar: View {
         }
         .font(.system(size: 14)).foregroundStyle(MailColor.muted).buttonStyle(QuietButton())
         .padding(.horizontal, 12).frame(height: DesktopColumns.bar)
-        .overlay(alignment: .bottom) { Rectangle().fill(MailColor.line).frame(height: 0.5) }
+
     }
 
     private var empty: some View {
@@ -154,41 +152,43 @@ struct ContactSidebar: View {
         let isNamed = !contact.name.isEmpty && contact.name != contact.email
         let monogram = (isNamed ? contact.name : contact.email).split(whereSeparator: \.isWhitespace)
             .prefix(2).compactMap(\.first).map(String.init).joined().uppercased()
-        return HStack(alignment: .top, spacing: 10) {
-            Text(verbatim: monogram).font(.system(size: 14, weight: .medium))
-                .frame(width: 36, height: 36).foregroundStyle(color)
-                .background(color.opacity(0.12), in: Circle())
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                if isNamed {
-                    Text(verbatim: contact.name).font(.system(size: 15, weight: .semibold))
-                        .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .top, spacing: 10) {
+                Text(verbatim: monogram).font(.system(size: 14, weight: .medium))
+                    .frame(width: 36, height: 36).foregroundStyle(color)
+                    .background(color.opacity(0.10), in: Circle())
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    if isNamed {
+                        Text(verbatim: contact.name).font(.system(size: 15, weight: .semibold))
+                            .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+                    }
+                    Button {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(contact.email, forType: .string)
+                        model.announce("Email address copied")
+                    } label: {
+                        Text(verbatim: contact.email).mailAddressLayout().lineLimit(2).truncationMode(.middle)
+                            .multilineTextAlignment(.leading)
+                            .font(.system(size: 12, weight: isNamed ? .regular : .medium))
+                            .foregroundStyle(isNamed ? MailColor.muted : MailColor.ink)
+                    }
+                    .buttonStyle(.plain).help("Copy " + contact.email)
+                    .accessibilityLabel("Copy email address, " + contact.email)
                 }
-                Button {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(contact.email, forType: .string)
-                    model.announce("Email address copied")
-                } label: {
-                    Text(verbatim: contact.email).mailAddressLayout().lineLimit(2).truncationMode(.middle)
-                        .multilineTextAlignment(.leading)
-                        .font(.system(size: 12.5, weight: isNamed ? .regular : .medium))
-                        .foregroundStyle(isNamed ? MailColor.muted : MailColor.ink)
-                }
-                .buttonStyle(.plain).help("Copy " + contact.email)
-                .accessibilityLabel("Copy email address, " + contact.email)
-                Button { model.writeTo(contact, for: visit.key) } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "square.and.pencil").font(.system(size: 12))
-                        Text(verbatim: "Write from " + account.shortName)
-                            .lineLimit(1).truncationMode(.middle)
-                    }.font(.system(size: 12, weight: .medium)).foregroundStyle(color)
-                        .padding(.vertical, 5).padding(.horizontal, 4).contentShape(Rectangle())
-                }
-                .buttonStyle(QuietButton()).help("Write from " + account.email).padding(.leading, -4)
-                .accessibilityLabel("Write to \(contact.email) from \(account.email)")
-                .accessibilityIdentifier("contact.compose").disabled(model.working)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            Button { model.writeTo(contact, for: visit.key) } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "square.and.pencil").font(.system(size: 12))
+                    Text("New message")
+                        .lineLimit(1).truncationMode(.middle)
+                }.font(.system(size: 12, weight: .medium)).foregroundStyle(MailColor.accent)
+                    .padding(.vertical, 7).padding(.horizontal, 4).contentShape(Rectangle())
+            }
+            .buttonStyle(QuietButton()).help("New message from " + account.email).padding(.leading, 42)
+            .accessibilityLabel("New message to \(contact.email) from \(account.email)")
+            .accessibilityIdentifier("contact.compose").disabled(model.working)
         }
     }
 
@@ -279,14 +279,6 @@ struct ContactSidebar: View {
             .menuStyle(.borderlessButton).fixedSize()
             Text(verbatim: row.reason).foregroundStyle(MailColor.secondary)
                 .font(.system(size: 12)).fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private var quickActions: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Divider().padding(.bottom, 6)
-            if !model.readerVisible { command(.reply) }
-            command(.summarize)
         }
     }
 

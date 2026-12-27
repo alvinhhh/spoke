@@ -1,23 +1,19 @@
 #if os(macOS)
 import SwiftUI
 
+// Return keyboard commands to the inbox when a click leaves the search field.
+@MainActor func endSearchEditing() {
+    guard let window = NSApp.keyWindow, window.firstResponder is NSText else { return }
+    window.makeFirstResponder(nil)
+}
+
 /// The parent supplies the background, the title bar strip and the trailing edge.
 struct MailboxSidebar: View {
     @Environment(\.inboxCounts) private var counts
     @Environment(Workspace.self) private var model
     var rail = false
 
-    // Rows stay useful for a few accounts. Beyond that a menu keeps Inbox near the top.
-    private static let visibleAccounts = 4
-    private static let groups: [[Place]] = [
-        [.mail(.inbox), .mail(.starred), .mail(.snoozed), .mail(.reminders)],
-        [.drafts, .outbox, .mail(.sent)],
-        [.mail(.archive), .mail(.all), .mail(.trash)]
-    ]
-
-    private enum Place: Hashable {
-        case mail(MailView), drafts, outbox
-    }
+    @State private var moreExpanded = false
 
     private var ready: Bool {
         model.connected && model.editor == nil && model.sheet == nil && model.failure == nil
@@ -25,15 +21,10 @@ struct MailboxSidebar: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            row(MailCommand.compose.spec.0, icon: MailCommand.compose.spec.1, hint: "C", help: "New message  C") {
-                MailCommand.compose.run(in: model)
-            }
-            .accessibilityIdentifier("sidebar.compose")
-            .background(MailColor.paper, in: RoundedRectangle(cornerRadius: 6))
-            .overlay {
-                RoundedRectangle(cornerRadius: 6).strokeBorder(MailColor.line, lineWidth: 1).allowsHitTesting(false)
-            }
-            .padding(.bottom, 12)
+            accounts
+                .padding(.bottom, 8)
+            compose
+                .padding(.bottom, 16)
 
             // Draw an edge above Settings only when mailboxes can scroll beneath it.
             ViewThatFits(in: .vertical) {
@@ -45,7 +36,7 @@ struct MailboxSidebar: View {
             }
             .frame(maxHeight: .infinity, alignment: .top)
 
-            row(MailCommand.settings.spec.0, icon: MailCommand.settings.spec.1, hint: "⌘,") {
+            row(MailCommand.settings.spec.0, icon: MailCommand.settings.spec.1, help: "Settings  ⌘,") {
                 MailCommand.settings.run(in: model)
             }
             .accessibilityIdentifier("sidebar.settings")
@@ -59,14 +50,51 @@ struct MailboxSidebar: View {
         .accessibilityLabel("Mailboxes")
     }
 
-    private var destinations: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            if model.accounts.count > 1 || model.selectedAccount != nil {
-                accounts
+    private var compose: some View {
+        Button {
+            MailCommand.compose.run(in: model)
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: "pencil").font(.system(size: 16, weight: .medium)).frame(width: 18)
+                if !rail {
+                    Text(MailCommand.compose.spec.0).font(.system(size: 13, weight: .semibold))
+                    Spacer(minLength: 0)
+                }
             }
-            ForEach(Self.groups, id: \.self) { group in
-                VStack(spacing: 0) {
-                    ForEach(group, id: \.self) { place($0) }
+            .padding(.horizontal, rail ? 0 : 9)
+            .frame(maxWidth: .infinity, minHeight: 36)
+            .foregroundStyle(MailColor.accentInk)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(SidebarButton(radius: 9, filled: true))
+        .background(MailColor.accent, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .help("New message  C")
+        .accessibilityLabel("Compose")
+        .accessibilityIdentifier("sidebar.compose")
+    }
+
+    private var destinations: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(spacing: 0) {
+                mailbox(.inbox)
+                mailbox(.starred)
+                mailbox(.snoozed)
+                mailbox(.reminders)
+            }
+            VStack(spacing: 0) {
+                row(MailCommand.drafts.spec.0, icon: MailCommand.drafts.spec.1, count: draftCount) {
+                    MailCommand.drafts.run(in: model)
+                }
+                .accessibilityIdentifier("sidebar.drafts")
+                mailbox(.sent)
+                row(moreExpanded ? "Less" : "More", icon: moreExpanded ? "chevron.up" : "chevron.down") {
+                    moreExpanded.toggle()
+                }
+                .accessibilityIdentifier("sidebar.more")
+                .accessibilityValue(moreExpanded ? "Expanded" : "Collapsed")
+                if moreExpanded || !model.outbox.isEmpty || model.sheet == .outbox { outbox }
+                ForEach([MailView.archive, .all, .trash]) { view in
+                    if moreExpanded || isCurrent(view) { mailbox(view) }
                 }
             }
             if !model.savedSearches.isEmpty {
@@ -78,93 +106,64 @@ struct MailboxSidebar: View {
 
     // MARK: Accounts
 
-    @ViewBuilder private var accounts: some View {
+    private var accounts: some View {
         let names = MailAccount.inboxLabels(model.accounts)
-        let marks = MailAccount.inboxMarks(model.accounts)
-        if model.accounts.count > Self.visibleAccounts {
-            let current = model.selectedAccount?.inboxAccessibilityName ?? "All accounts"
-            Menu {
-                AccountChoices(model: model)
-            } label: {
-                line(model.selectedAccount.map { names[$0.id] ?? $0.shortName } ?? "All accounts") {
-                    if let account = model.selectedAccount { mark(account, marks: marks, included: true) }
-                    else { symbol("square.stack") }
-                } trailing: {
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 9, weight: .semibold)).foregroundStyle(MailColor.secondary)
-                }
+        let current = model.selectedAccount?.inboxAccessibilityName ?? "All accounts"
+        let label = model.selectedAccount.map { names[$0.id] ?? $0.shortName } ?? "All accounts"
+        let lastShortcut = min(9, model.accounts.count)
+        return Menu {
+            accountChoice("All accounts", id: nil, digit: 0)
+            Divider()
+            ForEach(Array(model.accounts.enumerated()), id: \.element.id) { index, account in
+                accountChoice(account.inboxAccessibilityName, id: account.id, digit: index + 1)
             }
-            .menuStyle(.button).menuIndicator(.hidden).buttonStyle(SidebarButton())
-            .disabled(!model.canChooseAccount)
-            .help(Text(verbatim: "Switch account  ⌘0–9\n\(current)"))
-            .accessibilityLabel("Switch account")
-            .accessibilityValue(Text(verbatim: current))
-            .accessibilityIdentifier("sidebar.accounts")
-        } else {
-            VStack(spacing: 0) {
-                account("All accounts", spoken: "All accounts", id: nil, digit: 0) {
-                    symbol("square.stack", active: model.accountId == nil)
+        } label: {
+            line(label, active: true) {
+                if let account = model.selectedAccount, let mark = MailAccount.inboxMarks(model.accounts)[account.id] {
+                    Text(verbatim: mark).font(.system(size: 11, weight: .semibold).monospacedDigit())
+                        .foregroundStyle(account.color)
+                } else {
+                    symbol(model.selectedAccount == nil ? "square.stack" : "person.crop.circle")
                 }
-                ForEach(Array(model.accounts.enumerated()), id: \.element.id) { offset, item in
-                    account(names[item.id] ?? item.shortName, spoken: item.inboxAccessibilityName,
-                            id: item.id, digit: offset + 1) {
-                        mark(item, marks: marks, included: model.accountId == nil || model.accountId == item.id)
-                    }
-                }
+            } trailing: {
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .medium)).foregroundStyle(MailColor.muted)
             }
         }
+        .menuStyle(.button).menuIndicator(.hidden).buttonStyle(SidebarButton())
+        .disabled(!model.canChooseAccount)
+        .help(Text(verbatim: "Switch account  ⌘0–\(lastShortcut)\n\(current)"))
+        .accessibilityLabel("Switch account")
+        .accessibilityValue(Text(verbatim: current))
+        .accessibilityIdentifier("sidebar.accounts")
     }
 
-    // Selection uses the same weight as the active mailbox.
-    private func account<Mark: View>(_ name: String, spoken: String, id: String?, digit: Int,
-                                     @ViewBuilder mark: () -> Mark) -> some View {
-        let selected = model.accountId == id
-        return Button {
+    // The menu bar owns the keyboard shortcuts. Keep full addresses here even when labels are compact.
+    private func accountChoice(_ name: String, id: String?, digit: Int) -> some View {
+        Toggle(isOn: Binding(get: { model.accountId == id }, set: { chosen in
+            guard chosen else { return }
             endSearchEditing()
             model.chooseAccount(id)
-        } label: {
-            line(name, active: selected, mark: mark) { key("⌘\(digit)") }
+        })) {
+            Text(verbatim: name)
         }
-        .buttonStyle(SidebarButton(selected: rail && selected))
-        .disabled(!model.canChooseAccount)
-        .help(Text(verbatim: "\(spoken)  ⌘\(digit)"))
-        .accessibilityLabel(Text(verbatim: spoken))
-        .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier("sidebar.account.\(digit)")
-    }
-
-    /// Match the inbox initials, including its numeric fallback for shared initials.
-    @ViewBuilder private func mark(_ account: MailAccount, marks: [String: String], included: Bool) -> some View {
-        if let mark = marks[account.id] {
-            let color = account.color
-            Text(verbatim: mark).font(.system(size: 11, weight: .semibold).monospacedDigit())
-                .foregroundStyle(included ? color : MailColor.secondary)
-                .accessibilityHidden(true)
-        } else {
-            symbol("person.crop.circle", active: included)
-        }
     }
 
     // MARK: Mailboxes
 
-    @ViewBuilder private func place(_ place: Place) -> some View {
-        switch place {
-        case .mail(let view):
-            row(view.title, icon: view.icon, selected: isCurrent(view), count: counts?.label(in: view)) { open(view) }
-                .accessibilityIdentifier("sidebar." + view.rawValue)
-        case .drafts:
-            row(MailCommand.drafts.spec.0, icon: MailCommand.drafts.spec.1, count: draftCount) {
-                MailCommand.drafts.run(in: model)
-            }
-            .accessibilityIdentifier("sidebar.drafts")
-        case .outbox:
-            let blocked = model.outbox.contains { $0.state == "failed" || $0.state == "uncertain" }
-            row(MailCommand.outbox.spec.0, icon: MailCommand.outbox.spec.1,
-                count: model.outbox.isEmpty ? nil : String(model.outbox.count), attention: blocked) {
-                MailCommand.outbox.run(in: model)
-            }
-            .accessibilityIdentifier("sidebar.outbox")
+    private func mailbox(_ view: MailView) -> some View {
+        row(view.title, icon: view.icon, selected: isCurrent(view), count: counts?.label(in: view)) { open(view) }
+            .accessibilityIdentifier("sidebar." + view.rawValue)
+    }
+
+    private var outbox: some View {
+        let blocked = model.outbox.contains { $0.state == "failed" || $0.state == "uncertain" }
+        return row(MailCommand.outbox.spec.0, icon: MailCommand.outbox.spec.1,
+                   count: model.outbox.isEmpty ? nil : String(model.outbox.count), attention: blocked) {
+            MailCommand.outbox.run(in: model)
         }
+        .accessibilityIdentifier("sidebar.outbox")
     }
 
     // The overview holds the first 100 drafts, so a longer list has no exact total.
@@ -252,19 +251,12 @@ struct MailboxSidebar: View {
         filter.split(whereSeparator: \.isWhitespace).contains { $0.lowercased().hasPrefix("label:") }
     }
 
-    // A click here leaves the search field focused, and J and K would keep typing into it.
-    private func endSearchEditing() {
-        guard let window = NSApp.keyWindow, window.firstResponder is NSText else { return }
-        window.makeFirstResponder(nil)
-    }
-
     // MARK: Rows
 
-    private func row(_ title: String, icon: String, selected: Bool = false, hint: String? = nil,
+    private func row(_ title: String, icon: String, selected: Bool = false,
                      count: String? = nil, attention: Bool = false, help: String? = nil,
                      action: @escaping () -> Void) -> some View {
         let value = (count ?? "") + (attention ? ", needs attention" : "")
-        let detail = hint ?? value
         return Button(action: action) {
             line(title, active: selected) {
                 symbol(icon, active: selected)
@@ -274,7 +266,6 @@ struct MailboxSidebar: View {
                         }
                     }
             } trailing: {
-                if let hint { key(hint) }
                 if let count {
                     HStack(spacing: 4) {
                         if attention { Image(systemName: "exclamationmark.circle") }
@@ -286,7 +277,7 @@ struct MailboxSidebar: View {
             }
         }
         .buttonStyle(SidebarButton(selected: selected))
-        .help(Text(verbatim: help ?? (detail.isEmpty ? title : "\(title)  \(detail)")))
+        .help(Text(verbatim: help ?? (value.isEmpty ? title : "\(title)  \(value)")))
         .accessibilityLabel(Text(verbatim: title))
         .accessibilityValue(Text(verbatim: value))
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -295,7 +286,7 @@ struct MailboxSidebar: View {
     private func line<Mark: View, Trailing: View>(_ title: String, active: Bool = false,
                                                   @ViewBuilder mark: () -> Mark,
                                                   @ViewBuilder trailing: () -> Trailing) -> some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 9) {
             mark().frame(width: 18)
             if !rail {
                 Text(verbatim: title).font(.system(size: 13, weight: active ? .medium : .regular))
@@ -305,46 +296,72 @@ struct MailboxSidebar: View {
                 trailing()
             }
         }
-        .padding(.leading, rail ? 0 : 6).padding(.trailing, rail ? 0 : 8)
-        .frame(maxWidth: .infinity, minHeight: 28, maxHeight: 28)
+        .padding(.leading, rail ? 0 : 9).padding(.trailing, rail ? 0 : 10)
+        .frame(maxWidth: .infinity, minHeight: 33, maxHeight: 33)
     }
 
     private func symbol(_ name: String, active: Bool = false) -> some View {
         Image(systemName: name).font(.system(size: 13))
-            .foregroundStyle(active ? MailColor.ink : MailColor.secondary)
-    }
-
-    private func key(_ text: String) -> some View {
-        Text(verbatim: text).font(.system(size: 11, design: .monospaced))
-            .foregroundStyle(MailColor.secondary).accessibilityHidden(true)
+            .foregroundStyle(active ? MailColor.ink : MailColor.muted)
     }
 }
 
 private struct SidebarButton: ButtonStyle {
     var selected = false
+    var radius: CGFloat = 7
+    var filled = false
 
     func makeBody(configuration: Configuration) -> some View {
-        Face(label: configuration.label, pressed: configuration.isPressed, selected: selected)
+        Face(label: configuration.label, pressed: configuration.isPressed,
+             selected: selected, radius: radius, filled: filled)
     }
 
     private struct Face: View {
         let label: ButtonStyleConfiguration.Label
         let pressed, selected: Bool
+        let radius: CGFloat
+        let filled: Bool
         @Environment(\.isEnabled) private var enabled
         @Environment(\.colorSchemeContrast) private var contrast
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
         @State private var hovered = false
 
-        // Tint whatever background the window supplies, in either appearance.
+        private var hovering: Bool { enabled && hovered }
+        private var pressing: Bool { enabled && pressed }
+
+        // Keep the current mailbox stronger than a neighboring row's hover.
         private var shade: Double {
-            let base = selected ? 0.08 : hovered && enabled ? 0.045 : 0
-            return (base + (pressed ? 0.04 : 0)) * (contrast == .increased ? 1.75 : 1)
+            let base = selected ? 0.065 : hovering ? 0.025 : 0
+            let feedback = pressing ? 0.06 : selected && hovering ? 0.015 : 0
+            return (base + feedback) * (contrast == .increased ? 1.75 : 1)
+        }
+
+        private var fill: Color {
+            if filled {
+                if pressing { return .black.opacity(contrast == .increased ? 0.24 : 0.16) }
+                if hovering { return .white.opacity(contrast == .increased ? 0.18 : 0.09) }
+                return .clear
+            }
+            return .primary.opacity(shade)
+        }
+
+        private var border: Color {
+            guard contrast == .increased else { return .clear }
+            if filled { return .white.opacity(pressing ? 0.8 : hovering ? 0.65 : 0.45) }
+            return .primary.opacity(selected ? 0.5 : pressing ? 0.4 : hovering ? 0.25 : 0)
         }
 
         var body: some View {
-            let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
-            label.background(Color.primary.opacity(shade), in: shape)
+            let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+            label.background(fill, in: shape)
+                .overlay {
+                    shape.strokeBorder(border, lineWidth: selected ? 1.5 : 1)
+                        .allowsHitTesting(false)
+                }
                 .contentShape(shape)
-                .onHover { hovered = $0 }
+                .onHover { hovered = $0 && enabled }
+                .animation(reduceMotion || !enabled ? nil : .easeOut(duration: 0.12), value: hovering)
+                .animation(reduceMotion || !enabled ? nil : .easeOut(duration: 0.08), value: pressing)
         }
     }
 }

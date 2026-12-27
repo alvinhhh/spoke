@@ -63,6 +63,14 @@ cargo build -p spoke-bridge --locked
 
 On Mac, run `scripts/test-swift.sh debug` against the debug library. Build the Mac release library before `scripts/build-apple.sh test Debug`. On a .NET 11 host, run the [managed binding checks](../native/windows/README.md). The Android instrumentation tests need a matching emulator or test device. To check recovery after a process exits, run `cargo test --locked -p spoke-store --test recovery` with synthetic mail.
 
+For a fast focused Mac run, replace `TestClass/testMethod` with the test to run:
+
+```sh
+scripts/build-apple.sh test Debug TestClass/testMethod
+```
+
+Use just `TestClass` to run a class, or pass multiple selectors separated by spaces. The script adds the `SpokeTests/` prefix. If simultaneous source edits and compilation leave stale Swift objects or layout failures, stop builds using the same DerivedData directory, remove only `target/apple-Debug` from the repository root, then rerun the test. This is the default Mac Debug DerivedData path; refresh it only when needed.
+
 For iPhone tests, first run `scripts/build-rust.sh simulator`. Choose an installed iPhone in Xcode’s Devices and Simulators window and copy its identifier. Run `SPOKE_SIMULATOR_ID=<identifier> scripts/build-apple.sh test-simulator Debug` with that identifier. These tests use a separate host app, temporary mailboxes and synthetic credentials. They exercise native commands and database recovery without signing in.
 
 The [CI jobs](../.github/workflows/ci.yml) check the Rust workspace and build the four native clients without real accounts. The [performance guide](benchmark.md) covers engine timing and separate native frame measurements on 50,000 messages.

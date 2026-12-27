@@ -169,12 +169,16 @@ struct MailSheet: View {
     }
 
     private var move: some View {
-        SheetFrame("Move or label", done: close) {
+        let count = model.filingKeys.count
+        return SheetFrame("Move or label", done: close) {
             Form {
-                Section("Move to") {
-                    Button("Inbox") { model.perform(.restore, label: "Moved to Inbox"); close() }
-                    Button("Archive") { model.perform(.archive, label: "Archived"); close() }
-                    Button("Trash") { model.perform(.trash, label: "Moved to Trash"); close() }
+                if count == 0 {
+                    Text("The selection changed. Close this window and select the conversation again.")
+                }
+                Section(count > 1 ? "Move \(count) conversations to" : "Move to") {
+                    Button("Inbox") { model.file(.restore, label: "Moved to Inbox"); close() }
+                    Button("Archive") { model.file(.archive, label: "Archived"); close() }
+                    Button("Trash") { model.file(.trash, label: "Moved to Trash"); close() }
                 }
                 Section {
                     TextField("Label", text: $label)
@@ -182,10 +186,11 @@ struct MailSheet: View {
                     Button("Remove label") { changeLabel(false) }.disabled(label.trimmingCharacters(in: .whitespaces).isEmpty)
                 } footer: { Text("Use an existing provider label or category.") }
             }.formStyle(.grouped)
+                .disabled(model.working || count == 0)
         }
     }
     private func changeLabel(_ add: Bool) {
-        model.perform(.init(kind: "label", value: add, label: label.trimmingCharacters(in: .whitespaces)), label: add ? "Label added" : "Label removed")
+        model.file(.init(kind: "label", value: add, label: label.trimmingCharacters(in: .whitespaces)), label: add ? "Label added" : "Label removed")
         close()
     }
 }

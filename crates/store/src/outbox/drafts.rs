@@ -183,10 +183,13 @@ fn renew(db: &Connection, id: &str) -> Result<()> {
         return Err(Error::Conflict);
     }
     // Uploading a replacement does not tell us whether someone sent the
-    // original elsewhere. Keep that decision separate from the upload.
+    // original elsewhere. A definitively refused first upload has no
+    // attempt left to review, even if a send spotted its absence first.
     db.execute(
         "INSERT INTO copy_reviews(draft,candidate,sent,acknowledged)
-         SELECT draft,internet_id,0,0 FROM draft_copies WHERE draft=?1 AND rejected=?2
+         SELECT s.draft,s.internet_id,0,0 FROM draft_copies s
+         JOIN attempts a ON a.internet_id=s.internet_id
+         WHERE s.draft=?1 AND s.rejected=?2
          ON CONFLICT(draft,candidate) DO NOTHING",
         params![id, MISSING],
     )?;
@@ -399,11 +402,11 @@ pub(super) fn missing_copies(
 /// A replacement can be synced while an earlier copy is still missing.
 /// Acknowledging an uncertain delivery only lets the person resume editing.
 /// Each new send must confirm the saved revision until the copy turns up.
-/// Related drafts use delivery reconciliation instead.
+/// A recovered draft owns the review if its source check held the send.
 pub(super) fn needs_missing_review(db: &Connection, id: &str) -> Result<bool> {
     Ok(missing(db, id)? || db.query_row(
         "SELECT EXISTS(SELECT 1 FROM copy_reviews v JOIN attempts a ON a.internet_id=v.candidate
-         WHERE v.draft=?1 AND a.draft=?1 AND v.sent=0 AND a.sent_at IS NULL)",
+         WHERE v.draft=?1 AND v.sent=0 AND a.sent_at IS NULL)",
         [id],
         |r| r.get(0),
     )?)

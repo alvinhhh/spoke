@@ -137,6 +137,37 @@ fn stale_delivery_cannot_cover_a_new_date_or_another_draft() -> Result<()> {
 }
 
 #[test]
+fn a_rescheduled_alert_missed_offline_retries_until_accepted() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open_store(&dir)?;
+    let (old_id, old_revision, _) = edit_during_post(store.mailbox_mut("work")?, Some(500))?;
+    // Quit before the next poll can clear the original alert.
+    drop(store);
+
+    let store = Store::open(dir.path(), &[17; 32])?;
+    let missed = store.mailbox("work")?.reminder_alert(600)?;
+    assert!(missed.notify);
+    let (id, revision) = (missed.id.unwrap(), missed.revision.unwrap());
+    assert_ne!(id, old_id);
+    // Denied notification permission leaves the alert unacknowledged.
+    drop(store);
+
+    let store = Store::open(dir.path(), &[17; 32])?;
+    let m = store.mailbox("work")?;
+    assert_eq!(
+        m.acknowledge_reminder_alert(&old_id, &old_revision, 601),
+        Err(Error::Conflict)
+    );
+    let retry = m.reminder_alert(602)?;
+    assert!(retry.notify);
+    assert_eq!(retry.id.as_ref(), Some(&id));
+    assert_eq!(retry.revision.as_ref(), Some(&revision));
+    m.acknowledge_reminder_alert(&id, &revision, 603)?;
+    assert!(!m.reminder_alert(604)?.notify);
+    Ok(())
+}
+
+#[test]
 fn pending_posts_require_both_tokens_in_the_same_enabled_mailbox() -> Result<()> {
     let dir = tempfile::tempdir().unwrap();
     let mut store = open_store(&dir)?;

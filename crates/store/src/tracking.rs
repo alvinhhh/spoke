@@ -139,9 +139,14 @@ pub(crate) fn undo_delivery(
 pub(crate) fn capture(db: &Connection, draft: &str, internet_id: &str) -> Result<()> {
     let selected = resolve(db, draft)?;
     let origin = selected.origin.filter(|_| selected.pixel);
+    // Requeueing the same content reuses its Message-ID. Never restore a
+    // cleared image origin or switch services on that delivery. The receipt
+    // request can still change independently in the editor.
     db.execute(
         "INSERT INTO delivery_choices(internet_id,origin,receipt) VALUES (?1,?2,?3)
-         ON CONFLICT(internet_id) DO UPDATE SET origin=excluded.origin,receipt=excluded.receipt",
+         ON CONFLICT(internet_id) DO UPDATE SET
+             origin=CASE WHEN delivery_choices.origin=excluded.origin THEN excluded.origin END,
+             receipt=excluded.receipt",
         params![internet_id, origin, selected.receipt],
     )?;
     Ok(())
@@ -416,4 +421,78 @@ impl Mailbox {
             .db
             .query_row(&format!("{EVENTS} WHERE e.event=?1"), [event_id], event)?)
     }
+}
+
+#[test]
+fn uncertain_retry_keeps_the_image_expired_and_uses_the_edited_receipt() -> Result<()> {
+    use spoke_model::{Draft, Provider};
+
+    let mut m = Mailbox {
+        db: Connection::open_in_memory()?,
+        checkpoints: None,
+        generation: "owner".into(),
+        account: Account {
+            id: "work".into(),
+            provider: Provider::Gmail,
+            email: "author@example.org".into(),
+            name: "Author".into(),
+            aliases: vec![],
+            signature: String::new(),
+            sample: false,
+        },
+    };
+    crate::apply_schema(&m.db)?;
+    crate::outbox::migrate_and_recover(&m.db, &m.account)?;
+    let service = "https://images.example.org";
+    let mut selected = Settings {
+        origin: Some(service.into()),
+        pixel: true,
+        receipt: false,
+    };
+    m.configure_tracking(&selected)?;
+    let mut draft = Draft {
+        id: "letter".into(),
+        account_id: m.account.id.clone(),
+        to: "recipient@example.org".into(),
+        body: "Original".into(),
+        revision: 1,
+        ..Draft::default()
+    };
+    m.origin(&draft, &m.account.email, None, 100)?;
+    m.queue(&draft, 100)?;
+    let first = m.claim(110)?.unwrap();
+    let (grant, _) = m.reserve_image(&first, service, &"a".repeat(43), 110)?;
+    m.image_update(&grant, 111, Update::Registered)?;
+    m.settle_delivery(&first, SendOutcome::Unknown, true)?;
+    let expiry = grant.event.expires_at;
+    m.prune_images(expiry)?;
+    m.abandon(&draft.id, &first.internet_id, true)?;
+
+    // An intervening edit followed by Undo returns to the same Message-ID.
+    draft.revision += 1;
+    draft.body = "Edited".into();
+    m.save(&draft, expiry + 1)?;
+    selected.receipt = true;
+    m.choose_tracking(&draft.id, &selected)?;
+    draft.revision += 1;
+    draft.body = "Original".into();
+    m.queue(&draft, expiry + 2)?;
+    let queued = m.tracking_settings(Some(&draft.id))?;
+    assert!(!queued.pixel && queued.receipt);
+    let retry = m.claim(expiry + 12)?.unwrap();
+    assert_eq!(retry.internet_id, first.internet_id);
+    let options = m.delivery_settings(&retry, expiry + 12)?;
+    assert!(!options.pixel && options.receipt);
+
+    // New content can still use the draft's selection.
+    m.settle(&retry, SendOutcome::Failed)?;
+    m.cancel(&draft.id)?;
+    draft.revision += 1;
+    draft.body = "Replacement".into();
+    m.queue(&draft, expiry + 13)?;
+    let next = m.claim(expiry + 23)?.unwrap();
+    assert_ne!(next.internet_id, first.internet_id);
+    let options = m.delivery_settings(&next, expiry + 23)?;
+    assert!(options.pixel && options.receipt);
+    Ok(())
 }

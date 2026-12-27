@@ -2521,6 +2521,77 @@ mod another_client {
     }
 
     #[test]
+    fn replacement_after_a_refused_upload_can_be_saved_again() {
+        for provider in BOTH {
+            for retry in [false, true] {
+                for keep in [false, true] {
+                    let mut m = mailbox();
+                    m.account.provider = provider;
+                    let d = first();
+                    compose(&m, &d);
+                    let pending = m.claim_draft(110).unwrap().unwrap();
+                    m.queue(&d, 120).unwrap();
+                    let send = m.claim(130).unwrap().unwrap();
+                    assert!(send.copy.is_some());
+                    m.settle(&send, SendOutcome::Missing).unwrap();
+                    let outcome = if retry {
+                        DraftOutcome::Retry { at: 200 }
+                    } else {
+                        DraftOutcome::Rejected
+                    };
+                    m.settle_draft(&pending, outcome, 131).unwrap();
+                    m.abandon(&d.id, &send.internet_id, true).unwrap();
+                    reopen(&m);
+                    if keep {
+                        assert_eq!(m.keep_local(&d.id).unwrap(), d);
+                    } else {
+                        m.retry_draft(&d.id).unwrap();
+                    }
+                    let upload = m.claim_draft(140).unwrap().unwrap();
+                    assert_ne!(upload.delivery.internet_id, pending.delivery.internet_id);
+                    assert_eq!(upload.delivery.draft, d);
+                    m.settle_draft(&upload, DraftOutcome::Saved(&reference(provider, 2)), 141)
+                        .unwrap();
+                    assert!(troubles(&m).is_empty());
+                    // The first upload definitively wrote no copy.
+                    m.queue(&d, 142).unwrap();
+                    let next = m.claim(152).unwrap().unwrap();
+                    assert!(next.missing_copies.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replacement_after_a_source_hold_needs_its_own_send_approval() {
+        for provider in BOTH {
+            let (mut m, d, mid) = synced(provider);
+            suspect(&mut m, &mid, 2);
+            let check = m.claim_draft(125).unwrap().unwrap();
+            m.settle_draft(&check, DraftOutcome::Missing, 126).unwrap();
+            let copy = m.recover_draft(d, ME, 127).unwrap();
+            m.queue(&copy, 130).unwrap();
+            let send = m.claim(140).unwrap().unwrap();
+            assert!(
+                send.missing_copies
+                    .iter()
+                    .any(|c| c.check_source && c.internet_id == mid)
+            );
+            m.hold_missing_source(&send, &mid, 141).unwrap();
+            m.abandon(&copy.id, &send.internet_id, true).unwrap();
+            let changed = edited(&copy, "two");
+            m.save(&changed, 150).unwrap();
+            reopen(&m);
+            assert_eq!(
+                m.queue_if_current(&copy, 159, Some(copy.revision), true),
+                Err(Error::Conflict)
+            );
+            queue_after_missing_review(&mut m, &changed, 160);
+            assert_eq!(m.claim(170).unwrap().unwrap().draft, changed);
+        }
+    }
+
+    #[test]
     fn taking_back_a_timed_out_send_does_not_approve_a_new_version() {
         for provider in BOTH {
             let (mut m, d, mid) = synced(provider);
@@ -2528,6 +2599,11 @@ mod another_client {
             let check = m.claim_draft(125).unwrap().unwrap();
             m.settle_draft(&check, DraftOutcome::Missing, 126).unwrap();
             m.retry_draft(&d.id).unwrap();
+            let upload = m.claim_draft(127).unwrap().unwrap();
+            let replacement = r#"{"id":"replacement","revision":"1"}"#;
+            m.settle_draft(&upload, DraftOutcome::Saved(replacement), 128)
+                .unwrap();
+            assert!(troubles(&m).is_empty());
             queue_after_missing_review(&mut m, &d, 140);
             let send = m.claim(150).unwrap().unwrap();
             m.settle(&send, SendOutcome::Unknown).unwrap();

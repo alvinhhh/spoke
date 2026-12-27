@@ -35,3 +35,12 @@ BEGIN
     INSERT INTO follow_up_versions(draft,version) VALUES(new.draft,lower(hex(randomblob(16))))
     ON CONFLICT(draft) DO UPDATE SET version=excluded.version;
 END;
+
+-- Late Sent evidence can put a provisionally answered item back on the list.
+-- Reject edits from before it disappeared, but keep any live undo receipt.
+CREATE TRIGGER IF NOT EXISTS reopen_follow_up AFTER UPDATE OF state ON reminders
+WHEN old.state='answered' AND new.state='active' AND old.parent=new.parent AND old.due=new.due
+BEGIN
+    INSERT INTO follow_up_versions(draft,version) VALUES(new.draft,lower(hex(randomblob(16))))
+    ON CONFLICT(draft) DO UPDATE SET version=excluded.version;
+END;

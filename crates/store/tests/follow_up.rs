@@ -1,5 +1,5 @@
-use spoke_model::{Account, Draft, Message, Page};
-use spoke_store::{Mailbox, Result, SendOutcome, Store, View};
+use spoke_model::{Account, Draft, Message, Mutation, Page};
+use spoke_store::{Error, Mailbox, Result, SendOutcome, Store, View};
 use tempfile::TempDir;
 
 const KEY: [u8; 32] = [17; 32];
@@ -230,5 +230,120 @@ fn undo_done_does_not_repeat_a_delivered_alert() -> Result<()> {
     m.undo_follow_up(&receipt, 212)?;
     let restored = m.reminder_alert(212)?;
     assert!(restored.id.is_some() && !restored.notify);
+    Ok(())
+}
+
+#[test]
+fn hidden_conversation_reply_replay_after_restart_cancels_only_its_accounts_follow_up() -> Result<()>
+{
+    for archived in [false, true] {
+        let (dir, mut store) = setup()?;
+        let mut other = store.mailbox("work")?.account.clone();
+        other.id = "other".into();
+        other.email = "other@paper.example".into();
+        store.register(other)?;
+
+        // Both accounts use the same provider thread, message and draft IDs.
+        let sent = send(store.mailbox_mut("work")?)?;
+        let other_sent = send(store.mailbox_mut("other")?)?;
+        assert_ne!(sent.internet_id, other_sent.internet_id);
+        for account in ["work", "other"] {
+            let m = store.mailbox_mut(account)?;
+            m.set_reminder_alerts(true)?;
+            if archived {
+                m.mutate(&["quote".into()], &Mutation::Archive, "archive")?;
+            } else {
+                m.snooze(&["quote".into()], 1000, "snooze")?;
+            }
+            assert!(
+                m.list(View::Inbox, "", 205, 10, Default::default())?
+                    .is_empty()
+            );
+            revision(m, 205, 200)?;
+        }
+        let pending = store.mailbox("work")?.reminder_alert(205)?;
+        assert!(pending.notify);
+        let delivered = store.mailbox("other")?.reminder_alert(205)?;
+        assert!(delivered.notify);
+        store.mailbox("other")?.acknowledge_reminder_alert(
+            delivered.id.as_deref().unwrap(),
+            delivered.revision.as_deref().unwrap(),
+            205,
+        )?;
+        let reply = Message {
+            in_reply_to: sent.internet_id.clone(),
+            folder: "archive".into(),
+            ..incoming(store.mailbox("work")?, "answer", 211)
+        };
+        drop(store);
+
+        let mut store = Store::open(dir.path(), &KEY)?;
+        // A mirrored conversation in the other mailbox has the same recipient
+        // and IDs, but this reply explicitly answers only the work send.
+        receive(
+            store.mailbox_mut("other")?,
+            Message {
+                account_id: "other".into(),
+                ..reply.clone()
+            },
+        )?;
+        let mut page = Page {
+            messages: vec![sent, reply],
+            ..Page::default()
+        };
+        store
+            .mailbox_mut("work")?
+            .apply(&page, Some(("cursor", "reply-page-complete")))?;
+        assert_eq!(store.mailbox("work")?.reminders()?[0].state, "answered");
+        hidden(store.mailbox("work")?, 215)?;
+        assert_eq!(
+            store.mailbox("work")?.acknowledge_reminder_alert(
+                pending.id.as_deref().unwrap(),
+                pending.revision.as_deref().unwrap(),
+                215,
+            ),
+            Err(Error::Conflict),
+        );
+
+        // Restart, then replay the page in the opposite order twice.
+        drop(store);
+        let mut store = Store::open(dir.path(), &KEY)?;
+        assert_eq!(
+            store.mailbox("work")?.get::<String>("cursor")?.as_deref(),
+            Some("reply-page-complete"),
+        );
+        assert_eq!(store.mailbox("work")?.reminders()?[0].state, "answered");
+        hidden(store.mailbox("work")?, 220)?;
+        assert!(store.mailbox("work")?.reminder_alert(220)?.id.is_none());
+        page.messages.reverse();
+        for _ in 0..2 {
+            store
+                .mailbox_mut("work")?
+                .apply(&page, Some(("cursor", "reply-page-complete")))?;
+            let work = store.mailbox("work")?;
+            let reminders = work.reminders()?;
+            assert_eq!(reminders.len(), 1);
+            assert_eq!(reminders[0].state, "answered");
+            hidden(work, 220)?;
+            let alert = work.reminder_alert(220)?;
+            assert!(alert.enabled && alert.id.is_none() && !alert.notify);
+
+            let other = store.mailbox("other")?;
+            let reminders = other.reminders()?;
+            assert_eq!(reminders.len(), 1);
+            assert_eq!(reminders[0].state, "active");
+            revision(other, 220, 200)?;
+            assert_eq!(
+                other
+                    .list(View::Reminders, "", 220, 10, Default::default())?
+                    .len(),
+                1
+            );
+            let alert = other.reminder_alert(220)?;
+            assert_eq!(alert.id, delivered.id);
+            assert_eq!(alert.revision, delivered.revision);
+            assert!(!alert.notify);
+        }
+    }
     Ok(())
 }

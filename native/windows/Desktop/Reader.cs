@@ -260,16 +260,12 @@ internal sealed partial class Workspace
             return false;
         }
         var source = threads.Start();
-        Task<Message[]>? opening = null;
+        Task<ReaderMessages>? opening = null;
         try
         {
             // The selection count is a summary, never an open copy of the first row.
             int selected = list.SelectedItems.Count;
             if (panes && selected > 1) entry = null;
-            // Start the local read before dismantling the old XAML tree.
-            if (entry is { Thread: ThreadKey requested, Source: not (DraftRow or Outgoing) })
-                opening = Messages(requested, source.Token);
-
             // A refresh keeps what is unfolded. Coming back from the list is a new visit and starts at the newest message, or at
             // the older one that a search found.
             // A new match within the same conversation only moves the highlight.
@@ -277,6 +273,14 @@ internal sealed partial class Workspace
             bool same = entry != null && shown != null && entry.Key == shown.Key && (panes || detail) &&
                 (entry.Thread == null || reader.Children.FirstOrDefault() is StackPanel { Tag: ReaderHeading heading } &&
                     heading.Thread == entry.Thread);
+            // Snapshot only message records before starting the worker. No XAML crosses threads.
+            // A full panel with the same details will keep its body and selection on application.
+            if (entry is { Thread: ThreadKey requested, Source: not (DraftRow or Outgoing) })
+            {
+                Message[] reusable = same ? [.. reader.Children.OfType<Letter>().Where(l => l.Fold == null).Select(l => l.Message)] : [];
+                // Start the local read before dismantling the old XAML tree.
+                opening = Messages(requested, reusable, source.Token);
+            }
             if (same) followUpReads.Cancel();
             else ClearReader();
             shown = entry;
@@ -292,15 +296,19 @@ internal sealed partial class Workspace
             else if (entry.Thread is ThreadKey key && opening is { } fetching)
             {
                 opening = null;
-                var messages = await fetching;
+                var loaded = await fetching;
                 if (!threads.Active(source) || composer != null) return false;
+                var messages = loaded.Items;
+#if SPOKE_BENCHMARK
+                BenchmarkCall.ApplyingReader(messages);
+#endif
                 // The result page can finish before the conversation does.
                 if (shown != null && shown.Key == entry.Key && shown.Thread == key) entry = shown;
                 shown = entry with { Unread = messages.Any(m => m.Unread), Starred = messages.Any(m => m.Starred) };
                 // Even when search opens an earlier match, replies go to the latest non-draft.
-                int newest = Newest(messages);
+                int newest = loaded.Newest;
                 replyAllThread = newest >= 0 && messages[newest].To.Length + messages[newest].Cc.Length > 1 ? key : null;
-                ShowThread(messages, newest, Note(entry));
+                ShowThread(messages, newest, Note(entry), prepared: loaded);
                 if (messages.Length > 0) QueueReaderFollowUps(key);
                 else readerFollowUps = null;
                 if (panes || detail) UpdateCommands();
@@ -333,11 +341,18 @@ internal sealed partial class Workspace
         }
     }
 
-    private async Task<Message[]> Messages(ThreadKey key, CancellationToken ct = default)
+    private async Task<ReaderMessages> Messages(ThreadKey key, Message[] reusable, CancellationToken ct = default)
     {
-        try { return await mail.Thread(key, ct).ConfigureAwait(false); }
+        try
+        {
+            ReaderMessages? loaded = null;
+            await mail.Thread(key, ct, messages => loaded = ReaderMessages.Prepare(messages,
+                message => reusable.Any(previous => previous.AccountId == message.AccountId && previous.Id == message.Id &&
+                    SameDetails(previous, message)), ct)).ConfigureAwait(false);
+            return loaded ?? throw new InvalidOperationException("The thread read did not prepare its result.");
+        }
         // The engine answers this way for a conversation it no longer has.
-        catch (MailException e) when (e.Code == "unavailable") { return []; }
+        catch (MailException e) when (e.Code == "unavailable") { return new([], -1, []); }
     }
 
     private string Note(Entry entry) => entry.Source switch
@@ -556,11 +571,10 @@ internal sealed partial class Workspace
     private const int LeastFolded = 3;
 
     // The newest mail. Only a draft counts for less, wherever its date puts it.
-    private static int Newest(Message[] messages) =>
-        Array.FindLastIndex(messages, m => m.Folder != "drafts") is int at and >= 0 ? at : messages.Length - 1;
+    private static int Newest(Message[] messages) => ReaderMessages.NewestIndex(messages);
 
     // Shown again after a sync, this changes only what differs. What was in full view stays in full view, so new mail folds nothing away.
-    private void ShowThread(Message[] messages, int newest, string note = "", bool below = false)
+    private void ShowThread(Message[] messages, int newest, string note = "", bool below = false, ReaderMessages? prepared = null)
     {
         bool fresh = reader.Children.Count == 0;
         bool inside = !fresh && HasFocus(reader);
@@ -628,7 +642,7 @@ internal sealed partial class Workspace
                         letter.Message = message;
                         if (TimeChanged(message)) letter.Children[0] = Head(message, Soon(message.At));
                     }
-                    else letter = MessagePanel(message);
+                    else letter = MessagePanel(message, prepared?.BodyAt(i));
                 }
                 // A previous latest message can still be open in full after
                 // a sync. Its lack of a disclosure says nothing about its date.
@@ -777,11 +791,11 @@ internal sealed partial class Workspace
         return header;
     }
 
-    private Letter MessagePanel(Message message)
+    private Letter MessagePanel(Message message, ReaderBody? body = null)
     {
         var panel = new Letter(message) { Spacing = 4 };
         panel.Children.Add(Head(message, Soon(message.At)));
-        foreach (var part in Details(panel)) panel.Children.Add(part);
+        foreach (var part in Details(panel, body)) panel.Children.Add(part);
         return panel;
     }
 
@@ -816,7 +830,7 @@ internal sealed partial class Workspace
     }
 
     // Everything below the sender and the time.
-    private IEnumerable<UIElement> Details(Letter row)
+    private IEnumerable<UIElement> Details(Letter row, ReaderBody? body = null)
     {
         var message = row.Message;
         yield return ReaderMetadata("To " + string.Join(", ", message.To));
@@ -829,7 +843,7 @@ internal sealed partial class Workspace
             privacy.TextWrapping = TextWrapping.Wrap;
             yield return privacy;
         }
-        row.Body = BodyText(message, composer == null ? row : null, out bool canReview);
+        row.Body = BodyText(message, composer == null ? row : null, out bool canReview, body);
         UpdateHighlight(row);
         yield return row.Body;
         if (composer == null && !sample && shown?.Thread is ThreadKey key && message.Labels.Contains("spoke:body-unavailable") &&
@@ -908,7 +922,7 @@ internal sealed partial class Workspace
     // Keep one selectable body. The original shown in a composer has no review actions.
     private TextBlock BodyText(Message message) => BodyText(message, null, out _);
 
-    private TextBlock BodyText(Message message, Letter? row, out bool canReview)
+    private TextBlock BodyText(Message message, Letter? row, out bool canReview, ReaderBody? prepared = null)
     {
         var body = Theme.Text("");
         body.IsTextSelectionEnabled = true;
@@ -919,7 +933,8 @@ internal sealed partial class Workspace
         FontFamily? code = null, quote = null;
         Hyperlink? link = null;
         int? previous = null;
-        foreach (var (text, style, index) in MessageLinks.ReaderParts(message, row != null, out canReview))
+        var parts = ReaderBody.PartsFor(message, row != null, prepared, out canReview);
+        foreach (var (text, style, index) in parts)
         {
             if (index == null && style == 0 && text == message.Body)
             {

@@ -7,5 +7,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../Binding/Spoke.Binding.csproj" />
+    <Compile Include="../Desktop/ReaderMessages.cs" Link="ReaderMessages.cs" />
   </ItemGroup>
 </Project>

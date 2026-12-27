@@ -85,7 +85,7 @@ public sealed partial class Mail : IAsyncDisposable
 
     // Stale results are dropped, except when the engine has already stored something the caller must know about.
     private async Task<T> Call<T>(object request, CancellationToken token = default, SemaphoreSlim? lane = null, bool stored = false,
-        bool sensitive = false)
+        bool sensitive = false, Action<T>? prepare = null)
     {
         ulong id;
 #if SPOKE_BENCHMARK
@@ -130,11 +130,22 @@ public sealed partial class Mail : IAsyncDisposable
                         timing.Return();
 #endif
                         if (!stored) ct.ThrowIfCancellationRequested();
+                        var decoded = Wire.Decode<T>(result);
 #if SPOKE_BENCHMARK
-                        return timing.Finish(Wire.Decode<T>(result), result);
-#else
-                        return Wire.Decode<T>(result);
+                        timing.Finish(decoded, result);
 #endif
+                        if (prepare != null)
+                        {
+                            ct.ThrowIfCancellationRequested();
+#if SPOKE_BENCHMARK
+                            long preparationStarted = BenchmarkClock.Now;
+#endif
+                            prepare(decoded);
+#if SPOKE_BENCHMARK
+                            timing.PreparedReader(preparationStarted);
+#endif
+                        }
+                        return decoded;
                     }, ct).ConfigureAwait(false);
                 }
                 finally { await cancellation.ConfigureAwait(false); }
@@ -184,6 +195,9 @@ public sealed partial class Mail : IAsyncDisposable
         Call<MailPage>(new { op = "list", accountId, view, query, limit, offset }, ct);
     public Task<Message[]> Thread(ThreadKey key, CancellationToken ct = default) =>
         Call<Message[]>(new { op = "thread", key.AccountId, key.ThreadId }, ct);
+    // Preparation runs on the same worker as decoding, before the result can reach the window.
+    public Task<Message[]> Thread(ThreadKey key, CancellationToken ct, Action<Message[]> prepare) =>
+        Call<Message[]>(new { op = "thread", key.AccountId, key.ThreadId }, ct, prepare: prepare);
     public Task<Attachment> Attachment(Message message, int index, CancellationToken ct = default)
     {
         var file = message.FileAt(index) ?? throw new MailException("conflict");

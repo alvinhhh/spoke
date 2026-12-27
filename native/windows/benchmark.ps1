@@ -446,7 +446,7 @@ function Get-LockOverlap($Calls, $Pages, [int] $First) {
 
 # Refuses a receipt that is incomplete, contradicts itself or comes from another kind of build. Returns its attempts.
 function Test-Receipt($Run, [bool] $Small, [string] $Launch = '', [switch] $Compact) {
-    Assert-That (($Run.schema -is [int] -or $Run.schema -is [long]) -and $Run.schema -in 1, 2, 3, 4, 5, 6 -and
+    Assert-That (($Run.schema -is [int] -or $Run.schema -is [long]) -and $Run.schema -in 1, 2, 3, 4, 5, 6, 7 -and
         $Run.platform -ceq 'Windows' -and $Run.endpoint -ceq 'screenCopy') 'It is no receipt of this benchmark.'
     Assert-That ($null -eq $Run.failure) "The launch failed. $($Run.failure)"
     Assert-That ($Run.scenario -cin 'idle', 'sync', 'start') 'The scenario is unknown.'
@@ -528,6 +528,24 @@ function Test-Receipt($Run, [bool] $Small, [string] $Launch = '', [switch] $Comp
             stored = $stored; returned = $sample.returned; writing = $clock ? $met : $null
         }
         foreach ($phase in $phases) { $row[$phase] = $parts[$phase] }
+        # Subdivide the existing apply time without changing its meaning on older receipts.
+        foreach ($field in 'afterDecode', 'prepareBody', 'returnToUi', 'render') { $row[$field] = $null }
+        if ($Run.schema -ge 7 -and $sample.name -clike 'thread.*') {
+            $call = $sample.calls[0]
+            $reader = $call.PSObject.Properties['reader']?.Value
+            foreach ($tick in 'startedNs', 'preparedNs', 'applyingNs') {
+                if ($null -eq $reader -or -not $reader.PSObject.Properties[$tick] -or
+                    ($reader.$tick -isnot [long] -and $reader.$tick -isnot [int])) { throw "Missing reader time $tick." }
+            }
+            if ($reader.startedNs -lt $call.decodedNs -or $reader.preparedNs -lt $reader.startedNs -or
+                $reader.applyingNs -lt $reader.preparedNs -or $sample.drawnNs -lt $reader.applyingNs) {
+                throw "Invalid reader times for $($sample.name)."
+            }
+            $row['afterDecode'] = $reader.startedNs - $call.decodedNs
+            $row['prepareBody'] = $reader.preparedNs - $reader.startedNs
+            $row['returnToUi'] = $reader.applyingNs - $reader.preparedNs
+            $row['render'] = $sample.drawnNs - $reader.applyingNs
+        }
         $row['lockWait'] = $lockWait
         $row['active'] = $active
         $overlap = $null
@@ -631,6 +649,18 @@ function Get-ScreenBounds($Rows) {
             onHit = ($hits.Count -and $null -ne $hits[0].capture) ? (Get-P95 $hits.capture) : $null
             afterMiss = ($misses.Count -and $null -ne $misses[0].capture) ? (Get-P95 $misses.capture) : $null
         }
+    }
+}
+
+function Get-ReaderTimes($Rows) {
+    $opens = $Rows | Where-Object { $_.trial -ge 0 -and $null -ne $_.prepareBody }
+    foreach ($group in $opens | Group-Object load, name | Sort-Object Name) {
+        $load, $name = $group.Values
+        $line = [ordered]@{ load = $load; action = $name; n = $group.Count }
+        foreach ($column in 'queue', 'decode', 'afterDecode', 'prepareBody', 'returnToUi', 'render', 'screen', 'visible') {
+            $line[$column] = Get-P95 $group.Group.$column
+        }
+        [pscustomobject] $line
     }
 }
 
@@ -878,6 +908,11 @@ function Write-Report([object[]] $Items) {
         'Hidden is the start of the last copy without the result. It covers only the attempts under misses. In the others the first copy showed it.'
         if ($runs[0].schema -ge 3) { 'Capture is how long Windows took for the first copy with the result. Visible includes it.' }
         Format-Lines $summary
+        if ($runs[0].schema -ge 7) {
+            'Cached opens, p95 in ms. Queue precedes the binding call. Decode reads its JSON result.'
+            'Apply is split into afterDecode, prepareBody on the worker, returnToUi and render through the first submitted result frame.'
+            Format-Lines (Get-ReaderTimes $rows)
+        }
         if ($runs[0].schema -ge 4) {
             'Undo from memory. Restored ends at the list merge. Confirmed includes the write, the new page and the wait for the window to settle.'
             foreach ($group in $rows | Where-Object { $_.trial -ge 0 -and $_.name -clike 'undo*' } | Group-Object load, name) {
@@ -1234,6 +1269,28 @@ function Test-Script {
             Assert-That ($reason.Contains('standard layout')) "Changed $field accepted at $width."
             $panels.startHost.$field = $original
         }
+    }
+    $panels.schema = 7
+    foreach ($step in $panels.samples.Where({ $_.name -clike 'thread.*' })) {
+        $call = $step.calls[0]
+        $call | Add-Member -NotePropertyName reader -NotePropertyValue ([pscustomobject]@{
+            startedNs = $call.decodedNs + 100000L; preparedNs = $call.decodedNs + 500000L; applyingNs = $call.decodedNs + 1500000L
+        })
+    }
+    $measured = @(Test-Receipt $panels $true)
+    $readerRows = @(Get-ReaderTimes $measured)
+    Assert-That ($readerRows.Count -eq 3 -and $readerRows[0].queue -eq 1000000L -and $readerRows[0].decode -eq 1000000L -and
+        $readerRows[0].afterDecode -eq 100000L -and $readerRows[0].prepareBody -eq 400000L -and
+        $readerRows[0].returnToUi -eq 1000000L -and $readerRows[0].render -eq 2500000L) 'Self-test: reader timing split.'
+    $reader = $panels.samples[1].calls[0].reader
+    foreach ($tick in 'startedNs', 'preparedNs', 'applyingNs') {
+        $saved = $reader.$tick
+        foreach ($invalid in 0L, [long]::MaxValue, $null) {
+            $reader.$tick = $invalid
+            $reason = try { [void] @(Test-Receipt $panels $true); 'none' } catch { $_.Exception.Message }
+            Assert-That ($reason.Contains('reader time')) "Self-test: invalid reader time $tick."
+        }
+        $reader.$tick = $saved
     }
     $smallScreen = New-Receipt start
     $smallScreen.startHost.width = $smallScreen.endHost.width = 960

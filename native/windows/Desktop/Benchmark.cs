@@ -107,7 +107,7 @@ internal sealed partial class Workspace
     {
         // Times are absolute on the performance counter except engine, lock and DwmFlush durations.
         private sealed record Step(string Op, int? Limit, long IssuedNs, long StartedNs, long EncodedNs, long ReturnedNs, long DecodedNs,
-            long EngineNs, long CommandWaitNs);
+            long EngineNs, long CommandWaitNs, BenchmarkReader? Reader);
         private sealed record Sample(string Name, int Serial, int Trial, string Target, long StartNs, long ReceivedNs, long DrawnNs, long HiddenNs,
             long HiddenEndNs, long VisibleStartNs, long VisibleNs, long SettledNs, long RestoredNs, long ConfirmedNs,
             long ReadyNs, long FirstCopyStartNs, long FirstCopyEndNs, int FirstMatchIndex, long DwmFlushNs,
@@ -289,7 +289,7 @@ internal sealed partial class Workspace
                 double all = end.All - work.All, others = end.Used - work.Used - (self.TotalProcessorTime - busy).Ticks;
                 var receipt = new
                 {
-                    schema = 6, platform = "Windows", endpoint = "screenCopy", scenario = run.Scenario, smoke = run.Smoke,
+                    schema = 7, platform = "Windows", endpoint = "screenCopy", scenario = run.Scenario, smoke = run.Smoke,
                     messages = 2 * (run.Smoke ? BenchmarkFixture.SmokePerAccount : BenchmarkFixture.PerAccount),
                     warmups = run.Smoke ? SmokeWarm : Warm, rounds = run.Smoke ? SmokeRounds : Rounds,
                     build = run.Build, fixture = BenchmarkRun.Fixture, managedDebug = ManagedDebug,
@@ -685,7 +685,7 @@ internal sealed partial class Workspace
                 current.ReadyNs, view.FirstCopyStart, view.FirstCopyEnd, view.FirstMatchIndex, view.DwmFlushNs,
                 view.FinalCopyStart, view.FinalCopyEnd,
                 view.Copies, view.Ink, Math.Round(view.Alike, 3), returned,
-                [.. needed.Select(c => new Step(c.Op, c.Limit, c.Issued, c.Started, c.Encoded, c.Returned, c.Decoded, c.Engine, c.CommandWait))], layout));
+                [.. needed.Select(c => new Step(c.Op, c.Limit, c.Issued, c.Started, c.Encoded, c.Returned, c.Decoded, c.Engine, c.CommandWait, c.Reader))], layout));
             layout = null;
             restored = 0;
             if (view.Picture != null)

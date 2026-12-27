@@ -13,6 +13,9 @@ public static class BenchmarkClock
     public static long Now => At(Stopwatch.GetTimestamp());
 }
 
+// The body is prepared as part of a thread read, after decoding and before WinUI builds the controls.
+public sealed record BenchmarkReader(long StartedNs, long PreparedNs, long ApplyingNs);
+
 // One finished engine call and when each of its steps ended. Data is the very object the app got, which tells whose rows are on screen.
 public sealed class BenchmarkCall
 {
@@ -30,6 +33,22 @@ public sealed class BenchmarkCall
     public long Engine { get; private set; } = -1;
     public long CommandWait { get; private set; } = -1;
     public object? Data { get; private set; }
+    public BenchmarkReader? Reader { get; private set; }
+
+    internal void PreparedReader(long started) => Reader = new(started, BenchmarkClock.Now, 0);
+
+    // A refresh of the same thread can overtake its first read. Attribute only
+    // the exact array handed to the reader, even if the text is identical.
+    public static void ApplyingReader(Message[] items)
+    {
+        long applying = BenchmarkClock.Now;
+        lock (Gate)
+        {
+            var call = finished.FindLast(c => ReferenceEquals(c.Data, items));
+            if (call?.Reader is { ApplyingNs: 0 } reader)
+                call.Reader = reader with { ApplyingNs = applying };
+        }
+    }
 
     public string Op => op ??= Request.TryGetProperty("op", out var name) ? name.GetString() ?? "" : "";
     public int? Limit => Request.TryGetProperty("limit", out var limit) ? limit.GetInt32() : null;
@@ -338,6 +357,10 @@ public static class BenchmarkChecks
             read.Encode("""{"op":"thread"}""");
             read.Finish(new[] { read == opened ? displayed : displayed with { } }, """{"engineNs":12}""");
         }
+        opened.PreparedReader(BenchmarkClock.Now);
+        refreshed.PreparedReader(BenchmarkClock.Now);
+        BenchmarkCall.ApplyingReader((Message[])opened.Data!);
+        Check(opened.Reader is { ApplyingNs: > 0 } && refreshed.Reader is { ApplyingNs: 0 }, "time the displayed reply only");
         var calls = BenchmarkCall.All();
         Check(BenchmarkCall.ForReader(calls, displayed) == opened, "keep the rendered read after a refresh");
         Check(BenchmarkCall.ForReader(calls, displayed with { }) == null, "require the displayed message");

@@ -680,7 +680,7 @@ internal sealed partial class Workspace
         {
             case "missing":
                 text = "The provider’s draft is missing. This copy is saved on this device. The other one may have been sent or deleted somewhere else.";
-                actions = [Action("Upload again", () => Upload(open)), Action("Check Sent", () => Go(View.Sent))];
+                actions = [Action("Upload again", () => Upload(open)), Action("Check Sent", () => CheckSent(open, id))];
                 break;
             case "rejected":
                 text = "The provider didn’t accept this draft. It’s saved on this device, and another edit may fix it.";
@@ -889,6 +889,18 @@ internal sealed partial class Workspace
     }
 
     private static readonly string NothingToSend = new MailException("emptyReply").Message;
+    private const string MissingDraft = "The synced draft is missing. It may already have been sent elsewhere. Check Sent first.";
+
+    private async Task CheckSent(Editing open, string draftId)
+    {
+        bool Here() => composer == open && open.Session.Current.Id == draftId &&
+            open.Session.Current.AccountId == open.Account.Id && accounts.Any(a => a.Id == open.Account.Id);
+        if (!Here() || !await Leave(Here)) return;
+        chosen = open.Account.Id;
+        ForgetOtherAccountUndo(chosen);
+        Select(Places.First(p => p.Kind == Kind.Mail && p.View == View.Sent));
+        await Load(reset: true, focus: true);
+    }
 
     // Also reads text whose change event is still on its way. The reason appears beside the toolbar, so a notice with Undo stays.
     private static bool RefuseEmpty(Editing open)
@@ -920,34 +932,60 @@ internal sealed partial class Workspace
         if (RefuseAttaching(open) || RefuseEmpty(open)) return;
         var draft = open.Session.Current;
         Attachments.Check(draft);
-        var summary = Column(4, Theme.Text("From " + open.Session.FromLine(open.Account)), Theme.Text("To " + draft.To));
-        if (draft.Cc.Length > 0) summary.Children.Add(Theme.Text("Cc " + draft.Cc));
-        if (draft.Bcc.Length > 0) summary.Children.Add(Theme.Text("Bcc " + draft.Bcc));
-        summary.Children.Add(Theme.Text("Subject " + Named(draft.Subject)));
-        foreach (var file in draft.Attachments) summary.Children.Add(Theme.Text("Attached " + file.Name));
-        foreach (var request in Requests(asks)) summary.Children.Add(Theme.Text(request));
-        summary.Children.Add(Theme.Text(draft.SendAt is long at ? $"Sends {When(at)}." : "You can undo this for a few seconds.", Theme.Secondary));
-        if (open.Account.Sample) summary.Children.Add(Theme.Text("Sample mail won’t be delivered to recipients.", Theme.Secondary));
-        if (AlreadySent(issues, draft.Id) is { Length: > 0 } earlier) summary.Children.Insert(0, Theme.Text(earlier));
-        var action = open.Account.Sample ? "Simulate send" : "Send";
-        if (!await Ask(open.Account.Sample ? "Simulate sending this message?" : "Send this message?", summary, action) ||
-            closing || finishing || composer != open || open.Session.DiscardPending) return;
+        bool missing = issues.Draft(draft.Id) == "missing";
+        bool checkSent = false;
+        async Task<bool> ConfirmMissing(Draft refused)
+        {
+            if (closing || composer != open) return false;
+            var summary = SendSummary(open, refused, asks, issues);
+            summary.Children.Insert(0, Theme.Text(MissingDraft));
+            var result = await Show(new()
+            {
+                Title = "Send anyway?", Content = summary, PrimaryButtonText = "Send anyway",
+                SecondaryButtonText = "Check Sent", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close
+            });
+            checkSent = result == ContentDialogResult.Secondary;
+            return result == ContentDialogResult.Primary && !closing && composer == open && !open.Session.DiscardPending;
+        }
+        if (!missing)
+        {
+            var title = open.Account.Sample ? "Simulate sending this message?" :
+                string.IsNullOrWhiteSpace(draft.Subject) ? "Send without a subject?" : "Send this message?";
+            if (!await Ask(title, SendSummary(open, draft, asks, issues), open.Account.Sample ? "Simulate send" : "Send")) return;
+        }
+        if (closing || finishing || composer != open || open.Session.DiscardPending) return;
         finishing = true;
         open.Pane.IsEnabled = false;
         var store = mail;
         Outgoing? item = null;
-        try { item = await open.Session.Queue(draft, asks); }
+        try { item = await open.Session.QueueWithMissingReview(draft, asks, missing, ConfirmMissing); }
         catch (MailException) when (open.Session.SendUncertain) { }
         catch (Exception e)
         {
             if (composer != open) return;
-            open.Pane.IsEnabled = true;
-            open.Body.Focus(FocusState.Programmatic);
+            if (e is MailException { Code: "draftMissing" })
+            {
+                Notify("Not queued. " + MissingDraft, InfoBarSeverity.Warning, "Check Sent", () => CheckSent(open, draft.Id));
+                return;
+            }
             if (e is MailException { Code: "senderUnavailable" }) _ = Run(() => ShowSender(open));
             throw;
         }
-        finally { finishing = false; }
+        finally
+        {
+            finishing = false;
+            if (composer == open && item == null && !open.Session.SendUncertain)
+            {
+                open.Pane.IsEnabled = true;
+                open.Body.Focus(FocusState.Programmatic);
+            }
+        }
         if (composer != open) return;
+        if (item == null && !open.Session.SendUncertain)
+        {
+            if (checkSent) await CheckSent(open, draft.Id);
+            return;
+        }
         CloseComposer();
         if (item == null)
         {
@@ -966,6 +1004,20 @@ internal sealed partial class Workspace
         if (closing || store != mail) return;
         if (item.Due > Now) Offer(message, () => Reopen(item), item.Due);
         else Notify("Check Outbox and Sent for delivery status.", action: "Open Outbox", run: () => Go(Kind.Outbox));
+    }
+
+    private static StackPanel SendSummary(Editing open, Draft draft, TrackingSettings? asks, DeliveryIssues issues)
+    {
+        var summary = Column(4, Theme.Text("From " + open.Session.FromLine(open.Account)), Theme.Text("To " + draft.To));
+        if (draft.Cc.Length > 0) summary.Children.Add(Theme.Text("Cc " + draft.Cc));
+        if (draft.Bcc.Length > 0) summary.Children.Add(Theme.Text("Bcc " + draft.Bcc));
+        summary.Children.Add(Theme.Text("Subject " + Named(draft.Subject)));
+        foreach (var file in draft.Attachments) summary.Children.Add(Theme.Text("Attached " + file.Name));
+        foreach (var request in Requests(asks)) summary.Children.Add(Theme.Text(request));
+        summary.Children.Add(Theme.Text(draft.SendAt is long at ? $"Sends {When(at)}." : "You can undo this for a few seconds.", Theme.Secondary));
+        if (open.Account.Sample) summary.Children.Add(Theme.Text("Sample mail won’t be delivered to recipients.", Theme.Secondary));
+        if (AlreadySent(issues, draft.Id) is { Length: > 0 } earlier) summary.Children.Insert(0, Theme.Text(earlier));
+        return summary;
     }
 
     private void OfferSeparateCopy(DraftSession session)

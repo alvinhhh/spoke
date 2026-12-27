@@ -343,7 +343,9 @@ mod tests {
                 assert_eq!(kept(&m), ["d"]);
                 reopen(&m);
             }
-            let job = send(&mut m, &d, 9100);
+            m.queue_if_current(&d, 9090, Some(d.revision), true)
+                .unwrap();
+            let job = m.claim(9100).unwrap().unwrap();
             assert_eq!(m.parent(&job), Ok(offer()));
         }
     }

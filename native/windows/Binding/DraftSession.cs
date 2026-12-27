@@ -368,24 +368,52 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
     public static Task<Draft> Recreate(Mail mail, Draft lost, string sender, string? recoveryId = null) =>
         mail.RecoverDraft(lost, sender, recoveryId);
 
+    // The provider can lose the draft after the delivery report was read. A normal send
+    // confirmation never authorizes that case. Ask once about the exact version refused.
+    public async Task<Outgoing?> QueueWithMissingReview(Draft confirmed, TrackingSettings? asks, bool missing,
+        Func<Draft, Task<bool>> confirmMissing)
+    {
+        if (!missing)
+        {
+            Draft? refused = null;
+            try { return await QueueCore(confirmed, asks, false, d => refused = d); }
+            catch (MailException e) when (e.Code == "draftMissing" && refused is Draft submitted) { confirmed = submitted; }
+        }
+        Capture();
+        if (Current != confirmed || Tracking.Current != asks) throw new MailException("changed");
+        if (!await confirmMissing(confirmed)) return null;
+        return await Queue(confirmed, asks, acknowledgeMissing: true);
+    }
+
     // The confirmation named this exact draft, and what it asks for if that was known. Send nothing else.
-    public Task<Outgoing> Queue(Draft confirmed, TrackingSettings? asks = null) => Finish(async () =>
+    public Task<Outgoing> Queue(Draft confirmed, TrackingSettings? asks = null, bool acknowledgeMissing = false) =>
+        QueueCore(confirmed, asks, acknowledgeMissing, null);
+
+    private Task<Outgoing> QueueCore(Draft confirmed, TrackingSettings? asks, bool acknowledgeMissing,
+        Action<Draft>? onMissing) => Finish(async () =>
     {
         if (Current != confirmed) throw new MailException("changed");
         Attachments.Check(Current);
         if (!Stored && Current.Revision == 0) Current = Current with { Revision = 1 };
-        var reviewed = Current;
+        // A missing-draft approval cannot follow even a first-save revision change.
+        var reviewed = acknowledgeMissing ? confirmed : Current;
         await Write();
         if (Current != reviewed) throw new MailException("changed");
         // The engine takes the choices it has stored, so an unsaved one stops here.
         await Tracking.Flush();
-        if (asks != null && Tracking.Current != asks) throw new MailException("changed");
+        if ((asks != null || acknowledgeMissing) && Tracking.Current != asks) throw new MailException("changed");
         try
         {
-            var outgoing = await mail.Queue(Current, Sender, Expected);
+            var outgoing = await mail.Queue(Current, Sender, Expected, acknowledgeMissing);
             if (outgoing.AccountId != Current.AccountId || outgoing.DraftId != Current.Id)
                 throw new MailException("internal");
             return outgoing;
+        }
+        catch (MailException e) when (e.Code == "draftMissing")
+        {
+            // Finish unlocks the editor and captures pending typing before the caller gets the error.
+            onMissing?.Invoke(reviewed);
+            throw;
         }
         catch (Exception e) when (e is not MailException { Code: "invalid" or "conflict" or "wrongAccount" or
             "senderUnavailable" or "tooLarge" or "originalGone" or "originalChanged" or "emptyReply" })

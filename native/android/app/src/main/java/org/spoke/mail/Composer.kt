@@ -90,6 +90,28 @@ internal fun bodyStyle(quiet: Color?, marks: WordMarks? = null, emphasis: SpanSt
 internal fun TextFieldValue.matchesDraft(shown: Draft, current: Draft): Boolean =
     current === shown && composition == null && text == current.body
 
+internal data class SendCautions(
+    val messages: List<String>, val earlier: EarlierSend?, val revision: Long,
+    val owner: Editor?, private val missing: Boolean,
+) {
+    fun acknowledgesMissing(editor: Editor) = missing && owner === editor && editor.draft.revision == revision
+}
+
+/** Provider state can change without an edit. Two different sends can also display the same minute. */
+internal fun Mailbox.sendCautions(draft: Draft, clock: Clock, confirmed: SendCautions? = null,
+                                  missingAtQueue: Boolean = false): SendCautions? {
+    val prior = earlier(draft)
+    val missing = missingAtQueue || trouble(draft.accountId, draft.id) == "missing"
+    val messages = draft.cautions() + listOfNotNull(prior?.let {
+        "${if (it.unchanged) "This message" else "An earlier version"} was already sent ${clock.full(it.sentAt)}."
+    }, if (missing) "The provider’s draft is missing. This message may already have been sent from another device." else null)
+    if (messages.isEmpty()) return null
+    val owner = editor?.takeIf { it.draft === draft }
+    if (confirmed != null && confirmed.owner === owner && confirmed.revision == draft.revision &&
+        (prior == null || prior == confirmed.earlier) && confirmed.messages.containsAll(messages)) return null
+    return SendCautions(messages, prior, draft.revision, owner, missing)
+}
+
 internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldValue {
     val start = value.selection.min
     val text = value.text.replaceRange(start, value.selection.max, snippet)
@@ -164,7 +186,23 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         }
     }
     var discarding by remember(editor, draft.revision) { mutableStateOf(false) }
-    var cautions by remember(editor, draft.revision) { mutableStateOf<List<String>?>(null) }
+    var cautions by remember(editor) { mutableStateOf<SendCautions?>(null) }
+    fun send(confirmed: SendCautions? = null) {
+        if (!editor.check()) {
+            scope.launch { scroll.animateScrollTo(0) }
+            return
+        }
+        // Normalize before asking so the confirmation covers the revision sent to the engine.
+        val tidy = draft.tidied()
+        if (tidy != draft) editor.edit { tidy }
+        val ready = editor.draft
+        val found = vm.sendCautions(ready, clock, confirmed)
+        if (found != null) cautions = found
+        else vm.send(editor, ready.revision, confirmed) { rejected ->
+            // The queue rejection is authoritative even if the overview refresh failed.
+            cautions = vm.sendCautions(rejected, clock, missingAtQueue = true)
+        }
+    }
     val enabled = !editor.busy
     val mailbox = vm.listAccountName(editor.account.id).takeIf { vm.accounts.size > 1 && it.isNotBlank() && '@' !in it }
     val status = listOfNotNull(if (vm.sample) SAMPLE else null,
@@ -227,14 +265,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         // A callable reference to a local function can compare equal even
         // when it captures an older draft. Bind each action to this revision.
         val settle = remember(editor, draft) { { action: () -> Unit -> withSettledText(action) } }
-        ComposerActions(vm, editor, suggestion, delivery, { if (attachBelow) Attach() }, settle) {
-            val missing = vm.trouble(draft.accountId, draft.id) == "missing"
-            val found = draft.cautions() + listOfNotNull(vm.earlier(draft)?.let {
-                "${if (it.unchanged) "This message" else "An earlier version"} was already sent ${clock.full(it.sentAt)}."
-            }, if (missing) "The provider’s draft is missing. This message may already have been sent from another device." else null)
-            if (!editor.check()) scope.launch { scroll.animateScrollTo(0) }
-            else if (found.isEmpty()) vm.send(editor, draft.revision) else cautions = found
-        }
+        ComposerActions(vm, editor, suggestion, delivery, { if (attachBelow) Attach() }, settle) { send() }
     }, snackbarHost = { SnackbarHost(messages) }) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).verticalScroll(scroll)) {
             if (!statusInBar && status.isNotEmpty()) Text(status,
@@ -290,9 +321,11 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     if (discarding) Confirm("Discard this draft?", "This removes the draft and its attachments.", "Discard", { discarding = false }, "Keep editing") {
         vm.discardDraft(editor, draft.revision)
     }
-    cautions?.let { found ->
-        Confirm("Check before sending", found.joinToString("\n"), "Send anyway", { cautions = null }, "Keep editing") {
-            withSettledText { vm.send(editor, draft.revision) }
+    cautions?.takeIf { it.revision == draft.revision }?.let { found ->
+        key(found) {
+            Confirm("Check before sending", found.messages.joinToString("\n"), "Send anyway", { cautions = null }, "Keep editing") {
+                withSettledText { send(found) }
+            }
         }
     }
     if (editor.unsaved && editor.recoveryPending) Confirm("Discard local edits?",

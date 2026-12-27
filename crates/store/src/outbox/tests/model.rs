@@ -9,9 +9,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Every one of these must have happened, or the histories prove little.
-const COVERED: [&str; 29] = [
+const COVERED: [&str; 33] = [
     "abandoned",
     "answered",
+    "approved sending after copy loss",
+    "approved sending after replacing a copy",
     "cancelled",
     "claim ran out",
     "conflict",
@@ -33,6 +35,8 @@ const COVERED: [&str; 29] = [
     "missing copy replaced",
     "own copy with another version",
     "queued while missing",
+    "refused sending after replacing a copy",
+    "refused sending without approval",
     "sent and settled",
     "sent, but taken back before",
     "sent by the other client",
@@ -96,6 +100,9 @@ struct Mine {
     copy: String,
     /// Its copy was reported missing, and nobody has asked for another one.
     missing: bool,
+    /// Copies that were replaced after they were lost. Any of them may have been sent, and asking for
+    /// a replacement did not approve sending.
+    missing_copies: BTreeSet<String>,
     /// The other client has changed a copy of it.
     disputed: bool,
     /// The other client has deleted or sent a copy of it.
@@ -223,6 +230,8 @@ struct World {
     owners: BTreeMap<String, String>,
     /// Copies that were reported missing. Their claims no longer block a replacement.
     lost: BTreeSet<String>,
+    /// Copies that turned up in Sent, by the Message-ID that we gave them.
+    found: BTreeSet<String>,
     /// Every version of every copy, as the feed lists it.
     listed: Vec<Message>,
     sent: Vec<Sent>,
@@ -266,6 +275,7 @@ impl World {
             removed: BTreeSet::new(),
             owners: BTreeMap::new(),
             lost: BTreeSet::new(),
+            found: BTreeSet::new(),
             listed: vec![],
             sent: vec![],
             asked: BTreeMap::new(),
@@ -370,6 +380,7 @@ impl World {
             place: Place::Editor,
             copy: String::new(),
             missing: false,
+            missing_copies: BTreeSet::new(),
             disputed: false,
             deleted: false,
             item: None,
@@ -406,12 +417,56 @@ impl World {
         d.revision += 1;
         d.remind_at = (self.dice.roll(3) > 0).then_some(self.now + 1_000_000);
         let conflict = self.mail.conflicts().unwrap().contains(&d.id);
-        let result = self.mail.queue(&d, self.now);
+        let replaced = !self.mine[i].missing_copies.is_empty();
+        let missing = self.mine[i].missing || replaced;
+        let before = (conflict || missing).then(|| dump(&self.mail.db));
+        let mut result = self.mail.queue(&d, self.now);
         self.note(format!("queue {} {:?}: {result:?}", d.id, d.body));
         if conflict {
             assert_eq!(result, Err(Error::Conflict));
+            assert_eq!(dump(&self.mail.db), before.unwrap());
             return;
         }
+        if missing {
+            assert_eq!(result, Err(Error::DraftMissing));
+            assert_eq!(dump(&self.mail.db), before.unwrap());
+            self.seen.insert("refused sending without approval");
+            if replaced {
+                self.seen.insert("refused sending after replacing a copy");
+            }
+            if self.dice.roll(3) == 0 {
+                self.note(format!("leave {} in the editor", d.id));
+                return;
+            }
+            // Save the scheduling choice so the person can approve this exact revision.
+            let previous = self.mine[i].draft.revision;
+            self.note(format!("save {} revision {}", d.id, d.revision));
+            self.mail
+                .save_if_current(&d, self.now, Some(previous), false)
+                .unwrap();
+            let before = dump(&self.mail.db);
+            assert_eq!(
+                self.mail
+                    .queue_if_current(&d, self.now, Some(previous), true),
+                Err(Error::Conflict)
+            );
+            assert_eq!(dump(&self.mail.db), before);
+            assert_eq!(
+                self.mail
+                    .queue_if_current(&d, self.now, Some(d.revision), false),
+                Err(Error::DraftMissing)
+            );
+            assert_eq!(dump(&self.mail.db), before);
+            self.note(format!("approve {} revision {}", d.id, d.revision));
+            result = self
+                .mail
+                .queue_if_current(&d, self.now, Some(d.revision), true);
+            self.seen.insert("approved sending after copy loss");
+            if replaced {
+                self.seen.insert("approved sending after replacing a copy");
+            }
+        }
+        let queued = result.unwrap();
         self.remind.insert(d.body.clone(), d.remind_at);
         let earlier = self.mail.earlier_sends().unwrap();
         if self.mine[i].missing || earlier.iter().any(|e| e.draft_id == d.id) {
@@ -419,7 +474,7 @@ impl World {
             // They want this to go out nevertheless.
             self.told(i);
         }
-        self.mine[i].place = if result.unwrap().state == "submitted" {
+        self.mine[i].place = if queued.state == "submitted" {
             assert!(self.went_out(&d.body), "it was never sent");
             self.seen.insert("found to be sent already");
             for s in self.sent.iter_mut().filter(|s| s.text == d.body) {
@@ -489,6 +544,7 @@ impl World {
         self.note(format!("abandon {}", u.draft_id));
         assert_eq!(back.as_ref(), Ok(&self.mine[i].draft));
         self.mine[i].place = Place::Editor;
+        // Taking the send back does not account for earlier missing copies.
         self.asked.insert(back.unwrap().body, 0);
         self.seen.insert("abandoned");
     }
@@ -527,7 +583,10 @@ impl World {
     /// The next upload makes another copy.
     fn replace_copy(&mut self, i: usize) {
         self.told(i);
-        self.mine[i].copy.clear();
+        let copy = std::mem::take(&mut self.mine[i].copy);
+        if self.lost.contains(&copy) && !self.found.contains(&copy) {
+            self.mine[i].missing_copies.insert(copy);
+        }
         self.mine[i].item = None;
         self.seen
             .insert(if std::mem::take(&mut self.mine[i].missing) {
@@ -711,6 +770,14 @@ impl World {
         if !known {
             return;
         }
+        // It is no longer missing. What was sent is compared with the draft instead.
+        let given = if item {
+            self.mine[n].copy.clone()
+        } else {
+            self.sent[i].mid.clone()
+        };
+        self.mine[n].missing_copies.remove(&given);
+        self.found.insert(given);
         let conflict = self.mail.conflicts().unwrap().contains(&id);
         if current && (item || self.mine[n].item.is_none()) && !conflict {
             // That was the copy itself, so there is none now.

@@ -70,6 +70,8 @@ struct ComposerView: View {
     let paired: PairedWriter?
     let attachmentLimit: Int
     let undoSendSeconds: Int
+    /// Queues a draft that is gone on another device, once the user chose to send it anyway.
+    let sendMissing: (@MainActor (ComposeDraft) async throws -> Void)?
     let actions: ComposerActions
 
     init(
@@ -91,6 +93,7 @@ struct ComposerView: View {
         paired: PairedWriter? = nil,
         attachmentLimit: Int = 18_000_000,
         undoSendSeconds: Int = 10,
+        sendMissing: (@MainActor (ComposeDraft) async throws -> Void)? = nil,
         actions: ComposerActions
     ) {
         _draft = draft
@@ -111,6 +114,7 @@ struct ComposerView: View {
         self.paired = paired
         self.attachmentLimit = attachmentLimit
         self.undoSendSeconds = undoSendSeconds
+        self.sendMissing = sendMissing
         self.actions = actions
     }
 
@@ -135,9 +139,9 @@ extension EnvironmentValues {
     @Entry var composeAccountColor: Color = MailColor.read
 }
 
-/// Buttons, shortcuts and subject confirmation all check the writing and attachment state.
+/// Buttons, shortcuts and confirmations all check the writing and attachment state.
 enum ComposerSendAction {
-    case button, shortcut, confirmSubject
+    case button, shortcut, confirmSubject, confirmMissing
 
     @MainActor
     func perform(canEdit: Bool, importing: Bool, hold: ComposerSendHold?, isInstructing: Bool,
@@ -183,6 +187,8 @@ private struct ComposerContent: View {
     @State private var problem: String?
     @State private var hasUnclearSignature = false
     @State private var asksAboutSubject = false
+    /// The exact draft the engine refused because it is gone on another device, while asking about it.
+    @State private var missingDraft: ComposeDraft?
     @State private var asksToDiscard = false
     @Environment(\.composeAccountColor) private var accountColor
     #if os(iOS)
@@ -458,6 +464,15 @@ private struct ComposerContent: View {
             Button("Send without a subject") { send(.confirmSubject) }
             Button("Add a subject", role: .cancel) { focus = .subject }
         }
+        // The question was about the draft as it was.
+        .onChange(of: draft.revision) { missingDraft = nil }
+        .alert("Send anyway?", isPresented: Binding(get: { missingDraft != nil }, set: { if !$0 { missingDraft = nil } }),
+               presenting: missingDraft) { refused in
+            Button("Cancel", role: .cancel) {}.keyboardShortcut(.defaultAction)
+            Button("Send anyway", role: .destructive) { send(.confirmMissing, approved: refused) }
+        } message: { _ in
+            Text("The draft is missing from the server. It may have been sent on another device. Check Sent first.")
+        }
         .confirmationDialog("Discard this draft?", isPresented: $asksToDiscard, titleVisibility: .visible) {
             Button("Discard draft", role: .destructive) { discard() }
             Button("Keep draft", role: .cancel) {}
@@ -590,26 +605,37 @@ private struct ComposerContent: View {
                     .frame(minWidth: headingWidth, alignment: .leading)
                     .overlay(alignment: .leadingFirstTextBaseline) { replyTime }
                     .layoutPriority(2)
-                if host.sample { Text("Sample · No delivery").fixedSize() }
                 if let show = host.showOriginal {
-                    Button(action: show) { originalLabel.contentShape(Rectangle()) }
-                        .buttonStyle(.plain)
-                        .padding(.leading, host.sample ? 6 : 0)
-                        .foregroundStyle(MailColor.read)
-                        .keyboardShortcut("o", modifiers: [.command, .shift])
-                        .help(host.replyTarget.map { "Show original from \($0.details(locale)) (⇧⌘O)" }
-                              ?? "Show the message this draft replies to (⇧⌘O)")
-                        .accessibilityLabel("Show original")
-                        .accessibilityInputLabels(["Show original", "Show original details"])
-                        .accessibilityValue(Text(verbatim: host.replyTarget?.details(locale) ?? ""))
-                        .accessibilityIdentifier("compose.original")
-                        // Takes the room that the heading and the save status leave.
-                        .layoutPriority(1)
+                    Button(action: show) {
+                        originalLabel
+                            .padding(.horizontal, 4)
+                            .frame(minHeight: ComposerStyle.target)
+                    }
+                    .buttonStyle(ComposerToolStyle())
+                    .foregroundStyle(MailColor.read)
+                    .keyboardShortcut("o", modifiers: [.command, .shift])
+                    .help(host.replyTarget.map { "Show original from \($0.details(locale)) (⇧⌘O)" }
+                          ?? "Show the message this draft replies to (⇧⌘O)")
+                    .accessibilityLabel("Show original")
+                    .accessibilityInputLabels(["Show original", "Show original details"])
+                    .accessibilityValue(Text(verbatim: host.replyTarget?.details(locale) ?? ""))
+                    .accessibilityIdentifier("compose.original")
+                    // Takes the room that the heading and the save status leave.
+                    .layoutPriority(1)
                 }
                 Spacer(minLength: 4)
+                if host.sample {
+                    Text("Sample · No delivery")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(MailColor.read)
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(MailColor.field, in: RoundedRectangle(cornerRadius: 5))
+                        .fixedSize()
+                        .accessibilityIdentifier("compose.sample")
+                }
                 // Keeps its width, so that saving while someone types doesn't move the label.
                 ZStack(alignment: .trailingFirstTextBaseline) {
-                    Text("Draft saved").hidden()
+                    Text("Saving…").hidden()
                     saveStatus
                 }
                 .fixedSize()
@@ -720,7 +746,6 @@ private struct ComposerContent: View {
                 if inline != nil { namedOriginal(target, showsKeys: true) }
                 namedOriginal(target)
                 namedOriginal(target, senderWidth: 72)
-                namedOriginal(target, senderWidth: 72, isTitled: false)
                 genericOriginalLabel
             }
         } else {
@@ -750,13 +775,12 @@ private struct ComposerContent: View {
 
     /// With `senderWidth`, the label fits as soon as that much of the name does.
     private func namedOriginal(
-        _ target: ReplyTarget, senderWidth: CGFloat? = nil, isTitled: Bool = true, showsKeys: Bool = false
+        _ target: ReplyTarget, senderWidth: CGFloat? = nil, showsKeys: Bool = false
     ) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 4) {
             Image(systemName: "text.quote").padding(.trailing, 2)
-            if isTitled { Text("Replying to").fixedSize() }
             Text(verbatim: target.sender).lineLimit(1).truncationMode(.tail).frame(idealWidth: senderWidth)
-            Text(verbatim: "· " + target.time(locale)).fixedSize()
+            Text(verbatim: "· " + target.time(locale)).foregroundStyle(MailColor.secondary).fixedSize()
             if showsKeys { originalKeys.fixedSize().padding(.leading, 2) }
         }
     }
@@ -767,10 +791,14 @@ private struct ComposerContent: View {
         case .unknown: EmptyView()
         case .saving: Text("Saving…")
         case .saved:
+            #if os(macOS)
+            Text("Saved").accessibilityLabel("Draft saved")
+            #else
             ViewThatFits(in: .horizontal) {
                 Text("Draft saved").fixedSize()
                 Text("Saved").accessibilityLabel("Draft saved")
             }
+            #endif
         case .failed(let reason, _):
             Button { revealNotice += 1 } label: {
                 Label {
@@ -1675,10 +1703,10 @@ private struct ComposerContent: View {
             HStack(spacing: 10) {
                 Text(title)
                 Text(ComposerCommand.send.shortcutText)
-                    .font(.system(size: 12)).opacity(0.85).accessibilityHidden(true)
+                    .font(.system(size: 12)).accessibilityHidden(true)
             }
         }
-        .buttonStyle(DeliveryButtonStyle())
+        .buttonStyle(DesktopSendButtonStyle())
         #else
         let button = Button { send(.button) } label: { Label(title, systemImage: "paperplane") }
             .buttonStyle(DeliveryButtonStyle())
@@ -1867,7 +1895,8 @@ private struct ComposerContent: View {
         revealNotice += 1
     }
 
-    private func send(_ action: ComposerSendAction) {
+    /// `approved` is the refused draft the user chose to send anyway. The usual checks still apply.
+    private func send(_ action: ComposerSendAction, approved: ComposeDraft? = nil) {
         action.perform(canEdit: canEdit, importing: imports.isLoading, hold: hold, isInstructing: isInstructing,
                        announce: { AccessibilityNotification.Announcement($0).post() }, problem: { problem = $0 }) {
             guard bodyReady() else { return }
@@ -1885,27 +1914,37 @@ private struct ComposerContent: View {
                 } else {
                     announceProblem(first.message)
                 }
-            } else if action != .confirmSubject, draft.subject.allSatisfy(\.isWhitespace) {
+            } else if action != .confirmSubject, action != .confirmMissing, draft.subject.allSatisfy(\.isWhitespace) {
                 asksAboutSubject = true
             } else {
-                submit()
+                submit(approved: approved)
             }
         }
     }
 
-    private func submit() {
+    private func submit(approved: ComposeDraft?) {
         // An empty edit still rewrites recipients the host filled in as bare addresses.
         guard let submitted = editor.apply({ _ in }) else { return }
+        if let approved, !submitted.matchesWrite(approved) {
+            problem = "Not sent. The draft changed. Choose Send again."
+            return
+        }
         suggestion.stop()
         closeWriters()
         problem = nil
         isSubmitting = true
         Task {
             do {
-                try await host.actions.queueSend(submitted)
+                if approved != nil, let sendMissing = host.sendMissing {
+                    try await sendMissing(submitted)
+                } else {
+                    try await host.actions.queueSend(submitted)
+                }
                 // Queuing retires the engine proposal, even after Undo Send.
                 suggestion.clear()
                 showsSuggestion = false
+            } catch let error as MailFailure where error.code == "draftMissing" && host.sendMissing != nil {
+                missingDraft = submitted
             } catch {
                 problem = "Not added to the outbox. \(error.localizedDescription)"
             }
@@ -2060,6 +2099,30 @@ private struct ComposerContent: View {
         }
     }
 }
+
+#if os(macOS)
+private struct DesktopSendButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    @State private var hovered = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        let feedback = configuration.isPressed ? Color.black.opacity(0.16) : Color.white.opacity(hovered ? 0.09 : 0)
+        configuration.label
+            .font(.system(size: 13, weight: .semibold))
+            .padding(.horizontal, 13)
+            .frame(minHeight: 31)
+            .foregroundStyle(enabled ? MailColor.accentInk : MailColor.fieldHint)
+            .background {
+                shape.fill(enabled ? MailColor.accent : MailColor.field)
+                    .overlay { if enabled { shape.fill(feedback) } }
+            }
+            .contentShape(shape)
+            .onHover { hovered = $0 }
+            .fixedSize()
+    }
+}
+#endif
 
 /// The controls beside Send. They set a text color, which Send must not inherit.
 private struct QuietTool: ViewModifier {

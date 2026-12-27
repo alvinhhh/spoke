@@ -176,7 +176,8 @@ fn long_gmail_lookups_survive_restarts_without_approving_a_partial_result() {
         assert!(!held.submitted);
         f.mailbox(|m| m.abandon(&draft.id, &held.internet_id, true))
             .unwrap();
-        f.mailbox(|m| m.queue(&draft, now() - 150)).unwrap();
+        f.mailbox(|m| m.queue_if_current(&draft, now() - 150, Some(draft.revision), true))
+            .unwrap();
         {
             let mut server = f.server();
             if other_sent {

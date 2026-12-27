@@ -24,11 +24,23 @@ For help or a reproducible bug, [search existing issues](https://github.com/alvi
 
 ## Drafts, sends and reminders
 
-Look in Drafts and Outbox on the device where you wrote the message. Keep any unsynced text before resolving a conflict. Compare the provider copy and the local one before choosing which to keep.
+Open **Drafts** on the device where you wrote the message and select the draft to continue editing. If it is in **Outbox** and has not started sending, choose **Cancel send** on Mac or iPhone, **Edit message** on Windows, or **Stop and edit** on Android.
+
+If another window changed or removed the draft while you were editing, keep the editor open until your text is saved.
+
+- On **Mac and iPhone**, choose **Save a copy** in the draft warning. If saving the copy was not confirmed, use **Retry saving the copy**.
+- On **Windows**, Spoke tries to save your edits as a separate draft. If the copy changed or could not be saved, use **Save a new copy** when offered.
+- On **Android**, choose **Copy to new draft**. If saving the copy was not confirmed, use **Retry**.
+
+For a provider conflict, choose **Keep both** on Mac, iPhone and Windows or **Keep both versions** on Android. Compare them before discarding either one.
+
+If the provider’s draft is missing, check the sending account’s **Sent** folder first. Someone may have sent or deleted the message elsewhere. Use **Upload again** to replace the missing copy with your local draft. On Windows, open the draft to find this action. Uploading does not send the message or rule out an earlier delivery. A send warning can remain after uploading; review the current draft before explicitly confirming a send.
 
 If outgoing sign-in fails with mail in Outbox, reconnect the same mailbox. Check the SMTP server, username, port and encryption against the provider’s instructions, then enter the correct app password. Use the separate SMTP password option if required. Keep the queued messages in Outbox; do not remove the account or compose another copy to resolve the sign-in failure. After reconnecting, check Outbox for each message’s status. Successful sign-in does not confirm delivery.
 
-**Delivery uncertain** means the provider may have accepted the message. Check the sending account’s Sent folder and refresh before doing anything else. Some SMTP services do not save a Sent copy, so an empty folder does not prove failure. Do not send another copy while delivery is uncertain. Undo Send works only while Spoke still holds the message.
+**Delivery uncertain** means the provider may have accepted the message. Check the sending account’s **Sent** folder and refresh before doing anything else. Some SMTP services do not save a Sent copy, so an empty folder does not prove failure; check with the recipient if needed. Undo Send works only before sending starts.
+
+To deliberately return an uncertain send to editing, open it in **Outbox**. On Mac or iPhone choose **Return to Drafts…**, then **Move to Drafts**. Choose **Edit again…** on Windows or **Edit it again** on Android. Confirm the warning only after checking for an earlier delivery. Returning to editing does not recall the message. Sending it again can deliver a second copy.
 
 Leave the device online and the app running for scheduled work. Mobile operating systems can defer background work. Reopen the app and sync before relying on the absence of a reply or reminder. [Background delivery limits](notifications.md)
 

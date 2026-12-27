@@ -55,7 +55,7 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | openThreadDraft | accountId, threadId, draftId, expectedRevision, requireSingle:Bool | {draft:Draft,resumed:true,recipientsChanged:Bool,replyContext:{sender:String,parentVerified:Bool,preview:String}} |
 | drafts | accountId? | Draft[] |
 | discard | accountId, draftId, expectedRevision?:Long | null |
-| queue | draft:Draft, sender:String, expectedRevision?:Long | Outbox item. Pass the From address shown at confirmation. A missing or changed address blocks delivery. Only simulations accept an omitted address. |
+| queue | draft:Draft, sender:String, expectedRevision?:Long, acknowledgeMissing?:Bool | Outbox item. Pass the From address shown at confirmation. A missing or changed address blocks delivery. Only simulations accept an omitted address. |
 | outbox | accountId? | Outbox item[] |
 | cancelSend | accountId, draftId, ticket?:String, expectedRevision?:Long | Recover the queued draft before pickup. |
 | sendState | accountId, draftId, ticket:String | State of this exact send or `withdrawn` if missing or replaced. |
@@ -157,6 +157,10 @@ On `recipientsChanged` or copied or blind recipients, show the complete saved ad
 A reply needs text or an attachment. `queue` returns `emptyReply` before writing to the outbox if the only text is a signature delimiter or a delimited signature that was a mailbox default during editing. The check also covers blank replies and recovered replies that lost their parent message. Line endings and surrounding whitespace do not count. The client keeps the editor open. The same check applies to scheduled replies. Saving a draft, attaching a file without text or composing a new message with only a subject still works.
 
 Pass `expectedRevision` on save, discard, queue and suggestion application. Use `-1` until the first save and the last acknowledged revision thereafter, including zero for an existing draft. This field remains optional for older bindings. The engine checks it in the write transaction. A lost save response can be retried with the same revision and identical payload. A higher edit count alone never proves that the version on disk was seen. If another editor saved first, keep the local text available. Never carry a send confirmation to another draft.
+
+When a synced draft disappears, `queue` returns `draftMissing`. The earlier copy may have been deleted or sent elsewhere. This warning survives **Upload again** and taking back an uncertain send, even if `deliveryIssues` shows no remaining upload problem. Keep the editor open, offer to check Sent and never retry automatically.
+
+To proceed, wait for the save to finish. Ask the user to confirm that exact saved draft, then call `queue` with the returned draft, its revision as `expectedRevision` and `acknowledgeMissing: true`. Editing the message or switching drafts invalidates the confirmation.
 
 `recoverDraft` validates the mailbox and From address and saves the local version under a new ID at revision 1. It retains the exact reply parent and delivery preferences while the old draft is active. Ordinary recovery of a removed or submitted draft produces a standalone message with image tracking and read receipts off. The original draft or send stays untouched. The copy has no scheduled send or follow-up time.
 

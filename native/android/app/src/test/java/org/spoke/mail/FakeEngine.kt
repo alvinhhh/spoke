@@ -266,7 +266,10 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
         "queue" -> {
             val draft = request.draft()
             request.checkRevision(draft.id)
-            if (issues[draft.accountId]?.drafts.orEmpty().any { it.draftId == draft.id && it.state == "conflict" }) throw MailError("conflict")
+            when (issues[draft.accountId]?.drafts?.find { it.draftId == draft.id }?.state) {
+                "conflict" -> throw MailError("conflict")
+                "missing" -> if (request["acknowledgeMissing"] != JsonPrimitive(true)) throw MailError("draftMissing")
+            }
             save(draft)
             tracking.capture(draft)
             json(Outbox(draft.accountId, draft.id, draft.subject, maxOf(draft.sendAt ?: 0, now() + 10), "queued", "send-" + ++tickets).also { outbox[draft.id] = it })

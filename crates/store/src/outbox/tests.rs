@@ -95,6 +95,7 @@ fn dump(db: &Connection) -> Vec<String> {
         "draft_sources",
         "retired_senders",
         "draft_copies",
+        "copy_reviews",
         "retired",
     ] {
         let mut stmt = db.prepare(&format!("SELECT * FROM {table}")).unwrap();
@@ -416,6 +417,14 @@ mod older_builds {
 mod draft_sync {
     use super::*;
 
+    #[track_caller]
+    pub(super) fn queue_after_missing_review(m: &mut Mailbox, d: &Draft, now: i64) -> Outbox {
+        let before = dump(&m.db);
+        assert_eq!(m.queue(d, now), Err(Error::DraftMissing));
+        assert_eq!(dump(&m.db), before);
+        m.queue_if_current(d, now, Some(d.revision), true).unwrap()
+    }
+
     fn job(m: &mut Mailbox, now: i64) -> DraftSync {
         m.claim_draft(now).unwrap().expect("nothing to sync")
     }
@@ -530,7 +539,7 @@ mod draft_sync {
                 assert_eq!((j.remote.is_some(), j.conclusive), (known, !known));
                 m.settle_draft(&j, DraftOutcome::Missing, 2000).unwrap();
 
-                // Writing and sending go on, but nothing is uploaded by itself.
+                // Editing does not replace the missing copy or approve sending.
                 let d = edited(&d, "three");
                 m.save(&d, 2100).unwrap();
                 reopen(&m);
@@ -538,7 +547,8 @@ mod draft_sync {
                 assert_eq!(trouble(&m), missing, "{about}");
                 assert!(m.conflicts().unwrap().is_empty());
                 assert!(m.claim_draft(9000).unwrap().is_none(), "{about}");
-                assert_eq!(m.queue(&d, 9000).unwrap().state, "queued");
+                let queued = queue_after_missing_review(&mut m, &d, 9000);
+                assert_eq!(queued.state, "queued");
                 assert!(trouble(&m).is_empty(), "it is in the outbox");
                 assert_eq!(m.cancel("d"), Ok(d.clone()));
                 assert_eq!(trouble(&m), missing, "{about}");
@@ -548,7 +558,7 @@ mod draft_sync {
                     "upload again" => m.retry_draft("d").unwrap(),
                     "keep" => assert_eq!(m.keep_local("d"), Ok(d.clone())),
                     "send" => {
-                        m.queue(&d, 9000).unwrap();
+                        queue_after_missing_review(&mut m, &d, 9000);
                         let send = m.claim(9010).unwrap().unwrap();
                         m.settle(&send, SendOutcome::Submitted).unwrap();
                     }
@@ -1666,6 +1676,7 @@ mod evidence_of_sending {
 
 /// Another mail program changes, deletes or sends the copy that the provider holds of a draft.
 mod another_client {
+    use super::draft_sync::queue_after_missing_review;
     use super::*;
 
     const BOTH: [Provider; 2] = [Provider::Graph, Provider::Gmail];
@@ -1919,7 +1930,7 @@ mod another_client {
             let missing = m.claim(130).unwrap().unwrap();
             m.settle(&missing, SendOutcome::Missing).unwrap();
             m.abandon(&d.id, &missing.internet_id, true).unwrap();
-            m.queue(&d, 140).unwrap();
+            queue_after_missing_review(&mut m, &d, 140);
             let job = m.claim(150).unwrap().unwrap();
             let mut proof = sent(Provider::Gmail, "rewritten@paper.example", &d);
             proof.labels.push("SENT".into());
@@ -2189,11 +2200,14 @@ mod another_client {
                 assert_eq!(troubles(&m), [trouble], "{about}");
                 assert_eq!(m.drafts().unwrap(), std::slice::from_ref(&d));
                 // Now it is up to the user. A conflict needs a choice between the versions.
-                if conflict {
+                let queued = if conflict {
                     assert_eq!(m.queue(&d, 200), Err(Error::Conflict));
                     assert_eq!(m.keep_local("d"), Ok(d.clone()));
-                }
-                assert_eq!(m.queue(&d, 200).unwrap().state, "queued", "{about}");
+                    m.queue(&d, 200).unwrap()
+                } else {
+                    queue_after_missing_review(&mut m, &d, 200)
+                };
+                assert_eq!(queued.state, "queued", "{about}");
                 let send = m.claim(210).unwrap().unwrap();
                 assert!(send.copy.is_none(), "nobody holds this version, {about}");
                 // The other client can send the old version even after we keep ours.
@@ -2479,6 +2493,125 @@ mod another_client {
     }
 
     #[test]
+    fn approval_for_a_missing_copy_does_not_cover_a_later_edit() {
+        let (mut m, reviewed, mid) = synced(Provider::Graph);
+        suspect(&mut m, &mid, 2);
+        let check = m.claim_draft(125).unwrap().unwrap();
+        m.settle_draft(&check, DraftOutcome::Missing, 126).unwrap();
+        assert_eq!(troubles(&m), ["missing"]);
+
+        let changed = edited(&reviewed, "two");
+        let expected = Some(reviewed.revision);
+        let before = dump(&m.db);
+        assert_eq!(
+            m.queue_if_current(&changed, 130, expected, true),
+            Err(Error::DraftMissing)
+        );
+        assert_eq!(dump(&m.db), before);
+
+        m.save(&changed, 140).unwrap();
+        let after = dump(&m.db);
+        assert_eq!(
+            m.queue_if_current(&reviewed, 150, expected, true),
+            Err(Error::Conflict)
+        );
+        assert_eq!(dump(&m.db), after);
+        queue_after_missing_review(&mut m, &changed, 160);
+        assert_eq!(m.claim(170).unwrap().unwrap().draft, changed);
+    }
+
+    #[test]
+    fn taking_back_a_timed_out_send_does_not_approve_a_new_version() {
+        for provider in BOTH {
+            let (mut m, d, mid) = synced(provider);
+            suspect(&mut m, &mid, 2);
+            let check = m.claim_draft(125).unwrap().unwrap();
+            m.settle_draft(&check, DraftOutcome::Missing, 126).unwrap();
+            m.retry_draft(&d.id).unwrap();
+            queue_after_missing_review(&mut m, &d, 140);
+            let send = m.claim(150).unwrap().unwrap();
+            m.settle(&send, SendOutcome::Unknown).unwrap();
+            let returned = m.abandon(&d.id, &send.internet_id, true).unwrap();
+            let changed = edited(&returned, "two");
+            m.save(&changed, 160).unwrap();
+            let before = dump(&m.db);
+            assert_eq!(m.queue(&changed, 170), Err(Error::DraftMissing));
+            assert_eq!(dump(&m.db), before);
+            queue_after_missing_review(&mut m, &changed, 175);
+            assert_eq!(m.claim(185).unwrap().unwrap().draft, changed);
+        }
+    }
+
+    #[test]
+    fn replacing_a_missing_copy_is_no_approval_to_send() {
+        for p in BOTH {
+            for (known, keep, uploaded) in (0..8).map(|n| (n & 1 > 0, n & 2 > 0, n & 4 > 0)) {
+                let about = format!("{p:?}, known {known}, keep {keep}, uploaded {uploaded}");
+                let (mut m, d, mid) = if known {
+                    let (mut m, d, mid) = synced(p);
+                    suspect(&mut m, &mid, 2);
+                    (m, d, mid)
+                } else {
+                    let mut m = mailbox();
+                    m.account.provider = p;
+                    let d = first();
+                    compose(&m, &d);
+                    let upload = m.claim_draft(110).unwrap().unwrap();
+                    m.settle_draft(&upload, DraftOutcome::Unknown, 110).unwrap();
+                    (m, d, upload.delivery.internet_id)
+                };
+                let lookup = m.claim_draft(5000).unwrap().unwrap();
+                assert_eq!((lookup.check, lookup.conclusive), (known, !known));
+                m.settle_draft(&lookup, DraftOutcome::Missing, 5000)
+                    .unwrap();
+                assert_eq!(troubles(&m), ["missing"], "{about}");
+
+                if keep {
+                    assert_eq!(m.keep_local("d"), Ok(d.clone()), "{about}");
+                } else {
+                    m.retry_draft("d").unwrap();
+                }
+                if uploaded {
+                    let job = m.claim_draft(5010).unwrap().unwrap();
+                    assert!(!job.discard && !job.reconcile && job.remote.is_none());
+                    assert_ne!(job.delivery.internet_id, mid, "{about}");
+                    let replacement = r#"{"id":"replacement","revision":"1"}"#;
+                    m.settle_draft(&job, DraftOutcome::Saved(replacement), 5011)
+                        .unwrap();
+                }
+                reopen(&m);
+                assert!(troubles(&m).is_empty(), "{about}");
+
+                // An approval names the saved revision, and nothing else counts as one.
+                let before = dump(&m.db);
+                for (expected, approved) in [(Some(d.revision), false), (None, true)] {
+                    assert_eq!(
+                        m.queue_if_current(&d, 5020, expected, approved),
+                        Err(Error::DraftMissing),
+                        "{about}"
+                    );
+                    assert_eq!(dump(&m.db), before, "{about}");
+                }
+                let queued = queue_after_missing_review(&mut m, &d, 5020);
+                assert_eq!(queued.state, "queued", "{about}");
+
+                // It covered that send, not another one or a later edit.
+                assert_eq!(m.cancel("d"), Ok(d.clone()));
+                assert_eq!(m.queue(&d, 5021), Err(Error::DraftMissing), "{about}");
+                let changed = edited(&d, "two");
+                m.save(&changed, 5022).unwrap();
+                queue_after_missing_review(&mut m, &changed, 5023);
+                let send = m.claim(5040).unwrap().unwrap();
+                assert_eq!(send.draft, changed, "{about}");
+                assert_eq!(send.copy.is_some(), uploaded, "{about}");
+                // Sent is still searched for the copy that was lost.
+                let lost = send.missing_copies.iter().map(|c| &c.internet_id);
+                assert_eq!(lost.collect::<Vec<_>>(), [&mid], "{about}");
+            }
+        }
+    }
+
+    #[test]
     fn what_it_has_sent_does_not_go_out_again() {
         for p in BOTH {
             for state in ["editor", "queued", "uncertain", "failed"] {
@@ -2521,12 +2654,20 @@ mod another_client {
                         }
 
                         let same = matches!(text, "the same" | "not loaded");
+                        // Graph moved the draft itself to Sent. Gmail may still have the draft.
+                        let queue_after_review = |m: &mut Mailbox| {
+                            if p == Provider::Graph {
+                                queue_after_missing_review(m, &d, 200)
+                            } else {
+                                m.queue(&d, 200).unwrap()
+                            }
+                        };
                         if same && state == "editor" {
                             // Nobody asked for it to be sent from here, so it is only marked.
                             assert_eq!(m.drafts().unwrap(), std::slice::from_ref(&d));
                             assert!(m.earlier_sends().unwrap()[0].unchanged, "{about}");
                             assert!(m.reminders().unwrap().is_empty());
-                            assert_eq!(m.queue(&d, 200).unwrap().state, "submitted");
+                            assert_eq!(queue_after_review(&mut m).state, "submitted");
                         }
                         if same {
                             assert!(waiting(&m).is_empty(), "{about}");
@@ -2567,7 +2708,7 @@ mod another_client {
                             };
                             assert_eq!(back.as_ref(), Ok(&d), "{about}");
                             // Told once. The feed may repeat itself after they decided.
-                            assert_eq!(m.queue(&d, 200).unwrap().state, "queued");
+                            assert_eq!(queue_after_review(&mut m).state, "queued");
                             receive(&mut m, copy.clone());
                             reopen(&m);
                             let send = m.claim(210).unwrap().expect(&about);
@@ -2721,7 +2862,7 @@ mod another_client {
         assert_eq!((open.submitted, open.attempted_at), (true, 130));
         // The Message-ID stays, in case that one did get through.
         m.abandon("d", &open.internet_id, true).unwrap();
-        m.queue(&d, 300).unwrap();
+        queue_after_missing_review(&mut m, &d, 300);
         let again = m.claim(310).unwrap().unwrap();
         assert_eq!(again.internet_id, lost.internet_id);
     }
@@ -2775,8 +2916,10 @@ mod another_client {
                     let lookup = m.claim_draft(5000).unwrap().unwrap();
                     m.settle_draft(&lookup, DraftOutcome::Missing, 5000)
                         .unwrap();
+                    queue_after_missing_review(&mut m, &d, 5001);
+                } else {
+                    m.queue(&d, 5001).unwrap();
                 }
-                m.queue(&d, 5001).unwrap();
                 let mid = upload.delivery.internet_id;
                 receive(&mut m, sent(Provider::Gmail, &mid, &edited(&d, text)));
                 assert!(m.claim(99_999).unwrap().is_none(), "{about}");
@@ -2801,7 +2944,7 @@ mod another_client {
         let second = reference(Provider::Gmail, 5);
         m.settle_draft(&job, DraftOutcome::Saved(&second), 211)
             .unwrap();
-        m.queue(&d, 220).unwrap();
+        queue_after_missing_review(&mut m, &d, 220);
         receive(&mut m, sent(Provider::Gmail, &old, &d));
         assert!(waiting(&m).is_empty() && m.draft("d").unwrap().is_none());
         // The new copy is a leftover now.

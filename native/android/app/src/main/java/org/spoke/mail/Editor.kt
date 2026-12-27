@@ -410,12 +410,15 @@ internal class Editor(
     fun check(): Boolean { checked = true; return canStartWriting && problems.isEmpty() && tracking.shown != null }
 
     fun send(unconfirmed: () -> Unit = { notify(Notice("Send status unknown. Check Outbox and Sent.")) },
+             acknowledgeMissing: Boolean = false,
+             onMissing: suspend () -> Unit = { notify(Notice(MISSING_DRAFT)) },
              queued: (Outbox) -> Unit) {
         if (!canStartWriting || emptyReply) return
-        queue(draft, unconfirmed, queued)
+        queue(draft, unconfirmed, acknowledgeMissing, onMissing, queued)
     }
 
-    private fun queue(requested: Draft, unconfirmed: () -> Unit, queued: (Outbox) -> Unit) = work {
+    private fun queue(requested: Draft, unconfirmed: () -> Unit, acknowledgeMissing: Boolean,
+                      onMissing: suspend () -> Unit, queued: (Outbox) -> Unit) = work {
         // A concurrent flush can discover an applied suggestion while this send waits.
         writing.withLock {
             if (finished || recoveryPending || draft !== requested || reconcile()) return@work
@@ -425,9 +428,12 @@ internal class Editor(
         if (!store()) return@work
         if (!tracking.store()) { notify(Notice("Not sent. ${tracking.trouble}")); return@work }
         val submitted = draft
-        val item = try { engine.queue(submitted, from, expectedRevision = stored) }
-        catch (e: Exception) {
+        val item = try {
+            engine.queue(submitted, from, expectedRevision = stored,
+                acknowledgeMissing = acknowledgeMissing && submitted === requested)
+        } catch (e: Exception) {
             if (e is MailError) when (e.code) {
+                "draftMissing" -> { onMissing(); return@work }
                 "senderUnavailable" -> { resolveSender(); throw e }
                 "conflict" -> {
                     val provider = try { engine.deliveryIssues(account.id).drafts.any { it.draftId == submitted.id && it.state == "conflict" } }

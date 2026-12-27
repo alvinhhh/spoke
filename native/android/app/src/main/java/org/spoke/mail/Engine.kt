@@ -362,8 +362,10 @@ internal class Engine internal constructor(
         draft(id, draftId); expected(expectedRevision)
     }
     suspend fun deliveryIssues(id: String) = request<DeliveryIssues>("deliveryIssues") { account(id) }
-    suspend fun queue(draft: Draft, sender: String, expectedRevision: Long? = null) = request<Outbox>("queue", edits) {
+    suspend fun queue(draft: Draft, sender: String, expectedRevision: Long? = null,
+                      acknowledgeMissing: Boolean = false) = request<Outbox>("queue", edits) {
         expected(expectedRevision)
+        if (acknowledgeMissing) put("acknowledgeMissing", true)
         put("sender", sender)
         put("draft", codec.encodeToJsonElement(draft))
     }.also {

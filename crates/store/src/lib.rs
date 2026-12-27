@@ -52,6 +52,8 @@ pub enum Error {
     Conflict,
     #[error("wrongAccount")]
     WrongAccount,
+    #[error("draftMissing")]
+    DraftMissing,
     #[error("unsent")]
     Unsent,
     #[error("uncertain")]

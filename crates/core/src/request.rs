@@ -238,6 +238,8 @@ pub enum Request {
         draft: Draft,
         expected_revision: Option<i64>,
         sender: Option<String>,
+        #[serde(default)]
+        acknowledge_missing: bool,
     },
     Outbox {
         account_id: Option<String>,

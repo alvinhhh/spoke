@@ -173,6 +173,23 @@ fn blank(d: Draft) -> Draft {
 /// Makes the next upload a new copy under a new Message-ID. If the old one never turned up, it gets
 /// a tombstone of its own and is still deleted when it does.
 fn renew(db: &Connection, id: &str) -> Result<()> {
+    // A stale Retry or Keep both action must not clear evidence that an
+    // outgoing copy was lost while delivery is checking it.
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM outbox WHERE id=?1)",
+        [id],
+        |row| row.get::<_, bool>(0),
+    )? {
+        return Err(Error::Conflict);
+    }
+    // Uploading a replacement does not tell us whether someone sent the
+    // original elsewhere. Keep that decision separate from the upload.
+    db.execute(
+        "INSERT INTO copy_reviews(draft,candidate,sent,acknowledged)
+         SELECT draft,internet_id,0,0 FROM draft_copies WHERE draft=?1 AND rejected=?2
+         ON CONFLICT(draft,candidate) DO NOTHING",
+        params![id, MISSING],
+    )?;
     let lost: Option<(String, String)> = db
         .query_row(
             "SELECT s.internet_id,d.payload FROM drafts d JOIN draft_copies s ON s.draft=d.id
@@ -377,6 +394,19 @@ pub(super) fn missing_copies(
         });
     }
     Ok(copies)
+}
+
+/// A replacement can be synced while an earlier copy is still missing.
+/// Acknowledging an uncertain delivery only lets the person resume editing.
+/// Each new send must confirm the saved revision until the copy turns up.
+/// Related drafts use delivery reconciliation instead.
+pub(super) fn needs_missing_review(db: &Connection, id: &str) -> Result<bool> {
+    Ok(missing(db, id)? || db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM copy_reviews v JOIN attempts a ON a.internet_id=v.candidate
+         WHERE v.draft=?1 AND a.draft=?1 AND v.sent=0 AND a.sent_at IS NULL)",
+        [id],
+        |r| r.get(0),
+    )?)
 }
 
 pub(super) fn missing(db: &Connection, id: &str) -> Result<bool> {

@@ -1018,6 +1018,7 @@ impl Engine {
                 draft,
                 sender,
                 expected_revision,
+                acknowledge_missing,
             } => {
                 let m = state.store.mailbox_mut(&draft.account_id)?;
                 // A composer may have stayed open while the mailbox was renamed.
@@ -1028,7 +1029,8 @@ impl Engine {
                     _ => return Err(Error::WrongAccount),
                 }
                 compose::validate(m, &draft)?;
-                let queued = m.queue_if_current(&draft, clock, expected_revision)?;
+                let queued =
+                    m.queue_if_current(&draft, clock, expected_revision, acknowledge_missing)?;
                 state.draft_changed(&draft);
                 return value(&queued);
             }

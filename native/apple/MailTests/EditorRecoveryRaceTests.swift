@@ -160,6 +160,107 @@ final class EditorRecoveryRaceTests: XCTestCase {
         XCTAssertEqual(editor.draft.body, "Hold until Monday?")
     }
 
+    /// Queues with a stubbed engine and returns the request it got, or nil if none was made.
+    private func refuse(_ editor: EditorSession, code: String, acknowledging: Bool, expecting: String) async throws -> MailRequest? {
+        var sent: MailRequest?
+        do {
+            try await editor.queue(editor.draft, acknowledgeMissing: acknowledging) { request in
+                sent = request
+                throw MailFailure(code: code)
+            }
+            XCTFail("The send should have been refused")
+        } catch let failure as MailFailure {
+            XCTAssertEqual(failure.code, expecting)
+        }
+        XCTAssertFalse(editor.busy)
+        XCTAssertFalse(editor.inOutbox)
+        XCTAssertFalse(editor.needsRecovery)
+        XCTAssertNil(editor.deliveryNotice)
+        XCTAssertNil(editor.failure)
+        return sent
+    }
+
+    func testMissingDraftIsSentOnlyAfterApprovalOfTheExactRevision() async throws {
+        let (editor, _) = try await reply()
+        editor.draft.body = "Ready"
+        editor.draft.revision += 1
+
+        // Nothing was refused yet, so there is nothing to approve.
+        let early = try await refuse(editor, code: "storage", acknowledging: true, expecting: "conflict")
+        XCTAssertNil(early)
+
+        let first = try await refuse(editor, code: "draftMissing", acknowledging: false, expecting: "draftMissing")
+        XCTAssertNil(try XCTUnwrap(first).acknowledgeMissing)
+
+        // An edit needs its own refusal, even if the text is put back.
+        let reviewed = editor.draft
+        editor.draft.revision += 1
+        let edited = try await refuse(editor, code: "storage", acknowledging: true, expecting: "conflict")
+        XCTAssertNil(edited)
+        XCTAssertEqual(editor.draft.body, reviewed.body)
+
+        _ = try await refuse(editor, code: "draftMissing", acknowledging: false, expecting: "draftMissing")
+        let approved = editor.draft
+        // A renewed server copy can clear the visible issue while queue still requires approval.
+        let overview: MailboxOverview = try await editor.engine.call(
+            .init(op: "mailboxOverview", accountId: editor.account.id, limit: 100, includePreview: false))
+        let issues = try XCTUnwrap(overview.delivery[editor.account.id])
+        XCTAssertFalse(issues.drafts.contains { $0.draftId == approved.id && $0.state == "missing" })
+        XCTAssertTrue(overview.drafts.rows.contains { $0.id == approved.id && $0.revision == approved.revision })
+        XCTAssertFalse(overview.outbox.contains { $0.draftId == approved.id })
+
+        var requests = [MailRequest]()
+        try await editor.queue(approved, acknowledgeMissing: true) { request in
+            requests.append(request)
+            // The sample account has no copy elsewhere. Queue it without the approval.
+            return try await editor.engine.call(
+                .init(op: "queue", draft: request.draft, sender: request.sender,
+                      expectedRevision: request.expectedRevision), lane: .write)
+        }
+        XCTAssertEqual(requests.map(\.acknowledgeMissing), [true])
+        XCTAssertEqual(requests.first?.draft, approved)
+        XCTAssertEqual(requests.first?.expectedRevision, approved.revision)
+        XCTAssertTrue(editor.inOutbox)
+    }
+
+    func testMissingDraftApprovalRejectsChangedBodyAtTheSameRevision() async throws {
+        let (editor, _) = try await reply()
+        editor.draft.body = "Caf\u{e9}"
+        editor.draft.revision += 1
+        _ = try await refuse(editor, code: "draftMissing", acknowledging: false, expecting: "draftMissing")
+        let reviewed = editor.draft
+
+        // Swift String equality alone would accept the different UTF-8 sequence.
+        editor.draft.body = "Cafe\u{301}"
+        XCTAssertEqual(editor.draft, reviewed)
+        XCTAssertFalse(editor.draft.body.utf8.elementsEqual(reviewed.body.utf8))
+        let changed = try await refuse(editor, code: "storage", acknowledging: true, expecting: "conflict")
+        XCTAssertNil(changed)
+        let stored: ComposeDraft = try await editor.engine.call(
+            .init(op: "openDraft", accountId: editor.account.id, draftId: editor.id))
+        XCTAssertTrue(stored.matchesWrite(reviewed))
+
+        editor.draft.revision += 1
+        let retry = try await refuse(editor, code: "draftMissing", acknowledging: false, expecting: "draftMissing")
+        XCTAssertNil(try XCTUnwrap(retry).acknowledgeMissing)
+        let approved = try await refuse(editor, code: "storage", acknowledging: true, expecting: "storage")
+        XCTAssertEqual(approved?.acknowledgeMissing, true)
+        XCTAssertTrue(try XCTUnwrap(approved?.draft).matchesWrite(editor.draft))
+    }
+
+    func testApprovalOfAMissingDraftCoversOneAttempt() async throws {
+        let (editor, _) = try await reply()
+        editor.draft.body = "Ready"
+        editor.draft.revision += 1
+        _ = try await refuse(editor, code: "draftMissing", acknowledging: false, expecting: "draftMissing")
+        let approved = try await refuse(editor, code: "storage", acknowledging: true, expecting: "storage")
+        XCTAssertEqual(approved?.acknowledgeMissing, true)
+        let reused = try await refuse(editor, code: "storage", acknowledging: true, expecting: "conflict")
+        XCTAssertNil(reused)
+        let again = try await refuse(editor, code: "draftMissing", acknowledging: false, expecting: "draftMissing")
+        XCTAssertNil(try XCTUnwrap(again).acknowledgeMissing)
+    }
+
     func testLostQueueReplyLocksTheEditorWithoutAdoptingAnOutboxTicket() async throws {
         let (editor, _) = try await reply()
         editor.draft.body = "Ready"

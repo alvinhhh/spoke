@@ -580,6 +580,22 @@ impl Fixture {
     fn queue(&self, draft: &Draft) {
         self.mailbox(|m| m.queue(draft, now() - 40)).unwrap();
     }
+    #[track_caller]
+    fn assert_missing_review_required(&self, draft: &Draft) {
+        let result =
+            self.mailbox(|m| m.queue_if_current(draft, now() - 40, Some(draft.revision), false));
+        assert_eq!(result, Err(spoke_store::Error::DraftMissing));
+        assert_eq!(self.state(), None);
+        assert_eq!(
+            self.mailbox(|m| m.draft(&draft.id)),
+            Ok(Some(draft.clone()))
+        );
+    }
+    /// An explicit send after reviewing the provider's missing copy.
+    fn queue_after_review(&self, draft: &Draft) {
+        self.mailbox(|m| m.queue_if_current(draft, now() - 40, Some(draft.revision), true))
+            .unwrap();
+    }
     /// The state of the only message in the outbox.
     fn state(&self) -> Option<String> {
         let rows = self.mailbox(|m| m.outbox()).unwrap();
@@ -708,17 +724,19 @@ fn a_message_waits_for_a_person_once_another_client_took_its_copy() {
                 let early = f.mailbox(|m| m.queue(&draft, now() - 40));
                 assert_eq!(early, Err(spoke_store::Error::Conflict));
                 f.mailbox(|m| m.keep_local(&draft.id)).unwrap();
+                f.queue(&draft);
             } else {
                 let held = f.mailbox(|m| m.uncertain_sends()).unwrap().pop().unwrap();
                 let back = f.mailbox(|m| m.abandon(&draft.id, &held.internet_id, true));
                 assert_eq!(back, Ok(draft.clone()));
                 assert_eq!(f.trouble().as_deref(), Some("missing"));
+                f.assert_missing_review_required(&draft);
+                f.queue_after_review(&draft);
             }
             // Even after the user takes it back, check Sent before submitting.
             // Graph keeps an immutable ID when the Message-ID changes.
             let already_sent =
                 change == Change::Sent || (change == Change::Renamed && f.server().graph);
-            f.queue(&draft);
             f.push().unwrap();
             assert_eq!(
                 (f.state(), f.server().sends()),
@@ -800,7 +818,7 @@ fn a_lost_answer_without_any_trace_waits_for_a_person() {
         let held = f.mailbox(|m| m.uncertain_sends()).unwrap().pop().unwrap();
         let back = f.mailbox(|m| m.abandon(&draft.id, &held.internet_id, true));
         assert_eq!(back, Ok(draft.clone()));
-        f.queue(&draft);
+        f.queue_after_review(&draft);
         f.push().unwrap();
         assert_eq!((f.state(), f.server().sends()), (None, 1));
     });
@@ -1052,21 +1070,58 @@ fn reverting_an_edit_after_a_lost_send_does_not_send_the_same_message_again() {
 }
 
 #[test]
-fn missing_copy_in_sent_is_found_before_another_submission() {
-    each(|mut f| {
-        let draft = f.uploaded();
-        f.server().change(Change::Touched);
-        f.hear(false);
-        f.server().change(Change::Sent);
-        f.push().unwrap();
-        assert_eq!(f.trouble().as_deref(), Some("missing"));
-        f.restart();
-        f.queue(&draft);
-        f.push().unwrap();
-        assert_eq!(f.server().sends(), 0);
-        assert_eq!(f.state(), None);
-        assert_eq!(f.mailbox(|m| m.drafts()), Ok(vec![]));
+fn queue_requires_acknowledgement_when_the_gmail_copy_disappears_without_an_edit() {
+    let f = Fixture::new(Provider::Gmail);
+    let draft = f.uploaded();
+    let mut request = json!({
+        "op": "queue", "draft": draft, "sender": ME, "expectedRevision": draft.revision
     });
+    f.server().change(Change::Touched);
+    f.hear(false);
+    f.server().change(Change::Deleted);
+    f.push().unwrap();
+    assert_eq!(f.trouble().as_deref(), Some("missing"));
+
+    let engine = f.engine.as_ref().unwrap();
+    assert_eq!(
+        engine.execute(serde_json::from_value(request.clone()).unwrap()),
+        Err(Error::Store(spoke_store::Error::DraftMissing))
+    );
+    assert_eq!(f.state(), None);
+    assert_eq!(f.mailbox(|m| m.draft(&draft.id)), Ok(Some(draft.clone())));
+    assert_eq!(f.trouble().as_deref(), Some("missing"));
+
+    request["acknowledgeMissing"] = json!(true);
+    let queued = engine
+        .execute(serde_json::from_value(request).unwrap())
+        .unwrap();
+    assert_eq!(queued["draftId"], draft.id);
+    assert_eq!(f.state().as_deref(), Some("queued"));
+    assert_eq!(f.server().sends(), 0);
+}
+
+#[test]
+fn missing_copy_in_sent_is_found_before_another_submission() {
+    for keep_local in [false, true] {
+        each(|mut f| {
+            let draft = f.uploaded();
+            f.server().change(Change::Touched);
+            f.hear(false);
+            f.server().change(Change::Sent);
+            f.push().unwrap();
+            assert_eq!(f.trouble().as_deref(), Some("missing"));
+            if keep_local {
+                assert_eq!(f.mailbox(|m| m.keep_local(&draft.id)), Ok(draft.clone()));
+            }
+            f.restart();
+            f.assert_missing_review_required(&draft);
+            f.queue_after_review(&draft);
+            f.push().unwrap();
+            assert_eq!(f.server().sends(), 0);
+            assert_eq!(f.state(), None);
+            assert_eq!(f.mailbox(|m| m.drafts()), Ok(vec![]));
+        });
+    }
 }
 
 #[test]
@@ -1080,7 +1135,7 @@ fn a_different_version_in_sent_never_consumes_the_local_draft() {
         f.push().unwrap();
         assert_eq!(f.trouble().as_deref(), Some("missing"));
         f.restart();
-        f.queue(&draft);
+        f.queue_after_review(&draft);
         f.push().unwrap();
         assert_eq!(f.server().sends(), 0);
         f.restart();
@@ -1118,7 +1173,8 @@ fn a_moved_graph_copy_is_recognized_even_after_uploading_a_replacement() {
                 assert_eq!(f.server().drafts(), 1);
             }
             f.restart();
-            f.queue(&draft);
+            f.assert_missing_review_required(&draft);
+            f.queue_after_review(&draft);
             f.push().unwrap();
             assert_eq!(f.server().sends(), 0, "renewed={renewed} folder={place}");
             assert_eq!(f.state(), None, "renewed={renewed} folder={place}");
@@ -1157,7 +1213,7 @@ fn original_gmail_identifier_finds_the_renamed_copy_without_rewriting_its_header
     f.push().unwrap();
     assert_eq!(f.trouble().as_deref(), Some("missing"));
     f.restart();
-    f.queue(&draft);
+    f.queue_after_review(&draft);
     f.push().unwrap();
     assert_eq!(f.server().sends(), 0);
     assert_eq!(f.state(), None);

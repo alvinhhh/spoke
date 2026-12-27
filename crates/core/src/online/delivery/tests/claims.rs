@@ -74,7 +74,8 @@ fn a_late_save_supplies_the_immutable_id_for_a_missing_graph_copy() {
     });
     f.restart();
     f.mailbox(|m| m.retry_draft(&draft.id)).unwrap();
-    f.queue(&draft);
+    f.assert_missing_review_required(&draft);
+    f.queue_after_review(&draft);
     let next = f.mailbox(|m| m.claim(now())).unwrap().unwrap();
     assert_eq!(next.missing_copies.len(), 1);
     assert_eq!(next.missing_copies[0].item.as_deref(), Some("item1"));
@@ -293,14 +294,14 @@ fn partial_proof_of_the_original_draft_must_be_reviewed_before_retry() {
         .unwrap();
         f.server().items.clear();
         f.restart();
-        f.queue(&source);
+        f.queue_after_review(&source);
         f.push().unwrap();
         assert_eq!(f.server().sends(), 0);
         let pending = f.mailbox(|m| m.uncertain_sends()).unwrap().pop().unwrap();
         assert!(!pending.submitted);
         f.mailbox(|m| m.abandon(&source.id, &pending.internet_id, true))
             .unwrap();
-        f.queue(&source);
+        f.queue_after_review(&source);
         f.push().unwrap();
         assert_eq!(f.server().sends(), 1);
     });
@@ -394,7 +395,7 @@ fn an_edited_copy_in_the_feed_stops_the_pending_version_even_if_sent_search_lags
                     f.push().unwrap();
                     assert_eq!(f.trouble().as_deref(), Some("missing"));
                 }
-                f.queue(&local);
+                f.queue_after_review(&local);
                 let report = || {
                     f.hear(true);
                     // Simulate a stale Sent index without losing the feed evidence.
@@ -433,7 +434,7 @@ fn an_edited_copy_in_the_feed_stops_the_pending_version_even_if_sent_search_lags
                     Ok(local.clone())
                 );
                 f.restart();
-                f.queue(&local);
+                f.queue_after_review(&local);
                 f.push().unwrap();
                 assert_eq!(f.server().sends(), 1, "{case}");
             });

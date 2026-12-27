@@ -379,8 +379,8 @@ public sealed partial class Mail : IAsyncDisposable
         Call<JsonElement>(new { op = "abandon", accountId, draftId, internetId, confirmed = true }, lane: edits);
     public Task Discard(string accountId, string draftId, long? expectedRevision = null) =>
         Call<Unit>(new { op = "discard", accountId, draftId, expectedRevision }, lane: edits);
-    public Task<Outgoing> Queue(Draft draft, string? sender = null, long? expectedRevision = null) =>
-        Call<Outgoing>(new { op = "queue", draft, sender, expectedRevision }, lane: edits);
+    public Task<Outgoing> Queue(Draft draft, string? sender = null, long? expectedRevision = null, bool acknowledgeMissing = false) =>
+        Call<Outgoing>(new { op = "queue", draft, sender, expectedRevision, acknowledgeMissing }, lane: edits);
     public Task<Outgoing[]> Outbox(string? accountId = null) => Call<Outgoing[]>(new { op = "outbox", accountId });
     public async Task<Draft> CancelSend(Outgoing item)
     {

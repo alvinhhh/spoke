@@ -568,6 +568,8 @@ struct MailRequest: Encodable, Sendable {
     var restoreDelivery: DeliveryTracking.Selection?
     var undoDiscard: Bool? = nil
     var requireSingle: Bool?
+    /// Only for `queue`, after the user chose to send a draft that is gone on another device.
+    var acknowledgeMissing: Bool?
 }
 struct MailFailure: LocalizedError, Equatable, Sendable {
     let code: String
@@ -575,6 +577,7 @@ struct MailFailure: LocalizedError, Equatable, Sendable {
         switch code {
         case "invalid": return "Check the address, dates and attachment size."
         case "emptyReply": return "Write a reply or attach a file."
+        case "draftMissing": return "This draft was removed on another device and may have been sent there. Check Sent first."
         case "native": return "This version of Spoke needs a matching mail engine. Reinstall the app."
         case "storage": return "Couldn’t unlock the mail cache. Unlock this device and try again."
         case "certificate": return "Can’t verify the mail server certificate. Check the server name and device clock."

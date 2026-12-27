@@ -30,6 +30,10 @@ internal static class DraftSessionTests
         ("discard retry never adopts another revision", RetryDiscard),
         ("a refused discard verifies the saved indicator", VerifyAfterDiscard),
         ("failed send releases pending edits", FailedSend),
+        ("a missing draft needs fresh approval for the reviewed revision", MissingDraft),
+        ("a stale report or subjectless send needs a separate missing draft decision", MissingReview),
+        ("edits during refusal or review cancel the missing draft send", MissingReviewEdits),
+        ("missing draft approval stays with one account and tracking choice", MissingReviewScope),
         ("lost send response prevents a second send", LostSend),
         ("an empty reply is told from a written one", EmptyReply),
         ("a refused empty reply stays editable", RefusedEmptyReply),
@@ -633,6 +637,121 @@ internal static class DraftSessionTests
         await close;
         That(Sent(engine.Calls.Single(c => c.Op == "save").Request).Subject == subject && !session.Dirty,
             "A failed send leaves later edits available to close");
+    }
+
+    private static async Task MissingDraft()
+    {
+        bool senderGone = true;
+        var engine = new Recorder(new Script().On("save", r => Sent(r)).On("queue", r =>
+        {
+            if (!r.GetProperty("acknowledgeMissing").GetBoolean()) throw new MailException("draftMissing");
+            if (senderGone) throw new MailException("senderUnavailable");
+            return new Outgoing("work", "d1", "Quote", 2_000_000_000, "queued");
+        }));
+        await using var mail = new Mail(engine);
+        var session = new DraftSession(mail, Letter, Sender);
+        await Fails("draftMissing", () => session.Queue(Letter));
+        That(!session.SendUncertain && !session.Tracking.Locked && engine.Count("openDraft") == 0,
+            "A missing synced copy is a definite refusal and leaves the editor open");
+        session.Edit(d => d with { Body = "Updated" });
+        await Fails("changed", () => session.Queue(Letter, acknowledgeMissing: true));
+        That(engine.Count("queue") == 1, "The old approval never reaches the engine");
+        var current = session.Current;
+        await Fails("senderUnavailable", () => session.Queue(current, acknowledgeMissing: true));
+        senderGone = false;
+        await Fails("draftMissing", () => session.Queue(current));
+        await session.Queue(current, acknowledgeMissing: true);
+        var request = engine.Calls.Last().Request;
+        That(Sent(request).Matches(current) && Expected(request) == current.Revision && request.GetProperty("sender").GetString() == Sender,
+            "Only the newly confirmed message goes out with its sender and revision");
+    }
+
+    private static async Task MissingReview()
+    {
+        foreach (var known in new[] { false, true })
+        {
+            var draft = Letter with { Subject = "", Revision = known ? 3 : 0 };
+            var engine = new Recorder(new Script().On("save", Sent).On("queue", r =>
+            {
+                if (!r.GetProperty("acknowledgeMissing").GetBoolean()) throw new MailException("draftMissing");
+                return new Outgoing("work", "d1", "", 2_000_000_000, "queued");
+            }));
+            await using var mail = new Mail(engine);
+            var session = new DraftSession(mail, draft, Sender);
+            int reviews = 0;
+            Task<bool> Decide(Draft refused)
+            {
+                That(refused == session.Current && refused == (draft with { Revision = known ? 3 : 1 }),
+                    "The dialog names the exact stored revision, including a first save");
+                That(engine.Count("queue") == (known ? 0 : reviews + 1) &&
+                    engine.Calls.Where(c => c.Op == "queue").All(c => !c.Request.GetProperty("acknowledgeMissing").GetBoolean()),
+                    "An ordinary confirmation cannot acknowledge a missing copy");
+                return Task.FromResult(++reviews == 2);
+            }
+            var canceled = await session.QueueWithMissingReview(draft, null, known, Decide);
+            That(canceled == null && reviews == 1 && !session.Tracking.Locked && !session.SendUncertain &&
+                engine.Count("queue") == (known ? 0 : 1), "Cancel or Check Sent leaves the saved draft editable");
+            var sent = await session.QueueWithMissingReview(session.Current, null, known, Decide);
+            var request = engine.Calls.Last().Request;
+            That(reviews == 2 && sent?.DraftId == draft.Id && engine.Count("queue") == (known ? 1 : 3) &&
+                request.GetProperty("acknowledgeMissing").GetBoolean() && Sent(request).Matches(session.Current) &&
+                Expected(request) == session.Current.Revision, "Only an explicit second decision queues the reviewed draft");
+        }
+    }
+
+    private static async Task MissingReviewEdits()
+    {
+        foreach (var duringReview in new[] { false, true })
+        {
+            using var pause = new Pause();
+            var engine = new Recorder(new Script().On("queue", _ =>
+            {
+                pause.Hold();
+                throw new MailException("draftMissing");
+            }).On("save", Sent));
+            await using var mail = new Mail(engine);
+            var session = new DraftSession(mail, Letter, Sender);
+            string body = "";
+            session.Bind(() => body, value => body = value, d => d.Body, (d, value) => d with { Body = value }, lines: true);
+            int reviews = 0;
+            var send = session.QueueWithMissingReview(Letter, null, false, _ =>
+            {
+                reviews++;
+                body = "Typed during review";
+                return Task.FromResult(true);
+            });
+            await pause.Entered;
+            if (!duringReview) body = "Typed during refusal";
+            pause.Release();
+            await Fails("changed", () => send);
+            That(reviews == (duringReview ? 1 : 0) && engine.Count("queue") == 1 && session.Dirty &&
+                session.Current.Body == body, "Pending text prevents a stale review or approval");
+            await session.Flush();
+            That(Sent(engine.Calls.Last().Request).Body == body, "The editor can still save the new text");
+        }
+    }
+
+    private static async Task MissingReviewScope()
+    {
+        var settings = new TrackingSettings("work", false, null, false, true);
+        var engine = new Recorder(new Script().On("tracking", _ => settings)
+            .On("queue", _ => throw new MailException("draftMissing")));
+        await using var mail = new Mail(engine);
+        var session = new DraftSession(mail, Letter, Sender);
+        var other = new DraftSession(mail, Letter with { AccountId = "other" }, "sam@other.example");
+        int reviews = 0;
+        Task<bool> Approve(Draft _) { reviews++; return Task.FromResult(true); }
+        await Fails("changed", () => other.QueueWithMissingReview(Letter, null, true, Approve));
+        That(reviews == 0 && engine.Count("queue") == 0, "The same draft ID in another mailbox cannot inherit the decision");
+        await Fails("changed", () => session.QueueWithMissingReview(Letter, null, true, async _ =>
+        {
+            await session.Tracking.Load();
+            return true;
+        }));
+        That(engine.Count("queue") == 0, "New tracking information requires another review");
+        await Fails("draftMissing", () => session.QueueWithMissingReview(Letter, settings, false, Approve));
+        That(reviews == 1 && engine.Count("queue") == 2 && !session.Tracking.Locked && !session.SendUncertain,
+            "A second refusal ends the attempt without another prompt or automatic retry");
     }
 
     private static async Task LostSend()

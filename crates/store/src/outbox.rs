@@ -454,13 +454,14 @@ impl Mailbox {
     /// Queueing content that is known to have gone out already does not send it twice. The result
     /// is then `submitted` instead of `queued`.
     pub fn queue(&mut self, d: &Draft, now: i64) -> Result<Outbox> {
-        self.queue_if_current(d, now, None)
+        self.queue_if_current(d, now, None, false)
     }
     pub fn queue_if_current(
         &mut self,
         d: &Draft,
         now: i64,
         expected: Option<i64>,
+        acknowledge_missing: bool,
     ) -> Result<Outbox> {
         if d.account_id != self.account.id {
             return Err(Error::WrongAccount);
@@ -480,6 +481,13 @@ impl Mailbox {
         }
         if drafts::state(&tx, &d.id)? == drafts::CONFLICT {
             return Err(Error::Conflict);
+        }
+        // A copy may disappear while a confirmation dialog is open. That
+        // changes provider state without changing the local draft revision.
+        if drafts::needs_missing_review(&tx, &d.id)?
+            && !(acknowledge_missing && expected == Some(d.revision))
+        {
+            return Err(Error::DraftMissing);
         }
         let internet_id = evidence::previous(&tx, d)?.unwrap_or_else(evidence::message_id);
         evidence::prepare(&tx, &internet_id, d, &address::all_own(&self.account))?;

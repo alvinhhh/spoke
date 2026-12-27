@@ -84,7 +84,7 @@ struct ReplyTarget: Equatable, Sendable, CustomStringConvertible {
     }
 }
 
-private extension ComposeDraft {
+extension ComposeDraft {
     // Swift String equality accepts canonically equivalent spellings. A save must
     // confirm the actual bytes, including the reviewed message and attachment names.
     func matchesWrite(_ other: ComposeDraft) -> Bool {
@@ -97,7 +97,7 @@ private extension ComposeDraft {
             }
     }
 
-    func recoveredContent(for copy: ComposeDraft, revision: Int64) -> ComposeDraft {
+    fileprivate func recoveredContent(for copy: ComposeDraft, revision: Int64) -> ComposeDraft {
         ComposeDraft(id: copy.id, accountId: accountId, threadId: copy.threadId,
             to: to, cc: cc, bcc: bcc, subject: subject, body: body,
             attachments: attachments, revision: revision)
@@ -252,6 +252,8 @@ final class EditorSession: Identifiable {
     private var pending: ComposeDraft?
     private var lastSaved: ComposeDraft?
     private var unconfirmedSave: ComposeDraft?
+    /// The exact draft the engine refused because it is gone on another device. Only this can be approved.
+    @ObservationIgnored private var missingDraft: ComposeDraft?
     private var pendingDiscard: (request: MailRequest, delivery: DeliveryTracking.Selection?)?
     private let draftCall: @MainActor (MailRequest) async throws -> ComposeDraft
     var prepared: MailProposal?
@@ -432,16 +434,23 @@ final class EditorSession: Identifiable {
         }
     }
 
-    func queue(_ snapshot: ComposeDraft) async throws {
-        try await queue(snapshot) { try await self.engine.call($0, lane: .write) }
+    func queue(_ snapshot: ComposeDraft, acknowledgeMissing: Bool = false) async throws {
+        try await queue(snapshot, acknowledgeMissing: acknowledgeMissing) {
+            try await self.engine.call($0, lane: .write)
+        }
     }
 
-    func queue(_ snapshot: ComposeDraft, using submit: @MainActor (MailRequest) async throws -> MailQueue) async throws {
+    func queue(_ snapshot: ComposeDraft, acknowledgeMissing: Bool = false,
+               using submit: @MainActor (MailRequest) async throws -> MailQueue) async throws {
         guard !senderUnavailable else { throw MailFailure(code: "senderUnavailable") }
         guard !busy, !inOutbox, snapshot.id == id, snapshot.accountId == account.id,
               snapshot.threadId == replyThread, snapshot.matchesWrite(draft) else { throw MailFailure(code: "conflict") }
         if let hold = input.hold(for: draft.body) { throw hold }
         guard !snapshot.emptyReply(signature: account.signature) else { throw MailFailure(code: "emptyReply") }
+        // An approval covers one attempt with the draft the engine refused, never a later edit.
+        let refused = missingDraft
+        missingDraft = nil
+        guard !acknowledgeMissing || refused?.matchesWrite(snapshot) == true else { throw MailFailure(code: "conflict") }
         busy = true
         defer { busy = false }
         try await flush()
@@ -451,7 +460,8 @@ final class EditorSession: Identifiable {
         }
         committing = true
         defer { committing = false }
-        let request = MailRequest(op: "queue", draft: snapshot, sender: sender, expectedRevision: snapshot.revision)
+        var request = MailRequest(op: "queue", draft: snapshot, sender: sender, expectedRevision: snapshot.revision)
+        if acknowledgeMissing { request.acknowledgeMissing = true }
         let result: MailQueue
         do {
             result = try await submit(request)
@@ -460,6 +470,10 @@ final class EditorSession: Identifiable {
             }
         } catch let error as MailFailure where error.code == "emptyReply" {
             // Validation failed before the queue transaction began.
+            throw error
+        } catch let error as MailFailure where error.code == "draftMissing" {
+            // Refused inside the queue transaction, so nothing was queued.
+            missingDraft = snapshot
             throw error
         } catch let error as MailFailure where error.code == "senderUnavailable" {
             senderUnavailable = true
@@ -931,6 +945,15 @@ struct ComposeHost: View {
     @State private var selectedTool: WritingTool?
     @State private var snippets: [ComposerSnippet] = []
 
+    private func queue(_ draft: ComposeDraft, acknowledgeMissing: Bool = false) async throws {
+        do {
+            try await session.queue(draft, acknowledgeMissing: acknowledgeMissing)
+        } catch let error as MailFailure where error.code == "uncertain" && session.inOutbox {
+            // deliveryNotice closes the editor. A generic queue error would claim it never queued.
+        }
+        try? await workspace.loadSideLists()
+    }
+
     var body: some View {
         let account = session.account
         let local = workspace.enabledAI.contains(account.id)
@@ -986,15 +1009,9 @@ struct ComposeHost: View {
                          sample: account.sample, isForward: session.isForward, configureAssistance: { setup = true }, handoff: offerHandoff,
                          showOriginal: showOriginal, replyTarget: session.replyTarget, reviewConversation: reviewConversation,
                          endpoint: session.endpointWriter, paired: session.pairedWriter,
+                         sendMissing: { try await queue($0, acknowledgeMissing: true) },
                          actions: ComposerActions(autosave: session.autosave,
-                            queueSend: { draft in
-                                do {
-                                    try await session.queue(draft)
-                                } catch let error as MailFailure where error.code == "uncertain" && session.inOutbox {
-                                    // deliveryNotice closes the editor. A generic queue error would claim it never queued.
-                                }
-                                try? await workspace.loadSideLists()
-                            },
+                            queueSend: { try await queue($0) },
                             cancelSend: {
                                 try await session.cancel()
                                 try? await workspace.loadSideLists()

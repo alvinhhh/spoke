@@ -247,8 +247,11 @@ internal class Setup(
             clearConfirmation()
             return null
         }
-        if (field.text.isBlank()) return servers.takeIf { canRetrySaved && outgoingField.text.isBlank() }
-        if (differentSmtpPassword && outgoingField.text.isBlank()) return null
+        if (field.text.isEmpty() && outgoingField.text.isEmpty()) return servers.takeIf { canRetrySaved }
+        if (field.text.isBlank()) return null
+        if (differentSmtpPassword) {
+            if (outgoingField.text.isBlank()) return null
+        } else if (outgoingField.text.isNotEmpty()) return null
         return servers
     }
 
@@ -257,14 +260,18 @@ internal class Setup(
     fun connect(field: TextFieldState = password, outgoingField: TextFieldState = outgoingPassword) {
         if (connecting) return
         val servers = confirmed(field, outgoingField) ?: return
+        val submitted = field.text
+        val submittedOutgoing = outgoingField.text
         connecting = true
         work {
             try {
                 if (confirmed(field, outgoingField) != servers) return@work
+                // A late keyboard edit must not turn a replacement into a saved-password retry.
+                if (!submitted.contentEquals(field.text) || !submittedOutgoing.contentEquals(outgoingField.text)) return@work
                 // Copying often adds a space or a line break, which is never part of an app password.
-                val incoming = field.text.trim().toString().ifEmpty { null }
+                val incoming = submitted.trim().toString().ifEmpty { null }
                 val account = host.auth.connect(engine, servers, incoming, expected,
-                    outgoingPassword = if (differentSmtpPassword && incoming != null) outgoingField.text.trim().toString() else null,
+                    outgoingPassword = if (differentSmtpPassword && incoming != null) submittedOutgoing.trim().toString() else null,
                     retrySeparate = savedSeparate)
                 if (!current()) return@work
                 clearConfirmation()
@@ -322,26 +329,37 @@ internal fun Throwable.connecting() = MailError(when (code) {
     }
     // A problem appears next to the button that led to it.
     LaunchedEffect(setup.problem) { if (setup.problem != null) scroll.animateScrollTo(scroll.maxValue) }
-    Scaffold(modifier.imePadding().semantics { paneTitle = pane }, topBar = {
-        Bar(scroll.canScrollBackward) {
-            TopAppBar(title = { Text(if (setup.expected == null) "Add account" else "Sign in again", Modifier.semantics { heading() }) }, navigationIcon = {
-                Action(Icons.AutoMirrored.Outlined.ArrowBack, "Back", Modifier.padding(start = 4.dp), onClick = vm::back)
-            })
-        }
-    }, bottomBar = { SetupActions(vm, setup) }, snackbarHost = { SnackbarHost(messages) }) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding).verticalScroll(scroll).padding(horizontal = Edge).padding(top = 8.dp, bottom = 24.dp)) {
-            val form = setup.form
-            when (setup.step) {
-                Setup.Step.Address -> AddressStep(vm, setup)
-                Setup.Step.Servers -> if (form != null) ServersStep(form, setup.known)
-                Setup.Step.Connect -> when (setup.load) {
-                    Setup.Load.Loading -> Note("Loading server settings…", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                    Setup.Load.Failed -> Problem("Couldn’t load saved server settings.", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                    Setup.Load.Idle -> setup.confirmation?.let { ConnectStep(setup, it) }
-                }
+    BoxWithConstraints(modifier.imePadding().semantics { paneTitle = pane }) {
+        // A wrapped action bar and the keyboard can otherwise leave no room for the focused field.
+        val scrollActions = maxHeight < 320.dp
+        Scaffold(topBar = {
+            Bar(scroll.canScrollBackward) {
+                TopAppBar(title = { Text(if (setup.expected == null) "Add account" else "Sign in again", Modifier.semantics { heading() }) }, navigationIcon = {
+                    Action(Icons.AutoMirrored.Outlined.ArrowBack, "Back", Modifier.padding(start = 4.dp), onClick = vm::back)
+                })
             }
-            setup.problem?.let { Problem(MailError(it).description, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+        }, bottomBar = { if (!scrollActions) SetupActions(vm, setup) }, snackbarHost = { SnackbarHost(messages) }) { padding ->
+            Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).verticalScroll(scroll)) {
+                SetupFields(vm, setup)
+                if (scrollActions) SetupActions(vm, setup)
+            }
         }
+    }
+}
+
+@Composable private fun SetupFields(vm: Mailbox, setup: Setup) {
+    Column(Modifier.fillMaxWidth().padding(horizontal = Edge).padding(top = 8.dp, bottom = 24.dp)) {
+        val form = setup.form
+        when (setup.step) {
+            Setup.Step.Address -> AddressStep(vm, setup)
+            Setup.Step.Servers -> if (form != null) ServersStep(form, setup.known)
+            Setup.Step.Connect -> when (setup.load) {
+                Setup.Load.Loading -> Note("Loading server settings…", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                Setup.Load.Failed -> Problem("Couldn’t load saved server settings.", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                Setup.Load.Idle -> setup.confirmation?.let { ConnectStep(setup, it) }
+            }
+        }
+        setup.problem?.let { Problem(MailError(it).description, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
     }
 }
 
@@ -414,14 +432,20 @@ private fun MailSettings.explanation(available: Boolean) = when {
 
 @Composable private fun ServersStep(form: ServerForm, known: Boolean) {
     var typing by remember { mutableStateOf(false) }
+    val smtpFocus = remember { FocusRequester() }
     if (!known) Note("Spoke does not know the servers for this address. Your provider lists them in its help pages.", Modifier.padding(bottom = 16.dp))
     Heading("Incoming mail")
     Line("Incoming protocol", detail = form.provider.protocol, inset = 0.dp) { typing = true }
     val showHints = known || form.provider == Provider.pop3 || form.host.text.isNotBlank() || form.smtpHost.text.isNotBlank()
-    key(form.provider) { Server("Incoming", form.host, form.port, form.user, ImeAction.Next, if (showHints) form.provider.protocol else null) }
+    key(form.provider) {
+        Server("Incoming", form.host, form.port, form.user, if (showHints) form.provider.protocol else null) {
+            smtpFocus.requestFocus()
+        }
+    }
     EncryptionChoice("Incoming encryption", form.incomingStartTls, form.provider, form::encryptIncoming)
     Heading("Outgoing mail", Modifier.padding(top = 24.dp, bottom = 4.dp))
-    Server("Outgoing", form.smtpHost, form.smtpPort, form.smtpUser, ImeAction.Done, if (showHints) "SMTP" else null)
+    Server("Outgoing", form.smtpHost, form.smtpPort, form.smtpUser, if (showHints) "SMTP" else null,
+        Modifier.focusRequester(smtpFocus))
     EncryptionChoice("Outgoing encryption", form.startTls, choose = form::encrypt)
     if (typing) Choice("Incoming protocol", listOf(Provider.imap, Provider.pop3).map { it to it.protocol }, form.provider,
         "IMAP keeps this device and the server in step. POP3 only downloads mail.", { typing = false }, form::choose)
@@ -440,11 +464,13 @@ private fun encryption(startTls: Boolean, incoming: Provider? = null) = when {
         dismiss = { open = false }, choose = choose)
 }
 
-@Composable private fun Server(direction: String, host: TextFieldState, port: TextFieldState, user: TextFieldState, last: ImeAction, protocol: String?) {
+@Composable private fun Server(direction: String, host: TextFieldState, port: TextFieldState, user: TextFieldState,
+                               protocol: String?, hostModifier: Modifier = Modifier, next: (() -> Unit)? = null) {
     val hint = if (protocol != null && host.text.isBlank()) "Enter your provider’s $protocol server." else null
-    Input(host, "$direction server", KeyboardType.Uri, Modifier.fillMaxWidth(), hint = hint)
+    Input(host, "$direction server", KeyboardType.Uri, hostModifier.fillMaxWidth(), hint = hint)
     Input(port, "$direction port", KeyboardType.Number, Modifier.fillMaxWidth().padding(top = 8.dp), digits = true)
-    Input(user, "$direction user name", KeyboardType.Email, Modifier.fillMaxWidth().padding(top = 8.dp), last)
+    Input(user, "$direction user name", KeyboardType.Email, Modifier.fillMaxWidth().padding(top = 8.dp),
+        if (next == null) ImeAction.Done else ImeAction.Next, perform = next)
 }
 
 /** Both servers in full, then their credentials. Nothing has been sent to them yet. */
@@ -476,27 +502,33 @@ private fun encryption(startTls: Boolean, incoming: Provider? = null) = when {
         Text("Use a different password for SMTP", Modifier.weight(1f).padding(start = 8.dp, top = 12.dp, bottom = 12.dp),
             style = MaterialTheme.typography.bodyMedium)
     }
+    key(field, outgoingField) {
+        PasswordInput(field, if (separate) "Incoming app password" else "App password", !setup.connecting,
+            if (separate) ImeAction.Next else ImeAction.Done, next = if (separate) { { outgoingFocus.requestFocus() } } else null)
+        if (separate) PasswordInput(outgoingField, "SMTP app password", !setup.connecting, ImeAction.Done,
+            Modifier.focusRequester(outgoingFocus))
+    }
     val support = "Create app passwords in your provider’s security settings. Do not use your normal password." +
         when {
             !setup.canRetrySaved -> ""
             separate -> " Leave both fields empty to retry the saved passwords."
             else -> " Leave this field empty to retry the saved password."
         }
-    PasswordInput(field, if (separate) "Incoming app password" else "App password", support, !setup.connecting,
-        if (separate) ImeAction.Next else ImeAction.Done, next = if (separate) { { outgoingFocus.requestFocus() } } else null)
-    if (separate) PasswordInput(outgoingField, "SMTP app password", null, !setup.connecting, ImeAction.Done,
-        Modifier.focusRequester(outgoingFocus))
+    Note(support, Modifier.padding(top = 8.dp))
 }
 
-@Composable private fun PasswordInput(state: TextFieldState, label: String, support: String?, enabled: Boolean,
+@Composable private fun PasswordInput(state: TextFieldState, label: String, enabled: Boolean,
                                      action: ImeAction, modifier: Modifier = Modifier, next: (() -> Unit)? = null) {
-    var visible by remember(state) { mutableStateOf(false) }
+    var visible by remember(state, enabled) { mutableStateOf(false) }
+    val whitespaceOnly = state.text.isNotEmpty() && state.text.isBlank()
     OutlinedSecureTextField(state, modifier.fillMaxWidth().padding(top = 16.dp), enabled = enabled, label = { Text(label) },
-        supportingText = support?.let { { Text(it) } }, trailingIcon = {
+        isError = whitespaceOnly,
+        supportingText = if (whitespaceOnly) { { Text("A password can’t contain only spaces.") } } else null,
+        trailingIcon = {
             val action = if (visible) "Hide" else "Show"
             TextButton(onClick = { visible = !visible }, Modifier.padding(end = 4.dp).semantics {
                 contentDescription = "$action ${label.lowercase()}"
-            }) { Text(action) }
+            }, enabled = enabled) { Text(action) }
         },
         textObfuscationMode = if (visible) TextObfuscationMode.Visible else TextObfuscationMode.RevealLastTyped,
         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Password, imeAction = action),

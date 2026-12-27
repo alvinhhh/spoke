@@ -79,7 +79,8 @@ internal fun crossAccountSenders(rows: List<Row>): Set<String> {
     }
     val showCompose = !selecting && !vm.searching
     val listPadding = PaddingValues(bottom = if (showCompose) ComposeSize + 32.dp else 0.dp)
-    Scaffold(modifier, topBar = {
+    val listPane = if (split) modifier.semantics { paneTitle = "Message list" } else modifier
+    Scaffold(listPane, topBar = {
         Bar(list.canScrollBackward && !starting, 0.dp) {
             if (selecting) SelectionTitle(vm)
             else Column(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)).padding(top = 8.dp)) {

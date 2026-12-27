@@ -38,6 +38,8 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.pointer.PointerIcon
+import androidx.compose.ui.input.pointer.pointerHoverIcon
 import android.text.format.Formatter
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -45,6 +47,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
@@ -125,7 +128,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
     var allow by remember(key) { mutableStateOf(false) }
     val context = LocalContext.current
     if (draftOnly == null) PrepareReply(vm, vm.writing, account, key)
-    Scaffold(modifier, topBar = {
+    Scaffold(modifier.then(if (back == null) Modifier.semantics { paneTitle = "Conversation" } else Modifier), topBar = {
         Bar(list.canScrollBackward) {
             // The mailbox stays named while a long thread scrolls.
             TopAppBar(title = {
@@ -195,9 +198,12 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                             tint = LocalPalette.current.star)
                     }
                     val local = vm.localLabels.byLabel().filter { it.on.isNotEmpty() }.map { it.name }
-                    for ((kind, labels) in listOf("Labels" to visibleLabels(thread.flatMap { it.labels }), "Auto-labels" to local))
-                        if (labels.isNotEmpty()) Text("$kind: ${labels.joinToString()}", Modifier.padding(top = 4.dp),
-                            MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                    for ((kind, labels) in listOf("Labels" to visibleLabels(thread.flatMap { it.labels }), "Auto-labels" to local)) {
+                        if (labels.isNotEmpty()) {
+                            Text("$kind: ${labels.joinToString()}", Modifier.padding(top = 4.dp),
+                                MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
                     vm.followUps.forEach { item ->
                         key(item.draftId) { FollowUpLine(vm, key, item, clock, inList = false) }
                     }
@@ -391,8 +397,12 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                         Text("From: ${dialog.sender}", color = quiet, style = type.bodyMedium)
                         HorizontalDivider(Modifier.padding(vertical = 4.dp))
                         Text("To: ${draft.to.ifBlank { "None" }}", style = type.bodyMedium)
-                        if (draft.cc.isNotBlank()) Text("Cc: ${draft.cc}", style = type.bodyMedium)
-                        if (draft.bcc.isNotBlank()) Text("Bcc: ${draft.bcc}", style = type.bodyMedium)
+                        if (draft.cc.isNotBlank()) {
+                            Text("Cc: ${draft.cc}", style = type.bodyMedium)
+                        }
+                        if (draft.bcc.isNotBlank()) {
+                            Text("Bcc: ${draft.bcc}", style = type.bodyMedium)
+                        }
                         HorizontalDivider(Modifier.padding(vertical = 4.dp))
                         reply.savedPreview()?.let { DraftBodyPreview(it) }
                         DraftTimestamp(clock.brief(dialog.row.updated, vm.minute), clock.full(dialog.row.updated),
@@ -506,7 +516,7 @@ internal fun Message.route() = buildString {
     val interactions = remember { MutableInteractionSource() }
     val focused = interactions.collectIsFocusedAsState()
     val focusInk = MaterialTheme.colorScheme.primary
-    return then(if (enabled) Modifier.rowHover(interactions).drawBehind {
+    return then(if (enabled) Modifier.pointerHoverIcon(PointerIcon.Hand).rowHover(interactions).drawBehind {
         if (focused.value) {
             val stroke = 2.dp.toPx()
             drawRect(focusInk, Offset(stroke / 2, stroke / 2),

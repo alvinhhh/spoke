@@ -706,6 +706,28 @@ class ScreenTest {
         field("Subject").assertTextContains("Proofs")
     }
 
+    @Test fun missingAtQueueRequiresANewConfirmationEvenWhenTheOverviewFails() {
+        start {
+            fake.install()
+            fake.drafts["d"] = Draft("d", "work", to = "maya@paper.example, ", subject = "Proofs", body = "See attached.", revision = 2)
+        }
+        tap("Inbox"); tap("Drafts"); row("Proofs").performClick()
+        tap("Simulate send")
+        shown("The message mentions an attachment")
+        assertTrue(fake.operations("queue").isEmpty())
+        fake.issues["work"] = DeliveryIssues(listOf(DraftTrouble("d", "missing")), emptyList(), emptyList())
+        fake.failures["mailboxOverview"] = "storage"
+        tap("Send anyway")
+        shown("may already have been sent from another device")
+        assertNull(fake.operations("queue").single()["acknowledgeMissing"])
+        assertTrue(fake.outbox.isEmpty())
+        fake.failures.remove("mailboxOverview")
+        tap("Send anyway")
+        assertEquals(2, fake.operations("queue").size)
+        assertEquals(JsonPrimitive(true), fake.operations("queue").last()["acknowledgeMissing"])
+        assertEquals(setOf("d"), fake.outbox.keys)
+    }
+
     @Test fun draftMissingAtTheProviderCanBeUploadedAgain() {
         start {
             fake.install()
@@ -1187,15 +1209,28 @@ class ScreenTest {
     @Config(qualifiers = "w1280dp-h800dp-land-mdpi")
     @Test fun wideWindowKeepsTheListBesideTheThread() {
         start()
+        val messageList = SemanticsMatcher.expectValue(SemanticsProperties.PaneTitle, "Message list")
+        fun checkMessageList() {
+            rule.onAllNodes(messageList).assertCountEquals(1)
+            rule.onNode(messageList).assertIsDisplayed()
+            quote.assert(hasAnyAncestor(messageList))
+            weekend.assert(hasAnyAncestor(messageList))
+        }
         shown("No message selected")
+        checkMessageList()
         quote.performClick()
         rule.onNode(hasContentDescription("Back")).assertDoesNotExist()
         rule.onNode(hasText("Reply") and hasClickAction()).assertIsDisplayed()
         quote.assertIsSelected().assert(hasStateDescription("Open, Unread"))
+        checkMessageList()
         weekend.assertIsDisplayed().performClick()
         // The list shows the start of the message too, but only the thread is not a button.
         rule.onNode(hasText("I booked the 10 am wheel class", substring = true) and hasClickAction().not()).assertIsDisplayed()
         rule.onNode(hasContentDescription("Compose") and hasClickAction()).assertIsDisplayed()
+        checkMessageList()
+        back()
+        shown("No message selected")
+        checkMessageList()
     }
 
     @Test fun controlsAreLargeEnoughToTouch() {

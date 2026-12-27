@@ -368,11 +368,13 @@ internal class Mailbox(
         refreshingAccounts || changingAddress || removal != null || removing ||
         writing.page != null || writing.using || writing.asking != null
 
+    private val composeInProgress get() = preparingEditor || editor != null || senderChoice != null ||
+        savedReply != null || otherReply != null || threadDraftDialog != null || openingThreadDraft
+
     private fun resumeReminder() {
         val tap = pendingReminder ?: return
         // Keep only the tap. The group may expire while a draft loads, a dialog is open or a save fails.
-        if (preparingEditor || editor != null || senderChoice != null || savedReply != null ||
-            otherReply != null || threadDraftDialog != null || openingThreadDraft) return
+        if (composeInProgress) return
         resolvingTap = scope.launch {
             while (isActive) {
                 if (reminderBlocked()) snapshotFlow { reminderBlocked() }.first { !it }
@@ -1409,11 +1411,17 @@ internal class Mailbox(
     fun upload(accountId: String, draftId: String) {
         work { engine.retryDraft(accountId, draftId); refreshBoxes(); sync.expect(accountId, now()) }
     }
-    fun send(current: Editor? = editor, revision: Long? = current?.draft?.revision) {
+    fun send(current: Editor? = editor, revision: Long? = current?.draft?.revision,
+             confirmed: SendCautions? = null, onMissing: (Draft) -> Unit = { notice = Notice(MISSING_DRAFT) }) {
         if (current == null || editor !== current || current.draft.revision != revision) return
         if (!current.check()) return
         val reminder = current.draft.remindAt
-        current.send(unconfirmed = {
+        current.send(acknowledgeMissing = confirmed?.acknowledgesMissing(current) == true, onMissing = {
+            val rejected = current.draft
+            refreshBoxes()
+            boxes?.join()
+            if (editor === current && current.draft === rejected) onMissing(rejected)
+        }, unconfirmed = {
             if (editor === current) closed()
             refreshBoxes()
             notice = Notice("Send status unknown. Check Outbox and Sent before sending again.", "Open Outbox") {
@@ -1432,26 +1440,31 @@ internal class Mailbox(
             notice = Notice(if (later) "Scheduled" else if (sample) "Sending (simulated)" else "Sending", "Undo") { recover(item) }
         }
     }
+    private fun takeBack(accountId: String, inDrafts: String, action: suspend () -> Draft?): Job {
+        // Always recover the draft. A new compose request or mailbox change only supersedes opening it.
+        val version = composeVersion
+        val owner = account(accountId)?.takeUnless { composeInProgress || removing }
+        return work {
+            val draft = try { action() } finally { refreshBoxes() } ?: return@work
+            if (owner != null && version == composeVersion && editor == null && !removing &&
+                (filter == null || filter == accountId) && account(accountId) == owner && draft.accountId == accountId) {
+                edit(owner, draft)
+            } else notice = Notice(inDrafts)
+        }
+    }
     /** Takes a message back out of the outbox, if it has not started sending. */
-    fun recover(item: Outbox) = work {
-        val draft = try { engine.cancelSend(item) } catch (e: MailError) {
-            refreshBoxes()
+    fun recover(item: Outbox) = takeBack(item.accountId, "Not sent. The message is in Drafts.") {
+        try { engine.cancelSend(item) } catch (e: MailError) {
             if (e.code == "conflict") {
                 notice = Notice("Send changed elsewhere. Check Drafts and Outbox.")
-                return@work
+                return@takeBack null
             }
             throw if (e.code == "uncertain") MailError("sending") else e
         }
-        refreshBoxes()
-        // Another draft can be open by now. It stays open.
-        if (editor == null) edit(draft) else notice = Notice("Not sent. The message is in Drafts.")
     }
     /** For a message that may have been delivered. Call only after saying so. */
-    fun editAgain(send: UncertainSend) = work {
-        try {
-            val draft = engine.abandon(send)
-            if (editor == null && !removing) edit(draft) else notice = Notice("The message is in Drafts.")
-        } finally { refreshBoxes() }
+    fun editAgain(send: UncertainSend) = takeBack(send.accountId, "The message is in Drafts.") {
+        engine.abandon(send)
     }
     fun dismissLostEdits(accountId: String) = work { engine.dismissLostEdits(accountId); sync.reread(accountId) }
     fun retry(accountId: String) = work { engine.retry(accountId); sync.expect(accountId, now()) }

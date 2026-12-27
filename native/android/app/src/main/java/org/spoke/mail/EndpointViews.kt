@@ -10,7 +10,11 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
@@ -61,15 +65,23 @@ private const val fictional = "Use fictional text only. Don’t paste real mail 
     var open by remember { mutableStateOf(false) }
     var failure by remember { mutableStateOf<String?>(null) }
     var refresh by remember { mutableIntStateOf(0) }
+    fun reload() {
+        open = false
+        saved = null
+        failure = null
+        refresh++
+    }
     LaunchedEffect(refresh) {
-        try { saved = client.status(account); failure = null }
+        try { saved = client.status(account) }
         catch (e: CancellationException) { throw e }
-        catch (e: Exception) { saved = null; failure = e.endpointProblem() }
+        catch (e: Exception) { failure = e.endpointProblem() }
     }
     val status = saved
     val label = status?.endpoint?.let { "${it.provider.title} · ${it.model}" } ?: if (status == null) "Checking…" else "Off"
-    Line(account.email, detail = failure ?: label) { if (status == null) refresh++ else open = true }
-    if (open && status != null) EndpointForm(client, account, status) { open = false; refresh++ }
+    Line(account.email, detail = failure ?: label, trailing = {
+        if (failure != null) TextButton(onClick = ::reload) { Text("Retry") }
+    }, onClick = if (status == null) null else ({ open = true }))
+    if (open && status != null) EndpointForm(client, account, status, ::reload)
 }
 
 @Composable private fun EndpointForm(client: Endpoints, account: Account, saved: EndpointStatus, close: () -> Unit) {
@@ -78,29 +90,31 @@ private const val fictional = "Use fictional text only. Don’t paste real mail 
     var choosing by remember { mutableStateOf(false) }
     var base by remember { mutableStateOf(TextFieldState(saved.endpoint?.baseUrl.orEmpty())) }
     var model by remember { mutableStateOf(TextFieldState(saved.endpoint?.model.orEmpty())) }
-    var candidate by remember { mutableStateOf<EndpointStatus?>(null) }
-    var models by remember { mutableStateOf<List<String>?>(null) }
+    val url = base.text.toString()
+    var candidate by remember(provider, url) { mutableStateOf<EndpointStatus?>(null) }
+    var models by remember(provider, url) { mutableStateOf<List<String>?>(null) }
+    var error by remember(provider, url) { mutableStateOf<String?>(null) }
     var removing by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
     // Never use a saveable field for credentials. Changing destinations drops the pending key.
     val secret = remember(candidate?.endpointId) { TextFieldState() }
     DisposableEffect(secret) { onDispose { secret.clearText() } }
 
-    fun work(block: suspend () -> Unit) {
+    fun work(onFailure: () -> Unit = {}, block: suspend () -> Unit) {
         if (busy) return
         busy = true
         error = null
         scope.launch {
             try { block() }
             catch (e: CancellationException) { throw e }
-            catch (e: Exception) { error = e.endpointProblem() }
+            catch (e: Exception) { onFailure(); error = e.endpointProblem() }
             finally { busy = false }
         }
     }
     fun inspect() {
         val input = Endpoint(provider, model.text.trim().toString(), if (provider.custom) base.text.trim().toString() else "")
-        work { candidate = client.inspect(account, input) }
+        // A failed model selection should retry inspection, never repeat the lookup.
+        work(onFailure = { candidate = null }) { candidate = client.inspect(account, input) }
     }
 
     val route = candidate
@@ -108,19 +122,36 @@ private const val fictional = "Use fictional text only. Don’t paste real mail 
     val lookup = endpoint?.model?.isEmpty() == true
     key(account, route, client.selection(account)) {
         Sheet(close, if (route == null) "Composer endpoint" else if (lookup) "Review model lookup" else "Review setup") {
+            val focus = LocalFocusManager.current
             Panel {
                 if (route == null || endpoint == null) {
+                    val urlFocus = remember { FocusRequester() }
+                    fun review() {
+                        if (busy) return
+                        if (provider.custom && base.text.isBlank()) {
+                            urlFocus.requestFocus()
+                            return
+                        }
+                        focus.clearFocus()
+                        inspect()
+                    }
                     Heading(account.email)
-                    Line("Provider", inset = 0.dp, detail = provider.title) { if (!busy) choosing = true }
-                    if (provider.custom) OutlinedTextField(base, Modifier.fillMaxWidth(), enabled = !busy,
+                    Line("Provider", inset = 0.dp, detail = provider.title, onClick = if (busy) null else ({
+                        focus.clearFocus()
+                        choosing = true
+                    }))
+                    if (provider.custom) OutlinedTextField(base, Modifier.fillMaxWidth().focusRequester(urlFocus), enabled = !busy,
                         label = { Text("API base URL") }, supportingText = { Text("Use HTTPS outside loopback. Leave credentials out.") },
-                        lineLimits = TextFieldLineLimits.SingleLine, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri))
+                        lineLimits = TextFieldLineLimits.SingleLine, keyboardOptions = KeyboardOptions(
+                            autoCorrectEnabled = false, keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next))
                     OutlinedTextField(model, Modifier.fillMaxWidth(), enabled = !busy,
-                        label = { Text("Model ID") }, supportingText = { Text("Leave blank to review a model list request.") },
-                        lineLimits = TextFieldLineLimits.SingleLine, keyboardOptions = KeyboardOptions(autoCorrectEnabled = false))
+                        label = { Text("Model ID") }, placeholder = { Text("Leave blank to list models") },
+                        lineLimits = TextFieldLineLimits.SingleLine,
+                        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Done),
+                        onKeyboardAction = { review() })
                     MainButton(if (model.text.isBlank()) "Review model lookup" else "Review setup",
-                        enabled = !busy && (!provider.custom || base.text.isNotBlank()), onClick = ::inspect)
-                    if (saved.enabled) TextButton(onClick = { removing = true }, enabled = !busy) { Text("Disconnect") }
+                        enabled = !busy && (!provider.custom || base.text.isNotBlank()), onClick = ::review)
+                    if (saved.enabled) TextButton(onClick = { focus.clearFocus(); removing = true }, enabled = !busy) { Text("Disconnect") }
                 } else {
                     Destination(account, endpoint, route.loopback)
                     Detail(if (lookup) "Requests the model list once. No mail is included. A listed model may still deny access."
@@ -128,6 +159,8 @@ private const val fictional = "Use fictional text only. Don’t paste real mail 
                     val reuse = saved.endpointId == route.endpointId
                     OutlinedSecureTextField(secret, Modifier.fillMaxWidth(), enabled = !busy, label = { Text("API key") },
                         textObfuscationMode = TextObfuscationMode.Hidden,
+                        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                        onKeyboardAction = { focus.clearFocus() },
                         supportingText = { Text(when {
                             reuse -> "Leave blank to keep the saved key, if any."
                             route.loopback -> "Optional for loopback."
@@ -135,6 +168,7 @@ private const val fictional = "Use fictional text only. Don’t paste real mail 
                         }) })
                     Approval(if (lookup) "Request models" else "Save endpoint",
                         !busy && (reuse || route.loopback || secret.text.isNotBlank())) { approval ->
+                        focus.clearFocus()
                         work {
                             val key = secret.text.trim().toString().ifEmpty { null }
                             if (lookup) {
@@ -144,7 +178,7 @@ private const val fictional = "Use fictional text only. Don’t paste real mail 
                             } else { client.setup(account, saved, route, key, approval); close() }
                         }
                     }
-                    if (!busy) TextButton(onClick = { candidate = null; error = null }) { Text("Edit endpoint") }
+                    if (!busy) TextButton(onClick = { focus.clearFocus(); candidate = null; error = null }) { Text("Edit endpoint") }
                 }
                 error?.let { Problem(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -153,7 +187,7 @@ private const val fictional = "Use fictional text only. Don’t paste real mail 
         }
     }
     if (choosing) Choice("Provider", ModelProvider.entries.map { it to it.title }, provider, dismiss = { choosing = false }) {
-        if (provider != it) { provider = it; model = TextFieldState(); base = TextFieldState(); error = null }
+        if (provider != it) { provider = it; model = TextFieldState(); base = TextFieldState() }
     }
     models?.let { items ->
         Choice("Model", items.map { it to it }, null, dismiss = { models = null }) {

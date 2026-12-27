@@ -6,6 +6,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
@@ -100,25 +101,35 @@ internal fun Mailbox.clearedInboxes(): List<String> {
         Column(Modifier.fillMaxSize().padding(padding).verticalScroll(scroll).padding(bottom = 24.dp)) {
             Quiet(account.email)
             if (problem != null) Problem(MailError(problem).description, Modifier.padding(horizontal = Edge), "Try again") { vm.records.refresh(all = true) }
-            if (history != null) Record(account, history) { action -> vm.records.change(account.id, action) { vm.notice = Notice(it.description()) } }
+            if (history != null) Record(account, history, problem == null) { action -> vm.records.change(account.id, action) { vm.notice = Notice(it.description()) } }
             else if (problem == null) Waiting()
         }
     }
 }
 
-@Composable private fun Record(account: Account, history: InboxHistory, change: (HistoryAction) -> Unit) {
-    var erasing by remember { mutableStateOf(false) }
+@Composable private fun Record(account: Account, history: InboxHistory, available: Boolean, change: (HistoryAction) -> Unit) {
+    var erasing by remember(account.id) { mutableStateOf(false) }
     Toggle("Count cleared days", history.enabled) { change(if (it) HistoryAction.enable else HistoryAction.disable) }
-    Quiet("A day counts when you clear the whole inbox on this device and every change is synced. Snoozed mail still counts as inbox mail. The history stays on this device.")
+    Quiet("A day counts after you clear the inbox here and all changes sync. Snoozed mail stays in the count. History stays on this device.")
     if (history.enabled || history.days > 0) {
-        Text(if (history.enabled) history.state else "Paused. The history is kept.",
-            Modifier.padding(horizontal = Edge, vertical = 16.dp).semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.titleMedium)
-        Value("Current streak", days(history.streak))
-        Value("Longest streak", days(history.best))
-        Value("Days cleared", "${history.days}")
-        Section("Milestones")
-        history.milestones.forEach {
-            Value(if (it.days == 1) "First clear" else "${it.days} days in a row", if (it.earned) "Reached" else "", if (it.earned) null else "Not reached")
+        if (available) {
+            Text(if (history.enabled) history.state else "Paused. The history is kept.",
+                Modifier.padding(horizontal = Edge).padding(top = 16.dp, bottom = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                style = MaterialTheme.typography.titleMedium)
+            if (history.days == 0) Quiet("No days recorded")
+        }
+        if (history.days > 0) {
+            Value("Days cleared", history.days.toString())
+            if (available && history.enabled && history.complete && history.streak > 0) {
+                Value("Current streak", days(history.streak))
+            }
+            if (history.best > 0) Value("Longest streak", days(history.best))
+        }
+        if (history.milestones.isNotEmpty()) {
+            Section("Milestones")
+            history.milestones.forEach {
+                Value(if (it.days == 1) "First clear" else "${it.days} days in a row", if (it.earned) "Reached" else null)
+            }
         }
     }
     if (history.days > 0) Line("Erase history") { erasing = true }
@@ -126,8 +137,18 @@ internal fun Mailbox.clearedInboxes(): List<String> {
         "Erase", { erasing = false }) { change(HistoryAction.reset) }
 }
 
-/** A name and its value, which screen readers read together. [state] is only for them. */
-@Composable private fun Value(name: String, value: String, state: String? = null) =
-    Line(name, Modifier.semantics(mergeDescendants = true) { if (state != null) stateDescription = state }, trailing = {
-        Text(value, Modifier.padding(start = 16.dp), MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge)
-    })
+/** Keep the value with its label in TalkBack even when it wraps onto a second line. */
+@Composable private fun Value(name: String, value: String?) {
+    val colors = MaterialTheme.colorScheme
+    FlowRow(
+        Modifier.fillMaxWidth().padding(horizontal = Edge, vertical = 8.dp).semantics(mergeDescendants = true) {
+            if (value == null) stateDescription = "Not reached"
+        },
+        horizontalArrangement = Arrangement.SpaceBetween,
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(name, Modifier.padding(end = 12.dp), color = if (value == null) colors.onSurfaceVariant else colors.onSurface,
+            style = MaterialTheme.typography.bodyLarge)
+        if (value != null) Text(value, color = colors.primary, style = MaterialTheme.typography.titleSmall)
+    }
+}

@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Row as HStack
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -16,6 +17,9 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.*
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
@@ -59,8 +63,10 @@ internal class SnippetSession(private val engine: Engine, private val accountId:
         private set
     var busy by mutableStateOf(false)
         private set
-    var problem by mutableStateOf<String?>(null)
-        private set
+    private var failureMessage by mutableStateOf<String?>(null)
+    private var rejectedName by mutableStateOf<String?>(null)
+    val nameInUse get() = rejectedName != null && edit?.name == rejectedName
+    val problem get() = if (nameInUse) "A snippet already has this name." else failureMessage
 
     class Edit(val original: Snippet?) {
         var name by mutableStateOf(original?.name.orEmpty())
@@ -71,7 +77,8 @@ internal class SnippetSession(private val engine: Engine, private val accountId:
     fun show(form: Edit?) {
         if (busy) return
         edit = form
-        if (rows != null) problem = null
+        rejectedName = null
+        if (rows != null) failureMessage = null
     }
 
     val stale: String? get() {
@@ -90,7 +97,8 @@ internal class SnippetSession(private val engine: Engine, private val accountId:
     suspend fun request(command: SnippetCommand) {
         if (busy) return
         busy = true
-        problem = null
+        failureMessage = null
+        rejectedName = null
         try {
             rows = engine.snippets(accountId, command)
             if (command is SnippetCommand.Save) edit = null
@@ -99,18 +107,18 @@ internal class SnippetSession(private val engine: Engine, private val accountId:
                 // Refresh once, without replaying a write against the newer revision.
                 try {
                     rows = engine.snippets(accountId, SnippetCommand.List)
-                    problem = when {
-                        command is SnippetCommand.Delete -> "This snippet changed or was deleted. Check the updated list."
-                        command.original == null || stale == null -> "A snippet already has this name."
-                        else -> null
+                    if (command is SnippetCommand.Delete) {
+                        failureMessage = "This snippet changed or was deleted. Check the updated list."
+                    } else if (command is SnippetCommand.Save && (command.original == null || stale == null)) {
+                        rejectedName = command.name
                     }
                 } catch (reload: MailError) {
                     rows = null
-                    problem = failure(reload)
+                    failureMessage = failure(reload)
                 }
             } else {
                 if (command == SnippetCommand.List || e.code == "wrongAccount") rows = null
-                problem = failure(e)
+                failureMessage = failure(e)
             }
         } finally {
             busy = false
@@ -131,6 +139,8 @@ internal class SnippetSession(private val engine: Engine, private val accountId:
         val stale = session.stale
         val creating = form?.original == null || stale != null
         val full = creating && rows != null && rows.size >= 100
+        val canSave = form != null && ready && !full && form.name.isNotBlank() && form.text.isNotBlank()
+        val warning = session.problem ?: if (full) "Delete a snippet to add another. Each mailbox holds 100." else stale
         val title = when {
             form == null -> "Insert snippet"
             form.original == null -> "New snippet"
@@ -139,43 +149,74 @@ internal class SnippetSession(private val engine: Engine, private val accountId:
         fun close() {
             if (form == null) dismiss() else session.show(null)
         }
+        fun save() {
+            if (form != null && canSave) run(SnippetCommand.Save(form.name, form.text, if (creating) null else form.original))
+        }
 
         BackHandler(onBack = ::close)
-        Scaffold(modifier.imePadding()) { insets ->
+        Scaffold(modifier.imePadding().onPreviewKeyEvent { event ->
+            when {
+                event.key == Key.Escape -> {
+                    if (event.type == KeyEventType.KeyUp) close()
+                    true
+                }
+                form != null && (event.isCtrlPressed || event.isMetaPressed) &&
+                    (event.key == Key.Enter || event.key == Key.NumPadEnter) -> {
+                    if (event.type == KeyEventType.KeyUp) save()
+                    true
+                }
+                else -> false
+            }
+        }) { insets ->
+            val initialFocus = remember(form) { FocusRequester() }
+            LaunchedEffect(form) { initialFocus.requestFocus() }
             Column(Modifier.fillMaxSize().padding(insets).padding(horizontal = Edge)) {
                 HStack(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
-                    TextButton(onClick = ::close, enabled = form == null || !session.busy, modifier = Flush) {
+                    TextButton(onClick = ::close, enabled = form == null || !session.busy,
+                        modifier = if (form == null) Flush.focusRequester(initialFocus) else Flush) {
                         Text(if (form == null) "Close" else "Cancel")
                     }
                     Spacer(Modifier.weight(1f))
                     if (form == null) {
                         TextButton(onClick = { session.show(SnippetSession.Edit(null)) }, enabled = ready && !full) { Text("New snippet") }
                     } else {
-                        TextButton(onClick = { run(SnippetCommand.Save(form.name, form.text, if (creating) null else form.original)) },
-                            enabled = ready && !full && form.name.isNotBlank() && form.text.isNotBlank()) {
+                        TextButton(onClick = ::save, enabled = canSave) {
                             Text(if (stale == null) "Save" else "Save as new")
                         }
                     }
                 }
-                Text(title, Modifier.padding(bottom = 16.dp).semantics { heading() }, style = MaterialTheme.typography.headlineSmall)
-                if (session.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                val notice = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
-                val warning = session.problem ?: if (full) "Delete a snippet to add another. Each mailbox holds 100." else stale
-                if (warning != null) Problem(warning, notice, if (rows == null) "Try again" else null) { run(SnippetCommand.List) }
-                if (form != null) {
-                    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextField(form.name, { form.name = it }, Modifier.fillMaxWidth(), enabled = !session.busy,
-                            label = { Text("Name") }, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next), singleLine = true)
-                        TextField(form.text, { form.text = it }, Modifier.fillMaxWidth(), enabled = !session.busy,
+                val content = if (form != null || rows == null) {
+                    val scroll = rememberScrollState()
+                    LaunchedEffect(warning) {
+                        if (warning != null) {
+                            if (session.nameInUse) initialFocus.requestFocus()
+                            scroll.scrollTo(0)
+                        }
+                    }
+                    Modifier.verticalScroll(scroll)
+                } else Modifier
+                Column(Modifier.weight(1f).then(content)) {
+                    Text(title, Modifier.padding(bottom = 16.dp).semantics { heading() }, style = MaterialTheme.typography.headlineSmall)
+                    if (session.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    val notice = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                    if (warning != null) Problem(warning, notice, if (rows == null) "Try again" else null) { run(SnippetCommand.List) }
+                    if (form != null) {
+                        val textFocus = remember { FocusRequester() }
+                        TextField(form.name, { form.name = it }, Modifier.fillMaxWidth().focusRequester(initialFocus),
+                            readOnly = session.busy, isError = session.nameInUse, label = { Text("Name") }, singleLine = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                            keyboardActions = KeyboardActions(onNext = { textFocus.requestFocus() }))
+                        Spacer(Modifier.height(8.dp))
+                        TextField(form.text, { form.text = it }, Modifier.fillMaxWidth().focusRequester(textFocus), readOnly = session.busy,
                             label = { Text("Text") }, keyboardOptions = KeyboardOptions(KeyboardCapitalization.Sentences),
                             minLines = 3, maxLines = 8)
-                    }
-                } else if (rows != null) {
-                    if (rows.isEmpty()) Text("No snippets")
-                    else LazyColumn {
-                        items(rows, key = { it.id }) { row ->
-                            SnippetRow(row, ready, insert = { insert(row.text); dismiss() },
-                                edit = { session.show(SnippetSession.Edit(row)) }, delete = { run(SnippetCommand.Delete(row)) })
+                    } else if (rows != null) {
+                        if (rows.isEmpty()) Text("No snippets")
+                        else LazyColumn {
+                            items(rows, key = { it.id }) { row ->
+                                SnippetRow(row, ready, insert = { insert(row.text); dismiss() },
+                                    edit = { session.show(SnippetSession.Edit(row)) }, delete = { run(SnippetCommand.Delete(row)) })
+                            }
                         }
                     }
                 }

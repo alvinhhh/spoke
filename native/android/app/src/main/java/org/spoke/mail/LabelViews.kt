@@ -231,7 +231,7 @@ private fun files(value: Boolean?) = when (value) { null -> "Any"; true -> "Only
                     "Threads with a star, snooze, draft or reminder are left out."), Modifier.padding(bottom = 8.dp))
                 review.problem?.let { problem ->
                     Problem(problem, Modifier.padding(horizontal = Edge).semantics { liveRegion = LiveRegionMode.Polite },
-                        if (review.found == null) "Try again" else null) { labeling.find() }
+                        "Try again") { labeling.find() }
                 }
             }
             if (review.found == null) { if (review.problem == null) item("loading") { Waiting() } }

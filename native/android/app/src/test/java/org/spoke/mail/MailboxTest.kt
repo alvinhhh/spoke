@@ -1022,6 +1022,42 @@ class MailboxTest {
         assertEquals("Not sent. The message is in Drafts.", vm.notice?.text)
     }
 
+    @Test fun outboxRecoveryRespectsANewerComposeRequestOrMailboxSwitch() = runTest {
+        for (uncertain in listOf(false, true)) for (change in listOf("compose", "beforeLaunch", "switch")) {
+            val io = GatedDispatcher()
+            val host = TestHost(backgroundScope, io) { 0 }
+            val draft = Draft("d", "work", subject = "Proofs", revision = 2)
+            host.fake.drafts[draft.id] = draft
+            val state = if (uncertain) "uncertain" else "queued"
+            host.fake.outbox[draft.id] = Outbox("work", draft.id, draft.subject, NOW, state, "send-1")
+            val vm = open(host)
+            val sender = vm.account("personal")!!.email
+            io.holding = true
+            if (uncertain) vm.editAgain(UncertainSend("work", draft.id, "id-1", replied = false))
+            else vm.recover(vm.outbox.single())
+            if (change != "beforeLaunch") runCurrent()
+            if (change == "switch") vm.narrow("personal") else vm.compose("personal", Mode.new, sender)
+            runCurrent()
+
+            // Finish the Work operation while the Personal editor or inbox is still loading.
+            io.step(); runCurrent()
+            assertTrue(host.fake.outbox.isEmpty())
+            assertNull(vm.editor)
+            io.resume(); runCurrent()
+            assertTrue(vm.outbox.isEmpty())
+            assertEquals(draft, host.fake.drafts[draft.id])
+            assertEquals("work" to draft.id, vm.drafts.single().let { it.accountId to it.id })
+            assertEquals(if (uncertain) "The message is in Drafts." else "Not sent. The message is in Drafts.", vm.notice?.text)
+            if (change == "switch") {
+                assertEquals("personal", vm.filter)
+                assertNull(vm.editor)
+            } else {
+                assertEquals("personal", vm.editor?.draft?.accountId)
+                assertEquals(sender, vm.editor?.from)
+            }
+        }
+    }
+
     @Test fun messageThatAlreadyWentOutIsNotReportedAsSentAgain() = runTest {
         val host = testHost()
         val vm = open(host)
@@ -1147,7 +1183,10 @@ class MailboxTest {
             vm.show(Place.Drafts); runCurrent()
             assertEquals(state, vm.trouble("work", "sent"))
             vm.edit(vm.drafts.first { it.id == "sent" }); runCurrent()
-            vm.send(); runCurrent()
+            val clock = Clock(java.time.ZoneOffset.UTC, java.util.Locale.US, true) { it }
+            val warning = vm.sendCautions(vm.editor!!.draft, clock)
+            vm.send(confirmed = warning); runCurrent()
+            assertEquals(state == "missing", host.fake.operations("queue").single()["acknowledgeMissing"] == JsonPrimitive(true))
             assertEquals(setOf("sent"), host.fake.outbox.keys)
             vm.edit(vm.drafts.single()); runCurrent()
             vm.discardDraft(); runCurrent()
@@ -1356,6 +1395,42 @@ class MailboxTest {
         assertEquals("Keep typing", current.draft.body)
         assertEquals(1, host.fake.drafts.values.count { it.body == "Earlier response" && it.accountId == "work" })
         assertEquals("Work · Draft restored. Set send times and reminders again in that draft.", vm.notice?.text)
+    }
+
+    @Test fun discardUndoFinishingAfterAnAccountSwitchKeepsTheNewInbox() = runTest {
+        val io = GatedDispatcher()
+        val host = TestHost(backgroundScope, io) { 0 }
+        val vm = open(host)
+        vm.choose("work"); runCurrent()
+        vm.compose("work", Mode.new); runCurrent()
+        val old = vm.editor!!
+        old.edit { copy(body = "Restore this Work draft") }
+        old.flush(); runCurrent()
+        val original = old.draft
+        vm.discardDraft(); runCurrent()
+        val undo = vm.notice!!
+        assertTrue(host.fake.drafts.isEmpty())
+
+        io.holding = true
+        undo.perform(); runCurrent()
+        assertTrue(host.fake.operations("recoverDraft").isEmpty())
+        vm.narrow("personal"); runCurrent()
+
+        // Restore the Work draft before the Personal inbox read completes.
+        io.step(); runCurrent()
+        val restored = host.fake.drafts.values.single()
+        assertEquals(original.copy(id = restored.id, revision = 1), restored)
+        assertNull(vm.editor)
+        io.resume(); runCurrent()
+
+        assertEquals(1, host.fake.operations("recoverDraft").size)
+        assertEquals("personal", vm.filter)
+        assertEquals(Place.Mail, vm.place)
+        assertEquals(Folder.inbox, vm.folder)
+        assertTrue(vm.keys().isNotEmpty() && vm.keys().all { it.accountId == "personal" })
+        assertTrue(vm.shownDrafts.isEmpty())
+        assertNull(vm.editor)
+        assertEquals("Work · Draft restored.", vm.notice?.text)
     }
 
     @Test fun lateDiscardUndoPreservesANewerAction() = runTest {

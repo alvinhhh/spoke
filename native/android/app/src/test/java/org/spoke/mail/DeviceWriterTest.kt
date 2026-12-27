@@ -225,6 +225,35 @@ class DeviceWriterTest {
         }
     }
 
+    @Test fun switchingToAnotherAccountDiscardsThePreviousEditorsLateGeneration() = runTest {
+        val f = Fixture(this)
+        val writer = preview(f)
+        val late = CompletableDeferred<String>()
+        f.runtime.answer = { withContext(NonCancellable) { late.await() } }
+        writer.submit(); runCurrent()
+        assertEquals(WriterStep.Requesting, writer.step)
+        assertEquals(1, f.runtime.requests.size)
+
+        f.editor.finish()
+        val personal = f.fake.accounts.first { it.id == "personal" }
+        val currentDraft = f.draft.copy(accountId = personal.id, threadId = null, body = "Personal response")
+        val current = Editor(f.host, f.engine, f.host.scope, personal, currentDraft) {}
+        runCurrent()
+        late.complete("Old Work suggestion"); runCurrent()
+
+        assertNull(f.editor.deviceWriter)
+        assertNull(writer.preview)
+        assertNull(writer.proposal)
+        assertEquals(WriterStep.Task, writer.step)
+        assertTrue(writer.message.text.isEmpty())
+        assertNull(current.deviceWriter)
+        assertEquals(currentDraft, current.draft)
+        assertEquals(JsonPrimitive("request"), f.local.calls("cancel").single()["id"])
+        assertTrue(f.local.calls("finish").isEmpty())
+        assertTrue(f.local.calls("check").isEmpty())
+        f.unchanged()
+    }
+
     @Test fun failedOrExpiredGenerationCannotChangeTheDraft() = runTest {
         for (expire in listOf(true, false)) {
             val f = Fixture(this)

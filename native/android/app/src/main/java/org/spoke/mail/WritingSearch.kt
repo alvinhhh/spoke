@@ -1,6 +1,7 @@
 package org.spoke.mail
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.InputTransformation
 import androidx.compose.foundation.text.input.TextFieldLineLimits
@@ -15,6 +16,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.unit.dp
@@ -62,29 +64,39 @@ internal class SearchDescription(private val engine: Engine, private val scope: 
     var choosing by remember { mutableStateOf(false) }
     var asking by remember { mutableStateOf<Account?>(null) }
     val focus = remember { FocusRequester() }
+    val focusManager = LocalFocusManager.current
     LaunchedEffect(Unit) { focus.requestFocus() }
     // One mailbox has to allow suggestions. The search still covers every mailbox in view.
     val shown = vm.accounts.filter { vm.filter == null || it.id == vm.filter }
     fun read() {
+        if (search.words.text.isBlank()) return
+        focusManager.clearFocus()
         val ready = shown.find { it.id in vm.assisted }
         if (ready != null) search.read(ready.id) else if (shown.size == 1) asking = shown.single() else choosing = true
     }
     Column(Modifier.fillMaxWidth().padding(horizontal = Edge, vertical = 8.dp)) {
         OutlinedTextField(search.words, Modifier.fillMaxWidth().focusRequester(focus), label = { Text("Describe a search") },
             lineLimits = TextFieldLineLimits.SingleLine, inputTransformation = InputTransformation.maxLength(300),
-            keyboardOptions = KeyboardOptions(KeyboardCapitalization.Sentences, imeAction = ImeAction.Search), onKeyboardAction = { read() })
+            keyboardOptions = KeyboardOptions(KeyboardCapitalization.Sentences, imeAction = ImeAction.Done), onKeyboardAction = { read() })
         TextButton(enabled = search.words.text.isNotBlank(), modifier = Flush, onClick = ::read) { Text("Show filters") }
         search.problem?.let { Problem(it) }
         search.filters?.let { filters ->
-            OutlinedTextField(filters.from.orEmpty(), { search.correct { copy(from = it) } }, Modifier.fillMaxWidth(), label = { Text("From") }, singleLine = true)
+            fun submit() {
+                if (search.filters?.query.isNullOrEmpty()) return
+                focusManager.clearFocus()
+                vm.search(search.take(), 0)
+            }
+            OutlinedTextField(filters.from.orEmpty(), { search.correct { copy(from = it) } }, Modifier.fillMaxWidth(), label = { Text("From") },
+                singleLine = true, keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next))
             OutlinedTextField(filters.text, { search.correct { copy(text = it) } }, Modifier.fillMaxWidth().padding(top = 8.dp), label = { Text("Words") },
-                supportingText = { Text("Mail has to contain all of them.") }, singleLine = true)
+                supportingText = { Text("Mail has to contain all of them.") }, singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search), keyboardActions = KeyboardActions(onSearch = { submit() }))
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterOption("Unread", filters.unread) { search.correct { copy(unread = !unread) } }
                 FilterOption("Starred", filters.starred) { search.correct { copy(starred = !starred) } }
                 FilterOption("Has files", filters.hasAttachment) { search.correct { copy(hasAttachment = !hasAttachment) } }
             }
-            MainButton("Search", Modifier.padding(top = 8.dp), filters.query.isNotEmpty()) { vm.search(search.take(), 0) }
+            MainButton("Search", Modifier.padding(top = 8.dp), filters.query.isNotEmpty()) { submit() }
         }
     }
     if (choosing) Choice("Turn on suggestions for", shown.map { it to it.email }, null, dismiss = { choosing = false }) { asking = it }

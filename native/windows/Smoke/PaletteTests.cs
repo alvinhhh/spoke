@@ -32,6 +32,9 @@ internal static class PaletteTests
         That(!PaletteSearch.Matches("Go to Hide reading pane", "split"), "literal folder name");
         That(PaletteSearch.Matches("Go to Paper stock", "paper"), "custom mailbox");
         That(!PaletteSearch.Matches("Go to Paper stock", "stock go"), "keep literal order for mailboxes");
+        foreach (var query in new[] { "go to reminders", "reminder", "follow ups", "followup", "follow-ups" })
+            That(PaletteSearch.Matches("Go to Follow-ups", query), query);
+        That(!PaletteSearch.Matches("Done with reminder", "go to reminders"), "navigation does not complete a reminder");
         return Task.CompletedTask;
     }
 }

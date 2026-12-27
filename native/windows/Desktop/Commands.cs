@@ -236,9 +236,6 @@ internal sealed partial class Workspace
                 ("Later – choose a time…", "", ChooseFollowUpTime)
             });
         commands.AddRange(Places.Select(p => ("Go to " + p.Name, "", (Func<Task>)(() => Go(p)))));
-        // Match the sidebar label while retaining the existing Reminders command and automation name.
-        commands.AddRange(Places.Where(p => p.Kind == Kind.Reminders)
-            .Select(p => ("Go to Follow-ups", "", (Func<Task>)(() => Go(p)))));
         var filter = Input("Find a command");
         var choices = new ListView { MaxHeight = 360, IsItemClickEnabled = true, SelectionMode = ListViewSelectionMode.Single };
         AutomationProperties.SetName(choices, "Commands");

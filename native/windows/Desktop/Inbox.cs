@@ -19,7 +19,7 @@ internal sealed partial class Workspace
     private static readonly Location Inbox = new("Inbox", View.Inbox);
     private static readonly Location[][] Folders =
     [
-        [Inbox, new("Starred", View.Starred), new("Snoozed", View.Snoozed), new("Reminders", View.Reminders, Kind.Reminders)],
+        [Inbox, new("Starred", View.Starred), new("Snoozed", View.Snoozed), new("Follow-ups", View.Reminders, Kind.Reminders)],
         [new("Drafts", View.All, Kind.Drafts), new("Outbox", View.All, Kind.Outbox), new("Sent", View.Sent)],
         [new("All mail", View.All), new("Trash", View.Trash)]
     ];

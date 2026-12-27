@@ -134,8 +134,7 @@ internal sealed partial class Workspace
         {
             var suffix = next.Kind == Kind.Outbox ? outboxCount :
                 next == Inbox || Categories.Contains(next) ? UnreadBadge() : null;
-            var title = next.Kind == Kind.Reminders ? "Follow-ups" : next.Name;
-            var link = Link(title, FolderGlyph(next.View, next.Kind), () => Go(next), suffix);
+            var link = Link(next.Name, FolderGlyph(next.View, next.Kind), () => Go(next), suffix);
             folderLinks.Add(next, link);
             var group = UnderMore(next) ? secondary : Folders[0].Contains(next) ? primary : sending;
             group.Children.Add(link.Button);

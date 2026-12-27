@@ -185,6 +185,15 @@ function Assert-ContactHistory([switch] $Personal) {
     }
 }
 
+# The conversation can finish rendering before its contact. A narrow window
+# with a collapsed sidebar has no contact to wait for.
+function Assert-VisibleContact([string] $Address) {
+    Wait-Until "the contact for $Address or a collapsed sidebar" $StepSeconds {
+        $script:ui.Shows($button, 'Show context sidebar') -or
+            $script:ui.Shows($button, "Compose to $Address")
+    }
+}
+
 function Hide-InboxMailboxes {
     Send-SpokeKeys '^b' -OnRow $quote
     Wait-Until 'Ctrl+B to hide mailboxes' $StepSeconds {
@@ -461,6 +470,7 @@ function Test-EarlierSearchResult {
         $script:ui.Absent($list, 'Conversations') -and
             $script:ui.ShowsParts($text, [string[]] ('Hi Alex,', 'The first estimate for 400 copies of Field Notes is USD 800.'))
     }
+    Assert-VisibleContact 'maya@paper.example'
     Save-Screenshot 'earlier-match'
     Wait-Until 'Go to latest beside the earlier match' $StepSeconds {
         $script:ui.Shows($text, 'Earlier match') -and $script:ui.Press('Go to latest')
@@ -797,8 +807,8 @@ function Test-FollowUps {
 
     Send-SpokeKeys '^k'
     Send-SpokeKeys 'go to reminders' -InPalette
-    Wait-Until 'Go to Reminders selected in the palette' $StepSeconds {
-        $script:ui.RowSelected([string[]] @('Go to Reminders'))
+    Wait-Until 'the reminders alias to select Go to Follow-ups' $StepSeconds {
+        $script:ui.RowSelected([string[]] @('Go to Follow-ups'))
     }
     Send-SpokeKeys '{ENTER}' -InPalette
     Wait-Until 'both upcoming reminders with focus on the Work row' $StepSeconds {
@@ -809,6 +819,7 @@ function Test-FollowUps {
     Wait-Until 'the Work reminder selected for Done' $StepSeconds {
         $script:ui.RowSelected($proofs) -and $script:ui.FocusedQuote($false, $proofs)
     }
+    Assert-VisibleContact 'courier@port.example'
     Save-Screenshot 'follow-ups'
     Send-SpokeKeys '^k'
     Wait-Until 'Done with reminder selected in the palette' $StepSeconds {
@@ -819,12 +830,14 @@ function Test-FollowUps {
         $script:ui.Shows($text, 'Reminder completed.') -and $script:ui.Shows($button, 'Undo') -and
             $script:ui.RowAbsent('Delivery window for proofs') -and $script:ui.RowSelected($cake)
     }
+    Assert-VisibleContact 'maya@paper.example'
     Save-Screenshot 'follow-up-done'
     Send-SpokeKeys 'z'
     Wait-Until 'Z to restore the selected Work reminder beside the personal reminder' $StepSeconds {
         $script:ui.Shows($text, 'Undone.') -and $script:ui.ShowsParts($row, $cake) -and
             $script:ui.RowSelected($proofs) -and $script:ui.FocusedQuote($false, $proofs)
     }
+    Assert-VisibleContact 'courier@port.example'
     Save-Screenshot 'follow-up-undone'
 }
 
@@ -952,7 +965,7 @@ try {
     Test-OpenConversationDraft
     Write-Output 'Passed: Open draft restores the edited subject, body and Work identity before and after restart.'
     Test-FollowUps
-    Write-Output 'Passed: Ctrl+K opens Reminders, Done removes only the Work reminder and Z restores it.'
+    Write-Output 'Passed: Ctrl+K finds Follow-ups by the reminders alias, Done removes only the Work reminder and Z restores it.'
     Stop-Spoke
 } catch {
     if ($script:app -and -not $script:app.HasExited) { Save-Screenshot 'failure' }

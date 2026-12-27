@@ -10,6 +10,7 @@ public static class PaletteSearch
             "Show context sidebar" or "Hide context sidebar" => "contacts contact details right sidebar layout",
             "Show mailbox sidebar" or "Hide mailbox sidebar" => "mailboxes folders left sidebar layout",
             "Show shortcut bar" or "Hide shortcut bar" => "layout",
+            "Go to Follow-ups" => "reminders followups",
             _ => ""
         };
         query = query.Trim();

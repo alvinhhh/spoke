@@ -468,7 +468,7 @@ internal sealed partial class Workspace
 #if SPOKE_BENCHMARK
             benchmark.Filled(query, page);
 #endif
-            if (older) more.Content = current.Kind == Kind.Reminders ? "More reminders" : "Older mail";
+            if (older) more.Content = current.Kind == Kind.Reminders ? "More follow-ups" : "Older mail";
             more.Visibility = Shown(older);
             SetNote(coverage, Coverage(current.Kind, page));
             if (!append && query == "" && current == Inbox) _ = RecordInbox(mail, Scope.ToArray());
@@ -623,7 +623,7 @@ internal sealed partial class Workspace
             parts.Add(Query == "" ? "Older mail is still loading." : "Search results may be incomplete.");
         if (!Rows.Any()) parts.Add(kind switch
         {
-            Kind.Drafts => "No drafts.", Kind.Outbox => "Nothing is waiting to send.", Kind.Reminders => "No reminders.",
+            Kind.Drafts => "No drafts.", Kind.Outbox => "Nothing is waiting to send.", Kind.Reminders => "No follow-ups.",
             _ when Query == "" => "Nothing here.",
             _ when providerSearch == null && Scope.Any(a => a.SearchesOnline) => "No matches on this device. Press Enter to search the server.",
             _ when providerSearch != null && !partial && page?.Offline != true => "No matches.",

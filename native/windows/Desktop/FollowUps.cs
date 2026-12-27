@@ -212,7 +212,7 @@ internal sealed partial class Workspace
     private static bool StaleFollowUp(Exception e) => e is MailException { Code: "conflict" or "changed" or "unavailable" };
 
     private static string FollowUpIssue(Exception e) => StaleFollowUp(e)
-        ? "The reminder changed. Check Reminders before trying again."
+        ? "The reminder changed. Check Follow-ups before trying again."
         : "Couldn’t update the reminder. " + Explain(e);
 
     // A failed list read must not discard an Undo receipt for a completed write.

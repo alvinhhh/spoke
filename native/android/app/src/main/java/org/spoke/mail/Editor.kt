@@ -91,6 +91,9 @@ internal class Editor(
     var problem by mutableStateOf<String?>(null); private set
     /** Set once a send was tried, so half-typed addresses are not reported while typing. */
     var checked by mutableStateOf(false); private set
+    // A provider refusal may arrive while Android is replacing the activity.
+    // Keep the unanswered question with this editor, never a grant to send.
+    var pendingSendReview by mutableStateOf<SendCautions?>(null)
     // Local revisions count edits, including keystrokes that have never reached the store.
     // A write may have committed even when the reply never arrived. Keep both possible values.
     private class Attempt(val value: Draft, val appliedTo: Draft? = null, val suggestion: Review? = null) {

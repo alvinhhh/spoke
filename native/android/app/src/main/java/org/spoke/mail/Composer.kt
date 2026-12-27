@@ -186,7 +186,6 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         }
     }
     var discarding by remember(editor, draft.revision) { mutableStateOf(false) }
-    var cautions by remember(editor) { mutableStateOf<SendCautions?>(null) }
     fun send(confirmed: SendCautions? = null) {
         if (!editor.check()) {
             scope.launch { scroll.animateScrollTo(0) }
@@ -197,10 +196,10 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         if (tidy != draft) editor.edit { tidy }
         val ready = editor.draft
         val found = vm.sendCautions(ready, clock, confirmed)
-        if (found != null) cautions = found
+        if (found != null) editor.pendingSendReview = found
         else vm.send(editor, ready.revision, confirmed) { rejected ->
             // The queue rejection is authoritative even if the overview refresh failed.
-            cautions = vm.sendCautions(rejected, clock, missingAtQueue = true)
+            editor.pendingSendReview = vm.sendCautions(rejected, clock, missingAtQueue = true)
         }
     }
     val enabled = !editor.busy
@@ -321,9 +320,10 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     if (discarding) Confirm("Discard this draft?", "This removes the draft and its attachments.", "Discard", { discarding = false }, "Keep editing") {
         vm.discardDraft(editor, draft.revision)
     }
-    cautions?.takeIf { it.revision == draft.revision }?.let { found ->
+    editor.pendingSendReview?.takeIf { it.owner === editor && it.revision == draft.revision }?.let { found ->
         key(found) {
-            Confirm("Check before sending", found.messages.joinToString("\n"), "Send anyway", { cautions = null }, "Keep editing") {
+            Confirm("Check before sending", found.messages.joinToString("\n"), "Send anyway",
+                { if (editor.pendingSendReview === found) editor.pendingSendReview = null }, "Keep editing") {
                 withSettledText { send(found) }
             }
         }

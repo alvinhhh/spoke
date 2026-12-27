@@ -279,7 +279,7 @@ struct ReaderFollowUps: View {
         .task(id: visit) {
             guard let visit, visit.key == row.id else { return }
             await model.loadFollowUps(visit)
-            if !Task.isCancelled { now = Date() }
+            if !Task.isCancelled, !model.readerFollowUps(row).isEmpty { now = Date() }
         }
         .followUpClock(next: FollowUp.nextChange(for: items, after: now), now: $now)
     }

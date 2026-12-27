@@ -7,9 +7,7 @@ struct ContactSidebar: View {
     @Environment(Workspace.self) private var model
     let collapse: () -> Void
     @State private var pane: Pane = .contact
-    @State private var loaded: MailContact?
-    @State private var completed: ContactVisit?
-    @State private var failed = false
+    @State private var result: ContactResult?
     @State private var retry = 0
 
     private enum Pane: String, CaseIterable {
@@ -23,17 +21,9 @@ struct ContactSidebar: View {
         }
     }
 
-    private struct Lookup: Equatable {
-        let visit: ContactVisit?
-        let refresh: UInt64
-        let retry: Int
-    }
-
     var body: some View {
         let row = model.marked.isEmpty && !model.selecting ? model.selectedRow : nil
         let visit = row.flatMap { model.contactVisit(for: $0.id) }
-        let lookup = pane == .contact
-            ? Lookup(visit: visit, refresh: model.followUpRefresh, retry: retry) : nil
         VStack(spacing: 0) {
             header
             if let row, let visit {
@@ -41,17 +31,21 @@ struct ContactSidebar: View {
                     VStack(alignment: .leading, spacing: 20) {
                         switch pane {
                         case .contact:
-                            if let contact = loaded, contact.visit == visit {
-                                identity(contact, visit: visit)
-                                if !model.readerVisible && !contact.followUps.isEmpty {
-                                    followUps(contact.followUps, key: row.id)
+                            if let result, result.visit == visit {
+                                if let contact = result.contact {
+                                    identity(contact, visit: visit).disabled(result.failed)
+                                    if !result.failed && !model.readerVisible && !contact.followUps.isEmpty {
+                                        followUps(contact.followUps, key: row.id)
+                                    }
                                 }
-                                recent(contact, visit: visit)
-                            } else if completed == visit {
-                                if failed {
+                                if result.failed {
                                     Button("Retry contact lookup") { retry &+= 1 }
-                                } else {
+                                        .buttonStyle(QuietButton())
+                                } else if result.contact == nil {
                                     Text("No contact for this conversation.").foregroundStyle(MailColor.secondary)
+                                }
+                                if let contact = result.contact {
+                                    recent(contact, visit: visit).disabled(result.failed)
                                 }
                             } else {
                                 Text(verbatim: row.sender).font(.system(size: 16, weight: .semibold)).lineLimit(2)
@@ -78,27 +72,7 @@ struct ContactSidebar: View {
         .background(MailColor.sidebar.opacity(0.6))
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Conversation sidebar")
-        .task(id: lookup) {
-            guard !Task.isCancelled else { return }
-            guard let visit = lookup?.visit else {
-                loaded = nil
-                completed = nil
-                return
-            }
-            do {
-                // Let repeated arrow/J/K presses pass without opening a database query for every row.
-                try await Task.sleep(for: .milliseconds(70))
-                let next = try await model.contactContext(visit.key)
-                guard !Task.isCancelled, visit == model.contactVisit(for: visit.key) else { return }
-                if loaded != next { loaded = next }
-                failed = false
-            } catch {
-                guard !Task.isCancelled, visit == model.contactVisit(for: visit.key) else { return }
-                loaded = nil
-                failed = true
-            }
-            completed = visit
-        }
+        .modifier(ContactLookup(visit: pane == .contact ? visit : nil, retry: retry, result: $result))
     }
 
     private var header: some View {

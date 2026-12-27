@@ -54,6 +54,57 @@ final class InboxWindowTests: XCTestCase {
         return mail
     }
 
+    private struct CountProbe: View {
+        @Environment(\.inboxCounts) var counts
+        let changed: (InboxCounts?) -> Void
+        var body: some View {
+            Color.clear.onChange(of: counts, initial: true) { _, new in changed(new) }
+        }
+    }
+
+    func testUnreadCountsCatchUpDuringRepeatedRefreshesAndClearOnSwitch() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        let row = try XCTUnwrap(mail.rows.first { $0.unread && $0.id != mail.selection })
+        let first: InboxCounts = try await engine.call(.init(op: "inboxCounts"))
+        var seen = [InboxCounts?]()
+        var latest: InboxCounts? { seen.last ?? nil }
+        let content = NSHostingView(rootView: CountProbe { seen.append($0) }
+            .modifier(InboxCountSource()).environment(mail))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 240, height: 84),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        window.contentView = content
+        window.orderBack(nil)
+        defer { window.close() }
+        try await ready { latest == first }
+        let _: MailReceipt = try await engine.call(.init(op: "mutate", keys: [row.id], action: .read(true)), lane: .write)
+        try await mail.applyChanges()
+        let next: InboxCounts = try await engine.call(.init(op: "inboxCounts"))
+        XCTAssertEqual(next.inbox, first.inbox - 1)
+
+        // Keep the count invalidated more frequently than the refresh interval.
+        // It must become visible before the last change.
+        var star = row.starred
+        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+        while latest?.inbox != next.inbox && ContinuousClock.now < deadline {
+            star.toggle()
+            let _: MailReceipt = try await engine.call(.init(op: "mutate", keys: [row.id], action: .star(star)), lane: .write)
+            try await mail.applyChanges()
+            try await Task.sleep(for: .milliseconds(45))
+        }
+        XCTAssertEqual(latest?.inbox, next.inbox)
+        let before = seen.count
+        mail.accountId = "personal"
+        let personal: InboxCounts = try await engine.call(.init(op: "inboxCounts", accountId: "personal"))
+        try await ready { seen.count > before && latest == personal }
+        XCTAssertNil(seen[before])
+        await engine.shutdown()
+    }
+
     func testReaderFilingUsesVisibleAccountAndListFilingKeepsItsSelection() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -459,6 +510,8 @@ final class InboxWindowTests: XCTestCase {
         mail.search("800")
         try await ready { !mail.fetching && mail.messages.last?.id == "q2" }
         let returned = try destination()
+        XCTAssertNotEqual(ReaderHistory.Position(arrival: first, message: "q1"),
+                          ReaderHistory.Position(arrival: returned, message: "q1"))
         XCTAssertTrue(history.arrive(returned))
         XCTAssertEqual(history.expanded, ["q1"])
         XCTAssertFalse(history.compare(first, latest: true))

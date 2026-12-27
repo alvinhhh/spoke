@@ -12,6 +12,12 @@ struct ReaderHistory {
         var latest: String?
     }
 
+    // A message ID can recur in another mailbox or on a later visit.
+    struct Position: Hashable {
+        let arrival: Arrival
+        let message: String
+    }
+
     var earlierOpen = false
     var expanded = Set<String>()
     private(set) var current: Arrival?
@@ -59,6 +65,7 @@ struct ReaderHistory {
 
 struct ReadingPane: View {
     @State private var history = ReaderHistory()
+    @State private var jumpFocus: ReaderHistory.Position?
 
     @Environment(Workspace.self) private var model
     #if os(macOS)
@@ -327,7 +334,9 @@ struct ReadingPane: View {
             #endif
             .id(arrival)
                 .onChange(of: arrival, initial: true) { _, next in
-                    guard history.arrive(next), let target = next.latest ?? next.match else { return }
+                    guard history.arrive(next) else { return }
+                    jumpFocus = nil
+                    guard let target = next.latest ?? next.match else { return }
                     // Leave the subject visible for a short, two-message exchange.
                     guard next.latest != nil || model.messages.first(where: { $0.folder != "drafts" })?.id != target else { return }
                     Task { @MainActor in
@@ -386,7 +395,9 @@ struct ReadingPane: View {
         let back = message.id == latest.id
         guard back ? history.comparingLatest : message.id == match else { return nil }
         let target = back ? visible[index] : latest
-        return SearchJump(back: back, count: visible.count - index - 1, date: target.date) {
+        return SearchJump(back: back, count: visible.count - index - 1, date: target.date,
+                          position: .init(arrival: arrival, message: message.id),
+                          request: $jumpFocus) {
             @MainActor func isCurrent() -> Bool {
                 model.editor == nil && model.selection == arrival.key && model.selectionVersion == arrival.visit &&
                 model.selectedRow?.searchMatch?.earlierMessage(in: model.messages, for: arrival.key) == match &&
@@ -399,6 +410,7 @@ struct ReadingPane: View {
                 guard isCurrent(), history.current == arrival, history.comparingLatest == !back,
                       !back || (history.earlierOpen && history.expanded.contains(match)) else { return }
                 scroll.scrollTo(target.id, anchor: .top)
+                jumpFocus = .init(arrival: arrival, message: target.id)
             }
         }
     }
@@ -826,7 +838,11 @@ struct SearchJump: View {
     let back: Bool
     let count: Int
     let date: Date
+    let position: ReaderHistory.Position
+    @Binding var request: ReaderHistory.Position?
     let jump: () -> Void
+    @FocusState private var focused: Bool
+    @AccessibilityFocusState private var spoken: Bool
 
     var body: some View {
         Button(action: jump) {
@@ -851,6 +867,16 @@ struct SearchJump: View {
         .accessibilityLabel(Text(verbatim: (back ? "Back to earlier match, " : "Go to latest message, ") + date.formatted()))
         .accessibilityValue(back ? "" : count == 1 ? "1 newer message" : "\(count) newer messages")
         .accessibilityIdentifier(back ? "search.match" : "search.latest")
+        .focused($focused)
+        .accessibilityFocused($spoken)
+        .task(id: request) {
+            // Folded history can mount its link after the scroll request.
+            // Consume the request here, once this button belongs to the view.
+            guard !Task.isCancelled, request == position else { return }
+            request = nil
+            focused = true
+            spoken = true
+        }
     }
 }
 

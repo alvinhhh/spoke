@@ -13,6 +13,28 @@ struct ContactVisit: Equatable, Sendable {
     let readerAddress: String?
 }
 
+/// Only a temporary read failure for the exact same selection may leave
+/// the last contact visible. A successful empty response clears it.
+struct ContactResult: Equatable {
+    let visit: ContactVisit
+    let contact: MailContact?
+    let failed: Bool
+
+    init(_ visit: ContactVisit, contact: MailContact?) {
+        self.visit = visit
+        self.contact = contact?.visit == visit ? contact : nil
+        failed = false
+    }
+
+    init(_ visit: ContactVisit, error: Error, previous: ContactResult?) {
+        self.visit = visit
+        let code = (error as? MailFailure)?.code
+        let transient = code == "storage" || code == "syncBusy" || code == "unavailable"
+        contact = transient && previous?.visit == visit ? previous?.contact : nil
+        failed = true
+    }
+}
+
 struct ContactThread: Decodable, Equatable, Sendable, Identifiable {
     let threadId, subject: String
     let at: Int64

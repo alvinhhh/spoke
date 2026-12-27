@@ -75,6 +75,36 @@ final class ContactTests: XCTestCase {
         XCTAssertTrue(mail.editor === editor)
     }
 
+    func testTemporaryLookupFailureKeepsOnlyTheCurrentContactUntilRecovery() async throws {
+        let (mail, _) = try await sample()
+        let result = try await mail.contactContext(quote)
+        let contact = try XCTUnwrap(result)
+        let visit = try XCTUnwrap(contact.visit)
+        let loaded = ContactResult(visit, contact: contact)
+        let busy = ContactResult(visit, error: MailFailure(code: "syncBusy"), previous: loaded)
+        XCTAssertEqual(busy.contact, contact)
+        XCTAssertTrue(busy.failed)
+        let retry = ContactResult(visit, error: MailFailure(code: "storage"), previous: busy)
+        XCTAssertEqual(retry, busy)
+        for error in ["wrongAccount", "invalid", "addressChanged", "denied"] {
+            XCTAssertNil(ContactResult(visit, error: MailFailure(code: error), previous: retry).contact)
+        }
+        let cleared = ContactResult(visit, contact: nil)
+        XCTAssertNil(cleared.contact)
+        XCTAssertFalse(cleared.failed)
+        XCTAssertNil(ContactResult(visit, error: MailFailure(code: "storage"), previous: cleared).contact)
+        mail.selection = nil
+        mail.selection = quote
+        let returned = try XCTUnwrap(mail.contactVisit(for: quote))
+        XCTAssertNotEqual(visit, returned)
+        XCTAssertNil(ContactResult(returned, error: MailFailure(code: "storage"), previous: loaded).contact)
+        XCTAssertNil(ContactResult(returned, contact: contact).contact)
+        let next = try await mail.contactContext(quote)
+        let recovered = ContactResult(returned, contact: next)
+        XCTAssertEqual(recovered.contact?.email, contact.email)
+        XCTAssertFalse(recovered.failed)
+    }
+
     func testContactDoesNotOutliveTheSelectionOrAccount() async throws {
         let (mail, _) = try await sample()
         let result = try await mail.contactContext(quote)

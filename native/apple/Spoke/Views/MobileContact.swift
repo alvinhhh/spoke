@@ -61,22 +61,16 @@ struct MobileContact: View {
     @Environment(\.verticalSizeClass) private var height
     let close: () -> Void
     var perform: (@escaping () -> Void) -> Void = { $0() }
-    @State private var loaded: MailContact?
-    @State private var completed: ContactVisit?
-    @State private var failed = false
+    @State private var result: ContactResult?
     @State private var retry = 0
     @State private var copied: ContactVisit?
-
-    private struct Lookup: Equatable {
-        let visit: ContactVisit?
-        let refresh: UInt64
-        let retry: Int
-    }
 
     var body: some View {
         let row = model.marked.isEmpty && !model.selecting ? model.selectedRow : nil
         let visit = row.flatMap { model.contactVisit(for: $0.id) }
-        let contact = visit.flatMap { loaded?.visit == $0 ? loaded : nil }
+        let current = result?.visit == visit ? result : nil
+        let contact = current?.contact
+        let failed = current?.failed == true
         // Leave the full height for scrolling in landscape and at accessibility sizes.
         let pinCompose = width == .compact && height == .regular && !textSize.isAccessibilitySize
         VStack(spacing: 0) {
@@ -96,19 +90,17 @@ struct MobileContact: View {
                 VStack(alignment: .leading, spacing: 16) {
                     if let row, let visit {
                         if let contact {
-                            identity(contact, visit: visit)
-                            if !pinCompose { compose(contact, visit: visit) }
-                            recent(contact, visit: visit)
-                        } else if completed != visit {
+                            identity(contact, visit: visit).disabled(failed)
+                            if !pinCompose { compose(contact, visit: visit).disabled(failed) }
+                        }
+                        if failed {
+                            Button { retry &+= 1 } label: { Text("Retry contact lookup").touchTarget() }
+                        } else if current == nil {
                             Text(verbatim: row.sender).font(.title3.weight(.semibold))
-                        } else if failed {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text("Couldn’t load this contact.").foregroundStyle(MailColor.secondary)
-                                Button { retry += 1 } label: { Text("Try again").touchTarget() }
-                            }
-                        } else {
+                        } else if contact == nil {
                             Text("No contact for this conversation.").foregroundStyle(MailColor.secondary)
                         }
+                        if let contact { recent(contact, visit: visit).disabled(failed) }
                     } else if let row, model.hasNewMessage {
                         Button {
                             guard model.selectedRow?.id == row.id, !model.selecting, model.marked.isEmpty else { return }
@@ -127,7 +119,7 @@ struct MobileContact: View {
             }
             .id(visit?.key)
             if pinCompose, let visit, let contact {
-                compose(contact, visit: visit)
+                compose(contact, visit: visit).disabled(failed)
                     .padding(.horizontal, 18).padding(.vertical, 8)
             }
         }
@@ -135,26 +127,7 @@ struct MobileContact: View {
         .background(MailColor.paper)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Contact")
-        .task(id: Lookup(visit: visit, refresh: model.followUpRefresh, retry: retry)) { await load(visit) }
-    }
-
-    private func load(_ visit: ContactVisit?) async {
-        guard let visit else {
-            loaded = nil
-            completed = nil
-            return
-        }
-        var contact: MailContact?
-        var failure = false
-        do {
-            // Stepping quickly through the list shouldn't query every row.
-            try await Task.sleep(for: .milliseconds(70))
-            contact = try await model.contactContext(visit.key)
-        } catch { failure = true }
-        guard !Task.isCancelled, visit == model.contactVisit(for: visit.key) else { return }
-        loaded = contact
-        failed = failure
-        completed = visit
+        .modifier(ContactLookup(visit: visit, retry: retry, result: $result))
     }
 
     private func identity(_ contact: MailContact, visit: ContactVisit) -> some View {

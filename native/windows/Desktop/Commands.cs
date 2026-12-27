@@ -32,6 +32,7 @@ internal sealed partial class Workspace
         // Capture the gesture before it can request focus. Escape can start
         // reloading the inbox in this very handler, before its first await.
         windowInput++;
+        listFocus = FocusState.Keyboard;
         if (dialog != null || closing || e.Handled || e.KeyStatus.WasKeyDown || !stage.Children.Contains(desk)) return;
         bool ctrl = Down(VirtualKey.Control), shift = Down(VirtualKey.Shift), alt = Down(VirtualKey.Menu);
         if (Down(VirtualKey.LeftWindows) || Down(VirtualKey.RightWindows)) return;
@@ -60,6 +61,7 @@ internal sealed partial class Workspace
     private async void MouseBack(object sender, PointerRoutedEventArgs e)
     {
         windowInput++;
+        listFocus = FocusState.Pointer;
         if (dialog != null || closing || !stage.Children.Contains(desk)) return;
         if (e.GetCurrentPoint(root).Properties.PointerUpdateKind != PointerUpdateKind.XButton1Pressed) return;
         if (StepBack() is not Func<Task> run) return;

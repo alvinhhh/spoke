@@ -40,6 +40,7 @@ internal sealed partial class Workspace
     private sealed class PairingPanel
     {
         internal const string Unsure = "Spoke couldn’t confirm that it stopped listening. Close Spoke to be sure.";
+        private const string ExpiredCode = "Code expired. Select “Pair a phone” for a new code.";
         private const double CodeSize = 264;
 
         private readonly Workspace owner;
@@ -52,6 +53,7 @@ internal sealed partial class Workspace
 
         private readonly StackPanel decision = Column(10), problem, off, start, listening, code, phones = Column(8), devices = Column(8);
         private readonly TextBlock opening = Theme.Text("Opening…"), problemText = Theme.Text(""), noNetwork, where = ModelText(""),
+            scan = Theme.Text(""),
             remaining = Theme.Text("", Theme.Secondary), noPhones = Theme.Text("No paired phones", Theme.Secondary);
         private readonly ComboBox networks = new()
         {
@@ -72,6 +74,7 @@ internal sealed partial class Workspace
         private PairStatus? status;
         private AIFeatureReadyState? model;
         private PairInvitation? invitation;
+        private bool cancelingCode, phoneWaiting;
         private long codeEnds;
         private (double Room, double Scale) drawn;
         private string[] addresses = [];
@@ -88,6 +91,8 @@ internal sealed partial class Workspace
 
         private bool Live => !ended && !stopped && !owner.closing && !host.Stopped;
         private bool Ready => model == AIFeatureReadyState.Ready;
+        private bool CanInvite => timer.IsEnabled && invitation == null && !cancelingCode && !phoneWaiting &&
+            working == null && shown?.Kind != "phone";
         private string Typed => digits?.Password is { Length: 6 } typed && typed.All(char.IsAsciiDigit) ? typed : "";
 
         internal PairingPanel(Workspace owner, PairingHost host)
@@ -118,7 +123,7 @@ internal sealed partial class Workspace
                     Theme.Secondary));
 
             AutomationProperties.SetName(picture, "Pairing code to scan with your phone");
-            code = Column(8, picture, Theme.Text("Scan this with Spoke on your phone."), remaining, owner.Action("Hide code", HideCode));
+            code = Column(8, picture, scan, remaining, owner.Action("Cancel code", CancelCode));
             invite = owner.Action("Pair a phone", Invite);
             stop = owner.Action("Stop listening", () => Stop());
             listening = Column(12, Theme.Text("Listening", Theme.Strong), where, code, Line(invite, stop),
@@ -137,6 +142,7 @@ internal sealed partial class Workspace
             Place(layout, note, 0);
             Place(layout, view, 1);
             note.SizeChanged += (_, _) => Fit();
+            view.SizeChanged += (_, _) => Fit();
             form = new()
             {
                 Title = "Paired phones", Content = layout, CloseButtonText = "Close", DefaultButton = ContentDialogButton.None
@@ -202,6 +208,7 @@ internal sealed partial class Workspace
             decisions++;
             missed = 0;
             working = null;
+            cancelingCode = phoneWaiting = false;
             declined.Clear();
             trust.IsChecked = false;
             Wipe();
@@ -313,15 +320,17 @@ internal sealed partial class Workspace
         }
 
         // Pausing closes the stored pairings, and asking for the status opens them again. It never starts a listener.
-        private async Task Refresh()
+        private async Task<bool> Refresh()
         {
             int mine = epoch;
             try
             {
                 var next = await host.Client.Status(host.Token);
-                if (Live && mine == epoch) status = next;
+                if (!Live || mine != epoch) return false;
+                status = next;
+                return true;
             }
-            catch (Exception) { } // The page keeps what it knew.
+            catch (Exception) { return false; } // The page keeps what it knew.
         }
 
         // Listening
@@ -391,37 +400,48 @@ internal sealed partial class Workspace
             if (Live) Render();
         }
 
-        private Task Invite() => Step(_ => "Couldn’t make a code. Try again.", async () =>
+        private Task Invite() => Step(e => Code(e) == "expired" ? ExpiredCode
+            : "Couldn’t make a code. Try again.", async () =>
         {
             // A new code would end a pairing that waits for an answer.
-            if (!timer.IsEnabled || working != null || shown?.Kind == "phone") return;
+            if (!CanInvite) return;
             int mine = epoch;
-            ForgetCode();
+            decisions++;
             long asked = Environment.TickCount64;
             var next = await host.Client.Invite(host.Token);
             if (!Live || mine != epoch) return;
-            long seconds = Math.Min(next.ExpiresAt - Now, 300);
-            if (seconds <= 0 || !PairingCode.Valid(next.Rows))
+            if (!PairingCode.Valid(next.Rows))
             {
                 await host.Client.CancelInvite(host.Token);
                 throw new MailException("invalid");
             }
-            // The code also goes when the clock of this PC is set back.
-            (invitation, codeEnds) = (next, asked + seconds * 1000);
-            Fit();
+            // Cap the lifetime even if the clock changes. ExpiresAt already accounts for time spent waiting.
+            invitation = next;
+            codeEnds = Math.Min(asked + 300_000, Environment.TickCount64 + (next.ExpiresAt - Now) * 1000);
             Count();
+            if (invitation == null) return;
             Render();
             view.UpdateLayout();
-            code.StartBringIntoView();
+            if (picture.Visibility == Visibility.Visible) picture.StartBringIntoView();
+            else scan.StartBringIntoView();
         });
 
-        private async Task HideCode()
+        private async Task CancelCode()
         {
+            if (!Live || invitation == null) return;
+            int mine = epoch;
+            cancelingCode = true;
             decisions++;
             ForgetCode();
             Render();
             try { await host.Client.CancelInvite(host.Token); }
-            catch (Exception) { if (Live) Tell("Spoke couldn’t cancel the code. Stop listening to end it.", InfoBarSeverity.Error); }
+            catch (Exception)
+            {
+                if (Live && mine == epoch) Tell("Spoke couldn’t cancel the code. Stop listening to end it.", InfoBarSeverity.Error);
+            }
+            if (!Live || mine != epoch) return;
+            cancelingCode = false;
+            Render();
         }
 
         private void ForgetCode()
@@ -434,7 +454,14 @@ internal sealed partial class Workspace
         private void Count()
         {
             if (invitation == null) return;
-            long seconds = Math.Max(0, Math.Min(invitation.ExpiresAt - Now, (codeEnds - Environment.TickCount64 + 999) / 1000));
+            long seconds = Math.Min(invitation.ExpiresAt - Now, (codeEnds - Environment.TickCount64 + 999) / 1000);
+            if (seconds <= 0)
+            {
+                ForgetCode();
+                Tell(ExpiredCode);
+                Render();
+                return;
+            }
             remaining.Text = $"Expires in {seconds / 60}:{seconds % 60:00}";
         }
 
@@ -442,14 +469,8 @@ internal sealed partial class Workspace
         private async Task Look()
         {
             if (!Live) return;
-            if (invitation != null && (Now >= invitation.ExpiresAt || Environment.TickCount64 >= codeEnds))
-            {
-                ForgetCode();
-                Tell("The code expired. Show a new one.");
-                Render();
-            }
             Count();
-            if (asking) return;
+            if (asking || busy || cancelingCode) return;
             asking = true;
             var (mine, before) = (epoch, decisions);
             try
@@ -477,16 +498,13 @@ internal sealed partial class Workspace
             status = new(poll.Enabled, poll.Devices, poll.Address);
             var waiting = poll.Prompts.Where(p => !declined.Contains(p.PromptId) &&
                 (p is { Kind: "phone", Name: not null } or { Kind: "draft", Device: not null, Brief: not null })).ToArray();
-            // Scanning uses up the code.
-            if (waiting.Any(p => p.Kind == "phone")) ForgetCode();
+            // A scan consumes the code even when a draft is ahead of the phone in the queue.
+            phoneWaiting = poll.Prompts.Any(p => p.Kind == "phone");
+            if (phoneWaiting) ForgetCode();
             // The request on screen stays until it ends, whatever else arrives.
             var next = working ?? waiting.FirstOrDefault(p => p.PromptId == shown?.PromptId) ??
                 waiting.FirstOrDefault(p => p.Kind == "phone") ?? waiting.FirstOrDefault();
-            if (next?.PromptId == shown?.PromptId)
-            {
-                if (working == null) shown = next;
-                settled = shown != null;
-            }
+            if (SameRequest(shown, next)) settled = shown != null;
             else
             {
                 bool gone = shown != null;
@@ -503,6 +521,20 @@ internal sealed partial class Workspace
             view.ChangeView(null, 0, null, true);
             Control target = digits != null ? digits : view;
             target.Focus(FocusState.Programmatic);
+        }
+
+        // Keep the controls bound to the exact request the user reviewed. Last contact can change on every poll.
+        private static bool SameRequest(PairPrompt? a, PairPrompt? b)
+        {
+            if (ReferenceEquals(a, b)) return true;
+            if (a == null || b == null || a.PromptId != b.PromptId || a.Kind != b.Kind) return false;
+            if (a.Kind == "phone") return a.Name == b.Name && SameDevice(a.Replaces, b.Replaces);
+            return a.Writing == b.Writing && SameDevice(a.Device, b.Device) &&
+                a.Brief is { } first && b.Brief is { } second && first.Instruction == second.Instruction &&
+                first.Excerpts.SequenceEqual(second.Excerpts);
+
+            static bool SameDevice(PairDevice? x, PairDevice? y) =>
+                x?.Id == y?.Id && x?.Name == y?.Name && x?.PairedAt == y?.PairedAt;
         }
 
         // Phones
@@ -600,18 +632,20 @@ internal sealed partial class Workspace
                 decision.Children.Add(Fact("Name", Plain(prompt.Name!)));
                 if (prompt.Replaces is { } old)
                     decision.Children.Add(Fact("Replaces", $"{Name(old)}, paired {When(old.PairedAt)}. This is the same phone. Pairing again replaces that entry."));
-                decision.Children.Add(Theme.Text("Enter the six digits on your phone. If it shows none, someone else scanned the code. Decline in that case."));
+                decision.Children.Add(Theme.Text("Decline if your phone doesn’t show a six-digit code."));
                 digits = new()
                 {
-                    Header = "Digits on the phone", MaxLength = 6, Width = 180, HorizontalAlignment = HorizontalAlignment.Left,
+                    Header = "Code on phone", MaxLength = 6, Width = 180, HorizontalAlignment = HorizontalAlignment.Left,
                     InputScope = new() { Names = { new InputScopeName(InputScopeNameValue.NumericPin) } }
                 };
                 digits.PasswordChanged += (_, _) => Render();
-                digits.KeyDown += async (_, e) =>
+                digits.PreviewKeyDown += async (_, e) =>
                 {
                     if (e.Key != Windows.System.VirtualKey.Enter) return;
                     e.Handled = true;
-                    await Approve(prompt);
+                    if (e.KeyStatus.WasKeyDown || !ReferenceEquals(shown, prompt)) return;
+                    if (Typed.Length == 0) Tell("Enter all six digits from your phone.", InfoBarSeverity.Warning);
+                    else await Approve(prompt);
                 };
                 decision.Children.Add(digits);
                 accept = owner.Action("Pair", () => Approve(prompt));
@@ -631,6 +665,11 @@ internal sealed partial class Workspace
             }
             accept.Style = Theme.Get<Style>("AccentButtonStyle");
             refuse = owner.Action("Decline", () => Decline(prompt));
+            // Focus moves here on approval. A held Enter must not immediately cancel it.
+            refuse.PreviewKeyDown += (_, e) =>
+            {
+                if (e.Key == Windows.System.VirtualKey.Enter && e.KeyStatus.WasKeyDown) e.Handled = true;
+            };
             waitText = Theme.Text("");
             var ring = new ProgressRing { Width = 20, Height = 20 };
             AutomationProperties.SetAccessibilityView(ring, Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
@@ -667,7 +706,7 @@ internal sealed partial class Workspace
         private async Task Approve(PairPrompt prompt)
         {
             var typed = Typed;
-            if (!Live || working != null || typed.Length == 0 || shown?.PromptId != prompt.PromptId) return;
+            if (!Live || working != null || typed.Length == 0 || !ReferenceEquals(shown, prompt)) return;
             int mine = epoch;
             var before = status?.Devices ?? [];
             digits!.Password = "";
@@ -684,8 +723,7 @@ internal sealed partial class Workspace
                 Render();
                 return;
             }
-            bool refused = declined.Contains(prompt.PromptId);
-            if (!refused && failure != null && Code(failure) is "code" or "invalid")
+            if (phoneWaiting && !declined.Contains(prompt.PromptId) && Code(failure) is "code" or "invalid")
             {
                 // It still waits for the right digits.
                 decisions++;
@@ -695,12 +733,16 @@ internal sealed partial class Workspace
                 digits?.Focus(FocusState.Programmatic);
                 return;
             }
-            await Refresh();
+            bool refreshed = await Refresh();
             if (!Live || mine != epoch) return;
-            device ??= status?.Devices.FirstOrDefault(d => !before.Any(b => b.Id == d.Id && b.PairedAt == d.PairedAt));
+            // Cancel is still available while checking whether the phone was saved.
+            bool refused = declined.Contains(prompt.PromptId);
+            if (refreshed) device ??= status?.Devices.FirstOrDefault(d => !before.Any(b => b.Id == d.Id && b.PairedAt == d.PairedAt));
             Finish(prompt);
             if (device != null && failure == null && !refused) Tell($"Paired with {Name(device)}.");
-            else if (device != null) Tell($"{Name(device)} was paired anyway. Remove it below if you don’t want that.", InfoBarSeverity.Warning);
+            else if (device != null) Tell($"{Name(device)} was paired anyway. " +
+                (refreshed ? "Remove it below if needed." : "Reopen Paired phones to remove it."), InfoBarSeverity.Warning);
+            else if (!refreshed) Tell("Couldn’t confirm pairing. Reopen Paired phones to check the list.", InfoBarSeverity.Warning);
             else if (refused) Tell("Canceled. The phone was not paired.");
             else Tell(Code(failure) switch
             {
@@ -716,7 +758,7 @@ internal sealed partial class Workspace
         private async Task Generate(PairPrompt prompt)
         {
             // A click meant for something else can’t approve a request that has only just appeared.
-            if (!Live || working != null || !settled || shown is not { Writing: false } || shown.PromptId != prompt.PromptId) return;
+            if (!Live || working != null || !settled || prompt.Writing || !ReferenceEquals(shown, prompt)) return;
             int mine = epoch;
             Begin(prompt);
             Exception? failure = null;
@@ -761,7 +803,7 @@ internal sealed partial class Workspace
         // Also stops an answer that is on its way. That one then ends the request itself.
         private async Task Decline(PairPrompt prompt)
         {
-            if (!Live || shown?.PromptId != prompt.PromptId || !declined.Add(prompt.PromptId)) return;
+            if (!Live || !ReferenceEquals(shown, prompt) || !declined.Add(prompt.PromptId)) return;
             decisions++;
             int mine = epoch;
             if (working == null)
@@ -809,7 +851,7 @@ internal sealed partial class Workspace
             Set(where, status?.Address ?? "Starting…");
             Show(code, invitation != null);
             Show(invite, invitation == null && open);
-            invite.IsEnabled = timer.IsEnabled && working == null && shown?.Kind != "phone";
+            invite.IsEnabled = CanInvite;
 
             // These work whatever the model, the network or a request is doing.
             Show(phones, on);
@@ -822,6 +864,7 @@ internal sealed partial class Workspace
             {
                 bool phone = shown.Kind == "phone", mine = working != null, ending = declined.Contains(shown.PromptId);
                 accept.IsEnabled = !mine && (phone ? Typed.Length == 6 : Ready && settled && !shown.Writing);
+                refuse.IsEnabled = !ending;
                 if (digits != null) digits.IsEnabled = !mine;
                 Show(accept, !mine);
                 Show(wait, mine);
@@ -842,13 +885,17 @@ internal sealed partial class Workspace
         {
             double said = note.IsOpen ? note.ActualHeight + layout.RowSpacing : 0;
             view.MaxHeight = Math.Clamp(owner.root.ActualHeight - 240 - said, 120, 560);
-            view.MinWidth = owner.DialogWidth;
+            view.MinWidth = Math.Min(owner.DialogWidth, Math.Max(0, owner.root.ActualWidth - 96));
             if (invitation == null || !Live) return;
-            // The page keeps 12 for its scroll bar.
-            var next = (Math.Min(CodeSize, owner.DialogWidth - 12), owner.root.XamlRoot.RasterizationScale);
+            // Keep all four margins visible together, including in a short window.
+            double height = view.ActualHeight > 0 ? Math.Min(view.ActualHeight, view.MaxHeight) : view.MaxHeight;
+            var room = Math.Min(CodeSize, Math.Min(view.MinWidth - view.Padding.Right, height));
+            var next = (room, owner.root.XamlRoot.RasterizationScale);
             if (next == drawn) return;
             drawn = next;
-            PairingCode.Draw(picture, invitation.Rows, drawn.Room, drawn.Scale);
+            bool fits = PairingCode.TryDraw(picture, invitation.Rows, drawn.Room, drawn.Scale);
+            Show(picture, fits);
+            Set(scan, fits ? "Scan with Spoke on your phone." : "Enlarge the window to show the pairing code.");
         }
 
         private static void Show(UIElement item, bool on)

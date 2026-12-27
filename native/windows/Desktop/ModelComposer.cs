@@ -92,14 +92,27 @@ internal sealed partial class Workspace
 
     private async Task AskModel()
     {
-        if (composer is not { Account.Sample: true } open || dialog != null || open.ModelProgress.IsOpen) return;
-        var source = modelWork.Start();
-        var client = mail.Models(open.Account, vault);
+        if (closing || finishing || composer is not { Account.Sample: true } open || dialog != null || open.ModelProgress.IsOpen) return;
         var session = open.Session;
+        session.Capture();
+        var original = session.Current;
+        var client = mail.Models(open.Account, vault);
+        var source = modelWork.Start();
+        bool Active() => !closing && !finishing && composer == open && modelWork.Active(source);
+        bool Current(long expiresAt = long.MaxValue)
+        {
+            if (!Active()) return false;
+            session.Capture();
+            if (!Active()) return false;
+            if (session.Current == original && expiresAt > Now) return true;
+            Stale();
+            return false;
+        }
         ModelPreview? preview = null;
         try
         {
             var saved = await client.Status(source.Token);
+            if (!Current()) return;
             if (!saved.Enabled || saved.Endpoint == null)
             {
                 Notify("Set up a model endpoint for this sample mailbox in Settings first.");
@@ -107,19 +120,13 @@ internal sealed partial class Workspace
             }
             var choice = await ChooseWritingTask("Ask a model", $"{ProviderName(saved.Endpoint)} · {saved.Endpoint.Model}",
                 "Use fictional text only. Write can include the subject and conversation excerpts. Other tasks use the message alone.");
-            if (choice is not (var chosen, var instruction) || !modelWork.Active(source) || composer != open) return;
+            if (choice is not (var chosen, var instruction) || !Current()) return;
 
             await session.Flush();
-            source.Token.ThrowIfCancellationRequested();
-            var original = session.Current;
-            bool Current()
-            {
-                session.Capture();
-                return !closing && composer == open && modelWork.Active(source) && session.Current == original;
-            }
+            if (!Current()) return;
 
             preview = await client.Preview(original, saved, chosen, instruction, source.Token);
-            if (!Current()) { Stale(); return; }
+            if (!Current(preview.ExpiresAt)) return;
             var content = Destination(open.Account, preview.Endpoint, preview.Loopback);
             content.Children.Add(Theme.Text($"From {session.Sender} · Approval expires {When(preview.ExpiresAt)}"));
             content.Children.Add(Theme.Text(SourceLimits(preview.Sources.Length, preview.Omitted, preview.Withheld, preview.Shortened)));
@@ -129,29 +136,28 @@ internal sealed partial class Workspace
             content.Children.Add(ModelText(preview.Prompt));
             content.Children.Add(Theme.Text("Check both inputs for private text. Canceling after submission can’t undo transmission or charges."));
             var approval = await ApproveModel("Review model request", "Send once", content);
-            if (approval == null) return;
-            if (!Current()) { Stale(); return; }
+            if (approval == null || !Current(preview.ExpiresAt)) return;
 
             void StopRequest()
             {
                 if (!modelWork.Active(source)) return;
                 modelWork.Cancel();
                 open.ModelProgress.IsOpen = false;
-                Notify("Model request canceled.");
+                if (!closing && composer == open) Notify("Model request canceled.");
             }
             Say(open.ModelProgress, "Waiting for the model. Editing cancels this request.",
                 action: Action("Cancel", Do(StopRequest)));
             ModelProposal proposal;
             session.Changed += StopRequest;
             session.Copied += StopRequest;
-            try { proposal = await client.Submit(session.Current, preview, approval.Value, source.Token); }
-            catch (MailException e) when (e.Code == "modelInterrupted" && modelWork.Active(source) && !closing)
+            try { proposal = await client.Submit(original, preview, approval.Value, source.Token); }
+            catch (MailException e) when (e.Code == "modelInterrupted" && Active())
             {
                 Notify("The model request stopped before a response arrived. The provider may have received it and charged for it.",
                     InfoBarSeverity.Warning);
                 return;
             }
-            catch (OperationCanceledException) when (modelWork.Active(source) && !closing)
+            catch (OperationCanceledException) when (Active())
             {
                 Notify("The model request stopped during preparation. Start a new preview.", InfoBarSeverity.Warning);
                 return;
@@ -162,16 +168,20 @@ internal sealed partial class Workspace
                 session.Copied -= StopRequest;
                 if (modelWork.Active(source)) open.ModelProgress.IsOpen = false;
             }
-            source.Token.ThrowIfCancellationRequested();
-            if (!Current()) { Stale(); return; }
+            if (!Current(proposal.ExpiresAt)) return;
             var review = await ReviewWriting(original, proposal.Message, proposal.Text, proposal.Warnings,
                 SourceReview(preview.Sources, preview.Omitted, preview.Withheld, preview.Shortened), "Review proposal");
-            if (!review.Apply) return;
-            if (!Current() || !await session.ApplyModel(client, original, proposal, review.Edit, source.Token)) { Stale(); return; }
+            if (!review.Apply || !Current(proposal.ExpiresAt)) return;
+            if (!await session.ApplyModel(client, original, proposal, review.Edit, source.Token))
+            {
+                if (Active()) Stale();
+                return;
+            }
+            if (!Active()) return;
             OfferText(open, original.Body);
             open.Body.Focus(FocusState.Programmatic);
         }
-        catch (Exception) when (!modelWork.Active(source)) { }
+        catch (Exception) when (!Active()) { }
         catch (MailException e) { Notify(ModelError(e), InfoBarSeverity.Error); }
         finally
         {

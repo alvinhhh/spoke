@@ -131,8 +131,8 @@ function Stop-Spoke {
 }
 
 function Test-CombinedScope {
-    if ($script:ui.Shows($button, 'All accounts') -and $script:ui.Shows($text, 'Sample')) { return $true }
-    return $script:ui.Shows($text, ('All accounts ' + [char]0xB7 + ' Sample'))
+    if ($script:ui.Shows($button, 'All accounts') -and $script:ui.Shows($text, 'Sample mail')) { return $true }
+    return $script:ui.Shows($text, ('All accounts ' + [char]0xB7 + ' Sample mail'))
 }
 
 function Assert-SampleInbox([int] $Seconds) {

@@ -876,6 +876,8 @@ internal sealed partial class Workspace
         {
             if (app.list.ContainerFromItem(row) is not ListViewItem { ContentTemplateRoot: Grid cell } item) return "container";
             if (cell.FindName("From") is not TextBlock sender || sender.Text != row.From) return "sender";
+            if (cell.FindName("UnreadMark") is not UIElement mark || mark.Visibility != Shown(row.Unread))
+                return "unread mark";
             if (cell.FindName("Subject") is not TextBlock subject) return "subject control";
             if (app.lines)
             {

@@ -38,26 +38,32 @@ internal sealed partial class Workspace
         var saved = new SnippetList(mail, account.Id);
         await saved.Load();
         Snippet? current = null;
+        string query = "";
         try
         {
             while (!closing && composer == message)
             {
-                (var step, current) = await ChooseSnippet(saved, account, current, message != null);
+                (var step, current, query) = await ChooseSnippet(saved, account, current, query, message != null);
                 if (step == Step.Insert && composer == message) return current;
                 if (step is not (Step.Add or Step.Edit)) return null;
                 var edit = new SnippetEdit(step == Step.Edit ? current : null);
                 await WriteSnippet(saved, account, edit);
                 current = edit.Original ?? current;
+                if (query.Length > 0 && edit.Original is Snippet stored && !saved.Find(query.Trim()).Any(s => s.Id == stored.Id))
+                    query = "";
             }
             return null;
         }
         finally { OfferSnippets(saved); }
     }
 
-    private async Task<(Step Step, Snippet? Snippet)> ChooseSnippet(SnippetList saved, Account account, Snippet? current, bool inserting)
+    private async Task<(Step Step, Snippet? Snippet, string Query)> ChooseSnippet(
+        SnippetList saved, Account account, Snippet? current, string query, bool inserting)
     {
-        var filter = new TextBox { PlaceholderText = "Find a snippet" };
+        var filter = new TextBox { PlaceholderText = "Find a snippet", Text = query };
         AutomationProperties.SetName(filter, "Find a snippet");
+        AutomationProperties.SetAcceleratorKey(filter, "Ctrl+F");
+        ToolTipService.SetToolTip(filter, Hint("Find a snippet", "Ctrl+F"));
         var rows = new ListView { MinHeight = 120, MaxHeight = 360 };
         AutomationProperties.SetName(rows, "Snippets");
         var none = Theme.Text("", Theme.Secondary);
@@ -95,8 +101,10 @@ internal sealed partial class Workspace
         {
             TextBlock name = Theme.Text(snippet.Name), text = Theme.Text(Flat(snippet.Text.Length > 200 ? snippet.Text[..200] : snippet.Text), Theme.Secondary);
             name.TextWrapping = text.TextWrapping = TextWrapping.NoWrap;
+            name.TextTrimming = text.TextTrimming = TextTrimming.CharacterEllipsis;
             var row = new ListViewItem { Content = Column(0, name, text), Padding = new(12, 6, 12, 6) };
             AutomationProperties.SetName(row, $"{name.Text}, {text.Text}");
+            ToolTipService.SetToolTip(row, Hint(inserting ? "Insert snippet" : "Edit snippet", "Enter"));
             row.DoubleTapped += async (_, _) => await Run(Leave(accept));
             return row;
         }
@@ -105,8 +113,14 @@ internal sealed partial class Workspace
         void Refocus(bool list)
         {
             rows.UpdateLayout();
-            if (found.Length == 0) add.Focus(FocusState.Programmatic);
-            else if (list) (rows.SelectedItem as Control)?.Focus(FocusState.Programmatic);
+            if (saved.Items.Length == 0) add.Focus(FocusState.Programmatic);
+            else if (found.Length == 0) filter.Focus(FocusState.Programmatic);
+            else if (list && rows.SelectedItem is ListViewItem row)
+            {
+                rows.ScrollIntoView(row);
+                rows.UpdateLayout();
+                if (!row.Focus(FocusState.Programmatic)) rows.Focus(FocusState.Programmatic);
+            }
         }
 
         // Problems show inside the dialog, because the notice of the window is behind it.
@@ -156,29 +170,31 @@ internal sealed partial class Workspace
         // Typing selects the best match. Text set above raises the same event later, when there is nothing left to do.
         filter.TextChanged += (_, _) => { if (filter.Text.Trim() != words) Fill(); };
         Steer(filter, rows);
-        // On a row, Enter would only select it.
-        rows.PreviewKeyDown += async (_, e) =>
+        window.PreviewKeyDown += async (_, e) =>
         {
-            if (e.Key != VirtualKey.Enter || Chosen() == null) return;
-            e.Handled = true;
-            await Run(Leave(accept));
-        };
-        var content = new Grid { RowSpacing = 8, MinWidth = DialogWidth };
-        content.KeyDown += async (_, e) =>
-        {
-            if (e.KeyStatus.WasKeyDown) return;
+            if (e.Handled || Down(VirtualKey.Shift) || Down(VirtualKey.Menu) ||
+                Down(VirtualKey.LeftWindows) || Down(VirtualKey.RightWindows)) return;
+            if (e.Key == VirtualKey.F && Down(VirtualKey.Control) && filter.Visibility == Visibility.Visible)
+            {
+                e.Handled = true;
+                filter.Focus(FocusState.Keyboard);
+                filter.SelectAll();
+                return;
+            }
             Func<Task>? run = (e.Key, Down(VirtualKey.Control)) switch
             {
+                (VirtualKey.Enter, false) when HasFocus(rows) && Chosen() != null => Leave(accept),
                 (VirtualKey.N, true) => Leave(Step.Add),
                 (VirtualKey.F2, false) when Chosen() != null => Leave(Step.Edit),
                 (VirtualKey.Delete, false) when HasFocus(rows) => Delete,
-                (VirtualKey.Z, true) when !HasFocus(filter) => Restore,
+                (VirtualKey.Z, true) when saved.Deleted > 0 && !HasFocus(filter) => Restore,
                 _ => null
             };
             if (run == null) return;
             e.Handled = true;
-            await Run(run);
+            if (!busy && !e.KeyStatus.WasKeyDown) await Run(run);
         };
+        var content = new Grid { RowSpacing = 8, MinWidth = DialogWidth };
         for (int i = 0; i < 4; i++) content.RowDefinitions.Add(new() { Height = i == 1 ? new(1, GridUnitType.Star) : GridLength.Auto });
         Place(content, filter, 0);
         Place(content, rows, 1);
@@ -186,12 +202,16 @@ internal sealed partial class Workspace
         Place(content, inserting ? Line(add, edit, delete) : Line(add, delete), 2);
         Place(content, note, 3);
         window.Content = content;
-        window.Opened += (_, _) => { if (rows.SelectedItem != null) rows.ScrollIntoView(rows.SelectedItem); };
+        window.Opened += (_, _) =>
+        {
+            if (current == null && saved.Items.Length > 0) filter.Focus(FocusState.Programmatic);
+            else Refocus(list: true);
+        };
         if (saved.Deleted > 0) Say(note, SnippetsDeleted(saved), action: undo);
         Fill(current);
 
         if (await Show(window) == ContentDialogResult.Primary) step = accept;
-        return (step, Chosen());
+        return (step, Chosen(), filter.Text);
     }
 
     // Until the snippet is saved or given up, its text survives errors, questions and an attempt to close the window.
@@ -199,22 +219,38 @@ internal sealed partial class Workspace
     {
         TextBox name = Input("Name"), text = Input("Text", lines: true);
         (text.MinHeight, text.MaxHeight) = (96, 360);
+        TextBox lastField = name;
+        name.GotFocus += (_, _) => lastField = name;
+        text.GotFocus += (_, _) => lastField = text;
         var note = DialogNote();
         void Put() => (name.Text, text.Text) = (edit.Name, edit.Text);
         void Take() => (edit.Name, edit.Text) = (name.Text, text.Text);
-        var clean = Action("Remove them", Do(() =>
+        var clean = Action("Remove hidden characters", Do(() =>
         {
             Take();
             edit.RemoveHidden();
+            var changed = name.Text != edit.Name ? name : text;
             Put();
             Say(note, "");
-            text.Focus(FocusState.Programmatic);
+            changed.Focus(FocusState.Programmatic);
         }), quiet: true);
+        ToolTipService.SetToolTip(clean, "Remove hidden characters from the name and text");
 
         var form = new ContentDialog
         {
             Title = edit.Original == null ? "New snippet" : "Edit snippet", PrimaryButtonText = "Save", CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Primary
+        };
+        // Keep the selection across the separate discard prompt, even if the dialog initially focuses Name.
+        (TextBox Field, int Start, int Length)? resume = null;
+        form.Opened += (_, _) =>
+        {
+            if (resume is { } cursor)
+            {
+                cursor.Field.Focus(FocusState.Programmatic);
+                cursor.Field.Select(cursor.Start, cursor.Length);
+            }
+            else name.Focus(FocusState.Programmatic);
         };
         Accept(form, async () =>
         {
@@ -230,8 +266,24 @@ internal sealed partial class Workspace
         {
             var code = (problem as MailException)?.Code;
             Say(note, Explain(problem), InfoBarSeverity.Error, code == "snippetHidden" ? clean : null);
-            if (code is "snippetName" or "snippetTaken" or "snippetChanged") name.Focus(FocusState.Programmatic);
-            else if (code == "snippetText") text.Focus(FocusState.Programmatic);
+            if (code is "snippetChanged" or "snippetGone")
+            {
+                form.Title = "New snippet";
+                form.PrimaryButtonText = "Save as new";
+            }
+            Control target = code switch
+            {
+                "snippetName" or "snippetTaken" or "snippetChanged" or "snippetGone" => name,
+                "snippetText" => text,
+                "snippetHidden" => clean,
+                _ => lastField
+            };
+            form.DispatcherQueue.TryEnqueue(() =>
+            {
+                if (dialog != form) return;
+                note.UpdateLayout();
+                if (!target.Focus(FocusState.Programmatic)) lastField.Focus(FocusState.Programmatic);
+            });
         });
         var content = new Grid { RowSpacing = 12, MinWidth = DialogWidth };
         for (int i = 0; i < 4; i++) content.RowDefinitions.Add(new() { Height = i == 2 ? new(1, GridUnitType.Star) : GridLength.Auto });
@@ -254,6 +306,7 @@ internal sealed partial class Workspace
             {
                 if (await Show(form) == ContentDialogResult.Primary) return;
                 Take();
+                resume = (lastField, lastField.SelectionStart, lastField.SelectionLength);
                 if (!edit.Changed || await Ask("Discard changes?", "What you wrote in this snippet isn’t saved.",
                     "Discard changes", "Keep editing", safe: false)) return;
             }

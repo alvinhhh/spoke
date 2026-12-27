@@ -8,11 +8,14 @@ internal sealed partial class Workspace
 {
     private readonly QuerySlot suggestions = new();
 
-    private async Task<bool> AllowLocal(string accountId)
+    private async Task<bool> AllowLocal(string accountId, Func<bool>? current = null)
     {
-        if ((await mail.Status(accountId)).LocalAI) return true;
+        var status = await mail.Status(accountId);
+        if (current?.Invoke() == false) return false;
+        if (status.LocalAI) return true;
         if (!await Ask("Turn on local suggestions?", $"For {Owner(accountId).Email}, Spoke reads the open conversation and your draft text on this device. " +
             "It uses no attachments, no cloud model and costs nothing. You can turn this off in Settings.", "Turn on")) return false;
+        if (current?.Invoke() == false) return false;
         await mail.SetLocalAI(accountId, true);
         return true;
     }
@@ -33,45 +36,102 @@ internal sealed partial class Workspace
 
     private async Task Suggest()
     {
-        if (composer is not Editing open || !await AllowLocal(open.Account.Id) || composer != open) return;
-        var wish = Input("What should the message say?");
-        if (!await Ask("Suggest text", wish, "Suggest") || composer != open) return;
+        if (closing || finishing || dialog != null || composer is not Editing open) return;
+        var session = open.Session;
+        session.Capture();
+        var original = session.Current;
         var source = suggestions.Start();
+        bool Active() => !closing && !finishing && composer == open && suggestions.Active(source);
+        bool Current()
+        {
+            if (!Active()) return false;
+            session.Capture();
+            return Active() && session.Current == original;
+        }
+        void Cancel()
+        {
+            if (suggestions.Active(source)) suggestions.Cancel();
+        }
+        Proposal? pending = null;
         try
         {
-            Notify("Writing a suggestion on this device…", action: "Cancel", run: () => { suggestions.Cancel(); notice.IsOpen = false; return Task.CompletedTask; });
-            var proposal = await open.Session.Suggest(wish.Text.Trim(), source.Token);
-            notice.IsOpen = false;
-            switch (await ReviewText(open, proposal, source.Token))
+            if (!await AllowLocal(open.Account.Id, Current) || !Current()) return;
+            var wish = Input("What should the message say?");
+            if (!await Ask("Suggest text", wish, "Suggest") || !Current()) return;
+            Notify("Writing a suggestion on this device…", action: "Cancel", run: Do(Cancel));
+            var button = notice.ActionButton;
+            void Dismiss()
             {
-                case Reviewed.Stale: Stale(); break;
-                case Reviewed.Kept: await open.Session.Reject(proposal); break;
+                if (notice.ActionButton == button) notice.IsOpen = false;
             }
+            // A replacement request can take over the notice before the old call returns.
+            using (source.Token.Register(Dismiss))
+            {
+                session.Changed += Cancel;
+                session.Copied += Cancel;
+                try { pending = await session.Suggest(wish.Text.Trim(), source.Token); }
+                finally
+                {
+                    session.Changed -= Cancel;
+                    session.Copied -= Cancel;
+                    Dismiss();
+                }
+            }
+            if (!Current() || pending.Original != original) return;
+            var result = await ReviewText(open, pending, source.Token);
+            if (result == Reviewed.Used) pending = null;
+            else if (result == Reviewed.Stale && Active()) Stale();
         }
-        catch (Exception) when (!suggestions.Active(source)) { notice.IsOpen = false; }
-        finally { suggestions.Finish(source); }
+        catch (Exception) when (!Active()) { }
+        finally
+        {
+            suggestions.Finish(source);
+            if (pending != null) await session.Reject(pending);
+        }
     }
 
     // Undo swaps the two texts, so what was written after the replacement can be brought back the same way.
-    private void OfferText(Editing open, string before) => Offer("Message replaced.", async () =>
+    private void OfferText(Editing open, string before)
     {
-        var id = open.Session.Current.Id;
-        if (composer?.Session.Current.Id != id)
-            await Edit(await mail.OpenDraft(open.Account.Id, id, Seen(open.Account.Id, id, open.Session.Saved)), open.Origin);
-        if (composer is not Editing now || now.Session.Current.Id != id) return;
-        now.Session.Capture();
-        var replaced = now.Session.Current.Body;
-        now.Session.Edit(d => d with { Body = before });
-        OfferText(now, replaced);
-    });
+        if (closing || finishing || composer != open) return;
+        var store = mail;
+        var (account, id) = (open.Account.Id, open.Session.Current.Id);
+        bool Target(Editing? editor) => editor != null && (editor.Session.Current.AccountId, editor.Session.Current.Id) == (account, id);
+        Offer("Message replaced.", async () =>
+        {
+            var previous = composer;
+            bool Here() => !closing && !finishing && mail == store && composer == previous && Target(open);
+            if (!Here()) throw new MailException("changed");
+            Draft? reopened = null;
+            if (!Target(previous))
+            {
+                reopened = await store.OpenDraft(account, id, Seen(account, id, open.Session.Saved));
+                if (!Here()) throw new MailException("changed");
+                await Edit(reopened, open.Origin, here: Here);
+            }
+            if (closing || finishing || mail != store || composer is not Editing now || !Target(now))
+                throw new MailException("changed");
+            now.Session.Capture();
+            // Opening awaits the provider status after the editor has already accepted input.
+            if (reopened != null && !ReferenceEquals(now.Session.Current, reopened)) throw new MailException("changed");
+            var replaced = now.Session.Current.Body;
+            now.Session.Edit(d => d with { Body = before });
+            OfferText(now, replaced);
+        }, account: account);
+    }
 
-    private void Stale() => Notify("The draft or conversation changed, so the suggestion was not used. Ask for a new one.", InfoBarSeverity.Warning);
+    private void Stale() => Notify("This suggestion is out of date. Ask for a new one.", InfoBarSeverity.Warning);
 
-    // Text set on a control settles on the next dispatcher turn.
-    private Task Dispatched()
+    // While the review field settles, the draft can receive input ahead of its TextChanged event.
+    private async Task Dispatched()
     {
+        var open = composer;
+        var draft = open?.Session.Current;
         var done = new TaskCompletionSource();
-        DispatcherQueue.TryEnqueue(() => done.SetResult());
-        return done.Task;
+        if (!DispatcherQueue.TryEnqueue(() => done.SetResult())) throw new OperationCanceledException();
+        await done.Task;
+        if (closing || finishing || open == null || composer != open) throw new OperationCanceledException();
+        open.Session.Capture();
+        if (open.Session.Current != draft) throw new MailException("changed");
     }
 }

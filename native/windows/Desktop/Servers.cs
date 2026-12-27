@@ -66,7 +66,7 @@ internal sealed partial class Workspace
                 if (await EditServers(servers) is not MailServerSettings edited || !CanConnect(owner)) return;
                 settings = edited;
             }
-            (var account, edit) = await ConfirmServers(owner, settings, expected, preferSeparate);
+            (var account, edit, preferSeparate) = await ConfirmServers(owner, settings, expected, preferSeparate);
             if (account != null) { await Connected(owner, account); return; }
             if (!edit) return;
         }
@@ -231,7 +231,7 @@ internal sealed partial class Workspace
     }
 
     // Shows where each app password goes and connects only when told to. Credentials are cleared after every attempt or edit.
-    private async Task<(Account? Account, bool Edit)> ConfirmServers(Mail owner, MailServerSettings settings, Account? expected, bool preferSeparate)
+    private async Task<(Account? Account, bool Edit, bool Separate)> ConfirmServers(Mail owner, MailServerSettings settings, Account? expected, bool preferSeparate)
     {
         var servers = settings.Destinations;
         var places = Column(8, servers.Select(s => Column(0, ServerText(s.Server), ServerText(s.User, Theme.Secondary))).ToArray());
@@ -247,7 +247,7 @@ internal sealed partial class Workspace
         var destinations = string.Join(" ", servers.Select(s => $"{s.Server}. {s.User}."));
         var routing = ServerText("");
         var note = DialogNote();
-        var content = Column(12, ServerText("Check both server names."), places, routing, password, separatePassword, outgoingPassword,
+        var content = Column(12, ServerText("Check both server names."), places, separatePassword, routing, password, outgoingPassword,
             ServerText("Create an app password in your provider’s security settings.", Theme.Secondary),
             ServerText(settings.Provider == Provider.Pop3 ? "Drafts and changes such as archiving stay on this device."
                 : "Changes such as archiving also reach the provider. Drafts stay on this device.", Theme.Secondary));
@@ -284,7 +284,7 @@ internal sealed partial class Workspace
         {
             bool separate = separatePassword.IsChecked == true;
             routing.Text = separate ? "Each server receives only its own password." : "Both servers receive the same password.";
-            var label = separate ? "Incoming app password" : "App password";
+            var label = !separate ? "App password" : settings.Provider == Provider.Pop3 ? "POP3 app password" : "IMAP app password";
             password.Header = label;
             AutomationProperties.SetName(password, label);
             AutomationProperties.SetHelpText(password, routing.Text + " " + destinations);
@@ -302,6 +302,7 @@ internal sealed partial class Workspace
         }
         separatePassword.Checked += ChangePasswordMode;
         separatePassword.Unchecked += ChangePasswordMode;
+        window.Opened += (_, _) => password.Focus(FocusState.Programmatic);
         // Cancel before the closing animation. Hide on success has already set connected.
         window.Closing += (_, _) => Dismiss();
         window.PrimaryButtonClick += (_, e) =>
@@ -313,8 +314,6 @@ internal sealed partial class Workspace
 
         async Task Submit(string secret, string? outgoingSecret)
         {
-            PasswordBox? typing = password.FocusState != FocusState.Unfocused ? password
-                : outgoingPassword.FocusState != FocusState.Unfocused ? outgoingPassword : null;
             var source = active = login.Start();
             password.IsEnabled = outgoingPassword.IsEnabled = separatePassword.IsEnabled = window.IsSecondaryButtonEnabled = false;
             ClearPasswords();
@@ -348,7 +347,7 @@ internal sealed partial class Workspace
                     password.IsEnabled = separatePassword.IsEnabled = window.IsSecondaryButtonEnabled = true;
                     outgoingPassword.IsEnabled = separatePassword.IsChecked == true;
                     UpdateConnect();
-                    if (typing?.IsEnabled == true) typing.Focus(FocusState.Programmatic);
+                    password.Focus(FocusState.Programmatic);
                 }
             }
         }
@@ -372,6 +371,6 @@ internal sealed partial class Workspace
             }
             else if (submission != null) await submission;
         }
-        return (connected, result == ContentDialogResult.Secondary);
+        return (connected, result == ContentDialogResult.Secondary, separatePassword.IsChecked == true);
     }
 }

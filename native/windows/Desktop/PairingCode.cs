@@ -11,14 +11,20 @@ internal static class PairingCode
     private const int Margin = 4;
 
     // From the smallest QR code to the largest.
-    internal static bool Valid(string[] rows) => rows.Length is >= 21 and <= 177 &&
+    internal static bool Valid(string[] rows) => rows.Length is >= 21 and <= 177 && rows.Length % 4 == 1 &&
         rows.All(row => row.Length == rows.Length && row.All(c => c is '0' or '1'));
 
     // Every module gets the same whole number of screen pixels. Otherwise Windows would scale the picture and blur it.
-    internal static void Draw(Image image, string[] rows, double room, double scale)
+    internal static bool TryDraw(Image image, string[] rows, double room, double scale)
     {
         int modules = rows.Length + 2 * Margin;
-        int side = Math.Max(1, (int)(room * scale / modules)), width = modules * side;
+        int side = (int)(room * scale / modules);
+        if (side < 1)
+        {
+            image.Source = null;
+            return false;
+        }
+        int width = modules * side;
         var pixels = new uint[width * width];
         Array.Fill(pixels, 0xFFFFFFFF);
         for (int y = 0; y < rows.Length; y++)
@@ -33,5 +39,6 @@ internal static class PairingCode
         bitmap.Invalidate();
         image.Width = image.Height = width / scale;
         image.Source = bitmap;
+        return true;
     }
 }

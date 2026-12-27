@@ -94,6 +94,7 @@ internal sealed partial class Workspace
     private bool lines => layout == InboxLayout.SingleLine;
     private int nextOffset;
     private long listInput, windowInput;
+    private FocusState listFocus = FocusState.Programmatic;
 
     private IEnumerable<Entry> Rows => days.SelectMany(d => d);
     private Entry? Selected => list.SelectedItem as Entry;
@@ -441,7 +442,7 @@ internal sealed partial class Workspace
             if (searching) ShowGuideKeys(HasFocus(search));
             AutomationProperties.SetItemStatus(menu, current.Name + ", " + address);
             ToolTipService.SetToolTip(menu, address);
-            mailboxNote.Text = sample ? scope + " · Sample" : address;
+            mailboxNote.Text = sample ? scope + " · Sample mail" : address;
             UpdateMailboxScope();
             if (MailShown) Title = current.Name + " - Spoke";
             if (today != DateTime.Today) archived = null;
@@ -758,6 +759,7 @@ internal sealed partial class Workspace
     private sealed class RowParts
     {
         private readonly TextBlock from, subject, mailbox, time, marks, star;
+        private readonly UIElement unreadMark;
         private readonly TextBlock? preview;
         private readonly bool below;
         private readonly FrameworkElement? end, slot;
@@ -773,6 +775,7 @@ internal sealed partial class Workspace
         {
             TextBlock Text(string name) => (TextBlock)cell.FindName(name);
             from = Text("From");
+            unreadMark = (UIElement)cell.FindName("UnreadMark");
             subject = Text("Subject");
             mailbox = Text("Mailbox");
             time = Text("Time");
@@ -934,6 +937,7 @@ internal sealed partial class Workspace
             if (bold != entry.Unread)
             {
                 from.FontWeight = subject.FontWeight = entry.Unread ? FontWeights.SemiBold : FontWeights.Normal;
+                unreadMark.Visibility = Shown(entry.Unread);
                 bold = entry.Unread;
             }
             if (files != entry.Files) { marks.Visibility = Shown(entry.Files); files = entry.Files; }
@@ -1088,6 +1092,7 @@ internal sealed partial class Workspace
         {
             hover = null;
             previous.Children.Remove(quickSelect);
+            ((UIElement)previous.FindName("UnreadMark")).Opacity = 1;
             quickSelect.ClearValue(CheckBox.IsCheckedProperty);
             slot.Children.Clear();
             end.Opacity = 1;
@@ -1103,6 +1108,8 @@ internal sealed partial class Workspace
         {
             Source = item, Path = new PropertyPath(nameof(ListViewItem.IsSelected)), Mode = BindingMode.TwoWay
         });
+        // The checkbox replaces the dot in the same gutter without moving the sender.
+        ((UIElement)cell.FindName("UnreadMark")).Opacity = 0;
         cell.Children.Add(quickSelect);
         SizeActions(cell);
         next.Slot.Children.Add(strip);

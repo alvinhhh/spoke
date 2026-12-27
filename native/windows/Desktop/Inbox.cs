@@ -42,7 +42,7 @@ internal sealed partial class Workspace
     private readonly ScrollViewer settings = new() { Visibility = Visibility.Collapsed, IsTabStop = true };
     private readonly TextBlock heading = Theme.Text("Inbox", Theme.Heading), mailboxNote = Theme.Text("", Theme.Secondary);
     private readonly TextBlock chooserScope = Theme.Text("", Theme.Secondary);
-    private readonly TextBlock commandsCaption = Theme.Text("Commands");
+    private readonly TextBlock commandsKey = Theme.Text("Ctrl+K", Theme.Secondary);
     private readonly MenuFlyout folders = new() { Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft };
     private readonly CommandBar tools = Toolbar();
     private Button menu = null!, outbox = null!, shortcuts = null!;
@@ -161,8 +161,8 @@ internal sealed partial class Workspace
         Name(menu, "Folders", "G");
         shortcuts = Action("", Palette, quiet: true);
         var command = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        command.Children.Add(Theme.Text("Ctrl+K", Theme.Secondary));
-        command.Children.Add(commandsCaption);
+        command.Children.Add(Theme.Text("Commands"));
+        command.Children.Add(commandsKey);
         shortcuts.Content = command;
         Name(shortcuts, "Commands and shortcuts", "Ctrl+K");
         folders.Opening += (_, _) => FillFolders();
@@ -429,7 +429,7 @@ internal sealed partial class Workspace
         bool showGuide = look.ShowShortcuts && (searching || place == Inbox) && units >= 480;
         // Keep Ctrl+K reachable after hiding the shortcut guide in a narrower list.
         shortcuts.Visibility = Shown(units >= 760 || !showGuide && units >= 485);
-        commandsCaption.Visibility = Shown(units >= 760);
+        commandsKey.Visibility = Shown(units >= 760);
         bool moveFocus = !showGuide ? HasFocus(guide) : (searching || units >= 760) && HasFocus(paletteKey);
         guide.Visibility = Shown(showGuide);
         moreKeys.Visibility = Shown(!searching && units >= 760);
@@ -511,16 +511,16 @@ internal sealed partial class Workspace
         {
             // A sidebar toggle can change the caption without reloading mail.
             // Only swap account captions, leaving transient sync status alone.
-            string full = sample ? "All accounts · Sample" : "All accounts";
-            string brief = sample ? "Sample" : "";
+            string full = sample ? "All accounts · Sample mail" : "All accounts";
+            string brief = sample ? "Sample mail" : "";
             if (MailboxInline && mailboxNote.Text == full) mailboxNote.Text = brief;
             else if (!MailboxInline && mailboxNote.Text == brief) mailboxNote.Text = full;
         }
         if (chooserScope.Visibility != Visibility.Visible) return;
         string scope = AccountId is string id ? compactLabels.GetValueOrDefault(id) ?? accounts.FirstOrDefault(a => a.Id == id)?.Email ?? "Account unavailable"
             : accounts.Length == 1 ? accounts[0].Email : "All accounts";
-        if (!searching && unified && MailboxInline) scope = sample ? "Sample" : "";
-        else if (!searching && sample) scope += " · Sample";
+        if (!searching && unified && MailboxInline) scope = sample ? "Sample mail" : "";
+        else if (!searching && sample) scope += " · Sample mail";
         if (chooserScope.Text != scope) chooserScope.Text = scope;
     }
 
@@ -586,7 +586,7 @@ internal sealed partial class Workspace
         if (tryRealized && (row ?? Selected ?? Rows.FirstOrDefault()) is Entry current &&
             listPane.ActualWidth > 0 && list.ContainerFromItem(current) is ListViewItem { IsLoaded: true } realized &&
             list.ItemFromContainer(realized) is Entry visible && visible.Key == current.Key &&
-            realized.Focus(FocusState.Keyboard) && FocusedRow?.Key == current.Key) return;
+            realized.Focus(listFocus) && FocusedRow?.Key == current.Key) return;
 
         // A navigation or resize may still have to swap the row template.
         listPane.UpdateLayout();
@@ -602,7 +602,7 @@ internal sealed partial class Workspace
             list.UpdateLayout();
             target = list.ContainerFromItem(entry) as ListViewItem;
         }
-        if (target?.Focus(FocusState.Keyboard) == true && FocusedRow?.Key == entry.Key) return;
+        if (target?.Focus(listFocus) == true && FocusedRow?.Key == entry.Key) return;
 
         // The list can still be realizing its containers after the reader collapsed.
         // Don't take focus back from a control the user has moved to since then.
@@ -617,7 +617,7 @@ internal sealed partial class Workspace
             if (Rows.FirstOrDefault(r => r.Key == entry.Key) is not Entry rowToFocus) return;
             list.ScrollIntoView(rowToFocus);
             list.UpdateLayout();
-            (list.ContainerFromItem(rowToFocus) as ListViewItem)?.Focus(FocusState.Keyboard);
+            (list.ContainerFromItem(rowToFocus) as ListViewItem)?.Focus(listFocus);
         });
     }
 

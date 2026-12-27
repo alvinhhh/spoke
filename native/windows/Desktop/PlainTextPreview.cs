@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
@@ -14,19 +15,26 @@ internal static class PlainTextPreview
     public static Flyout Show(FrameworkElement opener, string name, string? text, string note, double scale)
     {
         var host = opener.XamlRoot;
+        var focus = opener is Control { FocusState: FocusState.Keyboard } ? FocusState.Keyboard : FocusState.Programmatic;
         var flyout = new Flyout
         {
             Placement = FlyoutPlacementMode.Full, ShouldConstrainToRootBounds = true, LightDismissOverlayMode = LightDismissOverlayMode.On
         };
 
-        var heading = Theme.Text(name, Theme.Strong);
+        // Show where a filename contains line breaks or direction overrides without changing the attachment.
+        var displayName = Regex.Replace(name, @"[\p{Cc}\p{Zl}\p{Zp}\u061C\u200E\u200F\u202A-\u202E\u2066-\u206F]", "\uFFFD");
+        var heading = Theme.Text(displayName, Theme.Strong);
         heading.TextWrapping = TextWrapping.NoWrap;
         heading.TextTrimming = TextTrimming.CharacterEllipsis;
-        ToolTipService.SetToolTip(heading, name);
+        ToolTipService.SetToolTip(heading, new TextBlock { Text = displayName, TextWrapping = TextWrapping.Wrap, MaxWidth = 420 });
         var title = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
         title.Children.Add(heading);
         // The window and a dialog below can each have a button named Close as well.
-        var close = new Button { Content = "Close", VerticalAlignment = VerticalAlignment.Center };
+        var close = new Button
+        {
+            Content = "Close", VerticalAlignment = VerticalAlignment.Center,
+            UseSystemFocusVisuals = true, FocusVisualMargin = new(0)
+        };
         AutomationProperties.SetName(close, "Close preview");
         AutomationProperties.SetAcceleratorKey(close, "Esc");
         ToolTipService.SetToolTip(close, "Close preview (Esc)");
@@ -51,7 +59,7 @@ internal static class PlainTextPreview
                 IsTextPredictionEnabled = false, FontFamily = new FontFamily("Consolas"), Padding = new(12, 10, 12, 10), MinHeight = 120
             };
             ScrollViewer.SetVerticalScrollBarVisibility(box, ScrollBarVisibility.Auto);
-            AutomationProperties.SetName(box, "Text of " + name);
+            AutomationProperties.SetName(box, "Text of " + displayName);
             box.Text = text;
             body = box;
             first = box;
@@ -85,12 +93,12 @@ internal static class PlainTextPreview
         var presenter = new Style(typeof(FlyoutPresenter)) { BasedOn = Theme.Get<Style>("DefaultFlyoutPresenterStyle") };
         presenter.Setters.Add(new Setter(FrameworkElement.MaxWidthProperty, most.Width + 40));
         presenter.Setters.Add(new Setter(FrameworkElement.MaxHeightProperty, most.Height + 40));
-        presenter.Setters.Add(new Setter(AutomationProperties.NameProperty, "Text preview, " + name));
+        presenter.Setters.Add(new Setter(AutomationProperties.NameProperty, "Text preview, " + displayName));
         flyout.FlyoutPresenterStyle = presenter;
 
         void Resized(XamlRoot sender, XamlRootChangedEventArgs e) => Fit();
         void Gone(object sender, RoutedEventArgs e) => flyout.Hide();
-        flyout.Opened += (_, _) => first.Focus(FocusState.Programmatic);
+        flyout.Opened += (_, _) => first.Focus(focus);
         flyout.Closed += (_, _) =>
         {
             host.Changed -= Resized;

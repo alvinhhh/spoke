@@ -150,7 +150,7 @@ internal static class Theme
             <Setter Property="VerticalContentAlignment" Value="Center" />
             <Setter Property="FocusVisualPrimaryThickness" Value="{ThemeResource RowFocusOuter}" />
             <Setter Property="FocusVisualSecondaryThickness" Value="{ThemeResource RowFocusInner}" />
-            <Setter Property="FocusVisualMargin" Value="0" />
+            <Setter Property="FocusVisualMargin" Value="2,1" />
           </Style>
           <Style x:Key="RowTextStyle" TargetType="TextBlock" BasedOn="{StaticResource BodyTextBlockStyle}">
             <Setter Property="Foreground" Value="{ThemeResource InkBrush}" />
@@ -209,6 +209,8 @@ internal static class Theme
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" MinWidth="128" />
               </Grid.ColumnDefinitions>
+              <Ellipse x:Name="UnreadMark" Width="6" Height="6" Fill="{ThemeResource ListViewItemFocusVisualPrimaryBrush}"
+                       VerticalAlignment="Center" Visibility="Collapsed" IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw" />
               <TextBlock x:Name="From" Grid.Column="1" Margin="0,0,6,0" TextTrimming="CharacterEllipsis" Style="{StaticResource RowTextStyle}" />
               <TextBlock x:Name="Mailbox" Grid.Column="3" TextAlignment="Right"
                          Style="{StaticResource RowNoteStyle}" TextTrimming="CharacterEllipsis" />
@@ -234,6 +236,8 @@ internal static class Theme
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
               </Grid.RowDefinitions>
+              <Ellipse x:Name="UnreadMark" Width="6" Height="6" Fill="{ThemeResource ListViewItemFocusVisualPrimaryBrush}"
+                       VerticalAlignment="Center" Visibility="Collapsed" IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw" />
               <TextBlock x:Name="From" Grid.Column="1" Margin="0,0,6,0" TextTrimming="CharacterEllipsis" Style="{StaticResource RowTextStyle}" />
               <TextBlock x:Name="Mailbox" Grid.Column="3" TextAlignment="Right"
                          Style="{StaticResource RowNoteStyle}" TextTrimming="CharacterEllipsis" />
@@ -263,6 +267,8 @@ internal static class Theme
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
               </Grid.RowDefinitions>
+              <Ellipse x:Name="UnreadMark" Width="6" Height="6" Fill="{ThemeResource ListViewItemFocusVisualPrimaryBrush}"
+                       VerticalAlignment="Center" Visibility="Collapsed" IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw" />
               <TextBlock x:Name="From" Grid.Column="1" TextTrimming="CharacterEllipsis" Style="{StaticResource RowTextStyle}" />
               <TextBlock x:Name="Mailbox" Grid.Column="2" TextAlignment="Right"
                          Style="{StaticResource RowNoteStyle}" TextTrimming="CharacterEllipsis" />

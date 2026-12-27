@@ -19,7 +19,8 @@ internal sealed partial class Workspace
         if (openingTool || dialog != null || acting || !opening.IsCompleted || !removing.IsCompleted) return;
         openingTool = true;
         var (store, page, scope, location, query) = (mail, MailShown, AccountId, place, Query);
-        bool Current() => !closing && store == mail && page == MailShown && scope == AccountId && location == place && query == Query &&
+        bool Current() => !closing && opening.IsCompleted && removing.IsCompleted &&
+            store == mail && page == MailShown && scope == AccountId && location == place && query == Query &&
             (thread == null || thread == Conversation) && (account == null || accounts.Contains(account));
         try
         {
@@ -121,7 +122,14 @@ internal sealed partial class Workspace
                 var entry = await Pick("Undo applied labels", rules.Undo,
                     x => $"{x.Label} · {x.Count} · {When(x.At)}", "Undo");
                 if (entry == null || !tool.Current()) continue;
-                int count = await tool.Store.UndoLabels(tool.Id, entry.Receipt);
+                int count;
+                try { count = await tool.Store.UndoLabels(tool.Id, entry.Receipt); }
+                catch (MailException e)
+                {
+                    if (!tool.Current()) return;
+                    feedback = e.Message;
+                    continue;
+                }
                 if (!tool.Current()) return;
                 if (lastLabelUndo == (tool.Id, entry.Receipt))
                 {
@@ -165,6 +173,7 @@ internal sealed partial class Workspace
         var fields = Column(8, Theme.Text(tool.Email, Theme.Secondary), label,
             Theme.Text("Match all conditions", "InkTextStyle"), Theme.Text("Use a sender address or a domain. Subdomains need their own rule.", Theme.Secondary),
             from, domain, recipient, subject, files, enabled,
+            Theme.Text("Turning this off keeps existing labels.", Theme.Secondary),
             Theme.Text("Includes newly downloaded history. Preview lets you label existing messages without saving or enabling the rule.", Theme.Secondary));
         var form = new ContentDialog
         {
@@ -172,6 +181,7 @@ internal sealed partial class Workspace
             PrimaryButtonText = "Save", SecondaryButtonText = "Preview", CloseButtonText = "Cancel",
             Content = Column(8, new ScrollViewer { Content = fields, MaxHeight = 400, MinWidth = DialogWidth }, note)
         };
+        form.Opened += (_, _) => label.Focus(FocusState.Programmatic);
         bool delete = false;
         if (draft.Id != null) fields.Children.Add(Action("Delete rule…", Do(() => { delete = true; form.Hide(); }), quiet: true));
         static string? Optional(TextBox box) => box.Text.Trim() is { Length: > 0 } value ? value : null;
@@ -195,17 +205,17 @@ internal sealed partial class Workspace
             delete = false;
             var result = await Show(form);
             if (!tool.Current()) break;
-            if (delete && draft.Id != null)
-            {
-                if (!await Ask($"Delete “{draft.Label}” rule?", "Existing labels stay on the messages.", "Delete", safe: false)) continue;
-                if (!tool.Current()) break;
-                await tool.Store.DeleteRule(tool.Id, draft.Id);
-                return (null, "Rule deleted.");
-            }
-            if (result == ContentDialogResult.None) break;
-            var rule = ReadForm();
             try
             {
+                if (delete && draft.Id != null)
+                {
+                    if (!await Ask($"Delete “{draft.Label}” rule?", "Existing labels stay on the messages.", "Delete", safe: false)) continue;
+                    if (!tool.Current()) break;
+                    await tool.Store.DeleteRule(tool.Id, draft.Id);
+                    return (null, "Rule deleted.");
+                }
+                if (result == ContentDialogResult.None) break;
+                var rule = ReadForm();
                 if (result == ContentDialogResult.Primary)
                 {
                     var saved = await tool.Store.SaveRule(tool.Id, rule);
@@ -222,13 +232,18 @@ internal sealed partial class Workspace
                 Say(note, status);
                 if (applied.Count > 0)
                 {
-                    Offer(status, async () => { await tool.Store.UndoLabels(tool.Id, applied.Receipt); await Load(); });
+                    Offer(status, async () =>
+                    {
+                        await tool.Store.UndoLabels(tool.Id, applied.Receipt);
+                        if (!closing && tool.Store == mail) await Load();
+                    }, account: tool.Id);
                     lastLabelUndo = (tool.Id, applied.Receipt);
                     await Load();
                 }
             }
             catch (MailException e)
             {
+                if (!tool.Current()) break;
                 Say(note, e.Code switch
                 {
                     "invalid" => "Check the addresses and domain. Use up to 80 characters without quotes for the label and 512 bytes for the subject.",

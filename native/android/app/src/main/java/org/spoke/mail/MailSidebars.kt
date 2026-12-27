@@ -2,6 +2,8 @@ package org.spoke.mail
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.Row as HStack
 import androidx.compose.foundation.rememberScrollState
@@ -54,13 +56,16 @@ internal fun mailLayout(width: Dp): MailLayout {
     val rail = width == RailWidth
     val colors = MaterialTheme.colorScheme
     val counts = visibleInboxCounts(vm)
+    @Composable fun Section(title: String, modifier: Modifier) =
+        Text(title, modifier.padding(start = 10.dp).semantics { heading() }, color = colors.onSurfaceVariant,
+            style = MaterialTheme.typography.labelMedium)
     Column(Modifier.width(width).fillMaxHeight().background(colors.surfaceContainerLow)
         .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical))
         .semantics { paneTitle = "Mailboxes" }.padding(horizontal = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally) {
-        HStack(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically,
+        HStack(Modifier.fillMaxWidth().heightIn(min = 64.dp), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center) {
-            if (!rail) Heading("Mailboxes", Modifier.weight(1f).padding(start = 10.dp))
+            if (!rail) Section("Mailboxes", Modifier.weight(1f))
             Action(Icons.Outlined.Menu, "Mailboxes", onClick = choose)
         }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(bottom = 8.dp)) {
@@ -85,11 +90,11 @@ internal fun mailLayout(width: Dp): MailLayout {
             FolderLink(Folder.spam, Icons.Outlined.Warning)
             FolderLink(Folder.trash, Icons.Outlined.Delete)
             if (!rail) {
-                Heading("Views", Modifier.padding(start = 10.dp, top = 16.dp, bottom = 4.dp))
+                Section("Views", Modifier.padding(top = 16.dp, bottom = 4.dp))
                 FolderLink(Folder.all)
                 FolderLink(Folder.unread)
                 FolderLink(Folder.reminders)
-                Heading("Groups", Modifier.padding(start = 10.dp, top = 16.dp, bottom = 4.dp))
+                Section("Groups", Modifier.padding(top = 16.dp, bottom = 4.dp))
                 FolderLink(Folder.important)
                 FolderLink(Folder.needsReply)
                 FolderLink(Folder.waiting)
@@ -119,10 +124,12 @@ internal fun mailLayout(width: Dp): MailLayout {
     unread: InboxCount? = null, partialInbox: Boolean = false, open: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val ink = if (current) colors.onSecondaryContainer else colors.onSurface
-    val target = Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small)
+    val ink = if (current) colors.onSecondaryContainer else colors.onSurfaceVariant
+    val interactions = remember { MutableInteractionSource() }
+    val target = Modifier.fillMaxWidth().clip(MaterialTheme.shapes.large)
         .background(if (current) colors.secondaryContainer else Color.Transparent)
-        .clickable(role = Role.Button, onClickLabel = "Open $title", onClick = open).semantics { selected = current }
+        .rowHover(interactions).clickable(interactionSource = interactions, indication = LocalIndication.current,
+            role = Role.Button, onClickLabel = "Open $title", onClick = open).semantics { selected = current }
         .heightIn(min = 48.dp)
     if (rail) {
         val name = when {
@@ -142,8 +149,8 @@ internal fun mailLayout(width: Dp): MailLayout {
         }
     } else {
         HStack(target.padding(horizontal = 10.dp, vertical = 6.dp), Arrangement.spacedBy(10.dp), Alignment.CenterVertically) {
-            if (icon != null) Icon(icon, null, Modifier.size(19.dp), tint = if (current) ink else colors.onSurfaceVariant)
-            Text(title, Modifier.weight(1f), color = ink, style = MaterialTheme.typography.bodyMedium,
+            if (icon != null) Icon(icon, null, Modifier.size(19.dp), tint = ink)
+            Text(title, Modifier.weight(1f), color = if (current) ink else colors.onSurface, style = MaterialTheme.typography.bodyMedium,
                 fontWeight = if (current) FontWeight.SemiBold else FontWeight.Normal)
             if (unread != null) UnreadCount(unread)
             if (count > 0) Text("$count", color = ink, style = MaterialTheme.typography.labelMedium)

@@ -3,8 +3,11 @@ package org.spoke.mail
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.CreateDocument
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.Row as HStack
 import androidx.compose.foundation.lazy.LazyColumn
@@ -29,7 +32,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
 import android.text.format.Formatter
 import androidx.compose.ui.platform.LocalContext
@@ -412,9 +419,9 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
     val subject = row.title.takeIf { showSubject }
     // Timestamp and attachment descriptions merge into this button separately.
     val spoken = listOfNotNull(subject, to, cc, bcc, row.preview)
-    Column(Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = "Open draft", onClick = open)
+    Column(Modifier.fillMaxWidth().threadTarget(onClickLabel = "Open draft", onClick = open)
         .semantics { contentDescription = spoken.joinToString(", ") }
-        .padding(horizontal = 20.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        .heightIn(min = 48.dp).padding(horizontal = 20.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
         if (subject != null) Text(subject, style = type.titleMedium)
         val stackTime = LocalDensity.current.fontScale >= 1.3f
         HStack(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -492,10 +499,28 @@ internal fun Message.route() = buildString {
         null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
+/** Show the active target without adding permanent decoration to the thread. */
+@Composable private fun Modifier.threadTarget(
+    enabled: Boolean = true, onClickLabel: String? = null, role: Role? = Role.Button, onClick: () -> Unit,
+): Modifier {
+    val interactions = remember { MutableInteractionSource() }
+    val focused = interactions.collectIsFocusedAsState()
+    val focusInk = MaterialTheme.colorScheme.primary
+    return then(if (enabled) Modifier.rowHover(interactions).drawBehind {
+        if (focused.value) {
+            val stroke = 2.dp.toPx()
+            drawRect(focusInk, Offset(stroke / 2, stroke / 2),
+                Size((size.width - stroke).coerceAtLeast(0f), (size.height - stroke).coerceAtLeast(0f)),
+                style = Stroke(stroke))
+        }
+    } else Modifier).clickable(interactionSource = interactions, indication = LocalIndication.current,
+        enabled = enabled, onClickLabel = onClickLabel, role = role, onClick = onClick)
+}
+
 /** Stands for the oldest messages of a long thread, in their place above the others. */
 @Composable private fun Earlier(count: Int, unread: Int, shown: Boolean, toggle: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    FlowRow(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = toggle).heightIn(min = 48.dp)
+    FlowRow(Modifier.fillMaxWidth().threadTarget(onClick = toggle).heightIn(min = 48.dp)
         .padding(horizontal = Edge, vertical = 12.dp), Arrangement.SpaceBetween, itemVerticalAlignment = Alignment.CenterVertically) {
         HStack(Modifier.padding(end = 12.dp), Arrangement.spacedBy(4.dp), Alignment.CenterVertically) {
             Text("${if (shown) "Hide" else "Show"} $count earlier messages", Modifier.weight(1f, fill = false), colors.primary, style = MaterialTheme.typography.labelLarge)
@@ -544,12 +569,12 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
         onRevealed()
     }
     Column(Modifier.fillMaxWidth().padding(bottom = if (expanded) 12.dp else 0.dp)) {
-        Column(Modifier.fillMaxWidth().clickable(onClickLabel = if (expanded) "Collapse" else "Expand", role = Role.Button) { showBody = !expanded }
+        Column(Modifier.fillMaxWidth().threadTarget(onClickLabel = if (expanded) "Collapse" else "Expand") { showBody = !expanded }
             .semantics {
                 val state = if (expanded) "Expanded" else "Collapsed"
                 stateDescription = if (message.unread && label != null) "Unread, $state" else state
             }
-            .padding(horizontal = Edge, vertical = 12.dp)) {
+            .heightIn(min = 48.dp).padding(horizontal = Edge, vertical = 12.dp)) {
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(message.sender, Modifier.padding(end = 12.dp).alignByBaseline(), style = type.titleMedium,
                     fontWeight = if (message.unread) FontWeight.Bold else null)
@@ -654,10 +679,10 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
         }
         HStack(Modifier.padding(horizontal = inset, vertical = 4.dp).fillMaxWidth().clip(MaterialTheme.shapes.medium)
             .border(1.dp, colors.outlineVariant, MaterialTheme.shapes.medium)
-            .then(if (previewable) Modifier else Modifier.clickable(enabled = canSave, onClickLabel = "Save file", onClick = ::save))
+            .then(if (previewable) Modifier else Modifier.threadTarget(enabled = canSave, onClickLabel = "Save file", role = null, onClick = ::save))
             .padding(end = 8.dp), Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
             val tap = if (!previewable) Modifier else Modifier
-                .clickable(enabled = saving == null, role = Role.Button) { preview = index }
+                .threadTarget(enabled = saving == null) { preview = index }
                 .semantics { contentDescription = "Preview $name" }
             HStack(Modifier.weight(1f).then(tap).heightIn(min = 48.dp).padding(start = 12.dp, top = 8.dp, bottom = 8.dp),
                 Arrangement.spacedBy(10.dp), Alignment.CenterVertically) {

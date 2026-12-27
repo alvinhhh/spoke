@@ -1,8 +1,8 @@
 package org.spoke.mail
 
 import androidx.activity.compose.LocalActivity
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.*
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.Row as HStack
 import androidx.compose.foundation.lazy.LazyColumn
@@ -10,6 +10,7 @@ import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -28,6 +29,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.*
@@ -40,10 +42,26 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.em
-import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+private val ListEdge = 18.dp
+private val ComposeSize = 56.dp
+private val InitialSize = 38.dp
+
+internal val Row.listSender: String get() = followUp?.recipient?.takeIf { it.isNotBlank() } ?: sender
+
+/** Equal display names need account context even when their rows are in different sections. */
+internal fun crossAccountSenders(rows: List<Row>): Set<String> {
+    val firstAccount = HashMap<String, String>()
+    val shared = HashSet<String>()
+    for (row in rows) {
+        val name = row.listSender
+        val previous = firstAccount.putIfAbsent(name, row.accountId)
+        if (previous != null && previous != row.accountId) shared.add(name)
+    }
+    return shared
+}
 
 /** Mail, drafts or the outbox, under the one heading that leads to all of them. [mail] keeps its position while a thread is open. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -59,19 +77,27 @@ import kotlinx.coroutines.launch
         val current = vm.listing.toString()
         if (current != shown) { mail.scrollToItem(0); shown = current }
     }
+    val showCompose = !selecting && !vm.searching
+    val listPadding = PaddingValues(bottom = if (showCompose) ComposeSize + 32.dp else 0.dp)
     Scaffold(modifier, topBar = {
         Bar(list.canScrollBackward && !starting, 0.dp) {
-            if (selecting) SelectionTitle(vm) else if (vm.searching) SearchField(vm, filters) else ListTitle(vm, choose)
+            if (selecting) SelectionTitle(vm)
+            else Column(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)).padding(top = 8.dp)) {
+                if (vm.searching) SearchField(vm, filters) else ListTitle(vm, choose)
+            }
         }
     }, bottomBar = {
         if (selecting) SelectionActions(vm)
-        else if (!vm.searching) ListActions(vm, choose)
+    }, floatingActionButton = {
+        if (showCompose) ComposeButton(vm)
     }, snackbarHost = { SnackbarHost(messages) }) { padding ->
         PullToRefreshBox(vm.sync.refreshing, vm::refresh,
             Modifier.padding(padding).consumeWindowInsets(padding).imePadding().fillMaxSize()) {
             if (starting) SearchStart(vm, filters)
-            else if (vm.place == Place.Mail) Rows(vm, list, clock, split)
-            else LazyColumn(Modifier.fillMaxSize(), list) { if (vm.place == Place.Drafts) drafts(vm, clock) else outbox(vm, clock) }
+            else if (vm.place == Place.Mail) Rows(vm, list, clock, split, listPadding)
+            else LazyColumn(Modifier.fillMaxSize(), list, contentPadding = listPadding) {
+                if (vm.place == Place.Drafts) drafts(vm, clock) else outbox(vm, clock)
+            }
         }
     }
     filters.date?.let { filter ->
@@ -80,8 +106,9 @@ import kotlinx.coroutines.launch
     if (filters.label) LabelSearch(vm) { filters.label = false }
 }
 
-@Composable private fun Rows(vm: Mailbox, list: LazyListState, clock: Clock, split: Boolean) {
+@Composable private fun Rows(vm: Mailbox, list: LazyListState, clock: Clock, split: Boolean, listPadding: PaddingValues) {
     val rows = vm.page?.rows.orEmpty()
+    val sharedSenders = remember(rows) { crossAccountSenders(rows) }
     val now = vm.minute
     val sections = remember(rows, clock, now) { rows.groupBy { it.followUp?.section(now) ?: clock.place(it.at, now).first } }
     // Someone at the top sees new mail arrive. Someone further down keeps their place.
@@ -92,16 +119,18 @@ import kotlinx.coroutines.launch
         previous[0] = first
     }
     val notes = vm.notes()
-    LazyColumn(Modifier.fillMaxSize(), list) {
+    LazyColumn(Modifier.fillMaxSize(), list, contentPadding = listPadding) {
         if (notes.isNotEmpty()) item("notes") { Notes(notes) }
         if (vm.terms.isNotEmpty()) item("search") { SearchTools(vm) }
         // Keep keyed rows stable. Sliding neighbors would obscure a message restored by Undo.
         sections.entries.forEachIndexed { index, (title, group) ->
             item("section $title", "section") {
-                Heading(title, Modifier.padding(horizontal = Edge).padding(top = if (index == 0) 4.dp else 16.dp, bottom = 4.dp))
+                Text(title, Modifier.padding(horizontal = ListEdge).padding(top = if (index == 0) 2.dp else 12.dp, bottom = 2.dp)
+                    .semantics { heading() }, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             items(group, { arrayListOf(it.accountId, it.threadId) }, { "row" }) { row ->
-                MailRow(vm, row, clock, split && row.key == vm.opened, Modifier)
+                MailRow(vm, row, clock, split && row.key == vm.opened, Modifier,
+                    showAccount = vm.terms.isNotBlank() || row.listSender in sharedSenders)
             }
         }
         end(vm)
@@ -154,26 +183,57 @@ private fun LazyListScope.end(vm: Mailbox) {
 
 // Heading
 
-@OptIn(ExperimentalMaterial3Api::class)
+@Composable private fun MailSearchBar(content: @Composable RowScope.() -> Unit) =
+    HStack(Modifier.fillMaxWidth().padding(horizontal = 14.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
+        .heightIn(min = 50.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically, content = content)
+
 @Composable private fun ListTitle(vm: Mailbox, choose: (() -> Unit)?) {
     val mail = vm.place == Place.Mail
+    val colors = MaterialTheme.colorScheme
+    val current = vm.accounts.singleOrNull()?.id ?: vm.filter
+    val name = current?.let(vm::listAccountName) ?: "All accounts"
     var preview by remember { mutableStateOf(false) }
     if (mail && preview) PreviewChoice(vm) { preview = false }
-    TopAppBar(expandedHeight = 56.dp, title = {
+    if (mail) {
+        MailSearchBar {
+            if (choose != null) Action(Icons.Outlined.Menu, "Mailboxes", onClick = choose)
+            Box(Modifier.weight(1f).clickable(role = Role.Button, onClick = vm::openSearch)
+                .semantics { contentDescription = "Search" }.heightIn(min = 50.dp), contentAlignment = Alignment.CenterStart) {
+                HStack(verticalAlignment = Alignment.CenterVertically) {
+                    if (choose == null) Icon(Icons.Outlined.Search, null, Modifier.padding(horizontal = 12.dp).size(22.dp), colors.onSurfaceVariant)
+                    Text("Search mail", Modifier.padding(horizontal = 4.dp), colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
+            AccountSwitch(vm, current, name)
+        }
+    }
+    HStack(Modifier.fillMaxWidth().padding(start = if (mail || choose == null) ListEdge else 6.dp, end = 6.dp)
+        .heightIn(min = 54.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (!mail && choose != null) Action(Icons.Outlined.Menu, "Mailboxes", onClick = choose)
         val title = if (choose == null) Modifier else Modifier.clip(MaterialTheme.shapes.small)
             .clickable(onClickLabel = "Choose an account or mailbox", role = Role.Button, onClick = choose)
-        HStack(title.semantics(mergeDescendants = true) { heading() }.heightIn(min = 48.dp).padding(start = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(if (mail) vm.folder.title else vm.place.name, Modifier.weight(1f, fill = false),
-                style = MaterialTheme.typography.titleLarge.copy(fontSize = 20.sp, lineHeight = 1.25.em),
-                maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (choose != null) Icon(Icons.Outlined.KeyboardArrowDown, null, Modifier.padding(start = 4.dp).size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Column(Modifier.weight(1f).then(title).heightIn(min = 48.dp).semantics(mergeDescendants = true) { heading() },
+            verticalArrangement = Arrangement.Center) {
+            val folder = if (mail) vm.folder.title else vm.place.name
+            val scope = if (vm.sample) "$name · Sample mail" else name
+            if (LocalDensity.current.fontScale >= 1.3f) {
+                Text(folder, style = MaterialTheme.typography.titleLarge)
+                Text(scope, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+            } else {
+                HStack(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(folder, Modifier.alignByBaseline().maxShare(0.6f), style = MaterialTheme.typography.titleLarge,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(scope, Modifier.alignByBaseline(), colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+            }
         }
-    }, actions = {
-        if (mail) Action(Icons.Outlined.Search, "Search", onClick = vm::openSearch)
+        if (!mail) AccountSwitch(vm, current, name)
         Overflow(listOfNotNull(if (mail) Item("Select", action = vm::startSelecting) else null, Item("Refresh", action = vm::refresh),
             if (mail) Item("Message preview") { preview = true } else null,
             Item("Settings") { vm.show(Place.Settings) }))
-    })
+    }
 }
 
 @Composable private fun AccountChoices(vm: Mailbox, leave: (() -> Unit) -> Unit) {
@@ -219,38 +279,22 @@ private fun LazyListScope.end(vm: Mailbox) {
     InboxCountNote(counts)
 }
 
-@Composable private fun ListActions(vm: Mailbox, choose: (() -> Unit)?) = Surface {
-    Column {
-        HorizontalDivider()
-        HStack(Modifier.navigationBarsPadding().fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically) {
-            if (choose != null) Action(Icons.Outlined.Menu, "Mailboxes", onClick = choose)
-            Box(Modifier.weight(1f).padding(horizontal = 8.dp), contentAlignment = Alignment.Center) {
-                AccountSwitch(vm)
-            }
-            ComposeButton(vm)
-        }
-    }
-}
-
-@Composable private fun AccountSwitch(vm: Mailbox) {
-    val only = vm.accounts.singleOrNull()
-    if (vm.accounts.isEmpty()) return
-    if (vm.sample && only != null) {
-        AccountName(vm, only.id, style = MaterialTheme.typography.bodyMedium)
-        return
-    }
+@Composable private fun AccountSwitch(vm: Mailbox, current: String?, name: String) {
     // A successful connection changes the account list and returns to the new inbox.
     var choosing by rememberSaveable(vm.accounts.size) { mutableStateOf(false) }
     var adding by rememberSaveable(vm.accounts.size) { mutableStateOf(false) }
-    val quiet = MaterialTheme.colorScheme.onSurfaceVariant
-    val action = if (only == null) "Switch account" else "Accounts"
-    HStack(Modifier.clip(MaterialTheme.shapes.small).clickable(onClickLabel = action, role = Role.Button) { choosing = true }
-        .sizeIn(minWidth = 48.dp, minHeight = 48.dp).padding(horizontal = 8.dp),
-        Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally), Alignment.CenterVertically) {
-        Text((only?.id ?: vm.filter)?.let(vm::listAccountName) ?: "All accounts", Modifier.weight(1f, fill = false),
-            color = quiet, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        Icon(Icons.Outlined.KeyboardArrowDown, null, Modifier.size(18.dp), tint = quiet)
+    val action = if (vm.accounts.size > 1) "Switch account" else "Accounts"
+    val colors = MaterialTheme.colorScheme
+    Hint(action) {
+        IconButton(onClick = { choosing = true }, modifier = Modifier.semantics {
+            contentDescription = action
+            stateDescription = name
+        }) {
+            if (current == null) Icon(Icons.Outlined.AccountCircle, null, Modifier.size(30.dp), colors.primary)
+            else Box(Modifier.size(30.dp).background(colors.primary, CircleShape), contentAlignment = Alignment.Center) {
+                Initial(name, colors.onPrimary)
+            }
+        }
     }
     if (choosing) Sheet({ choosing = false }) { leave ->
         AccountChoices(vm, leave)
@@ -270,7 +314,11 @@ private fun LazyListScope.end(vm: Mailbox) {
     val only = vm.filter ?: vm.accounts.singleOrNull()?.id
     val colors = MaterialTheme.colorScheme
     Box {
-        Action(Icons.Outlined.Edit, "Compose") { if (only != null) vm.compose(only, Mode.new) else choosing = true }
+        FloatingActionButton(
+            onClick = { if (only != null) vm.compose(only, Mode.new) else choosing = true },
+            modifier = Modifier.size(ComposeSize), containerColor = colors.primary, contentColor = colors.onPrimary,
+            elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 3.dp),
+        ) { Icon(Icons.Outlined.Edit, "Compose") }
         DropdownMenu(choosing, { choosing = false }) {
             Heading("Send from", Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
             vm.accounts.forEach { account ->
@@ -287,7 +335,8 @@ private fun LazyListScope.end(vm: Mailbox) {
 
 // Notes above the list
 
-private class Note(val text: String, val problem: Boolean = true, val action: String? = null, val perform: () -> Unit = {})
+private class Note(val text: String, val accountId: String? = null, val problem: Boolean = true,
+                   val action: String? = null, val perform: () -> Unit = {})
 /** Sync problems name the mailbox they belong to and come with the action that fixes them. */
 private fun Mailbox.notes(): List<Note> = buildList {
     problem?.let { add(Note(MailError(it).description)) }
@@ -299,24 +348,26 @@ private fun Mailbox.notes(): List<Note> = buildList {
         when (val code = health.problem) {
             // The note about the outbox covers a delivery that is not confirmed.
             null, "offline", "uncertain" -> {}
-            "unauthorized", "denied", "otherAccount", "addressChanged" -> add(Note("$name: ${MailError(code).description}", action = "Open settings") { show(Place.Settings) })
-            "smtpLogin", "appPassword", "serverDenied", "certificate" -> add(Note("$name: ${MailError(code).description}", action = "Sign in again") { connectServers(account) })
-            else -> add(Note("$name: ${MailError(code).description}"))
+            "unauthorized", "denied", "otherAccount", "addressChanged" -> add(Note("$name: ${MailError(code).description}", account.id, action = "Open settings") { show(Place.Settings) })
+            "smtpLogin", "appPassword", "serverDenied", "certificate" -> add(Note("$name: ${MailError(code).description}", account.id, action = "Sign in again") { connectServers(account) })
+            else -> add(Note("$name: ${MailError(code).description}", account.id))
         }
         val missing = health.status?.lostEdits ?: 0
         if (missing > 0) add(Note(if (missing == 1) "$name: A change couldn’t be verified. The message moved or disappeared."
             else "$name: $missing changes couldn’t be verified. Messages moved or disappeared.",
-            action = "Dismiss") { dismissLostEdits(account.id) })
+            account.id, action = "Dismiss") { dismissLostEdits(account.id) })
         val failed = (health.status?.failed ?: 0) - missing
         if (failed > 0) add(Note("$name: ${if (failed == 1) "1 change was" else "$failed changes were"} not accepted by the provider.",
-            action = "Try again") { retry(account.id) })
+            account.id, action = "Try again") { retry(account.id) })
     }
     if (page?.offline == true || sync.health.values.any { it.problem == "offline" }) add(Note("Offline. Showing mail saved on this device.", problem = false))
 }
 @Composable private fun Notes(notes: List<Note>) = Column(Modifier.padding(horizontal = Edge)) {
     notes.forEach { note ->
-        if (note.problem) Problem(note.text, action = note.action, perform = note.perform)
-        else Text(note.text, Modifier.padding(vertical = 8.dp), MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+        key(note.accountId, note.action, note.problem) {
+            if (note.problem) Problem(note.text, action = note.action, perform = note.perform)
+            else Text(note.text, Modifier.padding(vertical = 8.dp), MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+        }
     }
 }
 
@@ -347,12 +398,17 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable private fun MailRow(vm: Mailbox, row: Row, clock: Clock, open: Boolean, modifier: Modifier) {
+@Composable private fun MailRow(vm: Mailbox, row: Row, clock: Clock, open: Boolean, modifier: Modifier,
+                               showAccount: Boolean) {
     val selecting = vm.selected != null
     val chosen = row.key in vm.selected.orEmpty()
+    val interactions = remember { MutableInteractionSource() }
     val toggleLabel = if (chosen) "Deselect" else "Select"
     val target = Target.One(row.key)
-    val state = rememberSwipeToDismissBoxState(positionalThreshold = { it * 0.35f })
+    // Removing the row can cancel reset(). Undo must not restore a completed swipe.
+    val state = remember(row.key) {
+        SwipeToDismissBoxState(SwipeToDismissBoxValue.Settled, positionalThreshold = { it * 0.35f })
+    }
     val scope = rememberCoroutineScope()
     val haptics = LocalHapticFeedback.current
     LaunchedEffect(state.targetValue) {
@@ -371,12 +427,12 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
     val earlier = remember(match, clock, row.at, now) {
         match?.takeIf { it.earlier && it.folder != "drafts" }?.let { clock.earlier(it.at, row.at, now) }
     }
-    val start by animateDpAsState(if (selecting) 56.dp else Edge, label = "text start")
     SwipeToDismissBox(state, enableDismissFromStartToEnd = settings.right != Swipe.Off, modifier = modifier,
         enableDismissFromEndToStart = settings.left != Swipe.Off, gesturesEnabled = !selecting,
         onDismiss = { value -> vm.swipe(row, swipe(value)); scope.launch { state.reset() } },
         backgroundContent = { SwipeHint(row, swipe(state.dismissDirection), state.dismissDirection == SwipeToDismissBoxValue.StartToEnd) }) {
-        Box(Modifier.fillMaxWidth().background(if (chosen || open && !selecting) colors.secondaryContainer else colors.surface).combinedClickable(
+        HStack(Modifier.fillMaxWidth().background(if (chosen || open && !selecting) colors.secondaryContainer else colors.surface)
+            .rowHover(interactions).combinedClickable(interactionSource = interactions, indication = LocalIndication.current,
             onClickLabel = if (selecting) toggleLabel else "Open", onLongClickLabel = toggleLabel, onLongClick = { vm.toggle(row.key) },
             onClick = { if (selecting) vm.toggle(row.key) else vm.open(row) }).semantics(mergeDescendants = true) {
                 // This replaces the state a checkbox would announce, so it says that as well.
@@ -393,27 +449,45 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
                     CustomAccessibilityAction(if (row.unread) "Mark read" else "Mark unread") { vm.act(target, Mutation.read(row.unread)); true },
                     CustomAccessibilityAction(if (row.starred) "Remove star" else "Star") { vm.act(target, Mutation.star(!row.starred)); true },
                 )
-            }) {
-            // The box itself has a 2dp margin, so its edge meets the text edge.
-            if (selecting) Checkbox(chosen, onCheckedChange = null, Modifier.padding(start = Edge - 2.dp, top = 6.dp))
+            }.padding(horizontal = ListEdge), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             val item = row.followUp
-            val sender = item?.recipient?.takeIf { it.isNotBlank() } ?: row.sender
+            val sender = row.listSender
+            Box(Modifier.padding(top = 14.dp).size(InitialSize), contentAlignment = Alignment.Center) {
+                if (selecting) Checkbox(chosen, onCheckedChange = null)
+                else Box(Modifier.fillMaxSize().background(LocalPalette.current.senderTint(sender), CircleShape),
+                    contentAlignment = Alignment.Center) {
+                    Initial(sender, colors.onSurfaceVariant)
+                }
+            }
             val time = if (item == null) clock.place(row.at, now).second else ""
             val fullTime = if (item == null) clock.full(row.at) else buildString {
                 append("${item.section(now)}, ${clock.full(item.due)}")
                 if (item.count > 1) append(", ${item.count} follow-ups")
             }
-            Column(Modifier.padding(start = start, end = Edge)) {
+            Column(Modifier.weight(1f)) {
                 Entry(vm, row.accountId, sender, row.subject.ifBlank { "No subject" }, Modifier,
                     if (settings.preview == InboxPreview.None) null else row.previewFor(match), time, fullTime,
-                    row.unread, row.count, row.hasAttachments, row.starred, dot = !selecting,
+                    row.unread, row.count, row.hasAttachments, row.starred,
                     hasDraft = (row.hasDraft || row.folder == "drafts" && vm.terms.isNotBlank()) && match?.folder != "drafts",
                     searchPreview = searchPreview, previewLines = settings.preview.lines, earlierMatchTime = earlier,
-                    latestTime = item == null && row.labelsLatest(match))
+                    latestTime = item == null && row.labelsLatest(match), showAccount = showAccount)
                 if (item != null) FollowUpLine(vm, row.key, item, clock, inList = true)
             }
         }
     }
+}
+
+/** Decorative only. The enclosing control already announces the full name. */
+@Composable private fun Initial(name: String, color: Color) {
+    val initial = remember(name) {
+        var index = 0
+        while (index < name.length && !Character.isLetterOrDigit(name.codePointAt(index))) {
+            index += Character.charCount(name.codePointAt(index))
+        }
+        if (index == name.length) "?" else String(Character.toChars(Character.toUpperCase(name.codePointAt(index))))
+    }
+    Text(initial, Modifier.clearAndSetSemantics {}, color, maxLines = 1, style = MaterialTheme.typography.titleMedium,
+        fontSize = with(LocalDensity.current) { 16.dp.toSp() }, lineHeight = with(LocalDensity.current) { 20.dp.toSp() })
 }
 
 @Composable private fun SwipeHint(row: Row, swipe: Swipe, start: Boolean) {
@@ -444,7 +518,6 @@ private class Filters(vm: Mailbox) {
         Item("Label") { label = true } + Item("After a date") { date = "after:" } + Item("Before a date") { date = "before:" }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun SearchField(vm: Mailbox, filters: Filters) {
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -454,12 +527,11 @@ private class Filters(vm: Mailbox) {
     // A saved search or a filter can replace the value independently of the keyboard.
     SideEffect { if (vm.query == value.text && typed.text != value.text) typed = value }
     LaunchedEffect(vm.query) { if (vm.query.isEmpty() || vm.query.endsWith(':')) focus.requestFocus() }
-    TopAppBar(navigationIcon = {
-        Action(Icons.AutoMirrored.Outlined.ArrowBack, "Close search", Modifier.padding(start = 4.dp), onClick = vm::closeSearch)
-    }, title = {
+    MailSearchBar {
+        Action(Icons.AutoMirrored.Outlined.ArrowBack, "Close search", onClick = vm::closeSearch)
         val colors = MaterialTheme.colorScheme
         val style = MaterialTheme.typography.bodyLarge
-        BasicTextField(value, { if (vm.editSearch(typed.text, it.text)) typed = it }, Modifier.fillMaxWidth().focusRequester(focus),
+        BasicTextField(value, { if (vm.editSearch(typed.text, it.text)) typed = it }, Modifier.weight(1f).padding(horizontal = 4.dp).focusRequester(focus),
             textStyle = style.copy(color = colors.onSurface), singleLine = true, cursorBrush = SolidColor(colors.primary),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search), keyboardActions = KeyboardActions { keyboard?.hide() }) { text ->
             Box(Modifier.heightIn(min = 48.dp), contentAlignment = Alignment.CenterStart) {
@@ -467,12 +539,12 @@ private class Filters(vm: Mailbox) {
                 text()
             }
         }
-    }, actions = {
         if (vm.query.isNotEmpty()) {
             Action(Icons.Outlined.Close, "Clear search") { vm.search("", 0) }
             Overflow(filters.items, "Add a filter", Symbols.Filter)
         }
-    })
+    }
+    Spacer(Modifier.height(8.dp))
 }
 
 @Composable private fun SearchStart(vm: Mailbox, filters: Filters) {

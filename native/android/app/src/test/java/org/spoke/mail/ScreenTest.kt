@@ -70,6 +70,26 @@ class ScreenTest {
         quote.assertIsDisplayed()
     }
 
+    @OptIn(ExperimentalTestApi::class)
+    @Test fun mouseHoverLeavesMailUnchangedAndClickOpensItsThread() {
+        start()
+        fun assertMailUnchanged() {
+            quote.assertIsDisplayed().assert(hasStateDescription("Unread"))
+                .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Selected))
+            rule.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.ToggleableState)).assertCountEquals(0)
+            rule.onNodeWithContentDescription("Compose").assertIsDisplayed()
+            assertTrue(fake.operations("thread").isEmpty())
+            assertTrue(mutations().isEmpty())
+        }
+        quote.performMouseInput { enter(center) }
+        assertMailUnchanged()
+        quote.performMouseInput { exit() }
+        assertMailUnchanged()
+        quote.performMouseInput { enter(center); click() }
+        shown("The new quote is USD 650")
+        rule.onNode(hasText("Reply") and hasClickAction()).assertIsDisplayed()
+    }
+
     @Test fun rowsAreGroupedByDayAndSayWhatIsUnread() {
         start()
         rule.onNode(hasText("Inbox") and isHeading() and hasClickAction()).assertIsDisplayed()
@@ -108,15 +128,20 @@ class ScreenTest {
         start {
             val row = Row("work", "quote", "Maya Patel", "Revised quote", "", NOW, true, false, 2, false,
                 "important", "", "inbox", hasDraft = true)
-            fake.answers["list"] = Json.encodeToJsonElement(Page(listOf(row), false, false, false, 1))
+            fake.answers["list"] = Json.encodeToJsonElement(Page(listOf(row,
+                row.copy(accountId = "personal", threadId = "weekend", subject = "Personal message", count = 1, hasDraft = false)),
+                false, false, false, 1))
         }
         quote.assert(hasText("(2)") and hasText("Draft"))
             .assert(hasContentDescription("Maya Patel, 2 messages, Draft, Revised quote", substring = true))
-        fun left(text: String) = rule.onNodeWithText(text, useUnmergedTree = true).getBoundsInRoot().left
-        assertTrue(left("Draft") > left("(2)") + 48.dp)
-        val subject = rule.onNodeWithText("Revised quote", useUnmergedTree = true).getBoundsInRoot()
-        val account = rule.onNodeWithText("Work", useUnmergedTree = true).getBoundsInRoot()
-        assertTrue(account.left > subject.right && account.top < subject.bottom)
+        fun bounds(text: String) = rule.onNodeWithText(text, useUnmergedTree = true).assertIsDisplayed().getBoundsInRoot()
+        val count = bounds("(2)")
+        val account = bounds("Work")
+        val subject = bounds("Revised quote")
+        val draft = bounds("Draft")
+        assertTrue(account.left >= count.right && account.top < count.bottom)
+        assertTrue(draft.left >= subject.right && draft.top < subject.bottom)
+        assertTrue(draft.top >= account.bottom)
     }
 
     @Config(qualifiers = "w320dp-h640dp-420dpi")
@@ -134,7 +159,9 @@ class ScreenTest {
             settings = settings.copy(preview = InboxPreview.Two)
             val mail = Row("work", "quote", "Maya Patel", subject, preview, NOW, true, true, 2, true,
                 "important", "", "inbox", hasDraft = true)
-            fake.answers["list"] = Json.encodeToJsonElement(Page(listOf(mail), false, false, false, 1))
+            fake.answers["list"] = Json.encodeToJsonElement(Page(listOf(mail,
+                mail.copy(accountId = "personal", threadId = "weekend", subject = "Personal message", preview = "",
+                    count = 1, hasAttachments = false, starred = false, hasDraft = false)), false, false, false, 1))
         }
         row(subject).assert(hasStateDescription("Unread")).assert(hasContentDescription(
             "Maya Patel, 2 messages, Draft, $subject, Has files, Starred, Work", substring = true))
@@ -176,9 +203,11 @@ class ScreenTest {
         start()
         tap("Inbox"); tap("alex@harbor.example")
         quote.assertDoesNotExist()
-        // The bottom bar names the account now, so the rows no longer do.
+        // The heading names the account now, so the rows no longer do.
         weekend.assert(hasText("Personal").not())
-        rule.onNodeWithText("Personal").assertIsDisplayed()
+            .assert(hasContentDescription("Personal, alex@harbor.example", substring = true))
+        rule.onNode(hasText("Personal · Sample mail") and isHeading()).assertIsDisplayed()
+        rule.onNodeWithContentDescription("Switch account").assert(hasStateDescription("Personal"))
         tap("Inbox"); tap("Archive")
         shown("Nothing in Archive")
         tap("Archive"); tap("All accounts")
@@ -187,11 +216,29 @@ class ScreenTest {
         quote.assertIsDisplayed()
     }
 
-    @Test fun listStopsAboveComposeAndItsBarGivesWayToSearchAndSelection() {
-        start()
+    @Test fun lastConversationScrollsClearOfFloatingCompose() {
+        val rows = (1..14).map { Row("work", "id$it", "Maya Patel", "Mail $it", "Preview", NOW, true, false,
+            1, false, "important", "", "inbox") }
+        start { fake.answers["list"] = Json.encodeToJsonElement(Page(rows, false, false, false, 1)) }
         val list = rule.onNode(hasScrollToIndexAction())
-        val compose = rule.onNodeWithContentDescription("Compose")
-        assertTrue(list.getBoundsInRoot().bottom <= compose.assertIsDisplayed().getBoundsInRoot().top)
+        val compose = rule.onNodeWithContentDescription("Compose").assertIsDisplayed()
+            .assertWidthIsEqualTo(56.dp).assertHeightIsEqualTo(56.dp).getBoundsInRoot()
+        val bounds = list.getBoundsInRoot()
+        assertTrue(compose.bottom < bounds.bottom && compose.left > (bounds.left + bounds.right) / 2)
+        val first = rule.onNode(hasText("Mail 1") and hasClickAction()).getBoundsInRoot()
+        assertTrue(first.bottom - first.top in 86.dp..92.dp)
+        list.performScrollToIndex(rows.size) // One heading, then the conversations.
+        assertTrue(row("Mail 14").assertIsDisplayed().getBoundsInRoot().bottom <= compose.top)
+    }
+
+    @Test fun searchAndSelectionReplaceTheFloatingComposeAction() {
+        start()
+        val compose = rule.onNodeWithContentDescription("Compose").assertIsDisplayed()
+        val menu = rule.onNodeWithContentDescription("Mailboxes").getBoundsInRoot()
+        val search = rule.onNode(hasText("Search mail") and hasClickAction()).getBoundsInRoot()
+        val switch = rule.onNodeWithContentDescription("Switch account").assert(hasStateDescription("All accounts")).getBoundsInRoot()
+        assertTrue(menu.right <= search.left && search.right <= switch.left)
+        assertTrue(menu.top >= search.top && menu.bottom <= search.bottom && switch.top >= search.top && switch.bottom <= search.bottom)
         touch("Mailboxes"); tap("alex@harbor.example")
         quote.assertDoesNotExist()
         weekend.assertIsDisplayed()
@@ -257,7 +304,35 @@ class ScreenTest {
         weekend.performTouchInput { swipeLeft() }
         rule.waitForIdle()
         assertEquals(listOf("archive" to listOf("weekend")), mutations())
+        weekend.assertDoesNotExist()
         shown("Archived")
+        val undo = rule.onNode(hasText("Undo") and hasClickAction()).assertIsDisplayed().getBoundsInRoot()
+        assertTrue(undo.bottom <= rule.onNodeWithContentDescription("Compose").getBoundsInRoot().top)
+        tap("Undo")
+        weekend.assertIsDisplayed()
+        assertEquals(1, fake.operations("undo").size)
+        assertEquals(listOf("archive" to listOf("weekend")), mutations())
+    }
+
+    @Test fun dismissingOneSyncNoticePreservesTheOtherAccountButton() {
+        start {
+            fake.install(sample = false)
+            settings = Settings(sample = false)
+            fake.answers["status"] = Json.encodeToJsonElement(Status(failed = 1, localAI = false, lostEdits = 1))
+            fake.answers["dismissLostEdits"] = JsonNull
+        }
+        val dismiss = hasText("Dismiss") and hasClickAction()
+        val buttons = rule.onAllNodes(dismiss)
+        buttons.assertCountEquals(2)
+        val personal = buttons[1].fetchSemanticsNode().id
+        // The dismissed mailbox rereads its status. The other mailbox still has a warning.
+        fake.answers.remove("status")
+        buttons[0].performClick()
+        val remaining = rule.onNode(dismiss)
+        assertEquals(personal, remaining.fetchSemanticsNode().id)
+        remaining.performClick()
+        rule.onNode(dismiss).assertDoesNotExist()
+        assertEquals(listOf("work", "personal"), fake.operations("dismissLostEdits").map { it.getValue("accountId").jsonPrimitive.content })
     }
 
     @Test fun restoresPreviewPreferenceWithoutExposingHiddenSnippetsOnUpgrade() {
@@ -268,7 +343,7 @@ class ScreenTest {
         for (option in InboxPreview.entries) assertEquals(option, InboxPreview.restored(option.name, false))
     }
 
-    @Test fun mailboxIsNamedOnEveryRowAtEachPreviewLength() {
+    @Test fun sharedSenderMailboxesAreNamedAtEachPreviewLength() {
         start()
         val preview = hasText("The new quote is USD 650", substring = true)
         fun named() { quote.assert(hasText("Work")); weekend.assert(hasText("Personal")) }
@@ -283,6 +358,22 @@ class ScreenTest {
         touch("More"); tap("Message preview"); tap("2 lines")
         assertEquals(InboxPreview.Two, host.settings.preview)
         named(); quote.assert(preview)
+    }
+
+    @Test fun uniqueSendersKeepAccountContextForAccessibilityAndSearch() {
+        start()
+        quote.assert(hasText("Work"))
+        weekend.assert(hasText("Personal"))
+        val studio = row("Studio visit on Thursday")
+        studio.assert(hasText("Work").not())
+            .assert(hasContentDescription("Work, alex@northwind.example", substring = true))
+        touch("Search")
+        rule.onNode(hasSetTextAction()).performTextInput("Studio visit")
+        idle(500)
+        studio.assertIsDisplayed().assert(hasText("Work"))
+            .assert(hasContentDescription("Work, alex@northwind.example", substring = true))
+        back()
+        studio.assert(hasText("Work").not())
     }
 
     @Test fun openThreadCanBeMarkedReadAndUnread() {
@@ -750,7 +841,7 @@ class ScreenTest {
 
     @Test fun addFromOneMailboxAndReturnWithoutChangingTheInbox() {
         start { atServers(); settings = Settings(sample = false); google.available = false; microsoft.available = false }
-        tap("Fastmail")
+        rule.onNodeWithContentDescription("Accounts").assert(hasStateDescription("Fastmail")).performClick()
         shown("sam@fastmail.com")
         tap("Add account")
         explainedBefore("Connect to mail server")
@@ -766,7 +857,7 @@ class ScreenTest {
 
     @Test fun switcherOffersRegistrationWithoutMixingSampleAndRealMail() {
         start { fake.install(sample = false); settings = Settings(sample = false) }
-        tap("All accounts")
+        rule.onNodeWithContentDescription("Switch account").assert(hasStateDescription("All accounts")).performClick()
         tap("Add account")
         explainedBefore("Add Google account")
         explainedBefore("Add Microsoft account")
@@ -778,7 +869,8 @@ class ScreenTest {
 
     @Test fun sampleSwitcherCannotConnectToAnotherMailbox() {
         start()
-        tap("All accounts")
+        rule.onNode(hasText("All accounts · Sample mail") and isHeading()).assertIsDisplayed()
+        touch("Switch account")
         shown("alex@harbor.example")
         rule.onNodeWithText("Add account").assertDoesNotExist()
         rule.onNodeWithText("Add Google account").assertDoesNotExist()

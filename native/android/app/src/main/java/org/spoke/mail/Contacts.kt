@@ -1,7 +1,10 @@
 package org.spoke.mail
 
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.Row as HStack
 import androidx.compose.foundation.rememberScrollState
@@ -15,12 +18,18 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
@@ -109,7 +118,8 @@ internal class ContactSelection(val source: ContactSource, val info: ContactCont
 
 @Composable internal fun ContactPane(vm: Mailbox, modifier: Modifier = Modifier) {
     key(vm, vm.visit) {
-        Column(modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical))
+        Column(modifier.background(MaterialTheme.colorScheme.surfaceContainerLow)
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical))
             .semantics { paneTitle = "Contact" }.verticalScroll(rememberScrollState()).padding(vertical = 20.dp)) {
             Heading("Contact", Modifier.padding(horizontal = Edge).padding(bottom = 16.dp))
             ContactContent(vm)
@@ -120,10 +130,14 @@ internal class ContactSelection(val source: ContactSource, val info: ContactCont
 @Composable internal fun ContactSheet(vm: Mailbox, dismiss: () -> Unit) {
     Sheet(dismiss) { leave ->
         Box(Modifier.fillMaxWidth().semantics { paneTitle = "Contact" }) {
-            ContactContent(vm, leave, dismiss)
-            Hint("Close contact", Modifier.align(Alignment.TopEnd).padding(end = 8.dp)) {
-                IconButton(onClick = dismiss, modifier = Modifier.size(48.dp)) {
-                    Icon(Icons.Outlined.Close, "Close contact", Modifier.size(22.dp))
+            Column(Modifier.fillMaxWidth()) {
+                ContactContent(vm, leave, dismiss)
+            }
+            Box(Modifier.align(Alignment.TopEnd).padding(end = 8.dp)) {
+                Hint("Close contact") {
+                    IconButton(onClick = dismiss, modifier = Modifier.size(48.dp)) {
+                        Icon(Icons.Outlined.Close, "Close contact", Modifier.size(22.dp))
+                    }
                 }
             }
         }
@@ -138,7 +152,7 @@ internal fun contactInitials(label: String): String {
     }
 }
 
-@Composable private fun ContactContent(vm: Mailbox, leave: (() -> Unit) -> Unit = { it() }, dismiss: (() -> Unit)? = null) {
+@Composable private fun ColumnScope.ContactContent(vm: Mailbox, leave: (() -> Unit) -> Unit = { it() }, dismiss: (() -> Unit)? = null) {
     val source = vm.contactSource()
     val inset = Modifier.padding(horizontal = Edge)
     val header = if (dismiss == null) Modifier else Modifier.heightIn(min = 48.dp).padding(end = 40.dp)
@@ -189,7 +203,9 @@ internal fun contactInitials(label: String): String {
                 }
                 if (contact.canCompose) {
                     FilledTonalButton(onClick = { leave { vm.composeContact(contact) } },
-                        modifier = Modifier.padding(top = 12.dp), shape = MaterialTheme.shapes.small) {
+                        modifier = Modifier.padding(top = 12.dp).semantics {
+                            onClick(label = "Start a new conversation in $account", action = null)
+                        }, shape = MaterialTheme.shapes.small) {
                         Icon(Icons.Outlined.Edit, null, Modifier.size(16.dp))
                         Spacer(Modifier.width(8.dp))
                         Text("Compose from $account", Modifier.weight(1f, fill = false))
@@ -225,19 +241,41 @@ internal fun contactInitials(label: String): String {
     }
 }
 
-@Composable private fun ContactRow(message: ContactMessage, account: String, clock: Clock, now: Long, open: () -> Unit) {
+@Composable internal fun ContactRow(message: ContactMessage, account: String, clock: Clock, now: Long, open: () -> Unit) {
     val subject = message.subject.ifBlank { "No subject" }
-    HStack(Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = "Open conversation in $account", onClick = open)
+    val interactions = remember { MutableInteractionSource() }
+    val focused = interactions.collectIsFocusedAsState()
+    val focusInk = MaterialTheme.colorScheme.primary
+    val target = Modifier.fillMaxWidth().rowHover(interactions).drawBehind {
+        if (focused.value) {
+            val stroke = 2.dp.toPx()
+            drawRect(focusInk, Offset(stroke / 2, stroke / 2),
+                Size((size.width - stroke).coerceAtLeast(0f), (size.height - stroke).coerceAtLeast(0f)),
+                style = Stroke(stroke))
+        }
+    }.clickable(interactionSource = interactions, indication = LocalIndication.current,
+        role = Role.Button, onClickLabel = "Open conversation in $account", onClick = open)
         .clearAndSetSemantics {
             contentDescription = "$subject, ${clock.full(message.at)}"
+            role = Role.Button
             if (message.unread) stateDescription = "Unread"
-        }.heightIn(min = 48.dp).padding(start = 9.dp, end = Edge, top = 8.dp, bottom = 8.dp)) {
-        Box(Modifier.width(15.dp).padding(top = 7.dp)) {
-            if (message.unread) Box(Modifier.size(7.dp).background(LocalPalette.current.unread, CircleShape))
+        }.heightIn(min = 48.dp).padding(horizontal = Edge, vertical = 8.dp)
+    val type = MaterialTheme.typography
+    val quiet = MaterialTheme.colorScheme.onSurfaceVariant
+    val largeText = LocalDensity.current.fontScale >= 1.3f
+    BoxWithConstraints(target) {
+        if (largeText || maxWidth < 208.dp) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(subject, style = if (message.unread) type.titleSmall else type.bodyMedium)
+                Text(clock.brief(message.at, now), color = quiet, style = type.bodySmall)
+            }
+        } else {
+            HStack(Modifier.fillMaxWidth()) {
+                Text(subject, Modifier.weight(1f).alignByBaseline(), maxLines = 2, overflow = TextOverflow.Ellipsis,
+                    style = if (message.unread) type.titleSmall else type.bodyMedium)
+                Text(clock.brief(message.at, now), Modifier.maxShare(0.4f).padding(start = 8.dp).alignByBaseline(),
+                    color = quiet, style = type.bodySmall)
+            }
         }
-        Text(subject, Modifier.weight(1f).alignByBaseline(), maxLines = 2, overflow = TextOverflow.Ellipsis,
-            style = if (message.unread) MaterialTheme.typography.titleSmall else MaterialTheme.typography.bodyMedium)
-        Text(clock.brief(message.at, now), Modifier.maxShare(0.4f).padding(start = 8.dp).alignByBaseline(),
-            color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
     }
 }

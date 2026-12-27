@@ -22,11 +22,17 @@ import androidx.compose.ui.unit.sp
 
 internal class Palette(
     val colors: ColorScheme,
-    val unread: Color,
     val star: Color,
+    private val senderTints: List<Color>,
     private val microsoft: Color = colors.onSurfaceVariant,
     private val other: Color = colors.onSurfaceVariant,
 ) {
+    val unread: Color get() = colors.primary
+    fun senderTint(sender: String): Color {
+        val hash = sender.hashCode()
+        return senderTints[Math.floorMod(hash xor (hash ushr 16), senderTints.size)]
+    }
+
     /** Match the Apple clients. Names distinguish mailboxes at the same provider. */
     fun accountInk(provider: Provider?): Color = when (provider) {
         Provider.graph -> microsoft
@@ -36,36 +42,39 @@ internal class Palette(
 }
 
 private val light = lightColorScheme(
-    primary = Color(0xff242321), onPrimary = Color.White, primaryContainer = Color(0xffebe8e2), onPrimaryContainer = Color(0xff262421),
-    secondary = Color(0xff2c2b29), onSecondary = Color.White, secondaryContainer = Color(0xffeeebe6), onSecondaryContainer = Color(0xff1d1c1a),
+    primary = Color(0xff12665f), onPrimary = Color.White, primaryContainer = Color(0xffe4f1ef), onPrimaryContainer = Color(0xff12665f),
+    secondary = Color(0xff12665f), onSecondary = Color.White, secondaryContainer = Color(0xffe4f1ef), onSecondaryContainer = Color(0xff12665f),
     tertiary = Color(0xff4a5878), onTertiary = Color.White, tertiaryContainer = Color(0xffe4e7ef), onTertiaryContainer = Color(0xff2b3650),
     error = Color(0xffa3352b), onError = Color.White, errorContainer = Color(0xfff9e1dd), onErrorContainer = Color(0xff5e1610),
-    background = Color(0xfffffdfa), onBackground = Color(0xff1d1c1a), surface = Color(0xfffffdfa), onSurface = Color(0xff1d1c1a),
-    surfaceVariant = Color(0xffeeebe6), onSurfaceVariant = Color(0xff5e5b56), surfaceTint = Color(0xff5e5b56),
-    outline = Color(0xff797670), outlineVariant = Color(0xffe5e1da),
-    inverseSurface = Color(0xff2c2d30), inverseOnSurface = Color(0xfff3f3f5), inversePrimary = Color(0xffe6e6e8),
-    surfaceBright = Color(0xfffffdfa), surfaceDim = Color(0xffdfdcd6),
-    surfaceContainerLowest = Color.White, surfaceContainerLow = Color(0xfffbf9f5), surfaceContainer = Color(0xfff7f5f0),
-    surfaceContainerHigh = Color(0xfff2efe9), surfaceContainerHighest = Color(0xffebe8e2),
+    background = Color.White, onBackground = Color(0xff202630), surface = Color.White, onSurface = Color(0xff202630),
+    surfaceVariant = Color(0xffedf2f6), onSurfaceVariant = Color(0xff626d79), surfaceTint = Color(0xff12665f),
+    outline = Color(0xff78818e), outlineVariant = Color(0xffe3e8ed),
+    inverseSurface = Color(0xff28313a), inverseOnSurface = Color(0xfff6f8fa), inversePrimary = Color(0xff99dcd2),
+    surfaceBright = Color.White, surfaceDim = Color(0xffdce2e8),
+    surfaceContainerLowest = Color.White, surfaceContainerLow = Color(0xfff6f8fa), surfaceContainer = Color(0xfff2f5f8),
+    surfaceContainerHigh = Color(0xffedf2f6), surfaceContainerHighest = Color(0xffe3e9ef),
 )
 private val dark = darkColorScheme(
-    primary = Color(0xffe6e6e8), onPrimary = Color(0xff1b1c1e), primaryContainer = Color(0xff35373b), onPrimaryContainer = Color(0xffeeeeef),
-    secondary = Color(0xffdcdde1), onSecondary = Color(0xff1b1c1e), secondaryContainer = Color(0xff303236), onSecondaryContainer = Color(0xffe6e6e8),
+    primary = Color(0xff8bd4cb), onPrimary = Color(0xff073834), primaryContainer = Color(0xff1b3c3b), onPrimaryContainer = Color(0xffa2e4dc),
+    secondary = Color(0xff8bd4cb), onSecondary = Color(0xff073834), secondaryContainer = Color(0xff1b3c3b), onSecondaryContainer = Color(0xffa2e4dc),
     tertiary = Color(0xffb1bddb), onTertiary = Color(0xff1e2940), tertiaryContainer = Color(0xff333c52), onTertiaryContainer = Color(0xffdce3f5),
     error = Color(0xfff2b0a5), onError = Color(0xff5a140d), errorContainer = Color(0xff5e2a23), onErrorContainer = Color(0xfffbdad3),
-    background = Color(0xff17181a), onBackground = Color(0xffe6e6e8), surface = Color(0xff17181a), onSurface = Color(0xffe6e6e8),
-    surfaceVariant = Color(0xff303236), onSurfaceVariant = Color(0xffa9acb2), surfaceTint = Color(0xffa9acb2),
-    outline = Color(0xff8a8d93), outlineVariant = Color(0xff35373b),
-    inverseSurface = Color(0xffe6e6e8), inverseOnSurface = Color(0xff2c2d30), inversePrimary = Color(0xff242321),
-    surfaceBright = Color(0xff3a3c40), surfaceDim = Color(0xff17181a),
-    surfaceContainerLowest = Color(0xff101113), surfaceContainerLow = Color(0xff1d1e21), surfaceContainer = Color(0xff212225),
-    surfaceContainerHigh = Color(0xff2a2b2f), surfaceContainerHighest = Color(0xff35373b),
+    background = Color(0xff12171d), onBackground = Color(0xffe5eaf0), surface = Color(0xff12171d), onSurface = Color(0xffe5eaf0),
+    surfaceVariant = Color(0xff273039), onSurfaceVariant = Color(0xffb0bbc6), surfaceTint = Color(0xff8bd4cb),
+    outline = Color(0xff919ca8), outlineVariant = Color(0xff333d46),
+    inverseSurface = Color(0xffe5eaf0), inverseOnSurface = Color(0xff202630), inversePrimary = Color(0xff12665f),
+    surfaceBright = Color(0xff373f47), surfaceDim = Color(0xff12171d),
+    surfaceContainerLowest = Color(0xff0d1116), surfaceContainerLow = Color(0xff181e25), surfaceContainer = Color(0xff1e252d),
+    surfaceContainerHigh = Color(0xff273039), surfaceContainerHighest = Color(0xff323c45),
 )
 
-internal val LightPalette = Palette(light, unread = Color(0xffb8402c), star = Color(0xffac6700),
-    microsoft = Color(0xff355f68), other = Color(0xff7f5433))
-internal val DarkPalette = Palette(dark, unread = Color(0xffff9984), star = Color(0xffffc165),
-    microsoft = Color(0xff94c8d3), other = Color(0xffe5bc94))
+private val lightTints = listOf(Color(0xffe4f1ef), Color(0xffe9eff8), Color(0xffe7f1eb), Color(0xfff0eef6))
+private val darkTints = listOf(Color(0xff263e42), Color(0xff293849), Color(0xff293f39), Color(0xff383546))
+
+internal val LightPalette = Palette(light, star = Color(0xffac6700), senderTints = lightTints,
+    microsoft = Color(0xff355f68), other = Color(0xff505f7a))
+internal val DarkPalette = Palette(dark, star = Color(0xffffc165), senderTints = darkTints,
+    microsoft = Color(0xff94c8d3), other = Color(0xffbdcae2))
 /** Used when the system contrast setting is raised. Text reaches 7:1 and dividers become visible lines. */
 internal val LightContrastPalette = Palette(light.copy(
     primary = Color(0xff0e0f10), onPrimaryContainer = Color(0xff0e0f10),
@@ -74,7 +83,7 @@ internal val LightContrastPalette = Palette(light.copy(
     error = Color(0xff7a1d15), onErrorContainer = Color(0xff430b07),
     onBackground = Color(0xff0e0f10), onSurface = Color(0xff0e0f10), onSurfaceVariant = Color(0xff35373b),
     outline = Color(0xff4c4f54), outlineVariant = Color(0xff7a7d83)),
-    unread = Color(0xff721e12), star = Color(0xff684000))
+    senderTints = lightTints, star = Color(0xff684000))
 internal val DarkContrastPalette = Palette(dark.copy(
     primary = Color(0xffffffff), onPrimary = Color(0xff0e0f10), onPrimaryContainer = Color(0xffffffff),
     secondary = Color.White, onSecondary = Color(0xff0e0f10), secondaryContainer = Color(0xff404247), onSecondaryContainer = Color.White,
@@ -82,7 +91,7 @@ internal val DarkContrastPalette = Palette(dark.copy(
     error = Color(0xffffd9d2), onError = Color(0xff3a0703), onErrorContainer = Color(0xfffff0ed),
     onBackground = Color.White, onSurface = Color.White, onSurfaceVariant = Color(0xffdcdde1),
     outline = Color(0xffc4c6cb), outlineVariant = Color(0xff8a8d93)),
-    unread = Color(0xffffd3c9), star = Color(0xffffe0a2))
+    senderTints = darkTints, star = Color(0xffffe0a2))
 
 internal val LocalPalette = staticCompositionLocalOf { LightPalette }
 

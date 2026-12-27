@@ -3,6 +3,9 @@ package org.spoke.mail
 import android.text.format.DateFormat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.Row as HStack
 import androidx.compose.foundation.rememberScrollState
@@ -24,7 +27,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.layout
@@ -38,8 +40,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalTime
@@ -48,8 +50,15 @@ import java.time.ZoneOffset
 import java.time.ZonedDateTime
 import kotlinx.coroutines.launch
 
-/** Every screen starts its text here. The unread dot hangs in the margin before it. */
+/** Standard text inset for detail screens and sheets. */
 internal val Edge = 24.dp
+
+/** Reuses the control's hover interactions without recomposing its row content. */
+@Composable internal fun Modifier.rowHover(interactions: MutableInteractionSource): Modifier {
+    val hovered = interactions.collectIsHoveredAsState()
+    val wash = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
+    return drawBehind { if (hovered.value) drawRect(wash) }
+}
 
 @Composable internal fun rememberClock(): Clock {
     val context = LocalContext.current
@@ -102,13 +111,17 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
 
 @Composable internal fun Entry(vm: Mailbox, accountId: String, title: String, detail: String, modifier: Modifier = Modifier,
                                preview: String? = null, time: String = "", fullTime: String = time, unread: Boolean = false,
-                               count: Int = 1, files: Boolean = false, starred: Boolean = false, dot: Boolean = true,
+                               count: Int = 1, files: Boolean = false, starred: Boolean = false,
                                hasDraft: Boolean = false, copies: String? = null, searchPreview: AnnotatedString? = null,
-                               previewLines: Int? = null, earlierMatchTime: String? = null, latestTime: Boolean = false) {
+                               previewLines: Int? = null, earlierMatchTime: String? = null, latestTime: Boolean = false,
+                               showAccount: Boolean = true) {
     val type = MaterialTheme.typography
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val fontScale = LocalDensity.current.fontScale
-    val account = if (vm.filter == null && vm.accounts.size > 1) vm.listAccountName(accountId) else ""
+    val accountName = vm.listAccountName(accountId)
+    val account = if (showAccount && vm.filter == null && vm.accounts.size > 1) accountName else ""
+    val accountDescription = listOfNotNull(accountName.takeIf { it.isNotBlank() },
+        vm.account(accountId)?.email?.takeIf { it.isNotBlank() && it != accountName }).joinToString(", ").ifBlank { accountId }
     // TalkBack can prefer a single icon description over all the text in a merged row.
     // Supply one description while keeping the original text available to accessibility services.
     val earlier = earlierMatchTime != null && searchPreview != null
@@ -116,7 +129,7 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
         contentDescription = listOfNotNull(
             title, if (count > 1) "$count messages" else null, if (hasDraft) "Draft" else null,
             detail, if (files) "Has files" else null, if (starred) "Starred" else null,
-            account.takeIf { it.isNotBlank() }, if (latestTime) "Latest message, $fullTime" else fullTime,
+            accountDescription, if (latestTime) "Latest message, $fullTime" else fullTime,
             preview?.takeIf { it.isNotBlank() },
             searchPreview?.let {
                 if (earlier) "Search match, Earlier message, $earlierMatchTime, ${it.text}" else "Search match, ${it.text}"
@@ -124,25 +137,35 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
         ).joinToString(", ")
     }
     val gap = Arrangement.spacedBy(6.dp)
-    BoxWithConstraints(entry.fillMaxWidth().heightIn(min = 56.dp).padding(vertical = 6.dp)) {
-        // Use the space left in this pane after the selection box and margins.
-        val stack = vm.place == Place.Mail && (fontScale >= 1.3f || maxWidth < 300.dp)
+    val mail = vm.place == Place.Mail
+    val height = if (!mail) 56.dp else if (previewLines == 0) 68.dp else 88.dp
+    BoxWithConstraints(entry.fillMaxWidth().heightIn(min = height).padding(vertical = if (mail) 12.dp else 6.dp),
+        contentAlignment = Alignment.CenterStart) {
+        // Measure the text column after reserving the sender initial or checkbox.
+        val stack = mail && (fontScale >= 1.3f || maxWidth < 256.dp || '@' in account)
         val lines = if (stack || fontScale >= 1.5f) 2 else 1
-        val subjectStyle = if (unread) type.titleSmall else type.bodyMedium
+        val timeStyle = type.bodySmall.copy(fontFeatureSettings = "tnum", fontWeight = if (unread) FontWeight.Medium else FontWeight.Normal)
+        val senderStyle = type.titleMedium.copy(lineHeight = if (mail) 22.sp else type.titleMedium.lineHeight,
+            fontWeight = if (unread) FontWeight.SemiBold else FontWeight.Normal)
+        val subjectStyle = if (mail) type.bodyMedium.copy(fontSize = 15.sp, lineHeight = 21.sp,
+            fontWeight = if (unread) FontWeight.Medium else FontWeight.Normal) else type.bodyMedium
+        val accountBySender = mail && !stack && account.isNotBlank()
+        val ink = if (mail) quiet else LocalPalette.current.accountInk(vm.account(accountId)?.provider)
+        val accountStyle = type.bodySmall
         Column {
-            HStack(if (unread && dot) Modifier.unreadDot(LocalPalette.current.unread) else Modifier, gap) {
+            HStack(horizontalArrangement = gap) {
                 HStack(Modifier.weight(1f).alignByBaseline(), gap) {
                     Text(title, Modifier.weight(1f, fill = false).alignByBaseline(), maxLines = lines, overflow = TextOverflow.Ellipsis,
-                        style = type.titleMedium.copy(fontWeight = if (unread) FontWeight.SemiBold else FontWeight.Normal))
+                        style = senderStyle)
                     if (copies != null) Text(copies, Modifier.maxShare(0.5f).alignByBaseline(), quiet,
                         style = type.labelMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)
                     if (count > 1) Text("($count)", Modifier.maxShare(0.3f).alignByBaseline(), quiet,
                         style = type.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (accountBySender) Text(account, Modifier.maxShare(0.44f).alignByBaseline(), ink,
+                        style = accountStyle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
-                if (hasDraft && !stack) Text("Draft", Modifier.maxShare(0.3f).alignByBaseline().padding(end = 4.dp),
-                    MaterialTheme.colorScheme.tertiary, style = type.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (time.isNotEmpty()) Text(if (latestTime) "Latest $time" else time, Modifier.maxShare(0.4f).alignByBaseline(), quiet,
-                    style = type.bodySmall.copy(fontFeatureSettings = "tnum"), maxLines = lines, overflow = TextOverflow.Ellipsis)
+                    style = timeStyle, maxLines = lines, overflow = TextOverflow.Ellipsis)
             }
             val snippet = @Composable {
                 if (!preview.isNullOrBlank()) {
@@ -162,21 +185,15 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
             }
             HStack(Modifier.fillMaxWidth(), gap, Alignment.CenterVertically) {
                 if (!stack) Rest(detail, subjectStyle, lines = lines)
-                else if (hasDraft) Text("Draft", color = MaterialTheme.colorScheme.tertiary, style = type.labelMedium)
                 if (files) Icon(Symbols.Attach, null, Modifier.size(15.dp), tint = quiet)
                 if (starred) Icon(Icons.Default.Star, null, Modifier.size(16.dp), tint = LocalPalette.current.star)
-                if (account.isNotBlank()) Text(account, if (stack) Modifier else Modifier.maxShare(0.28f), LocalPalette.current.accountInk(vm.account(accountId)?.provider),
-                    style = type.bodySmall.copy(fontWeight = FontWeight.Medium), maxLines = if (stack) 2 else 1, overflow = TextOverflow.Ellipsis)
+                if (hasDraft) Text("Draft", color = MaterialTheme.colorScheme.primary, style = type.labelMedium, fontWeight = FontWeight.SemiBold)
+                if (!accountBySender && account.isNotBlank()) Text(account, if (stack) Modifier else Modifier.maxShare(0.28f), ink,
+                    style = accountStyle, maxLines = if (stack) 2 else 1, overflow = TextOverflow.Ellipsis)
             }
             if (!stack) snippet()
         }
     }
-}
-
-/** Hangs in the margin, level with the line it belongs to at any text size. */
-private fun Modifier.unreadDot(color: Color) = drawBehind {
-    val out = 12.dp.toPx()
-    drawCircle(color, 4.dp.toPx(), Offset(if (layoutDirection == LayoutDirection.Ltr) -out else size.width + out, size.height / 2))
 }
 
 /** A problem and, where there is one, the action that solves it. [other] is a second way out. */
@@ -266,15 +283,15 @@ internal val CellInset = Modifier.fillMaxWidth().padding(horizontal = Edge - 12.
 @Composable internal fun Cell(title: String, current: Boolean = false, count: Int = 0, detail: String? = null,
                               unread: InboxCount? = null, account: Boolean = false, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    // In the mailbox picker a check identifies the account and a tint marks the folder.
-    val selectedFolder = current && !account
-    HStack(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small).background(if (selectedFolder) colors.secondaryContainer else Color.Transparent)
-        .clickable(role = Role.Button, onClick = onClick).semantics { selected = current }.heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 4.dp),
+    val interactions = remember { MutableInteractionSource() }
+    HStack(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small).background(if (current) colors.secondaryContainer else Color.Transparent)
+        .rowHover(interactions).clickable(interactionSource = interactions, indication = LocalIndication.current,
+            role = Role.Button, onClick = onClick).semantics { selected = current }.heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 4.dp),
         Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
             Text(title, style = MaterialTheme.typography.bodyLarge,
                 fontWeight = if (current) FontWeight.SemiBold else null,
-                color = if (selectedFolder) colors.onSecondaryContainer else colors.onSurface)
+                color = if (current) colors.onSecondaryContainer else colors.onSurface)
             if (detail != null) Text(detail, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
         }
         if (unread != null) UnreadCount(unread)

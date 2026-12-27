@@ -16,6 +16,7 @@ import androidx.test.core.app.ActivityScenario
 import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -57,15 +58,20 @@ class MailSidebarsScreenTest {
         assertEquals(work.from, personal.from)
         fake.answers["contactContext"] = Json.parseToJsonElement("""
             {"name":"Maya Patel","email":"${work.from}","recent":[
-              {"threadId":"older","subject":"Proof","at":1700000000,"unread":true}],"followUps":[]}
+              {"threadId":"older","subject":"Proof","at":1700000000,"unread":true},
+              {"threadId":"oldest","subject":"Swatches","at":1699000000,"unread":false}],"followUps":[]}
         """)
         fun checkContact(account: String) {
             val compose = "Compose from $account"
             rule.waitUntil(10_000) { rule.onAllNodesWithText(compose).fetchSemanticsNodes().isNotEmpty() }
             button(compose).assertIsDisplayed()
-            rule.onNode(hasText("Recent conversations in $account") and isHeading()).assertIsDisplayed()
+            val heading = rule.onNode(hasText("Recent conversations in $account") and isHeading()).assertIsDisplayed()
             val row = rule.onNode(hasContentDescription("Proof, ", substring = true) and hasClickAction())
             row.assert(hasStateDescription("Unread")).assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.Text))
+            val next = rule.onNode(hasContentDescription("Swatches, ", substring = true) and hasClickAction())
+            val firstBounds = row.assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            assertTrue("History must start below its heading", firstBounds.top >= heading.fetchSemanticsNode().boundsInRoot.bottom)
+            assertTrue("Each conversation needs its own target", next.assertIsDisplayed().fetchSemanticsNode().boundsInRoot.top >= firstBounds.bottom)
             val config = row.fetchSemanticsNode().config
             assertEquals(1, config[SemanticsProperties.ContentDescription].size)
             assertEquals("Open conversation in $account", config[SemanticsActions.OnClick].label)
@@ -79,8 +85,10 @@ class MailSidebarsScreenTest {
         rule.onNodeWithContentDescription("More").performClick()
         button("Contact").performClick()
         checkContact("Personal")
-        rule.onNode(hasText("Maya Patel") and isHeading()).assertIsDisplayed()
-        rule.onNodeWithContentDescription("Close contact").assertHeightIsAtLeast(48.dp).performClick()
+        val name = rule.onNode(hasText("Maya Patel") and isHeading()).assertIsDisplayed()
+        val close = rule.onNodeWithContentDescription("Close contact").assertHeightIsAtLeast(48.dp)
+        assertTrue("Close covers the name", close.fetchSemanticsNode().boundsInRoot.left >= name.fetchSemanticsNode().boundsInRoot.right)
+        close.performClick()
         button("Compose from Personal").assertDoesNotExist()
         rule.onNodeWithContentDescription("Back").assertIsDisplayed()
     }

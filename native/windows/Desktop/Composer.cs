@@ -415,7 +415,8 @@ internal sealed partial class Workspace
             ToolTipService.SetToolTip(schedule, time == null ? "Choose when to send this message" : $"Change send time ({time})");
             SetNote(timing, string.Join(' ', new[]
             {
-                time != null && !scheduleLabelled ? $"Sends {time}." : null, now.RemindAt is long due ? $"Reminds you {When(due)} if nobody replies." : null,
+                time == null ? null : scheduleLabelled ? "Not scheduled." : $"Schedule for {time}.",
+                now.RemindAt is long due ? $"Reminds you {When(due)} if nobody replies." : null,
                 now.SendAt != null || now.RemindAt != null ? "Spoke must be open and online." : null
             }.OfType<string>()));
         }
@@ -1501,20 +1502,21 @@ internal sealed partial class Workspace
         var time = new TimePicker { Header = "Time", Time = TimeSpan.FromHours(sending ? 8 : 9) };
         AutomationProperties.SetName(date, "Date");
         AutomationProperties.SetName(time, "Time");
+        DateTime? scheduled = null;
         if (current is long existing && Timeline.Local(existing, System.Globalization.CultureInfo.CurrentCulture) is DateTime was)
         {
+            if (sending && !canRemove) scheduled = was;
             // A message that is overdue can only move to today or later.
             date.Date = new DateTimeOffset(was.Date > today ? was.Date : today);
             time.Time = new(was.Hour, was.Minute, 0);
-            foreach (var picker in new Control[] { date, time }) AutomationProperties.SetHelpText(picker, $"Currently {When(existing)}");
+            foreach (var field in new Control[] { date, time }) AutomationProperties.SetHelpText(field, $"Currently {When(existing)}");
         }
         var fields = Column(12, date, time);
         if (sending)
         {
             var choices = Line();
-            foreach (var (label, at) in Timeline.SendTimes(now))
+            foreach (var (label, at, seconds) in Timeline.SendChoices(now, scheduled, Now + lead, TimeZoneInfo.Local))
             {
-                if (Timeline.FutureTime(at, at.TimeOfDay, Now + lead, TimeZoneInfo.Local) is not long seconds) continue;
                 var choice = Action(label, () =>
                 {
                     date.Date = new DateTimeOffset(at);
@@ -1526,18 +1528,40 @@ internal sealed partial class Workspace
                 choices.Children.Add(choice);
             }
             fields.Children.Insert(0, choices);
+            if (!canRemove && current is long due)
+                fields.Children.Insert(0, Theme.Text($"Scheduled for {When(due)}", Theme.Secondary));
         }
-        var answer = await Show(new()
+        var problem = Theme.Text("", Theme.Secondary);
+        problem.Visibility = Visibility.Collapsed;
+        AutomationProperties.SetLiveSetting(problem, AutomationLiveSetting.Polite);
+        fields.Children.Add(problem);
+        var picker = new ContentDialog
         {
-            Title = title, Content = fields, PrimaryButtonText = "Set", CloseButtonText = "Cancel",
+            Title = title, Content = fields, PrimaryButtonText = scheduled != null ? "Save" : "Set", CloseButtonText = "Cancel",
             SecondaryButtonText = canRemove && current != null ? "Remove time" : "",
             DefaultButton = ContentDialogButton.Primary
-        });
+        };
+        void Changed()
+        {
+            SetNote(problem, "");
+            // The picker hides seconds. Confirming the same minute must not replace a live ticket.
+            picker.IsPrimaryButtonEnabled = date.Date is DateTimeOffset day &&
+                (scheduled is not DateTime due || due.Date != day.Date || due.Hour != time.Time.Hours || due.Minute != time.Time.Minutes);
+        }
+        Changed();
+        date.DateChanged += (_, _) => Changed();
+        time.TimeChanged += (_, _) => Changed();
+        long? selected = null;
+        picker.PrimaryButtonClick += (_, e) =>
+        {
+            selected = date.Date is DateTimeOffset day ? Timeline.FutureTime(day.Date, time.Time, Now + lead, TimeZoneInfo.Local) : null;
+            if (selected != null) return;
+            e.Cancel = true;
+            SetNote(problem, "Choose a future time. Times skipped or repeated by a clock change can’t be used.");
+        };
+        var answer = await Show(picker);
         if (answer == ContentDialogResult.Secondary && canRemove && current != null) return (true, null);
-        if (answer != ContentDialogResult.Primary || date.Date is not DateTimeOffset day) return default;
-        if (Timeline.FutureTime(day.Date, time.Time, Now + lead, TimeZoneInfo.Local) is long selected) return (true, selected);
-        Notify("Choose a later time. A time that a clock change skips or repeats can’t be used.", InfoBarSeverity.Warning);
-        return default;
+        return answer == ContentDialogResult.Primary && selected != null ? (true, selected) : default;
     }
 
     private Task ScheduleSending() =>

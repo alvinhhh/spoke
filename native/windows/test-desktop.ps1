@@ -871,18 +871,42 @@ function Test-QueuedReply([string] $DraftSubject, [string] $DraftBody) {
         $script:ui.ShowsParts($text, $queued) -and $script:ui.Shows($button, 'Cancel and edit') -and $script:ui.Press('Change time')
     }
 
-    Wait-Until 'the quick choice for a week from today' $StepSeconds { $script:ui.Press('In a week') }
-    Wait-Until 'Set after choosing next week' $StepSeconds { $script:ui.Press('Set') }
-    $nextWeek = [string[]] @('Reply queued', $tomorrow.AddDays(6).ToShortDateString(), '8:00',
-        'To maya@paper.example', 'From alex@northwind.example')
+    # A queued reply moves relative to its own time. The choices from today are only for drafts.
+    Wait-Until 'an hour later than the queued time in Change time' $StepSeconds {
+        $script:ui.ShowsParts($text, [string[]] @('Scheduled for ', $date, '8:00')) -and
+            $script:ui.Disabled('Save') -and $script:ui.Press('+1 hour')
+    }
+    Wait-Until 'Save after choosing an hour later' $StepSeconds { $script:ui.Press('Save') }
+    $hourLater = [string[]] @('Reply queued', $date, '9:00', 'To maya@paper.example', 'From alex@northwind.example')
+    Wait-Until 'the same queued reply at 9:00 instead of 8:00' $StepSeconds {
+        $script:ui.Absent($button, '+1 hour') -and $script:ui.HiddenParts($text, $queued) -and
+            $script:ui.ShowsParts($text, $hourLater) -and $script:ui.Press('Change time')
+    }
+    # Reopening starts from the new time. A day later also moves the replacement ticket.
+    $dayAfter = $tomorrow.AddDays(1).ToShortDateString()
+    Wait-Until 'a day later than the new time in the reopened Change time' $StepSeconds {
+        $script:ui.ShowsParts($text, [string[]] @('Scheduled for ', $date, '9:00')) -and
+            $script:ui.Disabled('Save') -and $script:ui.Press('+1 day')
+    }
+    Wait-Until 'Save after choosing a day later' $StepSeconds { $script:ui.Press('Save') }
+    $dayLater = [string[]] @('Reply queued', $dayAfter, '9:00', 'To maya@paper.example', 'From alex@northwind.example')
     Wait-Until 'the new date on the queued reply before Cancel and edit' $StepSeconds {
-        $script:ui.Absent($button, 'Set') -and $script:ui.HiddenParts($text, $queued) -and
-            $script:ui.ShowsParts($text, $nextWeek) -and $script:ui.Press('Cancel and edit')
+        $script:ui.Absent($button, '+1 day') -and $script:ui.HiddenParts($text, $hourLater) -and
+            $script:ui.ShowsParts($text, $dayLater) -and $script:ui.Press('Cancel and edit')
     }
     # Cancel and edit withdraws the ticket, keeping the chosen time as a draft setting.
-    $restoredTime = [string[]] @('Change send time, ', $tomorrow.AddDays(6).ToShortDateString(), '8:00')
+    $keptTime = [string[]] @('Change send time, ', $dayAfter, '9:00')
     Wait-Until 'the unsent draft to retain its new time' $StepSeconds {
         $script:ui.Writes('alex@northwind.example', 'maya@paper.example', $DraftSubject, $DraftBody) -and
+            $script:ui.Shows($text, 'Draft saved') -and $script:ui.Shows($button, 'Schedule') -and
+            $script:ui.PressParts($keptTime)
+    }
+    Wait-Until 'the quick choice for a week from today on the draft' $StepSeconds { $script:ui.Press('In a week') }
+    Wait-Until 'Set after choosing next week' $StepSeconds { $script:ui.Press('Set') }
+    $restoredTime = [string[]] @('Change send time, ', $tomorrow.AddDays(6).ToShortDateString(), '8:00')
+    Wait-Until 'the same draft with next week as its time' $StepSeconds {
+        $script:ui.Absent($button, 'Set') -and $script:ui.HiddenParts($button, $keptTime) -and
+            $script:ui.Writes('alex@northwind.example', 'maya@paper.example', $DraftSubject, $DraftBody) -and
             $script:ui.Shows($text, 'Draft saved') -and $script:ui.Shows($button, 'Schedule') -and
             $script:ui.PressParts($restoredTime)
     }
@@ -892,7 +916,7 @@ function Test-QueuedReply([string] $DraftSubject, [string] $DraftBody) {
             $script:ui.Shows($text, 'Draft saved')
     }
     Assert-WorkReply $DraftSubject $DraftBody
-    Write-Output 'Passed: Change time moved the reply to next week. Cancel and edit restored the draft to Maya. Remove time kept the edits.'
+    Write-Output 'Passed: Change time moved the queued reply by an hour, then a day. Cancel and edit restored the draft to Maya. In a week and Remove time kept the edits.'
 }
 
 function Test-SendAndDone([string] $DraftSubject, [string] $DraftBody) {

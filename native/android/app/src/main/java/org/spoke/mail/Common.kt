@@ -47,7 +47,6 @@ import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
 import java.time.ZoneOffset
-import java.time.ZonedDateTime
 import kotlinx.coroutines.launch
 
 /** Standard text inset for detail screens and sheets. */
@@ -344,7 +343,9 @@ internal val CellInset = Modifier.fillMaxWidth().padding(horizontal = Edge - 12.
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable internal fun DayDialog(action: String, start: LocalDate, earliest: LocalDate? = null, dismiss: () -> Unit, choose: (LocalDate) -> Unit) {
     fun LocalDate.millis() = atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
-    val state = rememberDatePickerState(initialSelectedDateMillis = start.millis(), selectableDates = object : SelectableDates {
+    // A message scheduled on another device can be outside the calendar's range.
+    val selected = start.takeIf { it.year in DatePickerDefaults.YearRange }
+    val state = rememberDatePickerState(initialSelectedDateMillis = selected?.millis(), selectableDates = object : SelectableDates {
         override fun isSelectableDate(utcTimeMillis: Long) = earliest == null || utcTimeMillis >= earliest.millis()
         override fun isSelectableYear(year: Int) = earliest == null || year >= earliest.year
     })
@@ -357,34 +358,58 @@ internal val CellInset = Modifier.fillMaxWidth().padding(horizontal = Edge - 12.
     }
 }
 
-/** Offers a few likely times, then any date and time. */
+/**
+ * Offers a few likely times, then any date and time. [summary] says what is set now.
+ * [earliest] is read when a picked time is set, and refuses one before it.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable internal fun TimeSheet(title: String, options: List<TimeOption>, now: Long, dismiss: () -> Unit,
                                    clear: Pair<String, () -> Unit>? = null, note: String? = null, current: Long? = null,
-                                   choose: (Long) -> Unit) {
+                                   summary: String? = null, earliest: (() -> Long)? = null, choose: (Long) -> Unit) {
     val clock = rememberClock()
     val soonest = remember { clock.at(now).plusHours(1) }
-    // Changing a time starts from the one that is already set.
-    val start = remember { current?.let(clock::at)?.takeIf { it > soonest } ?: soonest }
+    // Changing a time starts from the one that is already set, however near it is.
+    val existing = remember { current?.let(clock::mailDate)?.takeIf { it.toEpochSecond() > now } }
+    val start = existing ?: soonest
     var custom by remember { mutableStateOf(false) }
     var day by remember { mutableStateOf<LocalDate?>(null) }
     val date = day
+    val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     if (!custom) Sheet(dismiss, title) { leave ->
+        if (summary != null) Text(summary, Modifier.padding(horizontal = Edge).padding(bottom = 8.dp),
+            style = MaterialTheme.typography.bodyMedium, color = quiet)
         options.forEach { option ->
             Line(option.title, detail = clock.full(option.at)) { leave { choose(option.at) } }
         }
         Line("Pick a date and time") { custom = true }
         clear?.let { (text, action) -> Line(text) { leave(action) } }
         if (note != null) Text(note, Modifier.padding(horizontal = Edge, vertical = 8.dp),
-            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    } else if (date == null) DayDialog("Choose time", start.toLocalDate(), soonest.toLocalDate(), dismiss) { day = it }
-    else {
-        val state = rememberTimePickerState(start.hour, if (start == soonest) 0 else start.minute, DateFormat.is24HourFormat(LocalContext.current))
+            style = MaterialTheme.typography.bodyMedium, color = quiet)
+    } else if (date == null) {
+        // The hour-ahead suggestion may already be tomorrow.
+        val first = clock.at(now).toLocalDate()
+        DayDialog("Choose time", start.toLocalDate(), first, dismiss) { day = it }
+    } else {
+        val state = rememberTimePickerState(start.hour, if (existing == null) 0 else start.minute, DateFormat.is24HourFormat(LocalContext.current))
+        val picked = pickedTime(date, LocalTime.of(state.hour, state.minute), start.zone, existing?.toEpochSecond())
+        var late by remember(date, state.hour, state.minute) { mutableStateOf(false) }
+        val problem = when {
+            picked == null -> "A clock change skips or repeats this time. Choose another time."
+            late -> "Choose a future time."
+            else -> null
+        }
         TimePickerDialog(onDismissRequest = dismiss, title = { Text("Choose a time", Modifier.padding(bottom = 16.dp)) }, confirmButton = {
-            TextButton(onClick = {
-                dismiss()
-                choose(ZonedDateTime.of(date, LocalTime.of(state.hour, state.minute), start.zone).toEpochSecond())
+            TextButton(enabled = picked != null, onClick = {
+                // Keeping the time that is set is never too late. It changes nothing.
+                if (picked == null || (earliest != null && picked != existing?.toEpochSecond() && picked < earliest())) late = true
+                else { dismiss(); choose(picked) }
             }) { Text("Set time") }
-        }, dismissButton = { TextButton(onClick = dismiss) { Text("Cancel") } }) { TimeInput(state) }
+        }, dismissButton = { TextButton(onClick = dismiss) { Text("Cancel") } }) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                TimeInput(state)
+                if (problem != null) Text(problem, Modifier.padding(top = 8.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                    style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)
+            }
+        }
     }
 }

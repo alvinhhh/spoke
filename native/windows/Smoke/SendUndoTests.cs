@@ -18,6 +18,7 @@ internal static class SendUndoTests
         ("an unanswered send undo retries the same ticket and never guesses", Unanswered),
         ("a second send undo cannot join the first", Concurrent),
         ("send time choices use calendar days and reject skipped, repeated and elapsed times", TimeChoices),
+        ("queued send shortcuts use the original time and avoid clock changes", QueuedTimeChoices),
         ("reader actions identify one future reply in one mailbox", ReaderReplies),
         ("conversation clocks follow queued replies through cancellation", ReplyClocks),
         ("a canceled reader reply only reopens for its visit, revision and sender", ReaderRecovery),
@@ -331,6 +332,44 @@ internal static class SendUndoTests
         long expected = new DateTimeOffset(2026, 3, 8, 8, 0, 0, TimeSpan.FromHours(-7)).ToUnixTimeSeconds();
         That(Timeline.FutureTime(spring, new(8, 0, 0), expected - 1, zone) == expected &&
              Timeline.FutureTime(spring, new(8, 0, 0), expected, zone) == null, "Apply the chosen day's offset and recheck the deadline");
+        return Task.CompletedTask;
+    }
+
+    private static Task QueuedTimeChoices()
+    {
+        var now = new DateTime(2026, 12, 28, 10, 0, 50);
+        var after = new DateTimeOffset(now, TimeSpan.Zero).ToUnixTimeSeconds() + 10;
+        var due = new DateTime(2026, 12, 31, 23, 45, 38);
+        var choices = Timeline.SendChoices(now, due, after, TimeZoneInfo.Utc).ToArray();
+        That(Timeline.FutureTime(due, TimeSpan.FromSeconds(-1), after, TimeZoneInfo.Utc) == null &&
+            Timeline.FutureTime(due, TimeSpan.FromDays(1), after, TimeZoneInfo.Utc) == null,
+            "The empty picker sentinel and an invalid time must not roll into an adjacent day.");
+        That(choices.Length == 2 && choices[0].Title == "+1 hour" && choices[0].At == new DateTime(2027, 1, 1, 0, 45, 0) &&
+              choices[1].Title == "+1 day" && choices[1].At == new DateTime(2027, 1, 1, 23, 45, 0),
+            "Both shortcuts start at the scheduled minute and cross the year boundary.");
+
+        var defaults = Timeline.SendTimes(now).ToArray();
+        foreach (DateTime? original in new DateTime?[] { null, now.AddDays(-2) })
+            That(Timeline.SendChoices(now, original, after, TimeZoneInfo.Utc).Select(c => (c.Title, c.At)).SequenceEqual(defaults),
+                "Drafts and long-overdue sends keep the usual choices.");
+        var overdue = new DateTime(2026, 12, 28, 9, 1, 0);
+        var late = Timeline.SendChoices(now, overdue, after, TimeZoneInfo.Utc).ToArray();
+        That(late[0].Title == "+1 day" && late[0].At == overdue.AddDays(1) && late.All(c => c.Title != "+1 hour"),
+            "Only the relative time beyond the lead window is available.");
+
+        var zone = TimeZoneInfo.FindSystemTimeZoneById(OperatingSystem.IsWindows() ? "Pacific Standard Time" : "America/Los_Angeles");
+        foreach (var transition in new[] { new DateTime(2026, 3, 8, 2, 30, 0), new DateTime(2026, 11, 1, 1, 30, 0) })
+        {
+            var before = transition.AddDays(-2);
+            That(!Timeline.SendChoices(before, transition.AddHours(-1), 0, zone).Any(c => c.Title == "+1 hour") &&
+                  !Timeline.SendChoices(before, transition.AddDays(-1), 0, zone).Any(c => c.Title == "+1 day"),
+                "Neither shortcut offers a skipped or repeated local minute.");
+        }
+        var morning = new DateTime(2026, 3, 7, 8, 15, 0);
+        var next = Timeline.SendChoices(morning, morning, 0, zone).Single(c => c.Title == "+1 day");
+        That(next.At == morning.AddDays(1) &&
+              next.Seconds == new DateTimeOffset(2026, 3, 8, 8, 15, 0, TimeSpan.FromHours(-7)).ToUnixTimeSeconds(),
+            "Tomorrow keeps the local time across the spring clock change.");
         return Task.CompletedTask;
     }
 

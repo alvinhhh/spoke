@@ -3,6 +3,8 @@ package org.spoke.mail
 import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.LocalTime
 import java.time.ZoneId
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
@@ -29,7 +31,7 @@ internal class Clock(
 
     fun at(seconds: Long): ZonedDateTime = Instant.ofEpochSecond(seconds).atZone(zone)
     // A malformed server date must not keep the rest of the inbox from opening.
-    private fun mailDate(seconds: Long): ZonedDateTime? =
+    fun mailDate(seconds: Long): ZonedDateTime? =
         if (seconds in -62_135_596_800L..253_402_300_799L) at(seconds).takeIf { it.year in 1..9999 } else null
     private fun ZonedDateTime.date(today: LocalDate) = (if (year == today.year) day else this@Clock.year).format(this)
     /** A search hit is dated relative to the newest message in its row. */
@@ -92,6 +94,36 @@ internal fun laterTimes(now: ZonedDateTime): List<TimeOption> = buildList {
     add(TimeOption("Tomorrow morning", tomorrow.hour(8, now.zone)))
     if (tomorrow.dayOfWeek != DayOfWeek.MONDAY)
         add(TimeOption("Monday morning", tomorrow.with(TemporalAdjusters.next(DayOfWeek.MONDAY)).hour(8, now.zone)))
+}
+/** The engine refuses to move a queued message to a time nearer than this many seconds. */
+internal const val SEND_LEAD = 10L
+/** Whether [zone] has this local time exactly once. A clock change can skip it or repeat it. */
+internal fun LocalDateTime.happensOnce(zone: ZoneId) = zone.rules.getValidOffsets(this).size == 1
+/**
+ * Times for a message already in the outbox. One that is still ahead moves on from [due] itself.
+ * An overdue or undated one counts from [now]. A time that a clock change skips or repeats is left out.
+ */
+internal fun queuedTimes(due: ZonedDateTime?, now: ZonedDateTime): List<TimeOption> {
+    val ahead = due?.takeIf { it.isAfter(now) }
+    val from = ahead ?: now
+    val hour = from.plusHours(1)
+    val day = from.toLocalDateTime().plusDays(1)
+    val later = listOfNotNull(
+        TimeOption(if (ahead == null) "In an hour" else "+1 hour", hour.toEpochSecond())
+            .takeIf { hour.year <= 9999 && hour.toLocalDateTime().happensOnce(from.zone) },
+        TimeOption(if (ahead == null) "This time tomorrow" else "+1 day", day.atZone(from.zone).toEpochSecond())
+            .takeIf { day.year <= 9999 && day.happensOnce(from.zone) },
+    )
+    return (later + laterTimes(now)).filter { it.at != due?.toEpochSecond() }.distinctBy { it.at }
+}
+/**
+ * The moment a picked day and time stand for, or null where a clock change skips or repeats it.
+ * The minute that [current] is already in keeps [current] to the second, so it never moves back.
+ */
+internal fun pickedTime(day: LocalDate, time: LocalTime, zone: ZoneId, current: Long? = null): Long? {
+    val local = day.atTime(time.truncatedTo(ChronoUnit.MINUTES))
+    if (current != null && Instant.ofEpochSecond(current).atZone(zone).toLocalDateTime().truncatedTo(ChronoUnit.MINUTES) == local) return current
+    return zone.rules.getValidOffsets(local).singleOrNull()?.let { local.toEpochSecond(it) }
 }
 /** Reminder times count from when the message goes out. */
 internal fun reminderTimes(sent: ZonedDateTime): List<TimeOption> =

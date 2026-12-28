@@ -4,6 +4,7 @@ import android.content.res.Configuration
 import android.os.Bundle
 import android.os.Parcel
 import android.os.SystemClock
+import android.text.format.DateFormat
 import android.view.InputDevice
 import android.view.KeyEvent
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -1381,6 +1382,38 @@ class ScreenTest {
         assertTrue(fake.operations("cancelSend").isEmpty() && fake.operations("queue").isEmpty())
     }
 
+    @Test fun plusOneHourUsesTheOriginalSendTimeAfterCancel() {
+        val due = NOW + 2 * 3600 + 37
+        openOutboxWith(due)
+        lateinit var clock: Clock
+        activity.onActivity { context ->
+            val locale = context.resources.configuration.locales[0]
+            clock = Clock(java.time.ZoneId.systemDefault(), locale, DateFormat.is24HourFormat(context)) {
+                DateFormat.getBestDateTimePattern(locale, it)
+            }
+        }
+        touch("Change time, Proofs")
+        rule.onNodeWithText("Scheduled for ${clock.full(due)}").assertIsDisplayed()
+        tap("Pick a date and time")
+        tap("Choose time")
+        tap("Cancel")
+        rule.onNodeWithText("Choose a time").assertDoesNotExist()
+        assertTrue(fake.operations("rescheduleSend").isEmpty())
+        assertTrue(fake.operations("cancelSend").isEmpty())
+        assertEquals(due, fake.outbox.getValue("planned").due)
+
+        touch("Change time, Proofs")
+        rule.onNodeWithText("Scheduled for ${clock.full(due)}").assertIsDisplayed()
+        val later = due + 3600
+        rule.onNode(hasText("+1 hour") and hasText(clock.full(later)) and hasClickAction())
+            .assertIsDisplayed().performClick()
+        rule.onNodeWithText("Change send time").assertDoesNotExist()
+        val request = fake.operations("rescheduleSend").single()
+        assertEquals("send-1", request.getValue("ticket").jsonPrimitive.content)
+        assertEquals(later, request.getValue("until").jsonPrimitive.long)
+        assertEquals(later, fake.outbox.getValue("planned").due)
+    }
+
     @Test fun pickingAnotherTimeStartsFromTheOneThatIsSet() {
         val due = NOW + 3 * 86_400 + 17 * 60
         openOutboxWith(due)
@@ -1393,6 +1426,15 @@ class ScreenTest {
         assertEquals("send-1", fake.outbox.getValue("planned").ticket)
         rule.onNodeWithText("Choose a time").assertDoesNotExist()
         rule.onAllNodesWithText("Choose a future time.").assertCountEquals(0)
+    }
+
+    @Test fun aTimeBeyondTheCalendarStartsWithNoDaySelected() {
+        openOutboxWith(java.time.Instant.parse("2150-06-15T12:00:00Z").epochSecond)
+        touch("Change time, Proofs")
+        tap("Pick a date and time")
+        rule.onNodeWithText("Choose time").assertIsNotEnabled()
+        tap("Cancel")
+        assertTrue(fake.operations("rescheduleSend").isEmpty())
     }
 
     @Test fun timeChoicesCloseWhenTheMessageStartsSending() {

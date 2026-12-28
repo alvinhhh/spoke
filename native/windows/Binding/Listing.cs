@@ -26,8 +26,32 @@ public static class Timeline
         yield return ("In a week", now.Date.AddDays(7).AddHours(8));
     }
 
+    public static IEnumerable<(string Title, DateTime At, long Seconds)> SendChoices(
+        DateTime now, DateTime? scheduled, long after, TimeZoneInfo zone)
+    {
+        // Use the queued minute, even if the picker has moved an overdue date up to today.
+        if (scheduled is DateTime due)
+        {
+            var any = false;
+            var minute = due.AddTicks(-(due.Ticks % TimeSpan.TicksPerMinute));
+            foreach (var (title, delay) in new[] { ("+1 hour", TimeSpan.FromHours(1)), ("+1 day", TimeSpan.FromDays(1)) })
+            {
+                if (minute > DateTime.MaxValue - delay) continue;
+                var at = minute + delay;
+                if (FutureTime(at, at.TimeOfDay, after, zone) is not long seconds) continue;
+                any = true;
+                yield return (title, at, seconds);
+            }
+            if (any) yield break;
+        }
+        foreach (var (title, at) in SendTimes(now))
+            if (FutureTime(at, at.TimeOfDay, after, zone) is long seconds)
+                yield return (title, at, seconds);
+    }
+
     public static long? FutureTime(DateTime day, TimeSpan time, long after, TimeZoneInfo zone)
     {
+        if (time < TimeSpan.Zero || time >= TimeSpan.FromDays(1)) return null;
         var local = DateTime.SpecifyKind(day.Date.Add(time), DateTimeKind.Unspecified);
         if (zone.IsInvalidTime(local) || zone.IsAmbiguousTime(local)) return null;
         var at = new DateTimeOffset(local, zone.GetUtcOffset(local)).ToUnixTimeSeconds();

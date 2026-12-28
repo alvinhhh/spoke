@@ -1737,7 +1737,7 @@ internal class Mailbox(
     fun reschedule(item: Outbox, until: Long) {
         if (!scope.isActive || removing || account(item.accountId) == null || (filter != null && filter != item.accountId) ||
             item.state != "queued" || until == item.due || !canChangeSend(item)) return
-        if (until < now() + 10) { notice = Notice("Choose a future time."); return }
+        if (until < now() + SEND_LEAD) { notice = Notice("Choose a future time."); return }
         // Hide Undo while the write is pending. A rejected date keeps the original deadline.
         val previous = notice
         changingSends += item

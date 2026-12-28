@@ -188,7 +188,14 @@ private val Outbox.actionLabel: String
         }
     }
     choosing?.let { start ->
-        TimeSheet("Change send time", laterTimes(clock.at(start)), start, { choosing = null }, current = item.due) {
+        val due = clock.mailDate(item.due)
+        val summary = when {
+            due == null -> null
+            item.due > start -> "Scheduled for ${clock.full(item.due)}"
+            else -> "Was due ${clock.full(item.due)}"
+        }
+        TimeSheet("Change send time", queuedTimes(due, clock.at(start)), start, { choosing = null }, current = item.due,
+            summary = summary, earliest = { vm.now() + SEND_LEAD }) {
             choosing = null
             if (current()) vm.reschedule(item, it)
         }

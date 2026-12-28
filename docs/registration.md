@@ -176,9 +176,22 @@ All clients describe mail access and the local copy before sign-in. Verify the d
 
 ## Building with client IDs
 
-Keep the IDs in a private build environment. Google's [API terms](https://developers.google.com/terms) do not allow them in open source projects. Build the engine first with `scripts/build-rust.sh` for Apple and Android, or `native/windows/build-engine.ps1` on Windows. The commands below have not been run with real IDs.
+Keep the IDs in a private build environment. Google's [API terms](https://developers.google.com/terms) do not allow them in open source projects. Build the engine first with `scripts/build-rust.sh` for Apple and Android, or `native/windows/build-engine.ps1` on Windows. Configured development builds have been packaged for all four platforms. Live sign-in and renewal still need provider test accounts.
 
-For development, omit `SPOKE_DISTRIBUTION=1`, `-Pspoke.distribution=true` and `-Distribution` in the examples below. Use `:app:assembleDebug` for the Android debug certificate. The Mac sample launcher intentionally clears OAuth settings.
+For development, omit `SPOKE_DISTRIBUTION=1`, `-Pspoke.distribution=true` and `-Distribution`. Use `:app:assembleDebug` for the Android debug certificate. Both desktop launchers accept the public client IDs through `SPOKE_GOOGLE_CLIENT_ID` and `SPOKE_MICROSOFT_CLIENT_ID`. Use the Google client for the target platform.
+
+### Local Mac build
+
+With the Mac desktop Google ID and the Microsoft application ID in the build environment, install the .NET 11 SDK and run
+
+```sh
+scripts/build-rust.sh macos release
+SPOKE_APPLE_SPEC=registered.yml SPOKE_DISTRIBUTION=0 scripts/build-apple.sh macos Release
+```
+
+Open `target/apple-Release/Build/Products/Release/Spoke.app`. This build uses the [local sign-in helper](../native/apple/Identity.md#local-mac-builds) and the login Keychain. The helper is only included when Microsoft sign-in is configured. No client secret, signing team or server is required to build it. The Google project must allow the test account.
+
+### Distribution builds
 
 **macOS and iPhone** use different Google IDs. From the repository root, export the Microsoft application ID and the ten-character development team ID. Supply the corresponding Google client ID for each target.
 
@@ -220,7 +233,7 @@ pwsh -NoProfile -File native/windows/build.ps1 -Distribution -GoogleClientId "<W
 | Windows download | A [trusted certificate](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/code-signing-options). New files can still show a [SmartScreen warning](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation). | A signing step |
 | Microsoft Store | An MSIX, which Microsoft signs, or an [MSI or EXE](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/code-signing-options) that you sign. Generative AI must be [disclosed](https://learn.microsoft.com/en-us/windows/apps/publish/store-policies). | Either package |
 
-Give each store a test mailbox without real mail. Apple accepts a [demo mode](https://developer.apple.com/app-store/review/guidelines/) instead only if it agrees beforehand (2.1), so ask whether the sample inbox qualifies. Mail clients are exempt from Apple's rule about offering another login (4.8).
+Provide app reviewers with a dedicated test mailbox containing only fictional mail. Include access instructions in the store’s private review notes.
 
 ## Forks and development builds
 

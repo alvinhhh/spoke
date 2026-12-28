@@ -1,16 +1,16 @@
 # Build and test Spoke
 
-[Sample walkthrough](#sample-walkthrough) · [macOS](#macos) · [Windows](#windows) · [iOS](#ios) · [Android](#android) · [Tests](#check-a-checkout)
+[macOS](#macos) · [Windows](#windows) · [iOS](#ios) · [Android](#android) · [Account setup](#connect-a-mailbox) · [Tests](#check-a-checkout)
 
 ## macOS
 
 On an Apple silicon Mac, install Rust with rustup, Xcode with command line tools, and XcodeGen. The initial build downloads open-source dependencies. From the repository root, run
 
 ```sh
-scripts/run-macos.sh --sample
+scripts/run-macos.sh
 ```
 
-This sample uses a temporary mailbox and skips Keychain. Quitting resets the sample, including its drafts. Run `scripts/run-macos.sh --build-only` to build the ordinary app and print its path, or `scripts/run-macos.sh` to launch it. In the ordinary build, choose **Try sample inbox** for the same temporary store or **Open saved mail** to use the login Keychain and keep drafts between launches. Rebuilding an ad hoc signed copy can cause macOS to ask for access again.
+Run `scripts/run-macos.sh --build-only` to print the app path without launching it. macOS may ask for Keychain access if the app signature changes after a rebuild.
 
 ### UI edit and test loop
 
@@ -20,45 +20,32 @@ For Swift-only changes, build the Rust engine once. Repeat this step when the Ru
 scripts/build-rust.sh macos release
 ```
 
-After editing the UI, quit the previous sample with Command+Q. From the repository root, run the focused tests and open the updated sample.
+The Mac tests use a background process with a separate bundle identifier. They leave an open inbox and its drafts alone. Run a test class or a single method while you edit.
 
 ```sh
-scripts/build-apple.sh test Debug CommandPaletteTests &&
-  SPOKE_SAMPLE=1 scripts/build-apple.sh macos Debug &&
-  open target/apple-sample-Debug/Build/Products/Debug/Spoke.app
+scripts/build-apple.sh test Debug CommandPaletteTests
+scripts/build-apple.sh test Debug InboxWindowTests/testInlineReplyKeepsItsTextViewCaretAndUndoHistory
 ```
 
-Replace `CommandPaletteTests` with one or more classes or `TestClass/testMethod` names. Omit the names to run the full Mac suite. The test host and sample are isolated from saved mail. These commands reuse the Rust library and helper without invoking Cargo.
-
-## Sample walkthrough
-
-If prompted, choose **Try sample inbox** or **Open sample mail**. The two accounts use fictional mail. Delivery is simulated locally.
-
-On a phone, open **Revised quote for the print run** and tap **Reply**. Check that the sender is the Work address. Open the conversation from the draft to compare Maya’s second message (USD 650) with her first (USD 800). Return to the draft and close it to save your text.
-
-On desktop, the left sidebar lists accounts and folders. Select the two messages from Maya Patel with J and K. The right sidebar shows recent conversations from Work or Personal, depending on which message is selected. Open an older message, then close it to return to the same list. On iPhone, tap the contact icon beside the subject. On Android, open **More actions** and choose **Contact**.
-
-Press Command+K on Mac or Ctrl+K on Windows. Type **split** for the reading pane, **left sidebar** for mailboxes or **right sidebar** for contact details. Press Return to apply the selected command.
-
-Use Command+B and Command+period on Mac or Ctrl+B and Ctrl+period on Windows to toggle the left and right sidebars. In a smaller Mac split view the mailbox names collapse to icons. Hover over an icon to see its name and shortcut. The contact panel can open over the list when there is too little room beside it.
-
-Try these shortcuts from the inbox.
-
-1. Press J and K to navigate, E to archive and Z to undo. Open commands with Command+K on Mac or Ctrl+K on Windows.
-2. Press / to search all accounts for `filing renewal`. The newsletter still appears. Clear the search and return to the inbox.
-3. Search for `800`. Open **Revised quote for the print run** and find the matching price above the USD 650 correction. On Mac, press Option+Command+Down to jump to the latest message. Press R and check the Work address. On Mac, type below the message or press Shift+Command+E to expand or collapse the editor.
-4. Choose **Show original** (Shift+Command+O on Mac, Ctrl+Shift+O on Windows) to check the price or save `print-quote.txt`. Saving the file leaves it out of the reply. **Review conversation** on Mac and **Show conversation** on Windows show earlier messages on this device.
-5. Close the saved reply. The thread shows **Draft**. Press R again to continue. If you changed recipients, choose whether to keep that draft or start another reply.
-   When there are [multiple drafts](gallery.md#saved-drafts), choose one by its text and recipients. Check the sending address, To, Cc and Bcc before editing.
-6. On Mac, use **Send later** (Option+Command+S) to pick a time, then **Remind me** (Option+Command+R) to set a follow-up for after that time. Both settings stay with the draft until you choose **Schedule sample**. Press R again and choose **Open Outbox** to find and cancel the scheduled reply.
-7. Open **Follow-ups** on Mac or Windows. Find **Delivery window for proofs** in Work. Move the reminder to a different time or mark it done. Press Z to undo.
-8. Enable local templates for Work. Try a suggestion and open the linked source. Applying it changes only the draft.
+Omit the test names for the full Mac suite. In Xcode, choose the `SpokeTest` scheme and press Command+U.
 
 ## Connect a mailbox
 
-Use the ordinary development build to connect a compatible IMAP or POP3 mailbox. On Mac, after building the Rust library, run `scripts/build-apple.sh macos Release` and open `target/apple-Release/Build/Products/Release/Spoke.app`. Choose **Open saved mail** and **Add IMAP or POP3 account**. Use an app password and check the incoming and outgoing server names against your provider’s instructions. Both connections require TLS. See [server suggestions and custom ports](mail-servers.md), [sign-in help](support.md#sign-in) and the [verification matrix](verification.md) before connecting.
+- **Gmail or Outlook** — Choose **Sign in with Google** or **Sign in with Microsoft**. These buttons appear when the [provider IDs](registration.md#building-with-client-ids) are set at build time.
+- **Other providers** — Choose **Other email account** or **IMAP or POP3**. Enter the address and confirm the [server settings](mail-servers.md) before entering an app password. **Connect** checks incoming and outgoing authentication without sending mail.
 
-Gmail and Outlook use Google or Microsoft sign-in. The project still needs [provider registrations](registration.md). The manual form rejects those providers’ servers.
+On a Mac with a saved mailbox, choose **Open inbox**. To add another account, open **Settings → Accounts**.
+
+## Test mail delivery
+
+Install JDK 21, Python 3 and curl. From the repository root, run
+
+```sh
+cargo fetch --locked
+python3 scripts/mail-server/test.py
+```
+
+The test starts a disposable GreenMail server on the loopback interface. It submits mail over SMTP, retrieves it over IMAP and POP3, then checks a reply after undo and restart. All three connections use TLS. No external mail account is needed.
 
 ## iOS
 
@@ -83,7 +70,7 @@ cargo build -p spoke-bridge --locked
 
 On Mac, run `scripts/test-swift.sh debug` against the debug library. Build the Mac release library before `scripts/build-apple.sh test Debug`. On a .NET 11 host, run the [managed binding checks](../native/windows/README.md). The Android instrumentation tests need a matching emulator or test device. To check recovery after a process exits, run `cargo test --locked -p spoke-store --test recovery` with synthetic mail.
 
-For focused Mac tests and an isolated sample build, use the [UI edit and test loop](#ui-edit-and-test-loop). If simultaneous source edits and compilation leave stale Swift objects or layout failures, stop builds using the same DerivedData directory, remove only `target/apple-Debug` from the repository root, then rerun the test.
+For focused Mac tests, see the [UI edit and test loop](#ui-edit-and-test-loop).
 
 For iPhone tests, first run `scripts/build-rust.sh simulator`. Choose an installed iPhone in Xcode’s Devices and Simulators window and copy its identifier. Run `SPOKE_SIMULATOR_ID=<identifier> scripts/build-apple.sh test-simulator Debug` with that identifier. These tests use a separate host app, temporary mailboxes and synthetic credentials. They exercise native commands and database recovery without signing in.
 

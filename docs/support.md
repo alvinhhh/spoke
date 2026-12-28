@@ -1,16 +1,16 @@
 # Spoke support
 
-Spoke is in development. Use the two sample mailboxes to try it without an account. The [build guide](build.md) and [verification matrix](verification.md) identify available builds and remaining checks.
+[Build from source](build.md) · [Platform status](verification.md) · [Mail server settings](mail-servers.md)
 
 ## Contact
 
-For help or a reproducible bug, [search existing issues](https://github.com/alvinhhh/spoke/issues) or [open a public issue](https://github.com/alvinhhh/spoke/issues/new). Include the app version or commit, operating system, the steps using sample mail, what happened and what you expected.
+[Search issues](https://github.com/alvinhhh/spoke/issues) or [report a bug](https://github.com/alvinhhh/spoke/issues/new). Include the app version or commit, operating system, steps to reproduce, expected result and actual result.
 
 **Public issues are visible to anyone.** Use fictional names and addresses. Omit logs, screenshots of real mail, service addresses, authentication links, access codes and keys. For account mix-ups, an unintended send or any exposure of private data, [report privately](../SECURITY.md).
 
 ## Sign-in
 
-- The development build has no Google or Microsoft registration. If a provider is unavailable, pick **Try sample inbox**. The project owner handles [provider registration](registration.md). People using an official build should never need a developer console.
+- Missing a Google or Microsoft button? The build needs the corresponding [provider registration](registration.md). Ask whoever built the app for a configured copy.
 - For other services, check that the provider supports IMAP or POP3 over TLS and permits SMTP submission. Check both [server names, ports and encryption settings](mail-servers.md) against the provider’s instructions. Use an app password if required. Stop on certificate errors.
 - For custom IMAP and POP3 accounts, Spoke uses the incoming app password for SMTP by default, even when the usernames differ. If outgoing mail needs a separate app password, select **Use a different password for SMTP** and enter it. **Connect** checks incoming access and SMTP sign-in without sending a message.
 - An organization can restrict sign-in or require an administrator. Review any prompt from the provider with your administrator. Do not give support an authorization link, a password or a one-time code.

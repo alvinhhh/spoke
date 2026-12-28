@@ -11,6 +11,10 @@ Each app has to carry the license texts of the software inside it. `scripts/noti
 
 Generated on 25 December 2026 with Rust 1.100.0 and .NET 11.0.1, for arm64 on macOS, iOS and Android and x64 on Windows. This is an engineering check, not legal advice.
 
+## Sign-in marks
+
+The sign-in buttons use the [Google G](https://developers.google.com/identity/branding-guidelines) and the [Microsoft logo](https://learn.microsoft.com/en-us/entra/identity-platform/howto-add-branding-in-apps). Each button opens the corresponding provider’s authorization flow.
+
 ## Commands
 
 ```sh

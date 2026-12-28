@@ -4,7 +4,8 @@
 
 ## Mail
 
-- [Sample inbox](build.md#sample-walkthrough)
+- [Connect a mailbox](build.md#connect-a-mailbox)
+- [Test mail delivery](build.md#test-mail-delivery)
 - [IMAP, POP3 and SMTP settings](mail-servers.md)
 - [Automatic labels and sender cleanup](rules.md)
 - [Reusable snippets](snippets.md)

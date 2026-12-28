@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3059e2c20c8f719d01f6e403863d6c67322e3376/assets/icon.svg" width="80" height="80" alt="Spoke icon">
+  <img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@bd10ed650c171e57d7a33d1655d2bdd57b6c2b21/assets/icon.svg" width="80" height="80" alt="Spoke icon">
 </p>
 
 <h1 align="center">Spoke</h1>
@@ -16,34 +16,34 @@
 
 <p align="center">
   <a href="./docs/gallery.md#inbox"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3059e2c20c8f719d01f6e403863d6c67322e3376/.github/readme/mac-split-dark.png">
-    <img width="100%" src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3059e2c20c8f719d01f6e403863d6c67322e3376/.github/readme/mac-split.png" alt="The Mac inbox with mailboxes on the left, a revised quote open in the middle and Maya’s Work conversations on the right">
+    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@bd10ed650c171e57d7a33d1655d2bdd57b6c2b21/.github/readme/mac-split-dark.png">
+    <img width="100%" src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@bd10ed650c171e57d7a33d1655d2bdd57b6c2b21/.github/readme/mac-split.png" alt="The Mac inbox with mailboxes on the left, a revised quote open in the middle and Maya’s Work conversations on the right">
   </picture></a>
 </p>
 
 Spoke connects directly to your mail server. Search works offline. The mail cache and search index are encrypted on disk. You don’t need a Spoke account or a server of your own.
 
-**Development builds only.** [IMAP, POP3 and SMTP](docs/mail-servers.md) work with an app password. Gmail and Outlook sign-in are pending [OAuth registration](docs/registration.md).
+**Build from source.** Use [IMAP or POP3 with SMTP](docs/mail-servers.md) for providers that accept app passwords. Gmail and Outlook require a [build with provider sign-in](docs/registration.md). Public downloads aren’t available yet.
 
 ## Screenshots
 
 <p align="center">
-  <a href="./.github/readme/windows-quote.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3059e2c20c8f719d01f6e403863d6c67322e3376/.github/readme/windows-quote.png" width="49%" alt="Reading the corrected quote and its attachment details on Windows"></a>
-  <a href="./.github/readme/mac-search.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3059e2c20c8f719d01f6e403863d6c67322e3376/.github/readme/mac-search.png" width="49%" alt="Finding an annual filing renewal across all accounts"></a>
+  <a href="./.github/readme/mac-reply-compact-dark.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@bd10ed650c171e57d7a33d1655d2bdd57b6c2b21/.github/readme/mac-reply-compact-dark.png" width="49%" alt="Replying from Work with the latest price above the editor on Mac"></a>
+  <a href="./.github/readme/windows-matched-price.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@bd10ed650c171e57d7a33d1655d2bdd57b6c2b21/.github/readme/windows-matched-price.png" width="49%" alt="A Windows search for 800 finds the estimate and shows the revised price"></a>
 </p>
 
 <p align="center">
-  <a href="./.github/readme/iphone-earlier-match.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3059e2c20c8f719d01f6e403863d6c67322e3376/.github/readme/iphone-earlier-match.png" width="23%" alt="Finding the first quote and its correction on iPhone"></a>
-  <a href="./.github/readme/iphone-changes.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3059e2c20c8f719d01f6e403863d6c67322e3376/.github/readme/iphone-changes.png" width="23%" alt="Reviewing a local rewrite of the reply on iPhone, with the source linked"></a>
-  <a href="./.github/readme/android-changes.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3059e2c20c8f719d01f6e403863d6c67322e3376/.github/readme/android-changes.png" width="23%" alt="Reviewing a proposed change to a draft on Android"></a>
-  <a href="./.github/readme/android-conversation.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3059e2c20c8f719d01f6e403863d6c67322e3376/.github/readme/android-conversation.png" width="23%" alt="Checking both messages in the quote thread on Android"></a>
+  <a href="./.github/readme/android-inbox.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@bd10ed650c171e57d7a33d1655d2bdd57b6c2b21/.github/readme/android-inbox.png" width="23%" alt="Two accounts in one Android inbox"></a>
+  <a href="./.github/readme/iphone-earlier-match.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@bd10ed650c171e57d7a33d1655d2bdd57b6c2b21/.github/readme/iphone-earlier-match.png" width="23%" alt="An earlier search match and its correction on iPhone"></a>
+  <a href="./.github/readme/android-thread.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@bd10ed650c171e57d7a33d1655d2bdd57b6c2b21/.github/readme/android-thread.png" width="23%" alt="The corrected price and the updated attachment on Android"></a>
+  <a href="./.github/readme/android-composer.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@bd10ed650c171e57d7a33d1655d2bdd57b6c2b21/.github/readme/android-composer.png" width="23%" alt="An Android reply with the original message below the draft"></a>
 </p>
 
 <p align="center"><a href="./docs/gallery.md#commands-and-search">Search</a> · <a href="./docs/gallery.md#saved-drafts">Drafts</a> · <a href="./docs/gallery.md#follow-ups">Follow-ups</a> · <a href="./docs/README.md#writing-tools">Writing tools</a></p>
 
 ## Run Spoke
 
-The sample inbox has two accounts and simulates delivery. No sign-in required.
+Clone the repository, then follow the steps for [macOS](#macos), [Windows](#windows), [iOS](docs/build.md#ios) or [Android](docs/build.md#android).
 
 ```sh
 git clone https://github.com/alvinhhh/spoke.git
@@ -55,10 +55,8 @@ cd spoke
 Requires Apple silicon, [Rust](https://rustup.rs/), Xcode with command line tools and [XcodeGen](https://github.com/yonaskolb/XcodeGen).
 
 ```sh
-scripts/run-macos.sh --sample
+scripts/run-macos.sh
 ```
-
-The sample resets on quit. Omit `--sample` to use a saved mailbox.
 
 ### Windows
 
@@ -68,13 +66,26 @@ Requires an x64 Visual Studio developer shell, Rust MSVC, the Windows SDK, Perl,
 pwsh -NoProfile -File native/windows/run.ps1
 ```
 
-Choose **Try sample inbox**.
+See [account setup](docs/build.md#connect-a-mailbox) for provider sign-in and mail server settings.
 
 ### Keyboard shortcuts
 
-<kbd>J</kbd> / <kbd>K</kbd> Move between threads · <kbd>R</kbd> Reply · <kbd>E</kbd> Archive · <kbd>Z</kbd> Undo
+Press <kbd>Enter</kbd> to open a conversation. Press it again to reply. In the editor, Enter starts a new line.
 
-Use <kbd>⌘ K</kbd> on macOS or <kbd>Ctrl K</kbd> on Windows for the [command palette](docs/gallery.md#commands-and-search).
+| Action | Shortcut |
+|---|---|
+| Next or previous conversation | J / K |
+| Reply in the reader | Enter or R |
+| Reply all, forward | A / F |
+| Done (archive) | E |
+| Open Done | G then E |
+| Move or label | V or L |
+| Undo | Z |
+| [Command palette](docs/gallery.md#commands-and-search) | ⌘ K on Mac · Ctrl K on Windows |
+| Send | ⌘ Return on Mac · Ctrl Enter on Windows |
+| Send & Done | ⌘ Shift Return on Mac · Ctrl Shift Enter on Windows |
+
+**Done** clears a conversation from the inbox and keeps it searchable. Use **Undo** to bring it back. After sending, **Undo** reopens the draft while the message is still queued.
 
 ## Development
 

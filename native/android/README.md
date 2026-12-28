@@ -111,7 +111,7 @@ By hand, check what these tests cannot see: TalkBack order, scrolling, swipes wi
 
 ## IMAP and POP3
 
-**IMAP or POP3** takes an address and asks the engine what this device knows about it. No server is contacted for that. The answer leads to one of three pages:
+Choose **Other email account** or **IMAP or POP3**. Spoke checks the domain on the device before contacting a mail server.
 
 - Google and Microsoft addresses go on to their own sign-in. Services without IMAP or POP3 get an explanation.
 - Servers that are not known are typed in, with a choice between IMAP and POP3.

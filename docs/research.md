@@ -19,6 +19,12 @@ Store descriptions, promotional copy and automatically generated review summarie
 
 In Spoke, the left side switches accounts and folders. Inbox groups sit above the list. The right side reads the selected contact’s history from the receiving mailbox. Press J between the two messages from Maya Patel in the sample. Both the older conversations and the address for a new message change with the selection. The reader can replace the list or share the middle column. Either sidebar can be hidden while reading.
 
+## Reply and Done
+
+[Superhuman’s Instant Reply](https://help.superhuman.com/hc/en-us/articles/46005583725709-Instant-Reply) uses Return in a conversation. [Slashy’s shortcut guide](https://help.slashy.com/switching/gmail-migration) lists R, A and F for message actions and E for Done. Its [command palette](https://help.slashy.com/how-to-guides/command-palette) offers another way to reach those actions. [Gmail’s Undo Send](https://support.google.com/mail/answer/2819488?hl=en) keeps cancellation available after the editor closes.
+
+In Spoke, Return opens a conversation from the list and replies to the sender in the reader. Reply all is a separate choice so a second Return never adds people. The shortcut, reader button and command palette open the same draft. The original stays above a Mac reply, with recipients and sender together. Send returns to mail with an Undo action. Done removes the conversation from Inbox and keeps it searchable.
+
 ## Product comparisons
 
 These are descriptions from the projects. They help identify features and setup costs. They do not measure quality, performance or market share.

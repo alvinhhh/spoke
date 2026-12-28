@@ -2,12 +2,12 @@
 
 [Sign-in help](support.md#sign-in) · [Build guide](build.md#connect-a-mailbox) · [Provider registration](registration.md)
 
-Use Google or Microsoft sign-in for Gmail and Outlook. The development builds still need [owner registrations](registration.md) before those buttons work. A provider that requires a proprietary client or a separate bridge may not support direct access. Spoke does not accept an app password for a known Google, Microsoft, Proton or Tuta address.
+Use Google or Microsoft sign-in for Gmail and Outlook. Those buttons appear in [builds with provider sign-in](registration.md#building-with-client-ids). A provider that requires a proprietary client or a separate bridge may not support direct access. Spoke does not accept an app password for a known Google, Microsoft, Proton or Tuta address.
 
 ## Set up another provider
 
 1. Confirm that your plan allows access from a mail client. Enable IMAP and authenticated SMTP with the provider if needed. Create an app password in the provider’s account settings.
-2. Enter your email address. Spoke looks up the exact domain on this device. A custom domain can use the same service without matching a preset. Enter the server names and usernames from the provider in that case.
+2. Choose **Other email account** or **IMAP or POP3** and enter your email address. Spoke looks up the exact domain on this device. A custom domain can use the same service without matching a preset. Enter the server names and usernames from the provider in that case.
 3. Use **IMAP** to keep changes in sync. Choose **POP3** for inbox downloads. POP3 requires a stable message identifier (UIDL). Spoke leaves messages on the server and keeps changes like archiving local. Drafts for either protocol stay on this device.
 4. Review the incoming and SMTP server names, usernames, ports and encryption choices before entering either app password.
 5. By default, Spoke uses the same app password for incoming mail and SMTP, even if the usernames differ. If SMTP needs its own app password, select **Use a different password for SMTP** and enter the separate SMTP app password. This applies to custom IMAP and POP3 providers.

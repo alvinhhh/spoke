@@ -156,7 +156,8 @@ function Assert-SampleInbox([int] $Seconds) {
     Wait-Until 'no sign-in page in the test program' $StepSeconds { $script:ui.Absent($button, 'Add email account') }
 }
 
-function Send-SpokeKeys([string] $Keys, [switch] $InPalette, [string[]] $OnRow) {
+function Send-SpokeKeys([string] $Keys, [switch] $InPalette, [string[]] $OnRow,
+                        [string[]] $FocusOnly, [string[]] $KeepDraft) {
     if ($InPalette) {
         # WinUI can report focus on the host pane as well as the edit inside it.
         $window = [System.Windows.Automation.AutomationElement]::FromHandle($script:app.MainWindowHandle)
@@ -166,6 +167,8 @@ function Send-SpokeKeys([string] $Keys, [switch] $InPalette, [string[]] $OnRow) 
     }
     Wait-Until "Spoke to receive $Keys" $StepSeconds {
         if ($OnRow -and -not ($script:ui.RowSelected($OnRow) -and $script:ui.FocusedQuote($false, $OnRow))) { return $false }
+        if ($FocusOnly -and -not $script:ui.FocusedQuote($false, $FocusOnly)) { return $false }
+        if ($KeepDraft -and -not $script:ui.DraftRows($KeepDraft, $OnRow, 1)) { return $false }
         try {
             $focus = [System.Windows.Automation.AutomationElement]::FocusedElement
             if (-not $focus -or $focus.Current.ProcessId -ne $script:app.Id) { return $false }
@@ -976,47 +979,95 @@ function Test-SendAndDone([string] $DraftSubject, [string] $DraftBody) {
     Write-Output 'Passed: Ctrl+Shift+Enter queued Send & Done without confirmation. Z restored the edited Work reply and Outbox was empty.'
 }
 
+# A newer Personal reply to Maya puts the Work draft second in Drafts. It returns to the inbox row it started from.
+function Add-PersonalDraft {
+    $marked = [string[]] ($weekend + ('Draft ' + [char]0xB7 + ' ' + $weekend[0]))
+    Send-SpokeKeys 'j' -OnRow $quote
+    Send-SpokeKeys 'r' -OnRow $weekend
+    Wait-Until 'a focused Personal reply below its original' $StepSeconds {
+        $script:ui.AreaHolds('Message being answered', [string[]] @('Want to meet a little earlier for coffee?')) -and
+            $script:ui.Writes('alex@harbor.example', 'maya@paper.example', "Re: $($weekend[0])")
+    }
+    # An untouched reply is not saved. A digit is no mail shortcut, should the focus move.
+    Send-SpokeKeys '9'
+    Wait-Until 'the Personal draft to be saved' $StepSeconds { $script:ui.Shows($text, 'Draft saved') }
+    Wait-Until 'Esc in the Personal draft' $StepSeconds { $script:ui.Escape('Message editor') }
+    Wait-Until 'the Personal conversation marked with its draft' $StepSeconds {
+        $script:ui.Absent($edit, 'Message') -and $script:ui.RowSelected($marked) -and $script:ui.FocusedQuote($false, $marked)
+    }
+}
+
 # Closing a draft opened from Drafts returns to its row, where Enter opens the saved version again.
+# The Work draft starts second and an edit moves it first, so neither the first row nor the old position can stand in for it.
 function Test-SavedDraftReturn([string] $DraftSubject, [string] $DraftBody) {
     $draft = [string[]] ('maya@paper.example', $DraftSubject, 'Mailbox alex@northwind.example')
+    $other = [string[]] ('maya@paper.example', "Re: $($weekend[0])", 'Mailbox alex@harbor.example')
     $edited = $DraftBody + ' Chen'
-    Send-SpokeKeys '^k' -OnRow $quote
+    Add-PersonalDraft
+    Send-SpokeKeys '^k' -OnRow $weekend
     Send-SpokeKeys 'go to drafts' -InPalette
     Wait-Until 'Go to Drafts selected in the palette' $StepSeconds {
         $script:ui.RowSelected([string[]] @('Go to Drafts'))
     }
     Send-SpokeKeys '{ENTER}' -InPalette
-    Wait-Until 'focus on the Work draft in Drafts' $StepSeconds { $script:ui.FocusedQuote($false, $draft) }
-    Send-SpokeKeys '{ENTER}'
+    # Opening Drafts only focuses its first row. J selects the next one.
+    Wait-Until 'focus on the newer Personal draft above the Work draft' $StepSeconds {
+        $script:ui.DraftRows($other, $draft, -1)
+    }
+    Send-SpokeKeys 'j' -FocusOnly $other
+    Send-SpokeKeys '{ENTER}' -OnRow $draft
     Wait-Until 'the Work draft opened from Drafts' $StepSeconds {
         $script:ui.Writes('alex@northwind.example', 'maya@paper.example', $DraftSubject, $DraftBody)
     }
 
+    # Without an edit the order stays. A fallback to the first row would land on the Personal draft.
+    Wait-Until 'Esc in the unchanged draft' $StepSeconds { $script:ui.Escape('Message editor') }
+    Wait-Until 'the Work draft selected and focused in the second row' $StepSeconds {
+        $script:ui.RowSelected($draft) -and $script:ui.FocusedQuote($false, $draft) -and $script:ui.DraftRows($other, $draft, 1)
+    }
+    Send-SpokeKeys '{ENTER}' -OnRow $draft
+    Wait-Until 'the unchanged Work draft to reopen' $StepSeconds {
+        $script:ui.Writes('alex@northwind.example', 'maya@paper.example', $DraftSubject, $DraftBody)
+    }
+
     # Save a new version, so Enter on the returned row cannot pass with the text opened above.
+    # Drafts sort by the second of their last save. Make this one later than the Personal draft.
+    Start-Sleep -Milliseconds 1100
     Wait-Until 'the edited Work draft to be saved' $StepSeconds {
         $script:ui.WriteQuoteDraft($DraftSubject, $edited) -and $script:ui.Shows($text, 'Draft saved')
     }
     Wait-Until 'focus in the edited message' $StepSeconds { $script:ui.FocusReplyField('Message') }
     Wait-Until 'Esc in the edited draft' $StepSeconds { $script:ui.Escape('Message editor') }
-    # Opening Drafts only focuses its first row. The return also selects the saved draft.
+    # The edit moved the draft up. Keeping the old position would land on the Personal draft.
+    Wait-Until 'the edited Work draft selected and focused above the Personal draft' $StepSeconds {
+        $script:ui.RowSelected($draft) -and $script:ui.FocusedQuote($false, $draft) -and $script:ui.DraftRows($draft, $other, 0)
+    }
     Send-SpokeKeys '{ENTER}' -OnRow $draft
     Wait-Until 'Enter on the returned row to reopen the edited Work draft' $StepSeconds {
         $script:ui.Writes('alex@northwind.example', 'maya@paper.example', $DraftSubject, $edited)
     }
 
-    # Later steps expect the original text and the inbox.
+    # Later steps expect the original text, no other draft and the inbox.
     Wait-Until 'the original draft text to be saved again' $StepSeconds {
         $script:ui.WriteQuoteDraft($DraftSubject, $DraftBody) -and $script:ui.Shows($text, 'Draft saved')
     }
     Wait-Until 'Back from the restored draft' $StepSeconds { $script:ui.Press('Back') }
-    Send-SpokeKeys '^k' -OnRow $draft
+    Send-SpokeKeys 'j' -OnRow $draft
+    Send-SpokeKeys '{DELETE}' -OnRow $other -KeepDraft $draft
+    Wait-Until 'only the Work draft left in Drafts' $StepSeconds {
+        $script:ui.Shows($text, 'Draft discarded.') -and $script:ui.DraftRows($draft, $null, -1)
+    }
+    Send-SpokeKeys '^k'
     Send-SpokeKeys 'go to inbox' -InPalette
     Wait-Until 'Go to Inbox selected in the palette' $StepSeconds {
         $script:ui.RowSelected([string[]] @('Go to Inbox'))
     }
     Send-SpokeKeys '{ENTER}' -InPalette
     Assert-SampleInbox $StepSeconds
-    Write-Output 'Passed: closing a saved draft with Esc or Back returns to its row in Drafts, and Enter reopens the edited Work reply.'
+    Wait-Until 'the Personal conversation without a draft again' $StepSeconds {
+        $script:ui.RowAbsent([string[]] ($weekend + ('Draft ' + [char]0xB7)))
+    }
+    Write-Output 'Passed: closing a saved draft with Esc or Back returns to its row below a newer Personal draft and after moving above it, and Enter reopens the edited Work reply.'
 }
 
 function Test-OpenConversationDraft {

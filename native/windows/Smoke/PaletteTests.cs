@@ -59,6 +59,27 @@ internal static class PaletteTests
         That(!PaletteSearch.Matches("Done with reminder", "archive") &&
             !PaletteSearch.Matches("Go to Follow-ups", "archive"), "archive aliases do not complete or navigate to reminders");
         That(!PaletteSearch.Matches("Done", "go to archive"), "navigation does not run the Done action");
+        // The palette omits Done while a newer message is unseen. Enter runs the first match.
+        string? First(string query, bool targeted, params string[] names) =>
+            names.FirstOrDefault(name => PaletteSearch.Matches(name, query, targeted));
+        foreach (var query in new[] { "Done", "done", "don", "archive", "arch", "  ARCHIVE  ", "archive done" })
+        {
+            That(First(query, true, "Reply", "Go to Inbox", "Go to Done") == null,
+                "a blocked Done must not open the folder: " + query);
+            That(First(query, false, "Reply", "Go to Inbox", "Go to Done") == "Go to Done",
+                "without an inbox conversation the folder still opens: " + query);
+        }
+        foreach (var query in new[] { "done", "archive" })
+        {
+            That(First(query, true, "Done with reminder", "Send & Done", "Reply", "Done", "Go to Done") == "Done",
+                "an available Done runs first: " + query);
+            That(First(query, true, "Done with reminder", "Send & Done", "Go to Archive", "Go to Done") == null,
+                "a blocked action cannot change reminders, submit mail or navigate: " + query);
+        }
+        foreach (var query in new[] { "go to done", "Go to archive", "go done", "to done", "go to d", "archived", "" })
+            That(PaletteSearch.Matches("Go to Done", query, hasTarget: true), "deliberate navigation: " + query);
+        That(PaletteSearch.Matches("Done with reminder", "done with reminder", hasTarget: true) &&
+            PaletteSearch.Matches("Go to Archive", "go to archive", hasTarget: true), "explicit reminder or mailbox name");
         That(PaletteSearch.Matches("Move to Inbox", "restore") && PaletteSearch.Matches("Move to Inbox", "return inbox"),
             "restore conversations from Done");
         That(!PaletteSearch.Matches("Go to Archive", "done") &&

@@ -85,6 +85,32 @@ public sealed class SpokeTestWindow
         });
     }
 
+    // Check the whole two-account fixture, including the selection before Delete.
+    public bool DraftRows(string[] first, string[] second, int selected)
+    {
+        return Try(delegate
+        {
+            var found = automation.ElementFromHandle(window).FindAll(Descendants, automation.CreatePropertyCondition(ControlType, ListItem));
+            var rows = new List<IUIAutomationElement>();
+            for (int i = 0; found != null && i < found.GetLength(); i++)
+            {
+                var row = found.GetElement(i);
+                var name = row.GetCurrentPropertyValue(Name) as string;
+                if (name != null && name.Contains("Mailbox ") && Visible(row)) rows.Add(row);
+            }
+            if (rows.Count != (second == null ? 1 : 2)) return false;
+            rows.Sort((a, b) => ((double[])a.GetCurrentPropertyValue(BoundingRectangle))[1]
+                .CompareTo(((double[])b.GetCurrentPropertyValue(BoundingRectangle))[1]));
+            for (int i = 0; i < rows.Count; i++)
+            {
+                var name = rows[i].GetCurrentPropertyValue(Name) as string;
+                if (name == null || !ContainsAll(name, i == 0 ? first : second)) return false;
+                if (selected >= 0 && !Equals(rows[i].GetCurrentPropertyValue(IsSelected), selected == i)) return false;
+            }
+            return true;
+        });
+    }
+
     // Only the disposable runner's sample settings. Never set a password or invoke Connect.
     public bool EnterSetupAddress() { return SetSetupField("Email address", "", "sample@web.de"); }
 

@@ -2,9 +2,13 @@ namespace Spoke;
 
 public static class PaletteSearch
 {
-    public static bool Matches(string name, string query)
+    public static bool Matches(string name, string query, bool hasTarget = false)
     {
         query = query.Trim();
+        // Enter must never complete a reminder, send mail or change folders when the user meant to file.
+        if (hasTarget && (query.Equals("done", StringComparison.OrdinalIgnoreCase) ||
+            query.Equals("archive", StringComparison.OrdinalIgnoreCase))) return name == "Done";
+        if (hasTarget && name == "Go to Done" && NamesDoneAction(query)) return false;
         if (name == "Clear selection" && ("deselect all".StartsWith(query, StringComparison.OrdinalIgnoreCase) ||
             query.Equals("select none", StringComparison.OrdinalIgnoreCase))) return true;
         var aliases = name switch
@@ -12,7 +16,7 @@ public static class PaletteSearch
             _ when name.StartsWith("Select first ", StringComparison.Ordinal) ||
                 name.StartsWith("Select all loaded ", StringComparison.Ordinal) => "all",
             "Done" => "archive",
-            "Go to Done" => "archive",
+            "Go to Done" => "archived",
             "Move to Inbox" => "restore return",
             "Show unread mail" => "inbox filter messages",
             "Show full inbox" => "go to inbox clear unread filter",
@@ -31,4 +35,10 @@ public static class PaletteSearch
             name.Contains(term, StringComparison.CurrentCultureIgnoreCase) ||
             aliases.Contains(term, StringComparison.CurrentCultureIgnoreCase));
     }
+
+    // Partly typed words count too. Any other word, such as "go" or "to", asks for the folder.
+    private static bool NamesDoneAction(string query) =>
+        query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries) is { Length: > 0 } terms &&
+        terms.All(term => "done".StartsWith(term, StringComparison.OrdinalIgnoreCase) ||
+            "archive".StartsWith(term, StringComparison.OrdinalIgnoreCase));
 }

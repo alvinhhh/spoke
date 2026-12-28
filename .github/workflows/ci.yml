@@ -38,9 +38,9 @@ jobs:
       - run: python3 -B -m unittest discover -s scripts -p 'test_*.py'
       - run: python3 -B native/apple/MailTests/test_benchmark_report.py
 
-  apple:
+  macos:
     runs-on: macos-26
-    timeout-minutes: 90
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v6
         with:
@@ -50,12 +50,34 @@ jobs:
         with:
           dotnet-version: '11.0.x'
       - run: scripts/test-local-signin.sh
-      - run: rustup update stable && rustup default stable && rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - run: rustup update stable && rustup default stable
       - run: scripts/test-apple-launch.sh
       - run: scripts/build-rust.sh macos && scripts/test-swift.sh release
-      - run: scripts/build-apple.sh macos Release && scripts/build-apple.sh test Debug
+      - run: scripts/build-apple.sh macos Release
+      - name: Run Mac mail tests
+        timeout-minutes: 20
+        run: scripts/build-apple.sh test Debug
+      - name: Show failed Apple test assertions
+        if: failure()
+        run: |
+          for result in target/apple-mac-tests-Debug/Logs/Test/*.xcresult; do
+            [ -d "$result" ] || continue
+            xcrun xcresulttool get test-results summary --path "$result" |
+              jq -r '.testFailures[] | [.targetName, .testIdentifierString, .failureText] | join(" ")'
+          done
+
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: brew install xcodegen
+      - run: rustup update stable && rustup default stable && rustup target add aarch64-apple-ios aarch64-apple-ios-sim
       - run: scripts/build-rust.sh simulator && scripts/build-apple.sh simulator Release
       - name: Run the hosted iPhone mail tests
+        timeout-minutes: 20
         run: |
           # Use the installed devices instead of parsing Xcode's localized destination list.
           id=$(xcrun simctl list devices available --json | jq -er '
@@ -71,7 +93,7 @@ jobs:
       - name: Show failed Apple test assertions
         if: failure()
         run: |
-          for result in target/apple-*-tests-Debug/Logs/Test/*.xcresult; do
+          for result in target/apple-mobile-tests-Debug/Logs/Test/*.xcresult; do
             [ -d "$result" ] || continue
             xcrun xcresulttool get test-results summary --path "$result" |
               jq -r '.testFailures[] | [.targetName, .testIdentifierString, .failureText] | join(" ")'

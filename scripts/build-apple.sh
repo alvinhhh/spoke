@@ -90,6 +90,10 @@ if [ "$platform" = test-simulator ]; then
   args+=("SWIFT_ACTIVE_COMPILATION_CONDITIONS=\$(inherited) SPOKE_TEST_HOST")
 fi
 if [ -n "$test_target" ]; then
+  if [ "${GITHUB_ACTIONS:-}" = true ]; then
+    # Identify a stalled test before CI has to stop the entire job.
+    args+=(-test-timeouts-enabled YES -default-test-execution-time-allowance 120 -maximum-test-execution-time-allowance 300)
+  fi
   for selector in "${@:3}"; do
     args+=("-only-testing:$test_target/$selector")
   done

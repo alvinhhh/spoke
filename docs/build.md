@@ -76,7 +76,7 @@ For focused Mac tests, see the [UI edit and test loop](#ui-edit-and-test-loop).
 
 For iPhone tests, first run `scripts/build-rust.sh simulator`. Choose an installed iPhone in Xcode’s Devices and Simulators window and copy its identifier. Run `SPOKE_SIMULATOR_ID=<identifier> scripts/build-apple.sh test-simulator Debug` with that identifier. These tests use a separate host app, temporary mailboxes and synthetic credentials. They exercise native commands and database recovery without signing in.
 
-The [CI jobs](../.github/workflows/ci.yml) check the Rust workspace and build the four native clients without real accounts. The [performance guide](benchmark.md) covers engine timing and separate native frame measurements on 50,000 messages.
+The [CI jobs](../.github/workflows/ci.yml) check the Rust workspace and build the four native clients without real accounts. Mac and iPhone run in parallel. Each job reports its own build and test results. The [performance guide](benchmark.md) covers engine timing and separate native frame measurements on 50,000 messages.
 
 ## Project layout
 

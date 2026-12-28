@@ -408,6 +408,13 @@ impl Connection {
                 }
                 "OK done".into()
             }
+            "CREATE" if rest == r#""Archive""# => {
+                if server.find("Archive").is_some() {
+                    return "NO [ALREADYEXISTS] present".into();
+                }
+                server.folders.push(Folder::new("Archive", "", 30));
+                "OK created".into()
+            }
             "STATUS" => {
                 let name = rest.split('"').nth(1).unwrap();
                 let Some(folder) = server.find(name) else {

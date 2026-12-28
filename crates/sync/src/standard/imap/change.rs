@@ -39,9 +39,9 @@ pub(super) fn apply<S: Read + Write>(
         Mutation::Star { value } => flag(session, place, "\\Flagged", *value, expected),
         Mutation::Read { value } => flag(session, place, "\\Seen", *value, expected),
         Mutation::Label { label, value } => flag(session, place, label, *value, expected),
-        Mutation::Archive => relocate(session, place, "archive", expected),
-        Mutation::Trash => relocate(session, place, "trash", expected),
-        Mutation::Move { folder } => relocate(session, place, folder, expected),
+        Mutation::Archive => relocate(session, place, "archive", expected, true),
+        Mutation::Trash => relocate(session, place, "trash", expected, false),
+        Mutation::Move { folder } => relocate(session, place, folder, expected, false),
     }
 }
 
@@ -201,9 +201,35 @@ fn relocate<S: Read + Write>(
     place: &Place,
     folder: &str,
     expected: Option<&str>,
+    archive: bool,
 ) -> Result<Option<String>> {
-    let listed = session.list().map_err(destination_error)?;
-    let target = find(folders::arrange(listed), folder).ok_or(Error::Unsupported)?;
+    let (listed, complete) = session.list_with_coverage().map_err(destination_error)?;
+    let can_create = archive
+        && place.name == folders::INBOX
+        && session.can_move()
+        && expected.is_some_and(|id| !id.trim().is_empty())
+        && complete
+        && folders::can_add_archive(&listed);
+    let target = match find(folders::arrange(listed), folder) {
+        Some(target) if !target.role && matches!(folder, "archive" | "trash") => {
+            return Err(Error::Unsupported);
+        }
+        Some(target) => target,
+        None if can_create => {
+            // Only Done can create this one conventional folder. Verify the
+            // queued message before CREATE and again just before UID MOVE.
+            if !open(session, place, true)?.writable {
+                return Err(Error::Forbidden);
+            }
+            source(session, place.uid, expected, false)?;
+            session.create_archive().map_err(destination_error)?;
+            let (listed, complete) = session.list_with_coverage().map_err(destination_error)?;
+            find(folders::arrange(listed), folder)
+                .filter(|item| complete && item.role && item.name == "Archive")
+                .ok_or(Error::Unsupported)?
+        }
+        None => return Err(Error::Unsupported),
+    };
     if target.name == place.name {
         open(session, place, true)?;
         source(session, place.uid, expected, false)?;

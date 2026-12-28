@@ -13,6 +13,8 @@ Use Google or Microsoft sign-in for Gmail and Outlook. Those buttons appear in [
 5. By default, Spoke uses the same app password for incoming mail and SMTP, even if the usernames differ. If the provider issues two passwords, enable the separate SMTP password option and enter each one in its own field.
 6. Editing the destinations clears both password fields. **Connect** checks incoming access and signs in to SMTP without sending a message.
 
+**Done** moves IMAP mail to the server’s archive. If a new mailbox has no archive, Spoke can create **Archive** when you mark inbox mail Done. This requires a server that supports MOVE and a folder list that identifies the inbox unambiguously. Spoke never creates a trash folder.
+
 Spoke stores the shared password or both separate passwords in a single protected native credential record for each mailbox. Passwords are not stored in the mail database.
 
 ### Encryption

@@ -68,8 +68,20 @@ pub(super) fn canonical(name: &str) -> String {
 /// Reads a LIST response after its first word. A name that cannot be repeated in a
 /// command is left out.
 pub(super) fn listed(values: &[Value], unicode: bool) -> Option<Listed> {
-    let [flags, delimiter, name, ..] = values else {
+    let [Value::List(flags), delimiter, name, ..] = values else {
         return None;
+    };
+    let delimiter = match delimiter {
+        Value::Text(d) => {
+            let mut chars = std::str::from_utf8(d).ok()?.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() || ch.is_control() {
+                return None;
+            }
+            Some(ch)
+        }
+        nil if nil.is("NIL") => None,
+        _ => return None,
     };
     let name = canonical(name.text()?);
     if name.is_empty() || name.len() > MAX_NAME || name.contains(['\r', '\n', '\0']) {
@@ -79,14 +91,10 @@ pub(super) fn listed(values: &[Value], unicode: bool) -> Option<Listed> {
     Some(Listed {
         title: title.unwrap_or_else(|| name.clone()),
         flags: flags
-            .list()
             .iter()
-            .filter_map(|f| f.text().map(str::to_owned))
-            .collect(),
-        delimiter: match delimiter {
-            Value::Text(d) => std::str::from_utf8(d).ok()?.chars().next(),
-            _ => None,
-        },
+            .map(|f| f.text().map(str::to_owned))
+            .collect::<Option<_>>()?,
+        delimiter,
         name,
     })
 }
@@ -94,6 +102,15 @@ pub(super) fn listed(values: &[Value], unicode: bool) -> Option<Listed> {
 impl Listed {
     fn has(&self, flag: &str) -> bool {
         self.flags.iter().any(|f| f.eq_ignore_ascii_case(flag))
+    }
+
+    // A mailbox called Archive can actually be a second Trash folder.
+    // Never infer a disposition from its name over a conflicting server flag.
+    fn has_other_role(&self, role: &str) -> bool {
+        ROLES
+            .iter()
+            .skip(1)
+            .any(|(_, flag, _)| *flag != role && self.has(flag))
     }
 
     /// The name of a folder at the top or directly below the inbox. Folders deeper
@@ -111,6 +128,36 @@ impl Listed {
     }
 }
 
+/// A missing role is not enough. A hidden or unselectable archive still
+/// owns its name, and an All Mail view may implement archiving with labels.
+pub(super) fn can_add_archive(list: &[Listed]) -> bool {
+    let mut inbox = false;
+    for item in list {
+        if item.has("\\Archive") || item.has("\\All") {
+            return false;
+        }
+        if item.name == INBOX {
+            if inbox || item.has("\\Noselect") || item.has("\\NonExistent") {
+                return false;
+            }
+            inbox = true;
+            continue;
+        }
+        let top = item
+            .delimiter
+            .and_then(|d| item.title.split_once(d))
+            .map_or(item.title.as_str(), |(parent, _)| parent);
+        // Do not guess a namespace on servers that keep folders under INBOX.
+        if [INBOX, "Archive", "Archives"]
+            .iter()
+            .any(|name| top.eq_ignore_ascii_case(name))
+        {
+            return false;
+        }
+    }
+    inbox
+}
+
 /// Gives each folder its role and puts the most useful ones first. The inbox is
 /// always there, because some servers do not list it.
 pub(super) fn arrange(listed: Vec<Listed>) -> Vec<Mailbox> {
@@ -125,13 +172,18 @@ pub(super) fn arrange(listed: Vec<Listed>) -> Vec<Mailbox> {
     // A flag wins over a name, so it is looked at first for every role.
     let mut found: Vec<Option<Listed>> = ROLES.iter().map(|_| None).collect();
     for (role, (_, flag, _)) in ROLES.iter().enumerate().skip(1) {
-        let at = left.iter().position(|item| item.has(flag));
+        let at = left
+            .iter()
+            .position(|item| item.has(flag) && !item.has_other_role(flag));
         found[role] = at.map(|at| left.remove(at));
     }
     for (role, (_, _, names)) in ROLES.iter().enumerate().skip(1) {
         if found[role].is_none() {
             let at = names.iter().find_map(|name| {
-                let same = |i: &Listed| i.top().is_some_and(|top| top.eq_ignore_ascii_case(name));
+                let same = |i: &Listed| {
+                    i.top().is_some_and(|top| top.eq_ignore_ascii_case(name))
+                        && !i.has_other_role("")
+                };
                 left.iter().position(same)
             });
             found[role] = at.map(|at| left.remove(at));

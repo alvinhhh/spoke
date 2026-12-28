@@ -465,6 +465,27 @@ fn one_refused_recipient_stops_the_message_for_all() {
 }
 
 #[test]
+fn an_extra_reply_cannot_answer_the_next_envelope_command_or_data() {
+    for index in 1..=6 {
+        for extra in [OK, "550 unknown\r\n"] {
+            let mut script = [HELLO, SIGNED_IN, OK, OK, OK, OK, OK, GO, OK];
+            let first = script[index];
+            let replies = format!("{first}{extra}");
+            script[index] = &replies;
+            for limit in [None, Some(1), Some(first.len())] {
+                let mut server = Server::new(&script);
+                server.read_limit = limit;
+                assert_eq!(send(&mut server, &draft()), Err(Error::Protocol));
+                assert_eq!(server.commands.len(), index + 1);
+                // After a premature DATA, even QUIT could become message text.
+                assert!(!server.in_message);
+                assert!(server.messages.is_empty() && server.partial.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn a_refused_sender_or_message_sends_nothing() {
     let mut sender = Server::new(&[HELLO, SIGNED_IN, "553 5.7.1 not yours\r\n"]);
     assert_eq!(send(&mut sender, &draft()), Err(Error::Forbidden));

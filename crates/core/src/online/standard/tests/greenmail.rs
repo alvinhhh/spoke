@@ -392,7 +392,23 @@ fn reply_through_outbox_after_restart() {
     assert_eq!(scheduled.as_array().unwrap().len(), 1);
     assert_eq!(scheduled[0]["recipient"], sender);
     assert_eq!(scheduled[0]["due"], restored["remindAt"]);
+    // Mark the IMAP conversation Done before the answer arrives. Its follow-up
+    // must survive the move and a restart, then clear on the incoming reply.
+    let app = open();
+    let conversation = json!({"accountId":id,"threadId":original["threadId"]});
+    let done = dispatch(
+        &app,
+        json!({"op":"mutate","keys":[conversation],"action":{"kind":"archive"}}),
+    )
+    .unwrap();
+    assert_eq!(done["changed"], 1);
+    responder.sync(&app, &id, SyncMode::Foreground);
+    let inbox = json!({"op":"list","accountId":id});
+    assert_eq!(dispatch(&app, inbox.clone()).unwrap()["rows"], json!([]));
+    drop(app);
+
     let mut internet_id = None;
+    let mut pop_reader = None;
     for (provider, incoming) in [(Provider::Imap, imap), (Provider::Pop3, pop)] {
         let login = Login {
             email: sender,
@@ -430,6 +446,7 @@ fn reply_through_outbox_after_restart() {
         triage(&login, cache.path(), app, &id, &message);
         if provider == Provider::Pop3 {
             send_and_done(&login, cache.path(), &id, &message);
+            pop_reader = Some((login, cache, id, message["threadId"].clone()));
         }
     }
 
@@ -437,11 +454,23 @@ fn reply_through_outbox_after_restart() {
     assert_eq!(dispatch(&app, reminders.clone()).unwrap(), scheduled);
     responder.sync(&app, &id, SyncMode::ReceiveOnly);
     assert_eq!(dispatch(&app, reminders).unwrap(), json!([]));
+    responder.sync(&app, &id, SyncMode::Foreground);
+    let rows = dispatch(&app, inbox).unwrap();
+    assert_eq!(rows["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(rows["rows"][0]["threadId"], original["threadId"]);
+    assert_eq!(rows["rows"][0]["unread"], true);
     let thread = dispatch(
         &app,
         json!({"op":"thread","accountId":id,"threadId":original["threadId"]}),
     )
     .unwrap();
+    let messages = thread.as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    let first = messages
+        .iter()
+        .find(|m| m["internetId"] == original["internetId"])
+        .unwrap();
+    assert_eq!(first["folder"], "archive");
     let parent = internet_id.unwrap();
     let mut answers = thread
         .as_array()
@@ -461,6 +490,8 @@ fn reply_through_outbox_after_restart() {
     assert_eq!(answer["bcc"], json!([]));
     assert_eq!(answer["body"].as_str().unwrap().trim_end(), ANSWER);
     verify_attachment(&app, &id, answer);
+    assert_eq!(answer["folder"], "inbox");
+    assert_eq!(answer["unread"], true);
 
     let mut draft = dispatch(
         &app,
@@ -476,9 +507,36 @@ fn reply_through_outbox_after_restart() {
     draft["to"] = json!(forward);
     draft["revision"] = json!(1);
     let ticket = dispatch(&app, json!({"op":"queue","draft":draft,"sender":recipient})).unwrap();
+    // Deliver a separate answer to the POP3 sender. Only the forward gets the file.
+    let mut reply = dispatch(
+        &app,
+        json!({"op":"compose","accountId":id,"threadId":original["threadId"],"mode":"reply"}),
+    )
+    .unwrap();
+    assert_eq!(reply["to"], sender);
+    assert_eq!(reply["cc"], "");
+    assert_eq!(reply["bcc"], "");
+    reply["body"] = json!("The corrected proof is approved.");
+    reply["revision"] = json!(1);
+    let confirmed = dispatch(
+        &app,
+        json!({"op":"queueAndDone","draft":reply,"sender":recipient}),
+    )
+    .unwrap();
     drop(app);
     wait_for_delivery(&ticket);
+    wait_for_delivery(&confirmed);
+    // Each wake submits one due message. A restart between wakes must
+    // preserve the other ticket without submitting the first one twice.
     responder.sync(&open(), &id, SyncMode::Background);
+    let pending = dispatch(&open(), json!({"op":"outbox"})).unwrap();
+    assert!(pending == json!([ticket]) || pending == json!([confirmed]));
+    responder.sync(&open(), &id, SyncMode::Background);
+    responder.sync(&open(), &id, SyncMode::Foreground);
+    assert_eq!(
+        dispatch(&open(), json!({"op":"list","accountId":id})).unwrap()["rows"],
+        json!([])
+    );
     assert_eq!(
         dispatch(&open(), json!({"op":"outbox"})).unwrap(),
         json!([])
@@ -506,6 +564,38 @@ fn reply_through_outbox_after_restart() {
         assert_ne!(delivered["internetId"], answer["internetId"]);
         verify_attachment(&receiver, &receiver_id, &delivered);
     }
+
+    // The POP3 server still has the first message. Reopening the inbox must
+    // add only the new reply and keep the older local filing decision.
+    let (login, cache, id, old_thread) = pop_reader.unwrap();
+    let open_pop = || Engine::open_connected(cache.path(), &[53; 32]).unwrap();
+    login.sync(&open_pop(), &id, SyncMode::ReceiveOnly);
+    let app = open_pop();
+    login.sync(&app, &id, SyncMode::Foreground);
+    let page = dispatch(&app, json!({"op":"list","accountId":id})).unwrap();
+    assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(page["rows"][0]["threadId"], old_thread);
+    assert_eq!(page["rows"][0]["unread"], true);
+    let thread = dispatch(
+        &app,
+        json!({"op":"thread","accountId":id,"threadId":old_thread}),
+    )
+    .unwrap();
+    let messages = thread.as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    let first = messages.iter().find(|m| m["internetId"] == parent).unwrap();
+    assert_eq!(first["folder"], "archive");
+    let arrived = messages
+        .iter()
+        .find(|m| m["inReplyTo"] == answer["internetId"])
+        .unwrap();
+    assert_eq!(arrived["folder"], "inbox");
+    assert_eq!(arrived["unread"], true);
+    assert_eq!(arrived["to"], json!([sender]));
+    assert_eq!(arrived["cc"], json!([]));
+    assert_eq!(arrived["attachments"], json!([]));
+    assert!(arrived.get("attachmentInfo").is_none());
+    assert_eq!(arrived["body"].as_str().unwrap().trim_end(), reply["body"]);
 }
 
 fn verify_attachment(app: &Engine, id: &str, answer: &Value) {

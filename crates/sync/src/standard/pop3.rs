@@ -167,6 +167,12 @@ fn load<S: Read + Write>(
     let started = Instant::now();
     let limits = session.limits;
     let sizes = session.sizes()?;
+    // A missing LIST row would disable the short RETR check. Validate the
+    // queue before downloading so a later gap cannot discard earlier successes.
+    // Already downloaded messages and folded copies need no size.
+    if queue.iter().any(|entry| !sizes.contains_key(&entry.number)) {
+        return Err(Error::Protocol);
+    }
     let (mut tried, mut bytes, mut moved, mut failure) = (0, 0, false, None);
     // A refusal that won't fit in the cursor would head every refresh. On a
     // stalled page, look past it for a message we can save. Bound the search
@@ -178,7 +184,7 @@ fn load<S: Read + Write>(
         if tried >= limit && (failure.is_none() || !page.messages.is_empty()) {
             break;
         }
-        let size = sizes.get(&entry.number).copied().unwrap_or_default();
+        let size = sizes[&entry.number];
         let full = size <= limits.message && bytes + size > limits.page;
         let slow = started.elapsed() >= limits.pause;
         if !page.messages.is_empty() && (session.over || full || slow) {

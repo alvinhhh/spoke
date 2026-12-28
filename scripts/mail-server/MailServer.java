@@ -36,9 +36,12 @@ class MailServer {
             Files.writeString(Path.of("ports.tmp"), ports);
             Files.move(Path.of("ports.tmp"), Path.of("ports"));
             System.in.read(); // EOF also stops the server if the runner exits unexpectedly.
+            // Only the sender had an Archive folder on first login.
+            var filed = folders.getFolder(recipient, "Archive");
             // Count messages independently of the client's Message-ID deduplication.
-            if (folders.getInbox(sender).getMessageCount() != 1
-                    || folders.getInbox(recipient).getMessageCount() != 2
+            if (folders.getInbox(sender).getMessageCount() != 2
+                    || folders.getInbox(recipient).getMessageCount() != 0
+                    || filed == null || filed.getMessageCount() != 2
                     || archive.getMessageCount() != 0
                     || folders.getInbox(copy).getMessageCount() != 2
                     || folders.getInbox(blind).getMessageCount() != 1

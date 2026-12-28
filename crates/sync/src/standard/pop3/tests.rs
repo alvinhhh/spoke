@@ -650,6 +650,51 @@ fn an_incomplete_uidl_cannot_advance_the_cursor() {
 }
 
 #[test]
+fn a_partial_list_cannot_checkpoint_a_short_download() {
+    let mut server = Maildrop::new("abc");
+    server.refused.push("b".into());
+    let (first, _) = server.page(None, 2);
+    assert_eq!(subjects(&first), "c");
+    let resume = first.next.as_deref().unwrap();
+
+    // After renumbering, b is a retry and a is new. Either RETR could
+    // return a valid MIME prefix without its final line.
+    server.mail = Maildrop::new("cab").mail;
+    server.refused.clear();
+    let full = mail("a") + "Final line.\r\n";
+    let size = full.len();
+    for rows in [
+        String::new(),
+        format!("1 10\r\n3 {size}\r\n"),
+        format!("1 10\r\n2 {size}\r\n"),
+    ] {
+        let answer = |command: &str| match command {
+            "LIST" => format!("+OK\r\n{rows}.\r\n").into_bytes(),
+            _ => server.answer(command).into_bytes(),
+        };
+        let mut wire = Wire::new("+OK\r\n", 1, answer);
+        let result = page(&mut wire, USER, SECRET, "acct", Some(resume), 9);
+        assert_eq!(result, Err(Error::Protocol), "{rows:?}");
+        assert_eq!(wire.commands.last().unwrap(), "LIST");
+    }
+
+    // The size of c is unnecessary because it was already downloaded.
+    server.contents.insert("a", full);
+    server.contents.insert("b", mail("b") + "Final line.\r\n");
+    let answer = |command: &str| match command {
+        "LIST" => format!("+OK\r\n3 {size}\r\n2 {size}\r\n.\r\n").into_bytes(),
+        _ => server.answer(command).into_bytes(),
+    };
+    let wire = Wire::new("+OK\r\n", 1, answer);
+    let (rest, coverage) = page(wire, USER, SECRET, "acct", Some(resume), 9).unwrap();
+    assert_eq!(subjects(&rest), "ab");
+    assert!(rest.messages.iter().all(|m| m.body.contains("Final line.")));
+    assert!(rest.cursor.is_some() && coverage.is_complete());
+    let (idle, _) = server.page(rest.cursor.as_deref(), 9);
+    assert!(idle.messages.is_empty());
+}
+
+#[test]
 fn listings_may_have_any_order_and_repeat_a_unique_id() {
     let id = "~".repeat(70);
     let uidl = format!("+OK\r\n2 {id}\r\n1 {id}\r\n.\r\n");

@@ -231,7 +231,7 @@ fn a_move_to_the_same_folder_changes_nothing() {
 }
 
 #[test]
-fn a_folder_that_does_not_exist_is_not_created() {
+fn an_unguarded_change_never_creates_a_missing_folder() {
     let server = with_mail(MODERN);
     server.borrow_mut().folders.retain(|f| f.name == "INBOX");
     let (before, two) = (state(&server), id("INBOX", 11, 2));
@@ -254,6 +254,174 @@ fn a_folder_that_does_not_exist_is_not_created() {
         Err(Error::Unsupported)
     );
     assert_eq!(sent(&server, "UID MOVE"), 0);
+}
+
+fn without_archive(caps: &str) -> Shared {
+    let server = with_mail(caps);
+    server.borrow_mut().folders.retain(|f| f.name != "Archive");
+    server
+}
+
+fn archive_checked(io: Connection) -> Result<Option<String>> {
+    mutate_checked(
+        io,
+        "ada",
+        "pw",
+        &id("INBOX", 11, 2),
+        &Mutation::Archive,
+        Some(TWO),
+    )
+}
+
+#[test]
+fn done_on_a_new_mailbox_creates_archive_once_and_checks_the_source_again() {
+    let server = without_archive(MODERN);
+    let moved = archive_checked(Connection::new(&server)).unwrap().unwrap();
+    assert_eq!(moved, id("Archive", 30, 1));
+    assert_eq!(sent(&server, "CREATE"), 1);
+    assert_eq!(sent(&server, r#"CREATE "Archive""#), 1);
+    assert_eq!(sent(&server, "LIST"), 2);
+    assert_eq!(sent(&server, "UID MOVE"), 1);
+    let log = &server.borrow().log;
+    let created = log.iter().position(|c| c.starts_with("CREATE")).unwrap();
+    let moved = log.iter().position(|c| c.starts_with("UID MOVE")).unwrap();
+    for before in [&log[..created], &log[created + 1..moved]] {
+        assert!(
+            before
+                .iter()
+                .any(|c| c.starts_with("UID FETCH 2 ") && c.contains("MESSAGE-ID"))
+        );
+    }
+}
+
+#[test]
+fn done_does_not_guess_the_destination_or_create_for_a_stale_message() {
+    let server = without_archive(MODERN);
+    assert_eq!(
+        guarded(&server, &Mutation::Archive, "old@example.test"),
+        Err(Error::Conflict)
+    );
+    server.borrow_mut().folders.retain(|f| f.name != "Trash");
+    for op in [to("archive"), to("Invoices"), Mutation::Trash] {
+        assert_eq!(guarded(&server, &op, TWO), Err(Error::Unsupported));
+    }
+    assert_eq!(
+        guarded(&without_archive(BASIC), &Mutation::Archive, TWO),
+        Err(Error::Unsupported)
+    );
+    for (name, flags) in [
+        ("Filed", r"\Archive \Noselect"),
+        ("Everything", r"\All"),
+        ("Archives", r"\Noselect"),
+        ("Archive/2024", ""),
+        ("INBOX/Archive", r"\Noselect"),
+        ("Archive", r"\Trash"),
+        ("archive", r"\Trash"),
+        ("Filed", r"\Archive \Trash"),
+    ] {
+        let server = without_archive(MODERN);
+        server
+            .borrow_mut()
+            .folders
+            .push(Folder::new(name, flags, 90));
+        assert_eq!(
+            guarded(&server, &Mutation::Archive, TWO),
+            Err(Error::Unsupported),
+            "{name}"
+        );
+        assert_eq!(sent(&server, "UID MOVE"), 0);
+    }
+}
+
+#[test]
+fn incomplete_lists_never_justify_creation() {
+    for reply in [
+        "* LIST () \"/\" INBOX\r\n* LIST broken \"/\" Filed\r\n{tag} OK",
+        "* LIST () \"/\" INBOX\r\n* LIST (()) \"/\" Filed\r\n{tag} OK",
+        "* LIST () \"/\" INBOX\r\n* LIST () \"//\" Filed\r\n{tag} OK",
+        "* LIST () \"/\" INBOX\r\n* LIST () bad Filed\r\n{tag} OK",
+        "* LIST () \"/\" INBOX\r\n* LIST () \"/\"\r\n{tag} OK",
+        "{tag} BAD unsupported extension",
+        "{tag} OK",
+    ] {
+        let server = without_archive(MODERN);
+        let mut io = Connection::new(&server);
+        io.replace_reply = Some(("LIST", reply));
+        assert_eq!(archive_checked(io), Err(Error::Unsupported), "{reply}");
+        assert_eq!(sent(&server, "CREATE"), 0);
+        assert_eq!(sent(&server, "UID MOVE"), 0);
+    }
+}
+
+#[test]
+fn concurrent_archive_creation_needs_a_confirmed_role_and_unchanged_source() {
+    // AUTHENTICATE, CAPABILITY, LIST, SELECT, UID FETCH, CREATE, LIST.
+    let server = without_archive(MODERN);
+    server.borrow_mut().meanwhile = Some((
+        5,
+        Box::new(|s| {
+            s.folders.push(Folder::new("Archive", r"\Archive", 91));
+        }),
+    ));
+    assert_eq!(
+        archive_checked(Connection::new(&server)),
+        Ok(Some(id("Archive", 91, 1)))
+    );
+    assert_eq!(sent(&server, "CREATE"), 1);
+    assert_eq!(sent(&server, "UID MOVE"), 1);
+
+    for change in 0..4 {
+        let server = without_archive(MODERN);
+        server.borrow_mut().meanwhile = Some((
+            6,
+            Box::new(move |s| match change {
+                0 => s.folder("Archive").listed = false,
+                1 => s.folder("Archive").flags = r"\Trash".into(),
+                2 => s.expunge("INBOX", 2),
+                _ => s.folder("INBOX").validity += 1,
+            }),
+        ));
+        let expected = if change < 2 {
+            Error::Unsupported
+        } else {
+            Error::NotFound
+        };
+        assert_eq!(archive_checked(Connection::new(&server)), Err(expected));
+        assert!(server.borrow().meanwhile.is_none());
+        assert_eq!(sent(&server, "CREATE"), 1);
+        assert_eq!(sent(&server, "UID MOVE"), 0);
+    }
+}
+
+#[test]
+fn interrupted_archive_creation_never_submits_a_move_blindly() {
+    let server = without_archive(MODERN);
+    let mut io = Connection::new(&server);
+    io.cut_after = Some("CREATE");
+    assert!(archive_checked(io).is_err());
+    assert_eq!(sent(&server, "UID MOVE"), 0);
+    assert_eq!(sent(&server, "CREATE"), 1);
+    assert_eq!(
+        archive_checked(Connection::new(&server)),
+        Ok(Some(id("Archive", 30, 1)))
+    );
+    assert_eq!(sent(&server, "CREATE"), 1);
+    assert_eq!(sent(&server, "UID MOVE"), 1);
+}
+
+#[test]
+fn archive_creation_rejection_does_not_mean_the_message_disappeared() {
+    for (reply, expected) in [
+        ("{tag} NO [NONEXISTENT] missing", Error::Unsupported),
+        ("{tag} NO [NOPERM] denied", Error::Forbidden),
+        ("{tag} NO [UNAVAILABLE] later", Error::Server),
+    ] {
+        let server = without_archive(MODERN);
+        let mut io = Connection::new(&server);
+        io.replace_reply = Some(("CREATE", reply));
+        assert_eq!(archive_checked(io), Err(expected));
+        assert_eq!(sent(&server, "UID MOVE"), 0);
+    }
 }
 
 #[test]

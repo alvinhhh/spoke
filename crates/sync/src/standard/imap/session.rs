@@ -354,6 +354,11 @@ impl<S: Read + Write> Session<S> {
     }
 
     pub fn list(&mut self) -> Result<Vec<Listed>> {
+        self.list_with_coverage().map(|(folders, _)| folders)
+    }
+
+    /// Sync can use partial results. Creating a missing folder requires a complete list.
+    pub fn list_with_coverage(&mut self) -> Result<(Vec<Listed>, bool)> {
         let caps = self.capabilities()?;
         let plain = r#"LIST "" "*""#;
         let extended = r#"LIST "" "*" RETURN (SPECIAL-USE)"#;
@@ -363,20 +368,39 @@ impl<S: Read + Write> Session<S> {
                 continue;
             }
             found.clear();
+            let mut complete = !caps.special_use || command == extended;
             let status = self.run(&[Text(command)], |response| {
                 if let Response::Data(v) = response
                     && v[0].is("LIST")
                 {
-                    found.extend(folders::listed(&v[1..], caps.unicode));
+                    if let Some(item) = folders::listed(&v[1..], caps.unicode) {
+                        found.push(item);
+                    } else {
+                        complete = false;
+                    }
                 }
                 Ok(())
             })?;
             if status.kind == Kind::Ok || command == plain {
                 accept(status, Error::Server)?;
-                break;
+                return Ok((found, complete));
             }
         }
-        Ok(found)
+        Err(Error::Protocol)
+    }
+
+    pub fn create_archive(&mut self) -> Result<()> {
+        let status = self.run(&[Text(r#"CREATE "Archive""#)], |_| Ok(()))?;
+        // Another client may have created it since LIST. The caller lists again.
+        if status.kind == Kind::No
+            && status
+                .code
+                .first()
+                .is_some_and(|code| code.is("ALREADYEXISTS"))
+        {
+            return Ok(());
+        }
+        accept(status, Error::Unsupported).map(drop)
     }
 
     /// Asks for the state of many folders at once. Only the explicit

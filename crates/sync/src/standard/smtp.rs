@@ -228,13 +228,16 @@ impl<S: Read + Write> Session<S> {
             size = format!(" SIZE={}", mail.size);
         }
         let from = format!("MAIL FROM:<{}>{size}\r\n", mail.from);
+        self.expect_idle()?;
         self.command(from.as_bytes(), b"250")?;
         for address in &mail.to {
             // Stopping at the first refusal means that nobody receives the message.
             let to = format!("RCPT TO:<{address}>\r\n");
+            self.expect_idle()?;
             self.send(to.as_bytes())?;
             self.expect(&[b"250", b"251"]).map_err(rejected)?;
         }
+        self.expect_idle()?;
         self.command(b"DATA\r\n", b"354").map_err(rejected)?;
         // An early reply can be split across reads or TLS records. It cannot
         // be the answer to a final dot we have not written yet.
@@ -263,6 +266,19 @@ impl<S: Read + Write> Session<S> {
             return Err(Error::Ambiguous);
         }
         result
+    }
+
+    /// A second reply can be waiting in TLS even when expect drained the reader.
+    /// Never count it as the answer to a command we have yet to send.
+    fn expect_idle(&mut self) -> Result<()>
+    where
+        S: SubmissionStream,
+    {
+        match self.io.get_mut().read_state()? {
+            ReadState::Idle => Ok(()),
+            ReadState::Closed => Err(Error::Offline),
+            ReadState::Pending => Err(Error::Protocol),
+        }
     }
 
     fn check_data(&mut self) -> Result<()>

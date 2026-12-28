@@ -29,6 +29,7 @@ internal static class DraftSessionTests
         ("lost discard response cannot resurrect edits", LostDiscard),
         ("discard retry never adopts another revision", RetryDiscard),
         ("a refused discard verifies the saved indicator", VerifyAfterDiscard),
+        ("only an unchanged, ordinary reply skips the send dialog", ReplyReview),
         ("Send & Done preserves the exact queue request and normal Undo", SendAndDoneRequest),
         ("Send & Done requires a bound reply", SendAndDoneEligibility),
         ("ordinary Send and scheduling keep the queue operation", OrdinarySendRequest),
@@ -623,6 +624,43 @@ internal static class DraftSessionTests
             await session.Flush();
             That(session.SavedInStore && engine.Count("save") == 1, "An acknowledged save restores the indicator");
         }
+    }
+
+    private static async Task ReplyReview()
+    {
+        var draft = Letter with { ThreadId = "quote" };
+        var settings = new TrackingSettings("work", false, null, false, false);
+        var clear = new DeliveryIssues([], [], []);
+        var engine = new Recorder(new Script().On("save", _ => throw new MailException("conflict"))
+            .On("recoverDraft", r => Sent(r) with { Id = "other", Revision = 1 }));
+        await using var mail = new Mail(engine);
+        var session = new DraftSession(mail, draft, Sender);
+        That(session.SendLabel() == "Send" && session.SendLabel(true) == "Send & Done"
+            && session.CanSendReplyDirectly(draft, settings, clear), "Ordinary replies go to the undo queue");
+        That(!session.CanSendReplyDirectly(draft, null, clear)
+            && !session.CanSendReplyDirectly(draft, settings with { Pixel = true }, clear)
+            && !session.CanSendReplyDirectly(draft, settings with { Receipt = true }, clear)
+            && !session.CanSendReplyDirectly(draft, settings with { AccountId = "home" }, clear),
+            "Review tracking or an unverified mailbox");
+        That(!session.CanSendReplyDirectly(draft, settings, clear with { Drafts = [new(draft.Id, "missing")] })
+            && !session.CanSendReplyDirectly(draft, settings, clear with { Uncertain = [new(draft.Id, "test-id")] })
+            && !session.CanSendReplyDirectly(draft, settings, clear with { Earlier = [new(draft.Id)] })
+            && session.CanSendReplyDirectly(draft, settings, clear with { Earlier = [new("unrelated")] }),
+            "Only this draft's delivery problems require review");
+        foreach (var item in new[] { Letter, draft with { SendAt = 2_000_000_000 }, draft with { To = " " },
+            draft with { Bcc = "copy@example.test" }, draft with { Subject = "" } })
+        {
+            var other = new DraftSession(mail, item, Sender);
+            That(!other.CanSendReplyDirectly(item, settings, clear), "Review messages with extra delivery choices");
+            if (item.SendAt != null)
+                That(other.SendLabel() == "Schedule" && other.SendLabel(true) == "Schedule & Done",
+                    "Show the deferred action before confirmation");
+        }
+        session.Edit(d => d with { Body = "Later edit" });
+        That(!session.CanSendReplyDirectly(draft, settings, clear), "Edits during the checks need review");
+        await session.Flush();
+        That(session.Current.Id == "other" && !session.CanSendReplyDirectly(session.Current, settings, clear),
+            "A recovered copy still needs review with a clean delivery history");
     }
 
     private static async Task SendAndDoneRequest()

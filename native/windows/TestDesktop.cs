@@ -555,18 +555,58 @@ public sealed class SpokeTestWindow
 
     public bool ReplyShortcut(bool conversation, string field = "Message")
     {
+        return ReplyChord(field, conversation ? 'H' : 'O');
+    }
+
+    public bool SendQuoteAndDone(string subject, string message)
+    {
+        return Writes("alex@northwind.example", "maya@paper.example", subject, message) &&
+            ReplyChord("Message", 0x0D);
+    }
+
+    private bool ReplyChord(string field, ushort key)
+    {
         return Try(delegate
         {
             var editor = Editor();
             if (editor == null) return false;
             var box = Find(editor, Edit, n => n == field, true);
             if (box == null) return false;
-            ushort key = conversation ? 'H' : 'O';
             return SendKeys(box, new[] {
                 new Input { Type = 1, Key = 0x11 }, new Input { Type = 1, Key = 0x10 },
                 new Input { Type = 1, Key = key }, new Input { Type = 1, Key = key, Flags = 2 },
                 new Input { Type = 1, Key = 0x10, Flags = 2 }, new Input { Type = 1, Key = 0x11, Flags = 2 }
             });
+        });
+    }
+
+    // The send has a short deadline. Query by name and send Z in the same poll,
+    // only after the list has focus and the new notice has an enabled Undo.
+    public bool UndoQuoteSend()
+    {
+        return Try(delegate
+        {
+            var root = automation.ElementFromHandle(window);
+            if (First(root, Name, "Sending, then Done.", e => Visible(e) && Equals(e.GetCurrentPropertyValue(ControlType), Text)) == null)
+            {
+                if (First(root, Name, "You can undo this for a few seconds.", Visible) != null)
+                    throw new System.IO.IOException("The sample reply asked for send confirmation.");
+                if (First(root, Name, "Sending…", Visible) != null)
+                    throw new System.IO.IOException("The sample reply used Send instead of Send & Done.");
+                return false;
+            }
+            // The sidebar count may be below the fold. The compact layout uses a separate button.
+            Predicate<IUIAutomationElement> button = e => Equals(e.GetCurrentPropertyValue(ControlType), Button);
+            if (First(root, Name, "Outbox (1)", button) == null && First(root, Name, "1 in Outbox", button) == null)
+            {
+                Problem = "Expected exactly one pending message across both sample mailboxes.";
+                return false;
+            }
+            if (First(root, Name, "Undo", e => button(e) && Visible(e) && Equals(e.GetCurrentPropertyValue(IsEnabled), true)) == null)
+                return false;
+            var row = Focused();
+            return row != null && Visible(row) && Equals(row.GetCurrentPropertyValue(ControlType), ListItem)
+                && Key(row, 'Z');
         });
     }
 

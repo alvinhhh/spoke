@@ -3,6 +3,7 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 
 namespace Spoke.Desktop;
 
@@ -13,6 +14,8 @@ internal sealed partial class Workspace
     private readonly QuerySlot originals = new();
     // Below the original, also while its text is scrolled.
     private const double OriginalGap = 8;
+    // How far the text fades out where the preview cuts it off.
+    private const double OriginalFade = 24;
 
     // What stands above a draft. Without the message, the notice says why.
     private sealed record Answered(Message? Message, TextBlock Notice, StackPanel Content, int Earlier);
@@ -201,6 +204,13 @@ internal sealed partial class Workspace
             if (file == null)
                 foreach (var row in AttachmentRows(message, Current)) content.Children.Add(row);
         }
+        // A button reached with Tab scrolls clear of the faded edges.
+        content.BringIntoViewRequested += (_, e) =>
+        {
+            if (e.TargetElement is not Button) return;
+            var area = e.TargetRect;
+            e.TargetRect = new(area.X, area.Y - OriginalFade, area.Width, area.Height + 2 * OriginalFade);
+        };
         reader.Children.Clear();
         reader.Children.Add(content);
         AutomationProperties.SetName(reading, "Message being answered");
@@ -222,6 +232,11 @@ internal sealed partial class Workspace
         // evenly. The Auto row gives any unused height straight back to the draft.
         double height = Math.Floor(Math.Min(room - least, Math.Max(224 * scale, room * 0.52)));
         open.Fits = open.Layout.ActualHeight > 0 && height >= 96 * scale;
+        // A message that is only about two lines too long is shown to its end, while the draft keeps a comfortable
+        // height. A longer one stays at the share above, since it has to scroll either way.
+        double whole = Math.Floor(Math.Min(room - Math.Max(least, 160 * scale), height + 56 * scale));
+        if (open.HistoryRead == null && whole > height && reading.ExtentHeight > 0 && reading.ExtentHeight + OriginalGap <= whole)
+            height = whole;
         bool show = open.Fits && !open.Hidden && open.Answered != null && open.Session.Current.ThreadId != null;
 
         // The focus must not go with it.
@@ -342,24 +357,63 @@ internal sealed partial class Workspace
         (full.Padding, full.MinHeight, full.Visibility) = (new(6, 0, 6, 0), 20, Visibility.Collapsed);
         Place(row, full, 0, 1);
 
-        // The reader is shared with the inbox and conversation. Observe it only while this
-        // original is on screen, including after returning from the conversation.
-        long token = 0;
+        // Leave both edges transparent to the pointer. The full view above
+        // remains the single action for reading past the preview.
+        var top = FadedEdge(bottom: false);
+        var bottom = FadedEdge(bottom: true);
+        long scrollable = 0, extent = 0, visible = 0;
         void Update()
         {
+            bool here = composer is { HistoryRead: null } && reading.Visibility == Visibility.Visible;
+            Edge(top, here ? reading.VerticalOffset : 0);
+            Edge(bottom, here ? reading.ScrollableHeight - reading.VerticalOffset : 0);
             bool more = reading.ScrollableHeight > 0 || recipients?.IsTextTrimmed == true;
             if (!more && full.FocusState != FocusState.Unfocused) Enter(reading);
             full.Visibility = Shown(more);
         }
+        static void Edge(Border shade, double hidden)
+        {
+            shade.Visibility = Shown(hidden > 0);
+            shade.Opacity = Math.Clamp(hidden / OriginalFade, 0, 1);
+        }
+        void Scrolled(object? sender, ScrollViewerViewChangedEventArgs e) => Update();
         if (recipients != null) recipients.IsTextTrimmedChanged += (_, _) => Update();
+
+        // The reader is shared with the inbox and conversation. Observe it
+        // only while this original is on screen.
         row.Loaded += (_, _) =>
         {
-            token = reading.RegisterPropertyChangedCallback(ScrollViewer.ScrollableHeightProperty, (_, _) => Update());
+            if (readerPane.Children.Contains(top)) return;
+            Place(readerPane, top, Grid.GetRow(reading));
+            Place(readerPane, bottom, Grid.GetRow(reading));
+            scrollable = reading.RegisterPropertyChangedCallback(ScrollViewer.ScrollableHeightProperty, (_, _) => Update());
+            extent = reading.RegisterPropertyChangedCallback(ScrollViewer.ExtentHeightProperty, (_, _) => FitOriginal());
+            visible = reading.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, (_, _) => Update());
+            reading.ViewChanged += Scrolled;
+            FitOriginal();
             Update();
         };
-        row.Unloaded += (_, _) => reading.UnregisterPropertyChangedCallback(ScrollViewer.ScrollableHeightProperty, token);
+        row.Unloaded += (_, _) =>
+        {
+            reading.UnregisterPropertyChangedCallback(ScrollViewer.ScrollableHeightProperty, scrollable);
+            reading.UnregisterPropertyChangedCallback(ScrollViewer.ExtentHeightProperty, extent);
+            reading.UnregisterPropertyChangedCallback(UIElement.VisibilityProperty, visible);
+            reading.ViewChanged -= Scrolled;
+            readerPane.Children.Remove(top);
+            readerPane.Children.Remove(bottom);
+        };
         return row;
     }
+
+    private static Border FadedEdge(bool bottom) => new()
+    {
+        Style = Theme.Get<Style>("OriginalFadeStyle"),
+        VerticalAlignment = bottom ? VerticalAlignment.Bottom : VerticalAlignment.Top,
+        Height = OriginalFade, Margin = new(16, 0, 16, bottom ? OriginalGap : 0),
+        RenderTransformOrigin = new(0.5, 0.5),
+        RenderTransform = new ScaleTransform { ScaleY = bottom ? 1 : -1 },
+        IsHitTestVisible = false, Visibility = Visibility.Collapsed
+    };
 
     // Show the addressing of the original email separately from the new
     // envelope. Never infer recipients from the draft's From address.

@@ -44,6 +44,7 @@ class ComposerSendTest {
         assertNull(vm.editor)
         val item = host.fake.outbox.values.single()
         assertEquals(NOW + 10, host.scheduled.last())
+        assertEquals("Sending, then Done", vm.notice?.text)
         assertEquals("Undo", vm.notice?.action)
         vm.notice!!.perform(); runCurrent()
         val undo = host.fake.operations("cancelSend").single()
@@ -75,6 +76,7 @@ class ComposerSendTest {
         val done = host.fake.operations("queueAndDone").single()
         assertEquals(JsonObject(normal + ("op" to JsonPrimitive("queueAndDone"))), done)
         assertEquals(due, host.scheduled.last())
+        assertEquals("Scheduled · Done after sending · #2", vm.notice?.text)
     }
 
     @Test fun doneReviewCarriesMissingRetryIntentButNeverGrantsNormalSendConsent() = runTest {

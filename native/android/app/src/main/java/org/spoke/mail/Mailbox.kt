@@ -1540,8 +1540,12 @@ internal class Mailbox(
             if (editor === current) {
                 place = Place.Mail
                 otherNotice = null
-                sendNotices.complete(number, current.account, item,
-                    if (scheduled) "Scheduled" else "Sending")
+                sendNotices.complete(number, current.account, item, when {
+                    scheduled && andDone -> "Scheduled · Done after sending"
+                    scheduled -> "Scheduled"
+                    andDone -> "Sending, then Done"
+                    else -> "Sending"
+                })
                 closed()
             }
             host.schedule(sample, item.due)

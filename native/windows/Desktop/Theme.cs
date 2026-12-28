@@ -25,6 +25,10 @@ internal static class Theme
               <Color x:Key="SystemAccentColorLight2">#E9A694</Color>
               <Color x:Key="SystemAccentColorLight3">#FCEDE7</Color>
               <SolidColorBrush x:Key="CanvasBrush" Color="#FFFFFF" />
+              <LinearGradientBrush x:Key="OriginalFadeBrush" StartPoint="0,0" EndPoint="0,1">
+                <GradientStop Offset="0" Color="#00FFFFFF" />
+                <GradientStop Offset="1" Color="#FFFFFF" />
+              </LinearGradientBrush>
               <SolidColorBrush x:Key="SidebarBrush" Color="#F7F7F8" />
               <SolidColorBrush x:Key="InkBrush" Color="#202125" />
               <SolidColorBrush x:Key="MutedBrush" Color="#646770" />
@@ -51,6 +55,10 @@ internal static class Theme
               <Color x:Key="SystemAccentColorLight2">#FFA38B</Color>
               <Color x:Key="SystemAccentColorLight3">#FFC2B1</Color>
               <SolidColorBrush x:Key="CanvasBrush" Color="#202124" />
+              <LinearGradientBrush x:Key="OriginalFadeBrush" StartPoint="0,0" EndPoint="0,1">
+                <GradientStop Offset="0" Color="#00202124" />
+                <GradientStop Offset="1" Color="#202124" />
+              </LinearGradientBrush>
               <SolidColorBrush x:Key="SidebarBrush" Color="#18191C" />
               <SolidColorBrush x:Key="InkBrush" Color="#F4F4F5" />
               <SolidColorBrush x:Key="MutedBrush" Color="#A4A6AF" />
@@ -69,6 +77,7 @@ internal static class Theme
             </ResourceDictionary>
             <ResourceDictionary x:Key="HighContrast">
               <SolidColorBrush x:Key="CanvasBrush" Color="{ThemeResource SystemColorWindowColor}" />
+              <SolidColorBrush x:Key="OriginalFadeBrush" Color="Transparent" />
               <SolidColorBrush x:Key="InkBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
               <SolidColorBrush x:Key="SidebarBrush" Color="{ThemeResource SystemColorWindowColor}" />
               <SolidColorBrush x:Key="MutedBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
@@ -78,6 +87,9 @@ internal static class Theme
               <SolidColorBrush x:Key="StarBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
             </ResourceDictionary>
           </ResourceDictionary.ThemeDictionaries>
+          <Style x:Key="OriginalFadeStyle" TargetType="Border">
+            <Setter Property="Background" Value="{ThemeResource OriginalFadeBrush}" />
+          </Style>
           <Style x:Key="WindowStyle" TargetType="Grid">
             <Setter Property="Background" Value="{ThemeResource CanvasBrush}" />
           </Style>

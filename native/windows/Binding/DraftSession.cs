@@ -37,6 +37,22 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
     public Draft Current { get; private set; } = draft;
     // New messages and forwards have no bound reply thread.
     public bool CanSendAndDone => Current.ThreadId != null;
+    private readonly string openedId = draft.Id;
+    public string SendLabel(bool andDone = false) =>
+        (Current.SendAt == null ? "Send" : "Schedule") + (andDone ? " & Done" : "");
+
+    // A recovered copy has a new ID and may have lost its original delivery warnings.
+    // Keep the confirmation for that copy, scheduled mail and any uncertain choice.
+    public bool CanSendReplyDirectly(Draft requested, TrackingSettings? settings, DeliveryIssues issues) =>
+        Current == requested && Current.Id == openedId && !string.IsNullOrEmpty(Current.ThreadId)
+        && !RecoveryPending && !SendUncertain && !DiscardPending && !saveUnverified
+        && Current.SendAt == null && !string.IsNullOrWhiteSpace(Current.Subject)
+        && !string.IsNullOrWhiteSpace(Current.To) && string.IsNullOrWhiteSpace(Current.Bcc)
+        && settings is { Pixel: false, Receipt: false } && settings.AccountId == Current.AccountId
+        && !issues.Drafts.Any(d => d.DraftId == Current.Id)
+        && !issues.Uncertain.Any(d => d.DraftId == Current.Id)
+        && !issues.Earlier.Any(d => d.DraftId == Current.Id);
+
     // Whether the engine has this draft at all. A new one starts at revision 0, but a stored one can have that revision too.
     public bool Stored { get; private set; } = stored || draft.Revision != 0;
     // The last revision that the engine confirmed, or the one a new draft started with.

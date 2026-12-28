@@ -244,7 +244,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             }, actions = {
                 if (!attachBelow) Attach()
                 Overflow(listOfNotNull(
-                    if (editor.canSendAndDone && !editor.recoveryPending) Item("Send & Done",
+                    if (editor.canSendAndDone && !editor.recoveryPending) Item("$delivery & Done",
                         editor.canStartWriting && !editor.tracking.loading && !editor.emptyReply) {
                         withSettledText { send(andDone = true) }
                     } else null,
@@ -280,8 +280,8 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             if (!editor.recoveryPending) TrackingProblem(editor.tracking)
             Sender(editor, mailbox, column, Modifier.onPlaced { senderEnd = (it.positionInParent().y + it.size.height).roundToInt() })
             Fields(editor, enabled, column)
-            if (!editor.recoveryPending) draft.sendAt?.let { Extra("Sends ${clock.full(it)}", "Send without waiting", enabled) { editor.edit { copy(sendAt = null) } } }
-            if (!editor.recoveryPending) draft.remindAt?.let { Extra("Reminds you ${clock.full(it)} if no one replies", "Remove reminder", enabled) { editor.edit { copy(remindAt = null) } } }
+            if (!editor.recoveryPending) draft.sendAt?.let { Extra("Schedule for ${clock.full(it)}", "Remove send time", enabled) { editor.edit { copy(sendAt = null) } } }
+            if (!editor.recoveryPending) draft.remindAt?.let { Extra("Remind me ${clock.full(it)} if no reply", "Remove reminder", enabled) { editor.edit { copy(remindAt = null) } } }
             if (!editor.recoveryPending) TrackingRows(editor.tracking, enabled)
             if (editor.importing > 0) HStack(Modifier.fillMaxWidth().padding(start = Edge, end = Edge - 12.dp),
                 verticalAlignment = Alignment.CenterVertically) {
@@ -319,7 +319,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     editor.pairedWriter?.let { PairingComposer(editor, it, clock, vm.now(), editor::stopWriting) }
     val note = "Mail leaves from this device. It can be late if the device is offline or Android delays it."
     if (scheduling && !editor.recoveryPending) TimeSheet("Send later", laterTimes(clock.at(vm.now())), vm.now(), { scheduling = false },
-        draft.sendAt?.let { "Send without waiting" to { editor.edit { copy(sendAt = null) } } }, note) { editor.edit { copy(sendAt = it) } }
+        draft.sendAt?.let { "Remove send time" to { editor.edit { copy(sendAt = null) } } }, note) { editor.edit { copy(sendAt = it) } }
     if (reminding && !editor.recoveryPending) TimeSheet("Remind me if no one replies", reminderTimes(clock.at(draft.sendAt ?: vm.now())), vm.now(), { reminding = false },
         draft.remindAt?.let { "Remove reminder" to { editor.edit { copy(remindAt = null) } } },
         "A reply cancels the reminder after the next sync.") { editor.edit { copy(remindAt = it) } }
@@ -328,7 +328,8 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     }
     editor.pendingSendReview?.takeIf { it.owner === editor && it.revision == draft.revision }?.let { found ->
         key(found) {
-            Confirm("Check before sending", found.messages.joinToString("\n"), if (found.andDone) "Send & Done anyway" else "Send anyway",
+            val action = if (found.andDone) "$delivery & Done" else delivery
+            Confirm("Check before sending", found.messages.joinToString("\n"), "$action anyway",
                 { if (editor.pendingSendReview === found) editor.pendingSendReview = null }, "Keep editing") {
                 withSettledText { send(found, andDone = found.andDone) }
             }

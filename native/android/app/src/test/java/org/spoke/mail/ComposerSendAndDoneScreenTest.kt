@@ -64,6 +64,24 @@ class ComposerSendAndDoneScreenTest {
         assertTrue(fake.operations("queue").isEmpty())
     }
 
+    @Test fun schedulingTheReplyChangesBothActionsAndTheConfirmation() {
+        reply("See attached.")
+        val due = host.now() + 3600
+        activity.onActivity {
+            val editor = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!.editor!!
+            editor.edit { copy(sendAt = due) }
+        }
+        rule.onNodeWithText("Schedule").assertHasClickAction()
+        more()
+        rule.onNodeWithText("Send & Done").assertDoesNotExist()
+        tap("Schedule & Done")
+        rule.onNodeWithText("Send & Done anyway").assertDoesNotExist()
+        tap("Schedule & Done anyway")
+        val request = fake.operations("queueAndDone").single()
+        assertEquals(due, Json.decodeFromJsonElement<Draft>(request.getValue("draft")).sendAt)
+        assertTrue(fake.operations("queue").isEmpty())
+    }
+
     @Test fun keepingEditingThenNormalSendDoesNotReuseDone() {
         reply("See attached.")
         more(); tap("Send & Done")

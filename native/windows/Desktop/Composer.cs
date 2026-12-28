@@ -29,6 +29,7 @@ internal sealed partial class Workspace
         public bool Fits { get; set; }
         public bool Hidden { get; set; }
         public bool Placed { get; set; }
+        public bool Submitting { get; set; }
     }
     private Editing? composer;
     private bool preparing, finishing;
@@ -455,7 +456,7 @@ internal sealed partial class Workspace
             session.Edit(d => d with { SendAt = null, RemindAt = null });
             ShowDetails();
         }));
-        var sendDone = Command("Send & Done", "\uE8FB", "Ctrl+Shift+Enter", SendAndDone);
+        var sendDone = Command(session.SendLabel(true), "\uE8FB", "Ctrl+Shift+Enter", SendAndDone);
         Fill(bar, [Command("Attach files", "\uE723", "", Attach)],
         [
             sendDone,
@@ -486,21 +487,27 @@ internal sealed partial class Workspace
             Notify(detached ? "Saved as a new message. Check Sent before sending."
                 : "Draft changed elsewhere. You’re editing a separate copy.", InfoBarSeverity.Warning);
         };
-        const string sendLabel = "Send";
-        var send = Action(sendLabel, Send);
+        var sendText = new TextBlock { Text = session.SendLabel(), VerticalAlignment = VerticalAlignment.Center };
+        var send = Action(sendText.Text, Send);
         send.Style = Theme.Get<Style>("AccentButtonStyle");
         send.Resources = (ResourceDictionary)XamlReader.Load(SendXaml);
         send.Padding = new(12, 2, 12, 2);
-        Name(send, sendLabel, "Ctrl+Enter");
+        Name(send, sendText.Text, "Ctrl+Enter");
         var face = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         foreach (var part in new FrameworkElement[]
-            { Theme.Icon("\uE724"), new TextBlock { Text = sendLabel, VerticalAlignment = VerticalAlignment.Center }, sendKeys }) face.Children.Add(part);
+            { Theme.Icon("\uE724"), sendText, sendKeys }) face.Children.Add(part);
         send.Content = face;
         // An untouched reply has nothing to send. Keep the reason on the message box too, because a disabled button takes no focus.
         bool? wasEmpty = null;
         void AllowSend()
         {
             HintClose();
+            if (sendText.Text != session.SendLabel())
+            {
+                sendText.Text = session.SendLabel();
+                Name(send, sendText.Text, "Ctrl+Enter");
+                sendDone.Label = session.SendLabel(true);
+            }
             bool empty = session.Current.IsEmptyReply(account.Signature);
             sendDone.Visibility = Shown(session.CanSendAndDone);
             sendDone.IsEnabled = !empty && session.CanSendAndDone;
@@ -1021,12 +1028,22 @@ internal sealed partial class Workspace
 
     private async Task Send(bool sendAndDone)
     {
-        if (finishing || composer is not Editing open) return;
+        if (closing || finishing || composingText || composer is not Editing open || open.Submitting) return;
+        // Claim this attempt before any provider or tracking checks can yield.
+        open.Submitting = true;
+        try { await SubmitReplyOrMessage(open, sendAndDone); }
+        finally { open.Submitting = false; }
+    }
+
+    private async Task SubmitReplyOrMessage(Editing open, bool sendAndDone)
+    {
         if (sendAndDone && !open.Session.CanSendAndDone) return;
         if (open.Session.DiscardPending) { RetryDiscard(open); return; }
         if (open.Session.RecoveryChanged) { OfferSeparateCopy(open.Session); return; }
         // Ctrl+Enter and the command list get here without the button.
         if (RefuseAttaching(open) || RefuseEmpty(open)) return;
+        var requested = open.Session.Current;
+        bool fromEditor = HasFocus(open.Pane);
         var issues = await mail.DeliveryIssues(open.Account.Id);
         if (finishing || composer != open) return;
         TrackingSettings? asks;
@@ -1036,12 +1053,13 @@ internal sealed partial class Workspace
             if (composer == open) Notify("Not sent. " + e.Message, InfoBarSeverity.Error);
             return;
         }
-        if (finishing || composer != open) return;
+        if (closing || finishing || composingText || composer != open) return;
         // The text or the last file may have been removed meanwhile, or more files chosen.
         if (RefuseAttaching(open) || RefuseEmpty(open)) return;
         var draft = open.Session.Current;
         Attachments.Check(draft);
-        var sendLabel = sendAndDone ? "Send & Done" : "Send";
+        var sendLabel = open.Session.SendLabel(sendAndDone);
+        var verb = open.Session.SendLabel();
         bool missing = issues.Draft(draft.Id) == "missing";
         bool checkSent = false;
         async Task<bool> ConfirmMissing(Draft refused)
@@ -1051,16 +1069,18 @@ internal sealed partial class Workspace
             summary.Children.Insert(0, Theme.Text(MissingDraft));
             var result = await Show(new()
             {
-                Title = sendAndDone ? "Send & Done anyway?" : "Send anyway?", Content = summary,
-                PrimaryButtonText = sendAndDone ? sendLabel : "Send anyway",
+                Title = $"{sendLabel} anyway?", Content = summary,
+                PrimaryButtonText = sendAndDone ? sendLabel : $"{verb} anyway",
                 SecondaryButtonText = "Check Sent", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close
             });
             checkSent = result == ContentDialogResult.Secondary;
             return result == ContentDialogResult.Primary && !closing && composer == open && !open.Session.DiscardPending;
         }
-        if (!missing)
+        bool direct = fromEditor && HasFocus(open.Pane) && (chosen == null || chosen == draft.AccountId)
+            && open.Session.CanSendReplyDirectly(requested, asks, issues);
+        if (!missing && !direct)
         {
-            var title = string.IsNullOrWhiteSpace(draft.Subject) ? "Send without a subject?" : "Send this message?";
+            var title = string.IsNullOrWhiteSpace(draft.Subject) ? $"{verb} without a subject?" : $"{verb} this message?";
             if (!await Ask(title, SendSummary(open, draft, asks, issues, sendAndDone), sendLabel)) return;
         }
         if (closing || finishing || composer != open || open.Session.DiscardPending) return;
@@ -1108,7 +1128,8 @@ internal sealed partial class Workspace
             }
             return;
         }
-        var message = draft.SendAt != null ? $"Sends {When(item.Due)}." : "Sending in a few seconds.";
+        var message = draft.SendAt != null ? (sendAndDone ? $"Sends {When(item.Due)} · Done after sending" : $"Sends {When(item.Due)}.")
+            : sendAndDone ? "Sending, then Done." : "Sending…";
         var undo = new SendUndo(store, item, open.Session.Current, () => Now);
         Task? refresh = null;
         IUndoStep? step = null;

@@ -77,6 +77,15 @@ fn queued(m: &mut Mailbox, d: &Draft) -> Delivery {
     m.claim(120).unwrap().unwrap()
 }
 
+fn scheduled_reply(m: &mut Mailbox, send_at: i64) -> (Draft, Outbox) {
+    let mut d = reply(m, "d");
+    let saved = d.revision;
+    d.send_at = Some(send_at);
+    d.revision += 1;
+    let queue = m.queue_and_done(&d, 110, Some(saved), false).unwrap();
+    (d, queue)
+}
+
 fn copy(job: &Delivery) -> Message {
     Message {
         internet_id: job.internet_id.clone(),
@@ -94,6 +103,15 @@ fn count(m: &Mailbox, table: &str) -> i64 {
 
 fn folder(m: &Mailbox, uid: &str) -> String {
     m.message(uid).unwrap().folder
+}
+
+fn assert_quote_in_inbox(m: &Mailbox) {
+    let inbox: bool =
+        m.db.query_row("SELECT inbox FROM threads WHERE tid='quote'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(inbox, "new mail keeps the conversation in the inbox");
 }
 
 #[test]
@@ -156,12 +174,7 @@ fn success_files_only_the_captured_inbox_items_for_every_provider_and_sample() {
                     "pending"
                 }
             );
-            let inbox: bool =
-                m.db.query_row("SELECT inbox FROM threads WHERE tid='quote'", [], |r| {
-                    r.get(0)
-                })
-                .unwrap();
-            assert!(inbox, "new mail keeps the conversation in the inbox");
+            assert_quote_in_inbox(&m);
             assert!(m.claim(99_999).unwrap().is_none());
         }
     }
@@ -364,6 +377,53 @@ fn retry_keeps_the_original_item_set() {
     m.settle(&job, SendOutcome::Submitted).unwrap();
     assert_eq!(folder(&m, "parent"), "archive");
     assert_eq!(folder(&m, "new"), "inbox");
+}
+
+#[test]
+fn scheduled_send_files_only_the_original_inbox_items_after_delivery() {
+    let mut m = mailbox(Provider::Gmail, false);
+    let (_, queue) = scheduled_reply(&mut m, 1_000);
+    assert_eq!(queue.due, 1_000);
+    assert_eq!(folder(&m, "parent"), "inbox");
+    assert_eq!(count(&m, "changes"), 0);
+
+    let mut incoming = mail("new", "quote", "inbox");
+    incoming.at = 500;
+    receive(&mut m, vec![incoming]);
+    assert!(m.claim(999).unwrap().is_none());
+    assert_eq!(folder(&m, "parent"), "inbox");
+    assert_eq!(count(&m, "changes"), 0);
+
+    let job = m.claim(1_000).unwrap().unwrap();
+    assert_eq!(folder(&m, "parent"), "inbox");
+    assert_eq!(count(&m, "changes"), 0);
+    m.settle(&job, SendOutcome::Submitted).unwrap();
+    assert_eq!(folder(&m, "parent"), "archive");
+    assert_eq!(folder(&m, "new"), "inbox");
+    assert_quote_in_inbox(&m);
+    assert_eq!(count(&m, "changes"), 1);
+}
+
+#[test]
+fn undo_scheduled_send_then_send_now_does_not_file_or_send_again() {
+    let mut m = mailbox(Provider::Gmail, false);
+    let (d, queue) = scheduled_reply(&mut m, 1_000);
+    assert!(m.claim(500).unwrap().is_none());
+    let mut restored = m
+        .cancel_if_current(&d.id, Some(&queue.ticket), Some(d.revision))
+        .unwrap();
+    assert_eq!(count(&m, "outbox_filing"), 0);
+    assert_eq!(count(&m, "outbox_filing_items"), 0);
+
+    restored.send_at = None;
+    restored.revision += 1;
+    m.queue_if_current(&restored, 510, Some(d.revision), false)
+        .unwrap();
+    let job = m.claim(520).unwrap().unwrap();
+    m.settle(&job, SendOutcome::Submitted).unwrap();
+    assert!(m.claim(1_000).unwrap().is_none());
+    assert_eq!(folder(&m, "parent"), "inbox");
+    assert_eq!(count(&m, "changes"), 0);
 }
 
 #[test]

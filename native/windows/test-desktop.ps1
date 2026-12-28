@@ -794,6 +794,62 @@ function Test-InboxDraft([string] $DraftSubject, [string] $DraftBody) {
     }
 }
 
+function Test-SendAndDone([string] $DraftSubject, [string] $DraftBody) {
+    if ($script:app.ProcessName -ne 'SpokeSample') { throw 'Send & Done requires the sample program.' }
+    Wait-Until 'the combined sample inbox before Send & Done' $StepSeconds { Test-CombinedScope }
+    Open-Quote
+    Wait-Until 'the saved reply on the Work quote' $StepSeconds {
+        $script:ui.Press('Open draft', 'OpenConversationDraft')
+    }
+    Assert-WorkReply $DraftSubject $DraftBody
+
+    # A fresh edit distinguishes the withdrawn reply from the draft opened above.
+    Wait-Until 'the saved Work reply to have focus after loading the original' $StepSeconds {
+        $script:ui.Writes('alex@northwind.example', 'maya@paper.example', $DraftSubject, $DraftBody)
+    }
+    Send-SpokeKeys '^{END} +chen'
+    $typed = $DraftBody + ' Chen'
+    Wait-Until 'Ctrl+Shift+Enter in the edited Work reply to Maya' $StepSeconds {
+        $script:ui.SendQuoteAndDone($DraftSubject, $typed)
+    }
+    # No confirmation key, screenshot or layout wait during the send window.
+    Wait-Until 'Send & Done queued with Undo and list focus for Z' $StepSeconds {
+        $script:ui.UndoQuoteSend()
+    }
+    Wait-Until 'Z to restore the focused Work reply with the typed text' $StepSeconds {
+        $script:ui.Shows($text, 'Undone.') -and $script:ui.Absent($button, 'Undo') -and
+            $script:ui.Writes('alex@northwind.example', 'maya@paper.example', $DraftSubject, $typed)
+    }
+
+    # Keep the original draft for the archive and restart checks. Send & Done
+    # left the reader, so Back from the withdrawn reply returns to the list.
+    Wait-Until 'the original text to be saved again' $StepSeconds {
+        $script:ui.WriteQuoteDraft($DraftSubject, $DraftBody) -and $script:ui.Shows($text, 'Draft saved')
+    }
+    Wait-Until 'Back from the withdrawn reply' $StepSeconds { $script:ui.Press('Back') }
+    Wait-Until 'the unchanged Work conversation in the sample inbox' $StepSeconds {
+        $script:ui.Absent($edit, 'Message') -and $script:ui.ShowsParts($row, $quote) -and (Test-CombinedScope)
+    }
+
+    Send-SpokeKeys '^k'
+    Send-SpokeKeys 'go to outbox' -InPalette
+    Wait-Until 'Go to Outbox selected in the palette' $StepSeconds {
+        $script:ui.RowSelected([string[]] @('Go to Outbox'))
+    }
+    Send-SpokeKeys '{ENTER}' -InPalette
+    Wait-Until 'an empty Outbox across both sample mailboxes' $StepSeconds {
+        $script:ui.Shows($text, 'Nothing is waiting to send.') -and (Test-CombinedScope)
+    }
+    Send-SpokeKeys '^k'
+    Send-SpokeKeys 'go to inbox' -InPalette
+    Wait-Until 'Go to Inbox selected in the palette' $StepSeconds {
+        $script:ui.RowSelected([string[]] @('Go to Inbox'))
+    }
+    Send-SpokeKeys '{ENTER}' -InPalette
+    Assert-SampleInbox $StepSeconds
+    Write-Output 'Passed: Ctrl+Shift+Enter queued Send & Done without confirmation. Z restored the edited Work reply and Outbox was empty.'
+}
+
 function Test-OpenConversationDraft {
     $script:ui.Maximize()
     Wait-Until 'a reader without a saved draft' $StepSeconds {
@@ -819,6 +875,7 @@ function Test-OpenConversationDraft {
 
     Test-InboxDraft $draftSubject $draftBody
     Write-Output 'Passed: the cold inbox palette opens the saved Work reply and Back returns to its row.'
+    Test-SendAndDone $draftSubject $draftBody
     Open-Quote
     Test-ArchiveAndUndo -Twice
     Write-Output 'Passed: E E Z restores the personal message and leaves the work quote archived.'

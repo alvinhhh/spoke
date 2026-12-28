@@ -49,7 +49,15 @@ struct Instance {
 static REGISTRY: LazyLock<Mutex<HashMap<u64, Arc<Instance>>>> = LazyLock::new(Mutex::default);
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
-fn open(path: &str, base64: &str) -> Option<u64> {
+#[derive(Clone, Copy)]
+enum Mailboxes {
+    /// Every mailbox in the profile, including samples.
+    All,
+    /// Real mailboxes only. Samples stay on disk, unopened.
+    Connected,
+}
+
+fn open(path: &str, base64: &str, mailboxes: Mailboxes) -> Option<u64> {
     if !Path::new(path).is_absolute() || base64.len() != 44 {
         return None;
     }
@@ -58,7 +66,14 @@ fn open(path: &str, base64: &str) -> Option<u64> {
         return None;
     }
     #[cfg(not(feature = "callback-probe"))]
-    let engine = Engine::open(Path::new(path), &key).ok()?;
+    let engine = match mailboxes {
+        Mailboxes::All => Engine::open(Path::new(path), &key),
+        Mailboxes::Connected => Engine::open_connected(Path::new(path), &key),
+    }
+    .ok()?;
+    // The callback check never opens mail.
+    #[cfg(feature = "callback-probe")]
+    let _ = mailboxes;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     if id == 0 {
         return None;
@@ -141,8 +156,7 @@ fn boundary(f: impl FnOnce() -> Result<String, Error>) -> String {
 
 /// # Safety
 /// Both pointers must be null or refer to readable, NUL-terminated strings for this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn spoke_open(directory: *const c_char, key: *const c_char) -> u64 {
+unsafe fn open_strings(directory: *const c_char, key: *const c_char, mailboxes: Mailboxes) -> u64 {
     catch_unwind(|| {
         if directory.is_null() || key.is_null() {
             return None;
@@ -150,11 +164,27 @@ pub unsafe extern "C" fn spoke_open(directory: *const c_char, key: *const c_char
         // SAFETY: checked non-null and the caller guarantees valid strings.
         let path = unsafe { CStr::from_ptr(directory) }.to_str().ok()?;
         let secret = unsafe { CStr::from_ptr(key) }.to_str().ok()?;
-        open(path, secret)
+        open(path, secret, mailboxes)
     })
     .ok()
     .flatten()
     .unwrap_or(0)
+}
+/// Opens every mailbox, including samples. For isolated checks and explicit sample databases.
+/// # Safety
+/// Both pointers must be null or refer to readable, NUL-terminated strings for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn spoke_open(directory: *const c_char, key: *const c_char) -> u64 {
+    // SAFETY: the caller upholds the same contract.
+    unsafe { open_strings(directory, key, Mailboxes::All) }
+}
+/// Opens real mailboxes only. Samples in an older profile stay on disk, unopened and unchanged.
+/// # Safety
+/// Both pointers must be null or refer to readable, NUL-terminated strings for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn spoke_open_connected(directory: *const c_char, key: *const c_char) -> u64 {
+    // SAFETY: the caller upholds the same contract.
+    unsafe { open_strings(directory, key, Mailboxes::Connected) }
 }
 /// # Safety
 /// payload must be null or a valid NUL-terminated byte string. The caller
@@ -247,7 +277,12 @@ mod tests {
     #[test]
     fn local_call_reports_only_its_own_wait_time() {
         let dir = tempfile::tempdir().unwrap();
-        let h = open(dir.path().to_str().unwrap(), &STANDARD.encode([4; 32])).unwrap();
+        let h = open(
+            dir.path().to_str().unwrap(),
+            &STANDARD.encode([4; 32]),
+            Mailboxes::All,
+        )
+        .unwrap();
         assert_eq!(
             send(h, 1, json!({"op":"benchmarkSeed","perAccount":12}))["ok"],
             true
@@ -316,12 +351,53 @@ mod tests {
         spoke_close(h);
         assert_eq!(send(h, 6, json!({"op":"accounts"}))["ok"], false);
     }
+    #[cfg(not(feature = "callback-probe"))]
+    #[test]
+    fn connected_handles_hide_samples_that_the_ordinary_open_still_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = CString::new(dir.path().to_str().unwrap()).unwrap();
+        let key = CString::new(STANDARD.encode([78; 32])).unwrap();
+        let connect = || unsafe { spoke_open_connected(path.as_ptr(), key.as_ptr()) };
+        let accounts = |h| {
+            send(h, 9, json!({"op":"accounts"}))["data"]
+                .as_array()
+                .unwrap()
+                .len()
+        };
+        let refused = |h| {
+            assert_ne!(h, 0);
+            assert_eq!(accounts(h), 0);
+            assert_eq!(
+                send(h, 1, json!({"op":"sample"})),
+                json!({"ok":false,"error":"unavailable"})
+            );
+            let page = send(h, 2, json!({"op":"list"}));
+            assert_eq!(page["data"]["rows"], json!([]));
+            assert_eq!(
+                send(
+                    h,
+                    3,
+                    json!({"op":"thread","accountId":"work","threadId":"quote"})
+                ),
+                json!({"ok":false,"error":"wrongAccount"})
+            );
+            spoke_close(h);
+        };
+        refused(connect());
+        let h = unsafe { spoke_open(path.as_ptr(), key.as_ptr()) };
+        assert_eq!(send(h, 1, json!({"op":"sample"}))["ok"], true);
+        spoke_close(h);
+        refused(connect());
+        let h = unsafe { spoke_open(path.as_ptr(), key.as_ptr()) };
+        assert_eq!(accounts(h), 2);
+        spoke_close(h);
+    }
     #[cfg(feature = "callback-probe")]
     #[test]
     fn probe_cannot_open_mail_or_run_mail_commands() {
         let dir = tempfile::tempdir().unwrap();
         let key = STANDARD.encode([13; 32]);
-        let h = open(dir.path().to_str().unwrap(), &key).unwrap();
+        let h = open(dir.path().to_str().unwrap(), &key, Mailboxes::All).unwrap();
         let invoke = |action| send(h, 1, json!({"op":"callbackProbe", "action":action}));
         assert_eq!(invoke("status")["data"]["status"], "idle");
         let first = invoke("start");
@@ -351,6 +427,7 @@ mod tests {
         );
         unsafe {
             assert_eq!(spoke_open(std::ptr::null(), std::ptr::null()), 0);
+            assert_eq!(spoke_open_connected(std::ptr::null(), std::ptr::null()), 0);
             spoke_free(std::ptr::null_mut());
         }
     }

@@ -3,6 +3,7 @@ use spoke_model::{Draft, Message, Mutation, Page};
 use spoke_sync::{Coverage, standard::mail_settings};
 use std::sync::atomic::AtomicUsize;
 
+mod greenmail;
 mod imap;
 mod parent;
 mod reauth;

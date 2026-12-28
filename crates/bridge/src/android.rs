@@ -17,15 +17,34 @@ pub extern "system" fn Java_org_spoke_mail_Native_buildKind(env: JNIEnv, _: JObj
 
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_org_spoke_mail_Native_open(
-    mut env: JNIEnv,
+    env: JNIEnv,
     _: JObject,
     directory: JString,
     secret: JString,
 ) -> jlong {
+    open_directory(env, directory, secret, Mailboxes::All)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_spoke_mail_Native_openConnected(
+    env: JNIEnv,
+    _: JObject,
+    directory: JString,
+    secret: JString,
+) -> jlong {
+    open_directory(env, directory, secret, Mailboxes::Connected)
+}
+
+fn open_directory(
+    mut env: JNIEnv,
+    directory: JString,
+    secret: JString,
+    mailboxes: Mailboxes,
+) -> jlong {
     catch_unwind(AssertUnwindSafe(|| {
         let path: String = env.get_string(&directory).ok()?.into();
         let key = Zeroizing::new(String::from(env.get_string(&secret).ok()?));
-        open(&path, &key).map(|h| h as jlong)
+        open(&path, &key, mailboxes).map(|h| h as jlong)
     }))
     .ok()
     .flatten()

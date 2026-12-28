@@ -233,6 +233,8 @@ pub struct Store {
     // checkpoint and remove SQLite sidecars on an ordinary shutdown.
     readers: Option<InboxReaders>,
     boxes: BTreeMap<String, Mailbox>,
+    // Sample mailboxes stay in the catalog but never enter `boxes`.
+    connected_only: bool,
     vault_lease: std::sync::Arc<()>,
     // Drop this last. A concurrent opener must never run recovery against an active send.
     _owner: std::sync::Arc<Owner>,
@@ -248,6 +250,18 @@ pub struct Mailbox {
 
 impl Store {
     pub fn open(dir: &Path, root: &[u8; 32]) -> Result<Self> {
+        Self::open_with(dir, root, false)
+    }
+
+    /// Open real mailboxes only. An older profile can hold sample mailboxes in
+    /// the same catalog. Their rows, keys and files stay exactly as they are:
+    /// their databases are never opened, migrated, recovered or required to
+    /// exist, and no new sample can be registered through this store.
+    pub fn open_connected(dir: &Path, root: &[u8; 32]) -> Result<Self> {
+        Self::open_with(dir, root, true)
+    }
+
+    fn open_with(dir: &Path, root: &[u8; 32], connected_only: bool) -> Result<Self> {
         std::fs::create_dir_all(dir).map_err(|_| Error::Storage)?;
         #[cfg(unix)]
         {
@@ -307,6 +321,7 @@ impl Store {
             dir: dir.to_owned(),
             catalog,
             boxes: BTreeMap::new(),
+            connected_only,
             readers: None,
             vault_lease: std::sync::Arc::new(()),
             _owner: std::sync::Arc::new(Owner(owner)),
@@ -323,10 +338,13 @@ impl Store {
                 let id: String = r.get(0)?;
                 let generation: String = r.get(1)?;
                 let account: Account = parse(&r.get::<_, String>(2)?)?;
-                let key = Zeroizing::new(r.get::<_, Vec<u8>>(3)?);
                 if id != account.id {
                     return Err(Error::Storage);
                 }
+                if connected_only && account.sample {
+                    continue;
+                }
+                let key = Zeroizing::new(r.get::<_, Vec<u8>>(3)?);
                 let path = store.path(&generation)?;
                 if !path.is_file() {
                     return Err(Error::Storage);
@@ -362,6 +380,9 @@ impl Store {
         if account.id.is_empty() || account.email.is_empty() {
             return Err(Error::Invalid);
         }
+        if self.connected_only && account.sample {
+            return Err(Error::Unavailable);
+        }
         if let Some(old) = self.boxes.get(&account.id) {
             if old.account.provider != account.provider
                 || !old.account.email.eq_ignore_ascii_case(&account.email)
@@ -370,6 +391,16 @@ impl Store {
                 return Err(Error::WrongAccount);
             }
             return Ok(());
+        }
+        // A hidden sample still owns its ID. Refuse before creating any file.
+        if self.connected_only
+            && self.catalog.query_row(
+                "SELECT EXISTS(SELECT 1 FROM accounts WHERE id=?1)",
+                [&account.id],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Err(Error::WrongAccount);
         }
         let generation = random_id();
         let mut key = Zeroizing::new([0u8; 32]);

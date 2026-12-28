@@ -245,6 +245,47 @@ pub(super) fn open(
     secure(name, socket, upgrade, config())
 }
 
+#[cfg(any(test, feature = "loopback-tests"))]
+pub(super) fn test_config(certificate: Vec<u8>) -> Result<Arc<ClientConfig>> {
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(certificate.into())
+        .map_err(|_| Error::Certificate)?;
+    Ok(Arc::new(
+        ClientConfig::builder_with_provider(config().crypto_provider().clone())
+            .with_safe_default_protocol_versions()
+            .map_err(|_| Error::Certificate)?
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    ))
+}
+
+#[cfg(any(test, feature = "loopback-tests"))]
+pub(super) fn loopback(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    upgrade: Option<Upgrade>,
+    stop: Arc<AtomicBool>,
+    trust: Arc<ClientConfig>,
+) -> Result<Secure> {
+    let name = ServerName::try_from(host)
+        .map_err(|_| Error::Invalid)?
+        .to_owned();
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let socket = Socket {
+        stream: TcpStream::connect_timeout(
+            &address,
+            remaining(deadline, &stop)?.min(CONNECT_TIMEOUT),
+        )
+        .map_err(|_| Error::Offline)?,
+        deadline,
+        stop,
+        budget: MAX_SESSION_BYTES,
+    };
+    secure(name, socket, upgrade, trust)
+}
+
 fn secure(
     name: ServerName<'static>,
     mut socket: Socket,
@@ -332,3 +373,6 @@ mod tests {
 
 #[cfg(test)]
 mod upgrade_tests;
+
+#[cfg(test)]
+mod real_server;

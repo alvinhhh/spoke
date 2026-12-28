@@ -37,6 +37,7 @@ spoke-plan-vault.workspace = true
 libc = { version = "0.2", optional = true }
 
 [dev-dependencies]
+spoke-sync = { workspace = true, features = ["loopback-tests"] }
 rqrr = { version = "0.11", default-features = false }
 spoke-core = { path = ".", features = ["synthetic-chatgpt"] }
 http = "1"

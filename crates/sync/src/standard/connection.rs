@@ -17,6 +17,8 @@ pub struct Server {
     outgoing_password: Option<Zeroizing<String>>,
     deadline: Instant,
     stop: Arc<AtomicBool>,
+    #[cfg(feature = "loopback-tests")]
+    local: Option<Arc<rustls::ClientConfig>>,
 }
 
 impl Server {
@@ -51,6 +53,8 @@ impl Server {
             outgoing_password: outgoing,
             deadline,
             stop,
+            #[cfg(feature = "loopback-tests")]
+            local: None,
         })
     }
 
@@ -68,6 +72,40 @@ impl Server {
         }
     }
 
+    /// Only a test-created server can use the temporary GreenMail certificate.
+    /// Both endpoints must be the reserved test host, and neither uses DNS.
+    #[cfg(feature = "loopback-tests")]
+    pub fn on_loopback(mut self, certificate: Vec<u8>) -> Result<Self> {
+        if self.settings.incoming_host != "mail.example.test"
+            || self.settings.smtp_host != "mail.example.test"
+        {
+            return Err(Error::Invalid);
+        }
+        self.local = Some(tls::test_config(certificate)?);
+        Ok(self)
+    }
+
+    fn socket(
+        &self,
+        host: &str,
+        port: u16,
+        deadline: Instant,
+        upgrade: Option<tls::Upgrade>,
+    ) -> Result<tls::Secure> {
+        #[cfg(feature = "loopback-tests")]
+        if let Some(config) = &self.local {
+            return tls::loopback(
+                host,
+                port,
+                deadline,
+                upgrade,
+                self.stop.clone(),
+                config.clone(),
+            );
+        }
+        tls::open(host, port, deadline, upgrade, self.stop.clone())
+    }
+
     fn incoming(&self) -> Result<Incoming<tls::Secure>> {
         self.check()?;
         let s = &self.settings;
@@ -77,13 +115,7 @@ impl Server {
             (true, Provider::Pop3) => Some(incoming::pop3),
             _ => return Err(Error::Invalid),
         };
-        let socket = tls::open(
-            &s.incoming_host,
-            s.incoming_port,
-            self.deadline,
-            upgrade,
-            self.stop.clone(),
-        )?;
+        let socket = self.socket(&s.incoming_host, s.incoming_port, self.deadline, upgrade)?;
         self.check()?;
         // Both branches require a completed and verified TLS handshake.
         Ok(if upgrade.is_some() {
@@ -110,13 +142,7 @@ impl Server {
         };
         // Keep time for receiving even if the outgoing port never answers.
         let reserve = self.deadline.saturating_duration_since(Instant::now()) / 3;
-        let socket = tls::open(
-            &s.smtp_host,
-            s.smtp_port,
-            self.deadline - reserve,
-            start,
-            self.stop.clone(),
-        )?;
+        let socket = self.socket(&s.smtp_host, s.smtp_port, self.deadline - reserve, start)?;
         self.check()?;
         Ok(socket)
     }

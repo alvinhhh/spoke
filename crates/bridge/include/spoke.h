@@ -10,6 +10,11 @@ const char *spoke_build(void);
  * call. Use a worker thread. Callers own non-null spoke_call results and must release
  * each once with spoke_free. A failed open returns zero. IDs are per handle. */
 uint64_t spoke_open(const char *directory, const char *key_base64);
+/* Same arguments and result as spoke_open, but real mailboxes only. Sample
+ * mailboxes left in an older profile stay on disk, unopened and unchanged. They
+ * are absent from every command, and the sample command fails. Apps use this.
+ * spoke_open is for isolated checks and explicit sample databases. */
+uint64_t spoke_open_connected(const char *directory, const char *key_base64);
 char *spoke_call(uint64_t handle, uint64_t request_id, const char *json);
 void spoke_cancel(uint64_t handle, uint64_t request_id);
 void spoke_close(uint64_t handle);

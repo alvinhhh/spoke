@@ -335,6 +335,14 @@ impl Engine {
     pub fn open(dir: &Path, key: &[u8; 32]) -> Result<Self> {
         let mut store = Store::open(dir, key)?;
         sample::upgrade(&mut store)?;
+        Self::start(store)
+    }
+    /// Open real mailboxes only. Sample mailboxes left in an older profile are
+    /// neither opened nor changed, and `sample` cannot install them again.
+    pub fn open_connected(dir: &Path, key: &[u8; 32]) -> Result<Self> {
+        Self::start(Store::open_connected(dir, key)?)
+    }
+    fn start(mut store: Store) -> Result<Self> {
         let clock = now();
         for m in store.iter() {
             m.prune_images(clock)?;

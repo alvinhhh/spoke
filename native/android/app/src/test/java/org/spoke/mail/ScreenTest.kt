@@ -1029,6 +1029,28 @@ class ScreenTest {
         field("Subject").assertTextContains("planned")
     }
 
+    @Test fun aConversationLinksToItsQueuedReplies() {
+        start {
+            fake.install()
+            fake.outbox["planned"] = Outbox("work", "planned", "Planned", NOW + 7200, "queued", "send-1", "quote", doneAfterSend = true)
+            fake.outbox["late"] = Outbox("work", "late", "Late", NOW - 3600, "queued", "send-2", "quote")
+            fake.outbox["other"] = Outbox("personal", "other", "Other", NOW + 7200, "queued", "send-3", "quote")
+        }
+        fun reads() = fake.operations("outbox").size + fake.operations("mailboxOverview").size
+        val before = reads()
+        quote.performClick()
+        shown("The new quote is USD 650")
+        rule.onNode(hasText("2 replies in Outbox") and hasClickAction()).assertIsDisplayed().assertIsNotFocused()
+            .assert(hasText("Waiting to send · Due ", substring = true))
+            .assert(hasText("Sends ", substring = true) and hasText(" · Done after sending", substring = true))
+        assertEquals(before, reads())
+        tap("2 replies in Outbox")
+        rule.onNodeWithContentDescription("Cancel and edit, Planned").assertIsDisplayed()
+        rule.onAllNodesWithText("Done after sending", substring = true).assertCountEquals(1)
+        shown("Waiting to send · Due ")
+        assertTrue(fake.operations("cancelSend").isEmpty())
+    }
+
     @Config(qualifiers = "w320dp-h640dp-mdpi")
     @Test fun scheduledTimeStaysWholeInANarrowOutbox() = checkScheduledTime()
 

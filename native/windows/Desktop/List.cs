@@ -552,8 +552,9 @@ internal sealed partial class Workspace
                     (now.Source is Row && Note(now) != Note(before));
                 shown = now;
             }
-            else if (!panes && detail && composer == null && current.Kind == Kind.Reminders &&
-                shown?.Source is Row { FollowUp: not null })
+            else if (!panes && detail && composer == null &&
+                (current.Kind == Kind.Reminders && shown?.Source is Row { FollowUp: not null } ||
+                 current.Kind == Kind.Outbox && shown?.Source is Outgoing { IsQueuedReply: true }))
                 Return();
             UpdateCommands();
             if (composer != null) return true;
@@ -614,11 +615,12 @@ internal sealed partial class Workspace
                 return ([.. entries.OrderBy(e => e.Heading != Attention)], drafts.More, null);
             case Kind.Outbox:
                 string[] order = [Attention, "Waiting", "Sent"];
-                foreach (var item in (await mail.Outbox(AccountId)).OrderBy(o => o.Due))
+                var mailboxes = Scope.Select(a => a.Id).ToHashSet();
+                foreach (var item in (await mail.Outbox(AccountId)).Where(o => mailboxes.Contains(o.AccountId)).OrderBy(o => o.Due))
                     entries.Add(new(item, (item.AccountId, item.DraftId), null, item.State switch
                     {
                         "uncertain" or "failed" => order[0], "submitted" => order[2], _ => order[1]
-                    }, State(item), Named(item.Subject), "", item.State == "queued" ? When(item.Due) : Soon(item.Due)));
+                    }, State(item), Named(item.Subject), item.FilingNote, item.State == "queued" ? When(item.Due) : Soon(item.Due)));
                 return ([.. entries.OrderBy(e => Array.IndexOf(order, e.Heading))], false, null);
         }
         var view = current.Kind == Kind.Reminders ? View.FollowUps : current.View;
@@ -659,6 +661,7 @@ internal sealed partial class Workspace
     private static string Named(string subject) => Flat(subject) is { Length: > 0 } text ? text : "(No subject)";
     private static string State(Outgoing item) => item.State switch
     {
+        "queued" when item.IsQueuedReply => "Queued reply",
         "queued" => "Waiting to send", "sending" => "Sending", "uncertain" => "Not confirmed",
         "failed" => "Not sent", "submitted" => "Sent to provider", _ => item.State
     };
@@ -880,7 +883,7 @@ internal sealed partial class Workspace
         private readonly bool below;
         private readonly FrameworkElement? end, slot;
         private double accountWidth;
-        private bool draft, followUp, showDetail;
+        private bool keepDetail, followUp, showDetail;
         private readonly TextRun? title, detail;
         private TextBlock? match, latest;
         public const string Passage = "SearchPassage", Latest = "LatestPreview";
@@ -983,7 +986,7 @@ internal sealed partial class Workspace
             double account = beneath ? label + gap : 0;
             subject.Margin = new(0, 3, showMailbox == true ? account : 0, 0);
             // Moving the metadata alone shouldn't also add a line for the excerpt.
-            bool ownLine = draft || small || (followUp && narrow);
+            bool ownLine = keepDetail || small || (followUp && narrow);
             double start = ownLine ? 0 : Math.Ceiling(subject.ActualWidth) + 16;
             bool show = showDetail && (ownLine || subject.ActualWidth > 0 && width - start - account >= 104 * scale);
             if (show)
@@ -1120,10 +1123,10 @@ internal sealed partial class Workspace
             {
                 subject.Text = entry.Subject + entry.CountSuffix;
                 preview.Text = entry.Preview;
-                // A compact list still distinguishes two drafts replying to the same message.
-                draft = entry.Source is DraftRow;
+                // Keep draft details and the Outbox filing action visible even in a compact list.
+                keepDetail = entry.Source is DraftRow or Outgoing;
                 followUp = entry.Source is Row { FollowUp: not null };
-                showDetail = !matched && (!dense || draft) && entry.Preview.Length > 0;
+                showDetail = !matched && (!dense || keepDetail) && entry.Preview.Length > 0;
                 if (!below)
                 {
                     scale = textScale;

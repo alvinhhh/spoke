@@ -497,6 +497,25 @@ class EngineTest {
         engine.close()
     }
 
+    @Test fun outboxReadsReplyDetailsAndAcceptsTheirAbsence() = runBlocking {
+        val fake = FakeEngine().install()
+        val engine = Engine(fake, 1)
+        val item = """"accountId":"work","draftId":"d","subject":"Subject","due":$NOW,"state":"queued","ticket":"t""""
+        fake.answers["outbox"] = Json.parseToJsonElement("""[{$item},{$item,"threadId":"quote","doneAfterSend":true}]""")
+        val plain = Outbox("work", "d", "Subject", NOW, "queued", "t")
+        assertEquals(listOf(plain, plain.copy(threadId = "quote", doneAfterSend = true)), engine.outbox())
+        engine.close()
+    }
+
+    @Test fun queuedRepliesMatchOnlyTheirOwnAccountAndThread() {
+        val reply = Outbox("work", "d", "Subject", NOW, "queued", "t", threadId = "quote")
+        val sooner = reply.copy(draftId = "sooner", due = NOW - 60)
+        val others = listOf(reply.copy(accountId = "personal"), reply.copy(threadId = "other"), reply.copy(threadId = null)) +
+            listOf("sending", "submitted", "uncertain", "failed").map { reply.copy(state = it) }
+        assertEquals(listOf(sooner, reply), (others + reply + sooner).queuedReplies(ThreadKey("work", "quote")))
+        assertTrue(others.queuedReplies(ThreadKey("work", "quote")).isEmpty())
+    }
+
     @Test fun overviewPagesOnlyTheSelectedDraftsAndKeepsOtherAccountsDeliveryWarnings() = runBlocking {
         val fake = FakeEngine().install()
         val engine = Engine(fake, 1)

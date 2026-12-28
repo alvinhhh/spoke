@@ -78,8 +78,29 @@ public sealed record Row(string AccountId, string ThreadId, string Sender, strin
 }
 public sealed record MailPage(Row[] Rows, bool More, bool Incomplete, bool Offline, long Version);
 public sealed record Receipt([property: JsonPropertyName("receipt")] string ReceiptId, int Changed);
-public sealed record Outgoing(string AccountId, string DraftId, string Subject, long Due, string State, string Ticket = "")
+public sealed record Outgoing(string AccountId, string DraftId, string Subject, long Due, string State, string Ticket = "",
+    string? ThreadId = null, bool DoneAfterSend = false)
 {
+    [JsonIgnore] public bool IsQueuedReply => State == "queued" && !string.IsNullOrWhiteSpace(AccountId) &&
+        !string.IsNullOrWhiteSpace(ThreadId);
+    [JsonIgnore] public string FilingNote => DoneAfterSend && IsQueuedReply ? "Done after sending" : "";
+
+    // Keep at most two lines per thread. A later Send and Done must not label an earlier ordinary reply.
+    public static Dictionary<ThreadKey, string> ReplyNotices(IEnumerable<Outgoing> items, Func<long, string> when)
+    {
+        string Describe(IGrouping<string, Outgoing> group)
+        {
+            var due = when(group.First().Due);
+            var count = group.Count();
+            var label = count == 1 ? $"Reply queued · {due}" : $"{count} replies queued · Next {due}";
+            return group.Key == "" ? label : $"{label} · {group.Key}";
+        }
+
+        return items.Where(item => item.IsQueuedReply).GroupBy(item => new ThreadKey(item.AccountId, item.ThreadId!))
+            .ToDictionary(thread => thread.Key, thread => string.Join("\n",
+                thread.OrderBy(item => item.Due).GroupBy(item => item.FilingNote).Select(Describe)));
+    }
+
     public override string ToString() => "Outgoing(<redacted>)";
 }
 // Without text and files, which load when a draft opens. The preview is a short untrusted excerpt, empty unless it was asked for.

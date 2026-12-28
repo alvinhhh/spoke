@@ -33,6 +33,10 @@ const LEASE: i64 = 900;
 pub struct Outbox {
     pub account_id: String,
     pub draft_id: String,
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    #[serde(default)]
+    pub done_after_send: bool,
     pub ticket: String,
     pub subject: String,
     pub due: i64,
@@ -570,6 +574,8 @@ impl Mailbox {
         Ok(Outbox {
             account_id: self.account.id.clone(),
             draft_id: d.id.clone(),
+            thread_id: d.thread_id.clone(),
+            done_after_send: done && state == "queued",
             ticket,
             subject: d.subject.clone(),
             due,
@@ -577,9 +583,16 @@ impl Mailbox {
         })
     }
     pub fn outbox(&self) -> Result<Vec<Outbox>> {
+        // Match filing to this queue ticket and revision. A new attempt can reuse the draft ID.
+        // Keep message bodies and attachments out of the mailbox overview.
         let mut s = self.db.prepare(
-            "SELECT id,subject,due,state,ticket FROM outbox LEFT JOIN outbox_tickets ON draft=id
-             WHERE state<>'submitted' ORDER BY due,id",
+            "SELECT q.id,q.subject,q.due,q.state,t.ticket,q.tid,
+                    q.state='queued' AND EXISTS(
+                        SELECT 1 FROM outbox_filing f JOIN drafts d ON d.id=f.draft AND d.revision=f.revision
+                        WHERE f.draft=q.id AND f.ticket=t.ticket AND f.internet_id=q.internet_id AND f.tid=q.tid
+                    )
+             FROM outbox q LEFT JOIN outbox_tickets t ON t.draft=q.id
+             WHERE q.state<>'submitted' ORDER BY q.due,q.id",
         )?;
         let rows = s.query_map([], |r| {
             Ok(Outbox {
@@ -589,6 +602,8 @@ impl Mailbox {
                 due: r.get(2)?,
                 state: r.get(3)?,
                 ticket: r.get(4)?,
+                thread_id: r.get(5)?,
+                done_after_send: r.get(6)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

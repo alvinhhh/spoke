@@ -265,6 +265,7 @@ internal sealed partial class Workspace
         // The single-pane inbox shows the shortcut hint but no reader toolbar.
         // OpenEntry and Arrange refresh the controls when revealing the reader.
         if (!panes && !detail) return;
+        UpdateQueuedReplies();
         var draft = Shown(DraftConversation(targets) != null);
         if (openDraft.Visibility != draft) openDraft.Visibility = draft;
         // Reading a selection and applying its flags both refresh the commands.
@@ -914,6 +915,23 @@ internal sealed partial class Workspace
         public override string ToString() => nameof(ReaderHeading);
     }
 
+    private void UpdateQueuedReplies()
+    {
+        if (reader.Children.FirstOrDefault() is not StackPanel { Tag: ReaderHeading { Thread: ThreadKey key } } header) return;
+        var line = header.Children.LastOrDefault() as Flow;
+        if (!queuedReplies.TryGetValue(key, out var text) || !ReadingThread(mail, key) || Conversation != key)
+        {
+            if (line != null) header.Children.Remove(line);
+            return;
+        }
+        if (line == null)
+        {
+            var open = Action("Open Outbox", () => Go(Kind.Outbox), quiet: true);
+            header.Children.Add(Line(ReaderMetadata(text), open));
+        }
+        else if (line.Children[0] is TextBlock note && note.Text != text) note.Text = text;
+    }
+
     private StackPanel Header(string subject, Account owner, string note = "", ThreadKey? thread = null)
     {
         var address = owner.Sample ? $"{owner.Email}  ·  {labels.GetValueOrDefault(owner.Id)}  ·  Sample"
@@ -1133,6 +1151,7 @@ internal sealed partial class Workspace
             retry = Action("Try again", async () => { await mail.Retry(item.AccountId); pump.Request(); await Sync(); await Load(reread: true); });
         var (text, actions) = item.State switch
         {
+            "queued" when item.IsQueuedReply => ($"Reply queued · {When(item.Due)}", new[] { edit }),
             "queued" when item.Due > Now => ($"Scheduled for {When(item.Due)}", new[] { edit }),
             "queued" => ("Waiting to send", [edit]),
             "sending" => ("Sending…", []),
@@ -1145,7 +1164,9 @@ internal sealed partial class Workspace
         reader.Children.Clear();
         AutomationProperties.SetName(reading, Named(item.Subject));
         reader.Children.Add(Header(item.Subject, Owner(item.AccountId)));
-        reader.Children.Add(Theme.Text(text));
+        var status = Theme.Text(item.FilingNote.Length == 0 ? text : $"{text} · {item.FilingNote}");
+        status.TextWrapping = TextWrapping.Wrap;
+        reader.Children.Add(status);
         if (actions.Length > 0) reader.Children.Add(Line(actions));
         if (inside) Enter(reading);
     }

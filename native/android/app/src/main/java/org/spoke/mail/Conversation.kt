@@ -216,6 +216,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                                 MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
                         }
                     }
+                    if (draftOnly == null) QueuedReplies(vm, key, clock)
                     vm.followUps.forEach { item ->
                         key(item.draftId) { FollowUpLine(vm, key, item, clock, inList = false) }
                     }
@@ -291,6 +292,20 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                 }
             }
         }
+    }
+}
+
+/** Leads to the replies that wait in Outbox, where they can be canceled. */
+@Composable private fun QueuedReplies(vm: Mailbox, key: ThreadKey, clock: Clock) {
+    val queued = vm.shownOutbox.queuedReplies(key)
+    if (queued.isEmpty()) return
+    val title = if (queued.size == 1) "Reply in Outbox" else "${queued.size} replies in Outbox"
+    val times = queued.map { it.queuedLabel(vm.minute, clock) }
+    Column(Modifier.fillMaxWidth().threadTarget(onClickLabel = "Open Outbox") { vm.show(Place.Outbox) }
+        .semantics { contentDescription = (listOf(title) + times).joinToString(", ") }
+        .heightIn(min = 48.dp).padding(vertical = 6.dp), verticalArrangement = Arrangement.Center) {
+        Text(title, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge)
+        times.forEach { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium) }
     }
 }
 

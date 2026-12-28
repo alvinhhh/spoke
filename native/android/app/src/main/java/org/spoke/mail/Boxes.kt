@@ -94,6 +94,13 @@ internal fun LazyListScope.drafts(vm: Mailbox, clock: Clock) {
     }
 }
 
+/** Replies in one conversation that can still be taken back, the next to go out first. */
+internal fun List<Outbox>.queuedReplies(key: ThreadKey) =
+    filter { it.state == "queued" && it.accountId == key.accountId && it.threadId == key.threadId }.sortedBy { it.due }
+
+internal fun Outbox.queuedLabel(now: Long, clock: Clock) =
+    (if (due > now) "Sends " else "Waiting to send · Due ") + clock.full(due) + if (doneAfterSend) " · Done after sending" else ""
+
 internal fun LazyListScope.outbox(vm: Mailbox, clock: Clock) {
     problem(vm)
     val waiting = vm.shownOutbox
@@ -112,7 +119,7 @@ private fun LazyListScope.problem(vm: Mailbox) {
     val subject = item.subject.ifBlank { "No subject" }
     Column(modifier.fillMaxWidth().padding(horizontal = Edge)) {
         Entry(vm, item.accountId, subject, when (item.state) {
-            "queued" -> if (item.due > vm.minute) "Sends ${clock.full(item.due)}" else "Waiting to send"
+            "queued" -> item.queuedLabel(vm.minute, clock)
             "sending" -> "Sending now"
             "failed" -> "Not sent"
             else -> "Delivery not confirmed"

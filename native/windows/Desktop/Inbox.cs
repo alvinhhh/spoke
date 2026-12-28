@@ -51,6 +51,8 @@ internal sealed partial class Workspace
     private Location place = Inbox;
     private string? chosen;
     private Dictionary<string, int> pendingByAccount = [];
+    private Dictionary<ThreadKey, string> queuedReplies = [];
+    private long outboxRequest;
     private int unsent => Scope.Sum(account => pendingByAccount.GetValueOrDefault(account.Id));
     // Panes: list and message side by side. Detail: otherwise, the message is on screen and not the list.
     private bool panes, detail;
@@ -675,9 +677,12 @@ internal sealed partial class Workspace
     private async Task CountOutbox()
     {
         var store = mail;
+        var request = ++outboxRequest;
         var outgoing = await store.Outbox();
-        if (store != mail || closing) return;
+        if (store != mail || closing || request != outboxRequest) return;
         pendingByAccount = outgoing.Where(o => o.State != "submitted").GroupBy(o => o.AccountId).ToDictionary(g => g.Key, g => g.Count());
+        queuedReplies = Outgoing.ReplyNotices(outgoing, When);
+        UpdateQueuedReplies();
         ShowOutboxCount();
     }
 

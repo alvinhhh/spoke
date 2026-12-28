@@ -18,6 +18,7 @@ internal static class ContractTests
         ("opening a draft in its conversation", ThreadDrafts), ("choosing a conversation draft", ThreadDraftChoice),
         ("confirming saved draft recipients", ThreadDraftApproval), ("leaving a pending draft", ThreadDraftCanceled),
         ("mailbox overview and account boundaries", Overview), ("inbox preview by usable width", InboxWidths),
+        ("queued replies by mailbox and conversation", QueuedReplies),
         ("grouped result pages", GroupedPages), ("list updates in place", InPlace), ("row place after Done and Undo", RowPlace),
         ("mailbox labels", Labels),
         ("sync progress without focus", SyncProgress), ("sync back-off", SyncBackOff), ("provider rate limit", RateLimit),
@@ -714,6 +715,29 @@ internal static class ContractTests
         await Fails("wrongAccount", () => mail.Overview(includePreview: true)); // Unscoped saved search
         response = all with { Delivery = work.Delivery };
         await Fails("wrongAccount", () => mail.Overview()); // Draft outside the delivery map
+    }
+
+    private static Task QueuedReplies()
+    {
+        var old = Wire.Decode<Outgoing>("""
+            {"ok":true,"data":{"accountId":"w","draftId":"d1","subject":"","due":10,"state":"queued"}}
+            """);
+        That(old is { ThreadId: null, DoneAfterSend: false, Ticket: "", IsQueuedReply: false }, "Older outbox rows have no filing action");
+        var done = Wire.Decode<Outgoing>("""
+            {"ok":true,"data":{"accountId":"w","draftId":"d2","subject":"","due":20,"state":"queued",
+                "ticket":"receipt","threadId":"t","doneAfterSend":true}}
+            """);
+        var reply = old with { ThreadId = "t" };
+        var notices = Outgoing.ReplyNotices([done, reply with { DraftId = "d3", Due = 30 }, reply,
+            reply with { AccountId = "h" }, done with { ThreadId = "other" }], due => due.ToString(CultureInfo.InvariantCulture));
+        That(notices.Count == 3 && notices[new("w", "t")] == "2 replies queued · Next 10\nReply queued · 20 · Done after sending" &&
+            notices[new("h", "t")] == "Reply queued · 10" && notices[new("w", "other")] == "Reply queued · 20 · Done after sending",
+            "The earliest time and filing note belong to their own replies, even with matching thread IDs in other accounts");
+        Outgoing[] inactive = [old, done with { ThreadId = null }, done with { ThreadId = " " }, done with { AccountId = "" },
+            .. new[] { "sending", "submitted", "failed", "uncertain", "unknown" }.Select(state => done with { State = state })];
+        That(inactive.All(item => item.FilingNote == "") && Outgoing.ReplyNotices(inactive, _ => "").Count == 0,
+            "A new snapshot without a queued reply clears the notice and never promises filing");
+        return Task.CompletedTask;
     }
 
     private static Task GroupedPages()

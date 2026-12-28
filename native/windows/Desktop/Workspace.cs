@@ -431,6 +431,7 @@ internal sealed partial class Workspace : Window
         RefreshContextSidebar(false);
         ResetOpenActivity();
         pendingByAccount.Clear();
+        queuedReplies.Clear();
         alerts?.Stop();
         pages.Cancel(); threads.Cancel(); draftReads.Cancel(); online.Cancel(); suggestions.Cancel(); login.Cancel();
         work.Cancel();

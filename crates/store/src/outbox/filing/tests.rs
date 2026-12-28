@@ -529,6 +529,43 @@ fn already_delivered_content_files_only_with_a_fresh_explicit_approval() {
 }
 
 #[test]
+fn outbox_identifies_the_queued_reply_and_only_its_current_filing_choice() {
+    let mut m = mailbox(Provider::Gmail, false);
+    let (d, queued) = scheduled_reply(&mut m, 900);
+    assert_eq!(queued.thread_id, d.thread_id);
+    assert!(queued.thread_id.is_some() && queued.done_after_send);
+    assert_eq!(m.outbox().unwrap(), std::slice::from_ref(&queued));
+    let json = serde_json::to_value(&queued).unwrap();
+    assert_eq!(json["threadId"], d.thread_id.as_deref().unwrap());
+    assert_eq!(json["doneAfterSend"], true);
+    assert!(json.get("body").is_none());
+
+    m.cancel_if_current(&d.id, Some(&queued.ticket), Some(d.revision))
+        .unwrap();
+    let replacement = m
+        .queue_if_current(&d, 200, Some(d.revision), false)
+        .unwrap();
+    assert_ne!(replacement.ticket, queued.ticket);
+    assert_eq!(replacement.thread_id, d.thread_id);
+    assert!(!replacement.done_after_send);
+    assert_eq!(m.outbox().unwrap(), [replacement]);
+}
+
+#[test]
+fn outbox_hides_the_filing_choice_when_a_ticket_or_thread_no_longer_matches() {
+    for update in [
+        "UPDATE outbox_tickets SET ticket='changed'",
+        "UPDATE outbox SET tid='other'",
+        "UPDATE drafts SET revision=revision+1",
+    ] {
+        let mut m = mailbox(Provider::Gmail, false);
+        scheduled_reply(&mut m, 900);
+        m.db.execute(update, []).unwrap();
+        assert!(!m.outbox().unwrap()[0].done_after_send);
+    }
+}
+
+#[test]
 fn a_changed_revision_ticket_or_queued_identity_cannot_use_stale_approval() {
     for change in 0..3 {
         let mut m = mailbox(Provider::Gmail, false);

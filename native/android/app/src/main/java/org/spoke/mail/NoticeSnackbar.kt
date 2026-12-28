@@ -23,14 +23,21 @@ import androidx.compose.ui.unit.dp
 internal class ArchiveNotices(private val isShowing: (Notice) -> Boolean) {
     private class Offer(val plain: Notice, val named: Notice?, val eligible: () -> Boolean)
     private var sequence = 0L
+    private var groupStart = 0L
+    private val pending = mutableSetOf<Long>()
     private var offers by mutableStateOf(emptyList<Offer>())
     val current: Notice? get() = offers.firstOrNull()?.let { if (it.eligible()) it.named ?: it.plain else it.plain }
 
-    fun submit() = ++sequence
+    fun submit(): Long {
+        if (pending.isEmpty() && offers.isEmpty()) groupStart = sequence
+        return (++sequence).also { pending += it }
+    }
 
     fun complete(number: Long, count: Int, name: String? = null, eligible: () -> Boolean = { false }, undo: () -> Unit) {
-        if (count <= 0) return
-        val text = (if (count == 1) "Moved to Done" else "$count threads moved to Done") + " · #$number"
+        if (!pending.remove(number) || count <= 0) return
+        val moved = if (count == 1) "Moved to Done" else "$count threads moved to Done"
+        // Only overlapping actions need a number. Never relabel an Undo already on screen.
+        val text = if (sequence == groupStart + 1) moved else "$moved · Action ${number - groupStart}"
         fun restore(shown: Notice) { if (isShowing(shown) && dismiss(shown)) undo() }
         lateinit var plain: Notice
         plain = Notice(text, "Undo") { restore(plain) }

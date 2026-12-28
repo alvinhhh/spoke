@@ -12,6 +12,8 @@ struct ServerSetup: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     let existing: MailAccount?
     @State private var email = ""
+    @State private var addressRejected = false
+    @State private var advanced = false
     @State private var routedProvider: MailProvider?
     @State private var settings: MailServerSettings?
     @State private var otherIncoming: MailServerSettings.IncomingDraft?
@@ -54,7 +56,7 @@ struct ServerSetup: View {
                                 confirmation(bound.wrappedValue)
                             } else {
                                 accountTitle("Mail servers", bound.wrappedValue.email)
-                                ServerFields(server: bound, otherIncoming: $otherIncoming, focus: $focus, advance: advance)
+                                ServerFields(server: bound, otherIncoming: $otherIncoming, advanced: $advanced, focus: $focus, advance: submitHost)
                                     .onChange(of: settings) { issue = nil }
                             }
                         } else if let existing {
@@ -92,6 +94,8 @@ struct ServerSetup: View {
             cancelOperation()
             credentials = ServerSetupCredentials()
             routedProvider = nil
+            addressRejected = false
+            advanced = false
             settings = nil
             otherIncoming = nil
             connected = nil
@@ -109,6 +113,8 @@ struct ServerSetup: View {
         Binding(get: { email }, set: { next in
             guard addressStep, !busy, next != email else { return }
             email = next
+            addressRejected = false
+            advanced = false
             routedProvider = nil
             credentials = ServerSetupCredentials()
             otherIncoming = nil
@@ -286,7 +292,7 @@ struct ServerSetup: View {
     private var ready: Bool {
         if busy { return false }
         if retrying { return issue != nil }
-        if addressStep { return !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        if addressStep { return !addressRejected && !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if reviewing { return credentials.ready }
         return settings?.hasServerNames == true
     }
@@ -312,18 +318,42 @@ struct ServerSetup: View {
             }
         } else if let settings {
             if reviewing { connect(settings); return }
-            let review = settings.trimmingServerNames
-            if let problem = review.firstProblem {
-                issue = problem.message
-                focus = problem.field
-                return
-            }
-            issue = nil
-            self.settings = review
-            credentials.clear()
-            reviewing = true
+            reviewServers(settings)
         } else if let existing {
             loadSettings(existing)
+        }
+    }
+
+    private func reviewServers(_ settings: MailServerSettings) {
+        let review = settings.trimmingServerNames
+        if let problem = review.firstProblem {
+            switch problem.field {
+            case .user, .port:
+                advanced = true
+                issue = problem.message
+            case .host(let incoming):
+                // Return in the first field should simply move to the next empty host.
+                let host = incoming ? review.incomingHost : review.smtpHost
+                issue = host.isEmpty ? nil : problem.message
+            default: issue = problem.message
+            }
+            focus = problem.field
+            return
+        }
+        issue = nil
+        self.settings = review
+        credentials.clear()
+        reviewing = true
+    }
+
+    // A just-committed field can still have the previous view's unwrapped Binding.
+    // Read the current pair here and move focus after the field has resigned.
+    private func submitHost() {
+        let operation = operationID
+        Task { @MainActor in
+            guard operationID == operation, !busy, !addressStep, !reviewing,
+                  connected == nil, let settings else { return }
+            reviewServers(settings)
         }
     }
 
@@ -390,6 +420,7 @@ struct ServerSetup: View {
     private func editServers() {
         issue = nil
         credentials.clear()
+        advanced = true
         focus = .host(incoming: true)
         reviewing = false
     }
@@ -422,7 +453,8 @@ struct ServerSetup: View {
                 guard operationID == operation, addressStep, email == entered else { return }
                 if let provider = route.provider, !provider.isStandard {
                     guard model.access.offersSignIn(provider) else {
-                        issue = "This address requires \(provider.title) sign-in, which is unavailable in this build."
+                        addressRejected = true
+                        issue = "\(provider.title) sign-in is unavailable."
                         return
                     }
                     // The address lookup is local. Only the provider button starts sign-in.
@@ -434,13 +466,16 @@ struct ServerSetup: View {
                     reviewing = route.provider != nil && value.setupIssue == nil
                     focus = reviewing ? nil : .host(incoming: true)
                 } else if route.restriction == "bridge" {
-                    issue = "Proton Mail requires Bridge. Spoke can’t connect through Bridge yet."
+                    addressRejected = true
+                    issue = "Spoke doesn’t support Proton Mail Bridge yet."
                 } else {
+                    addressRejected = true
                     issue = "This provider doesn’t offer direct IMAP or POP3 access."
                 }
             } catch {
-                guard !Task.isCancelled else { return }
-                issue = (error as? MailFailure)?.code == "invalid"
+                guard !Task.isCancelled, operationID == operation, addressStep, email == entered else { return }
+                addressRejected = (error as? MailFailure)?.code == "invalid"
+                issue = addressRejected
                     ? "Enter a complete email address."
                     : "Couldn’t look up the mail settings. Try again."
             }
@@ -753,6 +788,7 @@ private struct ServerFields: View {
     @Environment(\.dynamicTypeSize) private var typeSize
     @Binding var server: MailServerSettings
     @Binding var otherIncoming: MailServerSettings.IncomingDraft?
+    @Binding var advanced: Bool
     @FocusState.Binding var focus: ServerEntryField?
     let advance: () -> Void
 
@@ -769,14 +805,41 @@ private struct ServerFields: View {
     }
 
     var body: some View {
+        if !advanced {
+            Text("Find the server names in your email provider’s settings.")
+                .font(.callout).foregroundStyle(MailColor.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
         fields(incoming: true, host: $server.incomingHost, port: $server.incomingPort, user: $server.username,
                startTls: Binding(get: { server.incomingStartTls }, set: { server.selectIncomingStartTls($0) }))
-        Divider()
+        if advanced { ComposerRule() }
         fields(incoming: false, host: $server.smtpHost, port: $server.smtpPort, user: $server.smtpUsername,
                startTls: $server.startTls)
             .onChange(of: server.startTls) { _, start in
                 if [465, 587].contains(server.smtpPort) { server.smtpPort = start ? 587 : 465 }
             }
+        Button {
+            if advanced { focus = nil }
+            advanced.toggle()
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: "chevron.right").font(.caption.weight(.semibold))
+                    .rotationEffect(.degrees(advanced ? 90 : 0)).accessibilityHidden(true)
+                Text("Advanced").font(.callout.weight(.medium))
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(MailColor.read)
+            .touchTarget().contentShape(Rectangle())
+        }
+        .accessibilityIdentifier("server-advanced")
+        .accessibilityValue(advanced ? "Expanded" : "Collapsed")
+        .accessibilityHint("Ports, encryption and usernames")
+        #if os(macOS)
+        .buttonStyle(QuietButton())
+        #else
+        .buttonStyle(.plain)
+        #endif
     }
 
     private func menuLabel(_ value: String) -> some View {
@@ -818,39 +881,46 @@ private struct ServerFields: View {
                 }
                 if !stackFields { Spacer(minLength: 0) }
                 let upgrade = incoming ? server.incomingUpgradeTitle : "STARTTLS"
-                Menu {
-                    Picker("\(name) encryption", selection: startTls) {
-                        Text("TLS").tag(false)
-                        Text(verbatim: upgrade).tag(true)
-                    }
-                } label: { menuLabel(startTls.wrappedValue ? upgrade : "TLS") }
-                .serverMenu().accessibilityLabel("\(name) encryption")
-                .accessibilityValue(startTls.wrappedValue ? upgrade : "TLS")
+                if advanced {
+                    Menu {
+                        Picker("\(name) encryption", selection: startTls) {
+                            Text("TLS").tag(false)
+                            Text(verbatim: upgrade).tag(true)
+                        }
+                    } label: { menuLabel(startTls.wrappedValue ? upgrade : "TLS") }
+                    .serverMenu().accessibilityLabel("\(name) encryption")
+                    .accessibilityValue(startTls.wrappedValue ? upgrade : "TLS")
+                } else {
+                    Text(verbatim: "\(startTls.wrappedValue ? upgrade : "TLS") · \(portText.wrappedValue)")
+                        .font(.callout.monospacedDigit()).foregroundStyle(MailColor.secondary)
+                }
             }
             pair {
-                TextField("", text: host, prompt: Text("Required"))
+                let example = incoming ? (server.provider == .pop3 ? "pop.example.com" : "imap.example.com") : "smtp.example.com"
+                TextField("", text: host, prompt: Text(verbatim: example))
                     .accessibilityLabel("\(name) server")
                     .focused($focus, equals: .host(incoming: incoming))
                     #if os(iOS)
                     .keyboardType(.URL)
                     #endif
                     .submitLabel(.next)
-                    .onSubmit {
-                        if server.hasServerNames { advance() }
-                        else { focus = server.trimmingServerNames.firstProblem?.field }
-                    }
-                    .serverField(.host(incoming: incoming), $focus, caption: "Server")
-                TextField("", text: portText).accessibilityLabel("\(name) port")
-                    .focused($focus, equals: .port(incoming: incoming))
-                    #if os(iOS)
-                    .keyboardType(.numberPad)
-                    #endif
-                    .serverField(.port(incoming: incoming), $focus, caption: "Port")
-                    .frame(width: stackFields ? nil : 94)
+                    .onSubmit(advance)
+                    .serverField(.host(incoming: incoming), $focus, caption: advanced ? "Server" : nil)
+                if advanced {
+                    TextField("", text: portText).accessibilityLabel("\(name) port")
+                        .focused($focus, equals: .port(incoming: incoming))
+                        #if os(iOS)
+                        .keyboardType(.numberPad)
+                        #endif
+                        .serverField(.port(incoming: incoming), $focus, caption: "Port")
+                        .frame(width: stackFields ? nil : 94)
+                }
             }
-            TextField("", text: user).accessibilityLabel("\(name) username")
-                .focused($focus, equals: .user(incoming: incoming))
-                .serverField(.user(incoming: incoming), $focus, caption: "Username")
+            if advanced {
+                TextField("", text: user).accessibilityLabel("\(name) username")
+                    .focused($focus, equals: .user(incoming: incoming))
+                    .serverField(.user(incoming: incoming), $focus, caption: "Username")
+            }
         }
         .autocorrectionDisabled()
         #if os(iOS)

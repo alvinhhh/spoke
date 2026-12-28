@@ -18,9 +18,12 @@ import androidx.compose.foundation.text.input.then
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.KeyboardArrowDown
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.focus.FocusRequester
@@ -35,6 +38,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
@@ -50,6 +54,7 @@ private fun TextFieldState.number() = text.toString().toIntOrNull()?.takeIf { it
 /** Mail servers while someone edits them. */
 internal class ServerForm(initial: MailServerSettings, pop3Settings: MailServerSettings? = null) {
     private val email = initial.email
+    var advanced by mutableStateOf(false)
     private class Incoming(val provider: Provider, email: String, settings: MailServerSettings?) {
         val host = TextFieldState(settings?.incomingHost.orEmpty())
         val port = TextFieldState((settings?.incomingPort ?: if (provider == Provider.pop3) 995 else 993).toString())
@@ -258,6 +263,7 @@ internal class Setup(
         clearConfirmation()
         failure = null
         visitedServers = true
+        form?.advanced = true
         step = Step.Servers
     }
     fun review() { if (step == Step.Servers) confirm() }
@@ -349,7 +355,7 @@ private suspend fun ScrollState.toEnd() {
     animateScrollTo(maxValue)
 }
 
-private val SetupWidth = 460.dp
+private val SetupWidth = 420.dp
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable internal fun SetupPage(vm: Mailbox, setup: Setup, messages: SnackbarHostState, modifier: Modifier = Modifier) {
@@ -366,15 +372,27 @@ private val SetupWidth = 460.dp
     BoxWithConstraints(modifier.widthIn(max = SetupWidth).imePadding().semantics { paneTitle = pane }) {
         // A wrapped action bar and the keyboard can otherwise leave no room for the focused field.
         val scrollActions = maxHeight < 320.dp
+        val firstAddress = setup.step == Setup.Step.Address && vm.accounts.isEmpty()
+        val title = when {
+            setup.expected != null -> "Sign in again"
+            setup.step == Setup.Step.Servers -> "Mail servers"
+            setup.step == Setup.Step.Connect -> "Connect account"
+            else -> "Add account"
+        }
+        val titleInForm = firstAddress && maxHeight >= 440.dp
         val barHeight = if (scrollActions && LocalDensity.current.fontScale < 1.3f) 48.dp else TopAppBarDefaults.TopAppBarExpandedHeight
         Scaffold(topBar = {
             Bar(scroll.canScrollBackward) {
-                TopAppBar(title = { Text(if (setup.expected == null) "Add account" else "Sign in again", Modifier.semantics { heading() }) }, navigationIcon = {
+                TopAppBar(title = { if (!titleInForm) Text(title, Modifier.semantics { heading() }) }, navigationIcon = {
                     Action(Icons.AutoMirrored.Outlined.ArrowBack, "Back", Modifier.padding(start = 4.dp), onClick = vm::back)
                 }, expandedHeight = barHeight)
             }
         }, bottomBar = { if (!scrollActions && setup.step != Setup.Step.Address) SetupActions(setup) }, snackbarHost = { SnackbarHost(messages) }) { padding ->
-            Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).verticalScroll(scroll)) {
+            val available = (maxHeight - padding.calculateTopPadding() - padding.calculateBottomPadding()).coerceAtLeast(0.dp)
+            Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).verticalScroll(scroll).heightIn(min = available),
+                verticalArrangement = if (firstAddress) Arrangement.spacedBy(0.dp, BiasAlignment.Vertical(-0.3f)) else Arrangement.Top) {
+                if (titleInForm) Text(title, Modifier.padding(horizontal = Edge).padding(bottom = 12.dp).semantics { heading() },
+                    style = MaterialTheme.typography.headlineSmall)
                 SetupFields(vm, setup)
                 if (scrollActions && setup.step != Setup.Step.Address) SetupActions(setup)
             }
@@ -383,7 +401,8 @@ private val SetupWidth = 460.dp
 }
 
 @Composable private fun SetupFields(vm: Mailbox, setup: Setup) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = Edge).padding(top = 8.dp, bottom = 24.dp)) {
+    val inset = if (LocalDensity.current.fontScale >= 1.3f) 16.dp else Edge
+    Column(Modifier.fillMaxWidth().padding(horizontal = inset).padding(top = 8.dp, bottom = 24.dp)) {
         val form = setup.form
         when (setup.step) {
             Setup.Step.Address -> AddressStep(vm, setup)
@@ -410,23 +429,32 @@ private const val INCOMPLETE_ADDRESS = "email"
         Text(text, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color, style = MaterialTheme.typography.bodyMedium)
     }
 
-@Composable private fun ColumnScope.AddressAction(vm: Mailbox, setup: Setup) {
+@Composable private fun AddressAction(vm: Mailbox, setup: Setup) {
     val activity = LocalActivity.current
     val provider = setup.route?.provider?.takeIf(vm::available)
     val below = Modifier.padding(top = 16.dp)
     if (provider != null) ProviderButton(provider, activity != null, below) {
         vm.signIn(activity!!, provider, address = setup.address.text.trim().toString())
-    } else MainButton("Continue", below.align(Alignment.End), setup.route == null, setup::find)
+    } else if (setup.route == null) {
+        SetupButton("Continue", below.fillMaxWidth(), setup.address.text.isNotBlank() && !setup.incompleteAddress, setup::find)
+    }
 }
 
-/** One filled button: the next step. */
+@Composable private fun SetupButton(label: String, modifier: Modifier, enabled: Boolean, onClick: () -> Unit) {
+    Button(onClick, modifier.heightIn(min = 50.dp), enabled, shape = MaterialTheme.shapes.medium,
+        colors = ButtonDefaults.buttonColors(MaterialTheme.colorScheme.secondary, MaterialTheme.colorScheme.onSecondary)) {
+        Text(label, style = MaterialTheme.typography.titleMedium)
+    }
+}
+
 @Composable private fun SetupActions(setup: Setup) {
     if (setup.load == Setup.Load.Loading) return
-    val edge = Modifier.padding(horizontal = Edge - 12.dp)
     val editable = setup.step == Setup.Step.Connect && setup.expected == null
+    val paired = editable && LocalDensity.current.fontScale < 1.3f
+    val primary = Modifier.fillMaxWidth(if (paired) 0.5f else 1f).padding(horizontal = Edge - 12.dp)
     ActionBar(if (editable || setup.connecting) Arrangement.SpaceBetween else Arrangement.End) {
         if (setup.load == Setup.Load.Failed) {
-            MainButton("Try again", edge, true, setup::retryLoad)
+            SetupButton("Try again", primary, true, setup::retryLoad)
         } else if (setup.connecting) {
             Busy("Connecting…", Modifier.padding(horizontal = 12.dp))
             TextButton(onClick = setup::stop) { Text("Cancel") }
@@ -434,11 +462,11 @@ private const val INCOMPLETE_ADDRESS = "email"
             if (editable) TextButton(onClick = setup::edit) { Text("Edit servers") }
             when (setup.step) {
                 Setup.Step.Address -> Unit
-                Setup.Step.Servers -> MainButton("Continue", edge, setup.form?.settings != null, setup::review)
+                Setup.Step.Servers -> SetupButton("Continue", primary, setup.form?.settings != null, setup::review)
                 Setup.Step.Connect -> {
                     val field = setup.password
                     val outgoingField = setup.outgoingPassword
-                    MainButton("Connect", edge, setup.ready) { setup.connect(field, outgoingField) }
+                    SetupButton("Connect", primary, setup.ready) { setup.connect(field, outgoingField) }
                 }
             }
         }
@@ -491,6 +519,7 @@ private fun MailSettings.unavailableReason() = when {
     val issue = refused ?: if (digits && state.number() == null) "Enter a port from 1 to 65535." else null
     val support = issue ?: hint
     OutlinedTextField(state, modifier.semantics { if (issue != null) error(issue) },
+        shape = MaterialTheme.shapes.medium,
         label = { Text(label) }, lineLimits = TextFieldLineLimits.SingleLine, isError = issue != null,
         supportingText = if (support == null) null else { { Text(support, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } },
         inputTransformation = if (!digits) InputTransformation.maxLength(512)
@@ -501,21 +530,35 @@ private fun MailSettings.unavailableReason() = when {
 
 @Composable private fun ServersStep(form: ServerForm, known: Boolean) {
     var typing by remember { mutableStateOf(false) }
+    val advanced = form.advanced
     val smtpFocus = remember { FocusRequester() }
-    if (!known) Note("Enter the server names from your mail provider.", Modifier.padding(bottom = 16.dp))
-    Heading("Incoming mail")
-    Line("Incoming protocol", detail = form.provider.protocol, inset = 0.dp) { typing = true }
+    if (!known && !advanced) Note("Enter the server names from your mail provider.", Modifier.padding(bottom = 8.dp))
+    if (advanced) Heading("Incoming mail")
+    Line("Incoming protocol", detail = form.provider.protocol, inset = 0.dp, trailing = {
+        Icon(Icons.Outlined.KeyboardArrowDown, null)
+    }) { typing = true }
     val showHints = known || form.provider == Provider.pop3 || form.host.text.isNotBlank() || form.smtpHost.text.isNotBlank()
     key(form.provider) {
-        Server("Incoming", form.host, form.port, form.user, if (showHints) form.provider.protocol else null) {
+        Server("Incoming", form.host, form.port, form.user, if (showHints) form.provider.protocol else null, advanced) {
             smtpFocus.requestFocus()
         }
     }
-    EncryptionChoice("Incoming encryption", form.incomingStartTls, form.provider, form::encryptIncoming)
-    Heading("Outgoing mail", Modifier.padding(top = 24.dp, bottom = 4.dp))
-    Server("Outgoing", form.smtpHost, form.smtpPort, form.smtpUser, if (showHints) "SMTP" else null,
+    if (advanced) {
+        EncryptionChoice("Incoming encryption", form.incomingStartTls, form.provider, form::encryptIncoming)
+        Heading("Outgoing mail", Modifier.padding(top = 24.dp, bottom = 4.dp))
+    } else Spacer(Modifier.height(12.dp))
+    Server("Outgoing", form.smtpHost, form.smtpPort, form.smtpUser, if (showHints) "SMTP" else null, advanced,
         Modifier.focusRequester(smtpFocus))
-    EncryptionChoice("Outgoing encryption", form.startTls, choose = form::encrypt)
+    if (advanced) EncryptionChoice("Outgoing encryption", form.startTls, choose = form::encrypt)
+    Line("Advanced", Modifier.padding(top = 8.dp).semantics {
+        stateDescription = if (advanced) "Expanded" else "Collapsed"
+    }, inset = 0.dp, trailing = {
+        Icon(if (advanced) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown, null)
+    }) { form.advanced = !advanced }
+    if (!advanced && (form.port.number() == null || form.smtpPort.number() == null ||
+        form.user.text.isBlank() || form.smtpUser.text.isBlank())) {
+        Note("Check the ports and user names in Advanced.", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+    }
     if (typing) Choice("Incoming protocol", listOf(Provider.imap, Provider.pop3).map { it to it.protocol }, form.provider,
         "IMAP keeps this device and the server in step. POP3 only downloads mail.", { typing = false }, form::choose)
 }
@@ -534,9 +577,12 @@ private fun encryption(startTls: Boolean, incoming: Provider? = null) = when {
 }
 
 @Composable private fun Server(direction: String, host: TextFieldState, port: TextFieldState, user: TextFieldState,
-                               protocol: String?, hostModifier: Modifier = Modifier, next: (() -> Unit)? = null) {
+                               protocol: String?, advanced: Boolean, modifier: Modifier = Modifier, next: (() -> Unit)? = null) {
     val hint = if (protocol != null && host.text.isBlank()) "Enter your provider’s $protocol server." else null
-    Input(host, "$direction server", KeyboardType.Uri, hostModifier.fillMaxWidth(), hint = hint)
+    Input(host, "$direction server", KeyboardType.Uri, modifier.fillMaxWidth(),
+        if (advanced || next != null) ImeAction.Next else ImeAction.Done,
+        hint = hint, perform = if (advanced) null else next)
+    if (!advanced) return
     Input(port, "$direction port", KeyboardType.Number, Modifier.fillMaxWidth().padding(top = 8.dp), digits = true)
     Input(user, "$direction user name", KeyboardType.Email, Modifier.fillMaxWidth().padding(top = 8.dp),
         if (next == null) ImeAction.Done else ImeAction.Next,
@@ -551,20 +597,26 @@ private fun encryption(startTls: Boolean, incoming: Provider? = null) = when {
     val outgoingFocus = remember { FocusRequester() }
     @Composable fun Destination(title: String, host: String, how: String, user: String) {
         Column(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {}) {
-            Heading(title, Modifier.padding(top = 16.dp))
-            Text(host, Modifier.fillMaxWidth(), style = MaterialTheme.typography.bodyLarge)
+            Heading(title)
+            Text(host, Modifier.fillMaxWidth(), style = MaterialTheme.typography.titleMedium)
             Note(how, Modifier.fillMaxWidth())
             if (user != servers.email) Note("User name $user")
         }
     }
     Text(servers.email, style = MaterialTheme.typography.titleMedium)
-    if (setup.expected == null) Note(MAIL_ACCESS, Modifier.padding(vertical = 8.dp))
-    val incoming = encryption(servers.incomingStartTls, servers.provider)
-    Destination("Incoming mail", servers.incomingHost, "${servers.provider.protocol}, port ${servers.incomingPort}, $incoming", servers.username)
-    Destination("Outgoing mail", servers.smtpHost, "SMTP, port ${servers.smtpPort}, ${encryption(servers.startTls)}", servers.smtpUsername)
+    Surface(Modifier.padding(top = 12.dp), shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainerLow) {
+        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), Arrangement.spacedBy(10.dp)) {
+            val incoming = encryption(servers.incomingStartTls, servers.provider)
+            Destination("Incoming mail", servers.incomingHost, "${servers.provider.protocol}, port ${servers.incomingPort}, $incoming", servers.username)
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Destination("Outgoing mail", servers.smtpHost, "SMTP, port ${servers.smtpPort}, ${encryption(servers.startTls)}", servers.smtpUsername)
+        }
+    }
     if (setup.expected != null) Note("To change servers, remove this account and add it again.", Modifier.padding(top = 8.dp))
-    else Note(if (servers.provider == Provider.pop3) "Drafts, moving mail to Done, labels and other changes stay on this device." else "Drafts stay on this device.",
-        Modifier.padding(top = 8.dp))
+    else {
+        Note(MAIL_ACCESS, Modifier.padding(top = 12.dp))
+        Note(if (servers.provider == Provider.pop3) "Drafts, moving mail to Done, labels and other changes stay on this device." else "Drafts stay on this device.")
+    }
     Row(Modifier.fillMaxWidth().padding(top = 8.dp).toggleable(separate, enabled = !setup.connecting, role = Role.Checkbox,
         onValueChange = setup::useDifferentSmtpPassword).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
         Checkbox(separate, onCheckedChange = null, enabled = !setup.connecting)
@@ -573,12 +625,12 @@ private fun encryption(startTls: Boolean, incoming: Provider? = null) = when {
     }
     // Says where the passwords go before there is a field to type one in.
     Note((if (separate) "Each server receives only its own app password." else "Both servers receive this app password.") +
-        " Create app passwords in your provider’s security settings. Do not use your normal password." +
+        " Do not use your normal password." +
         when {
             !setup.canRetrySaved -> ""
             separate -> " Leave both fields empty to retry the saved passwords."
             else -> " Leave this field empty to retry the saved password."
-        }, Modifier.padding(top = 8.dp))
+        }, Modifier.padding(top = 4.dp))
     key(field, outgoingField) {
         PasswordInput(field, if (separate) "Incoming app password" else "App password", !setup.connecting,
             if (separate) ImeAction.Next else ImeAction.Done, next = if (separate) { { outgoingFocus.requestFocus() } } else null)
@@ -592,6 +644,7 @@ private fun encryption(startTls: Boolean, incoming: Provider? = null) = when {
     var visible by remember(state, enabled) { mutableStateOf(false) }
     val whitespaceOnly = state.text.isNotEmpty() && state.text.isBlank()
     OutlinedSecureTextField(state, modifier.fillMaxWidth().padding(top = 16.dp), enabled = enabled, label = { Text(label) },
+        shape = MaterialTheme.shapes.medium,
         isError = whitespaceOnly,
         supportingText = if (whitespaceOnly) { { Text("A password can’t contain only spaces.") } } else null,
         trailingIcon = {

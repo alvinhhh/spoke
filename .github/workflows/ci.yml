@@ -68,6 +68,14 @@ jobs:
           scripts/build-apple.sh test-simulator Debug
       - run: scripts/build-rust.sh ios && scripts/build-apple.sh ios Release
       - run: SPOKE_APPLE_SPEC=registered.yml scripts/build-apple.sh simulator Release
+      - name: Show failed Apple test assertions
+        if: failure()
+        run: |
+          for result in target/apple-*-tests-Debug/Logs/Test/*.xcresult; do
+            [ -d "$result" ] || continue
+            xcrun xcresulttool get test-results summary --path "$result" |
+              jq -r '.testFailures[] | [.targetName, .testIdentifierString, .failureText] | join(" ")'
+          done
 
   android:
     runs-on: ubuntu-24.04

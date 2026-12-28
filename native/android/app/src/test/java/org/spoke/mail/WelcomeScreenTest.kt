@@ -37,7 +37,7 @@ class WelcomeScreenTest {
 
     private fun button(text: String) = rule.onNode(hasText(text) and hasClickAction())
     private fun heading(text: String) = rule.onNode(hasText(text) and isHeading())
-    private val access = "Spoke reads, organizes and sends mail for the account you choose, and keeps a copy on this device."
+    private val access = "Spoke reads, organizes and sends mail. A copy stays on this device."
     private val choices = listOf("Sign in with Google", "Sign in with Microsoft", "Other email account")
 
     @Test fun welcomeOffersOnlyTheThreeAccountChoices() {

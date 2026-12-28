@@ -34,11 +34,12 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertNil(cursor.key)
     }
 
-    private func ready(_ predicate: @MainActor () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {
+    private func ready(waitingFor state: String = "mail state", _ predicate: @MainActor () -> Bool,
+                       file: StaticString = #filePath, line: UInt = #line) async throws {
         let until = ContinuousClock.now.advanced(by: .seconds(30))
         while !predicate() {
             if ContinuousClock.now >= until {
-                XCTFail("Timed out waiting for mail state", file: file, line: line)
+                XCTFail("Timed out waiting for \(state)", file: file, line: line)
                 throw MailFailure(code: "timeout")
             }
             try await Task.sleep(for: .milliseconds(25))
@@ -1992,6 +1993,24 @@ final class InboxWindowTests: XCTestCase {
         await engine.shutdown()
     }
 
+    func testRuleDescribesWhatMustMatchBeforeSaving() {
+        var rule = LocalRule(label: "Receipts", subject: "   ")
+        XCTAssertFalse(rule.canSave)
+        XCTAssertTrue(rule.summary.isEmpty)
+        rule.subject = "receipt"
+        XCTAssertTrue(rule.canSave)
+        XCTAssertEqual(rule.summary, "Subject contains “receipt”")
+        rule.domain = "paper.example"
+        rule.recipient = "studio@example.com"
+        rule.hasAttachment = false
+        XCTAssertEqual(rule.summary, "From @paper.example · To or Cc studio@example.com · Subject contains “receipt” · No files")
+        rule.sender = "sales@paper.example"
+        XCTAssertFalse(rule.canSave)
+        rule.domain = nil
+        XCTAssertTrue(rule.canSave)
+        XCTAssertTrue(rule.summary.hasPrefix("From sales@paper.example · "))
+    }
+
     func testLocalLabelsAndInboxHistoryAreBoundToWork() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -3086,34 +3105,43 @@ final class InboxWindowTests: XCTestCase {
         }
 
         window.appearance = NSAppearance(named: .aqua)
-        try await ready { window.firstResponder is NSTextView }
+        try await ready(waitingFor: "email address focus") { window.firstResponder is NSTextView }
         try await record(window, "server-email")
         try typeAndContinue("incomplete")
-        try await ready { (window.firstResponder as? NSTextView)?.string == "incomplete" }
+        try await ready(waitingFor: "refused address to regain focus") {
+            (window.firstResponder as? NSTextView)?.string == "incomplete"
+        }
         try await record(window, "server-incomplete")
         XCTAssertEqual((window.firstResponder as? NSTextView)?.string, "incomplete")
         try typeAndContinue("ada@icloud.com")
-        try await ready { (window.firstResponder as? NSTextView)?.delegate is NSSecureTextField }
+        try await ready(waitingFor: "iCloud app password focus") {
+            (window.firstResponder as? NSTextView)?.delegate is NSSecureTextField
+        }
         try await record(window, "server-credentials")
         XCTAssertNil(window.attachedSheet)
         XCTAssertTrue((window.firstResponder as? NSTextView)?.delegate is NSSecureTextField)
         XCTAssertTrue(mail.accounts.isEmpty)
         mail.sheet = nil
-        try await ready { !(window.firstResponder is NSTextView) }
+        try await ready(waitingFor: "closed account form to resign focus") { !(window.firstResponder is NSTextView) }
 
         window.appearance = NSAppearance(named: .darkAqua)
         window.setContentSize(NSSize(width: 396, height: 608))
         mail.signIn(.imap)
-        try await ready { window.firstResponder is NSTextView }
+        try await ready(waitingFor: "reopened email field") { window.firstResponder is NSTextView }
         try typeAndContinue("ada@custom.example")
-        try await ready { (window.firstResponder as? NSTextView)?.string == "" }
+        try await ready(waitingFor: "incoming server focus") { (window.firstResponder as? NSTextView)?.string == "" }
         try await record(window, "server-fields")
         XCTAssertEqual((window.firstResponder as? NSTextView)?.string, "")
         XCTAssertFalse((window.firstResponder as? NSTextView)?.delegate is NSSecureTextField)
         try typeAndContinue("imap.custom.example")
-        try await ready { (window.firstResponder as? NSTextView)?.string == "" }
+        try await ready(waitingFor: "outgoing server focus after Return") {
+            (window.firstResponder as? NSTextView)?.string == ""
+        }
+        XCTAssertFalse((window.firstResponder as? NSTextView)?.delegate is NSSecureTextField)
         try typeAndContinue("smtp.custom.example")
-        try await ready { (window.firstResponder as? NSTextView)?.delegate is NSSecureTextField }
+        try await ready(waitingFor: "custom server app password focus") {
+            (window.firstResponder as? NSTextView)?.delegate is NSSecureTextField
+        }
         try await record(window, "server-password")
         XCTAssertNil(window.attachedSheet)
         XCTAssertTrue(mail.accounts.isEmpty)

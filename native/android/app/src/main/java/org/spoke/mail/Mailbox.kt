@@ -675,12 +675,10 @@ internal class Mailbox(
             finally {
                 val done = receipts.filter { it.changed > 0 }
                 val count = done.sumOf { it.changed }
-                if (count > 0) {
-                    if (number != null) {
-                        archiveNotices.complete(number, count,
-                            name = name.takeIf { count == keys.size }, eligible = { canNameArchive(namedKey) }) { undo(done) }
-                    } else notice = Notice(if (count == 1) one else "$count threads $many", "Undo") { undo(done) }
-                }
+                if (number != null) {
+                    archiveNotices.complete(number, count,
+                        name = name.takeIf { count == keys.size }, eligible = { canNameArchive(namedKey) }) { undo(done) }
+                } else if (count > 0) notice = Notice(if (count == 1) one else "$count threads $many", "Undo") { undo(done) }
                 pendingEdits--
                 if (pendingEdits == 0) reload()
                 if (opened in keys) loadThread()
@@ -1032,8 +1030,9 @@ internal class Mailbox(
         cancelThreadDraft()
         labeling = Labeling(organizer, scope, account, thread, { notice = it }, { reload(); loadThread() },
             archiveNotices::submit) { number, receipt, keys ->
+            archiveNotices.complete(number, receipt?.changed ?: 0) { undo(listOfNotNull(receipt)) }
+            if (receipt == null || receipt.changed == 0) return@Labeling
             if (opened in keys) closeThread()
-            archiveNotices.complete(number, receipt.changed) { undo(listOf(receipt)) }
             reload(); records.refresh()
         }
     }

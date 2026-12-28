@@ -92,7 +92,7 @@ class MailboxTest {
         assertEquals(620, vm.selected?.size)
         vm.act(Target.Selection, Mutation.archive); runCurrent()
         assertEquals(listOf(500, 120), host.fake.operations("mutate").map { it.keys().size })
-        assertEquals("620 threads moved to Done · #1", vm.notice?.text)
+        assertEquals("620 threads moved to Done", vm.notice?.text)
         vm.notice!!.perform(); runCurrent()
         assertEquals(2, host.fake.operations("undo").size)
         assertTrue(host.fake.messages.all { it.folder == "inbox" })
@@ -457,7 +457,7 @@ class MailboxTest {
         vm.act(Target.One(quote), Mutation.archive)
         assertFalse(quote in vm.keys())
         runCurrent()
-        assertEquals("Moved to Done · #1: Revised quote for the print run" to "Undo", vm.notice!!.text to vm.notice!!.action)
+        assertEquals("Moved to Done: Revised quote for the print run" to "Undo", vm.notice!!.text to vm.notice!!.action)
         vm.notice!!.perform(); runCurrent()
         assertEquals(quote, vm.keys().first())
         // Nothing changed, so there is nothing to undo.

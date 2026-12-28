@@ -289,7 +289,7 @@ private val Account.access get() = when {
 
 // Adding a mailbox
 
-internal const val MAIL_ACCESS = "Spoke reads, organizes and sends mail for the account you choose, and keeps a copy on this device."
+internal const val MAIL_ACCESS = "Spoke reads, organizes and sends mail. A copy stays on this device."
 private const val SERVERS = "IMAP or POP3"
 
 /** The providers whose own sign-in this build can open. */

@@ -145,7 +145,8 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                 Column(Modifier.padding(start = if (back == null) Edge - 16.dp else 0.dp)) {
                     Text(vm.listAccountName(account.id), color = LocalPalette.current.accountInk(account.provider),
                         style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (earlier && list.firstVisibleItemIndex > 0 && LocalDensity.current.fontScale < 1.4f) {
+                    val pastSubject by remember(list) { derivedStateOf { list.firstVisibleItemIndex > 0 } }
+                    if (earlier && pastSubject && LocalDensity.current.fontScale < 1.4f) {
                         Text(delivered?.subject.orEmpty().ifBlank { "No subject" }, style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }

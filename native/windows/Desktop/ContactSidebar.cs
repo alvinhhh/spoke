@@ -434,6 +434,84 @@ internal sealed partial class Workspace
         if (preview.Viewer is { } viewer && dialog == viewer) viewer.Hide();
     }
 
+    private ContentDialog ContactConversation(string subject, Message[] messages, Func<bool> current)
+    {
+        var viewer = new ContentDialog();
+        AutomationProperties.SetName(viewer, subject);
+        var close = IconButton("\uE711", "Close conversation", "Esc");
+        close.Click += (_, _) => viewer.Hide();
+        var title = Theme.Text(subject, Theme.Heading);
+        title.VerticalAlignment = VerticalAlignment.Center;
+        title.IsTextSelectionEnabled = true;
+        title.TextWrapping = TextWrapping.Wrap;
+        title.MaxLines = 2;
+        title.TextTrimming = TextTrimming.CharacterEllipsis;
+        ToolTipService.SetToolTip(title, subject);
+
+        var layout = new Grid { ColumnSpacing = 12, RowSpacing = 12 };
+        layout.ColumnDefinitions.Add(new());
+        layout.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        layout.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        layout.RowDefinitions.Add(new());
+        Place(layout, close, 0, 1);
+        Place(layout, title, 0);
+        var content = Column(8);
+        if (messages.Length == 0) content.Children.Add(Theme.Text("No messages to show on this device.", Theme.Secondary));
+        for (int i = 0; i < messages.Length; i++)
+        {
+            if (i > 0) content.Children.Add(new Rectangle { Style = Theme.Get<Style>("LineStyle") });
+            content.Children.Add(ContactMessage(messages[i], subject, messages.Length > 1, i == 0, current));
+        }
+        Place(layout, SourcePage(content, "Conversation, newest message first"), 1, 0, 2);
+        viewer.Content = layout;
+        return viewer;
+    }
+
+    private StackPanel ContactMessage(Message message, string subject, bool foldable, bool newest, Func<bool> current)
+    {
+        var head = Head(message, Soon(message.At));
+        var details = Column(4);
+        string actual = Named(message.Subject);
+        if (actual != subject) details.Children.Add(ModelText(actual));
+        if (message.To.Length > 0) details.Children.Add(ReaderMetadata("To " + string.Join(", ", message.To)));
+        if (message.Cc.Length > 0) details.Children.Add(ReaderMetadata("Cc " + string.Join(", ", message.Cc)));
+        // Keep the preview selectable and plain text, independent of the active reader's links and actions.
+        if (message.Labels.Contains("spoke:body-unavailable")) details.Children.Add(Theme.Text("Part of this message is unavailable."));
+        var body = ModelText(message.Body.Length == 0 ? "(Empty)" : message.Body);
+        body.FontSize = 15;
+        body.LineHeight = 24;
+        body.Margin = new(0, 10, 0, 4);
+        details.Children.Add(body);
+        foreach (var attachment in AttachmentRows(message, current)) details.Children.Add(attachment);
+        if (!foldable) return Column(4, head, details);
+
+        var fold = new Disclosure { Expanded = newest, Margin = new(0), Padding = new(4) };
+        AutomationProperties.SetHeadingLevel(fold, AutomationHeadingLevel.Level2);
+        AutomationProperties.SetHeadingLevel(head.Children[0], AutomationHeadingLevel.None);
+        var preview = Theme.Text(actual != subject ? actual : Excerpt(message.Body), Theme.Secondary);
+        preview.TextWrapping = TextWrapping.NoWrap;
+        preview.TextTrimming = TextTrimming.CharacterEllipsis;
+        var label = Column(2, head, preview);
+        void Update()
+        {
+            details.Visibility = Shown(fold.Expanded);
+            bool show = !fold.Expanded && preview.Text.Length > 0;
+            preview.Visibility = Shown(show);
+            string name = $"{Sender(message)}, {When(message.At)}";
+            AutomationProperties.SetName(fold, show ? $"{name}, {preview.Text}" : name);
+        }
+        fold.Show(label, Sender(message));
+        Update();
+        fold.Click += (_, _) =>
+        {
+            if (!current()) return;
+            if (HasFocus(details)) fold.Focus(FocusState.Programmatic);
+            fold.Expanded = !fold.Expanded;
+            Update();
+        };
+        return Column(4, fold, details);
+    }
+
     private async Task OpenContactThread(ContactVisit visit, ContactThread item)
     {
         if (visit.Profile is not { } profile) return;
@@ -452,12 +530,7 @@ internal sealed partial class Workspace
         {
             var messages = await visit.Store.RelatedMessages(visit.Row.Key, profile, item, read.Token);
             if (!Current() || dialog != null) return;
-            var content = Column(8);
-            for (int i = 0; i < messages.Length; i++)
-                content.Children.Add(ConversationRow(messages[i], i == 0, Current));
-            if (messages.Length == 0) content.Children.Add(Theme.Text("No messages to show on this device.", Theme.Secondary));
-            var viewer = new ContentDialog { Title = Named(item.Subject), Content = SourcePage(content, "Conversation, newest message first"),
-                CloseButtonText = "Close conversation", DefaultButton = ContentDialogButton.Close };
+            var viewer = ContactConversation(Named(item.Subject), messages, Current);
             viewer.Opened += (_, _) => { if (!Current()) viewer.Hide(); };
             viewer.Closing += (_, _) =>
             {

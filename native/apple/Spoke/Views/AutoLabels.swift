@@ -28,74 +28,128 @@ struct AutoLabels: View {
 
     var body: some View {
         SheetFrame(heading, doneTitle: editing != nil ? "Cancel" : cleanup ? "Back" : "Done", done: close) {
-            Form {
-                Section { Text(verbatim: account.email).mailAddressLayout().foregroundStyle(MailColor.secondary).textSelection(.enabled) }
-                if let draft = Binding($editing) {
-                    RuleFields(rule: draft)
-                } else if cleanup {
-                    Section {
-                        TextField("Email address", text: $sender)
-                            .textContentType(.emailAddress)
-                            .autocorrectionDisabled()
-                            #if os(iOS)
-                            .textInputAutocapitalization(.never)
-                            .keyboardType(.emailAddress)
-                            .submitLabel(.go)
-                            #endif
-                            .onSubmit { previewCleanup() }
-                        Button("Review conversations", action: previewCleanup).disabled(cleanupAddress.isEmpty)
-                    } header: { Text("From") } footer: {
-                        Text("Only conversations older than seven days. Starred mail, drafts, snoozes and active reminders are excluded.")
+            page
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    if issue != nil || applied != nil || editing != nil {
+                        actions
                     }
-                } else if let index {
-                    if let context, let thread { threadSection(context, thread) }
-                    ruleSection(index)
-                    let previous = index.undo.filter { $0.receipt != applied?.result.receipt }
-                    if !previous.isEmpty { appliedSection(previous) }
-                } else if issue != nil {
-                    Button("Reload") { run { try await load($0) } }
-                } else {
-                    ProgressView().controlSize(.small)
                 }
+                .disabled(working)
+                .task(id: account.id) {
+                    guard let engine = model.engine else { return }
+                    do { try await load(engine) } catch is CancellationError {} catch { issue = "Couldn’t load labels." }
+                }
+                .interactiveDismissDisabled(working)
+                .sheet(item: $review) { item in
+                    LabelReview(account: account, source: item.preview, purpose: item.purpose) { result in
+                        self.review = nil
+                        switch result {
+                        case let .archived(receipt):
+                            model.recordCleanup(receipt, account: account.id)
+                            model.sheet = nil
+                            dismiss()
+                        case let .applied(label, result):
+                            applied = (label, result)
+                            model.reload()
+                            run { try await load($0) }
+                        }
+                    }
+                }
+                .mailPrompt("Delete this rule?", isPresented: Binding(
+                    get: { deleting != nil }, set: { if !$0 { deleting = nil } }
+                ), titleVisibility: .visible, presenting: deleting) { row in
+                    MailPromptAction("Cancel", role: .cancel) {}
+                    MailPromptAction("Delete rule", role: .destructive) {
+                        change(.init(accountId: account.id, action: .delete, id: row.id))
+                    }
+                } message: { _ in Text("Existing labels will stay on their messages.") }
+        }
+    }
+
+    /// The Mac overview reads like Settings. Editing keeps the grouped form on both platforms.
+    private var page: some View {
+        #if os(macOS)
+        // One container for both, so changing between them never restarts the task or closes a review.
+        VStack(spacing: 0) {
+            if editing == nil && !cleanup {
+                HStack(spacing: 9) {
+                    ContactPortrait(name: account.shortName, address: account.email, size: 24)
+                    Text(verbatim: account.email).mailAddressLayout().foregroundStyle(MailColor.secondary)
+                        .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                        .help(Text(verbatim: account.email))
+                    Spacer(minLength: 0)
+                }.padding(.horizontal, 19).frame(height: 44)
+                ComposerRule()
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 24) { overview }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 19).padding(.vertical, 20)
+                }
+            } else {
+                form
             }
-            .formStyle(.grouped)
-            #if os(iOS)
-            .scrollDismissesKeyboard(.interactively)
+        }
+        #else
+        form
+        #endif
+    }
+
+    private var form: some View {
+        Form {
+            Section { Text(verbatim: account.email).mailAddressLayout().foregroundStyle(MailColor.secondary).textSelection(.enabled) }
+            if let draft = Binding($editing) {
+                RuleFields(rule: draft)
+            } else if cleanup {
+                Section {
+                    TextField("Email address", text: $sender)
+                        .textContentType(.emailAddress)
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textInputAutocapitalization(.never)
+                        .keyboardType(.emailAddress)
+                        .submitLabel(.go)
+                        #endif
+                        .onSubmit { previewCleanup() }
+                    Button("Review conversations", action: previewCleanup).disabled(cleanupAddress.isEmpty)
+                } header: { Text("From") } footer: {
+                    Text("Only conversations older than seven days. Starred mail, drafts, snoozes and active reminders are excluded.")
+                }
+            } else {
+                #if os(iOS)
+                overview
+                #endif
+            }
+        }
+        .formStyle(.grouped)
+        #if os(iOS)
+        .scrollDismissesKeyboard(.interactively)
+        #endif
+    }
+
+    @ViewBuilder private var overview: some View {
+        if let index {
+            if let context, let thread { threadSection(context, thread) }
+            ruleSection(index)
+            let previous = index.undo.filter { $0.receipt != applied?.result.receipt }
+            if !previous.isEmpty { appliedSection(previous) }
+            #if os(macOS)
+            ComposerRule()
+            Button { startCleanup() } label: { RuleLine(title: "Clean up a sender…", symbol: "archivebox") }
+                .buttonStyle(ComposerRowStyle())
+                .padding(.top, -12)
             #endif
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if issue != nil || applied != nil || editing != nil {
-                    actions
-                }
-            }
-            .disabled(working)
-            .task(id: account.id) {
-                guard let engine = model.engine else { return }
-                do { try await load(engine) } catch is CancellationError {} catch { issue = "Couldn’t load labels." }
-            }
-            .interactiveDismissDisabled(working)
-            .sheet(item: $review) { item in
-                LabelReview(account: account, source: item.preview, purpose: item.purpose) { result in
-                    self.review = nil
-                    switch result {
-                    case let .archived(receipt):
-                        model.recordCleanup(receipt, account: account.id)
-                        model.sheet = nil
-                        dismiss()
-                    case let .applied(label, result):
-                        applied = (label, result)
-                        model.reload()
-                        run { try await load($0) }
-                    }
-                }
-            }
-            .mailPrompt("Delete this rule?", isPresented: Binding(
-                get: { deleting != nil }, set: { if !$0 { deleting = nil } }
-            ), titleVisibility: .visible, presenting: deleting) { row in
-                MailPromptAction("Cancel", role: .cancel) {}
-                MailPromptAction("Delete rule", role: .destructive) {
-                    change(.init(accountId: account.id, action: .delete, id: row.id))
-                }
-            } message: { _ in Text("Existing labels will stay on their messages.") }
+        } else if issue != nil {
+            #if os(macOS)
+            Button { run { try await load($0) } } label: { RuleLine(title: "Reload", symbol: "arrow.clockwise") }
+                .buttonStyle(ComposerRowStyle())
+            #else
+            Button("Reload") { run { try await load($0) } }
+            #endif
+        } else {
+            ProgressView().controlSize(.small)
+                #if os(macOS)
+                .frame(maxWidth: .infinity)
+                #endif
         }
     }
 
@@ -148,6 +202,43 @@ struct AutoLabels: View {
         return cleanup ? "Sender cleanup" : "Auto-labels"
     }
 
+    #if os(macOS)
+    @ViewBuilder private func ruleSection(_ index: Labels.Index) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("Rules").font(.headline).foregroundStyle(MailColor.ink).accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 8)
+                Button("New rule…") { edit(LocalRule()) }.buttonStyle(DeliveryButtonStyle())
+            }
+            if !index.rules.isEmpty {
+                VStack(spacing: 2) {
+                    ForEach(index.rules, id: \.id) { rule in
+                        HStack(spacing: 8) {
+                            Button { edit(rule) } label: {
+                                RuleLine(title: rule.label, symbol: rule.symbol, detail: rule.summary, stacked: true)
+                            }.buttonStyle(.plain)
+                                .accessibilityHint("Edit rule")
+                            ruleMenu(rule)
+                        }
+                        .padding(.horizontal, 8).pointerHighlight().padding(.horizontal, -8)
+                    }
+                }
+            }
+            Text("Labels apply on this device. Rules never hide messages.")
+                .font(.callout).foregroundStyle(MailColor.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        if !index.suggestions.isEmpty {
+            LabelGroup("Suggestions") {
+                ForEach(index.suggestions, id: \.label) { rule in
+                    Button { edit(rule) } label: {
+                        RuleLine(title: rule.label, symbol: rule.symbol, detail: rule.summary, opens: true)
+                    }.buttonStyle(ComposerRowStyle())
+                }
+            }
+        }
+    }
+    #else
     @ViewBuilder private func ruleSection(_ index: Labels.Index) -> some View {
         Section {
             ForEach(index.rules, id: \.id) { rule in
@@ -161,19 +252,7 @@ struct AutoLabels: View {
                         .touchTarget()
                     }.buttonStyle(.plain)
                         .accessibilityHint("Edit rule")
-                    Menu {
-                        Button(rule.enabled ? "Pause" : "Enable") {
-                            var updated = rule
-                            updated.enabled.toggle()
-                            save(updated)
-                        }
-                        Button("Apply to existing mail…") { preview(rule) }
-                        Button("Show labeled mail") { search(rule.label) }
-                        Divider()
-                        Button("Delete rule", role: .destructive) { deleting = rule }
-                    } label: { Label(rule.enabled ? "On" : "Off", systemImage: "chevron.down").touchTarget() }
-                        .menuStyle(.borderlessButton).fixedSize()
-                        .accessibilityLabel("Options for \(rule.label), \(rule.enabled ? "on" : "off")")
+                    ruleMenu(rule)
                 }
             }
             Button("New rule…") { edit(LocalRule()) }
@@ -196,9 +275,32 @@ struct AutoLabels: View {
         }
         Button("Clean up a sender…") { startCleanup() }
     }
+    #endif
+
+    private func ruleMenu(_ rule: LocalRule) -> some View {
+        Menu {
+            Button(rule.enabled ? "Pause" : "Enable") {
+                var updated = rule
+                updated.enabled.toggle()
+                save(updated)
+            }
+            Button("Apply to existing mail…") { preview(rule) }
+            Button("Show labeled mail") { search(rule.label) }
+            Divider()
+            Button("Delete rule", role: .destructive) { deleting = rule }
+        } label: {
+            #if os(macOS)
+            Text(rule.enabled ? "On" : "Off")
+            #else
+            Label(rule.enabled ? "On" : "Off", systemImage: "chevron.down").touchTarget()
+            #endif
+        }
+        .menuStyle(.borderlessButton).fixedSize()
+        .accessibilityLabel("Options for \(rule.label), \(rule.enabled ? "on" : "off")")
+    }
 
     @ViewBuilder private func threadSection(_ context: LabelContext, _ thread: Labels.Thread) -> some View {
-        Section("This conversation") {
+        LabelGroup("This conversation") {
             ForEach(context.messages) { message in
                 if let entry = thread.messages.first(where: { $0.messageId == message.id }) {
                     VStack(alignment: .leading, spacing: 6) {
@@ -226,6 +328,9 @@ struct AutoLabels: View {
                             Button("Review older mail…") { startCleanup(message.from) }
                         }.menuStyle(.borderlessButton)
                     }.buttonStyle(.borderless)
+                        #if os(macOS)
+                        .padding(.vertical, 6)
+                        #endif
                 }
             }
         }
@@ -244,7 +349,7 @@ struct AutoLabels: View {
     }
 
     @ViewBuilder private func appliedSection(_ batches: [Labels.Index.Batch]) -> some View {
-        Section("Recent changes") {
+        LabelGroup("Recent changes") {
             ForEach(batches, id: \.receipt) { receipt in
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
@@ -255,6 +360,9 @@ struct AutoLabels: View {
                     Spacer()
                     undoButton(receipt.receipt, label: receipt.label, count: receipt.count)
                 }
+                #if os(macOS)
+                .padding(.vertical, 5)
+                #endif
             }
         }
     }
@@ -337,6 +445,76 @@ struct AutoLabels: View {
         }
     }
 }
+
+/// A form section on iPhone and iPad, and a plain heading over its rows on the Mac.
+private struct LabelGroup<Content: View>: View {
+    let title: String
+    let content: Content
+
+    init(_ title: String, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.content = content()
+    }
+
+    var body: some View {
+        #if os(macOS)
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(.headline).foregroundStyle(MailColor.ink).accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: 2) { content }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+        #else
+        Section(title) { content }
+        #endif
+    }
+}
+
+#if os(macOS)
+/// Every row on the overview keeps its icon and its title in the same columns.
+private struct RuleLine: View {
+    let title: String
+    let symbol: String
+    var detail = ""
+    var stacked = false
+    var opens = false
+
+    var body: some View {
+        HStack(spacing: 9) {
+            Image(systemName: symbol).font(.system(size: 13)).foregroundStyle(MailColor.muted)
+                .frame(width: 18).accessibilityHidden(true)
+            if stacked {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: title).fontWeight(.medium).foregroundStyle(MailColor.ink)
+                    Text(verbatim: detail).font(.callout).foregroundStyle(MailColor.secondary).lineLimit(2)
+                }.multilineTextAlignment(.leading).padding(.vertical, 6)
+            } else {
+                Text(verbatim: title).foregroundStyle(MailColor.ink)
+            }
+            Spacer(minLength: 8)
+            if !stacked && !detail.isEmpty {
+                Text(verbatim: detail).font(.callout).foregroundStyle(MailColor.secondary).lineLimit(1)
+            }
+            if opens {
+                Image(systemName: "chevron.right").font(.caption.weight(.medium))
+                    .foregroundStyle(MailColor.secondary).accessibilityHidden(true)
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+}
+
+private extension LocalRule {
+    /// The suggested labels keep their icon after they become rules.
+    var symbol: String {
+        switch label {
+        case "Newsletters": "newspaper"
+        case "Receipts": "doc.text"
+        case "Travel": "airplane"
+        default: "tag"
+        }
+    }
+}
+#endif
 
 private struct RuleFields: View {
     @Binding var rule: LocalRule

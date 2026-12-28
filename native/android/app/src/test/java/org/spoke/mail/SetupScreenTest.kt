@@ -30,6 +30,7 @@ class SetupScreenTest {
         node.performClick()
     }
     private fun input(label: String) = rule.onNode(hasText(label) and hasSetTextAction())
+    private fun next() = rule.onNode(hasText("Continue") and hasClickAction())
     private fun connect() = rule.onNode(hasText("Connect") and hasClickAction())
     private val separate = "Use a different password for SMTP"
 
@@ -52,27 +53,65 @@ class SetupScreenTest {
         host.settings = Settings(sample = false)
         ActivityScenario.launch(MainActivity::class.java).use {
             openAddress()
-            input("Email address").assertIsFocused()
-            rule.onNode(hasText("Continue") and hasClickAction()).performScrollTo().performClick()
+            next().assertIsNotEnabled()
+            input("Email address").assertIsFocused().performImeAction()
             shownRefusal()
+            next().assertIsNotEnabled()
             input("Email address").assertIsFocused().assertIsDisplayed()
                 .assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Error))
             rule.onNodeWithContentDescription("Back").assertIsDisplayed()
             input("Email address").performTextInput("s")
+            next().assertIsEnabled()
             rule.onNodeWithText(refusal, useUnmergedTree = true).assertDoesNotExist()
-            input("Email address").performTextReplacement("")
+            input("Email address").performTextReplacement("    ")
+            next().assertIsNotEnabled()
             rule.onNodeWithText(refusal, useUnmergedTree = true).assertDoesNotExist()
             input("Email address").performTextInput("s")
             input("Email address").performImeAction()
             shownRefusal()
+            next().assertIsNotEnabled()
             input("Email address").performTextReplacement(FASTMAIL.email)
-            rule.onNode(hasText("Continue") and hasClickAction()).performScrollTo().performClick()
+            next().assertIsEnabled().performScrollTo().performClick()
             input("App password").assertExists()
             assertTrue(host.fake.operations("connectStandard").isEmpty())
         }
     }
 
     @Test fun blankAddressIsRefusedOnItsFocusedFieldUntilItChanges() = blankAddressIsRefusedInView()
+
+    @Test fun manualSetupKeepsServerDetailsAcrossDisclosureAndReview() {
+        host.settings = Settings(sample = false)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openAddress()
+            input("Email address").performTextInput("ada@studio.example")
+            input("Email address").performImeAction()
+            rule.onNodeWithText("Mail servers").assertIsDisplayed()
+            input("Incoming port").assertDoesNotExist()
+            input("Outgoing user name").assertDoesNotExist()
+            input("Incoming server").performTextInput("imap.studio.example")
+            input("Incoming server").performImeAction()
+            input("Outgoing server").assertIsFocused().performTextInput("smtp.studio.example")
+            next().assertIsEnabled()
+            fun advanced() = rule.onNode(hasText("Advanced") and hasClickAction()).performScrollTo().performClick()
+            advanced()
+            input("Incoming port").performScrollTo().performTextReplacement("0")
+            advanced()
+            rule.onNodeWithText("Check the ports and user names in Advanced.").performScrollTo().assertIsDisplayed()
+            next().assertIsNotEnabled()
+            advanced()
+            input("Incoming port").performScrollTo().performTextReplacement("1993")
+            input("Outgoing user name").performScrollTo().performTextReplacement("ada")
+            advanced()
+            next().assertIsEnabled().performClick()
+            rule.onNodeWithText("Connect account").assertIsDisplayed()
+            rule.onNodeWithText("IMAP, port 1993, TLS").assertExists()
+            rule.onNodeWithText("User name ada").assertExists()
+            tap("Edit servers")
+            input("Incoming port").assertTextContains("1993")
+            input("Outgoing user name").assertTextContains("ada")
+            assertTrue(host.fake.operations("connectStandard").isEmpty())
+        }
+    }
 
     // About what a phone on its side has left above its keyboard.
     @Config(qualifiers = "w800dp-h180dp-land-420dpi")
@@ -106,8 +145,11 @@ class SetupScreenTest {
                 assertTrue("$label is ${it.right - it.left} wide", it.right - it.left <= 412.dp)
             }
             val address = column("Email address")
-            val next = rule.onNode(hasText("Continue") and hasClickAction()).getUnclippedBoundsInRoot()
+            val next = next().assertIsNotEnabled().getUnclippedBoundsInRoot()
+            assertTrue("Continue needs a full touch target", next.height >= 48.dp)
+            assertTrue("Address should stay near the center of a tall view", address.top in 160.dp..420.dp)
             assertTrue("Continue starts ${next.top - address.bottom} below", next.top - address.bottom in 0.dp..32.dp)
+            assertEquals(address.left.value, next.left.value, 1f)
             assertEquals(address.right.value, next.right.value, 1f)
             input("Email address").performTextInput(FASTMAIL.email)
             tap("Continue")

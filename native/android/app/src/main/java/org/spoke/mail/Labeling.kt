@@ -65,7 +65,7 @@ internal class Labeling(
     /** Runs after mail got or lost labels. */
     private val changed: () -> Unit,
     private val beginArchive: () -> Long,
-    private val archived: (Long, Receipt, List<ThreadKey>) -> Unit,
+    private val archived: (Long, Receipt?, List<ThreadKey>) -> Unit,
 ) {
     companion object { const val RULES = 100 }
 
@@ -206,8 +206,11 @@ internal class Labeling(
         notify(Notice("${messageCount(chosen.size)} labeled “${rule.label}”", "Undo") { undo(receipt, rule.label) })
         changed()
     }
-    private suspend fun archive(number: Long, sender: String, threads: List<String>) =
-        archived(number, organizer.archive(account.id, sender, threads), threads.map { ThreadKey(account.id, it) })
+    private suspend fun archive(number: Long, sender: String, threads: List<String>) {
+        var receipt: Receipt? = null
+        try { receipt = organizer.archive(account.id, sender, threads) }
+        finally { archived(number, receipt, threads.map { ThreadKey(account.id, it) }) }
+    }
 }
 
 internal fun messageCount(count: Int) = if (count == 1) "1 message" else "$count messages"

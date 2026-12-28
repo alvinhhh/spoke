@@ -68,7 +68,7 @@ class ArchiveReceiptTest {
             main.release(if (secondFirst) 1 else 0)
             runCurrent()
             val first = vm.notice!!
-            assertEquals("Moved to Done · #${if (secondFirst) 2 else 1}", first.text)
+            assertEquals("Moved to Done · Action ${if (secondFirst) 2 else 1}", first.text)
             main.release()
             runCurrent()
             assertSame(first, vm.notice)
@@ -80,7 +80,7 @@ class ArchiveReceiptTest {
             assertTrue(host.fake.thread(restored).all { it.folder == "inbox" })
             assertTrue(host.fake.thread(waiting).all { it.folder == "archive" })
             val next = vm.notice!!
-            assertEquals("Moved to Done · #${if (secondFirst) 1 else 2}", next.text)
+            assertEquals("Moved to Done · Action ${if (secondFirst) 1 else 2}", next.text)
             first.perform()
             runCurrent()
             assertEquals(1, host.fake.operations("undo").size)
@@ -101,7 +101,7 @@ class ArchiveReceiptTest {
             vm.change(vm.settings.copy(preview = InboxPreview.None))
             fixture.main.release()
             runCurrent()
-            assertEquals("Moved to Done · #1", vm.notice!!.text)
+            assertEquals("Moved to Done", vm.notice!!.text)
             fixture.main.holding = false
             vm.notice!!.perform()
             runCurrent()
@@ -124,7 +124,7 @@ class ArchiveReceiptTest {
         assertTrue(fixture.fake.mutationCounts.isEmpty())
         assertEquals(3, fixture.fake.operations("mutate").size)
         assertEquals(2, fixture.fake.messages.count { it.folder == "archive" })
-        assertEquals("2 threads moved to Done · #1", vm.notice!!.text)
+        assertEquals("2 threads moved to Done", vm.notice!!.text)
         vm.notice!!.perform()
         runCurrent()
         assertEquals(listOf("receipt-3", "receipt-1"), fixture.fake.operations("undo").map { it.getValue("receipt").jsonPrimitive.content })
@@ -132,7 +132,7 @@ class ArchiveReceiptTest {
         assertNull(vm.notice)
     }
 
-    @Test fun zeroChangesLeaveNoOfferButStillConsumeTheirSubmissionNumber() = runTest {
+    @Test fun zeroChangesDoNotNumberAnUnrelatedUndo() = runTest {
         val fixture = open()
         fixture.fake.mutationCounts.addLast(0)
         fixture.vm.act(Target.One(quote), Mutation.archive)
@@ -140,12 +140,38 @@ class ArchiveReceiptTest {
         assertNull(fixture.vm.notice)
         fixture.vm.act(Target.One(weekend), Mutation.archive)
         runCurrent()
-        assertEquals("Moved to Done · #2", fixture.vm.notice!!.text)
+        assertEquals("Moved to Done", fixture.vm.notice!!.text)
         fixture.vm.notice!!.perform()
         runCurrent()
         assertEquals(1, fixture.fake.operations("undo").size)
         assertTrue(fixture.fake.thread(quote).all { it.folder == "inbox" })
         assertTrue(fixture.fake.thread(weekend).all { it.folder == "inbox" })
+    }
+
+    @Test fun onlyOverlappingMovesNeedNumbersAndStaleCompletionsCannotReenterTheQueue() {
+        val notices = ArchiveNotices { true }
+        val first = notices.submit()
+        notices.complete(first, 1) {}
+        val original = notices.current!!
+        assertEquals("Moved to Done", original.text)
+        val second = notices.submit()
+        val third = notices.submit()
+        notices.complete(third, 1) {}
+        notices.complete(second, 0) {}
+        notices.complete(second, 1) { fail("Duplicate completion") }
+        assertSame(original, notices.current)
+        assertTrue(notices.dismiss(original))
+        val waiting = notices.current!!
+        assertEquals("Moved to Done · Action 3", waiting.text)
+        assertTrue(notices.dismiss(waiting))
+        assertNull(notices.current)
+
+        val next = notices.submit()
+        notices.complete(next, 1) {}
+        assertEquals("Moved to Done", notices.current!!.text)
+        assertFalse(notices.finish(original, true))
+        assertFalse(notices.finish(waiting, true))
+        assertTrue(notices.finish(notices.current!!, true))
     }
 
     @Test fun lateCompletionDoesNotDisplaceAnOfferToUndoSending() = runTest {
@@ -164,7 +190,7 @@ class ArchiveReceiptTest {
             vm.notice = null
             send.perform()
             assertTrue(canceled)
-            assertEquals("Moved to Done · #1", vm.notice?.text)
+            assertEquals("Moved to Done", vm.notice?.text)
             assertTrue(fixture.fake.operations("undo").isEmpty())
         } finally { fixture.main.resume() }
     }
@@ -186,7 +212,7 @@ class ArchiveReceiptTest {
         assertSame(first, vm.notice)
         vm.notice!!.perform()
         runCurrent()
-        assertEquals("Moved to Done · #2", vm.notice!!.text)
+        assertEquals("Moved to Done · Action 2", vm.notice!!.text)
         vm.notice!!.perform()
         runCurrent()
         assertEquals(2, fixture.fake.operations("undo").size)
@@ -200,7 +226,7 @@ class ArchiveReceiptTest {
         runCurrent()
         val first = vm.notice!!
         assertTrue(vm.finishArchiveNotice(first, performed = false))
-        assertEquals("Moved to Done · #2", vm.notice!!.text)
+        assertEquals("Moved to Done · Action 2", vm.notice!!.text)
         first.perform()
         runCurrent()
         assertTrue(fixture.fake.operations("undo").isEmpty())

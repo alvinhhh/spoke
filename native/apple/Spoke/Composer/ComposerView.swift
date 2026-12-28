@@ -1303,24 +1303,50 @@ private struct ComposerContent: View {
     }
 
     @ViewBuilder private var plannedTimes: some View {
-        if let sendAt = draft.sendAt {
-            ComposerNotice(
-                symbol: "clock",
-                text: "Send time · \(Date(unixSeconds: sendAt).composerText). Choose Schedule to confirm."
-            ) {
-                Button("Change") { sheet = .sendLater }
-                Button("Remove") { edit { $0.sendAt = nil } }.accessibilityLabel("Remove send time")
+        if draft.sendAt != nil || draft.remindAt != nil {
+            WrappingLayout(spacing: 8) {
+                if let sendAt = draft.sendAt {
+                    HStack(spacing: 0) {
+                        plannedTime(sendAt, symbol: "clock", picker: .sendLater, help: "Change send time") { date in
+                            Text("Send time \(date) · Not scheduled")
+                        }
+                        .accessibilityHint("Opens the time picker. Choose Schedule to confirm.")
+                        iconButton("Remove send time", "xmark") { edit { $0.sendAt = nil } }
+                    }
+                }
+                if let remindAt = draft.remindAt {
+                    HStack(spacing: 0) {
+                        plannedTime(remindAt, symbol: "bell", picker: .remind, help: "Change reminder") { date in
+                            Text("Remind me if no reply · \(date)")
+                        }
+                        .accessibilityHint("Opens the reminder time picker.")
+                        iconButton("Remove reminder", "xmark") { edit { $0.remindAt = nil } }
+                    }
+                }
             }
+            .font(.callout)
         }
-        if let remindAt = draft.remindAt {
-            ComposerNotice(
-                symbol: "bell",
-                text: "Remind me \(Date(unixSeconds: remindAt).composerText) if there’s no reply."
-            ) {
-                Button("Change") { sheet = .remind }
-                Button("Remove") { edit { $0.remindAt = nil } }.accessibilityLabel("Remove reminder")
+    }
+
+    private func plannedTime(
+        _ seconds: Int64, symbol: String, picker: ComposerSheet, help: String, label: (Text) -> Text
+    ) -> some View {
+        let date = Text(verbatim: Date(unixSeconds: seconds).composerText)
+            .fontWeight(.medium).foregroundColor(accountColor)
+        return Button { sheet = picker } label: {
+            HStack(spacing: 6) {
+                Image(systemName: symbol).accessibilityHidden(true)
+                label(date)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
             }
+            .foregroundStyle(MailColor.secondary)
+            .padding(.horizontal, 4)
+            .frame(minHeight: ComposerStyle.target)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(ComposerToolStyle())
+        .help(help)
     }
 
     @ViewBuilder private var outboxNotice: some View {

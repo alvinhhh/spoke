@@ -27,8 +27,17 @@ struct LocalRule: Codable, Equatable, Sendable {
     var sender, domain, recipient, subject: String?
     var hasAttachment: Bool?
     var summary: String {
-        [sender, domain, recipient, subject, hasAttachment.map { $0 ? "With files" : "No files" }]
-            .compactMap { $0 }.joined(separator: " · ")
+        func condition(_ value: String?, _ describe: (String) -> String) -> String? {
+            guard let text = value?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
+            return describe(text)
+        }
+        return [
+            condition(sender) { "From \($0)" },
+            condition(domain) { "From @\($0)" },
+            condition(recipient) { "To or Cc \($0)" },
+            condition(subject) { "Subject contains “\($0)”" },
+            hasAttachment.map { $0 ? "With files" : "No files" }
+        ].compactMap { $0 }.joined(separator: " · ")
     }
     var canSave: Bool {
         !label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !summary.isEmpty && (sender == nil || domain == nil)

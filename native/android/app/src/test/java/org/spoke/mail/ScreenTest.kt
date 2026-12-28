@@ -1030,7 +1030,7 @@ class ScreenTest {
 
     /** What Spoke does with the mail stands above the first way to sign in. */
     private fun explainedBefore(action: String) {
-        val text = rule.onNodeWithText("Spoke reads, organizes and sends mail for the account you choose, and keeps a copy on this device.")
+        val text = rule.onNodeWithText("Spoke reads, organizes and sends mail. A copy stays on this device.")
         assertTrue(text.assertIsDisplayed().getBoundsInRoot().bottom <= rule.onNode(hasText(action) and hasClickAction()).getBoundsInRoot().top)
     }
 
@@ -1186,6 +1186,7 @@ class ScreenTest {
         input("Incoming server").onFirst().performTextInput("imap.studio.example")
         rule.onNodeWithText("Enter your provider’s SMTP server.", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
         input("Outgoing server").onFirst().performTextInput("smtp.studio.example")
+        rule.onNode(hasText("Advanced") and hasClickAction()).performScrollTo().performClick()
         val issue = rule.onNodeWithText("Enter a port from 1 to 65535.", useUnmergedTree = true)
         for ((label, invalid, valid) in listOf(Triple("Incoming port", "0", "993"), Triple("Outgoing port", "65536", "465"))) {
             val field = input(label).onFirst()

@@ -168,6 +168,7 @@ internal sealed partial class Workspace
             Reveal(null);
         };
         list.Resources = Theme.Rows();
+        widths = new(list.Resources);
         T Get<T>(string key) => (T)list.Resources[key];
         list.ItemContainerStyle = Get<Style>("RowStyle");
         list.ItemsPanel = Get<ItemsPanelTemplate>("RowsPanel");
@@ -846,6 +847,29 @@ internal sealed partial class Workspace
         }
     }
 
+    // How wide a row's text is before any trimming, at a text scale of 1. Rows are filled
+    // again on every refresh, mostly with the same senders and times.
+    private sealed class TextWidths(ResourceDictionary styles)
+    {
+        private readonly Dictionary<(string Text, string Style), double> known = [];
+        private readonly Dictionary<string, TextBlock> samples = [];
+
+        public double Of(string text, string style)
+        {
+            if (text.Length == 0) return 0;
+            if (known.TryGetValue((text, style), out double width)) return width;
+            if (!samples.TryGetValue(style, out var sample))
+                samples[style] = sample = new() { Style = (Style)styles[style], IsTextScaleFactorEnabled = false };
+            sample.Text = text;
+            sample.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
+            // Tabular figures and layout rounding can add a little.
+            width = Math.Ceiling(sample.DesiredSize.Width) + 2;
+            if (known.Count >= 500) known.Clear();
+            return known[(text, style)] = width;
+        }
+    }
+    private TextWidths widths = null!;
+
     private sealed class RowParts
     {
         public Button Done { get; }
@@ -856,7 +880,7 @@ internal sealed partial class Workspace
         private readonly bool below;
         private readonly FrameworkElement? end, slot;
         private double accountWidth;
-        private bool draft, showDetail;
+        private bool draft, followUp, showDetail;
         private readonly TextRun? title, detail;
         private TextBlock? match, latest;
         public const string Passage = "SearchPassage", Latest = "LatestPreview";
@@ -864,9 +888,11 @@ internal sealed partial class Workspace
         private bool? compact, bold, files, starred, showMailbox, showPreview;
 
         private readonly Style readText, unreadText;
+        private readonly TextWidths widths;
 
-        public RowParts(Grid cell, SizeChangedEventHandler resized, Func<Grid, Button> makeDone, ResourceDictionary styles)
+        public RowParts(Grid cell, SizeChangedEventHandler resized, Func<Grid, Button> makeDone, ResourceDictionary styles, TextWidths widths)
         {
+            this.widths = widths;
             (readText, unreadText) = ((Style)styles["RowTextStyle"], (Style)styles["RowUnreadStyle"]);
             TextBlock Text(string name) => (TextBlock)cell.FindName(name);
             from = Text("From");
@@ -907,48 +933,63 @@ internal sealed partial class Workspace
             }
         }
 
-        // The left-aligned subject measures against the entire line. Give its
-        // remaining space to the excerpt only if several words can fit.
+        // The sender comes first on its line and the time last. The account goes between them, or
+        // beside the subject when a long sender needs the space, so either way the row keeps its height.
+        // The excerpt gets what the subject leaves over, only if several words can fit.
         public void ArrangeStack(Grid cell)
         {
             if (preview == null || end == null || slot == null || cell.ActualWidth <= 0 || scale <= 0) return;
-            double width = cell.ActualWidth - cell.ColumnDefinitions[0].Width.Value - cell.ColumnSpacing;
-            bool narrow = width < 390 * scale;
-            double label = Math.Min(accountWidth, (narrow ? 64 : 120) * scale);
-            time.MinWidth = 56 * scale;
+            double gap = cell.ColumnSpacing;
+            double width = cell.ActualWidth - cell.ColumnDefinitions[0].Width.Value - gap;
+            bool narrow = width < 390 * scale, small = width < 235 * scale;
+            // A wide list lines the accounts up. A narrow one has no space to spare for that.
+            double label = accountWidth <= 0 ? 0 : narrow
+                ? Math.Min(widths.Of(mailbox.Text, "RowNoteStyle") * scale, Math.Min(120 * scale, width * 0.4))
+                : Math.Min(accountWidth, 120 * scale);
+            time.MinWidth = (narrow ? 48 : 56) * scale;
+            // Reserve the hover targets in the column, leaving the icons and time right-aligned.
+            double targets = narrow ? 72 : Math.Max(128, 100 * scale);
             double indicators = ((starred == true ? 20 : 0) + (files == true ? 20 : 0)) * scale;
-            // Leave room for a short sender beside the account, icons, time and Done.
-            // Use the same space whether the account is visible or waiting for hover.
-            double senderRoom = width - label - indicators - time.MinWidth - 2 * cell.ColumnSpacing - end.Margin.Right;
             // Reminders and scheduled messages can include a date as well as a time.
-            bool small = width < 235 * scale || (narrow && time.Text.Length > 10);
-            bool separate = small || senderRoom < 76 * scale;
+            double stamp = Math.Max(time.MinWidth, widths.Of(time.Text, "RowNoteStyle") * scale);
+            double room = width - gap - Math.Max(targets, stamp + indicators + end.Margin.Right);
+            double sender = widths.Of(from.Text, bold == true ? "RowUnreadStyle" : "RowTextStyle") * scale;
+            // Only large text or a long date beside icons leaves too little for a name.
+            bool separate = small || room < Math.Min(sender, 72 * scale);
+            // Decide this for a hidden account too. Showing it on hover must not move the sender or the icons.
+            bool beside = !separate && label > 0 && room - gap - label >= Math.Min(sender, 160 * scale);
+            bool beneath = !separate && !beside && label > 0;
             int header = separate ? 1 : 0;
-            Grid.SetColumnSpan(from, separate ? 3 : 1);
-            Grid.SetColumn(mailbox, separate ? 1 : 2);
-            Grid.SetColumnSpan(mailbox, separate ? 2 : 1);
-            Grid.SetRow(mailbox, header);
+            Grid.SetColumnSpan(from, separate ? 3 : beside ? 1 : 2);
+            Grid.SetRow(mailbox, separate ? 1 : beneath ? 2 : 0);
+            Grid.SetColumn(mailbox, beside ? 2 : 1);
+            Grid.SetColumnSpan(mailbox, separate ? 2 : beneath ? 3 : 1);
+            mailbox.HorizontalAlignment = HorizontalAlignment.Right;
+            mailbox.Margin = new(0, beneath ? 4 : 0, 0, 0);
+            mailbox.Width = separate ? double.NaN : label;
             Grid.SetRow(end, header);
             Grid.SetRow(slot, header);
             Grid.SetRow(Done, header);
-            cell.ColumnDefinitions[2].MinWidth = separate ? 0 : label;
-            mailbox.Width = separate ? double.NaN : label;
-            // Reserve the hover targets in the column, leaving the icons and time right-aligned.
-            cell.ColumnDefinitions[3].MinWidth = narrow ? 72 : Math.Max(128, 100 * scale);
+            cell.ColumnDefinitions[2].MinWidth = beside ? label : 0;
+            cell.ColumnDefinitions[3].MinWidth = targets;
             // A horizontal StackPanel measures its children at infinite width.
             // Let a long local date wrap before it pushes the account out of view.
             time.TextWrapping = separate ? TextWrapping.Wrap : TextWrapping.NoWrap;
             double reserved = (label > 0 ? 44 * scale : 0) + indicators;
             time.MaxWidth = separate ? Math.Max(time.MinWidth, width - 52 - reserved) : double.PositiveInfinity;
 
+            // The subject gives up space only while the account is showing. The excerpt
+            // always leaves it free, or it would come and go with the pointer.
+            double account = beneath ? label + gap : 0;
+            subject.Margin = new(0, 3, showMailbox == true ? account : 0, 0);
             // Moving the metadata alone shouldn't also add a line for the excerpt.
-            bool ownLine = draft || small;
+            bool ownLine = draft || small || (followUp && narrow);
             double start = ownLine ? 0 : Math.Ceiling(subject.ActualWidth) + 16;
-            bool show = showDetail && (ownLine || subject.ActualWidth > 0 && width - start >= 104 * scale);
+            bool show = showDetail && (ownLine || subject.ActualWidth > 0 && width - start - account >= 104 * scale);
             if (show)
             {
                 Grid.SetRow(preview, ownLine ? 3 : 2);
-                preview.Margin = new(start, ownLine ? 2 : 4, 0, 0);
+                preview.Margin = new(start, ownLine ? 2 : 4, ownLine ? 0 : account, 0);
             }
             if (showPreview != show) { preview.Visibility = Shown(show); showPreview = show; }
             bool hasExtraLine = separate || (ownLine && show) || match?.Visibility == Visibility.Visible;
@@ -1081,6 +1122,7 @@ internal sealed partial class Workspace
                 preview.Text = entry.Preview;
                 // A compact list still distinguishes two drafts replying to the same message.
                 draft = entry.Source is DraftRow;
+                followUp = entry.Source is Row { FollowUp: not null };
                 showDetail = !matched && (!dense || draft) && entry.Preview.Length > 0;
                 if (!below)
                 {
@@ -1125,7 +1167,7 @@ internal sealed partial class Workspace
 
         if (!rowParts.TryGetValue(cell, out var parts))
         {
-            parts = new RowParts(cell, StackResized, RowDone, list.Resources);
+            parts = new RowParts(cell, StackResized, RowDone, list.Resources, widths);
             rowParts.Add(cell, parts);
         }
         double accountSpace = MultipleMailboxes ? labelWidth : 0;

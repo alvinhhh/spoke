@@ -149,7 +149,7 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
         val subjectStyle = if (mail) type.bodyMedium.copy(fontSize = 15.sp, lineHeight = 21.sp,
             fontWeight = if (unread) FontWeight.Medium else FontWeight.Normal) else type.bodyMedium
         val accountBySender = mail && !stack && account.isNotBlank()
-        val ink = if (mail) quiet else LocalPalette.current.accountInk(vm.account(accountId)?.provider)
+        val ink = LocalPalette.current.accountInk(vm.account(accountId)?.provider)
         val accountStyle = type.bodySmall
         Column {
             HStack(horizontalArrangement = gap) {
@@ -160,8 +160,11 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
                         style = type.labelMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)
                     if (count > 1) Text("($count)", Modifier.maxShare(0.3f).alignByBaseline(), quiet,
                         style = type.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    if (accountBySender) Text(account, Modifier.maxShare(0.44f).alignByBaseline(), ink,
-                        style = accountStyle, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (accountBySender) {
+                        Text("·", Modifier.alignByBaseline().clearAndSetSemantics {}, quiet, style = accountStyle)
+                        Text(account, Modifier.maxShare(0.44f).alignByBaseline(), ink,
+                            style = accountStyle, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
                 }
                 if (time.isNotEmpty()) Text(if (latestTime) "Latest $time" else time, Modifier.maxShare(0.4f).alignByBaseline(), quiet,
                     style = timeStyle, maxLines = lines, overflow = TextOverflow.Ellipsis)

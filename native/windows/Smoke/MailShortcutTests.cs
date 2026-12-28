@@ -57,6 +57,13 @@ internal static class MailShortcutTests
             That(keys.Route(key, 100 + MailShortcuts.Timeout - 1) == destination, "go to " + destination);
             That(MailShortcuts.Hint(destination) == "G then " + key, "palette hint for " + destination);
             That(keys.Route(ConsoleKey.I, 200) == MailShortcut.None, "one destination per G");
+            if (key == ConsoleKey.G) continue;
+            Start();
+            keys.InvalidateContext();
+            That(keys.Route(key, 110) == MailShortcut.Consume, "selection or focus changed before " + key);
+            That(keys.Route(ConsoleKey.E, 120) == MailShortcut.Done, "only one key suppressed after " + key);
+            Start();
+            That(keys.Route(key, 110, page: 1) == MailShortcut.Consume, "mailbox or query changed before " + key);
         }
         Start();
         That(keys.Route(ConsoleKey.I, 100 + MailShortcuts.Timeout) == MailShortcut.None, "timeout");
@@ -64,16 +71,22 @@ internal static class MailShortcutTests
         That(keys.Route(ConsoleKey.Escape, 110) == MailShortcut.Consume &&
             keys.Route(ConsoleKey.S, 120) == MailShortcut.Star, "Esc cancels only the prefix");
         Start();
-        keys.Cancel();
-        That(keys.Route(ConsoleKey.H, 110) == MailShortcut.Snooze, "selection, focus or activation changed");
+        keys.InvalidateContext();
+        That(keys.Route(ConsoleKey.E, 100 + MailShortcuts.Timeout) == MailShortcut.Done, "context change does not extend timeout");
         Start();
-        That(keys.Route(ConsoleKey.I, 110, page: 1) == MailShortcut.None, "mailbox or query changed");
+        keys.InvalidateContext();
+        That(keys.Route(ConsoleKey.Enter, 110) == MailShortcut.Open, "Enter belongs to the newly focused control");
+        Start();
+        keys.InvalidateContext();
+        That(keys.Route(ConsoleKey.G, 110) == MailShortcut.Consume &&
+            keys.Route(ConsoleKey.E, 120) == MailShortcut.DoneFolder, "fresh G after focus change starts a new sequence");
         Start();
         That(keys.Route(ConsoleKey.X, 110) == MailShortcut.Consume, "unknown destination cannot toggle selection");
         Start();
         That(keys.Route(ConsoleKey.E, 110) == MailShortcut.DoneFolder &&
             keys.Route(ConsoleKey.E, 120) == MailShortcut.Done, "G then E navigates once and plain E still marks Done");
         Start();
+        keys.InvalidateContext();
         That(keys.Route(ConsoleKey.E, 110, blocked: true) == MailShortcut.None, "typing E cannot navigate or mark Done");
         Start();
         That(keys.Route(ConsoleKey.I, 110, blocked: true) == MailShortcut.None &&
@@ -83,7 +96,7 @@ internal static class MailShortcutTests
             keys.Route(ConsoleKey.I, 120) == MailShortcut.None, "Ctrl+A remains native");
         Start();
         That(keys.Route(ConsoleKey.G, 110, repeat: true) == MailShortcut.None &&
-            keys.Route(ConsoleKey.I, 120) == MailShortcut.None, "holding G never opens folders");
+            keys.Route(ConsoleKey.E, 120) == MailShortcut.Consume, "holding G never opens folders or lets E file mail");
         return Task.CompletedTask;
     }
 

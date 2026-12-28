@@ -33,7 +33,7 @@ internal sealed partial class Workspace
 
     private void CancelShortcuts()
     {
-        mailKeys.Cancel();
+        mailKeys.InvalidateContext();
         replyChecks.Cancel();
     }
 

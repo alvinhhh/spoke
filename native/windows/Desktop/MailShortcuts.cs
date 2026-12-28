@@ -12,7 +12,7 @@ internal sealed class MailShortcuts
 {
     internal const int Timeout = 1200;
     private long? started;
-    private long generation;
+    private long? generation;
 
     private static readonly Dictionary<ConsoleKey, MailShortcut> destinations = new()
     {
@@ -28,10 +28,19 @@ internal sealed class MailShortcuts
 
     internal void Cancel() => started = null;
 
+    // Keep the original deadline so a pending destination can't become a
+    // single-key action on a newly focused conversation.
+    internal void InvalidateContext() => generation = null;
+
     internal MailShortcut Route(ConsoleKey key, long now, bool ctrl = false, bool shift = false,
         bool alt = false, bool blocked = false, bool repeat = false, long page = 0)
     {
-        bool prefix = started is long at && generation == page && now - at is >= 0 and < Timeout;
+        bool prefix = started is long at && now - at is >= 0 and < Timeout;
+        if (prefix && repeat && key == ConsoleKey.G && !blocked && !ctrl && !shift && !alt)
+        {
+            InvalidateContext();
+            return MailShortcut.None;
+        }
         Cancel();
         if (blocked || repeat || alt) return MailShortcut.None;
         if (ctrl) return (key, shift) switch
@@ -48,7 +57,7 @@ internal sealed class MailShortcuts
             ConsoleKey.Oem2 => MailShortcut.Commands,
             _ => MailShortcut.None
         };
-        if (prefix)
+        if (prefix && generation == page)
         {
             // An invalid second letter must not act on the current conversation.
             if (destinations.TryGetValue(key, out var destination)) return destination;
@@ -61,6 +70,7 @@ internal sealed class MailShortcuts
             started = now;
             return MailShortcut.Consume;
         }
+        if (prefix && destinations.ContainsKey(key)) return MailShortcut.Consume;
         return key switch
         {
             ConsoleKey.C => MailShortcut.New,

@@ -8,6 +8,13 @@ struct Notice: Identifiable {
     var sendDeadline: ContinuousClock.Instant?
     var sendDuration: Duration = .seconds(10)
     var scheduled = false
+
+    func undoSeconds(at now: ContinuousClock.Instant) -> Int? {
+        // For scheduled mail this deadline only dismisses the notice. Cancellation stays in Outbox.
+        guard !scheduled, let sendDeadline, sendDeadline > now else { return nil }
+        let remaining = min(sendDuration, now.duration(to: sendDeadline))
+        return Int((remaining / .seconds(1)).rounded(.up))
+    }
 }
 
 @MainActor @Observable
@@ -3039,9 +3046,12 @@ extension Workspace {
               let entry = undoEntries.last(where: { $0.id == receipt && $0.applies(to: accountId) }),
               let send = entry.send, let account = accounts.first(where: { $0 == send.account }),
               selection?.accountId != account.id || selection?.threadId != send.thread || hasOtherSend(for: receipt),
-              let item = outbox.first(where: { $0.ticket == send.ticket && $0.accountId == account.id }),
-              !item.subject.isEmpty else { return nil }
-        return item.subject
+              let item = outbox.first(where: { $0.ticket == send.ticket && $0.accountId == account.id }) else { return nil }
+        if accountId == nil && accounts.count > 1 {
+            let label = MailAccount.inboxLabels(accounts)[account.id] ?? account.shortName
+            return item.subject.isEmpty ? label : "\(label) · \(item.subject)"
+        }
+        return item.subject.isEmpty ? nil : item.subject
     }
 
     func showOtherSend(for receipt: String) {

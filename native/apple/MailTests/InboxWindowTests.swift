@@ -3014,7 +3014,11 @@ final class InboxWindowTests: XCTestCase {
         try await exerciseReplyShortcut(andDone: true, scheduled: true, via: .inlineCancel)
     }
 
-    private enum ReplyRecovery { case undo, notice, reader, inlineCancel }
+    func testClickSendAndDoneAndUndoSendRestoresTheCorrectMailbox() async throws {
+        try await exerciseReplyShortcut(andDone: true, via: .buttons)
+    }
+
+    private enum ReplyRecovery { case undo, notice, reader, inlineCancel, buttons }
 
     private func exerciseReplyShortcut(andDone: Bool, scheduled: Bool = false, via path: ReplyRecovery = .undo) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -3025,7 +3029,14 @@ final class InboxWindowTests: XCTestCase {
         let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { settings.removePersistentDomain(forName: suite) }
         settings.set(true, forKey: "readerBesideList")
-        let root = NSHostingView(rootView: RootView().environment(mail).defaultAppStorage(settings))
+        var controls = [String: CGRect]()
+        let observe: @MainActor ([String: CGRect]) -> Void = { controls = $0 }
+        let root = NSHostingView(rootView: RootView().environment(mail).defaultAppStorage(settings)
+            .coordinateSpace(name: "contentWindow")
+            .ignoresSafeArea(.container, edges: .top)
+            .onPreferenceChange(DesktopControlBounds.self) { frames in
+                MainActor.assumeIsolated { observe(frames) }
+            })
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1350, height: 805),
                               styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
@@ -3079,7 +3090,18 @@ final class InboxWindowTests: XCTestCase {
             try await record(window, "scheduled-reply")
         }
         let snapshot = editor.draft
-        XCTAssertTrue(try pressReturn(andDone ? [.command, .shift] : .command))
+        func click(_ id: String) async throws {
+            try await ready(waitingFor: id) { controls[id]?.isEmpty == false }
+            let rect = try XCTUnwrap(controls[id])
+            XCTAssertTrue(root.bounds.contains(rect))
+            try window.clickContent(rect.midX, rect.midY)
+        }
+        if path == .buttons {
+            try await record(window, "reply-actions")
+            try await click("compose.sendAndDone")
+        } else {
+            XCTAssertTrue(try pressReturn(andDone ? [.command, .shift] : .command))
+        }
         try await ready(waitingFor: "Undo after submitting the reply") { mail.editor == nil && mail.canUndo }
         let notice = try XCTUnwrap(mail.notice)
         XCTAssertGreaterThan(try XCTUnwrap(notice.sendDeadline), ContinuousClock.now)
@@ -3088,6 +3110,9 @@ final class InboxWindowTests: XCTestCase {
             try await ready(waitingFor: "Next conversation and the original subject on Undo") {
                 mail.selection == next && !mail.messages.isEmpty && mail.sendSubject(for: notice.receipt ?? "") != nil
             }
+            XCTAssertNotEqual(origin.accountId, next.accountId)
+            XCTAssertEqual(mail.sendSubject(for: try XCTUnwrap(notice.receipt)), "Work · \(snapshot.subject)")
+            XCTAssertNil(mail.sendSubject(for: "another receipt"))
         } else {
             XCTAssertEqual(mail.selection, origin)
         }
@@ -3101,7 +3126,7 @@ final class InboxWindowTests: XCTestCase {
             try await ready(waitingFor: "Scheduled reply in the reader") {
                 mail.outbox.first?.doneAfterSend == true && mail.outbox.first?.belongs(to: key) == true
             }
-            if path != .undo {
+            if path != .undo && path != .buttons {
                 mail.open(origin)
                 try await ready { mail.selection == origin && !mail.messages.isEmpty }
                 if path == .notice {
@@ -3116,7 +3141,7 @@ final class InboxWindowTests: XCTestCase {
             XCTAssertEqual(notice.message, andDone ? "Sending, then Done" : "Sending…")
             if andDone { try await record(window, "send-undo") }
         }
-        if path != .undo {
+        if path != .undo && path != .buttons {
             func reader(in view: NSView) -> NSView? {
                 if let split = view as? NSSplitView, split.isVertical, split.arrangedSubviews.count == 2 {
                     return split.arrangedSubviews.last
@@ -3134,7 +3159,7 @@ final class InboxWindowTests: XCTestCase {
                 XCTAssertNil(mail.sheet)
                 XCTAssertTrue(window.sheets.isEmpty)
             } else if path == .notice {
-                try window.clickContent(bounds.midX + 67, root.bounds.height - 37)
+                try await click("send.outbox")
             } else {
                 try window.clickContent(bounds.maxX - 65, 136) // Change time
             }
@@ -3170,6 +3195,8 @@ final class InboxWindowTests: XCTestCase {
                 return
             }
             try sheet.clickContent(content.bounds.width - 62, 142) // Cancel send
+        } else if path == .buttons {
+            try await click("send.undo")
         } else if path == .undo {
             mail.undoLast(try XCTUnwrap(mail.notice?.receipt))
         }
@@ -3920,6 +3947,47 @@ final class InboxWindowTests: XCTestCase {
             !mail.fetching && mail.query == "has:attachment " && !mail.rows.isEmpty
         }
         try await record(window, "search-filters")
+        func clickFilter(_ name: String) async throws {
+            let id = "mail.search." + name
+            try await ready(waitingFor: id) { controls[id]?.isEmpty == false }
+            let rect = try XCTUnwrap(controls[id])
+            XCTAssertTrue(controller.view.bounds.contains(rect))
+            try window.clickContent(rect.midX, rect.midY)
+        }
+        func editSender(_ value: String) async throws {
+            try await clickFilter("from")
+            try await ready(waitingFor: "a focused From field") {
+                controls["mail.search.applySender"]?.isEmpty == false && window.firstResponder is NSTextView
+            }
+            let field = try XCTUnwrap(window.firstResponder as? NSTextView)
+            XCTAssertEqual(field.string, MailSearchFlags(mail.query).sender ?? "")
+            field.insertText(value, replacementRange: NSRange(location: 0, length: field.string.utf16.count))
+            try await ready { field.string == value }
+        }
+        let attachments = mail.rows.map(\.id)
+        try await editSender("Maya Patel")
+        try await record(window, "search-from")
+        XCTAssertEqual(mail.query, "has:attachment ")
+        try await clickFilter("applySender")
+        try await ready(waitingFor: "Maya's attachments") {
+            !mail.fetching && mail.query == #"from:"Maya Patel" has:attachment "# && mail.rows.map(\.id) == attachments
+        }
+        for name in ["Another Sender", "Patel", "李明", "again@example.org"] {
+            try await editSender(name)
+            let sender = try XCTUnwrap(window.firstResponder as? NSTextView)
+            sender.doCommand(by: #selector(NSResponder.cancelOperation(_:)))
+            try await ready(waitingFor: "Escape returns to the search field without applying the sender") {
+                controls["mail.search.from"]?.isEmpty == false && mail.editingSearch &&
+                    (window.firstResponder as? NSTextView)?.string == mail.query
+            }
+            XCTAssertEqual(mail.query, #"from:"Maya Patel" has:attachment "#)
+        }
+        try await clickFilter("from")
+        try await ready(waitingFor: "applied sender in the From field") {
+            (window.firstResponder as? NSTextView)?.string == "Maya Patel"
+        }
+        try await clickFilter("applySender")
+        try await ready { !mail.fetching && mail.query == "has:attachment " && mail.rows.map(\.id) == attachments }
         try await toggle(.unread)
         try await ready { !mail.fetching && mail.query == "is:unread has:attachment " }
         try await toggle(.files)
@@ -3927,6 +3995,13 @@ final class InboxWindowTests: XCTestCase {
         try await toggle(.unread)
         try await ready { !mail.fetching && mail.query.isEmpty && mail.rows.map(\.id) == beforeDone }
         XCTAssertTrue(mail.editingSearch)
+        let allMail = try XCTUnwrap(controls["sidebar.all"])
+        XCTAssertTrue(controller.view.bounds.contains(allMail))
+        try window.clickContent(allMail.midX, allMail.midY)
+        try await ready(waitingFor: "All Mail from the sidebar") { mail.folder == .all && !mail.fetching }
+        try await ready(waitingFor: "keyboard focus back in All Mail") { mail.query.isEmpty && !mail.editingSearch }
+        mail.navigate(.inbox, account: nil)
+        try await ready { !mail.fetching && mail.rows.map(\.id) == beforeDone }
         mail.open(doneKey)
         try await ready { mail.messages.last?.threadId == doneKey.threadId }
 

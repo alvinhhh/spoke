@@ -1714,13 +1714,29 @@ private struct ComposerContent: View {
     }
 
     #if os(macOS)
-    private func desktopSendActions(compact: Bool, showTimeAbove: Bool = false) -> some View {
+    private func desktopSendActions(compact: Bool, directDone: Bool = false, showTimeAbove: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             if showTimeAbove, let time = draft.sendAt {
                 plannedSendTime(time)
             }
             HStack(spacing: compact ? 4 : 8) {
-                sendButton
+                desktopSendButton(showOptions: !directDone)
+                if directDone {
+                    Button { send(.button, intent: .sendAndDone) } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "checkmark.circle")
+                            Text(ComposerSendIntent.sendAndDone.title(for: draft))
+                        }
+                        .padding(.horizontal, 6).frame(minHeight: ComposerStyle.target)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(ComposerToolStyle())
+                    .foregroundStyle(MailColor.read)
+                    .fixedSize()
+                    .disabled(imports.isLoading || hold != nil || emptyReply)
+                    .desktopIdentifier("compose.sendAndDone")
+                    .help(sendDoneHelp)
+                }
                 if let time = draft.sendAt {
                     if !showTimeAbove { plannedSendTime(time).fixedSize() }
                 } else {
@@ -1771,7 +1787,8 @@ private struct ComposerContent: View {
     private var sendActions: some View {
         ViewThatFits(in: .horizontal) {
             #if os(macOS)
-            desktopSendActions(compact: false)
+            desktopSendActions(compact: false, directDone: canSendAndDone)
+            if canSendAndDone { desktopSendActions(compact: true, directDone: true) }
             desktopSendActions(compact: true)
             if draft.sendAt != nil { desktopSendActions(compact: true, showTimeAbove: true) }
             #else
@@ -1868,9 +1885,11 @@ private struct ComposerContent: View {
     }
 
     /// Display the shortcut here. Only the shared keyboard handler may register it.
-    private var sendButton: some View {
+    #if os(macOS)
+    private var sendButton: some View { desktopSendButton(showOptions: true) }
+
+    private func desktopSendButton(showOptions: Bool) -> some View {
         let title = ComposerSendIntent.send.title(for: draft)
-        #if os(macOS)
         let button = HStack(spacing: 0) {
             Button { send(.button) } label: {
                 HStack(spacing: 10) {
@@ -1880,7 +1899,7 @@ private struct ComposerContent: View {
                 }
             }
             .buttonStyle(DesktopSendButtonStyle())
-            if canSendAndDone {
+            if showOptions && canSendAndDone {
                 Rectangle().fill(MailColor.paper.opacity(0.26)).frame(width: 1, height: 15)
                 Menu {
                     sendAndDoneItem
@@ -1907,15 +1926,17 @@ private struct ComposerContent: View {
             .disabled(imports.isLoading || hold != nil || emptyReply)
             .help(hold?.text ?? "\(ComposerCommand.send.help). \(sendExplanation)")
             .accessibilityHint(hold?.text ?? sendExplanation)
-        #else
-        return MobileSendButton(title: title, hint: hold?.text ?? sendExplanation,
+    }
+    #else
+    private var sendButton: some View {
+        MobileSendButton(title: ComposerSendIntent.send.title(for: draft), hint: hold?.text ?? sendExplanation,
                                 ready: !imports.isLoading && hold == nil && !emptyReply,
                                 send: { send(.button) }) {
             Button(draft.sendAt == nil ? "Send later" : "Change time", systemImage: "clock") { sheet = .sendLater }
             sendAndDoneItem
         }
-        #endif
     }
+    #endif
 
     private var sendExplanation: String {
         if emptyReply { return "Write a reply or attach a file." }

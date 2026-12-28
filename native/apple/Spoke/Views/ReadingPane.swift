@@ -541,6 +541,7 @@ private struct PendingReply: View {
                         }
                         .disabled(model.selecting || model.working)
                         .help("Return to Drafts and edit this reply")
+                        .accessibilityHint("Returns the reply to Drafts and opens it for editing")
                         .accessibilityIdentifier("reader.cancelSend")
                     }
                 }

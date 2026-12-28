@@ -5,6 +5,21 @@ import XCTest
 /// Undo Send while the user keeps moving. Everything runs against the sample store.
 @MainActor
 final class SendUndoNavigationTests: XCTestCase {
+    func testUndoCountdownFollowsTheOriginalSendDeadlineAndNeverCountsDownASchedule() {
+        let now = ContinuousClock.now
+        let deadline = now.advanced(by: .seconds(30))
+        var notice = Notice(message: "Sending…", sendDeadline: deadline, sendDuration: .seconds(30))
+        XCTAssertEqual(notice.undoSeconds(at: now), 30)
+        XCTAssertEqual(notice.undoSeconds(at: deadline.advanced(by: .milliseconds(-9001))), 10)
+        XCTAssertEqual(notice.undoSeconds(at: deadline.advanced(by: .seconds(-9))), 9)
+        XCTAssertEqual(notice.undoSeconds(at: deadline.advanced(by: .milliseconds(-1))), 1)
+        XCTAssertNil(notice.undoSeconds(at: deadline))
+        XCTAssertNil(notice.undoSeconds(at: deadline.advanced(by: .seconds(1))))
+        notice.scheduled = true
+        XCTAssertNil(notice.undoSeconds(at: now))
+        XCTAssertNil(Notice(message: "Done").undoSeconds(at: now))
+    }
+
     private func inbox() async throws -> (Workspace, MailEngine) {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let engine = try await MailEngine.open(directory: directory, key: Data(repeating: 71, count: 32).base64EncodedString())

@@ -15,13 +15,14 @@ struct MobileInboxHeader: View {
     @Environment(\.dynamicTypeSize) private var textSize
     @FocusState.Binding var search: Bool
     @Binding var searchOpen: Bool
+    @State private var editingSender = false
 
     var body: some View {
         VStack(spacing: 2) {
             if searchOpen || !model.query.isEmpty {
                 searchField
-                if search {
-                    SearchRefinements { search = true }
+                if search || editingSender {
+                    SearchRefinements(editingSender: $editingSender) { search = true }
                 }
             } else {
                 searchBar
@@ -103,7 +104,7 @@ struct MobileInboxHeader: View {
             }
             .padding(.leading, 14).padding(.trailing, 3).frame(minHeight: 50)
             .background(MailColor.field, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            Button("Cancel") { model.search(""); search = false; searchOpen = false }
+            Button("Cancel") { editingSender = false; model.search(""); search = false; searchOpen = false }
                 .buttonStyle(.plain).touchTarget().fixedSize()
         }
         .padding(.horizontal, MobileInboxMetrics.margin)

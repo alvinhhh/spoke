@@ -101,15 +101,14 @@ struct MailboxSidebar: View {
                 }
                 .accessibilityIdentifier("sidebar.drafts")
                 mailbox(.sent)
+                mailbox(.all)
                 row(moreExpanded ? "Less" : "More", icon: moreExpanded ? "chevron.up" : "chevron.down") {
                     moreExpanded.toggle()
                 }
                 .accessibilityIdentifier("sidebar.more")
                 .accessibilityValue(moreExpanded ? "Expanded" : "Collapsed")
                 if moreExpanded || !model.outbox.isEmpty || model.sheet == .outbox { outbox }
-                ForEach([MailView.all, .trash]) { view in
-                    if moreExpanded || isCurrent(view) { mailbox(view) }
-                }
+                if moreExpanded || isCurrent(.trash) { mailbox(.trash) }
             }
             if !model.savedSearches.isEmpty {
                 if rail { savedMenu } else { saved }
@@ -196,7 +195,7 @@ struct MailboxSidebar: View {
             }
         } else {
             row(view.title, icon: view.icon, selected: isCurrent(view), count: count) { open(view) }
-                .accessibilityIdentifier("sidebar." + view.rawValue)
+                .desktopIdentifier("sidebar." + view.rawValue)
         }
     }
 

@@ -2,6 +2,39 @@ import XCTest
 @testable import Spoke
 
 final class SearchFilterTests: XCTestCase {
+    func testSenderFilterPreservesQuotedTermsAndCompoundSearches() throws {
+        let text = #"has:attachment  subject:"first from:Maya" is:starred after:2026-04-08"#
+        let filters = MailSearchFlags(text)
+        XCTAssertNil(filters.sender)
+        let added = try XCTUnwrap(filters.withSender("  Maya Patel "))
+        XCTAssertEqual(added, #"from:"Maya Patel" "# + text)
+        XCTAssertEqual(MailSearchFlags(added).sender, "Maya Patel")
+        XCTAssertEqual(MailSearchFlags(added).withSender("me@test.invalid"), "from:me@test.invalid " + text)
+        XCTAssertEqual(MailSearchFlags(added).withSender(""), text)
+        let repeated = MailSearchFlags(#"TO:me Sender:"Lena Ortiz" FROM:other is:unread"#)
+        XCTAssertEqual(repeated.sender, "Lena Ortiz")
+        XCTAssertEqual(repeated.withSender("Zoë"), "TO:me from:Zoë FROM:other is:unread")
+        XCTAssertEqual(repeated.withSender(""), "TO:me FROM:other is:unread")
+        XCTAssertEqual(MailSearchFlags(#"subject:"quarterly report"#).withSender("Patel"),
+                       #"from:Patel subject:"quarterly report"#)
+    }
+
+    func testSenderFilterNeverCreatesExtraClausesOrTruncatesMailSearch() throws {
+        let initial = MailSearchFlags("")
+        XCTAssertNil(initial.withSender("   "))
+        XCTAssertNil(initial.withSender("@@"))
+        XCTAssertNil(initial.withSender("Maya\nfrom:ali"))
+        XCTAssertNil(initial.withSender(#"Rina" is:unread"#))
+        XCTAssertNil(initial.withSender("Rina\"\u{301} is:unread"))
+        XCTAssertEqual(initial.withSender("Rina \u{301}is:unread"), "from:\"Rina \u{301}is:unread\" ")
+        XCTAssertEqual(initial.withSender("Rina is:unread"), #"from:"Rina is:unread" "#)
+        let limit = String(repeating: "é", count: 1021)
+        XCTAssertEqual(initial.withSender(limit)?.utf8.count, 2048)
+        XCTAssertNil(initial.withSender(limit + "x"))
+        XCTAssertEqual(MailSearchFlags("sender:alice").withSender(""), "")
+        XCTAssertEqual(MailSearchFlags("FROM:").withSender("佐藤"), "from:佐藤")
+    }
+
     func testSearchButtonsKeepThePhraseAndTheMailboxFilters() throws {
         let original = #"subject:"Invoice from Maya" in:archive label:"is:starred project" café"#
         let query = MailSearchFlags(original)

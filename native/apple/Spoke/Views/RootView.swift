@@ -1,27 +1,5 @@
 import SwiftUI
 
-/// Uses the outbox's undo deadline, including when another notice briefly covers it.
-private struct SendUndoProgress: View {
-    let deadline: ContinuousClock.Instant
-    let duration: Duration
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        if !reduceMotion {
-            TimelineView(.periodic(from: .now, by: 0.2)) { _ in
-                let remaining = ContinuousClock.now.duration(to: deadline) / duration
-                Capsule()
-                    .fill(MailColor.paper.opacity(0.65))
-                    .scaleEffect(x: min(1, max(0, remaining)), anchor: .leading)
-            }
-            .frame(height: 2)
-            .padding(.horizontal, 12)
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-        }
-    }
-}
-
 struct MailNotice: View {
     #if os(iOS)
     @ScaledMetric(relativeTo: .callout) private var noticeClearance = MobileInboxMetrics.composeClearance
@@ -30,56 +8,17 @@ struct MailNotice: View {
 
     var body: some View {
         if let notice = model.notice, model.editor == nil {
-            HStack(spacing: 14) {
-                if notice.sendDeadline != nil, let receipt = notice.receipt, model.hasOtherSend(for: receipt) {
-                    Button { model.showOtherSend(for: receipt) } label: {
-                        Image(systemName: "arrow.triangle.2.circlepath")
-                            .font(.body.weight(.medium)).touchTarget()
-                    }
-                    .buttonStyle(.plain).accessibilityLabel("Show another send").help("Show another send")
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 14) {
+                    headline(notice)
+                    actions(notice)
                 }
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(notice.message)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if notice.sendDeadline != nil, let receipt = notice.receipt,
-                       let subject = model.sendSubject(for: receipt) {
-                        Text(verbatim: subject)
-                            .font(.caption).foregroundStyle(MailColor.paper.opacity(0.8))
-                            .lineLimit(1).truncationMode(.tail)
-                            .frame(maxWidth: 174, alignment: .leading)
+                    headline(notice)
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 14) { actions(notice) }
+                        VStack(alignment: .leading, spacing: 0) { actions(notice) }
                     }
-                }
-                if notice.scheduled {
-                    Button {
-                        guard model.sheet == nil, model.notice?.id == notice.id else { return }
-                        model.sheet = .outbox
-                    } label: {
-                        Text("Outbox").underline().fixedSize().touchTarget()
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityIdentifier("send.outbox")
-                    .help("View scheduled mail")
-                }
-                if let receipt = notice.receipt {
-                    Button { model.undoLast(receipt) } label: {
-                        HStack(spacing: 6) {
-                            Text("Undo").fontWeight(.semibold)
-                            #if os(macOS)
-                            if model.undoShortcutTargets(receipt) && InboxShortcuts.Context(model) != nil {
-                                Text("Z").font(.system(size: 10, weight: .medium))
-                                    .frame(width: 17, height: 17)
-                                    .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(MailColor.paper.opacity(0.35)))
-                                    .accessibilityHidden(true)
-                            }
-                            #endif
-                        }.fixedSize().touchTarget()
-                    }.buttonStyle(.plain)
-                }
-                if notice.sendDeadline == nil {
-                    Button { model.notice = nil } label: {
-                        Image(systemName: "xmark").font(.caption.weight(.semibold))
-                            .foregroundStyle(MailColor.paper.opacity(0.82)).touchTarget()
-                    }.buttonStyle(.plain).accessibilityLabel("Dismiss").help("Dismiss")
                 }
             }
             .foregroundStyle(MailColor.paper)
@@ -89,9 +28,6 @@ struct MailNotice: View {
             .background { BenchmarkMarker(.notice(notice.id, model.rows.map(\.id))) }
             #endif
             .background(MailColor.ink, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-            .overlay(alignment: .bottom) {
-                if let deadline = notice.sendDeadline { SendUndoProgress(deadline: deadline, duration: notice.sendDuration) }
-            }
             .shadow(color: .black.opacity(0.17), radius: 12, y: 4)
             .padding(.horizontal)
             #if os(iOS)
@@ -100,6 +36,97 @@ struct MailNotice: View {
             .padding(.bottom, 16)
             #endif
             .id(notice.id)
+        }
+    }
+
+    private func headline(_ notice: Notice) -> some View {
+        HStack(spacing: 10) {
+            if notice.sendDeadline != nil, let receipt = notice.receipt, model.hasOtherSend(for: receipt) {
+                Button { model.showOtherSend(for: receipt) } label: {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.body.weight(.medium)).touchTarget()
+                }
+                .buttonStyle(.plain).accessibilityLabel("Show another send").help("Show another send")
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(notice.message)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if notice.sendDeadline != nil && !notice.scheduled {
+                        // Keep the Undo button still when the countdown goes from 10 to 9.
+                        TimelineView(.periodic(from: .now, by: 0.25)) { _ in
+                            let seconds = notice.undoSeconds(at: .now)
+                            ZStack(alignment: .trailing) {
+                                Text("00s").hidden().accessibilityHidden(true)
+                                if let seconds {
+                                    Text(verbatim: "\(seconds)s")
+                                        .accessibilityLabel("\(seconds) seconds left to undo")
+                                }
+                            }
+                            .fixedSize().font(.callout.monospacedDigit())
+                            .foregroundStyle(MailColor.paper.opacity(0.8))
+                        }
+                    }
+                }
+                if notice.sendDeadline != nil, let receipt = notice.receipt,
+                   let subject = model.sendSubject(for: receipt) {
+                    Text(verbatim: subject)
+                        .font(.caption).foregroundStyle(MailColor.paper.opacity(0.8))
+                        .lineLimit(1).truncationMode(.tail)
+                        .frame(maxWidth: 240, alignment: .leading)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func actions(_ notice: Notice) -> some View {
+        if notice.scheduled {
+            Button {
+                guard model.sheet == nil, model.notice?.id == notice.id else { return }
+                model.sheet = .outbox
+            } label: {
+                Text("Outbox").underline().fixedSize().touchTarget()
+            }
+            .buttonStyle(.plain)
+            #if os(macOS)
+            .desktopIdentifier("send.outbox")
+            #else
+            .accessibilityIdentifier("send.outbox")
+            #endif
+            .help("View scheduled mail")
+        }
+        if let receipt = notice.receipt {
+            let action = notice.scheduled ? "Cancel send" : (notice.sendDeadline == nil ? "Undo" : "Undo send")
+            Button {
+                guard model.notice?.id == notice.id else { return }
+                model.undoLast(receipt)
+            } label: {
+                HStack(spacing: 6) {
+                    Text(action).fontWeight(.semibold)
+                    #if os(macOS)
+                    if model.undoShortcutTargets(receipt) && InboxShortcuts.Context(model) != nil {
+                        Text("Z").font(.system(size: 10, weight: .medium))
+                            .frame(width: 17, height: 17)
+                            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(MailColor.paper.opacity(0.35)))
+                            .accessibilityHidden(true)
+                    }
+                    #endif
+                }.fixedSize().touchTarget()
+            }
+            .buttonStyle(.plain)
+            #if os(macOS)
+            .desktopIdentifier(notice.sendDeadline == nil ? "mail.undo" : "send.undo")
+            #else
+            .accessibilityIdentifier(notice.sendDeadline == nil ? "mail.undo" : "send.undo")
+            #endif
+            .accessibilityHint(notice.sendDeadline == nil ? "" : "Cancel delivery and restore the draft")
+            .help(notice.sendDeadline == nil ? "Undo" : "Cancel delivery and restore the draft")
+        }
+        if notice.sendDeadline == nil {
+            Button { model.notice = nil } label: {
+                Image(systemName: "xmark").font(.caption.weight(.semibold))
+                    .foregroundStyle(MailColor.paper.opacity(0.82)).touchTarget()
+            }.buttonStyle(.plain).accessibilityLabel("Dismiss").help("Dismiss")
         }
     }
 }

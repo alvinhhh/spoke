@@ -254,6 +254,8 @@ struct DesktopMail: View {
     @State private var readerWidth: CGFloat = 0
     @FocusState private var searching: Bool
     @State private var activatingSearch = false
+    @State private var editingSender = false
+    @State private var restoringQuery = false
     @State private var activity = OpenActivitySession()
 
     var body: some View {
@@ -298,7 +300,7 @@ struct DesktopMail: View {
                         if !showReader || columns.center < DesktopColumns.sideBySide {
                             navigation(reading, columns: columns, contact: contact, empty: empty)
                             if activatingSearch && !reading {
-                                SearchRefinements(onApply: activateSearch)
+                                SearchRefinements(editingSender: $editingSender, onApply: activateSearch)
                                     .frame(maxWidth: .infinity, alignment: .trailing)
                                     .padding(.horizontal, 16)
                             }
@@ -355,11 +357,8 @@ struct DesktopMail: View {
                 model.searchFocus = false
             }
         }
-        .onChange(of: model.accountId) {
-            searching = false
-            activatingSearch = false
-            mailboxMenu = false
-        }
+        .onChange(of: model.accountId) { leaveSearch() }
+        .onChange(of: model.folder) { leaveSearch() }
         .onChange(of: model.selection) { if model.selection == nil { model.readerPresented = false } }
         .onChange(of: split, initial: true) { old, value in
             model.showsSplitReader = value
@@ -390,7 +389,7 @@ struct DesktopMail: View {
                     VStack(spacing: 0) {
                         listHeader(columns: columns, contact: contact)
                         if activatingSearch {
-                            SearchRefinements(onApply: activateSearch)
+                            SearchRefinements(editingSender: $editingSender, onApply: activateSearch)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 16)
                         }
@@ -572,10 +571,28 @@ struct DesktopMail: View {
         Rectangle().fill(MailColor.line).frame(width: 1, height: 16).padding(.horizontal, 4)
     }
 
+    private func leaveSearch() {
+        restoringQuery = false
+        searching = false
+        editingSender = false
+        activatingSearch = false
+        mailboxMenu = false
+        model.editingSearch = false
+    }
+
     private func activateSearch() {
         model.readerPresented = false
-        if activatingSearch { searching = true }
-        else { activatingSearch = true }
+        if editingSender {
+            // AppKit first completes cancelOperation or submit on the sender field.
+            // Return focus when that field is no longer in the view hierarchy.
+            restoringQuery = true
+            editingSender = false
+        } else if activatingSearch {
+            searching = true
+        } else {
+            restoringQuery = true
+            activatingSearch = true
+        }
     }
 
     private func searchField(wide: Bool, fillsPane: Bool = false) -> some View {
@@ -591,10 +608,14 @@ struct DesktopMail: View {
                     .accessibilityIdentifier("mail.search")
                     // The mouse-up on the replaced button can otherwise
                     // reclaim first responder after the field appears.
-                    .task {
+                    .task(id: editingSender) {
+                        guard !editingSender else { return }
                         await Task.yield()
-                        guard !Task.isCancelled, activatingSearch else { return }
+                        guard !Task.isCancelled, activatingSearch, !editingSender, restoringQuery else { return }
                         searching = true
+                    }
+                    .onChange(of: searching) { _, focused in
+                        if focused { restoringQuery = false }
                     }
                     .onSubmit { searching = false }
                     .onExitCommand { model.search(""); searching = false }
@@ -630,9 +651,11 @@ struct DesktopMail: View {
         .contentShape(Rectangle()).onTapGesture {
             if !activatingSearch { MailCommand.search.run(in: model) }
         }
-        .onChange(of: searching) {
-            model.editingSearch = searching
-            if !searching { activatingSearch = false }
+        .task(id: searching || editingSender || restoringQuery) {
+            if !searching && !editingSender && !restoringQuery { await Task.yield() }
+            guard !Task.isCancelled else { return }
+            model.editingSearch = searching || editingSender || restoringQuery
+            if !model.editingSearch { activatingSearch = false }
         }
         .onDisappear { model.editingSearch = false }
     }

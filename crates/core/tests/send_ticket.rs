@@ -32,6 +32,112 @@ fn request(op: &str, queued: &Value) -> Value {
 }
 
 #[test]
+fn immediate_send_uses_the_selected_undo_time_even_after_reopening() {
+    for (op, seconds) in [
+        ("queue", None),
+        ("queue", Some(5)),
+        ("queueAndDone", Some(10)),
+        ("queue", Some(20)),
+        ("queueAndDone", Some(30)),
+    ] {
+        let (dir, app, draft) = sample();
+        let mut send = json!({"op":op, "draft":draft});
+        if let Some(delay) = seconds {
+            send["undoSeconds"] = json!(delay);
+        }
+        let before = spoke_core::now();
+        let queued = call(&app, send).unwrap();
+        let due = queued["due"].as_i64().unwrap();
+        let start = due - seconds.unwrap_or(10);
+        assert!((before..=spoke_core::now()).contains(&start));
+        assert_eq!(queued["doneAfterSend"], op == "queueAndDone");
+        drop(app);
+        let mut store = Store::open(dir.path(), &KEY).unwrap();
+        let m = store.mailbox_mut("work").unwrap();
+        assert_eq!(m.outbox().unwrap()[0].due, due);
+        assert!(m.claim(due - 1).unwrap().is_none());
+        assert!(m.claim(due).unwrap().is_some());
+        assert!(m.claim(due).unwrap().is_none());
+    }
+}
+
+#[test]
+fn undo_delay_cannot_bypass_review_or_move_an_existing_ticket() {
+    let (_dir, app, draft) = sample();
+    for seconds in [
+        json!(0),
+        json!(-1),
+        json!(1),
+        json!(11),
+        json!(31),
+        json!(256),
+        json!("5"),
+        json!(2.5),
+    ] {
+        assert!(
+            call(
+                &app,
+                json!({"op":"queueAndDone","draft":draft,"undoSeconds":seconds})
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(call(&app, json!({"op":"outbox"})).unwrap(), json!([]));
+    let first = call(
+        &app,
+        json!({"op":"queueAndDone","draft":draft,"undoSeconds":30}),
+    )
+    .unwrap();
+    assert!(call(&app, json!({"op":"queue","draft":draft,"undoSeconds":5})).is_err());
+    assert_eq!(call(&app, json!({"op":"outbox"})).unwrap(), json!([first]));
+    let restored = call(&app, request("cancelSend", &first)).unwrap();
+    assert_eq!(restored["body"], draft["body"]);
+    assert!(restored["sendAt"].is_null());
+    let second = call(
+        &app,
+        json!({"op":"queue", "draft":restored,"undoSeconds":5}),
+    )
+    .unwrap();
+    assert_ne!(first["ticket"], second["ticket"]);
+    assert_eq!(second["doneAfterSend"], false);
+    assert!(call(&app, request("cancelSend", &first)).is_err());
+    assert_eq!(
+        call(&app, request("cancelSend", &second)).unwrap()["id"],
+        draft["id"]
+    );
+}
+
+#[test]
+fn scheduled_mail_and_reminders_respect_the_actual_delivery_time() {
+    let (dir, app, draft) = sample();
+    drop(app);
+    let mut store = Store::open(dir.path(), &KEY).unwrap();
+    let m = store.mailbox_mut("work").unwrap();
+    let mut draft: Draft = serde_json::from_value(draft).unwrap();
+    let options = spoke_store::QueueOptions {
+        undo_seconds: Some(30),
+        ..Default::default()
+    };
+    draft.remind_at = Some(1030);
+    assert!(matches!(
+        m.queue_with_options(&draft, 1000, options),
+        Err(spoke_store::Error::Invalid)
+    ));
+    assert!(m.outbox().unwrap().is_empty());
+    draft.send_at = Some(1015);
+    let queued = m.queue_with_options(&draft, 1000, options).unwrap();
+    assert_eq!(queued.due, 1015);
+    m.cancel(&draft.id).unwrap();
+    draft.send_at = Some(1001);
+    draft.revision += 1;
+    let short = spoke_store::QueueOptions {
+        undo_seconds: Some(5),
+        ..Default::default()
+    };
+    assert_eq!(m.queue_with_options(&draft, 1000, short).unwrap().due, 1010);
+}
+
+#[test]
 fn a_new_time_replaces_only_the_selected_send_and_survives_restart() {
     let (dir, app, mut draft) = sample();
     let future = std::time::SystemTime::now()

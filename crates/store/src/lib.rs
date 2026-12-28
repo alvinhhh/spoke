@@ -22,8 +22,8 @@ pub use follow_up::{FollowUp, FollowUpChange};
 pub use mail::{AttachmentInfo, ReaderMessage, Row};
 pub use operations::Pending;
 pub use outbox::{
-    Delivery, DraftOutcome, DraftSync, DraftTrouble, EarlierSend, MissingCopy, Outbox, Reminder,
-    ReplyHeaderCheck, SendOutcome, SenderOptions, UncertainSend,
+    Delivery, DraftOutcome, DraftSync, DraftTrouble, EarlierSend, MissingCopy, Outbox,
+    QueueOptions, Reminder, ReplyHeaderCheck, SendOutcome, SenderOptions, UncertainSend,
 };
 pub use overview::{DraftRow, OpenedThreadDraft, OtherReply};
 pub use query::{

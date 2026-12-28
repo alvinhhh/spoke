@@ -231,6 +231,7 @@ fn composer_must_confirm_the_current_sender_after_a_rename() {
     for sender in [None, Some(OLD), Some("other@studio.example")] {
         assert_eq!(
             engine.execute(Request::Queue {
+                undo_seconds: None,
                 acknowledge_missing: false,
                 draft: draft.clone(),
                 sender: sender.map(str::to_owned),
@@ -247,6 +248,7 @@ fn composer_must_confirm_the_current_sender_after_a_rename() {
     }
     let queued = engine
         .execute(Request::Queue {
+            undo_seconds: None,
             acknowledge_missing: false,
             draft: draft.clone(),
             sender: Some(NEW.into()),

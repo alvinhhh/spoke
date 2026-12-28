@@ -1040,12 +1040,14 @@ impl Engine {
                 sender,
                 expected_revision,
                 acknowledge_missing,
+                undo_seconds,
             }
             | QueueAndDone {
                 draft,
                 sender,
                 expected_revision,
                 acknowledge_missing,
+                undo_seconds,
             } => {
                 let m = state.store.mailbox_mut(&draft.account_id)?;
                 // A composer may have stayed open while the mailbox was renamed.
@@ -1056,11 +1058,16 @@ impl Engine {
                     _ => return Err(Error::WrongAccount),
                 }
                 compose::validate(m, &draft)?;
-                let queued = if file_when_sent {
-                    m.queue_and_done(&draft, clock, expected_revision, acknowledge_missing)?
-                } else {
-                    m.queue_if_current(&draft, clock, expected_revision, acknowledge_missing)?
-                };
+                let queued = m.queue_with_options(
+                    &draft,
+                    clock,
+                    spoke_store::QueueOptions {
+                        expected_revision,
+                        acknowledge_missing,
+                        file_when_sent,
+                        undo_seconds,
+                    },
+                )?;
                 state.draft_changed(&draft);
                 return value(&queued);
             }

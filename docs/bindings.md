@@ -58,7 +58,7 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | openThreadDraft | accountId, threadId, draftId, expectedRevision, requireSingle:Bool | {draft:Draft,resumed:true,recipientsChanged:Bool,replyContext:{sender:String,parentVerified:Bool,preview:String}} |
 | drafts | accountId? | Draft[] |
 | discard | accountId, draftId, expectedRevision?:Long | null |
-| queue | draft:Draft, sender:String, expectedRevision?:Long, acknowledgeMissing?:Bool | Outbox item. Pass the From address shown at confirmation. A missing or changed address blocks delivery. Only simulations accept an omitted address. |
+| queue | draft:Draft, sender:String, expectedRevision?:Long, acknowledgeMissing?:Bool, undoSeconds?:Int | Outbox item. Pass the From address shown at confirmation. A missing or changed address blocks delivery. Only simulations accept an omitted address. |
 | queueAndDone | Same fields as queue, for a bound reply | Outbox item. After submission, archive only the Inbox messages captured at queue time. Cancellation leaves them in place. |
 | openActivity | accountId?, statusOnly?:Bool, refresh?:Bool | [Recent outgoing image loads](tracking.md#recent-activity). Use at most one flag. |
 | outbox | accountId? | Outbox item[] |
@@ -179,6 +179,8 @@ For **Undo Discard**, set `undoDiscard: true` with a fresh `recoveryId`, even if
 When available, include the selection shown before deletion as `restoreDelivery`. Its fields are `accountId`, `sample`, optional `origin`, `pixel` and `receipt`. The first successful copy restores only choices that were also active when the draft was deleted. A disconnected or changed service cannot receive a pixel. Missing and expired choices leave both options off. A retry must use the original selection exactly, even when the user has edited the restored copy's preferences. Check the effective choices with `tracking` and `status` and flag any difference. Never write preferences after recovery.
 
 Every outbox item contains `accountId`, `draftId`, `subject`, `due`, `state`, `doneAfterSend` and an opaque `ticket`. Replies include `threadId`. Send the ticket shown to the user with `cancelSend`, even after a restart. If the editor knows the draft revision, also pass `expectedRevision`. Queuing the same draft again creates a different ticket. An older Undo cannot withdraw it. A missing list row does not establish submission. Ask `sendState` about the matching ticket. Only `submitted` confirms acceptance. On `withdrawn` check Drafts, Outbox and Sent before taking further action.
+
+For `queue` and `queueAndDone`, `undoSeconds` accepts 5, 10, 20 or 30 and defaults to 10. Immediate sends become eligible that many seconds after queueing. A draft with `sendAt` instead uses the later of that time and ten seconds after queueing. A follow-up must fall after the resulting `due`. Changing the preference leaves existing tickets untouched.
 
 Use `rescheduleSend` for a queued item with a ticket. Pass a Unix time at least ten seconds ahead and before any follow-up. The engine updates the draft and queue together, preserving the message ID, recipients, attachments and Done choice. Replace the row with the response and retire only the old ticket's Undo. A stale ticket, a claim by a delivery worker, or an unresolved send prevents the change. Refresh Outbox on conflict.
 

@@ -240,6 +240,7 @@ pub enum Request {
         sender: Option<String>,
         #[serde(default)]
         acknowledge_missing: bool,
+        undo_seconds: Option<u8>,
     },
     QueueAndDone {
         draft: Draft,
@@ -247,6 +248,7 @@ pub enum Request {
         sender: Option<String>,
         #[serde(default)]
         acknowledge_missing: bool,
+        undo_seconds: Option<u8>,
     },
     Outbox {
         account_id: Option<String>,

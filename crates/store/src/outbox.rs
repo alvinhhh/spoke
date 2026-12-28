@@ -28,6 +28,33 @@ use spoke_model::{Draft, Message};
 /// Longer than any request. A claim held for this many seconds has lost its owner.
 const LEASE: i64 = 900;
 
+const DEFAULT_UNDO_SECONDS: i64 = 10;
+
+/// Choices approved for one send. The outbox persists the resulting due time,
+/// so changing a preference never alters an existing ticket.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct QueueOptions {
+    pub expected_revision: Option<i64>,
+    pub acknowledge_missing: bool,
+    pub file_when_sent: bool,
+    pub undo_seconds: Option<u8>,
+}
+
+impl QueueOptions {
+    fn due(self, now: i64, scheduled: Option<i64>) -> Result<i64> {
+        let seconds = match self.undo_seconds {
+            Some(n @ (5 | 10 | 20 | 30)) => i64::from(n),
+            None => DEFAULT_UNDO_SECONDS,
+            _ => return Err(Error::Invalid),
+        };
+        // An explicit delivery time is independent of the delay for Send now.
+        Ok(match scheduled {
+            Some(at) => at.max(now.saturating_add(DEFAULT_UNDO_SECONDS)),
+            None => now.saturating_add(seconds),
+        })
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Outbox {
@@ -468,7 +495,15 @@ impl Mailbox {
         expected: Option<i64>,
         acknowledge_missing: bool,
     ) -> Result<Outbox> {
-        self.queue_with_filing(d, now, expected, acknowledge_missing, false)
+        self.queue_with_options(
+            d,
+            now,
+            QueueOptions {
+                expected_revision: expected,
+                acknowledge_missing,
+                ..QueueOptions::default()
+            },
+        )
     }
     /// File the inbox messages present in this reply's conversation only after this queued
     /// version is known to have been delivered. Withdrawing the send withdraws that approval.
@@ -479,23 +514,36 @@ impl Mailbox {
         expected: Option<i64>,
         acknowledge_missing: bool,
     ) -> Result<Outbox> {
-        self.queue_with_filing(d, now, expected, acknowledge_missing, true)
+        self.queue_with_options(
+            d,
+            now,
+            QueueOptions {
+                expected_revision: expected,
+                acknowledge_missing,
+                file_when_sent: true,
+                ..QueueOptions::default()
+            },
+        )
     }
-    fn queue_with_filing(
+    pub fn queue_with_options(
         &mut self,
         d: &Draft,
         now: i64,
-        expected: Option<i64>,
-        acknowledge_missing: bool,
-        done: bool,
+        options: QueueOptions,
     ) -> Result<Outbox> {
+        let QueueOptions {
+            expected_revision: expected,
+            acknowledge_missing,
+            file_when_sent: done,
+            ..
+        } = options;
         if d.account_id != self.account.id {
             return Err(Error::WrongAccount);
         }
         if d.to.trim().is_empty() {
             return Err(Error::Invalid);
         }
-        let due = d.send_at.unwrap_or(now).max(now.saturating_add(10));
+        let due = options.due(now, d.send_at)?;
         if d.remind_at.is_some_and(|at| at <= due) {
             return Err(Error::Invalid);
         }
@@ -590,7 +638,7 @@ impl Mailbox {
         until: i64,
         now: i64,
     ) -> Result<Outbox> {
-        if until < now.saturating_add(10) || until > 253_402_300_799 {
+        if until < now.saturating_add(DEFAULT_UNDO_SECONDS) || until > 253_402_300_799 {
             return Err(Error::Invalid);
         }
         let tx = self.db.transaction()?;

@@ -353,8 +353,8 @@ internal sealed partial class Workspace
             app.Arrange();
             // Arrange refreshes the newly visible toolbar before the asynchronous
             // page reload can select a conversation and repair stale commands.
-            if (!app.panes || app.Targets.Length != 0 || app.replyButton.IsEnabled || bar.Reply.IsEnabled ||
-                bar.Forward.IsEnabled ||
+            if (!app.panes || app.Targets.Length != 0 || app.replyButton.IsEnabled ||
+                (app.ActiveReplies is { } bar && (bar.Reply.IsEnabled || bar.ReplyAll.IsEnabled || bar.Forward.IsEnabled)) ||
                 app.replyButton.Visibility != Visibility.Collapsed)
                 throw new BenchmarkStop("A reader with no selection retained the previous reply command.");
             await Settle(() => app.Selected?.Thread != null && app.shown?.Thread == app.Selected.Thread);

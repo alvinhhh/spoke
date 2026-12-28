@@ -879,7 +879,7 @@ function Test-DoneRestore([switch] $Keyboard, [switch] $Reader) {
     if ($Reader) {
         Open-Quote
         Wait-Until 'Move to Inbox in the reader without Done' $StepSeconds {
-            $script:ui.Absent($button, 'Done') -and $script:ui.Press('Move to Inbox', 'MoveConversationToInbox')
+            $script:ui.ReaderMoveToInbox()
         }
     } else {
         Wait-Until 'Move to Inbox from the Done row' $StepSeconds {

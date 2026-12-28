@@ -173,6 +173,19 @@ public sealed class SpokeTestWindow
         });
     }
 
+    public bool ReaderMoveToInbox()
+    {
+        return Try(delegate
+        {
+            var root = automation.ElementFromHandle(window);
+            if (First(root, AutomationId, "ConversationReader", Visible) == null) return false;
+            // The sidebar still has a Done folder. Only the reader action must disappear.
+            if (First(root, AutomationId, "DoneConversation", Visible) != null) return false;
+            var restore = Find(root, Button, n => n == "Move to Inbox", true, "MoveConversationToInbox");
+            return restore != null && Equals(restore.GetCurrentPropertyValue(IsEnabled), true) && Invoke(restore);
+        });
+    }
+
     // Invoke the checkmark belonging to one row, without hovering or selecting it.
     public bool RowDone(bool keyboard, params string[] parts)
     {

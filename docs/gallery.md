@@ -55,6 +55,12 @@ Press **⌘ K** on Mac or **Ctrl K** on Windows to find a command. Press **/** t
   <a href="../.github/readme/mac-search.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/mac-search.png" width="49%" alt="Search for a filing renewal across accounts"></a>
 </p>
 
+Narrow the results to unread mail, starred conversations or messages with attachments. **Clear filters** keeps the rest of the query.
+
+<p align="center">
+  <a href="../.github/readme/mac-search-filters.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@588b8df55b2ef6f6cbc9061285e2bfafd06a1dc8/.github/readme/mac-search-filters.png" width="78%" alt="A search for mail with attachments, with Unread and Starred available below the search field"></a>
+</p>
+
 [Search on Windows](../.github/readme/windows-search.png) · [Search on Android](../.github/readme/android-search.png)
 
 ## Earlier matches
@@ -122,7 +128,7 @@ Click **Undo** or press **Z** to reopen the reply while the timer runs. With **S
 
 ## Scheduled mail
 
-For one scheduled reply, choose **Change time** or **Cancel send** in the conversation. If you see **Open Outbox**, check the recipient and delivery time there. Changing the time keeps the message queued. Canceling saves it in Drafts.
+For one scheduled reply, choose **Change time** or **Cancel send** in the conversation. If you see **Open Outbox**, check the recipient and delivery time there. Changing the time keeps the message queued. Canceling saves it in Drafts. On Windows, open the saved send time and choose **Remove time** to keep the follow-up. Choose **Send** when you’re ready.
 
 <p align="center">
   <a href="../.github/readme/mac-scheduled-undo.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@dc7c4c2b759a28c018f517c9be6988b45652a176/.github/readme/mac-scheduled-undo.png" width="49%" alt="Outbox and Undo on the scheduled reply notice"></a>
@@ -170,6 +176,14 @@ On Mac, **Select all** selects the conversations loaded in the list. Choose **Cl
   <a href="../.github/readme/android-done.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/android-done.png" width="23%" alt="Moved to Done with an Undo action on Android"></a>
   <a href="../.github/readme/mac-labels.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/mac-labels.png" width="34%" alt="Rules for newsletters, receipts and travel on Mac"></a>
   <a href="../.github/readme/mac-achievements.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/mac-achievements.png" width="34%" alt="Optional inbox streaks on Mac"></a>
+</p>
+
+### Inbox Zero
+
+Spoke checks the selected accounts before showing **Inbox clear**. If all remaining conversations are snoozed, choose **View Snoozed**. A filtered list with no matches offers a way back to the inbox or the full search.
+
+<p align="center">
+  <a href="../.github/readme/mac-inbox-clear.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@588b8df55b2ef6f6cbc9061285e2bfafd06a1dc8/.github/readme/mac-inbox-clear.png" width="78%" alt="Two clear inboxes on Mac with Go to Done and Undo for the last 24 conversations"></a>
 </p>
 
 ## Follow-ups

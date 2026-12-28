@@ -27,6 +27,10 @@ In Spoke, Return opens a conversation from the list and replies to the sender in
 
 [Gmail](https://support.google.com/mail/answer/6594?hl=en) uses Shift with Command or Ctrl and the first letter of Cc or Bcc. [Superhuman](https://help.superhuman.com/hc/en-us/articles/46005654497549-Auto-Bcc) uses the same Bcc shortcut. In Spoke, the shortcut moves the cursor straight to the address field and leaves the reply in place.
 
+## Finding mail
+
+[Slashy](https://help.slashy.com/features/search/overview) suggests operators as you type. [Superhuman](https://help.superhuman.com/hc/en-us/articles/46005672652301-Search) lets you combine filters with text, and [Gmail](https://support.google.com/mail/answer/6593?hl=en) puts common filters beside the results. In Spoke, toggling unread, starred or attachments edits the query in place. Removing a filter keeps quoted phrases, dates and the selected account. An empty search and a cleared inbox have different actions.
+
 ## Product comparisons
 
 These are descriptions from the projects. They help identify features and setup costs. They do not measure quality, performance or market share.

@@ -84,11 +84,12 @@ Press <kbd>Enter</kbd> to open a conversation. Press it again to reply. In the e
 | Open Done | G then E |
 | Move or label | V or L |
 | Undo | Z |
+| [Search mail](docs/gallery.md#commands-and-search) | / |
 | [Command palette](docs/gallery.md#commands-and-search) | ⌘ K on Mac · Ctrl K on Windows |
 | Send | ⌘ Return on Mac · Ctrl Enter on Windows |
 | Send & Done | ⌘ Shift Return on Mac · Ctrl Shift Enter on Windows |
 
-**Done** moves a conversation out of the inbox. You can still search for it or press **Z** to bring it back.
+**Done** archives a conversation. Press **Z** to undo or **G** then **E** to browse archived mail. When the last conversation leaves the inbox, [Inbox clear](docs/gallery.md#inbox-zero) links to **Done**.
 
 On Mac, iPhone and Windows, choose **Send & Done** from the arrow beside **Send**. On Android, tap **Send & Done** in the reply toolbar. It files the conversation after the reply goes out. Pick a time first for **Schedule & Done**. New replies stay in the inbox.
 

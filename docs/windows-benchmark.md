@@ -12,6 +12,8 @@ The table shows the slowest p95 upper bound in each category, in milliseconds. E
 
 | Build | Background sync | Open thread | Done | Undo | Search | Type to search |
 |---|---|---:|---:|---:|---:|---:|
+| [1795a57b](https://github.com/alvinhhh/spoke/actions/runs/52317114472/job/161802465536) | idle | 125.0 | 96.2 | 89.1 | 148.6 | 166.9 |
+| [1795a57b](https://github.com/alvinhhh/spoke/actions/runs/52317114472/job/161802465536) | sync | 123.1 | 104.5 | 92.9 | 169.6 | 170.7 |
 | [d1b2ed5c](https://github.com/alvinhhh/spoke/actions/runs/52305432576/job/161762468709) | idle | 100.4 | 93.0 | 86.3 | 125.7 | 152.4 |
 | [d1b2ed5c](https://github.com/alvinhhh/spoke/actions/runs/52305432576/job/161762468709) | sync | 129.1 | 91.8 | 86.5 | 141.7 | 166.2 |
 | [d760b370](https://github.com/alvinhhh/spoke/actions/runs/52262894286/job/161620865276) | idle | 102.2 | 107.2 | 92.3 | 119.1 | 157.0 |

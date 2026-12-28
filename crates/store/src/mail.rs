@@ -23,6 +23,9 @@ pub struct Row {
     pub category: String,
     pub reason: String,
     pub folder: String,
+    /// The newest message can be in Sent while a reply is still in the inbox.
+    #[serde(default)]
+    pub in_inbox: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_match: Option<SearchMatch>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -35,6 +38,8 @@ pub struct Row {
 pub struct ReaderMessage {
     #[serde(flatten)]
     pub message: Message,
+    /// Set by the composer for the latest non-draft in a thread response.
+    pub can_reply_all: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attachment_info: Vec<Option<AttachmentInfo>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -710,6 +715,7 @@ impl Mailbox {
     pub(crate) fn reader_message(&self, message: Message) -> Result<ReaderMessage> {
         let attachment_info = self.file_info(&message)?;
         Ok(ReaderMessage {
+            can_reply_all: false,
             web_links: if message.folder == "drafts"
                 || message.labels.iter().any(|s| s == "spoke:body-unavailable")
             {

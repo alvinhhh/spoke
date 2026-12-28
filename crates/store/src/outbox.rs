@@ -7,6 +7,7 @@ pub(crate) mod address;
 mod checks;
 mod drafts;
 mod evidence;
+mod filing;
 mod fingerprint;
 pub(crate) mod local_sent;
 mod parents;
@@ -463,6 +464,27 @@ impl Mailbox {
         expected: Option<i64>,
         acknowledge_missing: bool,
     ) -> Result<Outbox> {
+        self.queue_with_filing(d, now, expected, acknowledge_missing, false)
+    }
+    /// File the inbox messages present in this reply's conversation only after this queued
+    /// version is known to have been delivered. Withdrawing the send withdraws that approval.
+    pub fn queue_and_done(
+        &mut self,
+        d: &Draft,
+        now: i64,
+        expected: Option<i64>,
+        acknowledge_missing: bool,
+    ) -> Result<Outbox> {
+        self.queue_with_filing(d, now, expected, acknowledge_missing, true)
+    }
+    fn queue_with_filing(
+        &mut self,
+        d: &Draft,
+        now: i64,
+        expected: Option<i64>,
+        acknowledge_missing: bool,
+        done: bool,
+    ) -> Result<Outbox> {
         if d.account_id != self.account.id {
             return Err(Error::WrongAccount);
         }
@@ -520,6 +542,9 @@ impl Mailbox {
                 self.generation
             ],
         )?;
+        if done {
+            filing::capture(&tx, d, &internet_id, self.account.sample)?;
+        }
         let mut state = "queued";
         if let Some(a) = evidence::attempt(&tx, &internet_id)?
             && a.sent_at.is_some()

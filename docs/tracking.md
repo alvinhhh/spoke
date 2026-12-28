@@ -4,7 +4,13 @@ Incoming remote images remain blocked. Sending a read receipt is never automatic
 
 Outgoing image tracking needs a separately configured [image service](open-service.md). Spoke includes no public service and requires none for mail. Adding a service requires explicit approval. A new setup starts with image tracking selected and receipt requests off. Both can be changed per mailbox and per draft. Changing the service never redirects a queued message to the replacement. The sample inbox can save settings and test the controls offline. It never contacts the service.
 
-Only a random public image URL appears in the outgoing HTML. The service or its network operator can see a request's network address and time. It receives no account, message text or recipient address from Spoke. Image caching, blocking, scanners, forwarding and mail privacy proxies can all affect the result. Show “Images loaded” with the first request time or “No image load recorded”. Neither is proof of reading, delivery, or recipient identity.
+Only a random public image URL appears in the outgoing HTML. The service or its network operator can see a request's network address and time. It receives no account, message text or recipient address from Spoke. Image caching, blocking, scanners, forwarding and mail privacy proxies can all affect the result. A request does not prove delivery or tell you who read a message.
+
+## Opens
+
+Open **Opens** from the right sidebar to see recent image loads. Each entry lists the message subject, sending mailbox and latest known load. A message addressed to a single To recipient can show the address. For group mail you see the recipient count. The app looks up these details on the device. It never lists Bcc addresses in this view.
+
+Turning off tracking for new messages leaves earlier activity available while the service is connected. Disconnecting hides the feed. You can still use history to revoke earlier images.
 
 ## Undoing a discard
 
@@ -12,7 +18,7 @@ Undo checks the options shown in the editor against those in the mailbox when th
 
 ## Native interface
 
-All commands use `op: "tracking"`, an `accountId` and one `action`. Dispatch away from the UI thread. Keep the captured account and draft until the action finishes. Discard stale responses. The sending identity and final Send action remain in the composer.
+Mailbox settings and event history use `op: "tracking"`, an `accountId` and one `action`. Dispatch away from the UI thread. Keep the captured account and draft until the action finishes. Discard stale responses. The sending identity and final Send action remain in the composer.
 
 | Action | Arguments | Result |
 | --- | --- | --- |
@@ -35,6 +41,12 @@ Events include eventId, subject, origin, createdAt, expiresAt, firstLoadAt and s
 | `missing` | The service did not find the image on the last lookup. Keep any prior observation and allow another check or deletion. |
 | `removing` | Removal was requested locally. A network failure or restart leaves the request available for manual retry. Suppress the image on further delivery attempts. |
 | `revoked` | The service confirmed deletion. The client clears the capability and load time. |
+
+### Recent activity
+
+`{"op":"openActivity"}` returns the latest 100 local results across eligible accounts, sorted by most recent load. Include `accountId` to limit the query to one mailbox. Set `statusOnly` to check availability without fetching rows, or `refresh` to check the service. The two flags cannot be combined.
+
+A refresh checks at most 12 events across accounts with a three-second budget. The response includes `accountId`, `enabled`, `partial` and `rows`. Each row includes `accountId`, `eventId`, `sample`, `subject`, `recipient`, `recipientCount`, `firstLoadAt` and `lastLoadAt`. The legacy service reports only the first load, so both times start at that value. A partial response means some events could not be checked.
 
 Refresh only on request. Keep the previous result visible after a failed refresh, mark it stale and offer retry. On expiry the app removes the history and disables the image for outstanding retries, while preserving a separate receipt request.
 

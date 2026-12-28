@@ -30,8 +30,8 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 |---|---|---|
 | accounts | | Account[] (empty shows login) |
 | sample | | Account[] (idempotent, never real sends) |
-| list | accountId?, view? (inbox, all, starred, sent, trash, snoozed, important, needsReply, waiting, newsletters, followUps, reminders), query?, limit? (1–200), offset? | Page below. Any nonempty search covers all mail. |
-| thread | accountId, threadId | Message[] oldest first. Files have empty data and matching `attachmentInfo` entries. |
+| list | accountId?, view? (inbox, archive, all, starred, sent, trash, snoozed, important, needsReply, waiting, newsletters, followUps, reminders), query?, limit? (1–200), offset? | Page below. Any nonempty search covers all mail. |
+| thread | accountId, threadId | Message[] oldest first. The latest non-draft sets `canReplyAll` if Reply all adds recipients. Files have empty data and matching `attachmentInfo` entries. |
 | inboxCounts | accountId (optional) | Unread conversation totals for the inbox and four groups, plus coverage |
 | contactContext | accountId, threadId | [Contact and thread follow-ups](#contact-and-thread-follow-ups) or null |
 | contactMessages | accountId, sourceThreadId, threadId, email | Visible messages in a related conversation, oldest first |
@@ -56,6 +56,8 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | drafts | accountId? | Draft[] |
 | discard | accountId, draftId, expectedRevision?:Long | null |
 | queue | draft:Draft, sender:String, expectedRevision?:Long, acknowledgeMissing?:Bool | Outbox item. Pass the From address shown at confirmation. A missing or changed address blocks delivery. Only simulations accept an omitted address. |
+| queueAndDone | Same fields as queue, for a bound reply | Outbox item. After submission, archive only the Inbox messages captured at queue time. Cancellation leaves them in place. |
+| openActivity | accountId?, statusOnly?:Bool, refresh?:Bool | [Recent outgoing image loads](tracking.md#recent-activity). Use at most one flag. |
 | outbox | accountId? | Outbox item[] |
 | cancelSend | accountId, draftId, ticket?:String, expectedRevision?:Long | Recover the queued draft before pickup. |
 | sendState | accountId, draftId, ticket:String | State of this exact send or `withdrawn` if missing or replaced. |
@@ -90,7 +92,9 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | googleFinish | session:String | {accessToken:String,refreshToken:String,expiresAt:Long} waits for loopback on worker |
 | googleRefresh | clientId:String, refreshToken:String | same token object |
 
-A Page is {rows:Row[],more:Bool,incomplete:Bool,offline:Bool,version:Long}. A Row is {accountId:String,threadId:String,sender:String,subject:String,preview:String,at:Long,unread:Bool,starred:Bool,count:Int,hasAttachments:Bool,hasDraft:Bool,category:String,reason:String,folder:String,searchMatch?:SearchMatch}. A Receipt is {receipt:String,changed:Int}. An Outbox item is {accountId:String,draftId:String,subject:String,due:Long,state:String} where state is queued, sending, uncertain, failed or submitted. A Suggestion is {text:String,sourceIds:String[],revision:Long}. A Mutation is {"kind":"archive"}, {"kind":"trash"}, {"kind":"move","folder":"inbox"}, {"kind":"star","value":true}, {"kind":"read","value":true} or {"kind":"label","label":"Travel","value":true}.
+A Page is {rows:Row[],more:Bool,incomplete:Bool,offline:Bool,version:Long}. A Row is {accountId:String,threadId:String,sender:String,subject:String,preview:String,at:Long,unread:Bool,starred:Bool,count:Int,hasAttachments:Bool,hasDraft:Bool,category:String,reason:String,folder:String,inInbox:Bool,searchMatch?:SearchMatch}. A Receipt is {receipt:String,changed:Int}. An Outbox item is {accountId:String,draftId:String,subject:String,due:Long,state:String,ticket?:String} where state is queued, sending, uncertain, failed or submitted. A Suggestion is {text:String,sourceIds:String[],revision:Long}. A Mutation is {"kind":"archive"}, {"kind":"trash"}, {"kind":"move","folder":"inbox"}, {"kind":"star","value":true}, {"kind":"read","value":true} or {"kind":"label","label":"Travel","value":true}.
+
+The Done folder uses `archive` on the wire. It includes conversations with at least one archived message and no message in Inbox. The latest message can be in Sent. Use `inInbox` to decide whether to offer Done. For Undo Send retain the exact account, draft and ticket from the queue result. Never substitute a newer ticket for the same draft.
 
 For first-run smoke tests, use an isolated directory. Call sample, list(limit 2), thread, mutate(archive), undo, list, compose(reply), save, close and reopen, drafts. First row is work/quote, corrected price USD 650. Personal/renewal is in newsletters and searchable across accounts. Never pass real credentials into sample mode.
 

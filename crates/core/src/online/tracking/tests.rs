@@ -371,6 +371,7 @@ fn one_capability_survives_retry_and_never_crosses_the_native_boundary() {
             first,
             Update::Loaded {
                 first: Some(first),
+                last: Some(first),
                 expires: first + 3600
             }
         )
@@ -385,6 +386,371 @@ fn one_capability_survives_retry_and_never_crosses_the_native_boundary() {
 
 fn history(app: &Engine) -> Value {
     run(app, json!({"action":"events"})).unwrap()
+}
+
+fn activate(app: &Engine, d: &Draft) -> String {
+    let id = &d.account_id;
+    let job = claim(app, d);
+    let mut key = String::new();
+    app.options_with(id, &job, &Arc::default(), |_, secret| {
+        key = secret.expose().to_owned();
+        Ok(())
+    })
+    .unwrap();
+    assert!(!key.is_empty());
+    app.lock()
+        .unwrap()
+        .store
+        .mailbox_mut(id)
+        .unwrap()
+        .settle_delivery(&job, SendOutcome::Submitted, true)
+        .unwrap();
+    key
+}
+
+fn activity(app: &Engine, id: Option<&str>, status: bool) -> Value {
+    app.execute(
+        serde_json::from_value(json!({
+            "op":"openActivity", "accountId":id, "statusOnly":status,
+        }))
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+fn observed(at: i64, last: i64) -> spoke_sync::Result<Option<Load>> {
+    Ok(Some(Load {
+        first_load_at: Some(at),
+        last_load_at: Some(last),
+        expires_at: at + 3600,
+    }))
+}
+
+#[test]
+fn activity_is_local_sorted_by_last_load_and_isolated_across_mailboxes() {
+    let (dir, app, d) = prepare(false);
+    assert_eq!(activity(&app, None, true)["enabled"], false);
+    configure(&app);
+    let work = activate(&app, &d);
+    let home = Draft {
+        account_id: "home".into(),
+        subject: "Birthday".into(),
+        cc: "friend@example.test".into(),
+        bcc: "blind@example.test".into(),
+        ..d.clone()
+    };
+    run(
+        &app,
+        json!({"action":"configure","accountId":"home","confirmed":true,"origin":ROOT,
+        "pixel":true,"receipt":false}),
+    )
+    .unwrap();
+    let other = activate(&app, &home);
+    assert_ne!(work, other);
+    assert_eq!(activity(&app, None, false)["rows"], json!([]));
+    let now = now();
+    let feed = app
+        .activity_with(None, true, false, &Arc::default(), |client, key| {
+            assert!(app.local.try_lock().is_ok());
+            assert_eq!(client.origin(), ROOT);
+            if key.expose() == work {
+                observed(now, now + 14)
+            } else {
+                assert_eq!(key.expose(), other);
+                observed(now + 1, now + 5)
+            }
+        })
+        .unwrap();
+    assert_eq!(feed["partial"], false);
+    let rows = feed["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["accountId"], "work");
+    assert_eq!(rows[0]["subject"], "Schedule");
+    assert_eq!(rows[0]["recipient"], d.to);
+    assert_eq!(rows[0]["recipientCount"], 1);
+    assert_eq!(rows[0]["firstLoadAt"], now);
+    assert_eq!(rows[0]["lastLoadAt"], now + 14);
+    assert_eq!(rows[1]["subject"], "Birthday");
+    assert_eq!(rows[1]["recipientCount"], 3);
+    assert_eq!(rows[1]["recipient"], Value::Null);
+    for forbidden in [
+        work.as_str(),
+        other.as_str(),
+        ROOT,
+        &home.bcc,
+        &home.cc,
+        d.body.as_str(),
+    ] {
+        assert!(!feed.to_string().contains(forbidden));
+    }
+    assert_eq!(activity(&app, Some("work"), true)["rows"], json!([]));
+    drop(app);
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    assert_eq!(
+        activity(&app, Some("home"), false)["rows"],
+        json!([rows[1]])
+    );
+    assert_eq!(activity(&app, None, false), feed);
+    let earlier = app
+        .activity_with(Some("work"), true, false, &Arc::default(), |_, key| {
+            assert_eq!(key.expose(), work);
+            observed(now, now + 2)
+        })
+        .unwrap();
+    assert_eq!(earlier["rows"], json!([rows[0]]));
+    let failed = app
+        .activity_with(None, true, false, &Arc::default(), |_, _| {
+            Err(Remote::Offline)
+        })
+        .unwrap();
+    assert_eq!(failed["partial"], true);
+    assert_eq!(failed["rows"], feed["rows"]);
+    let work_event = &history(&app)[0];
+    update(&app, work_event, true, Ok(None)).unwrap();
+    assert_eq!(activity(&app, None, false)["rows"], json!([rows[1]]));
+    app.lock()
+        .unwrap()
+        .store
+        .mailbox("home")
+        .unwrap()
+        .prune_images(now + 7200)
+        .unwrap();
+    assert_eq!(activity(&app, None, false)["rows"], json!([]));
+}
+
+#[test]
+fn activity_never_contacts_a_disabled_replaced_busy_or_offline_source() {
+    let (_dir, app, d) = prepare(false);
+    configure(&app);
+    activate(&app, &d);
+    let refresh = || {
+        app.activity_with(Some("work"), true, false, &Arc::default(), |_, _| {
+            panic!("image lookup outside active mailbox")
+        })
+        .unwrap()
+    };
+    app.busy.lock().unwrap().insert("work".into());
+    assert_eq!(refresh()["partial"], true);
+    app.busy.lock().unwrap().remove("work");
+    app.lock()
+        .unwrap()
+        .store
+        .mailbox("work")
+        .unwrap()
+        .set("offline", &true)
+        .unwrap();
+    assert_eq!(refresh()["partial"], true);
+    app.lock()
+        .unwrap()
+        .store
+        .mailbox("work")
+        .unwrap()
+        .clear("offline")
+        .unwrap();
+    for (origin, pixel) in [(Some("https://new.example.org"), true), (None, false)] {
+        run(&app,json!({"action":"configure","confirmed":true,"origin":origin,"pixel":pixel,"receipt":false})).unwrap();
+        assert_eq!(refresh()["enabled"], pixel);
+        assert_eq!(refresh()["rows"], json!([]));
+    }
+    assert!(
+        app.open_activity(None, true, true, &Arc::default())
+            .is_err()
+    );
+    assert!(
+        app.open_activity(Some("unknown"), false, false, &Arc::default())
+            .is_err()
+    );
+}
+
+#[test]
+fn activity_supports_one_message_without_enabling_tracking_by_default() {
+    let (_dir, app, d) = prepare(false);
+    run(
+        &app,
+        json!({"action":"configure","confirmed":true,"origin":ROOT,
+        "pixel":false,"receipt":false}),
+    )
+    .unwrap();
+    assert_eq!(activity(&app, None, true)["enabled"], false);
+    run(
+        &app,
+        json!({"action":"choose","draftId":d.id,"origin":ROOT,
+        "pixel":true,"receipt":false}),
+    )
+    .unwrap();
+    activate(&app, &d);
+    let now = now();
+    let page = app
+        .activity_with(None, true, false, &Arc::default(), |_, _| {
+            assert!(!app.busy.lock().unwrap().contains("work"));
+            observed(now + 360, now + 361)
+        })
+        .unwrap();
+    assert_eq!(page["rows"][0]["lastLoadAt"], now + 361);
+    assert_eq!(
+        run(&app, json!({"action":"status"})).unwrap()["pixel"],
+        false
+    );
+
+    // An in-flight read cannot stop a disconnect or publish the old
+    // service's result after the settings change.
+    let page = app
+        .activity_with(None, true, false, &Arc::default(), |_, _| {
+            run(
+                &app,
+                json!({"action":"configure","confirmed":true,"origin":null,
+            "pixel":false,"receipt":false}),
+            )
+            .unwrap();
+            observed(now, now + 480)
+        })
+        .unwrap();
+    assert_eq!(page["enabled"], false);
+    assert_eq!(page["rows"], json!([]));
+}
+
+#[test]
+fn activity_disconnected_mailbox_does_not_hide_or_delay_another_mailbox() {
+    let (_dir, app, mut d) = prepare(false);
+    run(
+        &app,
+        json!({"action":"configure","accountId":"home","confirmed":true,
+               "origin":ROOT,"pixel":true,"receipt":false}),
+    )
+    .unwrap();
+    let home = activate(
+        &app,
+        &Draft {
+            account_id: "home".into(),
+            ..d.clone()
+        },
+    );
+    let at = now();
+    // Leave the only Home event behind all the unchecked Work events.
+    let prior = app
+        .activity_with(Some("home"), true, false, &Arc::default(), |_, _| {
+            Ok(Some(Load {
+                first_load_at: Some(0),
+                last_load_at: Some(0),
+                expires_at: at + 3600,
+            }))
+        })
+        .unwrap();
+    assert_eq!(prior["rows"][0]["firstLoadAt"], 0);
+    configure(&app);
+    for i in 0..12 {
+        d.id = format!("sent-{i}");
+        app.lock()
+            .unwrap()
+            .store
+            .mailbox("work")
+            .unwrap()
+            .origin(&d, "work@mail.test", None, at)
+            .unwrap();
+        activate(&app, &d);
+    }
+    let mut calls = 0;
+    let page = app
+        .activity_with(None, true, false, &Arc::default(), |_, secret| {
+            calls += 1;
+            if calls == 1 {
+                assert_ne!(secret.expose(), home);
+                run(
+                    &app,
+                    json!({"action":"configure","confirmed":true,"origin":null,
+                "pixel":false,"receipt":false}),
+                )
+                .unwrap();
+            } else {
+                assert_eq!(secret.expose(), home);
+            }
+            observed(at, at + 1)
+        })
+        .unwrap();
+    assert_eq!(calls, 2);
+    assert_eq!(page["enabled"], true);
+    assert_eq!(page["partial"], false);
+    assert_eq!(page["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(page["rows"][0]["accountId"], "home");
+    assert_eq!(page["rows"][0]["firstLoadAt"], 0);
+    assert_eq!(page["rows"][0]["lastLoadAt"], at + 1);
+}
+
+#[test]
+fn activity_skips_invalid_events_and_rotates_through_older_messages() {
+    let (_dir, app, mut d) = prepare(false);
+    configure(&app);
+    let mut keys = Vec::new();
+    for i in 0..14 {
+        d.id = format!("tracked-{i}");
+        d.subject = format!("Issue {i}");
+        app.lock()
+            .unwrap()
+            .store
+            .mailbox("work")
+            .unwrap()
+            .origin(&d, "work@mail.test", None, now())
+            .unwrap();
+        keys.push(activate(&app, &d));
+    }
+    let mut seen = Vec::new();
+    let at = now();
+    let page = app
+        .activity_with(None, true, false, &Arc::default(), |_, key| {
+            seen.push(key.expose().to_string());
+            if seen.len() == 1 {
+                return Err(Remote::Protocol);
+            }
+            observed(at, at)
+        })
+        .unwrap();
+    assert_eq!(page["partial"], true);
+    assert_eq!(seen.len(), 12);
+    assert_eq!(page["rows"].as_array().unwrap().len(), 11);
+    app.activity_with(None, true, false, &Arc::default(), |_, key| {
+        seen.push(key.expose().to_string());
+        observed(at, at)
+    })
+    .unwrap();
+    assert!(keys.iter().all(|k| seen[..14].contains(k)));
+}
+
+#[test]
+fn activity_cancellation_drops_the_result_and_releases_the_lease() {
+    let (_dir, app, d) = prepare(false);
+    configure(&app);
+    activate(&app, &d);
+    let cancel: Cancel = Arc::default();
+    let result = app.activity_with(None, true, false, &cancel, |_, _| {
+        cancel.store(true, Ordering::Release);
+        observed(now(), now())
+    });
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert_eq!(activity(&app, None, false)["rows"], json!([]));
+    assert!(app.busy.lock().unwrap().is_empty());
+}
+
+#[test]
+fn sample_activity_uses_only_seeded_sent_mail_without_a_service() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    crate::sample::install(&mut app.lock().unwrap().store, now()).unwrap();
+    assert_eq!(activity(&app, None, true)["enabled"], false);
+    configure(&app);
+    let feed = app
+        .activity_with(None, true, false, &Arc::default(), |_, _| {
+            panic!("sample network")
+        })
+        .unwrap();
+    let rows = feed["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["threadId"], "delivery");
+    assert_eq!(rows[0]["recipient"], "courier@port.example");
+    assert!(
+        rows.iter()
+            .all(|r| r["accountId"] == "work" && r["sample"] == true)
+    );
+    assert_eq!(activity(&app, Some("personal"), false)["enabled"], false);
 }
 
 fn update(
@@ -433,6 +799,7 @@ fn a_missing_status_is_not_a_delete_receipt() {
             false,
             Ok(Some(Load {
                 first_load_at: Some(time),
+                last_load_at: Some(time),
                 expires_at: expires,
             })),
         )

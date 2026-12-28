@@ -3,6 +3,9 @@
 use super::*;
 use serde::Deserialize;
 
+mod activity;
+pub use activity::OpenActivityRow;
+
 pub const LIFETIME: i64 = 14 * 86_400;
 
 #[derive(Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -45,7 +48,11 @@ pub struct Grant {
 
 pub enum Update {
     Registered,
-    Loaded { first: Option<i64>, expires: i64 },
+    Loaded {
+        first: Option<i64>,
+        last: Option<i64>,
+        expires: i64,
+    },
     Missing,
     Removing,
     Removed,
@@ -300,16 +307,21 @@ impl Mailbox {
         if !selection.pixel || selection.origin.as_deref() != Some(origin) || secret.len() != 43 {
             return Err(Error::Invalid);
         }
-        let fresh = self.db.execute(
+        let tx = self.db.unchecked_transaction()?;
+        let fresh = tx.execute(
             "INSERT OR IGNORE INTO image_events(event,internet_id,origin,capability,created,expires,state)
              VALUES(?1,?2,?3,?4,?5,?6,'unavailable')",
             params![random_id(),job.internet_id,origin,secret,now,now.saturating_add(LIFETIME)]
         )?==1;
-        let id: String = self.db.query_row(
+        let id: String = tx.query_row(
             "SELECT event FROM image_events WHERE internet_id=?1",
             [&job.internet_id],
             |r| r.get(0),
         )?;
+        if fresh {
+            activity::remember(&tx, &id, &job.draft)?;
+        }
+        tx.commit()?;
         Ok((self.image_grant(&id, origin, now)?, fresh))
     }
 
@@ -378,6 +390,7 @@ impl Mailbox {
         use Update::*;
         let reference = &grant.event;
         let event_id = &reference.event_id;
+        let mut latest = None;
         let (next, first, expires) = match update {
             Registered if reference.state == "unavailable" => {
                 ("reserved", None, reference.expires_at)
@@ -385,9 +398,18 @@ impl Mailbox {
             Missing if matches!(reference.state.as_str(), "active" | "missing") => {
                 ("missing", None, reference.expires_at)
             }
-            Loaded { first, expires }
-                if matches!(reference.state.as_str(), "active" | "missing") =>
-            {
+            Loaded {
+                first,
+                last,
+                expires,
+            } if matches!(reference.state.as_str(), "active" | "missing") => {
+                if first.is_some() != last.is_some()
+                    || last < first
+                    || last.is_some_and(|t| t >= expires.min(reference.expires_at))
+                {
+                    return Err(Error::Invalid);
+                }
+                latest = last;
                 ("active", first, expires.min(reference.expires_at))
             }
             Removing if reference.state != "revoked" => ("removing", None, reference.expires_at),
@@ -397,7 +419,8 @@ impl Mailbox {
         if expires <= now || first.is_some_and(|t| t < 0 || t >= expires) {
             return Err(Error::Invalid);
         }
-        if self.db.execute(
+        let tx = self.db.unchecked_transaction()?;
+        if tx.execute(
             "UPDATE image_events SET state=?2,expires=min(expires,?3),
              first_load=CASE WHEN ?4 THEN NULL ELSE coalesce(first_load,?5) END,
              capability=CASE WHEN ?4 THEN NULL ELSE capability END
@@ -417,9 +440,18 @@ impl Mailbox {
         {
             return Err(Error::Conflict);
         }
-        Ok(self
-            .db
-            .query_row(&format!("{EVENTS} WHERE e.event=?1"), [event_id], event)?)
+        if next == "revoked" {
+            tx.execute("DELETE FROM image_activity WHERE event=?1", [event_id])?;
+        } else if let Some(last) = latest {
+            tx.execute(
+                "INSERT INTO image_activity(event,last_load) VALUES(?1,?2)
+                 ON CONFLICT(event) DO UPDATE SET last_load=max(coalesce(last_load,0),?2)",
+                params![event_id, last],
+            )?;
+        }
+        let updated = tx.query_row(&format!("{EVENTS} WHERE e.event=?1"), [event_id], event)?;
+        tx.commit()?;
+        Ok(updated)
     }
 }
 

@@ -193,12 +193,23 @@ impl InboxRead<'_> {
     }
 
     pub fn thread(&self, id: &str, thread: &str) -> Result<Vec<ReaderMessage>> {
+        self.thread_with(id, thread, |_, messages| messages)
+    }
+
+    /// Project the response using the same mailbox snapshot as its messages.
+    pub fn thread_with<T>(
+        &self,
+        id: &str,
+        thread: &str,
+        project: impl FnOnce(&Mailbox, Vec<ReaderMessage>) -> T,
+    ) -> Result<T> {
         let m = self.mailbox(id)?;
         // Payloads and file versions must describe the very same messages.
         let tx = m.db.unchecked_transaction()?;
         let messages = m.reader_thread(thread)?;
+        let response = project(m, messages);
         tx.commit()?;
-        Ok(messages)
+        Ok(response)
     }
 
     pub fn contact_messages(

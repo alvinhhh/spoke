@@ -472,6 +472,11 @@ impl Engine {
     fn command(&self, r: Request, cancel: Cancel) -> Result<Value> {
         use Request::*;
         match r {
+            OpenActivity {
+                account_id,
+                refresh,
+                status_only,
+            } => return self.open_activity(account_id.as_deref(), refresh, status_only, &cancel),
             Tracking {
                 account_id,
                 command,
@@ -654,7 +659,8 @@ impl Engine {
                 #[cfg(feature = "benchmark")]
                 benchmark::acquired(requested);
                 check(&cancel)?;
-                let thread = reader.thread(&account_id, &thread_id)?;
+                let thread =
+                    reader.thread_with(&account_id, &thread_id, compose::reader_thread)??;
                 check(&cancel)?;
                 return value(&thread);
             }
@@ -700,6 +706,7 @@ impl Engine {
         benchmark::acquired(requested);
         check(&cancel)?;
         let clock = now();
+        let file_when_sent = matches!(r, QueueAndDone { .. });
         match r {
             Accounts => return value(&state.store.accounts()),
             Snippets { command } => return snippets::execute(&mut state, command),
@@ -1019,6 +1026,12 @@ impl Engine {
                 sender,
                 expected_revision,
                 acknowledge_missing,
+            }
+            | QueueAndDone {
+                draft,
+                sender,
+                expected_revision,
+                acknowledge_missing,
             } => {
                 let m = state.store.mailbox_mut(&draft.account_id)?;
                 // A composer may have stayed open while the mailbox was renamed.
@@ -1029,8 +1042,11 @@ impl Engine {
                     _ => return Err(Error::WrongAccount),
                 }
                 compose::validate(m, &draft)?;
-                let queued =
-                    m.queue_if_current(&draft, clock, expected_revision, acknowledge_missing)?;
+                let queued = if file_when_sent {
+                    m.queue_and_done(&draft, clock, expected_revision, acknowledge_missing)?
+                } else {
+                    m.queue_if_current(&draft, clock, expected_revision, acknowledge_missing)?
+                };
                 state.draft_changed(&draft);
                 return value(&queued);
             }

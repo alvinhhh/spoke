@@ -18,7 +18,11 @@ pub enum Action {
 pub enum Outcome {
     Done,
     Missing,
-    Event { first: Option<i64>, expires: i64 },
+    Event {
+        first: Option<i64>,
+        last: Option<i64>,
+        expires: i64,
+    },
     Limited,
     Full,
 }
@@ -90,19 +94,33 @@ impl Store {
         Err("private storage requires Unix file permissions".into())
     }
 
-    pub fn init(db: Connection) -> rusqlite::Result<Self> {
+    pub fn init(mut db: Connection) -> rusqlite::Result<Self> {
         db.busy_timeout(Duration::from_millis(500))?;
         db.execute_batch(
             "PRAGMA journal_mode = DELETE;
              PRAGMA secure_delete = ON;
-             PRAGMA temp_store = MEMORY;
-             CREATE TABLE IF NOT EXISTS events (
+             PRAGMA temp_store = MEMORY;",
+        )?;
+        let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS events (
                  id BLOB PRIMARY KEY CHECK(length(id) = 32),
                  first_load INTEGER,
-                 expires INTEGER NOT NULL
+                 expires INTEGER NOT NULL,
+                 last_load INTEGER
              ) WITHOUT ROWID;
              CREATE INDEX IF NOT EXISTS expiry ON events(expires);",
         )?;
+        let has_last_load = tx
+            .prepare("SELECT 1 FROM pragma_table_info('events') WHERE name = 'last_load'")?
+            .exists([])?;
+        if !has_last_load {
+            tx.execute_batch(
+                "ALTER TABLE events ADD COLUMN last_load INTEGER;
+                 UPDATE events SET last_load = first_load;",
+            )?;
+        }
+        tx.commit()?;
         Ok(Self {
             db,
             requests: Budget::new(),
@@ -149,12 +167,14 @@ impl Store {
                 return Ok(self
                     .db
                     .query_row(
-                        "SELECT first_load, expires FROM events WHERE id = ?1 AND expires > ?2",
+                        "SELECT first_load, COALESCE(last_load, first_load), expires
+                         FROM events WHERE id = ?1 AND expires > ?2",
                         params![id, now],
                         |r| {
                             Ok(Outcome::Event {
                                 first: r.get(0)?,
-                                expires: r.get(1)?,
+                                last: r.get(1)?,
+                                expires: r.get(2)?,
                             })
                         },
                     )
@@ -166,8 +186,9 @@ impl Store {
             }
             Action::Load => {
                 self.db.execute(
-                    "UPDATE events SET first_load = ?2
-                     WHERE id = ?1 AND first_load IS NULL AND expires > ?2",
+                    "UPDATE events SET first_load = COALESCE(first_load, ?2),
+                         last_load = MAX(COALESCE(last_load, first_load, ?2), ?2)
+                     WHERE id = ?1 AND expires > ?2",
                     params![id, now],
                 )?;
             }
@@ -191,6 +212,7 @@ mod tests {
             store.apply(Status, id, expires - 1).unwrap(),
             Event {
                 first: None,
+                last: None,
                 expires
             }
         );
@@ -198,9 +220,11 @@ mod tests {
         assert_eq!(store.apply(Status, id, expires).unwrap(), Missing);
         let loaded: bool = store
             .db
-            .query_row("SELECT first_load IS NOT NULL FROM events", [], |r| {
-                r.get(0)
-            })
+            .query_row(
+                "SELECT first_load IS NOT NULL OR last_load IS NOT NULL FROM events",
+                [],
+                |r| r.get(0),
+            )
             .unwrap();
         assert!(!loaded);
         assert_eq!(store.cleanup(expires).unwrap(), 1);
@@ -244,9 +268,187 @@ mod tests {
             store.apply(Status, [0; 32], 103).unwrap(),
             Event {
                 first: None,
+                last: None,
                 expires: 100 + TTL
             }
         );
+    }
+
+    #[test]
+    fn repeated_loads_preserve_first_expiry_and_latest_time() {
+        let mut store = Store::init(Connection::open_in_memory().unwrap()).unwrap();
+        let id = [9; 32];
+        store.apply(Register, id, 100).unwrap();
+        for time in [105, 110, 107, 110] {
+            store.apply(Load, id, time).unwrap();
+        }
+        store.apply(Register, id, 111).unwrap();
+        let loaded = Event {
+            first: Some(105),
+            last: Some(110),
+            expires: 100 + TTL,
+        };
+        assert_eq!(store.apply(Status, id, 111).unwrap(), loaded);
+        store.requests.count = 256;
+        assert_eq!(store.apply(Load, id, 112).unwrap(), Limited);
+        store.requests = Budget::new();
+        assert_eq!(store.apply(Status, id, 113).unwrap(), loaded);
+        store.apply(Load, id, 100 + TTL).unwrap();
+        assert_eq!(store.apply(Status, id, 100 + TTL).unwrap(), Missing);
+        assert_eq!(
+            store
+                .db
+                .query_row("SELECT first_load, last_load FROM events", [], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+                })
+                .unwrap(),
+            (105, 110)
+        );
+        store.apply(Register, id, 100 + TTL).unwrap();
+        assert_eq!(
+            store.apply(Status, id, 100 + TTL).unwrap(),
+            Event {
+                first: None,
+                last: None,
+                expires: 100 + 2 * TTL,
+            }
+        );
+        store.apply(Revoke, id, 101 + TTL).unwrap();
+        store.apply(Load, id, 102 + TTL).unwrap();
+        assert_eq!(store.apply(Status, id, 102 + TTL).unwrap(), Missing);
+        store.apply(Register, id, 103 + TTL).unwrap();
+        assert_eq!(
+            store.apply(Status, id, 103 + TTL).unwrap(),
+            Event {
+                first: None,
+                last: None,
+                expires: 103 + 2 * TTL,
+            }
+        );
+    }
+
+    #[test]
+    fn simultaneous_connections_keep_latest_load_and_do_not_undo_revocation() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut store = Store::init(Connection::open(file.path()).unwrap()).unwrap();
+        let id = [6; 32];
+        store.apply(Register, id, 100).unwrap();
+        store.apply(Load, id, 101).unwrap();
+        let mut connections = (0..8)
+            .map(|_| Store::init(Connection::open(file.path()).unwrap()).unwrap())
+            .collect::<Vec<_>>();
+        for revoke in [false, true] {
+            let barrier = Barrier::new(connections.len());
+            thread::scope(|scope| {
+                for (i, db) in connections.iter_mut().enumerate() {
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        let action = if revoke && i == 0 { Revoke } else { Load };
+                        assert_eq!(db.apply(action, id, 102 + i as i64).unwrap(), Done);
+                    });
+                }
+            });
+            assert_eq!(
+                store.apply(Status, id, 110).unwrap(),
+                if revoke {
+                    Missing
+                } else {
+                    Event {
+                        first: Some(101),
+                        last: Some(109),
+                        expires: 100 + TTL,
+                    }
+                }
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_file_migration_preserves_rows_and_survives_restart() {
+        use std::fs::{self, Permissions};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), Permissions::from_mode(0o700)).unwrap();
+        let file = dir.path().join("events.sqlite3");
+        let loaded = [4; 32];
+        let unloaded = [5; 32];
+        let expired = [6; 32];
+        {
+            let db = Connection::open(&file).unwrap();
+            db.execute_batch(
+                "CREATE TABLE events (
+                     id BLOB PRIMARY KEY CHECK(length(id) = 32),
+                     first_load INTEGER,
+                     expires INTEGER NOT NULL
+                 ) WITHOUT ROWID;",
+            )
+            .unwrap();
+            for (id, first, expires) in [
+                (loaded, Some(12), 10 + TTL),
+                (unloaded, None, 10 + TTL),
+                (expired, Some(2), 10),
+            ] {
+                db.execute(
+                    "INSERT INTO events(id, first_load, expires) VALUES (?1, ?2, ?3)",
+                    params![id, first, expires],
+                )
+                .unwrap();
+            }
+        }
+        fs::set_permissions(file, Permissions::from_mode(0o600)).unwrap();
+        {
+            let mut store = Store::open(dir.path()).unwrap();
+            assert_eq!(
+                store.apply(Status, loaded, 20).unwrap(),
+                Event {
+                    first: Some(12),
+                    last: Some(12),
+                    expires: 10 + TTL,
+                }
+            );
+            assert_eq!(
+                store.apply(Status, unloaded, 20).unwrap(),
+                Event {
+                    first: None,
+                    last: None,
+                    expires: 10 + TTL,
+                }
+            );
+            store.apply(Load, expired, 20).unwrap();
+            assert_eq!(store.apply(Status, expired, 20).unwrap(), Missing);
+            assert_eq!(
+                store
+                    .db
+                    .query_row(
+                        "SELECT first_load, last_load, expires FROM events WHERE id = ?1",
+                        [expired],
+                        |r| Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, i64>(2)?
+                        )),
+                    )
+                    .unwrap(),
+                (2, 2, 10)
+            );
+            store.apply(Load, loaded, 25).unwrap();
+        }
+        let mut store = Store::open(dir.path()).unwrap();
+        assert_eq!(
+            store.apply(Status, loaded, 30).unwrap(),
+            Event {
+                first: Some(12),
+                last: Some(25),
+                expires: 10 + TTL,
+            }
+        );
+        assert_eq!(store.cleanup(30).unwrap(), 1);
     }
 
     #[cfg(unix)]
@@ -278,11 +480,15 @@ mod tests {
                 store.apply(Status, id, 17).unwrap(),
                 Event {
                     first: Some(12),
+                    last: Some(15),
                     expires: 10 + TTL
                 }
             );
             let mut stmt = store.db.prepare("SELECT * FROM events").unwrap();
-            assert_eq!(stmt.column_names(), ["id", "first_load", "expires"]);
+            assert_eq!(
+                stmt.column_names(),
+                ["id", "first_load", "expires", "last_load"]
+            );
             assert_eq!(stmt.query_row([], |r| r.get::<_, Id>(0)).unwrap(), id);
         }
         fs::set_permissions(file, Permissions::from_mode(0o644)).unwrap();

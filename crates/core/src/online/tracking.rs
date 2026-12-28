@@ -1,6 +1,7 @@
 //! The generated message can contain a public image URL, never the revocation
 //! credential. Nothing from a message can select where requests are sent.
 use super::*;
+mod activity;
 use spoke_store::{
     Delivery,
     tracking::{Settings, Update},
@@ -152,6 +153,7 @@ impl Engine {
                     (false, None) => Update::Missing,
                     (false, Some(load)) => Update::Loaded {
                         first: load.first_load_at,
+                        last: load.last_load_at,
                         expires: load.expires_at,
                     },
                 };

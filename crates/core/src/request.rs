@@ -241,6 +241,13 @@ pub enum Request {
         #[serde(default)]
         acknowledge_missing: bool,
     },
+    QueueAndDone {
+        draft: Draft,
+        expected_revision: Option<i64>,
+        sender: Option<String>,
+        #[serde(default)]
+        acknowledge_missing: bool,
+    },
     Outbox {
         account_id: Option<String>,
     },
@@ -435,6 +442,13 @@ pub enum Request {
         paused: bool,
         daily_limit: u32,
         excluded_senders: Vec<String>,
+    },
+    OpenActivity {
+        account_id: Option<String>,
+        #[serde(default)]
+        refresh: bool,
+        #[serde(default)]
+        status_only: bool,
     },
     Tracking {
         account_id: String,

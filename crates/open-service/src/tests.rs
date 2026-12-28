@@ -1,4 +1,5 @@
 use super::*;
+use http_body_util::BodyExt;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::thread;
@@ -47,6 +48,90 @@ fn auth(token: &str) -> String {
     format!("{PROXY}Authorization: Bearer {token}\r\n")
 }
 
+async fn event_response(
+    store: Shared,
+    token: &str,
+    accept: Option<&str>,
+) -> (StatusCode, String, Bytes) {
+    let mut request = Request::builder()
+        .uri("/v1/events")
+        .header("x-forwarded-proto", "https")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    if let Some(accept) = accept {
+        request = request.header(header::ACCEPT, accept);
+    }
+    let response = handle(store, request.body(()).unwrap()).await;
+    let status = response.status();
+    let mime = response.headers()[header::CONTENT_TYPE]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    (status, mime, body)
+}
+
+#[test]
+fn last_load_requires_explicit_accept_and_preserves_legacy_bytes() {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let raw = [0x7a; 32];
+            let token = URL_SAFE_NO_PAD.encode(raw);
+            let id = Sha256::digest(raw).into();
+            let time = now().unwrap() - 10;
+            let expires = time + store::TTL;
+            let mut db = Store::init(rusqlite::Connection::open_in_memory().unwrap()).unwrap();
+            db.apply(Action::Register, id, time).unwrap();
+            let store = Arc::new(Mutex::new(db));
+            for loaded in [false, true] {
+                let first = loaded.then_some(time + 2);
+                let last = loaded.then_some(time + 5);
+                if loaded {
+                    let mut db = store.lock().await;
+                    db.apply(Action::Load, id, time + 2).unwrap();
+                    db.apply(Action::Load, id, time + 5).unwrap();
+                }
+                let legacy =
+                    serde_json::json!({"firstLoadAt": first, "expiresAt": expires}).to_string();
+                for accept in [
+                    None,
+                    Some("application/json"),
+                    Some("*/*"),
+                    Some("application/vnd.spoke.opens+json;q=0"),
+                ] {
+                    let (status, mime, body) = event_response(store.clone(), &token, accept).await;
+                    assert_eq!(status, StatusCode::OK);
+                    assert_eq!(mime, "application/json");
+                    assert_eq!(body.as_ref(), legacy.as_bytes());
+                }
+                let (status, mime, body) =
+                    event_response(store.clone(), &token, Some(OPENS_MEDIA_TYPE)).await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(mime, OPENS_MEDIA_TYPE);
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap(),
+                    serde_json::json!({
+                        "firstLoadAt": first,
+                        "lastLoadAt": last,
+                        "expiresAt": expires,
+                    })
+                );
+            }
+            store
+                .lock()
+                .await
+                .apply(Action::Revoke, id, time + 6)
+                .unwrap();
+            for accept in [None, Some(OPENS_MEDIA_TYPE)] {
+                let (status, _, body) = event_response(store.clone(), &token, accept).await;
+                assert_eq!(status, StatusCode::NOT_FOUND);
+                assert!(body.is_empty());
+            }
+        });
+}
+
 #[test]
 fn lifecycle_and_concurrent_pixels() {
     with_server(|addr| {
@@ -54,6 +139,7 @@ fn lifecycle_and_concurrent_pixels() {
         let token = URL_SAFE_NO_PAD.encode(raw);
         let id = URL_SAFE_NO_PAD.encode(Sha256::digest(raw));
         let sender = auth(&token);
+        let opens = format!("{sender}Accept: {OPENS_MEDIA_TYPE}\r\n");
         let pixel = format!("GET /v1/p/{id}.gif");
         let gif = send(addr, &pixel, PROXY, 200);
         assert!(gif.0.contains("content-type: image/gif"));
@@ -76,6 +162,13 @@ fn lifecycle_and_concurrent_pixels() {
             initial,
             serde_json::json!({"firstLoadAt":null, "expiresAt":expiry})
         );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &send(addr, "GET /v1/events", &opens, 200).1
+            )
+            .unwrap(),
+            serde_json::json!({"firstLoadAt":null, "lastLoadAt":null, "expiresAt":expiry})
+        );
         send(addr, "GET /v1/events", &auth(&id), 404);
         send(addr, "DELETE /v1/events", &auth(&id), 204);
         assert_eq!(status(), initial);
@@ -92,6 +185,15 @@ fn lifecycle_and_concurrent_pixels() {
         let loaded = status();
         assert!((before..=now().unwrap()).contains(&loaded["firstLoadAt"].as_i64().unwrap()));
         assert_eq!(loaded["expiresAt"], expiry);
+        let (headers, body) = send(addr, "GET /v1/events", &opens, 200);
+        assert!(headers.contains(&format!("content-type: {OPENS_MEDIA_TYPE}")));
+        let latest = serde_json::from_slice::<serde_json::Value>(&body).unwrap();
+        assert_eq!(latest["firstLoadAt"], loaded["firstLoadAt"]);
+        assert_eq!(latest["expiresAt"], expiry);
+        assert!(
+            (loaded["firstLoadAt"].as_i64().unwrap()..=now().unwrap())
+                .contains(&latest["lastLoadAt"].as_i64().unwrap())
+        );
         send(addr, "PUT /v1/events", &sender, 204);
         assert_eq!(send(addr, &pixel, PROXY, 200), gif);
         assert_eq!(status(), loaded);
@@ -100,6 +202,7 @@ fn lifecycle_and_concurrent_pixels() {
         }
         assert_eq!(send(addr, &pixel, PROXY, 200), gif);
         send(addr, "GET /v1/events", &sender, 404);
+        send(addr, "GET /v1/events", &opens, 404);
     });
 }
 

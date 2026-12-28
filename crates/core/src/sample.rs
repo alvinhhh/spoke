@@ -163,3 +163,48 @@ pub fn tick(m: &mut spoke_store::Mailbox, now: i64) -> Result<Vec<ThreadKey>> {
     }
     Ok(touched)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn send_and_done_waits_for_delivery_and_keeps_the_sent_copy() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Engine::open(dir.path(), &[23; 32])?;
+        let run = |input| app.execute(serde_json::from_value(input).unwrap());
+        run(json!({"op":"sample"}))?;
+        let mut draft = run(json!({
+            "op":"compose", "mode":"reply", "accountId":"work", "threadId":"quote"
+        }))?;
+        draft["body"] = json!("Please use the revised quote.");
+        draft["revision"] = json!(1);
+        let submit = |sender: &str| {
+            run(json!({
+                "op":"queueAndDone", "draft":draft, "sender":sender
+            }))
+        };
+        assert_eq!(submit("alex@harbor.example"), Err(Error::WrongAccount));
+        assert_eq!(submit("alex@northwind.example")?["state"], "queued");
+
+        let mut state = app.lock()?;
+        let mailbox = state.store.mailbox_mut("work")?;
+        let before = mailbox.thread("quote")?;
+        assert!(before.iter().any(|message| message.folder == "inbox"));
+        tick(mailbox, now() + 20)?;
+        let after = mailbox.thread("quote")?;
+        assert_eq!(after.len(), before.len() + 1);
+        for message in before.iter().filter(|message| message.folder == "inbox") {
+            assert!(
+                after
+                    .iter()
+                    .any(|m| m.id == message.id && m.folder == "archive")
+            );
+        }
+        assert!(after.iter().any(|m| m.folder == "sent"
+            && m.from == "alex@northwind.example"
+            && m.body == "Please use the revised quote."));
+        Ok(())
+    }
+}

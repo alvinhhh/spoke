@@ -231,6 +231,65 @@ fn update(db: &Connection, m: &Message) -> Result<()> {
     ])?;
     Ok(())
 }
+
+/// Archives only the inbox messages captured for a confirmed Send & Done.
+/// The caller owns the transaction that also records successful submission.
+pub(crate) fn archive_submitted(
+    db: &Connection,
+    provider: spoke_model::Provider,
+    sample: bool,
+    tid: &str,
+    uids: &[String],
+    receipt: &str,
+) -> Result<usize> {
+    if receipt.is_empty() {
+        return Err(Error::Invalid);
+    }
+    let status = if sample || provider == spoke_model::Provider::Pop3 {
+        "done"
+    } else {
+        "pending"
+    };
+    let op = Mutation::Archive;
+    let mut seen = BTreeSet::new();
+    let mut count = 0;
+    for uid in uids {
+        if !seen.insert(uid) {
+            continue;
+        }
+        let raw: Option<String> = db
+            .prepare_cached(
+                "SELECT payload FROM messages WHERE uid=?1 AND tid=?2 AND folder='inbox'",
+            )?
+            .query_row(params![uid, tid], |r| r.get(0))
+            .optional()?;
+        let Some(raw) = raw else {
+            continue;
+        };
+        let mut m: Message = parse(&raw)?;
+        if m.id != *uid || m.thread_id != tid || m.folder != "inbox" {
+            continue;
+        }
+        supersede(db, uid, &op)?;
+        let inverse = value(&m, &op);
+        perform(&mut m, &op);
+        update(db, &m)?;
+        // A local SMTP copy can have been moved back into the inbox.
+        let target = if provider.is_standard() && m.id.starts_with("smtp-copy:") {
+            "done"
+        } else {
+            status
+        };
+        record(db, receipt, &m, &op, &inverse, target, provider)?;
+        count += 1;
+    }
+    if count > 0 {
+        mail::rebuild(db, tid)?;
+        achievements::cleared(db, sample, receipt)?;
+    }
+    Ok(count)
+}
+
 /// Takes a message back to the provider's version.
 fn rewind(m: &mut Message, queue: &[Change]) {
     for c in queue.iter().rev() {
@@ -299,8 +358,20 @@ impl Mailbox {
             if messages.is_empty() {
                 return Err(Error::Unavailable);
             }
+            // A conversation in Done can also contain Sent copies, drafts,
+            // or mail filed elsewhere. Only restore its archived messages.
+            let restore = matches!(op, Mutation::Move { folder } if folder == "inbox")
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM threads t WHERE t.tid=?1 AND t.inbox=0
+                         AND EXISTS(SELECT 1 FROM messages m WHERE m.tid=t.tid AND m.folder='archive'))",
+                    [tid],
+                    |row| row.get::<_, bool>(0),
+                )?;
             for raw in messages {
                 let mut m: Message = parse(&raw)?;
+                if restore && m.folder != "archive" {
+                    continue;
+                }
                 supersede(&tx, &m.id, op)?;
                 let inverse = value(&m, op);
                 perform(&mut m, op);
@@ -645,5 +716,301 @@ impl Mailbox {
         }
         tx.commit()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod archive_submitted_tests {
+    use super::*;
+    use spoke_model::Provider;
+
+    fn mailbox(provider: Provider, sample: bool) -> Mailbox {
+        let db = Connection::open_in_memory().unwrap();
+        apply_schema(&db).unwrap();
+        let mailbox = Mailbox {
+            account: Account {
+                id: "work".into(),
+                provider,
+                email: "sender@example.test".into(),
+                name: String::new(),
+                aliases: vec![],
+                signature: String::new(),
+                sample,
+            },
+            generation: "test".into(),
+            checkpoints: None,
+            db,
+        };
+        crate::outbox::migrate_and_recover(&mailbox.db, &mailbox.account).unwrap();
+        mailbox
+    }
+
+    fn add(m: &Mailbox, uid: &str, tid: &str, folder: &str) -> Message {
+        let message = Message {
+            account_id: m.account.id.clone(),
+            id: uid.into(),
+            thread_id: tid.into(),
+            internet_id: format!("<{uid}@example.test>"),
+            folder: folder.into(),
+            unread: true,
+            starred: true,
+            labels: vec!["keep".into()],
+            ..Message::default()
+        };
+        mail::insert(&m.db, &m.account, &message, None).unwrap();
+        mail::rebuild(&m.db, tid).unwrap();
+        message
+    }
+
+    fn submit(m: &mut Mailbox, uids: &[&str], receipt: &str) -> usize {
+        let tx = m.db.transaction().unwrap();
+        let count = archive_submitted(
+            &tx,
+            m.account.provider,
+            m.account.sample,
+            "thread",
+            &uids.iter().map(|uid| (*uid).to_owned()).collect::<Vec<_>>(),
+            receipt,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        count
+    }
+
+    fn inbox(m: &Mailbox) -> bool {
+        m.db.query_row("SELECT inbox FROM threads WHERE tid='thread'", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn archives_only_distinct_submitted_uids_still_in_the_thread_inbox() {
+        let mut m = mailbox(Provider::Gmail, false);
+        let first = add(&m, "first", "thread", "inbox");
+        let second = add(&m, "second", "thread", "inbox");
+        let untouched = [
+            add(&m, "moved", "other-thread", "inbox"),
+            add(&m, "archived", "thread", "archive"),
+            add(&m, "trashed", "thread", "trash"),
+            add(&m, "sent", "thread", "sent"),
+            add(&m, "draft", "thread", "drafts"),
+            add(&m, "incoming", "thread", "inbox"),
+        ];
+        assert_eq!(
+            submit(
+                &mut m,
+                &[
+                    "first", "missing", "moved", "archived", "trashed", "sent", "draft", "first",
+                    "second"
+                ],
+                "submitted",
+            ),
+            2
+        );
+        for mut expected in [first, second] {
+            expected.folder = "archive".into();
+            assert_eq!(load(&m.db, &expected.id).unwrap(), Some(expected));
+        }
+        for expected in untouched {
+            assert_eq!(load(&m.db, &expected.id).unwrap(), Some(expected));
+        }
+        assert!(inbox(&m));
+        let changes = select(&m.db, "receipt='submitted' ORDER BY seq", []).unwrap();
+        assert_eq!(changes.len(), 2);
+        assert!(changes.iter().all(|c| c.op == Mutation::Archive
+            && c.inverse
+                == Mutation::Move {
+                    folder: "inbox".into()
+                }
+            && c.status == "pending"));
+        assert_eq!(submit(&mut m, &["first", "second"], "again"), 0);
+        assert!(select(&m.db, "receipt='again'", []).unwrap().is_empty());
+    }
+
+    #[test]
+    fn queues_provider_archives_and_keeps_sample_and_pop_local() {
+        for provider in [
+            Provider::Gmail,
+            Provider::Graph,
+            Provider::Imap,
+            Provider::Pop3,
+        ] {
+            for sample in [false, true] {
+                let mut m = mailbox(provider, sample);
+                add(&m, "source", "thread", "inbox");
+                assert_eq!(submit(&mut m, &["source"], "submitted"), 1);
+                assert!(!inbox(&m));
+                let change = select(&m.db, "receipt='submitted'", [])
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+                let local = sample || provider == Provider::Pop3;
+                assert_eq!(change.status, if local { "done" } else { "pending" });
+                let intents: i64 =
+                    m.db.query_row("SELECT count(*) FROM imap_intents", [], |r| r.get(0))
+                        .unwrap();
+                assert_eq!(
+                    intents,
+                    if provider == Provider::Imap && !sample {
+                        1
+                    } else {
+                        0
+                    }
+                );
+                assert_eq!(m.check_undo("submitted").unwrap(), vec!["thread"]);
+                assert_eq!(m.undo("submitted").unwrap(), vec!["thread"]);
+                assert_eq!(load(&m.db, "source").unwrap().unwrap().folder, "inbox");
+                assert!(inbox(&m));
+                assert_eq!(m.pending_counts().unwrap(), (0, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn keeps_an_imap_smtp_copy_moved_to_the_inbox_local() {
+        let mut m = mailbox(Provider::Imap, false);
+        add(&m, "smtp-copy:accepted", "thread", "inbox");
+        assert_eq!(submit(&mut m, &["smtp-copy:accepted"], "submitted"), 1);
+        let changes = select(&m.db, "receipt='submitted'", []).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].status, "done");
+        assert_eq!(m.pending_counts().unwrap(), (0, 0));
+        assert_eq!(m.undo("submitted").unwrap(), vec!["thread"]);
+        assert_eq!(m.pending_counts().unwrap(), (0, 0));
+        assert!(inbox(&m));
+    }
+
+    #[test]
+    fn retains_clearance_receipt_for_undo_without_awarding_a_noop() {
+        let mut m = mailbox(Provider::Gmail, true);
+        add(&m, "source", "thread", "inbox");
+        assert_eq!(submit(&mut m, &["source"], "submitted"), 1);
+        let saved: String =
+            m.db.query_row(
+                "SELECT v FROM settings WHERE k='inboxMilestones'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let history: serde_json::Value = parse(&saved).unwrap();
+        assert_eq!(history["candidate"], "submitted");
+        assert_eq!(submit(&mut m, &["missing", "source"], "noop"), 0);
+        let after: String =
+            m.db.query_row(
+                "SELECT v FROM settings WHERE k='inboxMilestones'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved, after);
+        m.undo("submitted").unwrap();
+        let saved: String =
+            m.db.query_row(
+                "SELECT v FROM settings WHERE k='inboxMilestones'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let history: serde_json::Value = parse(&saved).unwrap();
+        assert!(history["candidate"].is_null());
+    }
+
+    #[test]
+    fn supersedes_failed_folder_edits_only_for_eligible_messages() {
+        let mut m = mailbox(Provider::Graph, false);
+        let source = add(&m, "source", "thread", "inbox");
+        let moved = add(&m, "moved", "thread", "trash");
+        for message in [&source, &moved] {
+            record(
+                &m.db,
+                "failed",
+                message,
+                &Mutation::Archive,
+                &Mutation::Move {
+                    folder: "inbox".into(),
+                },
+                "failed",
+                Provider::Graph,
+            )
+            .unwrap();
+        }
+        assert_eq!(submit(&mut m, &["source", "moved"], "submitted"), 1);
+        let old = select(&m.db, "receipt='failed' ORDER BY seq", []).unwrap();
+        assert_eq!(old[0].status, "cancelled");
+        assert!(old[0].undone);
+        assert_eq!(old[1].status, "failed");
+        assert!(!old[1].undone);
+        assert_eq!(load(&m.db, "moved").unwrap(), Some(moved));
+    }
+
+    #[test]
+    fn participates_in_the_callers_transaction_and_rolls_back_on_failure() {
+        let mut m = mailbox(Provider::Imap, true);
+        let source = add(&m, "source", "thread", "inbox");
+        {
+            let tx = m.db.transaction().unwrap();
+            assert_eq!(
+                archive_submitted(
+                    &tx,
+                    Provider::Imap,
+                    true,
+                    "thread",
+                    &["source".into()],
+                    "submitted"
+                )
+                .unwrap(),
+                1
+            );
+            assert_eq!(load(&tx, "source").unwrap().unwrap().folder, "archive");
+            tx.rollback().unwrap();
+        }
+        assert_eq!(load(&m.db, "source").unwrap(), Some(source.clone()));
+        assert!(inbox(&m));
+        assert!(select(&m.db, "1=1", []).unwrap().is_empty());
+        assert!(
+            !m.db
+                .prepare("SELECT 1 FROM settings WHERE k='inboxMilestones'")
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+        m.db.execute_batch("CREATE TRIGGER refuse_archive BEFORE INSERT ON changes BEGIN SELECT RAISE(ABORT,'refused'); END;").unwrap();
+        {
+            let tx = m.db.transaction().unwrap();
+            assert_eq!(
+                archive_submitted(
+                    &tx,
+                    Provider::Imap,
+                    true,
+                    "thread",
+                    &["source".into()],
+                    "submitted"
+                ),
+                Err(Error::Storage)
+            );
+        }
+        assert_eq!(load(&m.db, "source").unwrap(), Some(source));
+        assert!(inbox(&m));
+        assert!(select(&m.db, "1=1", []).unwrap().is_empty());
+    }
+
+    #[test]
+    fn rejects_empty_receipts_before_changing_mail() {
+        let m = mailbox(Provider::Gmail, false);
+        let source = add(&m, "source", "thread", "inbox");
+        assert_eq!(
+            archive_submitted(
+                &m.db,
+                Provider::Gmail,
+                false,
+                "thread",
+                &["source".into()],
+                ""
+            ),
+            Err(Error::Invalid)
+        );
+        assert_eq!(load(&m.db, "source").unwrap(), Some(source));
+        assert!(select(&m.db, "1=1", []).unwrap().is_empty());
     }
 }

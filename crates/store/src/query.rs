@@ -236,7 +236,7 @@ const ROWS: &str = "SELECT t.tid,m.sender,m.subject,CASE WHEN m.preview_version=
              coalesce(t.corrected,t.category),CASE WHEN t.corrected IS NULL THEN t.reason ELSE 'You chose this group' END,m.folder,
              EXISTS (SELECT 1 FROM origins o JOIN drafts d ON d.id=o.id
                      WHERE o.tid=t.tid AND d.conflict<>3
-                     AND NOT EXISTS (SELECT 1 FROM outbox q WHERE q.id=d.id)),t.newest
+                     AND NOT EXISTS (SELECT 1 FROM outbox q WHERE q.id=d.id)),t.newest,t.inbox
              ";
 const THREADS: &str = " FROM threads t";
 const ORDER: &str = " ORDER BY t.sent_at DESC,t.tid ASC LIMIT ?";
@@ -359,7 +359,14 @@ impl Mailbox {
             View::Sent => "t.sent=1",
             View::Trash => "t.trash=1",
             View::Spam => "m.folder='spam'",
-            View::Archive => "m.folder='archive'",
+            // Clearing leaves sent replies in Sent. Membership belongs to
+            // the conversation, and any Inbox message brings it back.
+            View::Archive => {
+                "t.inbox=0 AND EXISTS (
+                    SELECT 1 FROM messages archived
+                    WHERE archived.tid=t.tid AND archived.folder='archive'
+                )"
+            }
             View::Reminders => return self.list_follow_ups(Some(now), limit),
             View::FollowUps => return self.list_follow_ups(None, limit),
             View::Important => "coalesce(t.corrected,t.category)='important'",
@@ -413,6 +420,7 @@ impl Mailbox {
             reason: r.get(10)?,
             folder: r.get(11)?,
             has_draft: r.get(12)?,
+            in_inbox: r.get(14)?,
             search_match: None,
             follow_up: None,
         })
@@ -494,10 +502,10 @@ impl Mailbox {
                 stmt.query_and_then(rusqlite::params_from_iter(values), |r| -> Result<Row> {
                     let mut row = self.read_row(r)?;
                     row.search_match = Some(SearchMatch {
-                        message_id: r.get(14)?,
-                        at: r.get(15)?,
-                        folder: r.get(16)?,
-                        earlier: r.get(17)?,
+                        message_id: r.get(15)?,
+                        at: r.get(16)?,
+                        folder: r.get(17)?,
+                        earlier: r.get(18)?,
                         quoted: false,
                         field: MatchField::Provider,
                         text: format!("{name} match · {missing}"),

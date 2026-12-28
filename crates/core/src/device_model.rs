@@ -52,6 +52,13 @@ pub enum Command {
         draft: Draft,
         text: String,
     },
+    /// Recheck the text being edited without accepting it or spending the proposal.
+    Preview {
+        account_id: String,
+        proposal_id: String,
+        draft: Draft,
+        message: Option<String>,
+    },
     /// The user accepted the text. `message` is what they made of it.
     Check {
         account_id: String,
@@ -200,14 +207,14 @@ enum Stage {
     /// The model has the request.
     Writing(Order),
     /// The user has the text.
-    Review(String),
+    Review { message: String, order: Order },
 }
 
 impl Open {
     fn new(live: &Live<'_>, request: Option<String>, stage: Stage) -> Self {
         let time = match stage {
             Stage::Writing(_) => WRITING,
-            Stage::Review(_) => REVIEW,
+            Stage::Review { .. } => REVIEW,
         };
         let id = spoke_store::random_id();
         Self {
@@ -285,6 +292,18 @@ impl Service {
                 draft,
                 text,
             } => self.finish(mailbox(&account_id)?, &request_id, &draft, &text, cancel),
+            Command::Preview {
+                account_id,
+                proposal_id,
+                draft,
+                message,
+            } => self.preview(
+                mailbox(&account_id)?,
+                &proposal_id,
+                &draft,
+                message.as_deref(),
+                cancel,
+            ),
             Command::Check {
                 account_id,
                 proposal_id,
@@ -379,7 +398,14 @@ impl Service {
         if text.contains(WINDOWS_AI_MARK) {
             message.push_str(WINDOWS_AI_MARK);
         }
-        let proposal = Open::new(&live, Some(request.id), Stage::Review(message.clone()));
+        let proposal = Open::new(
+            &live,
+            Some(request.id),
+            Stage::Review {
+                message: message.clone(),
+                order,
+            },
+        );
         let reply = json!({
             "proposalId": proposal.id,
             "text": review::place(&message, live.parts().1),
@@ -394,6 +420,47 @@ impl Service {
         Ok(reply)
     }
 
+    fn preview(
+        &self,
+        m: &Mailbox,
+        proposal_id: &str,
+        draft: &Draft,
+        message: Option<&str>,
+        cancel: &Cancel,
+    ) -> Result<Value> {
+        let mut open = self.open();
+        let mine = |o: &Open| o.id == proposal_id && o.account_id == m.account.id;
+        let found = open.iter().position(mine).ok_or(Error::Unavailable)?;
+        if !matches!(open[found].stage, Stage::Review { .. }) {
+            return Err(Error::Unavailable);
+        }
+        let live = Live::load(m, draft).and_then(|live| {
+            open[found]
+                .fits(&live)
+                .then_some(live)
+                .ok_or(Error::Conflict)
+        });
+        if matches!(live, Err(Error::Conflict)) {
+            open.remove(found);
+        }
+        let live = live?;
+        let Stage::Review {
+            message: proposed,
+            order,
+        } = &open[found].stage
+        else {
+            return Err(Error::Unavailable);
+        };
+        let context = Context::gather(&live, order)?;
+        // A client may pass the whole body. Its kept signature and quoted mail
+        // are not claims made by the edited reply.
+        let message = spoke_ai::message_text(&m.account, message.unwrap_or(proposed));
+        let message = prompt::visible(message, true);
+        let warnings = review::warnings(&message, &context, order, !draft.attachments.is_empty());
+        check(cancel)?;
+        Ok(json!({"warnings": warnings}))
+    }
+
     /// The whole draft with the accepted text, for the app to save. Spends the proposal.
     fn accept(
         &self,
@@ -406,7 +473,10 @@ impl Service {
         let mut open = self.open();
         let mine = |o: &Open| o.id == proposal_id && o.account_id == m.account.id;
         let found = open.iter().position(mine).ok_or(Error::Unavailable)?;
-        let Stage::Review(proposed) = &open[found].stage else {
+        let Stage::Review {
+            message: proposed, ..
+        } = &open[found].stage
+        else {
             return Err(Error::Unavailable);
         };
         let message = message.unwrap_or_else(|| proposed.clone());

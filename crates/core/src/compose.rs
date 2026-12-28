@@ -181,6 +181,40 @@ fn reply_recipients(
     Ok((to, cc.join(", ")))
 }
 
+pub fn reader_thread(
+    m: &Mailbox,
+    mut messages: Vec<spoke_store::ReaderMessage>,
+) -> Result<Vec<spoke_store::ReaderMessage>> {
+    // Reply commands target only this message. Older rows need neither primary
+    // history nor Sent-copy queries, even in a long conversation.
+    if let Some(latest) = messages
+        .iter_mut()
+        .rev()
+        .find(|m| m.message.folder != "drafts")
+    {
+        let mail = &latest.message;
+        let gmail = !m.account.sample && m.account.provider == spoke_model::Provider::Gmail;
+        let sent = gmail && m.sent_copy(mail)?;
+        let sender = if gmail {
+            match gmail_sender(m, mail, sent, None) {
+                Ok(sender) => sender,
+                // Explicit primary selection is permitted when Gmail cannot
+                // choose automatically. Keep that reply action available.
+                Err(Error::ChooseSender) => m.account.email.clone(),
+                Err(error) => return Err(error),
+            }
+        } else {
+            // Every selectable address is already excluded by mine().
+            m.account.email.clone()
+        };
+        // Reply and Reply all have identical To. Only Reply all can add Cc,
+        // and reply_recipients never takes those addresses from Bcc.
+        let (_, cc) = reply_recipients(m, mail, &sender, sent, true)?;
+        latest.can_reply_all = !cc.is_empty();
+    }
+    Ok(messages)
+}
+
 // Unlike begin_reply, this path must not bind a new origin or pick a different
 // reply. A changed or missing parent leaves the saved envelope intact for review.
 pub fn open_thread_draft(

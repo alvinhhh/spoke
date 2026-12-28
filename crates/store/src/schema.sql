@@ -151,6 +151,11 @@ CREATE TABLE IF NOT EXISTS image_events (
     first_load INTEGER, state TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS image_events_expiry ON image_events(expires);
+CREATE TABLE IF NOT EXISTS image_activity (
+    event TEXT PRIMARY KEY REFERENCES image_events(event) ON DELETE CASCADE,
+    last_load INTEGER, checked_at INTEGER NOT NULL DEFAULT 0,
+    recipient TEXT, recipient_count INTEGER, subject TEXT
+);
 
 -- Snapshot before another device can move the source. An existing copy
 -- cannot prove that a later, unacknowledged move succeeded.
@@ -389,3 +394,26 @@ CREATE TABLE IF NOT EXISTS discarded_signatures (
     draft TEXT NOT NULL REFERENCES discard_delivery(draft) ON DELETE CASCADE,
     stamp BLOB NOT NULL, PRIMARY KEY(draft,stamp)
 ) WITHOUT ROWID;
+
+-- Filing approval is limited to one trip through the outbox and its exact content revision.
+CREATE TABLE IF NOT EXISTS outbox_filing (
+    draft TEXT PRIMARY KEY REFERENCES outbox(id) ON DELETE CASCADE,
+    internet_id TEXT NOT NULL REFERENCES attempts(internet_id) ON DELETE CASCADE,
+    revision INTEGER NOT NULL, ticket TEXT NOT NULL, tid TEXT NOT NULL,
+    sample INTEGER NOT NULL, receipt TEXT NOT NULL UNIQUE
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS outbox_filing_items (
+    draft TEXT NOT NULL REFERENCES outbox_filing(draft) ON DELETE CASCADE,
+    uid TEXT NOT NULL, internet_id TEXT NOT NULL,
+    PRIMARY KEY(draft,uid)
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS retire_outbox_filing AFTER UPDATE OF internet_id,state ON outbox
+WHEN NEW.state='submitted' OR OLD.internet_id<>NEW.internet_id
+BEGIN
+    DELETE FROM outbox_filing WHERE draft=NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS retire_edited_outbox_filing AFTER UPDATE OF revision,conflict ON drafts
+WHEN NEW.revision<>OLD.revision OR NEW.conflict=3
+BEGIN
+    DELETE FROM outbox_filing WHERE draft=NEW.id;
+END;

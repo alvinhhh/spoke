@@ -173,7 +173,7 @@ impl Known {
             amounts: HashSet::new(),
         };
         let mut newer_price = false;
-        let mut retired = None;
+        let mut retired = HashSet::new();
         // Read each source once, newest first. A single correction may name both
         // prices. An earlier draft repeating the withdrawn price cannot revive it.
         for &text in mail.iter().rev() {
@@ -186,29 +186,47 @@ impl Known {
                     .filter(|n| n.currency == Currency::Code("usd"))
                     .nth(1)
                     .is_some()
+                    && let Some(cents) = spoke_ai::superseded_usd_cents(text)
                 {
-                    retired = spoke_ai::superseded_usd_cents(text).map(|cents| {
-                        let decimal = format!("{}.{:02}", cents / 100, cents % 100);
-                        decimal
-                            .trim_end_matches('0')
-                            .trim_end_matches('.')
-                            .to_owned()
-                    });
+                    let decimal = format!("{}.{:02}", cents / 100, cents % 100);
+                    let value = decimal
+                        .trim_end_matches('0')
+                        .trim_end_matches('.')
+                        .to_owned();
+                    retired.insert((value, "usd"));
                 }
             }
-            known.record(values, replaced, retired.as_deref());
+            if replaced {
+                for number in &values {
+                    if let Currency::Code(code) = number.currency {
+                        let amount = (number.values[0].clone(), code);
+                        // Repeating a current option in older mail does not withdraw it.
+                        if !known.amounts.contains(&amount) {
+                            retired.insert(amount);
+                        }
+                    }
+                }
+            }
+            known.record(values, replaced, &retired);
         }
-        known.record(numbers(draft), false, retired.as_deref());
+        known.record(numbers(draft), false, &retired);
         // A user can explicitly ask the sender to honor a previous quote.
-        known.record(numbers(instruction), false, None);
+        known.record(numbers(instruction), false, &HashSet::new());
         known
     }
 
-    fn record(&mut self, values: Vec<Number<'_>>, replaced: bool, retired: Option<&str>) {
+    fn record(
+        &mut self,
+        values: Vec<Number<'_>>,
+        replaced: bool,
+        retired: &HashSet<(String, &'static str)>,
+    ) {
         for number in values {
             match number.currency {
                 Currency::None => {}
-                Currency::Code("usd") if retired == Some(number.values[0].as_str()) => continue,
+                Currency::Code(code) if retired.contains(&(number.values[0].clone(), code)) => {
+                    continue;
+                }
                 Currency::Code(code) if !replaced => {
                     self.amounts.insert((number.values[0].clone(), code));
                 }

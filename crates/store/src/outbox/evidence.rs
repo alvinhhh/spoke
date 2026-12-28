@@ -342,6 +342,7 @@ pub(super) fn copy_sent(
             d.remind_at = None;
         }
         prepare(db, &a.internet_id, &d, &address::all_own(account))?;
+        filing::matched_copy(db, account.provider, &d, m)?;
         db.execute(
             "UPDATE outbox SET internet_id=?1 WHERE id=?2 AND state<>'submitted'",
             params![a.internet_id, d.id],
@@ -431,6 +432,7 @@ pub(super) fn deliver(
         )?;
     }
     hold_copies(db, &a.draft, &a.internet_id)?;
+    filing::submitted(db, provider, a)?;
     // No row matches when the user has taken the message back or queued a newer version.
     if db.execute(
         "UPDATE outbox SET state='submitted',payload='' WHERE internet_id=?1 AND state<>'submitted'",

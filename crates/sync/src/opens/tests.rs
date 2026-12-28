@@ -119,7 +119,11 @@ fn mixed_dns_answers_cannot_fall_back_to_private_addresses() {
 fn event_requests_have_only_one_sensitive_credential_and_no_body() {
     let service = Opens::new("https://images.example.org:8443/").unwrap();
     let token = Capability::parse(SECRET).unwrap();
-    for method in [Method::GET, Method::PUT, Method::DELETE] {
+    for (method, accept) in [
+        (Method::GET, "application/vnd.spoke.opens+json"),
+        (Method::PUT, "application/json"),
+        (Method::DELETE, "application/json"),
+    ] {
         let req = service.request(method.clone(), &token).unwrap();
         assert_eq!(req.method(), method);
         assert_eq!(
@@ -128,7 +132,7 @@ fn event_requests_have_only_one_sensitive_credential_and_no_body() {
         );
         assert!(req.body().is_none());
         assert_eq!(req.headers().len(), 3);
-        assert_eq!(req.headers()[ACCEPT], "application/json");
+        assert_eq!(req.headers()[ACCEPT], accept);
         assert_eq!(req.headers()[CACHE_CONTROL], "no-cache, no-store");
         assert!(req.headers()[AUTHORIZATION].is_sensitive());
         assert_eq!(req.headers()[AUTHORIZATION], format!("Bearer {SECRET}"));
@@ -160,16 +164,40 @@ fn exact_protocol_results_and_missing_status() {
         interpret(Method::GET, StatusCode::SERVICE_UNAVAILABLE, &[][..]),
         Err(Error::Server)
     );
-    for first_load_at in [None, Some(1799999999)] {
+    for first_load_at in [None, Some(0), Some(1799999999)] {
         let first = serde_json::to_string(&first_load_at).unwrap();
         let body = format!(r#"{{"firstLoadAt":{first},"expiresAt":1800000000}}"#);
         let load = Load {
             first_load_at,
+            last_load_at: first_load_at,
             expires_at: 1800000000,
         };
         assert_eq!(
             interpret(Method::GET, StatusCode::OK, body.as_bytes()),
             Ok(Some(load))
+        );
+    }
+}
+
+#[test]
+fn modern_status_reports_first_and_last_loads() {
+    for (first_load_at, last_load_at) in [
+        (None, None),
+        (Some(0), Some(0)),
+        (Some(0), Some(99)),
+        (Some(90), Some(90)),
+        (Some(90), Some(99)),
+    ] {
+        let first = serde_json::to_string(&first_load_at).unwrap();
+        let last = serde_json::to_string(&last_load_at).unwrap();
+        let body = format!(r#"{{"firstLoadAt":{first},"lastLoadAt":{last},"expiresAt":100}}"#);
+        assert_eq!(
+            interpret(Method::GET, StatusCode::OK, body.as_bytes()),
+            Ok(Some(Load {
+                first_load_at,
+                last_load_at,
+                expires_at: 100,
+            }))
         );
     }
 }
@@ -184,6 +212,15 @@ fn malformed_and_oversized_status_are_unavailable() {
         r#"{"firstLoadAt":"90","expiresAt":100}"#,
         r#"{"firstLoadAt":null,"expiresAt":100,"extra":true}"#,
         r#"{"firstLoadAt":null,"firstLoadAt":1,"expiresAt":100}"#,
+        r#"{"firstLoadAt":null,"expiresAt":0}"#,
+        r#"{"firstLoadAt":null,"expiresAt":-1}"#,
+        r#"{"firstLoadAt":null,"expiresAt":100.5}"#,
+        r#"{"firstLoadAt":null,"expiresAt":null}"#,
+        r#"{"firstLoadAt":true,"expiresAt":100}"#,
+        r#"{"firstLoadAt":90.5,"expiresAt":100}"#,
+        r#"{"firstLoadAt":[],"expiresAt":100}"#,
+        r#"{"firstLoadAt":{},"expiresAt":100}"#,
+        r#"{"firstLoadAt":9223372036854775808,"expiresAt":100}"#,
     ] {
         assert_eq!(
             interpret(Method::GET, StatusCode::OK, bad.as_bytes()),
@@ -196,4 +233,69 @@ fn malformed_and_oversized_status_are_unavailable() {
         Err(Error::TooLarge)
     );
     assert_eq!(body.position(), MAX_STATUS + 1);
+}
+
+#[test]
+fn modern_status_rejects_malformed_or_contradictory_loads() {
+    for bad in [
+        r#"{"lastLoadAt":90,"expiresAt":100}"#,
+        r#"{"firstLoadAt":90,"lastLoadAt":null,"expiresAt":100}"#,
+        r#"{"firstLoadAt":null,"lastLoadAt":90,"expiresAt":100}"#,
+        r#"{"firstLoadAt":-1,"lastLoadAt":90,"expiresAt":100}"#,
+        r#"{"firstLoadAt":90,"lastLoadAt":-1,"expiresAt":100}"#,
+        r#"{"firstLoadAt":90,"lastLoadAt":89,"expiresAt":100}"#,
+        r#"{"firstLoadAt":90,"lastLoadAt":100,"expiresAt":100}"#,
+        r#"{"firstLoadAt":90,"lastLoadAt":101,"expiresAt":100}"#,
+        r#"{"firstLoadAt":100,"lastLoadAt":100,"expiresAt":100}"#,
+        r#"{"firstLoadAt":"90","lastLoadAt":90,"expiresAt":100}"#,
+        r#"{"firstLoadAt":90,"lastLoadAt":"90","expiresAt":100}"#,
+        r#"{"firstLoadAt":90,"lastLoadAt":true,"expiresAt":100}"#,
+        r#"{"firstLoadAt":90,"lastLoadAt":90.5,"expiresAt":100}"#,
+        r#"{"firstLoadAt":90,"lastLoadAt":[],"expiresAt":100}"#,
+        r#"{"firstLoadAt":90,"lastLoadAt":{},"expiresAt":100}"#,
+        r#"{"firstLoadAt":90,"lastLoadAt":9223372036854775808,"expiresAt":100}"#,
+        r#"{"firstLoadAt":null,"lastLoadAt":null,"expiresAt":100,"extra":true}"#,
+        r#"{"firstLoadAt":90,"lastLoadAt":90,"lastLoadAt":91,"expiresAt":100}"#,
+        r#"{"firstLoadAt":null,"lastLoadAt":null,"lastLoadAt":null,"expiresAt":100}"#,
+        r#"{"firstLoadAt":null,"lastLoadAt":null,"expiresAt":0}"#,
+        r#"{"firstLoadAt":null,"lastLoadAt":null,"expiresAt":-1}"#,
+    ] {
+        assert_eq!(
+            interpret(Method::GET, StatusCode::OK, bad.as_bytes()),
+            Err(Error::Protocol),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn status_errors_preserve_transport_and_http_failures() {
+    struct Unreadable;
+
+    impl Read for Unreadable {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(std::io::ErrorKind::TimedOut))
+        }
+    }
+
+    assert_eq!(
+        interpret(Method::GET, StatusCode::OK, Unreadable),
+        Err(Error::Offline)
+    );
+    for (status, expected) in [
+        (StatusCode::UNAUTHORIZED, Error::Unauthorized),
+        (StatusCode::FORBIDDEN, Error::Forbidden),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            Error::RateLimited { retry_after: 60 },
+        ),
+        (StatusCode::BAD_GATEWAY, Error::Server),
+        (StatusCode::NO_CONTENT, Error::Protocol),
+    ] {
+        assert_eq!(interpret(Method::GET, status, Unreadable), Err(expected));
+    }
+    assert_eq!(
+        interpret(Method::GET, StatusCode::NOT_FOUND, Unreadable),
+        Ok(None)
+    );
 }

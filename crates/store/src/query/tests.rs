@@ -1,6 +1,8 @@
 use super::*;
 use spoke_model::{Attachment, Message, Page};
 
+mod archive;
+
 #[test]
 fn repeated_date_bounds_keep_the_tightest_interval() {
     let start = date("2026-01-02").unwrap();

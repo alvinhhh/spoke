@@ -86,7 +86,7 @@ impl Mailbox {
             ],
             |r| -> Result<Row> {
                 let mut row = self.read_row(r)?;
-                row.follow_up = Some(self.read_follow_up(r, 14)?);
+                row.follow_up = Some(self.read_follow_up(r, 15)?);
                 Ok(row)
             },
         )?;

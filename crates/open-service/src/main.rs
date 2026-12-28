@@ -22,6 +22,7 @@ use tokio::{
 
 type Shared = Arc<Mutex<Store>>;
 type Reply = Response<Full<Bytes>>;
+const OPENS_MEDIA_TYPE: &str = "application/vnd.spoke.opens+json";
 const GIF: &[u8] = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff!\xf9\x04\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
 
 fn now() -> Option<i64> {
@@ -122,15 +123,30 @@ async fn handle<B>(store: Shared, request: Request<B>) -> Reply {
     let Some(id) = authorized_id(&request) else {
         return empty(StatusCode::UNAUTHORIZED);
     };
+    let include_last = single(&request, "accept")
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case(OPENS_MEDIA_TYPE));
     drop(request);
     match apply(store, action, id).await {
         Some(Outcome::Done) => empty(StatusCode::NO_CONTENT),
         Some(Outcome::Missing) => empty(StatusCode::NOT_FOUND),
-        Some(Outcome::Event { first, expires }) => reply(
-            StatusCode::OK,
-            "application/json",
-            serde_json::json!({"firstLoadAt": first, "expiresAt": expires}).to_string(),
-        ),
+        Some(Outcome::Event {
+            first,
+            last,
+            expires,
+        }) => {
+            let (mime, data) = if include_last {
+                (
+                    OPENS_MEDIA_TYPE,
+                    serde_json::json!({"firstLoadAt": first, "lastLoadAt": last, "expiresAt": expires}),
+                )
+            } else {
+                (
+                    "application/json",
+                    serde_json::json!({"firstLoadAt": first, "expiresAt": expires}),
+                )
+            };
+            reply(StatusCode::OK, mime, data.to_string())
+        }
         Some(Outcome::Limited) => empty(StatusCode::TOO_MANY_REQUESTS),
         Some(Outcome::Full) | None => empty(StatusCode::SERVICE_UNAVAILABLE),
     }

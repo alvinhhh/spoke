@@ -28,11 +28,24 @@ Use empty bodies, no query strings and no transfer encoding.
 
 | Request | Result |
 | --- | --- |
-| `PUT /v1/events` | 204. Creates a 14-day event. Retries leave its expiry and first load unchanged. |
-| `GET /v1/events` | 200 with e.g. `{"firstLoadAt":null,"expiresAt":1800000000}`. Both timestamps use integer Unix seconds in UTC. Missing, revoked and expired events return 404. |
-| `DELETE /v1/events` | 204. Deletes the event, including any load time. Repeated deletion succeeds. |
-| `GET /v1/p/{id}.gif` | No authorization. Records at most the first load. Always returns the same uncached 200 transparent 1×1 GIF, including for missing IDs and failed writes. |
+| `PUT /v1/events` | 204. Creates a 14-day event. Retries leave its expiry and load times unchanged. |
+| `GET /v1/events` | 200 with load times and expiry (see below). Missing, revoked and expired events return 404. |
+| `DELETE /v1/events` | 204. Deletes the event, including both load times. Repeated deletion succeeds. |
+| `GET /v1/p/{id}.gif` | No authorization. Records the first and most recent requests. Always returns the same uncached 200 transparent 1×1 GIF, including for missing IDs and failed writes. |
 | `HEAD /v1/p/{id}.gif` | Same image headers, no body or load. |
+
+Send `Accept: application/vnd.spoke.opens+json` with the authenticated GET for
+both load times. Values are integer Unix seconds in UTC. Both loads are null
+until the first request. Further requests update the latest time. The service
+keeps no request count or list of intervening visits.
+
+```json
+{"firstLoadAt":1798876800,"lastLoadAt":1798876860,"expiresAt":1800000000}
+```
+
+Clients that omit the header get only `firstLoadAt` and `expiresAt`. Older
+services also return this shorter response. In that case, the first request
+is the only known load.
 
 Malformed or missing authorization returns 401. A request limit returns 429.
 Capacity or storage failures return 503 on the sender API. On timeout the
@@ -67,7 +80,7 @@ recover a lost capability or reconstruct loads missed during downtime.
   TLS terminators can see connection metadata, paths and bearer credentials.
   Use only a trusted operator. The binary emits no request logs.
 * Keep the host clock accurate. The private mode-0600 `events.sqlite3` stores
-  only the digest, optional first-load time and expiry. The database is
+  the digest, first and most recent load times if known, and expiry. The database is
   unencrypted. Use encrypted storage and exclude the directory and journals
   from backups, snapshots and sync. Expiry checks take effect exactly at the
   deadline. Cleanup runs at startup, every minute and on new registrations.

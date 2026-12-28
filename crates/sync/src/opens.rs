@@ -60,12 +60,54 @@ impl Capability {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(try_from = "LoadResponse")]
 pub struct Load {
+    pub first_load_at: Option<i64>,
+    pub last_load_at: Option<i64>,
+    pub expires_at: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct LoadResponse {
     // The key is required even when the value is null.
     #[serde(deserialize_with = "Option::deserialize")]
-    pub first_load_at: Option<i64>,
-    pub expires_at: i64,
+    first_load_at: Option<i64>,
+    // Distinguish a legacy response without this key from an explicit null.
+    #[serde(default, deserialize_with = "deserialize_last_load_at")]
+    last_load_at: Option<Option<i64>>,
+    expires_at: i64,
+}
+
+fn deserialize_last_load_at<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Option<i64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<i64>::deserialize(deserializer).map(Some)
+}
+
+impl TryFrom<LoadResponse> for Load {
+    type Error = &'static str;
+
+    fn try_from(response: LoadResponse) -> std::result::Result<Self, Self::Error> {
+        let load = Self {
+            first_load_at: response.first_load_at,
+            last_load_at: response.last_load_at.unwrap_or(response.first_load_at),
+            expires_at: response.expires_at,
+        };
+        if load.expires_at <= 0 {
+            return Err("invalid load expiry");
+        }
+        match (load.first_load_at, load.last_load_at) {
+            (None, None) => Ok(load),
+            (Some(first), Some(last)) if first >= 0 && last >= first && last < load.expires_at => {
+                Ok(load)
+            }
+            _ => Err("invalid load timestamps"),
+        }
+    }
 }
 
 pub struct Opens {
@@ -95,18 +137,27 @@ impl Opens {
         self.send(Method::GET, token)
     }
 
+    pub fn status_before(&self, token: &Capability, deadline: Instant) -> Result<Option<Load>> {
+        self.send_before(Method::GET, token, deadline.min(Instant::now() + TIMEOUT))
+    }
+
     pub fn revoke(&self, token: &Capability) -> Result<()> {
         self.send(Method::DELETE, token).map(|_| ())
     }
 
     fn request(&self, method: Method, token: &Capability) -> Result<Request> {
+        let accept = if method == Method::GET {
+            "application/vnd.spoke.opens+json"
+        } else {
+            "application/json"
+        };
         let mut request = Request::new(method, self.events.clone());
         let bearer = Zeroizing::new(format!("Bearer {}", token.secret.as_str()));
         let mut auth = HeaderValue::from_bytes(bearer.as_bytes()).map_err(|_| Error::Invalid)?;
         auth.set_sensitive(true);
         let headers = request.headers_mut();
         headers.insert(AUTHORIZATION, auth);
-        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        headers.insert(ACCEPT, HeaderValue::from_static(accept));
         headers.insert(
             CACHE_CONTROL,
             HeaderValue::from_static("no-cache, no-store"),
@@ -115,7 +166,18 @@ impl Opens {
     }
 
     fn send(&self, method: Method, token: &Capability) -> Result<Option<Load>> {
-        let deadline = Instant::now() + TIMEOUT;
+        self.send_before(method, token, Instant::now() + TIMEOUT)
+    }
+
+    fn send_before(
+        &self,
+        method: Method,
+        token: &Capability,
+        deadline: Instant,
+    ) -> Result<Option<Load>> {
+        if deadline <= Instant::now() {
+            return Err(Error::Offline);
+        }
         let host = self.events.domain().ok_or(Error::Invalid)?;
         let addresses = destination::resolve(host, deadline)?;
         // Pin this request to the checked answers while retaining the original
@@ -159,13 +221,6 @@ fn interpret(method: Method, status: StatusCode, body: impl Read) -> Result<Opti
                 return Err(Error::TooLarge);
             }
             let load: Load = serde_json::from_slice(&bytes).map_err(|_| Error::Protocol)?;
-            if load.expires_at <= 0
-                || load
-                    .first_load_at
-                    .is_some_and(|t| t < 0 || t >= load.expires_at)
-            {
-                return Err(Error::Protocol);
-            }
             Ok(Some(load))
         }
         (_, 401) => Err(Error::Unauthorized),

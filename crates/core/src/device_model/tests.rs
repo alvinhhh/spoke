@@ -63,6 +63,13 @@ impl App {
         )
     }
 
+    fn preview(&self, proposal: &Value, draft: &Draft, message: Option<&str>) -> Result<Value> {
+        self.run(
+            json!({"op":"deviceModel","action":"preview","accountId":"work",
+            "proposalId":proposal["proposalId"],"draft":draft,"message":message}),
+        )
+    }
+
     /// What the model would read in reply to one message.
     fn prompt(&self, body: &str) -> String {
         self.deliver(vec![mail("only", 0, body)]);
@@ -705,6 +712,258 @@ fn only_a_fresh_request_can_reintroduce_the_price_in_a_stale_draft() {
         json!([{"kind":"amount","text":"$800"}])
     );
     assert_eq!(check("Ask whether they will honor USD 800."), json!([]));
+}
+
+#[test]
+fn stale_drafts_do_not_restore_prices_from_older_messages() {
+    let app = App::new();
+    for (old, current, stale, amount) in [
+        ("USD 800", "USD 650", "USD 800", "USD 800"),
+        ("USD 1,900.50", "USD 650.25", "$1,900.50", "$1,900.50"),
+        ("EUR 800", "EUR 650", "800 euros", "800 euros"),
+        ("USD 800", "EUR 800", "USD 800", "USD 800"),
+    ] {
+        app.deliver(vec![mail("old", 1, old), mail("new", 2, current)]);
+        let mut draft = app.reply("plans");
+        draft.body = format!("Can you hold {stale}?");
+        let check = |instruction: &str, text: &str| {
+            let request = app
+                .run(json!({
+                    "op":"deviceModel","action":"begin","accountId":"work","draft":draft,
+                    "task":"write","instruction":instruction
+                }))
+                .unwrap();
+            app.finish(&request, &draft, text).unwrap()["warnings"].clone()
+        };
+        assert_eq!(
+            check("Ask about the current price. Do not accept.", &draft.body),
+            json!([{"kind":"amount","text":amount}]),
+            "{old} -> {current}"
+        );
+        assert_eq!(
+            check(
+                "Ask about the current price. Do not accept.",
+                &format!("Can you hold {current}?")
+            ),
+            json!([]),
+            "{current}"
+        );
+        assert_eq!(
+            check(
+                &format!("Ask them to honor {stale}. Do not accept."),
+                &draft.body
+            ),
+            json!([]),
+            "explicit request for {stale}"
+        );
+    }
+}
+
+#[test]
+fn current_options_and_new_counteroffers_stay_supported() {
+    let app = App::new();
+    app.deliver(vec![
+        mail("old", 1, "Quote: USD 800."),
+        mail("new", 2, "Option A: USD 800. Option B: USD 650.25."),
+    ]);
+    let mut draft = app.reply("plans");
+    draft.body = "Can you hold USD 800 or USD 650.25?".into();
+    let proposal = app.finish(&app.begin(&draft), &draft, &draft.body).unwrap();
+    assert_eq!(proposal["warnings"], json!([]));
+
+    // The draft can introduce a counteroffer that was never an older quote.
+    app.deliver(vec![mail("new", 2, "Corrected price: USD 650.25.")]);
+    draft.body = "Would USD 600.50 work?".into();
+    let proposal = app.finish(&app.begin(&draft), &draft, &draft.body).unwrap();
+    assert_eq!(proposal["warnings"], json!([]));
+}
+
+#[test]
+fn a_corrected_quote_does_not_supply_consent_to_accept() {
+    let app = App::new();
+    app.deliver(vec![mail(
+        "only",
+        0,
+        "Updated quote: USD 650.25 (was USD 800.50).",
+    )]);
+    let draft = app.reply("plans");
+    for (answer, expected) in [
+        ("Can you hold USD 650.25?", json!([])),
+        (
+            "Can you hold USD 800.50?",
+            json!([{"kind":"amount","text":"USD 800.50"}]),
+        ),
+        (
+            "I accept USD 650.25.",
+            json!([{"kind":"commitment","text":"I accept"}]),
+        ),
+        (
+            "I accept USD 800.50.",
+            json!([
+                {"kind":"amount","text":"USD 800.50"},
+                {"kind":"commitment","text":"I accept"}
+            ]),
+        ),
+    ] {
+        let request = app
+            .run(json!({
+                "op":"deviceModel","action":"begin","accountId":"work","draft":draft,
+                "task":"write","instruction":"Ask for a hold. Do not accept the order."
+            }))
+            .unwrap();
+        assert_eq!(
+            app.finish(&request, &draft, answer).unwrap()["warnings"],
+            expected,
+            "{answer}"
+        );
+    }
+}
+
+#[test]
+fn edited_quotes_get_fresh_warnings_without_consuming_the_proposal() {
+    let app = App::new();
+    for (source, current, old) in [
+        (
+            "Updated quote: USD 650 (was USD 800).",
+            "USD 650",
+            "USD 800",
+        ),
+        (
+            "Updated quote: USD 650.25 (was USD 800.50).",
+            "USD 650.25",
+            "USD 800.50",
+        ),
+    ] {
+        app.deliver(vec![mail("only", 0, source)]);
+        let draft = app.reply("plans");
+        let request = app
+            .run(json!({
+                "op":"deviceModel","action":"begin","accountId":"work","draft":draft,
+                "task":"write","instruction":"Ask for a hold. Do not accept the order."
+            }))
+            .unwrap();
+        let original = format!("Can you hold {current}?");
+        let proposal = app.finish(&request, &draft, &original).unwrap();
+        assert_eq!(proposal["warnings"], json!([]));
+        assert_eq!(
+            app.preview(&proposal, &draft, None).unwrap()["warnings"],
+            json!([])
+        );
+        for (edited, expected) in [
+            (
+                format!("Can you hold {old}?"),
+                json!([{"kind":"amount","text":old}]),
+            ),
+            (
+                format!("I accept {current}."),
+                json!([{"kind":"commitment","text":"I accept"}]),
+            ),
+            (
+                format!("I accept {old}."),
+                json!([
+                    {"kind":"amount","text":old},
+                    {"kind":"commitment","text":"I accept"}
+                ]),
+            ),
+        ] {
+            assert_eq!(
+                app.preview(&proposal, &draft, Some(&edited)).unwrap()["warnings"],
+                expected,
+                "{edited}"
+            );
+        }
+        let accepted = app.check(&proposal, &draft).unwrap();
+        assert!(accepted["body"].as_str().unwrap().starts_with(&original));
+        assert_eq!(
+            app.preview(&proposal, &draft, None),
+            Err(Error::Unavailable)
+        );
+    }
+}
+
+#[test]
+fn preview_ignores_kept_history_and_preserves_the_choice_to_use_an_edit() {
+    let app = App::new();
+    app.deliver(vec![mail(
+        "only",
+        0,
+        "Updated quote: USD 650 (was USD 800).",
+    )]);
+    let draft = app.reply("plans");
+    let proposal = app
+        .finish(&app.begin(&draft), &draft, "Can you hold USD 650?")
+        .unwrap();
+    let whole = proposal["text"].as_str().unwrap();
+    assert_eq!(
+        app.preview(&proposal, &draft, Some(whole)).unwrap()["warnings"],
+        json!([])
+    );
+    let edited = "I accept USD 800.";
+    assert_eq!(
+        app.preview(&proposal, &draft, Some(edited)).unwrap()["warnings"],
+        json!([
+            {"kind":"amount","text":"USD 800"},
+            {"kind":"commitment","text":"I accept"}
+        ])
+    );
+    let accepted = app
+        .run(json!({
+            "op":"deviceModel","action":"check","accountId":"work",
+            "proposalId":proposal["proposalId"],"draft":draft,"message":edited
+        }))
+        .unwrap();
+    assert!(accepted["body"].as_str().unwrap().starts_with(edited));
+    assert_eq!(app.run(json!({"op":"drafts"})).unwrap(), json!([]));
+    assert_eq!(app.run(json!({"op":"outbox"})).unwrap(), json!([]));
+}
+
+#[test]
+fn ending_a_review_clears_its_preview_and_original_instruction() {
+    for end in ["cancel", "consent", "forget", "expire", "changed"] {
+        let app = App::new();
+        app.deliver(vec![mail("only", 0, "Quote: USD 650.")]);
+        let draft = app.reply("plans");
+        let request = app.begin(&draft);
+        let proposal = app
+            .finish(&request, &draft, "Can you hold USD 650?")
+            .unwrap();
+        assert!(matches!(
+            &app.engine.device_model.open()[0].stage,
+            Stage::Review { order, .. } if order.instruction == "Answer"
+        ));
+        let expected = match end {
+            "cancel" => {
+                app.run(json!({
+                    "op":"deviceModel","action":"cancel","accountId":"work",
+                    "id":request["requestId"]
+                }))
+                .unwrap();
+                Error::Unavailable
+            }
+            "consent" => {
+                app.run(json!({
+                    "op":"deviceModel","action":"consent","accountId":"work","enabled":false
+                }))
+                .unwrap();
+                Error::Denied
+            }
+            "forget" => {
+                app.engine.device_model.forget("work");
+                Error::Unavailable
+            }
+            "expire" => {
+                app.engine.device_model.open()[0].until = Instant::now();
+                Error::Unavailable
+            }
+            "changed" => {
+                app.deliver(vec![mail("only", 0, "Corrected price: USD 725.")]);
+                Error::Conflict
+            }
+            _ => unreachable!(),
+        };
+        assert_eq!(app.preview(&proposal, &draft, None), Err(expected), "{end}");
+        assert!(app.engine.device_model.open().is_empty(), "{end}");
+    }
 }
 
 #[test]

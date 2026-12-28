@@ -129,13 +129,22 @@ struct SearchRefinements: View {
     @Environment(Workspace.self) private var model
     @Binding var editingSender: Bool
     var onApply: () -> Void
+    #if os(macOS)
+    var onLeave: () -> Void
+    #endif
 
     var body: some View {
         let flags = MailSearchFlags(model.query)
         Group {
             if editingSender {
                 let account = model.accountId
-                SenderField(query: flags, close: { editingSender = false }) { result in
+                SenderField(query: flags, close: { returning in
+                    guard editingSender else { return }
+                    editingSender = false
+                    #if os(macOS)
+                    if !returning { onLeave() }
+                    #endif
+                }) { result in
                     guard model.query == flags.text, model.accountId == account else { return }
                     if let result { model.search(result) }
                     onApply()
@@ -226,10 +235,26 @@ struct SearchRefinements: View {
 
 private struct SenderField: View {
     let query: MailSearchFlags
-    let close: () -> Void
+    let close: (Bool) -> Void
     let finish: (String?) -> Void
-    @State private var value = ""
+    @State private var value: String
+    #if os(iOS)
     @FocusState private var focused: Bool
+    #endif
+
+    init(query: MailSearchFlags, close: @escaping (Bool) -> Void, finish: @escaping (String?) -> Void) {
+        self.query = query
+        self.close = close
+        self.finish = finish
+        _value = State(initialValue: query.sender ?? "")
+    }
+
+    private func submit() {
+        if value == query.sender { finish(nil) }
+        else if let updated = query.withSender(value.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            finish(updated)
+        }
+    }
 
     var body: some View {
         let input = value.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -240,18 +265,17 @@ private struct SenderField: View {
             HStack(spacing: 6) {
                 Text("From").foregroundStyle(MailColor.secondary)
                     .fixedSize().accessibilityHidden(true)
+                #if os(macOS)
+                DesktopSearchInput(search: $value, submit: submit, close: { finish(nil) }, onBlur: close,
+                                   purpose: .sender)
+                    .frame(minHeight: 24)
+                #else
                 TextField("Name or email", text: $value)
                     .accessibilityLabel("From").accessibilityIdentifier("mail.search.sender")
                     .textFieldStyle(.plain).focused($focused)
-                    .onSubmit {
-                        if unchanged { finish(nil) }
-                        else if let updated { finish(updated) }
-                    }
-                    #if os(macOS)
-                    .onExitCommand { finish(nil) }
-                    #else
+                    .onSubmit(submit)
                     .autocorrectionDisabled().textInputAutocapitalization(.never).submitLabel(.search)
-                    #endif
+                #endif
                 Button { finish(nil) } label: {
                     Image(systemName: "xmark").frame(minWidth: 26, minHeight: 26).touchTarget()
                 }
@@ -292,8 +316,8 @@ private struct SenderField: View {
         .frame(maxWidth: 302)
         #else
         .padding(.horizontal, MobileInboxMetrics.margin)
+        .onAppear { focused = true }
+        .onChange(of: focused) { if !focused { close(false) } }
         #endif
-        .onAppear { value = query.sender ?? ""; focused = true }
-        .onChange(of: focused) { if !focused { close() } }
     }
 }

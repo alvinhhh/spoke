@@ -536,7 +536,7 @@ private struct PendingReply: View {
                                 catch { model.show(error) }
                             }
                         } label: {
-                            Text("Cancel send").padding(.horizontal, 6).frame(minHeight: 26)
+                            Text("Cancel & edit").padding(.horizontal, 6).frame(minHeight: 26)
                                 .contentShape(Rectangle()).touchTarget()
                         }
                         .disabled(model.selecting || model.working)

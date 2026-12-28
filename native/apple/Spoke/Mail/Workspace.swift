@@ -293,7 +293,18 @@ final class Workspace {
     @ObservationIgnored private var sideGeneration = 0
     @ObservationIgnored private var draftLoadGeneration: Int?
     private static let maxDraftOffset = 10_000
-    var outbox: [MailQueue] = []
+    private(set) var queuedReplyKeys = Set<MailKey>()
+    var outbox: [MailQueue] = [] {
+        didSet {
+            // Index once per outbox change, including sends still in the undo window.
+            queuedReplyKeys = Set(outbox.compactMap { item -> MailKey? in
+                guard item.state == "queued", let thread = item.threadId,
+                      !thread.allSatisfy(\.isWhitespace),
+                      !item.accountId.allSatisfy(\.isWhitespace) else { return nil }
+                return MailKey(accountId: item.accountId, threadId: thread)
+            })
+        }
+    }
     var notice: Notice? {
         didSet {
             guard notice == nil, let oldValue else { return }
@@ -3118,9 +3129,9 @@ extension Workspace {
         // finish before closeEditor's refresh and temporarily hide it from Outbox.
         if item.state == "queued", listAccount == nil || listAccount == item.accountId {
             sideGeneration += 1
-            outbox.removeAll { $0.accountId == item.accountId && $0.draftId == item.draftId }
-            outbox.append(item)
-            outbox.sort { $0.due < $1.due }
+            var pending = outbox.filter { $0.accountId != item.accountId || $0.draftId != item.draftId }
+            pending.append(item)
+            outbox = pending.sorted { $0.due < $1.due }
         }
         if intent == .sendAndDone {
             readerPresented = false

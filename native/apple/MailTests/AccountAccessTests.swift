@@ -896,12 +896,15 @@ final class AccountAccessTests: XCTestCase {
 
     func testIncomingStartTLSCannotUseImplicitTLSPorts() {
         var settings = server
-        settings.incomingStartTls = true
         for provider in [MailProvider.imap, .pop3] {
             settings.provider = provider
             for port in [993, 995] {
+                settings.incomingStartTls = true
                 settings.incomingPort = port
                 XCTAssertEqual(settings.setupIssue, "Use TLS for \(provider.title) port \(port).")
+                settings.selectIncomingStartTls(false)
+                XCTAssertEqual(settings.incomingPort, port)
+                XCTAssertNil(settings.setupIssue)
             }
         }
     }

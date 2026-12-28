@@ -66,9 +66,10 @@ struct InboxListColumns: Equatable {
     var subject: CGFloat { sender + senderWidth + 14 + accountWidth }
     func time(in width: CGFloat) -> CGFloat { width - clock.width }
 
-    func textEnd(in width: CGFloat, starred: Bool, attachment: Bool, tools: Bool) -> CGFloat {
+    func textEnd(in width: CGFloat, starred: Bool, attachment: Bool, tools: Bool, queuedReply: Bool = false) -> CGFloat {
         if tools { return hoverActions(in: width).lowerBound - 8 }
         return time(in: width) - 12 - (starred ? Self.iconSlot : 0) - (attachment ? Self.iconSlot : 0)
+            - (queuedReply ? Self.iconSlot : 0)
     }
 
     func hoverActions(in width: CGFloat) -> Range<CGFloat> {
@@ -114,6 +115,7 @@ struct ConversationLine {
         var showFiling = false
         var graphAccount = false
         var due = false
+        var queuedReply = false
     }
 
     let content: Content
@@ -247,6 +249,7 @@ struct ConversationLine {
         private static let read = NSColor(MailColor.read)
         private static let muted = NSColor(MailColor.muted)
         private static let secondary = NSColor(MailColor.secondary)
+        private static let queued = symbol("clock", secondary)
         private static let attachment = symbol("paperclip", secondary)
         private static let star = symbol("star.fill", NSColor(MailColor.flag))
         private static let left = paragraph(.left)
@@ -403,7 +406,7 @@ struct ConversationLine {
             let reserve = searching && !compare && columns.fitsActions(in: bounds.width)
             let restingWidth = bounds.width - (content.showFiling ? InboxListColumns.filingWidth(in: bounds.width) : 0)
             let right = columns.textEnd(in: reserve ? bounds.width : restingWidth, starred: row.starred,
-                                        attachment: row.hasAttachments, tools: reserve)
+                                        attachment: row.hasAttachments, tools: reserve, queuedReply: content.queuedReply)
             if !content.showTools {
                 let time = columns.time(in: restingWidth)
                 text(content.time, time, columns.clock.width, ClockColumn.timeFont,
@@ -420,6 +423,7 @@ struct ConversationLine {
                 }
                 if row.starred { accessory(Self.star) }
                 if row.hasAttachments { accessory(Self.attachment) }
+                if content.queuedReply { accessory(Self.queued) }
             }
             // Fit at the resting width even when the actions cover the tail.
             // Only the first line shares vertical space with the buttons.

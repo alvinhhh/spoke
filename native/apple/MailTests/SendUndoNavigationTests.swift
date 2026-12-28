@@ -20,6 +20,47 @@ final class SendUndoNavigationTests: XCTestCase {
         XCTAssertNil(Notice(message: "Done").undoSeconds(at: now))
     }
 
+    func testQueuedSenderIsOptionalAndNeverChangesTheCancellationTicket() throws {
+        let old = Data(#"{"draftId":"one","accountId":"work","subject":"Proof","state":"queued","ticket":"prior","due":100}"#.utf8)
+        var item = try JSONDecoder().decode(MailQueue.self, from: old)
+        let request = item.cancellation
+        XCTAssertNil(item.senderLine)
+        item.fromPreview = " \n\t "
+        XCTAssertNil(item.senderLine)
+        item.fromPreview = "  studio@northwind.example\n"
+        item.toPreview = "alex@paper.example,\r\n   maya@paper.example"
+        XCTAssertEqual(item.senderLine, "From studio@northwind.example")
+        XCTAssertEqual(item.recipientLine, "To alex@paper.example, maya@paper.example")
+        XCTAssertEqual(item.cancellation.accountId, request.accountId)
+        XCTAssertEqual(item.cancellation.draftId, request.draftId)
+        XCTAssertEqual(item.cancellation.ticket, request.ticket)
+    }
+
+    func testOutboxClockFollowsTheLastQueuedReplyForEachMailbox() {
+        let mail = Workspace()
+        let key = MailKey(accountId: "work", threadId: "shared")
+        let personal = MailKey(accountId: "personal", threadId: key.threadId)
+        func item(_ ticket: String, _ thread: String? = "shared", account: String = "work",
+                  state: String = "queued") -> MailQueue {
+            MailQueue(draftId: ticket, accountId: account, subject: "", state: state,
+                      ticket: ticket, due: 100, threadId: thread)
+        }
+        mail.outbox = [item("a"), item("b"), item("c", account: "personal"), item("new", nil),
+                       item("empty", ""), item("blank", " "), item("no-account", account: ""),
+                       item("other", "other", state: "failed"), item("unknown", "other", state: "uncertain")]
+        XCTAssertEqual(mail.queuedReplyKeys, [key, personal])
+        mail.outbox.removeFirst()
+        XCTAssertEqual(mail.queuedReplyKeys, [key, personal])
+        mail.outbox.removeFirst()
+        XCTAssertEqual(mail.queuedReplyKeys, [personal])
+        mail.outbox = [item("c", account: "personal", state: "sending")]
+        XCTAssertTrue(mail.queuedReplyKeys.isEmpty)
+        mail.outbox = [item("retry")]
+        XCTAssertEqual(mail.queuedReplyKeys, [key])
+        mail.outbox = []
+        XCTAssertTrue(mail.queuedReplyKeys.isEmpty)
+    }
+
     private func inbox() async throws -> (Workspace, MailEngine) {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let engine = try await MailEngine.open(directory: directory, key: Data(repeating: 71, count: 32).base64EncodedString())

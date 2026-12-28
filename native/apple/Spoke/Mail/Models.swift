@@ -273,9 +273,14 @@ struct MailQueue: Decodable, Equatable, Identifiable, Sendable {
     var threadId: String?
     var doneAfterSend: Bool?
     var toPreview: String?
-    var recipientLine: String? {
-        guard let to = toPreview?.trimmingCharacters(in: .whitespacesAndNewlines), !to.isEmpty else { return nil }
-        return "To " + to
+    var fromPreview: String?
+    var recipientLine: String? { addressLine("To", toPreview) }
+    var senderLine: String? { addressLine("From", fromPreview) }
+
+    private func addressLine(_ label: String, _ preview: String?) -> String? {
+        guard let preview else { return nil }
+        let address = preview.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        return address.isEmpty ? nil : label + " " + address
     }
     var id: String { ticket }
     func belongs(to key: MailKey) -> Bool {

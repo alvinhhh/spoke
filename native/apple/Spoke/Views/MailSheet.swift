@@ -158,7 +158,8 @@ struct MailSheet: View {
         if model.visibleOutbox.count == 1 { return nil }
         #endif
         let height = model.visibleOutbox.prefix(4).reduce(CGFloat(100)) { height, item in
-            height + (item.state == "uncertain" ? 174 : 115) + (item.recipientLine == nil ? 0 : 23)
+            let addresses = [item.recipientLine, item.senderLine].compactMap { $0 }
+            return height + (item.state == "uncertain" ? 174 : 115) + CGFloat(addresses.count) * 23
         }
         return min(height + (editingTime == nil ? 0 : 80), 535)
     }
@@ -258,6 +259,11 @@ struct MailSheet: View {
                     Text(verbatim: recipient).font(.callout).foregroundStyle(MailColor.read)
                         .lineLimit(1).truncationMode(.middle)
                         .help(Text(verbatim: recipient))
+                }
+                if let sender = item.senderLine {
+                    Text(verbatim: sender).font(.callout).foregroundStyle(MailColor.read)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
                 }
             }
             if item.state == "uncertain" {
@@ -381,7 +387,7 @@ struct MailSheet: View {
                 catch { model.show(error) }
             }
         } label: {
-            Text(item.state == "failed" ? "Edit draft" : "Cancel send")
+            Text(item.state == "failed" ? "Edit draft" : "Cancel & edit")
                 .fontWeight(.medium).padding(.horizontal, 7).padding(.vertical, 5)
                 .foregroundStyle(MailColor.read).contentShape(Rectangle()).touchTarget()
         }

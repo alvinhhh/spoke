@@ -1714,7 +1714,8 @@ private struct ComposerContent: View {
     }
 
     #if os(macOS)
-    private func desktopSendActions(compact: Bool, directDone: Bool = false, showTimeAbove: Bool = false) -> some View {
+    private func desktopSendActions(compact: Bool, directDone: Bool = false,
+                                    showLaterTitle: Bool = false, showTimeAbove: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             if showTimeAbove, let time = draft.sendAt {
                 plannedSendTime(time)
@@ -1724,7 +1725,7 @@ private struct ComposerContent: View {
                 if directDone {
                     Button { send(.button, intent: .sendAndDone) } label: {
                         HStack(spacing: 5) {
-                            Image(systemName: "checkmark.circle")
+                            if !compact { Image(systemName: "checkmark.circle") }
                             Text(ComposerSendIntent.sendAndDone.title(for: draft))
                         }
                         .padding(.horizontal, 6).frame(minHeight: ComposerStyle.target)
@@ -1742,8 +1743,8 @@ private struct ComposerContent: View {
                 } else {
                     Button { sheet = .sendLater } label: {
                         HStack(spacing: 5) {
-                            Image(systemName: "clock")
-                            if !compact { Text("Send later") }
+                            if !compact || !showLaterTitle { Image(systemName: "clock") }
+                            if !compact || showLaterTitle { Text("Send later") }
                         }
                         .padding(.horizontal, compact ? 0 : 6)
                         .frame(minWidth: ComposerStyle.target, minHeight: ComposerStyle.target)
@@ -1788,6 +1789,9 @@ private struct ComposerContent: View {
         ViewThatFits(in: .horizontal) {
             #if os(macOS)
             desktopSendActions(compact: false, directDone: canSendAndDone)
+            if draft.sendAt == nil {
+                desktopSendActions(compact: true, directDone: canSendAndDone, showLaterTitle: true)
+            }
             if canSendAndDone { desktopSendActions(compact: true, directDone: true) }
             desktopSendActions(compact: true)
             if draft.sendAt != nil { desktopSendActions(compact: true, showTimeAbove: true) }

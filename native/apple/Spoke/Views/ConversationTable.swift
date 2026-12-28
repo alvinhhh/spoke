@@ -279,7 +279,7 @@ private struct InboxViewport: NSViewRepresentable {
     let accountId: String?
     let folder: MailView
     let selection: MailKey?
-    let marked: Set<MailKey>
+    let marked, queuedReplyKeys: Set<MailKey>
     let selecting, more, compact, editingSearch: Bool
     let canFile: Bool
     let query: String
@@ -301,6 +301,7 @@ private struct InboxViewport: NSViewRepresentable {
         folder = model.folder
         selection = model.selection
         marked = model.marked
+        queuedReplyKeys = model.queuedReplyKeys
         selecting = model.selecting
         canFile = model.canFileConversations
         editingSearch = model.editingSearch
@@ -701,7 +702,7 @@ private final class InboxScroll: NSScrollView {
                 let frame = NSRect(x: 0, y: layout.origin(of: index, day: day), width: width, height: layout.height(of: index))
                 if view.frame != frame { view.frame = frame }
                 view.show(TableEntry(model: page.model, row: row, due: row.followUp?.isDue(at: page.now) == true,
-                                     columns: columns,
+                                     queuedReply: page.queuedReplyKeys.contains(row.id), columns: columns,
                                      account: page.accounts.first { $0.id == row.accountId },
                                      accountMark: !page.query.isEmpty || sharedNames.contains(row.listName) || page.selection == row.id
                                          ? marks[row.accountId] : nil,
@@ -783,7 +784,7 @@ private struct DayHeading: View, Equatable {
 private struct TableEntry {
     let model: Workspace
     let row: MailRow
-    let due: Bool
+    let due, queuedReply: Bool
     let columns: InboxListColumns
     let account: MailAccount?
     let accountMark: String?
@@ -812,6 +813,7 @@ private struct TableEntry {
         if row.unread { flags.append("Unread") }
         if row.starred { flags.append("Starred") }
         if row.hasDraft == true { flags.append("Saved draft") }
+        if queuedReply { flags.append("Reply in Outbox") }
         if row.hasAttachments { flags.append("Has attachments") }
         if row.count > 1 { flags.append("\(row.count) messages") }
         return flags.joined(separator: ", ")
@@ -820,7 +822,8 @@ private struct TableEntry {
     func line(tools: Bool, checkbox: Bool, filing: Bool) -> ConversationLine {
         ConversationLine(content: .init(row: row, columns: columns, time: row.listDate.formatted(columns.clock.format),
                                         account: accountMark, showTools: tools, showCheckbox: checkbox,
-                                        showFiling: filing, graphAccount: account?.provider == .graph, due: due),
+                                        showFiling: filing, graphAccount: account?.provider == .graph, due: due,
+                                        queuedReply: queuedReply),
                          title: rowTitle, status: rowStatus, help: account?.inboxAccessibilityName ?? row.sender,
                          selected: selected, marked: marked, open: open, mark: mark,
                          run: { $0.run(row, in: model) },

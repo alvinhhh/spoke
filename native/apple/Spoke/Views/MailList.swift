@@ -381,7 +381,7 @@ struct MailList: View {
                 ConversationLabel(row: row, account: account, previewLines: compact ? 0 : previewLines,
                                   due: row.followUp?.isDue(at: now) == true,
                                   showAccount: model.accountId == nil && model.accounts.count > 1 && (selected || showAccount),
-                                  dateInHeading: dateInHeading)
+                                  dateInHeading: dateInHeading, queuedReply: model.queuedReplyKeys.contains(row.id))
                     .equatable()
                     #if os(iOS)
                     .padding(.leading, model.selecting ? 0 : InboxRowInsets.leading)
@@ -670,6 +670,7 @@ struct ConversationLabel: View, Equatable {
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.row == rhs.row && lhs.account == rhs.account && lhs.previewLines == rhs.previewLines && lhs.due == rhs.due
             && lhs.showAccount == rhs.showAccount && lhs.dateInHeading == rhs.dateInHeading
+            && lhs.queuedReply == rhs.queuedReply
     }
 
     let row: MailRow
@@ -678,19 +679,21 @@ struct ConversationLabel: View, Equatable {
     let due: Bool
     let showAccount: Bool
     let dateInHeading: Bool
+    let queuedReply: Bool
     #if os(macOS)
     @Environment(\.splitInboxLabels) private var labels
     #endif
     @Environment(\.dynamicTypeSize) private var textSize
 
     init(row: MailRow, account: MailAccount?, previewLines: Int, due: Bool = false, showAccount: Bool = true,
-         dateInHeading: Bool = false) {
+         dateInHeading: Bool = false, queuedReply: Bool = false) {
         self.row = row
         self.account = account
         self.previewLines = previewLines
         self.due = due
         self.showAccount = showAccount
         self.dateInHeading = dateInHeading
+        self.queuedReply = queuedReply
     }
 
     private var large: Bool { textSize.isAccessibilitySize }
@@ -730,6 +733,11 @@ struct ConversationLabel: View, Equatable {
                         }
                     if row.count > 1 {
                         Text("\(row.count)").monospacedDigit().font(.caption.weight(.medium)).foregroundStyle(MailColor.secondary)
+                    }
+                    if queuedReply {
+                        Image(systemName: "clock").font(.caption).foregroundStyle(MailColor.secondary)
+                            .fixedSize().accessibilityHidden(true).help("Reply in Outbox")
+                            .desktopIdentifier("reply.queued")
                     }
                     Spacer(minLength: 3)
                     identity
@@ -774,6 +782,7 @@ struct ConversationLabel: View, Equatable {
         if row.unread { values.append("Unread") }
         if row.starred { values.append("Starred") }
         if row.hasAttachments { values.append("Has attachments") }
+        if queuedReply { values.append("Reply in Outbox") }
         if let account { values.append(account.inboxAccessibilityName) }
         return values.joined(separator: ", ")
     }
@@ -870,7 +879,7 @@ struct ConversationLabel: View, Equatable {
                         time
                     }
                 }
-            } else if textSize >= .xxLarge && (row.starred || row.hasAttachments || row.hasDraft == true || row.count > 1) {
+            } else if textSize >= .xxLarge && (queuedReply || row.starred || row.hasAttachments || row.hasDraft == true || row.count > 1) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     status
                     marks
@@ -956,6 +965,9 @@ struct ConversationLabel: View, Equatable {
 
     @ViewBuilder private var marks: some View {
         Group {
+            #if os(iOS)
+            if queuedReply { Image(systemName: "clock").font(.caption).foregroundStyle(MailColor.secondary) }
+            #endif
             if row.hasAttachments { Image(systemName: "paperclip").font(.caption).foregroundStyle(MailColor.secondary) }
             if row.starred { Image(systemName: "star.fill").font(.caption).foregroundStyle(MailColor.flag) }
         }

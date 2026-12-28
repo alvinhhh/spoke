@@ -158,9 +158,9 @@ struct ServerSetup: View {
     private func confirmation(_ value: MailServerSettings) -> some View {
         accountTitle(existing == nil ? "Connect account" : "Sign in again", value.email)
         VStack(alignment: .leading, spacing: 11) {
-            destination(value.incomingDestination)
+            destination(value.incomingDestination, incoming: true, email: value.email)
             ComposerRule()
-            destination(value.smtpDestination)
+            destination(value.smtpDestination, incoming: false, email: value.email)
         }
         .padding(14)
         .background(MailColor.sidebar, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -192,10 +192,13 @@ struct ServerSetup: View {
                 }.font(.callout).foregroundStyle(MailColor.accent)
             }
             if !value.usesICloudServers || credentials.separateSMTP || existing != nil {
-                Toggle("Use a different SMTP password", isOn: Binding(
+                Toggle(isOn: Binding(
                     get: { credentials.separateSMTP },
                     set: { credentials.selectSeparateSMTP($0); issue = nil }
-                ))
+                )) {
+                    Text("Use a different SMTP password")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 .toggleStyle(.switch).controlSize(.small)
                 .touchTarget()
                 .accessibilityIdentifier("server-separate-smtp-password")
@@ -214,23 +217,35 @@ struct ServerSetup: View {
         }
     }
 
-    private func destination(_ server: MailServerSettings.Destination) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            let layout = typeSize.isAccessibilitySize
-                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
-                : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
-            layout {
+    private func destination(_ server: MailServerSettings.Destination, incoming: Bool, email: String) -> some View {
+        let direction = incoming ? "Incoming" : "Outgoing"
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
+            : AnyLayout(HStackLayout(alignment: .center, spacing: 10))
+        return layout {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: "\(direction) · \(server.title)")
+                    .font(.callout).foregroundStyle(MailColor.secondary)
                 Text(verbatim: server.address).mailAddressLayout().fontWeight(.medium)
                     .textSelection(.enabled)
-                if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
-                Text(verbatim: server.title).font(.callout).foregroundStyle(MailColor.secondary)
-                    .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
+                if server.user != email {
+                    Text(verbatim: "Username: \(server.user)").mailAddressLayout().font(.callout)
+                        .foregroundStyle(MailColor.secondary).textSelection(.enabled)
+                }
             }
-            Text(verbatim: "Username: \(server.user)").mailAddressLayout().font(.callout)
-                .foregroundStyle(MailColor.secondary).textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if existing == nil {
+                Button { editServers(incoming: incoming) } label: {
+                    Text("Edit").font(.callout.weight(.medium))
+                        .padding(.horizontal, 6).frame(minHeight: 28).touchTarget()
+                }
+                .foregroundStyle(MailColor.accent)
+                .serverButton(incoming ? "server-edit-incoming" : "server-edit-smtp")
+                .accessibilityLabel(incoming ? "Edit incoming server" : "Edit outgoing server")
+                .accessibilityHint("Editing servers clears the password fields.")
+            }
         }
-        .fixedSize(horizontal: false, vertical: true)
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var actions: some View {
@@ -267,22 +282,20 @@ struct ServerSetup: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(SignInStyle(primary: routedProvider == nil))
-            .keyboardShortcut(.defaultAction).disabled(!ready).accessibilityIdentifier("server-continue")
-            let controls = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout())
-            controls {
-                Button(action: { canGoBack && !addressStep ? backToAddress() : close() }) {
-                    if canGoBack {
-                        Label("Back", systemImage: "chevron.left").touchTarget()
-                    } else {
-                        Text(connected == nil ? "Cancel" : "Close").touchTarget()
-                    }
-                }.keyboardShortcut(.cancelAction)
-                if !addressStep && reviewing && existing == nil && connected == nil && !busy {
-                    if !typeSize.isAccessibilitySize { Spacer(minLength: 8) }
-                    Button(action: editServers) { Text("Edit servers").touchTarget() }
-                        .accessibilityIdentifier("server-edit")
+            .keyboardShortcut(.defaultAction).disabled(!ready)
+            #if os(macOS)
+            .desktopIdentifier("server-continue")
+            #else
+            .accessibilityIdentifier("server-continue")
+            #endif
+            Button(action: { canGoBack && !addressStep ? backToAddress() : close() }) {
+                if canGoBack {
+                    Label("Back", systemImage: "chevron.left").touchTarget()
+                } else {
+                    Text(connected == nil ? "Cancel" : "Close").touchTarget()
                 }
             }
+            .keyboardShortcut(.cancelAction)
             .foregroundStyle(MailColor.accent)
             #if os(macOS)
             .buttonStyle(QuietButton())
@@ -421,11 +434,12 @@ struct ServerSetup: View {
         }
     }
 
-    private func editServers() {
+    private func editServers(incoming: Bool) {
+        guard existing == nil, reviewing, !busy else { return }
         issue = nil
         credentials.clear()
         advanced = true
-        focus = .host(incoming: true)
+        focus = .host(incoming: incoming)
         reviewing = false
     }
 
@@ -669,7 +683,7 @@ extension MailServerSettings {
 
     mutating func selectIncomingStartTls(_ enabled: Bool) {
         guard enabled != incomingStartTls else { return }
-        let standard = incomingPort == defaultIncomingPort || requiresImplicitTLS
+        let standard = incomingPort == defaultIncomingPort || (enabled && requiresImplicitTLS)
         incomingStartTls = enabled
         if standard { incomingPort = defaultIncomingPort }
     }
@@ -752,6 +766,14 @@ extension MailServerSettings {
 }
 
 private extension View {
+    func serverButton(_ id: String) -> some View {
+        #if os(macOS)
+        buttonStyle(QuietButton()).desktopIdentifier(id)
+        #else
+        buttonStyle(.plain).accessibilityIdentifier(id)
+        #endif
+    }
+
     @ViewBuilder func serverMenu() -> some View {
         #if os(macOS)
         menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
@@ -809,12 +831,6 @@ private struct ServerFields: View {
     }
 
     var body: some View {
-        if !advanced {
-            Text("Find the server names in your email provider’s settings.")
-                .font(.callout).foregroundStyle(MailColor.secondary)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
         fields(incoming: true, host: $server.incomingHost, port: $server.incomingPort, user: $server.username,
                startTls: Binding(get: { server.incomingStartTls }, set: { server.selectIncomingStartTls($0) }))
         if advanced { ComposerRule() }
@@ -830,20 +846,15 @@ private struct ServerFields: View {
             HStack(spacing: 7) {
                 Image(systemName: "chevron.right").font(.caption.weight(.semibold))
                     .rotationEffect(.degrees(advanced ? 90 : 0)).accessibilityHidden(true)
-                Text("Advanced").font(.callout.weight(.medium))
+                Text("Usernames, ports and security").font(.callout.weight(.medium))
                 Spacer(minLength: 0)
             }
             .foregroundStyle(MailColor.read)
             .touchTarget().contentShape(Rectangle())
         }
-        .accessibilityIdentifier("server-advanced")
+        .serverButton("server-advanced")
         .accessibilityValue(advanced ? "Expanded" : "Collapsed")
         .accessibilityHint("Ports, encryption and usernames")
-        #if os(macOS)
-        .buttonStyle(QuietButton())
-        #else
-        .buttonStyle(.plain)
-        #endif
     }
 
     private func menuLabel(_ value: String) -> some View {
@@ -895,8 +906,21 @@ private struct ServerFields: View {
                     .serverMenu().accessibilityLabel("\(name) encryption")
                     .accessibilityValue(startTls.wrappedValue ? upgrade : "TLS")
                 } else {
-                    Text(verbatim: "\(startTls.wrappedValue ? upgrade : "TLS") · \(portText.wrappedValue)")
-                        .font(.callout.monospacedDigit()).foregroundStyle(MailColor.secondary)
+                    let security = startTls.wrappedValue ? upgrade : "TLS"
+                    Button {
+                        advanced = true
+                        focus = .port(incoming: incoming)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text(verbatim: "\(security) · \(portText.wrappedValue)").monospacedDigit()
+                            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).accessibilityHidden(true)
+                        }
+                        .font(.callout.weight(.medium)).foregroundStyle(MailColor.accent)
+                        .padding(.horizontal, 6).frame(minHeight: 28).touchTarget()
+                    }
+                    .serverButton(incoming ? "server-port-incoming" : "server-port-smtp")
+                    .accessibilityLabel(incoming ? "Edit incoming port" : "Edit outgoing port")
+                    .accessibilityValue(Text(verbatim: "\(security), \(portText.wrappedValue)"))
                 }
             }
             pair {
@@ -924,6 +948,9 @@ private struct ServerFields: View {
                 TextField("", text: user).accessibilityLabel("\(name) username")
                     .focused($focus, equals: .user(incoming: incoming))
                     .serverField(.user(incoming: incoming), $focus, caption: "Username")
+                    #if os(macOS)
+                    .desktopIdentifier(incoming ? "server-user-incoming" : "server-user-smtp")
+                    #endif
             }
         }
         .autocorrectionDisabled()

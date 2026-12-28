@@ -427,7 +427,8 @@ struct Palette: View {
                 Image(systemName: "command").frame(width: 20).foregroundStyle(MailColor.secondary)
                     .accessibilityHidden(true)
                 #if os(macOS)
-                PaletteInput(search: query, advance: advance, submit: submit, close: { model.sheet = nil })
+                DesktopSearchInput(search: query, advance: advance, submit: submit, close: { model.sheet = nil },
+                                   purpose: .commands)
                     .frame(minHeight: 24)
                 #else
                 TextField("Search commands", text: query).textFieldStyle(.plain)

@@ -35,6 +35,12 @@ pub enum ReplyAccess<Password = String> {
 }
 
 #[derive(Deserialize)]
+pub struct ViewedMessage {
+    pub id: String,
+    pub revision: String,
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub enum Request {
     FollowUp {
@@ -114,6 +120,11 @@ pub enum Request {
         account_id: String,
         sender: String,
         thread_ids: Vec<String>,
+    },
+    MarkViewedRead {
+        account_id: String,
+        thread_id: String,
+        messages: Vec<ViewedMessage>,
     },
     Mutate {
         keys: Vec<ThreadKey>,

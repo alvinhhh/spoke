@@ -816,6 +816,35 @@ impl Engine {
                 }
                 return state.mutate(keys, Some(Mutation::Archive), 0);
             }
+            MarkViewedRead {
+                account_id,
+                thread_id,
+                messages,
+            } => {
+                let mut versions = BTreeMap::new();
+                for message in &messages {
+                    if message.id.is_empty()
+                        || versions
+                            .insert(message.id.as_str(), message.revision.as_str())
+                            .is_some()
+                    {
+                        return Err(Error::Invalid);
+                    }
+                }
+                if versions.is_empty() || thread_id.is_empty() {
+                    return Err(Error::Invalid);
+                }
+                let mailbox = state.store.mailbox_mut(&account_id)?;
+                let (receipt, count) = mailbox.mark_viewed_read(&thread_id, &versions)?;
+                let changed = count > 0;
+                if changed {
+                    state.changed(vec![ThreadKey {
+                        account_id,
+                        thread_id,
+                    }]);
+                }
+                return Ok(json!({"receipt":receipt, "changed":u8::from(changed)}));
+            }
             Mutate { keys, action } => return state.mutate(keys, Some(action), 0),
             Snooze { keys, until } => return state.mutate(keys, None, until),
             Undo { receipt } => {

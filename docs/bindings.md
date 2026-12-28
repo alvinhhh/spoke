@@ -39,6 +39,7 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | contactContext | accountId, threadId | [Contact and thread follow-ups](#contact-and-thread-follow-ups) or null |
 | contactMessages | accountId, sourceThreadId, threadId, email | Visible messages in a related conversation, oldest first |
 | attachment | accountId, messageId, index, fileVersion | The selected version of one file with base64 data |
+| markViewedRead | accountId, threadId, messages:[{id:String, revision:String}] | Receipt with changed 0 or 1. Only unread messages matching a loaded ID and revision count. Skips drafts and missing bodies. |
 | mutate | keys:ThreadKey[], action:Mutation | Receipt below |
 | snooze | keys:ThreadKey[], until | Receipt |
 | undo | receipt:String | null |

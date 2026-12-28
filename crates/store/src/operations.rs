@@ -318,10 +318,13 @@ fn revertible(db: &Connection, receipt: &str) -> Result<Vec<String>> {
         return Err(Error::Invalid);
     }
     if db.query_row(
-        "WITH mine AS (SELECT seq,tid,uid FROM changes WHERE receipt=?1 AND undone%2=0 AND status<>'lost')
+        // A later open only conflicts if Undo would make the message
+        // unread again. Undoing Mark unread already leaves it read.
+        "WITH mine AS (SELECT seq,tid,uid,inverse FROM changes WHERE receipt=?1 AND undone%2=0 AND status<>'lost')
          SELECT EXISTS(SELECT 1 FROM changes WHERE seq>(SELECT min(seq) FROM mine) AND receipt NOT IN ('',?1)
-         AND undone%2=0 AND status NOT IN ('failed','lost') AND (tid IN (SELECT tid FROM mine) OR uid IN (SELECT uid FROM mine)))",
-        [receipt],
+         AND undone%2=0 AND status NOT IN ('failed','lost') AND (tid IN (SELECT tid FROM mine) OR uid IN (SELECT uid FROM mine))
+         AND (receipt NOT GLOB 'view:*' OR uid IN (SELECT uid FROM mine WHERE inverse=?2)))",
+        params![receipt, json(&Mutation::Read { value: false })?],
         |r| r.get::<_, bool>(0),
     )? {
         return Err(Error::Conflict);
@@ -338,6 +341,41 @@ fn revertible(db: &Connection, receipt: &str) -> Result<Vec<String>> {
 
 impl Mailbox {
     pub fn mutate(&mut self, tids: &[String], op: &Mutation, receipt: &str) -> Result<usize> {
+        self.mutate_matching(tids, op, receipt, |_| true)
+    }
+
+    /// An open is tied to the messages the reader loaded. A sync may have
+    /// appended new mail or replaced a message before we acquire the writer.
+    pub fn mark_viewed_read(
+        &mut self,
+        tid: &str,
+        versions: &BTreeMap<&str, &str>,
+    ) -> Result<(String, usize)> {
+        let gmail = self.account.provider == spoke_model::Provider::Gmail;
+        let receipt = format!("view:{}", random_id());
+        let changed = self.mutate_matching(
+            &[tid.to_owned()],
+            &Mutation::Read { value: true },
+            &receipt,
+            |m| {
+                m.unread
+                    && m.folder != "drafts"
+                    && !m.labels.iter().any(|l| {
+                        l == "spoke:body-unavailable" || (gmail && l.eq_ignore_ascii_case("DRAFT"))
+                    })
+                    && versions.get(m.id.as_str()).copied() == Some(m.revision.as_str())
+            },
+        )?;
+        Ok((receipt, changed))
+    }
+
+    fn mutate_matching(
+        &mut self,
+        tids: &[String],
+        op: &Mutation,
+        receipt: &str,
+        matches: impl Fn(&Message) -> bool,
+    ) -> Result<usize> {
         if receipt.is_empty() || !valid(op) {
             return Err(Error::Invalid);
         }
@@ -351,6 +389,7 @@ impl Mailbox {
         let mut count = 0;
         let mut removed_from_inbox = false;
         for tid in tids {
+            let before = count;
             let messages = tx
                 .prepare_cached("SELECT payload FROM messages WHERE tid=?1")?
                 .query_map([tid], |r| r.get::<_, String>(0))?
@@ -369,7 +408,7 @@ impl Mailbox {
                 )?;
             for raw in messages {
                 let mut m: Message = parse(&raw)?;
-                if restore && m.folder != "archive" {
+                if !matches(&m) || (restore && m.folder != "archive") {
                     continue;
                 }
                 supersede(&tx, &m.id, op)?;
@@ -397,7 +436,9 @@ impl Mailbox {
                 )?;
                 count += 1;
             }
-            mail::rebuild(&tx, tid)?;
+            if count != before {
+                mail::rebuild(&tx, tid)?;
+            }
         }
         if removed_from_inbox {
             achievements::cleared(&tx, self.account.sample, receipt)?;
@@ -465,6 +506,19 @@ impl Mailbox {
                 _ => (true, &c.inverse),
             };
             if revert {
+                if c.status == "pending"
+                    && c.attempts == 0
+                    && matches!(c.op, Mutation::Read { value: false })
+                {
+                    // The server never saw Mark unread. If it rejects a later
+                    // open, roll back to the state before the cancelled edit.
+                    tx.execute(
+                        "UPDATE changes SET inverse=?1 WHERE seq=(SELECT seq FROM changes
+                         WHERE uid=?2 AND seq>?3 AND undone%2=0 AND status='pending'
+                         AND receipt GLOB 'view:*' ORDER BY seq LIMIT 1)",
+                        params![json(&c.inverse)?, c.uid, c.seq],
+                    )?;
+                }
                 perform(&mut m, &c.inverse);
                 update(&tx, &m)?;
                 if !self.account.sample
@@ -782,6 +836,89 @@ mod archive_submitted_tests {
             r.get(0)
         })
         .unwrap()
+    }
+
+    #[test]
+    fn opening_keeps_undo_for_a_different_property_but_protects_newer_reads() {
+        let mut m = mailbox(Provider::Gmail, true);
+        let a = add(&m, "a", "thread", "inbox");
+        let thread = ["thread".to_string()];
+        let versions = BTreeMap::from([("a", a.revision.as_str())]);
+        m.mutate(&thread, &Mutation::Read { value: true }, "read")
+            .unwrap();
+        m.mutate(&thread, &Mutation::Read { value: false }, "unread")
+            .unwrap();
+        m.mutate(&thread, &Mutation::Archive, "done").unwrap();
+        let (_, changed) = m.mark_viewed_read("thread", &versions).unwrap();
+        assert_eq!(changed, 1);
+        assert_eq!(m.undo("done").unwrap(), ["thread"]);
+        let now = load(&m.db, "a").unwrap().unwrap();
+        assert_eq!(now.folder, "inbox");
+        assert!(!now.unread);
+        assert_eq!(m.undo("unread").unwrap(), ["thread"]);
+        assert!(matches!(m.undo("read"), Err(Error::Conflict)));
+        assert!(!load(&m.db, "a").unwrap().unwrap().unread);
+    }
+
+    #[test]
+    fn opening_one_conversation_keeps_batch_undo_even_when_the_provider_refuses_the_open() {
+        let mut m = mailbox(Provider::Gmail, false);
+        let ids = ["a", "b", "c"];
+        for id in ids {
+            let mut msg = add(&m, id, id, "inbox");
+            msg.unread = false;
+            update(&m.db, &msg).unwrap();
+            mail::rebuild(&m.db, id).unwrap();
+        }
+        let threads = ids.map(str::to_owned);
+        m.mutate(&threads, &Mutation::Read { value: false }, "batch")
+            .unwrap();
+        let versions = BTreeMap::from([("b", "")]);
+        assert_eq!(m.mark_viewed_read("b", &versions).unwrap().1, 1);
+        assert_eq!(m.undo("batch").unwrap(), ids);
+        let pending = m.take_pending().unwrap().unwrap();
+        assert_eq!(pending.uid, "b");
+        assert_eq!(pending.action, Mutation::Read { value: true });
+        m.complete_pending(pending.seq, false, false).unwrap();
+        assert!(m.take_pending().unwrap().is_none());
+        for id in ids {
+            assert!(!load(&m.db, id).unwrap().unwrap().unread);
+        }
+    }
+
+    #[test]
+    fn viewing_does_not_acknowledge_unseen_mail_or_partial_bodies() {
+        let mut m = mailbox(Provider::Gmail, false);
+        let mut read = add(&m, "seen", "thread", "inbox");
+        let other = add(&m, "other", "different", "inbox");
+        let draft = add(&m, "draft", "thread", "drafts");
+        let mut label = add(&m, "label", "thread", "inbox");
+        label.labels.push("DRAFT".into());
+        update(&m.db, &label).unwrap();
+        let mut partial = add(&m, "partial", "thread", "inbox");
+        partial.labels.push("spoke:body-unavailable".into());
+        update(&m.db, &partial).unwrap();
+        let versions = BTreeMap::from([
+            ("seen", ""),
+            ("other", ""),
+            ("draft", ""),
+            ("label", ""),
+            ("partial", ""),
+            ("updated", "before"),
+            ("gone", ""),
+        ]);
+        let latest = add(&m, "latest", "thread", "inbox");
+        let updated = add(&m, "updated", "thread", "inbox");
+        let (visit, changed) = m.mark_viewed_read("thread", &versions).unwrap();
+        assert_eq!(changed, 1);
+        read.unread = false;
+        for expected in [read, other, draft, label, partial, latest, updated] {
+            assert_eq!(load(&m.db, &expected.id).unwrap(), Some(expected));
+        }
+        let (again, changed) = m.mark_viewed_read("thread", &versions).unwrap();
+        assert_eq!(changed, 0);
+        assert_eq!(m.check_undo(&visit).unwrap(), ["thread"]);
+        assert!(m.check_undo(&again).unwrap().is_empty());
     }
 
     #[test]

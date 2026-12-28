@@ -689,6 +689,68 @@ fn search_shows_the_earlier_estimate_but_reply_stays_on_the_correction() {
 }
 
 #[test]
+fn viewing_mail_marks_only_the_loaded_revisions_and_keeps_other_undo_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = sample(&dir);
+    let key = json!({"accountId":"work","threadId":"quote"});
+    let thread = || {
+        run(
+            &app,
+            json!({"op":"thread","accountId":"work","threadId":"quote"}),
+        )
+    };
+    let archive = run(
+        &app,
+        json!({"op":"mutate","keys":[{"accountId":"personal","threadId":"weekend"}],"action":{"kind":"archive"}}),
+    );
+    run(
+        &app,
+        json!({"op":"mutate","keys":[key],"action":{"kind":"read","value":false}}),
+    );
+    let messages = thread();
+    let messages = messages.as_array().unwrap();
+    assert!(messages.len() >= 2 && messages.iter().all(|m| m["unread"] == true));
+    let seen = |i: usize| json!({"id": messages[i]["id"], "revision": messages[i]["revision"]});
+    let mark = |items: Value| json!({"op":"markViewedRead","accountId":"work","threadId":"quote","messages":items});
+    for bad in [
+        json!([]),
+        json!([seen(0), seen(0)]),
+        json!([{"id":"","revision":"x"}]),
+    ] {
+        assert!(matches!(
+            app.execute(request(mark(bad))),
+            Err(Error::Invalid)
+        ));
+    }
+    let stale = json!({"id": messages[1]["id"],"revision":"different"});
+    assert_eq!(run(&app, mark(json!([stale])))["changed"], 0);
+    let mut wrong = mark(json!([seen(0)]));
+    wrong["accountId"] = json!("personal");
+    wrong["threadId"] = json!("weekend");
+    assert_eq!(run(&app, wrong)["changed"], 0);
+    assert_eq!(thread().as_array().unwrap(), messages);
+
+    let star = run(
+        &app,
+        json!({"op":"mutate","keys":[key],"action":{"kind":"star","value":true}}),
+    );
+    assert_eq!(star["changed"], 1);
+    // The second message arrived after the first reader snapshot.
+    let first = run(&app, mark(json!([seen(0)])));
+    run(&app, json!({"op":"undo","receipt":star["receipt"]}));
+    assert_eq!(thread()[0]["starred"], messages[0]["starred"]);
+    assert_eq!(first["changed"], 1);
+    let snapshot = thread();
+    assert_eq!(snapshot[0]["unread"], false);
+    assert_eq!(snapshot[1]["unread"], true);
+    assert_eq!(run(&app, mark(json!([seen(0)])))["changed"], 0);
+    run(&app, json!({"op":"undo","receipt":archive["receipt"]}));
+    assert_eq!(thread(), snapshot);
+    run(&app, json!({"op":"undo","receipt":first["receipt"]}));
+    assert_eq!(thread().as_array().unwrap(), messages);
+}
+
+#[test]
 fn partial_archive_receipt_excludes_unchanged_threads_across_accounts() {
     let dir = tempfile::tempdir().unwrap();
     let app = sample(&dir);

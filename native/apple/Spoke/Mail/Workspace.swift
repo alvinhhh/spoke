@@ -77,7 +77,7 @@ final class Workspace {
                 messageTask?.cancel()
                 messageLoadIssue = nil
                 threadFollowUps = nil
-                followUpRefresh &+= 1
+                refreshFollowUps()
             }
             if let session = editor, oldValue.contains(session.account), !accounts.contains(session.account) {
                 discardGeneration &+= 1
@@ -291,6 +291,7 @@ final class Workspace {
     var threadFollowUps: ThreadFollowUps?
     /// Asks an open reader to read its follow-ups again.
     private(set) var followUpRefresh: UInt64 = 0
+    private(set) var contactRefresh: UInt64 = 0
     var selecting = false
     var drafts: [MailDraftRow] = []
     var moreDrafts = false
@@ -1995,7 +1996,10 @@ final class Workspace {
         }
     }
 
-    func refreshFollowUps() { followUpRefresh &+= 1 }
+    func refreshFollowUps() {
+        followUpRefresh &+= 1
+        contactRefresh &+= 1
+    }
 
     /// The list on screen is out of date for this draft. Its controls wait for the next one.
     private func settleFollowUp(_ draftId: String, in key: MailKey, done: Bool = false) {
@@ -2399,14 +2403,16 @@ extension Workspace {
         }
         if delta.reset || accountId == nil || delta.keys.contains(where: { $0.accountId == accountId }) {
             refreshInbox(after: delta)
-            if let key = selection, delta.reset || delta.keys.contains(where: { $0.accountId == key.accountId }) {
-                refreshFollowUps()
-            }
             if let key = selection, delta.affectsMessages(in: key) {
+                refreshFollowUps()
                 // A page that arrived during the first read still counts.
                 // Coalesce updates without repeatedly cancelling an open.
                 if pendingRead == key { refreshAfterRead = key }
                 else { open(key) }
+            } else if let key = selection, delta.draftMarkersOnly != true,
+                      delta.keys.contains(where: { $0.accountId == key.accountId }) {
+                // Contact history spans threads. Reader reminders belong only to the open one.
+                contactRefresh &+= 1
             }
             return true
         }

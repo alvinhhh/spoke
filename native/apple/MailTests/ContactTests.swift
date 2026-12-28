@@ -424,6 +424,32 @@ final class ContactTests: XCTestCase {
         }
     }
 
+    func testContactHistoryRefreshesWithoutReloadingAnotherThreadsReminders() async throws {
+        let (mail, engine) = try await sample()
+        let result = try await mail.contactContext(quote)
+        let other = try XCTUnwrap(result?.recent.first)
+        _ = try await mail.applyChanges()
+        try await awaitRead { !mail.fetching }
+        let key = MailKey(accountId: quote.accountId, threadId: other.threadId)
+        XCTAssertNotEqual(key, quote)
+        let contacts = mail.contactRefresh
+        let reminders = mail.followUpRefresh
+        let change: MailReceipt = try await engine.call(.init(op: "mutate", keys: [key], action: .star(true)), lane: .write)
+        XCTAssertEqual(change.changed, 1)
+        _ = try await mail.applyChanges()
+        XCTAssertEqual(mail.selection, quote)
+        XCTAssertGreaterThan(mail.contactRefresh, contacts)
+        XCTAssertEqual(mail.followUpRefresh, reminders)
+
+        let updated = mail.contactRefresh
+        let starred = try XCTUnwrap(mail.selectedRow).starred
+        let changed: MailReceipt = try await engine.call(.init(op: "mutate", keys: [quote], action: .star(!starred)), lane: .write)
+        XCTAssertEqual(changed.changed, 1)
+        _ = try await mail.applyChanges()
+        XCTAssertGreaterThan(mail.contactRefresh, updated)
+        XCTAssertGreaterThan(mail.followUpRefresh, reminders)
+    }
+
     func testReviewIsScopedToTheSelectionAndRefreshesForTheRelatedThread() async throws {
         let (mail, engine) = try await sample()
         let result = try await mail.contactContext(quote)

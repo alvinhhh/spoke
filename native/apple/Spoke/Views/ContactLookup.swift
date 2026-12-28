@@ -19,7 +19,7 @@ struct ContactLookup: ViewModifier {
     private var request: Request? {
         guard let visit else { return nil }
         if let reading, reading.visit == visit, reading.retry == retry { return reading }
-        return Request(visit: visit, retry: retry, refresh: model.followUpRefresh)
+        return Request(visit: visit, retry: retry, refresh: model.contactRefresh)
     }
 
     func body(content: Content) -> some View {

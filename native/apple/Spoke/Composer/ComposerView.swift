@@ -1648,11 +1648,13 @@ private struct ComposerContent: View {
 
     #if os(macOS)
     private func timingAction(_ command: ComposerCommand, icon: String, date: Int64?,
-                              labeled: Bool, action: @escaping () -> Void) -> some View {
+                              labeled: Bool, textOnly: Bool = false, action: @escaping () -> Void) -> some View {
         let title = date == nil ? command.title : (command == .remind ? "Change reminder" : "Change time")
         return Button(action: action) {
             HStack(spacing: 5) {
-                if labeled, inline != nil {
+                if textOnly {
+                    Text(title)
+                } else if labeled, inline != nil {
                     Image(systemName: icon)
                     Text(title)
                 } else if labeled {
@@ -1674,7 +1676,8 @@ private struct ComposerContent: View {
         .help("\(title) (\(command.shortcutText))")
     }
 
-    private func desktopSendActions(labeled: Bool, fullTools: Bool, showDone: Bool = false) -> some View {
+    private func desktopSendActions(labeled: Bool, fullTools: Bool, showDone: Bool = false,
+                                    labelSchedule: Bool = false) -> some View {
         HStack(spacing: labeled ? 8 : 4) {
             sendButton
             if showDone {
@@ -1691,7 +1694,9 @@ private struct ComposerContent: View {
                 .help(sendDoneHelp)
                 .accessibilityIdentifier("compose.sendAndDone")
             }
-            timingAction(.sendLater, icon: "clock", date: draft.sendAt, labeled: labeled) { sheet = .sendLater }
+            timingAction(.sendLater, icon: "clock", date: draft.sendAt, labeled: labeled, textOnly: labelSchedule) {
+                sheet = .sendLater
+            }
             timingAction(.remind, icon: "bell", date: draft.remindAt, labeled: labeled) { sheet = .remind }
             Spacer(minLength: 6)
             if inline != nil {
@@ -1729,6 +1734,7 @@ private struct ComposerContent: View {
             }
             if canSendAndDone {
                 desktopSendActions(labeled: true, fullTools: false, showDone: true)
+                desktopSendActions(labeled: false, fullTools: false, showDone: true, labelSchedule: true)
                 desktopSendActions(labeled: false, fullTools: false, showDone: true)
             }
             desktopSendActions(labeled: true, fullTools: false)

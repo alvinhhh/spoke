@@ -3,10 +3,13 @@ import SwiftUI
 struct SheetFrame<Content: View>: View {
     let title: String
     let doneTitle: String
+    let idealHeight: CGFloat
     let done: () -> Void
     let content: Content
-    init(_ title: String, doneTitle: String = "Done", done: @escaping () -> Void, @ViewBuilder content: () -> Content) {
+    init(_ title: String, doneTitle: String = "Done", idealHeight: CGFloat = 535,
+         done: @escaping () -> Void, @ViewBuilder content: () -> Content) {
         self.title = title
+        self.idealHeight = idealHeight
         self.doneTitle = doneTitle
         self.done = done
         self.content = content()
@@ -51,7 +54,7 @@ struct SheetFrame<Content: View>: View {
             content.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         #if os(macOS)
-        .frame(minWidth: 460, idealWidth: 490, minHeight: 435, idealHeight: 535)
+        .frame(minWidth: 460, idealWidth: 490, minHeight: min(435, idealHeight), idealHeight: idealHeight)
         .background(MailColor.paper)
         .presentationBackground(MailColor.paper)
         #endif
@@ -134,39 +137,52 @@ struct MailSheet: View {
         }
         #endif
     }
+    @State private var cancelling: String?
+    @State private var queueFailed = false
+
+    private func refreshQueue() async {
+        queueFailed = false
+        do { try await model.loadSideLists() }
+        catch { if !Task.isCancelled { queueFailed = true } }
+    }
+
+    private var outboxHeight: CGFloat {
+        guard !model.visibleOutbox.isEmpty, !queueFailed else { return 265 }
+        let height = model.visibleOutbox.prefix(4).reduce(CGFloat(100)) { height, item in
+            height + (item.state == "uncertain" ? 174 : 115)
+        }
+        return min(height, 535)
+    }
+
     private var queue: some View {
-        SheetFrame("Outbox", done: close) {
-            if model.outbox.isEmpty {
-                ContentUnavailableView("Outbox is empty", systemImage: "tray.and.arrow.up")
+        SheetFrame(model.outboxThread == nil ? "Outbox" : "Replies in Outbox", idealHeight: outboxHeight, done: close) {
+            if queueFailed {
+                ContentUnavailableView {
+                    Label("Couldn’t load Outbox", systemImage: "tray.and.arrow.up")
+                } actions: {
+                    Button("Try again") { Task { await refreshQueue() } }
+                }
+            } else if model.visibleOutbox.isEmpty {
+                ContentUnavailableView(model.outboxThread == nil ? "Outbox is empty" : "No pending replies", systemImage: "tray.and.arrow.up")
             } else {
                 List {
-                    Text("Scheduled mail waits for this device to wake and reconnect.").font(.callout).foregroundStyle(.secondary)
-                    ForEach(model.outbox) { item in
-                        VStack(alignment: .leading, spacing: 7) {
-                            Text(item.subject.isEmpty ? "(No subject)" : item.subject).font(.headline)
-                            if let a = model.accounts.first(where: { $0.id == item.accountId }) { AccountMark(account: a) }
-                            if item.state == "uncertain" {
-                                Text("Delivery unconfirmed. Check Sent before trying again.").foregroundStyle(.orange)
-                                if let item = model.delivery[item.accountId]?.uncertain.first(where: { $0.draftId == item.draftId }) {
-                                    if item.replied { Text("A recipient has already replied.").font(.callout) }
-                                    Button("Return to Drafts…") { uncertain = item }.buttonStyle(.borderless)
-                                }
-                            } else if item.state == "sending" {
-                                Text("Submitting to provider")
-                            } else {
-                                Text(item.state == "failed" ? "Couldn’t send" : item.date.formatted()).foregroundStyle(.secondary)
-                                Button(item.state == "failed" ? "Edit draft" : "Cancel send") {
-                                    Task {
-                                        do { try await model.restore(item) }
-                                        catch { model.show(error) }
-                                    }
-                                }.buttonStyle(.borderless)
-                            }
-                        }.padding(.vertical, 7)
+                    ForEach(model.visibleOutbox) { item in
+                        queueRow(item)
+                            .listRowInsets(EdgeInsets(top: 14, leading: 19, bottom: 14, trailing: 16))
+                            .listRowBackground(MailColor.paper)
                     }
                 }
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .background(MailColor.paper)
+                if model.visibleOutbox.contains(where: { $0.state == "queued" }) {
+                    Text("Spoke sends from this device when it’s awake and online.")
+                        .font(.callout).foregroundStyle(MailColor.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 19).padding(.vertical, 12)
+                }
             }
-        }.task { try? await model.loadSideLists() }
+        }.task { await refreshQueue() }
             .mailPrompt("Move this message to Drafts?", isPresented: Binding(get: { uncertain != nil },
                 set: { if !$0 { uncertain = nil } }), titleVisibility: .visible, presenting: uncertain) { item in
                 MailPromptAction("Move to Drafts") {
@@ -179,6 +195,77 @@ struct MailSheet: View {
             } message: { _ in
                 Text("It may already have been delivered. This won’t recall it. Sending again could deliver a second copy.")
             }
+    }
+
+    private func queueRow(_ item: MailQueue) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 10) {
+                if let account = model.accounts.first(where: { $0.id == item.accountId }) {
+                    AccountMark(account: account).font(.callout).foregroundStyle(MailColor.read)
+                }
+                Spacer(minLength: 0)
+                if item.state == "queued", item.doneAfterSend == true {
+                    Text("Done after sending").font(.callout).foregroundStyle(MailColor.secondary)
+                } else if item.state == "sending" {
+                    Text("Sending…").foregroundStyle(MailColor.secondary)
+                } else if item.state == "failed" {
+                    Text("Couldn’t send").foregroundStyle(MailColor.accent)
+                }
+            }
+            Text(item.subject.isEmpty ? "(No subject)" : item.subject)
+                .font(.headline).foregroundStyle(MailColor.ink).lineLimit(3)
+            if item.state == "uncertain" {
+                Text("Delivery unconfirmed. Check Sent before trying again.").foregroundStyle(MailColor.accent)
+                if let issue = model.delivery[item.accountId]?.uncertain.first(where: { $0.draftId == item.draftId }) {
+                    if issue.replied { Text("A recipient has already replied.").font(.callout) }
+                    Button("Return to Drafts…") { uncertain = issue }.buttonStyle(.borderless)
+                }
+            } else if item.state != "sending" {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 12) {
+                        sendTime(item).fixedSize()
+                        Spacer(minLength: 0)
+                        cancelSend(item).fixedSize()
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        sendTime(item)
+                        cancelSend(item)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func sendTime(_ item: MailQueue) -> some View {
+        if item.state != "failed" {
+            Label(item.date <= .now ? "Waiting to send · Due \(item.date.composerText)" : "Sends \(item.date.composerText)", systemImage: "clock")
+                .font(.callout).foregroundStyle(MailColor.read)
+        }
+    }
+
+    private func cancelSend(_ item: MailQueue) -> some View {
+        Button {
+            guard cancelling == nil else { return }
+            cancelling = item.ticket
+            Task {
+                defer { cancelling = nil }
+                do { try await model.restore(item) }
+                catch { model.show(error) }
+            }
+        } label: {
+            Text(item.state == "failed" ? "Edit draft" : "Cancel and edit")
+                .fontWeight(.medium).padding(.horizontal, 7).padding(.vertical, 5)
+                .foregroundStyle(MailColor.accent).contentShape(Rectangle()).touchTarget()
+        }
+        #if os(macOS)
+        .buttonStyle(QuietButton())
+        #else
+        .buttonStyle(.borderless)
+        #endif
+        .disabled(cancelling != nil)
+        .help("Return to Drafts and open for editing")
+        .accessibilityHint("Returns the message to Drafts and opens it for editing")
     }
 
     private var snooze: some View {

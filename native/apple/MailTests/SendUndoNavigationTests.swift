@@ -259,6 +259,104 @@ final class SendUndoNavigationTests: XCTestCase {
         }
     }
 
+    func testOutboxCanEditOneScheduleWithoutAnUndoReceipt() async throws {
+        let (mail, engine) = try await inbox()
+        let due = Date.now.addingTimeInterval(3600).unixSeconds
+        let later = try await send("Proofs", from: mail, at: due + 3600)
+        let sooner = try await send("Proofs", from: mail, at: due)
+        try await settle(mail)
+        // A new workspace has no undo history. Outbox must use the durable ticket.
+        let next = Workspace()
+        next.engine = engine
+        next.accounts = mail.accounts
+        next.connected = true
+        next.loading = false
+        XCTAssertFalse(next.canUndo)
+        MailCommand.outbox.run(in: next)
+        XCTAssertEqual(next.sheet, .outbox)
+        try await next.loadSideLists()
+        XCTAssertEqual(next.outbox.map(\.ticket), [sooner.item.ticket, later.item.ticket])
+        try await next.restore(try XCTUnwrap(next.outbox.last))
+        next.sheetDismissed()
+        let editor = try XCTUnwrap(next.editor)
+        XCTAssertEqual(editor.id, later.item.draftId)
+        XCTAssertEqual(editor.draft.sendAt, due + 3600)
+        XCTAssertEqual(editor.account.id, later.item.accountId)
+        let remaining: [MailQueue] = try await engine.call(.init(op: "outbox"))
+        XCTAssertEqual(remaining.map(\.ticket), [sooner.item.ticket])
+    }
+
+    func testReaderOnlyOpensPendingRepliesForItsOwnAccountAndThread() async throws {
+        let (mail, _) = try await inbox()
+        let key = try XCTUnwrap(mail.selection)
+        let other = try XCTUnwrap(mail.accounts.first { $0.id != key.accountId })
+        func row(_ ticket: String, _ account: String, _ thread: String?, state: String = "queued") -> MailQueue {
+            MailQueue(draftId: ticket, accountId: account, subject: "Proofs", state: state, ticket: ticket,
+                      due: 1234, threadId: thread, doneAfterSend: true)
+        }
+        let first = row("one", key.accountId, key.threadId)
+        let last = row("two", key.accountId, key.threadId)
+        let old = try JSONDecoder().decode(MailQueue.self, from: Data(
+            #"{"draftId":"old","accountId":"work","subject":"Proofs","state":"queued","ticket":"old","due":1234}"#.utf8))
+        XCTAssertNil(old.threadId)
+        XCTAssertNil(old.doneAfterSend)
+        mail.outbox = [old, row("other", other.id, key.threadId), row("unrelated", key.accountId, "other")]
+        mail.showReplyOutbox(key)
+        XCTAssertNil(mail.sheet)
+        mail.outbox.append(row("failed", key.accountId, key.threadId, state: "failed"))
+        mail.showReplyOutbox(key)
+        XCTAssertNil(mail.sheet)
+        mail.outbox.append(contentsOf: [first, last])
+        mail.showReplyOutbox(.init(accountId: other.id, threadId: key.threadId))
+        XCTAssertNil(mail.sheet)
+        mail.showReplyOutbox(key)
+        XCTAssertEqual(mail.sheet, .outbox)
+        XCTAssertEqual(mail.visibleOutbox.map(\.ticket), ["failed", "one", "two"])
+        mail.sheet = nil
+        XCTAssertNil(mail.outboxThread)
+        XCTAssertNil(mail.replyListAccount)
+        XCTAssertEqual(mail.visibleOutbox, mail.outbox)
+    }
+
+    func testSwitchingSendReceiptsPreservesDeadlinesAndMovesKeyboardUndo() async throws {
+        let (mail, engine) = try await inbox()
+        let first = try await send("Scheduled", from: mail, at: Date.now.addingTimeInterval(3600).unixSeconds)
+        let deadline = try XCTUnwrap(mail.notice?.sendDeadline)
+        XCTAssertFalse(mail.hasOtherSend(for: first.receipt))
+        let last = try await send("Now", from: mail)
+        try await settle(mail)
+        XCTAssertTrue(mail.hasOtherSend(for: last.receipt))
+        mail.showOtherSend(for: last.receipt)
+        XCTAssertEqual(mail.notice?.receipt, first.receipt)
+        XCTAssertEqual(mail.notice?.sendDeadline, deadline)
+        XCTAssertEqual(mail.notice?.scheduled, true)
+        XCTAssertTrue(mail.undoShortcutTargets(first.receipt))
+        XCTAssertFalse(mail.undoShortcutTargets(last.receipt))
+        mail.showOtherSend(for: last.receipt) // Stale click.
+        XCTAssertEqual(mail.notice?.receipt, first.receipt)
+        mail.showOtherSend(for: first.receipt)
+        XCTAssertEqual(mail.notice?.receipt, last.receipt)
+        mail.showOtherSend(for: last.receipt)
+        mail.undoLast()
+        try await ready { mail.editor?.id == first.item.draftId }
+        let pending: [MailQueue] = try await engine.call(.init(op: "outbox"))
+        XCTAssertEqual(pending.map(\.ticket), [last.item.ticket])
+    }
+
+    func testScheduledLinkReturnsOnlyWithItsOwnSend() async throws {
+        let (mail, _) = try await inbox()
+        let scheduled = try await send("Next week", from: mail, at: Date.now.addingTimeInterval(3600).unixSeconds)
+        XCTAssertEqual(mail.notice?.scheduled, true)
+        let immediate = try await send("Now", from: mail)
+        XCTAssertEqual(mail.notice?.scheduled, false)
+        try await settle(mail)
+        mail.undoLast(immediate.receipt)
+        try await ready { mail.editor?.id == immediate.item.draftId }
+        mail.editor = nil
+        try await ready { mail.notice?.receipt == scheduled.receipt }
+        XCTAssertEqual(mail.notice?.scheduled, true)
+    }
+
     func testUndoingTheNewerSendOffersTheEarlierOneAfterItsComposerCloses() async throws {
         let (mail, _) = try await inbox()
         let first = try await send("First", from: mail)

@@ -68,8 +68,26 @@ struct RootView: View {
         .overlay(alignment: .bottom) {
             if let notice = model.notice, model.editor == nil {
                 HStack(spacing: 14) {
+                    if notice.sendDeadline != nil, let receipt = notice.receipt, model.hasOtherSend(for: receipt) {
+                        Button { model.showOtherSend(for: receipt) } label: {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.body.weight(.medium)).touchTarget()
+                        }
+                        .buttonStyle(.plain).accessibilityLabel("Show another send").help("Show another send")
+                    }
                     Text(notice.message)
                         .fixedSize(horizontal: false, vertical: true)
+                    if notice.scheduled {
+                        Button {
+                            guard model.sheet == nil, model.notice?.id == notice.id else { return }
+                            model.sheet = .outbox
+                        } label: {
+                            Text("Outbox").underline().fixedSize().touchTarget()
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("send.outbox")
+                        .help("View scheduled mail")
+                    }
                     if let receipt = notice.receipt {
                         Button { model.undoLast(receipt) } label: {
                             HStack(spacing: 6) {
@@ -85,10 +103,12 @@ struct RootView: View {
                             }.fixedSize().touchTarget()
                         }.buttonStyle(.plain)
                     }
-                    Button { model.notice = nil } label: {
-                        Image(systemName: "xmark").font(.caption.weight(.semibold))
-                            .foregroundStyle(MailColor.paper.opacity(0.82)).touchTarget()
-                    }.buttonStyle(.plain).accessibilityLabel("Dismiss").help("Dismiss")
+                    if notice.sendDeadline == nil {
+                        Button { model.notice = nil } label: {
+                            Image(systemName: "xmark").font(.caption.weight(.semibold))
+                                .foregroundStyle(MailColor.paper.opacity(0.82)).touchTarget()
+                        }.buttonStyle(.plain).accessibilityLabel("Dismiss").help("Dismiss")
+                    }
                 }
                 .foregroundStyle(MailColor.paper)
                 .font(.body).padding(.horizontal, 14).padding(.vertical, 6)

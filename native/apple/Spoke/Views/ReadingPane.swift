@@ -218,6 +218,7 @@ struct ReadingPane: View {
                             .accessibilityLabel("Mailbox " + account.email)
                     }
                     #endif
+                    if !delivered.isEmpty { PendingReply(key: row.id) }
                     ReaderFollowUps(row: row)
                     if row.hasDraft == true {
                         Button { model.openThreadDraft(row.id) } label: {
@@ -452,6 +453,35 @@ struct ReadingPane: View {
     }
 }
 
+
+private struct PendingReply: View {
+    @Environment(Workspace.self) private var model
+    let key: MailKey
+
+    var body: some View {
+        let replies = model.outbox.filter { $0.state == "queued" && $0.belongs(to: key) }
+        if let first = replies.first, model.editor == nil {
+            let title = replies.count == 1
+                ? "Reply in Outbox · \(first.date.composerText)" + (first.doneAfterSend == true ? " · Done after sending" : "")
+                : "\(replies.count) replies in Outbox"
+            Button { model.showReplyOutbox(key) } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: "clock")
+                    Text(title).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                    Image(systemName: "chevron.right").font(.caption.weight(.medium))
+                }
+                .font(.callout.weight(.medium)).foregroundStyle(MailColor.accent)
+                .padding(.vertical, 6).contentShape(Rectangle()).touchTarget()
+            }
+            #if os(macOS)
+            .buttonStyle(QuietButton()).padding(.top, 6)
+            #else
+            .buttonStyle(.plain)
+            #endif
+            .accessibilityIdentifier("reader.pendingReplies").help("View pending replies")
+        }
+    }
+}
 
 private struct MessageTime: View {
     let date: Date

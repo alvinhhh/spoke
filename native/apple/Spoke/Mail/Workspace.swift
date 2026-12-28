@@ -6,6 +6,7 @@ struct Notice: Identifiable {
     var message: String
     var receipt: String?
     var sendDeadline: ContinuousClock.Instant?
+    var scheduled = false
 }
 
 @MainActor @Observable
@@ -282,6 +283,11 @@ final class Workspace {
     var failure: String?
     // Visiting Drafts or Outbox from a reply should preserve the unified inbox.
     private(set) var replyListAccount: String?
+    private(set) var outboxThread: MailKey?
+    var visibleOutbox: [MailQueue] {
+        guard let outboxThread else { return outbox }
+        return outbox.filter { $0.belongs(to: outboxThread) }
+    }
     private var listAccount: String? { replyListAccount ?? accountId }
     @ObservationIgnored private var sheetGeneration: UInt64 = 0
     var relatedThread: ContactThread?
@@ -298,6 +304,7 @@ final class Workspace {
             guard oldValue == .drafts || oldValue == .outbox else { return }
             sideGeneration &+= 1
             if oldValue == .drafts { clearExcerpts() }
+            if oldValue == .outbox { outboxThread = nil }
             if replyListAccount != nil {
                 replyListAccount = nil
                 Task { try? await loadSideLists() }
@@ -1525,9 +1532,15 @@ final class Workspace {
     }
 
     private func nextUndo(_ id: String?) -> UndoEntry? {
-        undoEntries.last {
+        let last = undoEntries.last {
             $0.applies(to: accountId) && !undoing.contains($0.token) && (id == nil || $0.id == id)
         }
+        // Cycling send receipts must move the keyboard shortcut with the visible button.
+        if id == nil, last?.send != nil, let receipt = notice?.receipt, notice?.sendDeadline != nil,
+           let shown = undoEntries.last(where: {
+               $0.id == receipt && $0.send != nil && $0.applies(to: accountId) && !undoing.contains($0.token)
+           }) { return shown }
+        return last
     }
 
     // Bound attachment memory to the latest unused discard and two requested
@@ -1854,8 +1867,8 @@ final class Workspace {
 
     func announce(_ text: String, receipt: String? = nil, for time: Duration = .seconds(6)) {
         noticeTask?.cancel()
-        let deadline = receipt.flatMap { id in undoEntries.last(where: { $0.id == id })?.send?.deadline }
-        notice = Notice(message: text, receipt: receipt, sendDeadline: deadline)
+        let send = receipt.flatMap { id in undoEntries.last(where: { $0.id == id })?.send }
+        notice = Notice(message: text, receipt: receipt, sendDeadline: send?.deadline, scheduled: send?.scheduled == true)
         #if os(iOS)
         if UIAccessibility.isVoiceOverRunning {
             UIAccessibility.post(notification: .announcement, argument: receipt == nil ? text : text + ". Undo available.")
@@ -2328,6 +2341,16 @@ extension Workspace {
         drafts.removeAll { $0.accountId != account.id }
         moreDrafts = false
         outbox.removeAll { $0.accountId != account.id }
+    }
+
+    func showReplyOutbox(_ key: MailKey) {
+        guard sheet == nil, editor == nil, pendingEditor == nil, selection == key,
+              accountId == nil || accountId == key.accountId, !removingAccount, !changingAddress,
+              let account = accounts.first(where: { $0.id == key.accountId }),
+              outbox.contains(where: { $0.state == "queued" && $0.belongs(to: key) }) else { return }
+        scopeReplyList(to: account)
+        outboxThread = key
+        sheet = .outbox
     }
 
     func canOpenThreadDraft(_ key: MailKey) -> Bool {
@@ -2824,7 +2847,27 @@ extension Workspace {
         let isForward: Bool
         let label: String
         let deadline: ContinuousClock.Instant
+        let scheduled: Bool
         var dismissed = false
+    }
+
+    private func otherSend(for receipt: String) -> UndoEntry? {
+        guard notice?.receipt == receipt, notice?.sendDeadline != nil else { return nil }
+        let now = ContinuousClock.now
+        let live = undoEntries.filter { entry in
+            guard let send = entry.send, !send.dismissed, send.deadline > now else { return false }
+            return entry.applies(to: accountId) && !undoing.contains(entry.token)
+        }
+        guard live.count > 1, let index = live.firstIndex(where: { $0.id == receipt }) else { return nil }
+        return live[index == 0 ? live.count - 1 : index - 1]
+    }
+
+    func hasOtherSend(for receipt: String) -> Bool { otherSend(for: receipt) != nil }
+
+    func showOtherSend(for receipt: String) {
+        guard sheet == nil, editor == nil, pendingEditor == nil,
+              let entry = otherSend(for: receipt), let send = entry.send else { return }
+        announce(send.label, receipt: entry.id, for: ContinuousClock.now.duration(to: send.deadline))
     }
 
     /// Hides the notice without treating it as the user's choice to dismiss a send.
@@ -2904,7 +2947,8 @@ extension Workspace {
         let label = overlap ? "\(title) #\(sendNumber)" : title
         let send = QueuedSend(account: session.account, ticket: item.ticket, draftId: item.draftId,
                               sender: session.sender, thread: session.replyThread, revision: session.draft.revision,
-                              isForward: session.isForward, label: label, deadline: .now.advanced(by: time))
+                              isForward: session.isForward, label: label, deadline: .now.advanced(by: time),
+                              scheduled: scheduled)
         let receipt = "send-" + UUID().uuidString
         let entry = UndoEntry(id: receipt, accounts: [item.accountId], anchor: nil, send: send)
         undoEntries.append(entry)

@@ -2019,18 +2019,18 @@ final class InboxWindowTests: XCTestCase {
         window.orderForLayout()
         defer { window.close() }
         try await Task.sleep(for: .milliseconds(150))
-        try window.clickSettings(65, 180) // Delivery
+        try window.clickContent(65, 180) // Delivery
         try await Task.sleep(for: .milliseconds(280))
-        try window.clickSettings(650, 130) // Request read receipts
+        try window.clickContent(650, 130) // Request read receipts
         try await Task.sleep(for: .milliseconds(100))
-        try window.clickSettings(65, 73) // The page cannot change mid-edit.
-        try window.clickSettings(579, 493) // Cancel
+        try window.clickContent(65, 73) // The page cannot change mid-edit.
+        try window.clickContent(579, 493) // Cancel
         try await Task.sleep(for: .milliseconds(100))
         let cancelled = try await DeliveryTracking.status(engine, account: work)
         XCTAssertEqual(cancelled, before)
-        try window.clickSettings(650, 130)
+        try window.clickContent(650, 130)
         try await Task.sleep(for: .milliseconds(100))
-        try window.clickSettings(645, 493) // Save
+        try window.clickContent(645, 493) // Save
         var after = before
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         while !after.receipt && ContinuousClock.now < deadline {
@@ -2844,7 +2844,11 @@ final class InboxWindowTests: XCTestCase {
         try await exerciseReplyShortcut(andDone: true, scheduled: true)
     }
 
-    private func exerciseReplyShortcut(andDone: Bool, scheduled: Bool = false) async throws {
+    func testScheduledNoticeOpensOutboxAndCancelRestoresTheReply() async throws {
+        try await exerciseReplyShortcut(andDone: true, scheduled: true, viaOutbox: true)
+    }
+
+    private func exerciseReplyShortcut(andDone: Bool, scheduled: Bool = false, viaOutbox: Bool = false) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let mail = try await sample(directory)
@@ -2914,11 +2918,32 @@ final class InboxWindowTests: XCTestCase {
             XCTAssertEqual(notice.message, "Scheduled · Done after sending")
             let outbox: [MailQueue] = try await engine.call(.init(op: "outbox"))
             XCTAssertEqual(outbox.map(\.due), [try XCTUnwrap(snapshot.sendAt)])
+            XCTAssertTrue(notice.scheduled)
+            let key = try XCTUnwrap(mail.selection)
+            XCTAssertTrue(try XCTUnwrap(outbox.first).belongs(to: key))
+            try await ready(waitingFor: "Scheduled reply in the reader") {
+                mail.outbox.first?.doneAfterSend == true && mail.outbox.first?.belongs(to: key) == true
+            }
+            try await record(window, "scheduled-undo")
         } else {
+            XCTAssertFalse(notice.scheduled)
             XCTAssertEqual(notice.message, andDone ? "Sending, then Done" : "Sending…")
             if andDone { try await record(window, "send-undo") }
         }
-        mail.undoLast(try XCTUnwrap(mail.notice?.receipt))
+        if viaOutbox {
+            // The Outbox link sits just to the right of the notice's center.
+            try window.clickContent(root.bounds.midX + 67, root.bounds.height - 37)
+            try await ready(waitingFor: "Outbox from the scheduled notice") {
+                mail.sheet == .outbox && window.sheets.first != nil && mail.outbox.count == 1
+            }
+            let sheet = try XCTUnwrap(window.sheets.first)
+            try await record(sheet, "scheduled-outbox")
+            let content = try XCTUnwrap(sheet.contentView)
+            XCTAssertLessThan(content.bounds.height, 320)
+            try sheet.clickContent(content.bounds.width - 76, 120) // Cancel and edit
+        } else {
+            mail.undoLast(try XCTUnwrap(mail.notice?.receipt))
+        }
         try await ready { mail.editor != nil && self.message(in: root) != nil }
         let restored = try XCTUnwrap(mail.editor)
         XCTAssertTrue(restored.draft.matchesWrite(snapshot))
@@ -3492,7 +3517,7 @@ final class InboxWindowTests: XCTestCase {
             try await capture(MailSheet(screen: screen).environment(mail).tint(ComposerStyle.accent)
                 .background(ComposerStyle.surface), window, screen == .options ? "settings" : "accounts", 700, 520)
             if screen == .options {
-                try window.clickSettings(65, 180)
+                try window.clickContent(65, 180)
                 try await record(window, "settings-delivery")
                 XCTAssertNil(window.attachedSheet)
             }
@@ -3579,7 +3604,7 @@ final class InboxWindowTests: XCTestCase {
 }
 
 private extension NSWindow {
-    func clickSettings(_ x: CGFloat, _ y: CGFloat) throws {
+    func clickContent(_ x: CGFloat, _ y: CGFloat) throws {
         let content = try XCTUnwrap(contentView)
         content.layoutSubtreeIfNeeded()
         let point = content.convert(NSPoint(x: x, y: content.isFlipped ? y : content.bounds.height - y), to: nil)

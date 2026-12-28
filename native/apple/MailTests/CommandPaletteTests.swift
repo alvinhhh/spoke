@@ -6,6 +6,13 @@ import XCTest
 
 @MainActor
 final class CommandPaletteTests: XCTestCase {
+    func testScheduledMailFindsTheOutbox() {
+        let (model, _) = inbox()
+        for query in ["Scheduled", "scheduled mail", "Go to scheduled", "Send later", "Outbox"] {
+            XCTAssertTrue(MailCommand.outbox.matches(query.split(separator: " "), in: model), query)
+        }
+    }
+
     private func inbox() -> (Workspace, KeyMonitor.Events) {
         let mail = Workspace()
         mail.connected = true

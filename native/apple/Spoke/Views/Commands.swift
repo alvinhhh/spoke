@@ -99,7 +99,8 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .settings: aliases = "Preferences"
         case .star: aliases = spec.0
         case .reminders: aliases = "Reminders follow ups"
-        case .all, .drafts, .outbox: aliases = "Go to"
+        case .all, .drafts: aliases = "Go to"
+        case .outbox: aliases = "Go to Scheduled mail Send later"
         #if os(macOS)
         case .readingPane: aliases = "Split view preview side by side layout"
         case .mailboxSidebar: aliases = "Left navigation folders mailboxes"

@@ -270,7 +270,12 @@ struct MailChange: Decodable, Sendable {
 struct MailQueue: Decodable, Equatable, Identifiable, Sendable {
     let draftId, accountId, subject, state, ticket: String
     let due: Int64
+    var threadId: String?
+    var doneAfterSend: Bool?
     var id: String { ticket }
+    func belongs(to key: MailKey) -> Bool {
+        !key.threadId.isEmpty && accountId == key.accountId && threadId == key.threadId
+    }
     var cancellation: MailRequest {
         .init(op: "cancelSend", accountId: accountId, draftId: draftId, ticket: ticket)
     }

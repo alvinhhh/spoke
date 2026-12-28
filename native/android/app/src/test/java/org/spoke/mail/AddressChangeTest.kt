@@ -65,7 +65,7 @@ class AddressChangeTest {
         }
         offer(change)
         var reopened: Notice? = null
-        val vm = Mailbox(host, host.engine, host.scope, Settings(sample = false), listOf(account)) { _, notice -> reopened = notice }
+        val vm = Mailbox(host, host.engine, host.scope, Settings(sample = false), listOf(account)) { reopened = it }
         vm.show(Place.Settings)
         runCurrent()
         val latest = change.copy(challenge = "replacement")
@@ -89,7 +89,7 @@ class AddressChangeTest {
         host.fake.answers["status"] = Json.encodeToJsonElement(Status(0, false, addressChange = change))
         host.fake.answers["confirmAddress"] = Json.encodeToJsonElement(connected.copy(email = change.newAddress))
         var reopened: Notice? = null
-        val vm = Mailbox(host, host.engine, host.scope, Settings(sample = false), listOf(connected)) { _, notice -> reopened = notice }
+        val vm = Mailbox(host, host.engine, host.scope, Settings(sample = false), listOf(connected)) { reopened = it }
         vm.show(Place.Settings)
         runCurrent()
         vm.sync.reread(connected.id)
@@ -115,7 +115,7 @@ class AddressChangeTest {
         host.fake.answers["status"] = Json.encodeToJsonElement(Status(0, false, addressChange = change))
         host.fake.failures["confirmAddress"] = "syncBusy"
         var reopened = false
-        val vm = Mailbox(host, host.engine, host.scope, Settings(sample = false), listOf(account)) { _, _ -> reopened = true }
+        val vm = Mailbox(host, host.engine, host.scope, Settings(sample = false), listOf(account)) { reopened = true }
         vm.show(Place.Settings)
         runCurrent()
         vm.sync.reread(account.id)

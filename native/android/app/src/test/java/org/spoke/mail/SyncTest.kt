@@ -141,6 +141,16 @@ class SyncTest {
         assertEquals(1, host.fake.operations("backgroundSync").size)
     }
 
+    @Test fun mixedStoreStopsBeforeTickOrProviderAccess() = runTest {
+        val host = testHost()
+        host.fake.install()
+        host.fake.accounts += account
+        assertEquals("wrongAccount", runCatching { host.catchUp(false) }.exceptionOrNull()?.code)
+        assertTrue(host.fake.operations("tick").isEmpty())
+        assertTrue(host.fake.operations("sync").isEmpty())
+        assertTrue(host.fake.operations("backgroundSync").isEmpty())
+    }
+
     @Test fun sampleMailNeverSyncs() = runTest {
         val host = testHost()
         host.fake.install()

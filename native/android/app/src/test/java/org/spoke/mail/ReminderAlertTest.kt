@@ -298,30 +298,19 @@ class ReminderAlertTest {
         assertEquals(JsonPrimitive("f".repeat(32)), acknowledged.last()["revision"])
     }
 
-    @Test fun closingSampleWithdrawsOnlySampleTagsAndRejectsLateWorkers() = runTest {
-        var selected = true
-        val gate = SampleAlerts(center) { selected }
-        val alerts = client(sample = true, port = gate)
+    @Test fun upgradeWithdrawsOnlyLegacySampleTagsAndIgnoresOldJobs() = runTest {
         val untouched = setOf(live, "other.$id", "spoke.follow-up.sample.mail")
-        center.visible += untouched
-        alerts.reconcile()
-        assertEquals(untouched + sample, center.visible)
-        selected = false
-        gate.clearIfClosed()
-        rows = listOf(due.copy(id = "e".repeat(32)))
-        alerts.reconcile()
+        center.visible += untouched + sample
+        center.withdrawLegacySamples()
         assertEquals(untouched, center.visible)
-        assertEquals(1, acknowledged.size)
 
         val host = object : TestHost(backgroundScope, StandardTestDispatcher(testScheduler), { 0 }) {
-            override suspend fun engine(sample: Boolean): Engine = error("Closed store must stay closed")
+            override suspend fun engine(sample: Boolean): Engine = error("Old jobs must not open either store")
         }
-        host.settings = Settings(sample = false)
-        assertFalse(host.catchUp(true))
-        selected = true
-        alerts.reconcile()
-        gate.clearIfClosed()
-        assertTrue(center.visible.contains("spoke.follow-up.sample." + "e".repeat(32)))
+        for (selected in listOf(true, false)) {
+            host.settings = Settings(sample = selected)
+            assertFalse(host.catchUp(true))
+        }
     }
 
     @Test fun onlineForegroundWaitsForAllPagesAndDoesNotAlertAfterAReply() = runTest {
@@ -597,7 +586,7 @@ class ReminderAlertTest {
         assertTrue(scheduled.isEmpty())
     }
 
-    @Test fun backgroundWorkUsesOnlyTheRequestedStoreEvenWhenSyncFails() = runTest {
+    @Test fun onlyLiveWorkReconcilesAlertsEvenWhenSyncFails() = runTest {
         val io = StandardTestDispatcher(testScheduler)
         for (sampleStore in listOf(true, false)) {
             val opened = mutableListOf<Boolean>()
@@ -617,12 +606,18 @@ class ReminderAlertTest {
             host.fake.sync = { throw MailError("offline") }
             host.fake.answers["reminderAlerts"] = Json.encodeToJsonElement(AlertList(listOf(due)))
             assertEquals(!sampleStore, host.catchUp(sampleStore))
-            assertEquals(listOf(sampleStore), opened)
-            assertEquals(if (sampleStore) 0 else 1, host.fake.operations("backgroundSync").size)
+            if (sampleStore) {
+                assertTrue(opened.isEmpty())
+                assertTrue(host.fake.calls.isEmpty())
+                assertTrue(center.posted.isEmpty())
+                continue
+            }
+            assertEquals(listOf(false), opened)
+            assertEquals(1, host.fake.operations("backgroundSync").size)
             assertEquals(listOf("list", "acknowledge"),
                 host.fake.operations("reminderAlerts").map { it.getValue("action").jsonPrimitive.content })
         }
-        assertEquals(listOf(sample, live), center.posted)
-        assertEquals(setOf(sample, live), center.visible)
+        assertEquals(listOf(live), center.posted)
+        assertEquals(setOf(live), center.visible)
     }
 }

@@ -208,9 +208,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     }
     val enabled = !editor.busy
     val mailbox = vm.listAccountName(editor.account.id).takeIf { vm.accounts.size > 1 && it.isNotBlank() && '@' !in it }
-    val status = listOfNotNull(if (vm.sample) SAMPLE else null,
-        if (editor.saved && editor.from.isNotEmpty() && vm.trouble(draft.accountId, draft.id) == null) "Draft saved" else null)
-        .joinToString(" · ")
+    val status = if (editor.saved && editor.from.isNotEmpty() && vm.trouble(draft.accountId, draft.id) == null) "Draft saved" else ""
     // Two lines of the largest text don't fit in the bar.
     val statusInBar = LocalDensity.current.fontScale <= 1.5f
     // Give the address the full line when it would compete with both To and Cc/Bcc.
@@ -224,7 +222,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         return
     }
     val suggestion = if (draft.threadId == null) "Suggest text" else "Suggest reply"
-    val delivery = if (vm.sample) "Simulate send" else if (draft.sendAt != null) "Schedule" else "Send"
+    val delivery = if (draft.sendAt != null) "Schedule" else "Send"
     val attachBelow = editor.assist == Assist.Closed && editor.pairedWriter == null &&
         editor.writer == null && editor.deviceWriter == null && measureAttachmentSpace(width, suggestion, delivery)
     @Composable fun Attach() {
@@ -347,9 +345,6 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         if (vm.editor === editor && editor.draft === draft && editor.importing == 0 && !editor.recoveryPending) vm.closeEditor(save = false)
     }
 }
-
-/** The name Settings uses for it. The send button says that sending is simulated. */
-private const val SAMPLE = "Sample mail"
 
 /** Where From, To and Subject put their values. Large text needs the width, so there each value follows its own label. */
 @Composable private fun valueColumn(): Dp? = with(LocalDensity.current) {
@@ -809,7 +804,7 @@ internal fun attachmentFits(available: Dp, suggestion: Dp, delivery: Dp): Boolea
     val focus = LocalFocusManager.current
     val account = editor.account
     fun suggest() = settle { focus.clearFocus(); editor.suggest() }
-    // Large text puts the button on a line of its own, where its edge meets the text edge.
+    // Keep Send aligned to the text edge even when the actions wrap.
     val edge = Modifier.padding(horizontal = Edge - 12.dp)
     ActionBar(Arrangement.SpaceBetween) {
         when (editor.assist) {

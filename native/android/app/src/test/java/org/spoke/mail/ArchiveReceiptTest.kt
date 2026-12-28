@@ -49,7 +49,7 @@ class ArchiveReceiptTest {
         host.prepare()
         val main = HeldMain()
         val scope = CoroutineScope(backgroundScope.coroutineContext + main)
-        val vm = Mailbox(host, host.engine, scope, Settings(sample = true, preview = preview), host.fake.accounts.toList()) { _, _ -> }
+        val vm = Mailbox(host, host.engine, scope, Settings(sample = true, preview = preview), host.fake.accounts.toList()) {}
         runCurrent()
         return Fixture(host, vm, main)
     }

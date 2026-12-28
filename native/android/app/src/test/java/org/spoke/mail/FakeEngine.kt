@@ -128,7 +128,6 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             answers.remove("status")
             json(updated)
         }
-        "sample" -> { if (accounts.isEmpty()) install(); json(accounts) }
         "list" -> list(request)
         "thread" -> json(readerThread(request.thread()).ifEmpty { throw MailError("unavailable") })
         "replySource" -> {

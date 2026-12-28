@@ -72,7 +72,7 @@ class ComposerSendAndDoneScreenTest {
         activity.onActivity {
             assertNull(ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!.editor!!.pendingSendReview)
         }
-        tap("Simulate send")
+        tap("Send")
         rule.onNodeWithText("Send & Done anyway").assertDoesNotExist()
         tap("Send anyway")
         assertEquals(1, fake.operations("queue").size)
@@ -89,7 +89,7 @@ class ComposerSendAndDoneScreenTest {
         }
         rule.waitForIdle()
         rule.onNodeWithText("Check before sending").assertDoesNotExist()
-        tap("Simulate send")
+        tap("Send")
         assertEquals(1, fake.operations("queue").size)
         assertTrue(fake.operations("queueAndDone").isEmpty())
     }

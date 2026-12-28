@@ -20,7 +20,7 @@ class MailboxTest {
     private val weekend = ThreadKey("personal", "weekend")
     private fun TestScope.open(host: TestHost, sample: Boolean = true): Mailbox {
         if (host.fake.accounts.isEmpty()) host.fake.install(sample)
-        return Mailbox(host, host.engine, host.scope, Settings(sample = sample), host.fake.accounts.toList()) { _, _ -> }.also { runCurrent() }
+        return Mailbox(host, host.engine, host.scope, Settings(sample = sample), host.fake.accounts.toList()) {}.also { runCurrent() }
     }
     private fun JsonObject.keys() = getValue("keys").jsonArray.map { Json.decodeFromJsonElement<ThreadKey>(it) }
     private fun Mailbox.keys() = page!!.rows.map { it.key }
@@ -968,7 +968,7 @@ class MailboxTest {
         vm.editor!!.edit { copy(body = "Yes, please." + body) }
         vm.send(); runCurrent()
         assertNull(vm.editor)
-        assertEquals("Sending (simulated)" to "Undo", vm.notice!!.text to vm.notice!!.action)
+        assertEquals("Sending" to "Undo", vm.notice!!.text to vm.notice!!.action)
         assertEquals(NOW + 10, host.scheduled.last())
         vm.notice!!.perform(); runCurrent()
         assertTrue(vm.editor!!.draft.body.startsWith("Yes, please."))
@@ -1785,7 +1785,7 @@ class MailboxTest {
         host.fake.drafts["d"] = Draft("d", "work", revision = 1)
         host.ledger.microsoft.secrets["work"] = "w"
         var reopened: Notice? = null
-        val vm = Mailbox(host, host.engine, host.scope, Settings(), host.fake.accounts.toList()) { _, notice -> reopened = notice }
+        val vm = Mailbox(host, host.engine, host.scope, Settings(), host.fake.accounts.toList()) { reopened = it }
         runCurrent()
         vm.remove(vm.account("work")!!); runCurrent()
         assertTrue(vm.removal!!.unsent)
@@ -1801,7 +1801,7 @@ class MailboxTest {
         host.ledger.microsoft.secrets["work"] = "w"; host.microsoft.kept += "w"
         host.microsoft.clearing = { throw MailError("offline") }
         var reopened: Notice? = null
-        val vm = Mailbox(host, host.engine, host.scope, Settings(), host.fake.accounts.toList()) { _, notice -> reopened = notice }
+        val vm = Mailbox(host, host.engine, host.scope, Settings(), host.fake.accounts.toList()) { reopened = it }
         runCurrent()
         vm.remove(vm.account("work")!!); runCurrent()
         assertEquals(MailError("credentials").description, reopened?.text)

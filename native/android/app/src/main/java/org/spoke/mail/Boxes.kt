@@ -17,8 +17,8 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
-import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.Email
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -35,7 +35,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
@@ -203,11 +202,6 @@ private fun LazyListScope.problem(vm: Mailbox) {
             LabelSettings(vm)
             Section("Inbox Zero")
             RecordSettings(vm) { counting = it }
-            if (vm.signingIn == null && !vm.changingAddress) {
-                Section("Sample mail")
-                if (vm.sample) Line("Close sample mail", detail = "Mail delivery is simulated.") { vm.leaveSample() }
-                else Line("Open sample mail", detail = "Kept apart from your accounts") { vm.openSample() }
-            }
             Section("About")
             HelpLinks(vm)
             Line("Open-source licenses") { licenses = true }
@@ -295,13 +289,8 @@ private val Account.access get() = when {
 
 // Adding a mailbox
 
-/** Google wants an app to say this right before its sign-in opens. */
-private const val ACCESS = "Spoke reads, organizes and sends mail for the account you choose, and keeps a copy on this device."
-private const val SERVERS = "iCloud, Yahoo and other IMAP or POP3 mail"
-private const val NO_SIGN_INS = "Gmail and Outlook sign-in are unavailable in this build."
-
-@Composable private fun Say(text: String, style: TextStyle = MaterialTheme.typography.bodyMedium) =
-    Text(text, Modifier.padding(horizontal = Edge, vertical = 8.dp), MaterialTheme.colorScheme.onSurfaceVariant, style = style)
+internal const val MAIL_ACCESS = "Spoke reads, organizes and sends mail for the account you choose, and keeps a copy on this device."
+private const val SERVERS = "IMAP or POP3"
 
 /** The providers whose own sign-in this build can open. */
 private fun Mailbox.signIns() = listOf(Provider.gmail, Provider.graph).filter { available(it) }
@@ -321,18 +310,18 @@ private fun Mailbox.signIns() = listOf(Provider.gmail, Provider.graph).filter { 
 /** Ways to add a mailbox beside the ones that are here already, in Settings and in the account switcher. */
 @Composable internal fun SignInOptions(vm: Mailbox, activity: Activity?) {
     val providers = vm.signIns()
-    Say(ACCESS)
+    Text(MAIL_ACCESS, Modifier.padding(horizontal = Edge, vertical = 8.dp),
+        color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
     val pending = vm.signingIn
     if (pending != null) SignInProgress(vm, pending) else {
         providers.forEach { Line("Add ${it.company} account", icon = Icons.Outlined.Add) { if (activity != null) vm.signIn(activity, it) } }
-        Line(if (providers.isEmpty()) "Connect to mail server" else "Add other account", detail = SERVERS, icon = Icons.Outlined.Add) {
+        Line(SERVERS, icon = Icons.Outlined.Add) {
             vm.connectServers()
         }
     }
-    if (providers.isEmpty()) Say(NO_SIGN_INS)
 }
 
-@Composable private fun HelpLinks(vm: Mailbox) {
+@Composable private fun HelpLinks(vm: Mailbox, centered: Boolean = false) {
     val browser = LocalUriHandler.current
     fun read(page: String) {
         try {
@@ -343,77 +332,98 @@ private fun Mailbox.signIns() = listOf(Provider.gmail, Provider.graph).filter { 
             vm.notice = Notice("This device blocks browser links.")
         }
     }
-    FlowRow(Modifier.padding(horizontal = Edge).then(Flush)) {
-        TextButton(onClick = { read("privacy") }) { Text("Privacy") }
-        TextButton(onClick = { read("support") }) { Text("Support") }
+    val colors = ButtonDefaults.textButtonColors(contentColor = if (centered) MaterialTheme.colorScheme.onSurfaceVariant
+        else MaterialTheme.colorScheme.primary)
+    FlowRow(if (centered) Modifier.fillMaxWidth() else Modifier.padding(horizontal = Edge).then(Flush),
+        horizontalArrangement = if (centered) Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally) else Arrangement.Start) {
+        TextButton(onClick = { read("privacy") }, colors = colors) { Text("Privacy") }
+        TextButton(onClick = { read("support") }, colors = colors) { Text("Support") }
     }
 }
 
 // First run
 
 @Composable private fun Wordmark() {
-    HStack(Modifier.padding(horizontal = Edge), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
-        Box(Modifier.size(40.dp).clip(MaterialTheme.shapes.medium)) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Box(Modifier.size(64.dp).clip(MaterialTheme.shapes.large)) {
             Image(painterResource(R.drawable.icon_background), contentDescription = null, modifier = Modifier.fillMaxSize())
             Image(painterResource(R.drawable.icon_foreground), contentDescription = null, modifier = Modifier.fillMaxSize().scale(1.45f))
         }
-        Text("Spoke", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+        Text("Spoke", Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineMedium)
     }
 }
 
-/** Whose screen this is, what to do on it, and what that lets Spoke do. */
-@Composable private fun Introduction(providers: Boolean) {
-    Wordmark()
-    Text(if (providers) "Choose your email provider" else "Add your email account",
-        Modifier.padding(horizontal = Edge).padding(top = 24.dp).semantics { heading() }, style = MaterialTheme.typography.headlineMedium)
-    Say(ACCESS, MaterialTheme.typography.bodyLarge)
+@Composable private fun ConnectionButton(text: String, modifier: Modifier = Modifier, enabled: Boolean = true,
+                                        icon: @Composable () -> Unit, onClick: () -> Unit) {
+    OutlinedButton(onClick, modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = enabled,
+        shape = MaterialTheme.shapes.medium, contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.onSurface)) {
+        icon()
+        // Balance the leading icon so both provider names stay centered as the type grows.
+        Text(text, Modifier.weight(1f).padding(horizontal = 10.dp), textAlign = TextAlign.Center,
+            style = MaterialTheme.typography.titleMedium)
+        Spacer(Modifier.width(20.dp))
+    }
 }
 
-/** The one filled kind of button on the first screen. */
-@Composable private fun WelcomeButton(text: String, onClick: () -> Unit) =
-    Button(onClick, Modifier.fillMaxWidth().heightIn(min = 56.dp), shape = MaterialTheme.shapes.medium) {
-        Text(text, style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
-    }
+@Composable internal fun ProviderButton(provider: Provider, enabled: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    ConnectionButton("Sign in with ${provider.company}", modifier, enabled, icon = {
+        val mark = if (provider == Provider.gmail) R.drawable.google_sign_in else R.drawable.microsoft_sign_in
+        Image(painterResource(mark), contentDescription = null, modifier = Modifier.size(20.dp))
+    }, onClick = onClick)
+}
 
-/** A provider's own sign-in comes first, then an address typed by hand, then mail that is not real. */
-@Composable private fun WelcomeChoices(vm: Mailbox, activity: Activity?) {
+@Composable private fun WelcomeChoices(vm: Mailbox) {
     val pending = vm.signingIn
-    if (pending != null) { SignInProgress(vm, pending); return }
+    if (pending != null) {
+        BackHandler(onBack = vm::cancelSignIn)
+        SignInProgress(vm, pending)
+        return
+    }
+    val activity = LocalActivity.current
     val providers = vm.signIns()
-    val opens = @Composable {
-        Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, Modifier.padding(start = 16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+    Column(Modifier.fillMaxWidth(), Arrangement.spacedBy(12.dp)) {
+        if (providers.isEmpty()) {
+            ConnectionButton(SERVERS, icon = { Icon(Icons.Outlined.Email, null, Modifier.size(20.dp)) }) { vm.connectServers() }
+        } else {
+            Text(MAIL_ACCESS, Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
+            // Give both buttons the height of the longer label when text wraps.
+            Column(Modifier.height(IntrinsicSize.Max), Arrangement.spacedBy(12.dp)) {
+                providers.forEach { provider ->
+                    ProviderButton(provider, enabled = activity != null, modifier = Modifier.weight(1f)) {
+                        vm.signIn(activity!!, provider)
+                    }
+                }
+            }
+            TextButton(onClick = { vm.connectServers() }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)) {
+                Icon(Icons.Outlined.Email, null, Modifier.size(18.dp))
+                Text(SERVERS, Modifier.padding(start = 10.dp), textAlign = TextAlign.Center)
+            }
+        }
     }
-    Column(Modifier.fillMaxWidth().padding(horizontal = Edge, vertical = 8.dp), Arrangement.spacedBy(12.dp)) {
-        providers.forEach { provider -> WelcomeButton("Add ${provider.company} account") { if (activity != null) vm.signIn(activity, provider) } }
-        if (providers.isEmpty()) WelcomeButton("Add account") { vm.connectServers() }
-    }
-    if (providers.isEmpty()) Say(SERVERS) else Line("Add other account", detail = SERVERS, trailing = opens) { vm.connectServers() }
-    Line("Open sample mail", detail = "Try two fictional inboxes without signing in. Nothing is sent.", trailing = opens, onClick = vm::openSample)
-    if (providers.isEmpty()) Say(NO_SIGN_INS)
 }
 
 @Composable internal fun Welcome(vm: Mailbox, messages: SnackbarHostState, modifier: Modifier = Modifier) {
-    val activity = LocalActivity.current
-    val providers = vm.signIns().isNotEmpty()
     Scaffold(modifier, snackbarHost = { SnackbarHost(messages) }) { padding ->
-        BoxWithConstraints(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.TopCenter) {
-            val height = maxHeight
-            val scroll = rememberScrollState()
-            // A phone on its side has room for the choices beside the introduction, not below it. Large text needs the full width.
-            if (maxWidth >= 560.dp && height < 480.dp && LocalDensity.current.fontScale < 1.3f) {
-                HStack(Modifier.fillMaxSize().verticalScroll(scroll).padding(vertical = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f)) { Introduction(providers); HelpLinks(vm) }
-                    Column(Modifier.weight(1f)) { WelcomeChoices(vm, activity) }
+        BoxWithConstraints(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
+            val page = Modifier.verticalScroll(rememberScrollState()).heightIn(min = maxHeight).padding(horizontal = Edge, vertical = 16.dp)
+            val spacing = Arrangement.spacedBy(24.dp, Alignment.CenterVertically)
+            // Keep all the choices together on a short phone. Larger type gets the full width.
+            if (maxWidth >= 560.dp && maxHeight < 480.dp && LocalDensity.current.fontScale < 1.3f) {
+                HStack(page.fillMaxWidth(), Arrangement.spacedBy(24.dp), Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f), spacing, Alignment.CenterHorizontally) {
+                        Wordmark()
+                        HelpLinks(vm, centered = true)
+                    }
+                    Box(Modifier.weight(1.25f)) { WelcomeChoices(vm) }
                 }
             } else {
-                // At least as tall as the window, so that the links rest at its bottom edge until the page has to scroll.
-                Column(Modifier.widthIn(max = 460.dp).fillMaxWidth().verticalScroll(scroll).heightIn(min = height)
-                    .padding(top = if (height >= 720.dp) 48.dp else 16.dp, bottom = 16.dp)) {
-                    Introduction(providers)
-                    Spacer(Modifier.height(8.dp))
-                    WelcomeChoices(vm, activity)
-                    Spacer(Modifier.weight(1f))
-                    HelpLinks(vm)
+                Column(Modifier.widthIn(max = 316.dp + Edge * 2).then(page), spacing, Alignment.CenterHorizontally) {
+                    Wordmark()
+                    WelcomeChoices(vm)
+                    HelpLinks(vm, centered = true)
                 }
             }
         }

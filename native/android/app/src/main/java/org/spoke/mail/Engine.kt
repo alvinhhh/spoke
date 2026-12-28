@@ -54,6 +54,7 @@ internal object Native : Bridge {
     }
     private external fun buildKind(): String?
     external override fun open(directory: String, key: String): Long
+    external fun openConnected(directory: String, key: String): Long
     external override fun call(handle: Long, requestId: Long, json: String): String
     external override fun cancel(handle: Long, requestId: Long)
     external override fun close(handle: Long)
@@ -67,7 +68,7 @@ internal class Engine internal constructor(
         suspend fun open(directory: File, key: String, endpointKeys: Shelf? = null, deviceRuntime: DeviceRuntime? = null) = withContext(Dispatchers.IO) {
             try {
                 directory.mkdirs()
-                val handle = Native.open(directory.absolutePath, key)
+                val handle = Native.openConnected(directory.absolutePath, key)
                 if (handle == 0L) throw MailError("storage")
                 Engine(Native, handle, endpointKeys = endpointKeys, deviceRuntime = deviceRuntime)
             } catch (_: LinkageError) { throw MailError("native") }
@@ -143,6 +144,11 @@ internal class Engine internal constructor(
     private fun JsonObjectBuilder.thread(key: ThreadKey) { account(key.accountId); put("threadId", key.threadId) }
     private fun JsonObjectBuilder.draft(id: String, draftId: String) { account(id); put("draftId", draftId) }
     suspend fun accounts() = request<List<Account>>("accounts")
+    suspend fun accountsForStore(sample: Boolean) = accounts().also { owners ->
+        if (owners.any { it.sample != sample }) throw MailError("wrongAccount")
+    }
+    /** Instrumentation seeds its own temporary store. */
+    @androidx.annotation.VisibleForTesting(otherwise = androidx.annotation.VisibleForTesting.NONE)
     suspend fun sample() = request<List<Account>>("sample", edits)
     suspend fun inboxCounts(accountId: String? = null) = request<InboxCounts>("inboxCounts") { account(accountId) }
     suspend fun list(accountId: String? = null, view: Folder = Folder.inbox, query: String = "",

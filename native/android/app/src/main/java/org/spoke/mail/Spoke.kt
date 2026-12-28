@@ -65,34 +65,34 @@ internal class Spoke : Application(), Host {
     }
     private val opening = Mutex()
     private val stores = mutableMapOf<Boolean, Engine>()
-    private val reminders = mutableMapOf<Boolean, ReminderAlerts>()
-    private val sampleAlerts by lazy { SampleAlerts(AndroidAlertCenter(this)) { prefs.getBoolean("sample", false) } }
+    private var reminders: ReminderAlerts? = null
 
     @Synchronized override fun alerts(sample: Boolean, engine: Engine): ReminderAlerts? {
-        if (!supportsAlerts) return null
-        return reminders.getOrPut(sample) {
-            val center = if (sample) sampleAlerts else AndroidAlertCenter(this)
-            val sync = if (sample) null else AlertSync({ onlineForAlerts() }, ::elapsed)
-            ReminderAlerts(engine, sample, center, scope, sync = sync) { enabled ->
-                // Sample mail already has a local worker. Connected mail waits for a network.
-                if (!sample) {
-                    val work = WorkManager.getInstance(this)
-                    if (enabled) work.enqueueUniquePeriodicWork(LOCAL_ALERTS, ExistingPeriodicWorkPolicy.KEEP,
-                        PeriodicWorkRequestBuilder<ReminderWorker>(30, TimeUnit.MINUTES).build())
-                    else work.cancelUniqueWork(LOCAL_ALERTS)
-                }
-            }
-        }
+        if (sample || !supportsAlerts) return null
+        return reminders ?: ReminderAlerts(engine, false, AndroidAlertCenter(this), scope,
+            sync = AlertSync({ onlineForAlerts() }, ::elapsed)) { enabled ->
+            val work = WorkManager.getInstance(this)
+            if (enabled) work.enqueueUniquePeriodicWork(LOCAL_ALERTS, ExistingPeriodicWorkPolicy.KEEP,
+                PeriodicWorkRequestBuilder<ReminderWorker>(30, TimeUnit.MINUTES).build())
+            else work.cancelUniqueWork(LOCAL_ALERTS)
+        }.also { reminders = it }
     }
 
-    // Share exactly one engine per store between windows and WorkManager in this process.
+    // Only the benchmark instrumentation can supply a pre-opened fixture. Never open one from disk here.
+    private fun benchmarkInstalled() = BuildConfig.BUILD_TYPE == "benchmark" && true in stores
+
     override suspend fun engine(sample: Boolean) = withContext(Dispatchers.IO) {
         check(!android.os.Process.isIsolated())
         opening.withLock {
-            stores[sample] ?: run {
-                val vault = Vault(this@Spoke, sample)
+            if (sample) {
+                if (!benchmarkInstalled()) throw MailError("wrongAccount")
+                return@withLock stores.getValue(true)
+            }
+            if (BuildConfig.BUILD_TYPE == "benchmark") throw MailError("wrongAccount")
+            stores[false] ?: run {
+                val vault = Vault(this@Spoke, false)
                 val key = try { vault.databaseKey() } catch (_: Exception) { throw MailError("storage") }
-                Engine.open(vault.store, key, vault.endpointKeys.takeIf { sample }, writer).also { stores[sample] = it }
+                Engine.open(vault.store, key, deviceRuntime = writer).also { stores[false] = it }
             }
         }
     }
@@ -103,11 +103,11 @@ internal class Spoke : Application(), Host {
         val standard = Settings()
         val preview = InboxPreview.restored(prefs.getString("inboxPreview", null),
             if (prefs.contains("compact")) prefs.getBoolean("compact", false) else null)
-        Settings(prefs.getBoolean("sample", false), preview,
+        Settings(opening.withLock { benchmarkInstalled() }, preview,
             swipe("left", standard.left), swipe("right", standard.right))
     }
     override fun save(settings: Settings) = prefs.edit {
-        putBoolean("sample", settings.sample)
+        remove("sample")
         putString("inboxPreview", settings.preview.name)
         putBoolean("compact", settings.preview == InboxPreview.None)
         putString("left", settings.left.name); putString("right", settings.right.name)
@@ -115,20 +115,19 @@ internal class Spoke : Application(), Host {
 
     private fun name(sample: Boolean) = "mail-$sample"
     override fun schedule(sample: Boolean, due: Long?) {
+        if (sample) return
         val work = WorkManager.getInstance(this)
-        val data = workDataOf("sample" to sample)
-        // Connected mail waits for a network. Sample mail never needs one.
-        val network = Constraints(requiredNetworkType = if (sample) NetworkType.NOT_REQUIRED else NetworkType.CONNECTED)
+        val network = Constraints(requiredNetworkType = NetworkType.CONNECTED)
         if (due == null) work.enqueueUniquePeriodicWork(name(sample), ExistingPeriodicWorkPolicy.UPDATE,
-            PeriodicWorkRequestBuilder<MailWorker>(30, TimeUnit.MINUTES).setInputData(data).setConstraints(network).build())
+            PeriodicWorkRequestBuilder<MailWorker>(30, TimeUnit.MINUTES).setConstraints(network).build())
         else work.enqueueUniqueWork("${name(sample)}-$due", ExistingWorkPolicy.KEEP,
             OneTimeWorkRequestBuilder<MailWorker>().setInitialDelay((due - now()).coerceAtLeast(0), TimeUnit.SECONDS)
-                .setInputData(data).setConstraints(network).build())
+                .setConstraints(network).build())
     }
     override fun unschedule(sample: Boolean) {
         WorkManager.getInstance(this).cancelUniqueWork(name(sample))
         if (sample && supportsAlerts) scope.launch(Dispatchers.IO) {
-            try { sampleAlerts.clearIfClosed() }
+            try { AndroidAlertCenter(this@Spoke).withdrawLegacySamples() }
             catch (_: RuntimeException) { /* Retry when connected mail opens again. */ }
         }
     }
@@ -145,7 +144,9 @@ class ReminderWorker(context: Context, parameters: WorkerParameters) : Coroutine
         if (!supportsAlerts) return Result.success()
         val host = applicationContext as Host
         return try {
-            val again = host.alerts(false, host.engine(false))?.checkDue(host) == true
+            val engine = host.engine(false)
+            engine.accountsForStore(false)
+            val again = host.alerts(false, engine)?.checkDue(host) == true
             if (again && runAttemptCount < 3) Result.retry() else Result.success()
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { if (runAttemptCount < 3) Result.retry() else Result.failure() }
@@ -168,18 +169,18 @@ private val NEEDS_PERSON = setOf("unauthorized", "denied", "unregistered", "wron
 
 /** One background pass over a store. Returns whether trying again soon could help. */
 internal suspend fun Host.catchUp(sample: Boolean): Boolean {
-    // One-time sample jobs can outlive the periodic job cancelled on closing sample mail.
-    if (sample && !settings().sample) return false
-    val engine = engine(sample)
-    val alerts = alerts(sample, engine)
-    return try { catchUpMail(sample, engine, alerts) } finally { alerts?.reconcile() }
+    // Old one-time jobs can outlive cancellation of the periodic job. Never redirect them to live mail.
+    if (sample) return false
+    val engine = engine(false)
+    engine.accountsForStore(false)
+    val alerts = alerts(false, engine)
+    return try { catchUpMail(engine, alerts) } finally { alerts?.reconcile() }
 }
 
-private suspend fun Host.catchUpMail(sample: Boolean, engine: Engine, alerts: ReminderAlerts?): Boolean {
+private suspend fun Host.catchUpMail(engine: Engine, alerts: ReminderAlerts?): Boolean {
     engine.tick()
-    if (sample) return false
     var again = !auth.settle(engine)
-    for (account in engine.accounts()) {
+    for (account in engine.accountsForStore(false)) {
         if (engine.windows.subscriptionCount.value > 0) { engine.windows.emit(Unit); return again }
         try {
             alerts.syncPass(account.id) {

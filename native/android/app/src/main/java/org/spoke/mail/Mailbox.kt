@@ -20,7 +20,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 
-/** Opens the connected store or the sample store. Each gets its own [Mailbox], so nothing carries over. */
+/** Reopens the same store after account changes or a failed launch. */
 internal class Shell(private val host: Host, initialTap: ReminderTap? = null, unavailable: Boolean = false) : ViewModel() {
     companion object {
         fun factory(tap: ReminderTap?, unavailable: Boolean = false) = viewModelFactory {
@@ -44,24 +44,21 @@ internal class Shell(private val host: Host, initialTap: ReminderTap? = null, un
         if (reminderUnavailable) open()
     }
 
-    fun open(sample: Boolean? = null, notice: Notice? = null) {
-        val returnToSettings = sample == null && mailbox?.changingAddress == true
-        if (sample != null) pendingTap = null
-        else mailbox?.let { pendingTap = it.pendingReminder }
+    fun open(notice: Notice? = null) {
+        val returnToSettings = mailbox?.changingAddress == true
+        mailbox?.let { pendingTap = it.pendingReminder }
         current?.cancel()
         mailbox = null; problem = null; reminderUnavailable = false
         val job = SupervisorJob(viewModelScope.coroutineContext.job).also { current = it }
         val scope = CoroutineScope(viewModelScope.coroutineContext + job)
         scope.launch {
             try {
-                val settings = host.settings().let { if (sample == null) it else it.copy(sample = sample) }
+                val settings = host.settings()
+                if (!settings.sample) host.unschedule(true)
                 val engine = host.engine(settings.sample)
-                var accounts = engine.accounts()
-                if (settings.sample && accounts.isEmpty()) accounts = engine.sample()
-                if (accounts.any { it.sample != settings.sample }) throw MailError("wrongAccount")
+                val accounts = engine.accountsForStore(settings.sample)
                 host.save(settings)
                 if (accounts.isNotEmpty()) host.schedule(settings.sample)
-                if (!settings.sample) host.unschedule(true)
                 // Resolve before publishing a window or reading the combined inbox.
                 var reminderAccount: String? = null
                 while (pendingTap != null) {
@@ -158,7 +155,7 @@ internal sealed class ThreadDraftDialog(val source: ThreadDraftSource) {
 internal class Mailbox(
     private val host: Host, private val engine: Engine, private val scope: CoroutineScope,
     settings: Settings, accounts: List<Account>, reminderAccount: String? = null,
-    private val reopen: (Boolean?, Notice?) -> Unit,
+    private val reopen: (Notice) -> Unit,
 ) {
     companion object {
         const val PAGE = 50
@@ -1545,7 +1542,7 @@ internal class Mailbox(
                 place = Place.Mail
                 otherNotice = null
                 sendNotices.complete(number, current.account, item,
-                    if (scheduled) "Scheduled" else if (sample) "Sending (simulated)" else "Sending")
+                    if (scheduled) "Scheduled" else "Sending")
                 closed()
             }
             host.schedule(sample, item.due)
@@ -1630,7 +1627,7 @@ internal class Mailbox(
     private suspend fun connected(account: Account) {
         refreshingAccounts = true
         try {
-            accounts = engine.accounts()
+            accounts = engine.accountsForStore(sample)
             host.schedule(false)
             choose(account.id, Folder.inbox); loadSearches()
             sync.refresh()
@@ -1642,8 +1639,7 @@ internal class Mailbox(
         setup = null
         signingIn = provider
         // Consent results belong to this mailbox's activity launcher. Retain
-        // them over rotation, but release the sign-in lock on store switch
-        // or destruction of the view model that can receive the result.
+        // them over rotation and release the lock when the view model is destroyed.
         attempt = scope.launch {
             try {
                 connected(host.auth.connect(engine, provider, expected) { late ->
@@ -1689,7 +1685,7 @@ internal class Mailbox(
                 if (e.code == "conflict") "Address confirmation expired or changed. Sign in again." else e.description()
             }
             // A reply can be lost after the engine commits. Drop all cached senders and drafts either way.
-            reopen(null, Notice(message))
+            reopen(Notice(message))
         }
     }
 
@@ -1704,7 +1700,7 @@ internal class Mailbox(
             try {
                 val cleared = host.auth.remove(engine, account, discardUnsent)
                 alerts?.refresh()
-                reopen(null, if (cleared) Notice("${account.email} removed") else Notice(MailError("credentials").description))
+                reopen(if (cleared) Notice("${account.email} removed") else Notice(MailError("credentials").description))
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 recentOpens.select(filter, accounts)
@@ -1712,8 +1708,6 @@ internal class Mailbox(
             } finally { removing = false }
         }
     }
-    fun leaveSample() = reopen(false, null)
-    fun openSample() { if (signingIn == null && !changingAddress) reopen(true, null) }
 
     // Last, because these read the state declared above.
     init {

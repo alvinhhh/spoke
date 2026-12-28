@@ -21,7 +21,7 @@ class RecoverySmokeTest {
     private lateinit var engine: Engine
 
     @Before fun open() = runBlocking {
-        engine = Engine.open(directory, key)
+        engine = openFixture(directory, key)
         assertTrue(engine.accounts().isEmpty())
         val accounts = engine.sample()
         assertEquals(setOf("work", "personal"), accounts.map { it.id }.toSet())
@@ -30,7 +30,7 @@ class RecoverySmokeTest {
 
     private suspend fun reopen() {
         engine.close()
-        engine = Engine.open(directory, key)
+        engine = openFixture(directory, key)
     }
 
     @After fun close() = runBlocking {

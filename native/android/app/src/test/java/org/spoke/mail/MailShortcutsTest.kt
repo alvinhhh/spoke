@@ -25,7 +25,7 @@ class MailShortcutsTest {
     private val snackbar = SnackbarHostState()
 
     private fun TestScope.mail(host: TestHost): Mailbox =
-        Mailbox(host, host.engine, host.scope, Settings(sample = true), host.fake.accounts.toList()) { _, _ -> }
+        Mailbox(host, host.engine, host.scope, Settings(sample = true), host.fake.accounts.toList()) {}
             .also { runCurrent() }
 
     private fun Mailbox.press(code: Int, row: Row? = null) =

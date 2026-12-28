@@ -19,7 +19,7 @@ import org.junit.Test
 class DoneNavigationTest {
     private fun TestScope.open(host: TestHost, bridge: Bridge = host.fake, sample: Boolean = true): Mailbox {
         val engine = if (bridge === host.fake) host.engine else Engine(bridge, 1, StandardTestDispatcher(testScheduler))
-        return Mailbox(host, engine, host.scope, Settings(sample = sample), host.fake.accounts.toList()) { _, _ -> }
+        return Mailbox(host, engine, host.scope, Settings(sample = sample), host.fake.accounts.toList()) {}
             .also { runCurrent() }
     }
 

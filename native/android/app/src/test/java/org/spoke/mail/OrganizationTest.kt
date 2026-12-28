@@ -26,7 +26,7 @@ class OrganizationTest {
     private val quote = ThreadKey("work", "quote")
     private fun TestScope.open(host: TestHost, sample: Boolean = true): Mailbox {
         if (host.fake.accounts.isEmpty()) host.fake.install(sample)
-        return Mailbox(host, host.engine, host.scope, Settings(sample = sample), host.fake.accounts.toList()) { _, _ -> }.also { runCurrent() }
+        return Mailbox(host, host.engine, host.scope, Settings(sample = sample), host.fake.accounts.toList()) {}.also { runCurrent() }
     }
     private fun JsonObject.text(name: String) = getValue(name).jsonPrimitive.content
     private fun FakeEngine.rules(action: String) = operations("rules").filter { it.text("action") == action }

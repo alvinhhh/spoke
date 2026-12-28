@@ -20,7 +20,7 @@ class FollowUpTest {
         host.fake.install()
         host.fake.followUps[work] = listOf(later, early)
         host.fake.followUps[personal] = listOf(early.copy(due = NOW + 60))
-        return Mailbox(host, host.engine, host.scope, host.settings, host.fake.accounts) { _, _ -> }.also { runCurrent() }
+        return Mailbox(host, host.engine, host.scope, host.settings, host.fake.accounts) {}.also { runCurrent() }
     }
 
     @Test fun folderRowsNeedNoExtraCallsAndEachVisitLoadsOnlyItsOwnFollowUps() = runTest {

@@ -26,7 +26,7 @@ class SampleSmokeTest {
     private lateinit var engine: Engine
 
     @Before fun open() = runBlocking {
-        engine = Engine.open(directory, key)
+        engine = openFixture(directory, key)
         assertTrue(engine.accounts().isEmpty())
         val accounts = engine.sample()
         assertEquals(setOf("work", "personal"), accounts.map { it.id }.toSet())
@@ -99,7 +99,7 @@ class SampleSmokeTest {
         val saved = engine.save(reply.copy(body = "Review USD 650 🌻", revision = reply.revision + 1))
         assertEquals("conflict", failure { engine.save(saved.copy(body = "Something else")) })
         engine.close()
-        engine = Engine.open(directory, key)
+        engine = openFixture(directory, key)
         assertEquals(saved, engine.openDraft("work", saved.id))
         assertEquals(listOf("work" to saved.id), engine.draftRows().map { it.accountId to it.id })
         assertEquals(listOf(quote), marked())
@@ -324,3 +324,11 @@ class SampleSmokeTest {
         assertEquals(used, engine.openDraft("work", used.id))
     }
 }
+
+internal suspend fun openFixture(directory: java.io.File, key: String): Engine =
+    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        directory.mkdirs()
+        val handle = Native.open(directory.absolutePath, key)
+        check(handle != 0L)
+        Engine(Native, handle)
+    }

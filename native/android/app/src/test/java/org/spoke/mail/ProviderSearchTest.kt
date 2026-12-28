@@ -17,7 +17,7 @@ class ProviderSearchTest {
 
     private fun TestScope.open(host: TestHost, vararg accounts: Account): Mailbox {
         host.fake.accounts += accounts
-        return Mailbox(host, host.engine, host.scope, Settings(sample = false), accounts.toList()) { _, _ -> }.also {
+        return Mailbox(host, host.engine, host.scope, Settings(sample = false), accounts.toList()) {}.also {
             it.openSearch()
             it.search("  review ", 0)
             runCurrent()

@@ -101,7 +101,7 @@ class RecentOpensScreenTest {
         rule.onNodeWithContentDescription("More").performClick()
         button("Recent opens").performClick()
         button("Group proof").assertIsDisplayed()
-        rule.onNodeWithText("All accounts").assertExists()
+        rule.onNode(hasText("All accounts") and hasAnySibling(hasText("Recent opens"))).assertIsDisplayed()
         assertEquals(1, refreshed().size)
         rule.onNodeWithContentDescription("Close recent opens").assertHeightIsAtLeast(48.dp).performClick()
         button("Group proof").assertDoesNotExist()

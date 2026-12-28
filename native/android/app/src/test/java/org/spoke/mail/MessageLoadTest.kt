@@ -24,7 +24,7 @@ class MessageLoadTest {
     private fun TestScope.open(host: TestHost): Mailbox {
         host.fake.accounts += owner
         host.fake.deliver(mail)
-        return Mailbox(host, host.engine, host.scope, Settings(sample = false), listOf(owner)) { _, _ -> }.also {
+        return Mailbox(host, host.engine, host.scope, Settings(sample = false), listOf(owner)) {}.also {
             it.open(key)
             runCurrent()
         }

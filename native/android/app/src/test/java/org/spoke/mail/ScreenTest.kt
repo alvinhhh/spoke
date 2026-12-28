@@ -206,7 +206,7 @@ class ScreenTest {
         // The heading names the account now, so the rows no longer do.
         weekend.assert(hasText("Personal").not())
             .assert(hasContentDescription("Personal, alex@harbor.example", substring = true))
-        rule.onNode(hasText("Personal · Sample mail") and isHeading()).assertIsDisplayed()
+        rule.onNode(hasText("Personal") and isHeading()).assertIsDisplayed()
         rule.onNodeWithContentDescription("Switch account").assert(hasStateDescription("Personal"))
         tap("Inbox"); tap("Done")
         shown("Nothing in Done")
@@ -465,14 +465,14 @@ class ScreenTest {
         tap("Close")
         shown("Suggested text · Local templates")
         // One filled action at a time: sending waits until the review is over.
-        rule.onNodeWithText("Simulate send").assertDoesNotExist()
+        rule.onNodeWithText("Send").assertDoesNotExist()
         assertTrue(fake.drafts.isEmpty())
         tap("Use this text")
         assertEquals(1, fake.operations("applySuggestion").size)
         field("Message").assertTextContains("Thank you for the quote of USD 650", substring = true)
-        tap("Simulate send")
+        tap("Send")
         assertEquals(1, fake.outbox.size)
-        shown("Sending (simulated)")
+        shown("Sending")
     }
 
     @Test fun comparingAndEditingASuggestionLeavesTheDraftUntouchedOnDismiss() {
@@ -520,7 +520,7 @@ class ScreenTest {
         start()
         quote.performClick(); tap("Reply")
         val body = field("Message").assert(hasStateDescription("Write a reply"))
-        val send = rule.onNodeWithText("Simulate send")
+        val send = rule.onNodeWithText("Send")
         send.assertIsNotEnabled().assert(hasStateDescription(EMPTY_REPLY))
         body.assert(hasText("Write a reply", substring = true).not())
         body.performTextInput("Hold it until noon.")
@@ -536,12 +536,12 @@ class ScreenTest {
     @Test fun latestMessageStaysReadableWhileReplying() {
         start()
         quote.performClick(); tap("Reply")
-        shown("Work"); shown("Sample mail")
+        shown("Work")
         shown("From alex@northwind.example")
         rule.onNodeWithText("Draft saved", substring = true).assertDoesNotExist()
         field("Message").performTextInput("Hold this quote")
         idle(500)
-        shown("Work"); shown("Sample mail · Draft saved")
+        shown("Work"); shown("Draft saved")
         val header = latestHeader("Maya Patel")
         val link = conversationLink()
         assertTrue(link.getUnclippedBoundsInRoot().top >= header.getUnclippedBoundsInRoot().bottom)
@@ -640,13 +640,14 @@ class ScreenTest {
     @Test fun doubtfulMessageIsQuestionedBeforeSending() {
         start()
         touch("Compose"); tap("alex@harbor.example")
-        shown("Personal"); shown("Sample mail")
+        shown("Personal")
         shown("From alex@harbor.example")
-        tap("Simulate send")
+        rule.onNodeWithText("Simulate send").assertDoesNotExist()
+        tap("Send")
         shown("Add a recipient in To.")
         field("To").performTextInput("maya@paper.example")
         field("Message").performTextInput("The plan is attached.")
-        tap("Simulate send")
+        tap("Send")
         shown("Check before sending")
         shown("The message mentions an attachment, but no file is added.")
         assertTrue(fake.outbox.isEmpty())
@@ -678,7 +679,7 @@ class ScreenTest {
             val shell = ViewModelProvider(it, Shell.Factory)[Shell::class.java]
             shell.mailbox!!.editor!!.add(listOf({ read.await() }))
         }
-        rule.onNodeWithText("Simulate send").assertIsNotEnabled()
+        rule.onNodeWithText("Send").assertIsNotEnabled()
         touch("Save and close")
         shown("Files are loading. Wait or cancel the import.")
         assertEquals("Proofs", fake.drafts.values.single().subject)
@@ -686,7 +687,7 @@ class ScreenTest {
         field("Subject").assertTextContains("Proofs")
         rule.onNodeWithText("Cancel import").performScrollTo().performClick()
         rule.onNodeWithText("Cancel import").assertDoesNotExist()
-        rule.onNodeWithText("Simulate send").assertIsEnabled()
+        rule.onNodeWithText("Send").assertIsEnabled()
         touch("Save and close")
         field("Subject").assertDoesNotExist()
         read.complete(Attachment("late.txt", "text/plain", "MQ=="))
@@ -712,7 +713,7 @@ class ScreenTest {
             fake.drafts["d"] = Draft("d", "work", to = "maya@paper.example, ", subject = "Proofs", body = "See attached.", revision = 2)
         }
         tap("Inbox"); tap("Drafts"); row("Proofs").performClick()
-        tap("Simulate send")
+        tap("Send")
         shown("The message mentions an attachment")
         assertTrue(fake.operations("queue").isEmpty())
         fake.issues["work"] = DeliveryIssues(listOf(DraftTrouble("d", "missing")), emptyList(), emptyList())
@@ -744,7 +745,7 @@ class ScreenTest {
         shown(problem)
         // It can have gone out from another device, so sending asks first and Sent is one step away.
         field("Message").performTextInput("Ready")
-        tap("Simulate send")
+        tap("Send")
         shown("may already have been sent from another device")
         tap("Keep editing")
         assertTrue(fake.outbox.isEmpty())
@@ -825,8 +826,9 @@ class ScreenTest {
             settings = Settings(sample = false)
             google.asking = { started = true; abandoned.await() }
         }
-        tap("Add Google account")
+        tap("Sign in with Google")
         assertTrue(started)
+        rule.onNodeWithText("IMAP or POP3").assertDoesNotExist()
         rule.onNodeWithText("Open sample mail").assertDoesNotExist()
         activity.recreate()
         rule.waitForIdle()
@@ -834,7 +836,7 @@ class ScreenTest {
         activity.close()
         idle(100)
         start { google.asking = { Grant("home") } }
-        tap("Add Google account")
+        tap("Sign in with Google")
         assertEquals("home", fake.accounts.single().id)
         abandoned.complete(Grant("old"))
         idle(100)
@@ -844,24 +846,24 @@ class ScreenTest {
 
     @Test fun firstScreenOffersOnlyTheSignInsThisBuildHas() {
         start { settings = Settings(sample = false); google.available = false }
-        rule.onNodeWithText("Add Google account").assertDoesNotExist()
-        explainedBefore("Add Microsoft account")
-        explainedBefore("Add other account")
-        tap("Add Microsoft account")
+        rule.onNodeWithText("Sign in with Google").assertDoesNotExist()
+        explainedBefore("Sign in with Microsoft")
+        explainedBefore("IMAP or POP3")
+        tap("Sign in with Microsoft")
         shown("Sign-in canceled.")
-        tap("Open sample mail")
-        quote.assertIsDisplayed()
+        rule.onNodeWithText("Open sample mail").assertDoesNotExist()
+        tap("IMAP or POP3")
+        input("Email address").onFirst().assertIsFocused()
     }
 
-    @Test fun buildWithoutSignInsSaysSo() {
+    @Test fun buildWithoutSignInsOnlyOffersServerSetup() {
         start { settings = Settings(sample = false); google.available = false; microsoft.available = false }
-        shown("Gmail and Outlook sign-in are unavailable in this build.")
-        rule.onNodeWithText("Add other account").assertDoesNotExist()
-        explainedBefore("Add account")
-        shown("iCloud, Yahoo")
-        shown("Nothing is sent.")
-        tap("Open sample mail")
-        quote.assertIsDisplayed()
+        rule.onNodeWithText("in this build", substring = true).assertDoesNotExist()
+        rule.onNodeWithText("Sign in with Google").assertDoesNotExist()
+        rule.onNodeWithText("Sign in with Microsoft").assertDoesNotExist()
+        rule.onNodeWithText("Open sample mail").assertDoesNotExist()
+        tap("IMAP or POP3")
+        input("Email address").onFirst().assertIsFocused()
     }
 
     @Test fun addFromOneMailboxAndReturnWithoutChangingTheInbox() {
@@ -869,14 +871,14 @@ class ScreenTest {
         rule.onNodeWithContentDescription("Accounts").assert(hasStateDescription("Fastmail")).performClick()
         shown("sam@fastmail.com")
         tap("Add account")
-        explainedBefore("Connect to mail server")
-        tap("Connect to mail server")
+        explainedBefore("IMAP or POP3")
+        tap("IMAP or POP3")
         input("Email address").onFirst().assertIsFocused()
         back()
         // An empty inbox says “Inbox” too. Only the list’s own title is a heading with exactly that name.
         rule.onNode(hasText("Inbox") and isHeading()).assertIsDisplayed()
         shown("Fastmail")
-        rule.onNodeWithText("Connect to mail server").assertDoesNotExist()
+        rule.onNodeWithText("IMAP or POP3").assertDoesNotExist()
         assertEquals(1, fake.accounts.size)
         assertTrue(fake.operations("connect").isEmpty())
     }
@@ -887,7 +889,7 @@ class ScreenTest {
         tap("Add account")
         explainedBefore("Add Google account")
         explainedBefore("Add Microsoft account")
-        explainedBefore("Add other account")
+        explainedBefore("IMAP or POP3")
         rule.onNodeWithText("Open sample mail").assertDoesNotExist()
         back()
         quote.assertIsDisplayed()
@@ -895,7 +897,7 @@ class ScreenTest {
 
     @Test fun sampleSwitcherCannotConnectToAnotherMailbox() {
         start()
-        rule.onNode(hasText("All accounts · Sample mail") and isHeading()).assertIsDisplayed()
+        rule.onNode(hasText("All accounts") and isHeading()).assertIsDisplayed()
         touch("Switch account")
         shown("alex@harbor.example")
         rule.onNodeWithText("Add account").assertDoesNotExist()
@@ -912,7 +914,7 @@ class ScreenTest {
 
     @Test fun bothMailServersAreShownBeforeTheAppPasswordIsSent() {
         start { settings = Settings(sample = false) }
-        tap("Add other account")
+        tap("IMAP or POP3")
         input("Email address").onFirst().assertIsFocused().performTextInput("sam@icloud.com")
         tap("Continue")
         for (text in listOf("imap.mail.me.com", "IMAP, port 993, TLS", "User name sam", "smtp.mail.me.com", "SMTP, port 587, STARTTLS")) shown(text)
@@ -929,7 +931,7 @@ class ScreenTest {
     @Test fun incomingEncryptionIsNamedSeparatelyAndShownWithItsProtocolOnReview() {
         fun pane(title: String) = rule.onNode(SemanticsMatcher.expectValue(SemanticsProperties.PaneTitle, title)).assertExists()
         start { settings = Settings(sample = false) }
-        tap("Add other account")
+        tap("IMAP or POP3")
         pane("Email address")
         input("Email address").onFirst().performTextInput("sam@fastmail.com")
         tap("Continue"); tap("Edit servers")
@@ -962,7 +964,7 @@ class ScreenTest {
 
     @Test fun serverHintsDistinguishMissingHostsAndInvalidPorts() {
         start { settings = Settings(sample = false) }
-        tap("Add other account")
+        tap("IMAP or POP3")
         input("Email address").onFirst().performTextInput("sam@studio.example")
         tap("Continue")
         rule.onNodeWithText("Enter your provider’s", substring = true, useUnmergedTree = true).assertDoesNotExist()
@@ -983,7 +985,7 @@ class ScreenTest {
 
     @Test fun editingServersOrChangingAddressRequiresANewPassword() {
         start { settings = Settings(sample = false) }
-        tap("Add other account")
+        tap("IMAP or POP3")
         input("Email address").onFirst().performTextInput("sam@fastmail.com")
         tap("Continue")
         input("App password").onFirst().performTextInput("first")
@@ -1011,7 +1013,7 @@ class ScreenTest {
 
     @Test fun unknownMailServersAreTypedInAndConfirmed() {
         start { settings = Settings(sample = false) }
-        tap("Add other account")
+        tap("IMAP or POP3")
         input("Email address").onFirst().performTextInput("sam@studio.example")
         tap("Continue")
         shown("Spoke does not know the servers for this address.")
@@ -1027,16 +1029,17 @@ class ScreenTest {
         back(); back()
         input("Email address").onFirst().assertTextContains("sam@studio.example")
         back()
-        rule.onNode(hasText("Add other account") and hasClickAction()).assertIsDisplayed()
+        rule.onNode(hasText("IMAP or POP3") and hasClickAction()).assertIsDisplayed()
     }
 
     @Test fun addressesOfGoogleLeadToItsOwnSignIn() {
         start { settings = Settings(sample = false); google.asking = { Grant("home") } }
-        tap("Add other account")
+        tap("IMAP or POP3")
         input("Email address").onFirst().performTextInput("sam@gmail.com")
         tap("Continue")
         shown("This address uses Google’s own sign-in.")
         assertNull(host.google.asked)
+        explainedBefore("Sign in with Google")
         tap("Sign in with Google")
         assertEquals("sam@gmail.com", host.google.asked)
         assertEquals("home", fake.accounts.single().id)
@@ -1072,7 +1075,7 @@ class ScreenTest {
 
     @Test fun appPasswordSurvivesRotationButNeverEntersSavedState() {
         start { settings = Settings(sample = false) }
-        tap("Add other account")
+        tap("IMAP or POP3")
         input("Email address").onFirst().performTextInput("sam@fastmail.com")
         tap("Continue")
         input("App password").onFirst().performTextInput("abcdefgh")
@@ -1165,7 +1168,7 @@ class ScreenTest {
         RuntimeEnvironment.setFontScale(2f)
         start { settings = Settings(sample = false) }
         // Large text puts the provider buttons first. The address route is a scroll away.
-        rule.onNode(hasText("Add other account") and hasClickAction()).performScrollTo().performClick(); check("address")
+        rule.onNode(hasText("IMAP or POP3") and hasClickAction()).performScrollTo().performClick(); check("address")
         input("Email address").onFirst().performTextInput("sam@studio.example")
         tap("Continue"); check("servers")
         input("Incoming server").onFirst().performScrollTo().performTextInput("imap.studio.example")
@@ -1186,7 +1189,7 @@ class ScreenTest {
 
     @Test fun failedSignInDoesNotClaimThatItExpired() {
         start { settings = Settings(sample = false); google.asking = { Grant("home") }; fake.failures["connect"] = "unauthorized" }
-        tap("Add Google account")
+        tap("Sign in with Google")
         shown("Sign-in failed. Try again.")
         assertTrue(fake.accounts.isEmpty())
     }
@@ -1262,10 +1265,14 @@ class ScreenTest {
         rule.onNode(hasText("Reply") and hasClickAction()).assertIsDisplayed().performClick()
         check("composer")
         shown("From alex@northwind.example")
-        rule.onNode(hasText("Suggest reply") and hasClickAction()).assertIsDisplayed()
-        // The button has a line of its own now. It and the fields keep to the text edge.
-        rule.onNode(hasText("Simulate send") and hasClickAction()).assertIsDisplayed().assertLeftPositionInRootIsEqualTo(Edge)
+        val suggest = rule.onNode(hasText("Suggest reply") and hasClickAction()).assertIsDisplayed().getUnclippedBoundsInRoot()
+        val send = rule.onNode(hasText("Send") and hasClickAction()).assertIsDisplayed().getUnclippedBoundsInRoot()
         val page = rule.onAllNodes(isRoot()).onFirst().getUnclippedBoundsInRoot()
+        if (send.top >= suggest.bottom) send.left.assertIsEqualTo(Edge, "wrapped send left edge", 1.dp)
+        else {
+            assertTrue(suggest.right <= send.left)
+            send.right.assertIsEqualTo(page.right - Edge, "send right edge", 1.dp)
+        }
         field("Subject").getUnclippedBoundsInRoot().right.assertIsEqualTo(page.right - Edge, "right edge", 1.dp)
     }
 

@@ -16,7 +16,7 @@ class ComposerSendTest {
     private suspend fun TestScope.reply(): Pair<TestHost, Mailbox> {
         val host = testHost()
         host.fake.install()
-        val vm = Mailbox(host, host.engine, host.scope, Settings(sample = true), host.fake.accounts.toList()) { _, _ -> }
+        val vm = Mailbox(host, host.engine, host.scope, Settings(sample = true), host.fake.accounts.toList()) {}
         vm.open(ThreadKey("work", "quote")); runCurrent()
         vm.compose("work", Mode.reply); runCurrent()
         requireNotNull(vm.editor).edit { copy(body = "Please use the corrected price.") }
@@ -191,7 +191,7 @@ class ComposerSendTest {
         val host = testHost()
         host.fake.install()
         host.fake.drafts["d"] = Draft("d", "work", to = "maya@paper.example", subject = "Proofs", body = "Ready", revision = 2)
-        val vm = Mailbox(host, host.engine, host.scope, Settings(sample = true), host.fake.accounts.toList()) { _, _ -> }
+        val vm = Mailbox(host, host.engine, host.scope, Settings(sample = true), host.fake.accounts.toList()) {}
         val clock = Clock(ZoneOffset.UTC, Locale.US, true) { it }
         vm.show(Place.Drafts); runCurrent()
         vm.edit(vm.drafts.single()); runCurrent()
@@ -225,7 +225,7 @@ class ComposerSendTest {
         host.fake.install()
         val draft = Draft("d", "work", to = "maya@paper.example", subject = "", body = "Ready", revision = 2)
         host.fake.drafts[draft.id] = draft
-        val vm = Mailbox(host, host.engine, host.scope, Settings(sample = true), host.fake.accounts.toList()) { _, _ -> }
+        val vm = Mailbox(host, host.engine, host.scope, Settings(sample = true), host.fake.accounts.toList()) {}
         val clock = Clock(ZoneOffset.UTC, Locale.US, true) { it }
         vm.show(Place.Drafts); runCurrent()
         vm.edit(vm.drafts.single()); runCurrent()
@@ -275,7 +275,7 @@ class ComposerSendTest {
     @Test fun providerChangesRequireFreshConsentWithoutEditingTheDraft() = runTest {
         val host = testHost()
         host.fake.install(true)
-        val vm = Mailbox(host, host.engine, host.scope, Settings(sample = true), host.fake.accounts.toList()) { _, _ -> }
+        val vm = Mailbox(host, host.engine, host.scope, Settings(sample = true), host.fake.accounts.toList()) {}
         runCurrent()
         val clock = Clock(ZoneOffset.UTC, Locale.US, true) { it }
         val draft = Draft("d", "work", to = "maya@paper.example", subject = "", body = "Ready", revision = 2)

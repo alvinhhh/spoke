@@ -20,7 +20,7 @@ class GmailSendersTest {
         val index = fake.accounts.indexOfFirst { it.id == key.accountId }
         fake.accounts[index] = fake.accounts[index].copy(provider = Provider.gmail, email = primary, aliases = listOf(alias))
         fake.gmailAlternates["work"] = listOf(alternate)
-        return Mailbox(host, host.engine, host.scope, Settings(sample = false), fake.accounts.toList()) { _, _ -> }
+        return Mailbox(host, host.engine, host.scope, Settings(sample = false), fake.accounts.toList()) {}
             .also { runCurrent() }
     }
 

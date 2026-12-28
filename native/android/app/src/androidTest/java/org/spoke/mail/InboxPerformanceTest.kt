@@ -152,7 +152,6 @@ class InboxPerformanceTest {
             if (outgrown.exists()) problems += "An earlier run has added older mail."
             facts["start"] = open()
             memory["opened"] = memory()
-            app.save(Settings(sample = true))
             screen = PerformanceScreen()
             launch("launch")
             repeat(if (smoke) 1 else 10) { screen.close(); launch("relaunch") }

@@ -14,7 +14,7 @@ class RecentOpensNavigationTest {
         fake.openActivity.rows += OpenActivityRow("work", "sample", null, 0, "Sent sample",
             NOW - 100, NOW, true, "quote")
         fake.openActivity.refresh = { error("Sample activity contacted a service") }
-        val vm = Mailbox(host, host.engine, host.scope, Settings(sample = true), fake.accounts.toList()) { _, _ -> }
+        val vm = Mailbox(host, host.engine, host.scope, Settings(sample = true), fake.accounts.toList()) {}
         val page = vm.tracking.of(vm.account("work")!!)
         page.load(); runCurrent()
         page.requestReceipts(true); runCurrent()
@@ -37,7 +37,7 @@ class RecentOpensNavigationTest {
         host.fake.tracking.connect("work")
         host.fake.openActivity.rows += OpenActivityRow("work", "event", "maya@example.org", 1, "Proof",
             NOW - 100, NOW, true, "quote")
-        return Mailbox(host, host.engine, host.scope, Settings(sample = true), host.fake.accounts.toList()) { _, _ -> }
+        return Mailbox(host, host.engine, host.scope, Settings(sample = true), host.fake.accounts.toList()) {}
             .also { runCurrent() }
     }
 

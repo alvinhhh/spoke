@@ -55,7 +55,7 @@ class ContactsTest {
         fake.answers["contactMessages"] = Json.encodeToJsonElement(listOf(older))
         fake.followUps[work] = listOf(reminder)
         fake.followUps[other] = listOf(reminder)
-        val vm = Mailbox(host, host.engine, scope, Settings(sample = !gmail), fake.accounts.toList()) { _, _ -> }
+        val vm = Mailbox(host, host.engine, scope, Settings(sample = !gmail), fake.accounts.toList()) {}
         runCurrent()
         assertNull(vm.contactSource())
         vm.open(work)

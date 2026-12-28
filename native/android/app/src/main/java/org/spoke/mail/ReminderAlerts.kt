@@ -87,15 +87,9 @@ internal class ReminderTap private constructor(private val tag: String) {
     }
 }
 
-/** Serialize closing sample mail with any post already in progress, including from a late worker. */
-internal class SampleAlerts(private val center: AlertCenter, private val selected: () -> Boolean) : AlertCenter by center {
-    @Synchronized override fun post(tag: String) = selected() && center.post(tag)
-
-    @Synchronized fun clearIfClosed() {
-        if (!selected()) {
-            for (tag in center.active()) if (tag.ownedBy(SAMPLE_PREFIX)) center.withdraw(tag)
-        }
-    }
+/** Upgrades can leave notifications from a retired store. Keep live and unrelated alerts. */
+internal fun AlertCenter.withdrawLegacySamples() {
+    for (tag in active()) if (tag.ownedBy(SAMPLE_PREFIX)) withdraw(tag)
 }
 
 /** Share freshness and in-flight state between regular syncs and receive-only checks. */

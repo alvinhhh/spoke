@@ -266,15 +266,14 @@ private fun LazyListScope.end(vm: Mailbox) {
         Column(Modifier.weight(1f).then(title).heightIn(min = 48.dp).semantics(mergeDescendants = true) { heading() },
             verticalArrangement = Arrangement.Center) {
             val folder = if (mail) vm.folder.title else vm.place.name
-            val scope = if (vm.sample) "$name · Sample mail" else name
             if (LocalDensity.current.fontScale >= 1.3f) {
                 Text(folder, style = MaterialTheme.typography.titleLarge)
-                Text(scope, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                Text(name, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
             } else {
                 HStack(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(folder, Modifier.alignByBaseline().maxShare(0.6f), style = MaterialTheme.typography.titleLarge,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    Text(scope, Modifier.alignByBaseline(), colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+                    Text(name, Modifier.alignByBaseline(), colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
                         maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }

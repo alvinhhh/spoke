@@ -17,7 +17,7 @@ import org.junit.Test
 class SendUndoTest {
     private fun TestScope.open(host: TestHost): Mailbox {
         host.fake.install()
-        return Mailbox(host, host.engine, host.scope, Settings(sample = true), host.fake.accounts.toList()) { _, _ -> }
+        return Mailbox(host, host.engine, host.scope, Settings(sample = true), host.fake.accounts.toList()) {}
             .also { runCurrent() }
     }
 

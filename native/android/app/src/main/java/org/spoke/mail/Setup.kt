@@ -394,7 +394,7 @@ private const val INCOMPLETE_ADDRESS = "email"
             if (editable) TextButton(onClick = setup::edit) { Text("Edit servers") }
             val provider = setup.route?.provider?.takeIf(vm::available)
             when (setup.step) {
-                Setup.Step.Address -> if (provider != null) MainButton("Sign in with ${provider.company}", edge, activity != null) {
+                Setup.Step.Address -> if (provider != null) ProviderButton(provider, activity != null, edge) {
                     vm.signIn(activity!!, provider, address = setup.address.text.trim().toString())
                 } else MainButton("Continue", edge, setup.address.text.isNotBlank() && setup.route == null, setup::find)
                 Setup.Step.Servers -> MainButton("Continue", edge, setup.form?.settings != null, setup::review)
@@ -412,7 +412,7 @@ internal val Provider.company get() = if (this == Provider.gmail) "Google" else 
 
 private fun MailSettings.explanation(available: Boolean) = when {
     provider != null -> if (available) "This address uses ${provider.company}’s own sign-in."
-        else "This address needs ${provider.company}’s own sign-in, which is not set up in this build."
+        else "This address requires ${provider.company} sign-in, which is unavailable."
     restriction == "bridge" -> "This provider’s mail opens only through its own bridge app. Spoke cannot connect to it."
     restriction == "closed" -> "This provider’s mail opens only in its own apps. Spoke cannot connect to it."
     else -> "This provider needs a sign-in that Spoke does not have."
@@ -426,11 +426,12 @@ private fun MailSettings.explanation(available: Boolean) = when {
     LaunchedEffect(Unit) { focus.requestFocus() }
     val route = setup.route
     Input(setup.address, "Email address", KeyboardType.Email, Modifier.fillMaxWidth().focusRequester(focus), ImeAction.Go,
-        hint = if (route == null) "Spoke looks up the mail servers for this address on this device." else null,
         refused = setup.problem?.takeIf { it == INCOMPLETE_ADDRESS }?.let { MailError(it).description }) { setup.find() }
     route?.let {
-        Text(route.explanation(route.provider?.let(vm::available) == true),
+        val available = route.provider?.let(vm::available) == true
+        Text(route.explanation(available),
             Modifier.padding(top = 16.dp).semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyLarge)
+        if (available) Note(MAIL_ACCESS, Modifier.padding(top = 8.dp))
     }
 }
 
@@ -507,6 +508,7 @@ private fun encryption(startTls: Boolean, incoming: Provider? = null) = when {
         }
     }
     Text(servers.email, style = MaterialTheme.typography.titleMedium)
+    if (setup.expected == null) Note(MAIL_ACCESS, Modifier.padding(vertical = 8.dp))
     Note((if (separate) "Each server receives only its own app password."
         else "Both servers receive the same app password.") +
         if (setup.expected == null) "" else " To change servers, remove this account and add it again.")

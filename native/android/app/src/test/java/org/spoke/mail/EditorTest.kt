@@ -135,7 +135,7 @@ class EditorTest {
     }
 
     @Test fun attachMovesDownOnlyWhenBothButtonLabelsFitBesideIt() {
-        // Suggest reply and Simulate send on a phone, in a narrow pane and at larger font sizes.
+        // Suggest reply and Send on a phone, in a narrow pane and at larger font sizes.
         assertTrue(attachmentFits(411.dp, 84.dp, 87.dp))
         assertFalse(attachmentFits(320.dp, 84.dp, 87.dp))
         assertTrue(attachmentFits(320.dp, 84.dp, 32.dp))

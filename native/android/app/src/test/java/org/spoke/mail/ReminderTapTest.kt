@@ -181,6 +181,23 @@ class ReminderTapTest {
         }
     }
 
+    @Test fun oldSampleNotificationCannotSelectAConnectedMailbox() {
+        fake.install(sample = false)
+        app.host.settings = Settings()
+        alerts(due)
+        Robolectric.buildActivity(MainActivity::class.java, tap()).setup().use {
+            val shell = it.get().shell()
+            assertTrue(shell.reminderUnavailable)
+            assertNull(shell.mailbox)
+            assertTrue(fake.operations("reminderAlerts").isEmpty())
+            assertTrue(fake.operations("list").isEmpty())
+            shell.open()
+            assertFalse(shell.mailbox!!.sample)
+            assertEquals(Folder.inbox, shell.mailbox!!.folder)
+            assertTrue(fake.operations("sample").isEmpty())
+        }
+    }
+
     @Test fun liveTapInSampleModeDoesNotExposeTheCombinedInboxOrSwitchStores() {
         fake.install()
         alerts(due)
@@ -356,7 +373,7 @@ class ReminderTapTest {
         host.fake.install()
         host.fake.answers["reminderAlerts"] = Json.encodeToJsonElement(AlertList(listOf(due)))
         host.fake.drafts["saved"] = Draft("saved", "personal", body = "Keep me", revision = 1)
-        return Mailbox(host, host.engine, backgroundScope, host.settings, host.fake.accounts.toList()) { _, _ -> }
+        return Mailbox(host, host.engine, backgroundScope, host.settings, host.fake.accounts.toList()) {}
             .also { runCurrent() }
     }
 

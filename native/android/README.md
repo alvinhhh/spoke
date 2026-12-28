@@ -1,6 +1,8 @@
 # Spoke for Android
 
-Jetpack Compose client for Android 9 and later. Mail, search, sending and suggestions come from the shared Rust engine through [the binding contract](../../docs/bindings.md). Every build can connect mailboxes over IMAP or POP3. Google and Microsoft need registered OAuth clients. **Open sample mail** opens two synthetic mailboxes in a store of their own, where sending is simulated.
+Jetpack Compose client for Android 9 and later. Mail, search, sending and suggestions come from the shared Rust engine through [the binding contract](../../docs/bindings.md). Debug and release builds open connected mailboxes or show **Add account**. Choose **IMAP or POP3** for mail servers. Google and Microsoft sign-in require registered OAuth clients.
+
+On upgrade, Spoke ignores the former sample selection, cancels its periodic work and withdraws its alerts. It leaves the old store and keys untouched. Pending sample jobs exit without opening either store.
 
 ## Build
 
@@ -60,12 +62,13 @@ Install the debug APK and follow [the model setup instructions](../../docs/devic
 
 ## Checks
 
-JVM tests need neither a device nor the engine. `FakeEngine` keeps the mail from [fixtures](../../fixtures) in memory and follows the binding contract.
+JVM tests need neither a device nor the engine. `FakeEngine` keeps the mail from [fixtures](../../fixtures) in memory and follows the binding contract. On a device, only instrumentation supplies synthetic mail. The [inbox benchmark](../../docs/android-benchmark.md) injects its prepared engine into the separate benchmark package for that run without saving a mailbox preference.
 
 | Test | Covers |
 | --- | --- |
 | `EngineTest` | JSON fields, account and revision checks, cancellation, shutdown, errors without message content |
 | `AuthorizationTest` | Rejected, late and interrupted sign-ins, app passwords, cleanup that survives a restart, provider errors |
+| `StoreUpgradeTest`, `WelcomeScreenTest` | Legacy store selection, provider availability, keyboard navigation and large text |
 | `SetupTest` | Known and unknown mail servers, addresses that need another sign-in, failed connections, signing in again |
 | `GoogleTest` | Exact scopes, partial consent, refused tokens, addresses that are gone |
 | `MicrosoftTest` | Sign-in screens without MSAL's `display-mask`, a stub for Surface Duo that states no license and is left out of the build |
@@ -108,7 +111,7 @@ By hand, check what these tests cannot see: TalkBack order, scrolling, swipes wi
 
 ## IMAP and POP3
 
-**Add other account** takes an address and asks the engine what this device knows about it. No server is contacted for that. The answer leads to one of three pages:
+**IMAP or POP3** takes an address and asks the engine what this device knows about it. No server is contacted for that. The answer leads to one of three pages:
 
 - Google and Microsoft addresses go on to their own sign-in. Services without IMAP or POP3 get an explanation.
 - Servers that are not known are typed in, with a choice between IMAP and POP3.

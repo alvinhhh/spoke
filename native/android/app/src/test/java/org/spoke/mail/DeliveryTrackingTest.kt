@@ -309,7 +309,7 @@ class DeliveryTrackingTest {
     @Test fun copyAndUndoKeepWhatAMessageAsksFor() = runTest {
         val it = setup()
         it.tracking.connect("work")
-        val vm = Mailbox(it.host, it.host.engine, it.host.scope, Settings(sample = true), it.fake.accounts.toList()) { _, _ -> }
+        val vm = Mailbox(it.host, it.host.engine, it.host.scope, Settings(sample = true), it.fake.accounts.toList()) {}
         vm.compose("work", Mode.new); runCurrent()
         val original = vm.editor!!
         original.edit { copy(to = "maya@paper.example", subject = "Proofs", body = "Are these final?") }

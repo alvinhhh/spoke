@@ -71,7 +71,10 @@ internal open class TestHost(
     var settings = Settings(sample = true)
     override val auth = Authorization(ledger, mapOf(Provider.gmail to google, Provider.graph to microsoft), scope, io)
     override val resolver: ContentResolver get() = error("No files in this test")
-    override suspend fun engine(sample: Boolean) = engine
+    override suspend fun engine(sample: Boolean): Engine {
+        if (sample && fake.accounts.isEmpty()) fake.install()
+        return engine
+    }
     override suspend fun settings() = settings
     override fun save(settings: Settings) { this.settings = settings }
     override fun schedule(sample: Boolean, due: Long?) { scheduled += due }

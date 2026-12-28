@@ -12,6 +12,7 @@ settings:
     SWIFT_VERSION: "5.0"
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     PRODUCT_MODULE_NAME: Spoke
+    SPOKE_DISPLAY_NAME: Spoke
     MARKETING_VERSION: 0.1.0
     CURRENT_PROJECT_VERSION: 1
     CODE_SIGN_STYLE: Automatic
@@ -80,6 +81,20 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: "$(SPOKE_MOBILE_IDENTIFIER)"
         TARGETED_DEVICE_FAMILY: "1,2"
         SUPPORTS_MACCATALYST: NO
+  # Xcode and command-line tests share a background-only host. Its build
+  # products stay separate from the app even in the same DerivedData folder.
+  SpokeMacTestHost:
+    type: application
+    platform: macOS
+    sources: [Spoke]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.spoke.mail.mac.testhost
+        CONFIGURATION_BUILD_DIR: "$(BUILD_DIR)/$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)/TestHost"
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: MacTestHost.plist
+        CODE_SIGN_IDENTITY: "-"
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) SPOKE_TEST_HOST"
   SpokeTests:
     type: bundle.unit-test
     platform: macOS
@@ -91,14 +106,15 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         CODE_SIGN_IDENTITY: "-"
         OTHER_LDFLAGS: ""
-        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Spoke.app/Contents/MacOS/Spoke"
+        CONFIGURATION_BUILD_DIR: "$(BUILD_DIR)/$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)/TestHost"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/SpokeMacTestHost.app/Contents/MacOS/SpokeMacTestHost"
         BUNDLE_LOADER: "$(TEST_HOST)"
     dependencies:
-      - target: SpokeMac
+      - target: SpokeMacTestHost
   SpokeMobileTests:
     type: bundle.unit-test
     platform: iOS
-    sources: [MobileTests, MailTests/ServerRoutingTests.swift]
+    sources: [MobileTests, MailTests/ServerRoutingTests.swift, MailTests/TabletShortcutTests.swift]
     settings:
       base:
         PRODUCT_MODULE_NAME: SpokeMobileTests
@@ -121,7 +137,7 @@ schemes:
   SpokeTest:
     build:
       targets:
-        SpokeMac: all
+        SpokeMacTestHost: [test]
         SpokeTests: [test]
     test:
       targets: [SpokeTests]

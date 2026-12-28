@@ -36,9 +36,9 @@ struct HandoffSheet: View {
         .onChange(of: handoff.editor.busy || handoff.editor.inOutbox) { handoff.editorChanged() }
         .onChange(of: handoff.page == .done) { if handoff.page == .done { dismiss() } }
         .onChange(of: spoken) { if let spoken { AccessibilityNotification.Announcement(spoken).post() } }
-        .confirmationDialog("Close without adding this text?", isPresented: $isLeaving, titleVisibility: .visible) {
-            Button("Close", role: .destructive) { dismiss() }
-            Button("Keep reviewing", role: .cancel) {}
+        .mailPrompt("Close without adding this text?", isPresented: $isLeaving, titleVisibility: .visible) {
+            MailPromptAction("Keep reviewing", role: .cancel) {}
+            MailPromptAction("Close", role: .destructive) { dismiss() }
         } message: {
             Text("The returned text will be lost. Your draft stays as it is.")
         }

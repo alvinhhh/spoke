@@ -19,7 +19,7 @@ struct NativeToken: Sendable, CustomStringConvertible, CustomDebugStringConverti
     let accessToken: String
     let subject: String
     let expiresAt: Int64
-    // On iOS, persist the Google user archive only after verifying the mail profile.
+    // Persist the per-account SDK cache only after verifying the mail profile.
     let credential: Data?
 
     var description: String { "NativeToken(redacted)" }
@@ -27,7 +27,7 @@ struct NativeToken: Sendable, CustomStringConvertible, CustomDebugStringConverti
 }
 
 enum NativeIdentityError: Error {
-    case unavailable, configuration, busy, cancelled, interactionRequired
+    case unavailable, configuration, busy, cancelled, signInTimeout, interactionRequired
     case missingConsent, wrongAccount, authenticationFailed
     case offline, rateLimited, locked
 }
@@ -35,7 +35,7 @@ enum NativeIdentityError: Error {
 @MainActor
 protocol IdentityProviding {
     func signInMicrosoft(clientId: String, hint: String?, presenting: IdentityPresenter) async throws -> NativeToken
-    func renewMicrosoft(clientId: String, subject: String, forceRefresh: Bool) async throws -> NativeToken
+    func renewMicrosoft(clientId: String, subject: String, credential: Data?, forceRefresh: Bool) async throws -> NativeToken
     func microsoftSubjects(clientId: String) throws -> [String]
     func disconnectMicrosoft(clientId: String, subject: String) throws
     func discardGoogleSession()
@@ -128,7 +128,7 @@ final class NativeIdentity: IdentityProviding {
 
     // MARK: Microsoft
 
-    #if canImport(MSAL)
+    #if canImport(MSAL) && !SPOKE_LOCAL_MAC
     private static let graphScopes = ["User.Read", "Mail.ReadWrite", "Mail.Send"]
 
     private func microsoft(_ clientId: String) throws -> MSALPublicClientApplication {
@@ -167,7 +167,15 @@ final class NativeIdentity: IdentityProviding {
     #endif
 
     func signInMicrosoft(clientId: String, hint: String? = nil, presenting: IdentityPresenter) async throws -> NativeToken {
-        #if canImport(MSAL)
+        #if os(macOS) && SPOKE_LOCAL_MAC
+        guard Self.interactive == nil else { throw NativeIdentityError.busy }
+        guard Self.registered(LocalMicrosoft.scheme), let window = presenting.view.window else {
+            throw NativeIdentityError.configuration
+        }
+        Self.interactive = UUID()
+        defer { Self.interactive = nil }
+        return try await LocalMicrosoft().signIn(clientId: clientId, hint: hint, window: window)
+        #elseif canImport(MSAL)
         guard Self.interactive == nil else { throw NativeIdentityError.busy }
         let attempt = UUID()
         Self.interactive = attempt
@@ -197,9 +205,12 @@ final class NativeIdentity: IdentityProviding {
         #endif
     }
 
-    func renewMicrosoft(clientId: String, subject: String,
+    func renewMicrosoft(clientId: String, subject: String, credential: Data?,
                         forceRefresh: Bool = false) async throws -> NativeToken {
-        #if canImport(MSAL)
+        #if os(macOS) && SPOKE_LOCAL_MAC
+        guard let credential, !credential.isEmpty else { throw NativeIdentityError.interactionRequired }
+        return try await LocalMicrosoft().renew(clientId: clientId, subject: subject, credential: credential, forceRefresh: forceRefresh)
+        #elseif canImport(MSAL)
         guard !subject.isEmpty else { throw NativeIdentityError.wrongAccount }
         do {
             try Task.checkCancellation()
@@ -219,7 +230,10 @@ final class NativeIdentity: IdentityProviding {
     }
 
     func microsoftSubjects(clientId: String) throws -> [String] {
-        #if canImport(MSAL)
+        #if os(macOS) && SPOKE_LOCAL_MAC
+        // The local build keeps each account's cache in its own vault record.
+        return []
+        #elseif canImport(MSAL)
         do { return try microsoft(clientId).allAccounts().compactMap(\.identifier) } catch { throw Self.category(of: error) }
         #else
         throw NativeIdentityError.unavailable
@@ -227,7 +241,10 @@ final class NativeIdentity: IdentityProviding {
     }
 
     func disconnectMicrosoft(clientId: String, subject: String) throws {
-        #if canImport(MSAL)
+        #if os(macOS) && SPOKE_LOCAL_MAC
+        // Removing the vault record also removes this account's MSAL cache.
+        return
+        #elseif canImport(MSAL)
         guard !subject.isEmpty else { throw NativeIdentityError.wrongAccount }
         do {
             let app = try microsoft(clientId)

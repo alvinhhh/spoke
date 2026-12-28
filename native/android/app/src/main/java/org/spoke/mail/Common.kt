@@ -113,13 +113,12 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
                                preview: String? = null, time: String = "", fullTime: String = time, unread: Boolean = false,
                                count: Int = 1, files: Boolean = false, starred: Boolean = false,
                                hasDraft: Boolean = false, copies: String? = null, searchPreview: AnnotatedString? = null,
-                               previewLines: Int? = null, earlierMatchTime: String? = null, latestTime: Boolean = false,
-                               showAccount: Boolean = true) {
+                               previewLines: Int? = null, earlierMatchTime: String? = null, latestTime: Boolean = false) {
     val type = MaterialTheme.typography
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val fontScale = LocalDensity.current.fontScale
     val accountName = vm.listAccountName(accountId)
-    val account = if (showAccount && vm.filter == null && vm.accounts.size > 1) accountName else ""
+    val account = if (vm.filter == null && vm.accounts.size > 1) accountName else ""
     val accountDescription = listOfNotNull(accountName.takeIf { it.isNotBlank() },
         vm.account(accountId)?.email?.takeIf { it.isNotBlank() && it != accountName }).joinToString(", ").ifBlank { accountId }
     // TalkBack can prefer a single icon description over all the text in a merged row.

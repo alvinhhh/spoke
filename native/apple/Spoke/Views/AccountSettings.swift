@@ -1,0 +1,207 @@
+import SwiftUI
+
+/// The one line beside an account in Settings. The account's own page shows the details.
+enum AccountAttention {
+    static func summary(for account: MailAccount, offer: AddressChange?, issue: String?,
+                        status: MailStatus?, now: Date = Date()) -> String? {
+        if let offer, offer.matches(account, at: now) { return "Review the address change." }
+        if let issue { return issue }
+        guard let status, status.failed > 0 else { return nil }
+        return status.failed == 1 ? "One change needs attention." : "\(status.failed) changes need attention."
+    }
+}
+
+struct AttentionText: View {
+    let message: String
+    init(_ message: String) { self.message = message }
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(MailColor.flag).accessibilityHidden(true)
+            Text(message).foregroundStyle(MailColor.ink)
+                .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+struct AccountSummary: View {
+    @Environment(Workspace.self) private var model
+    let account: MailAccount
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Circle().fill(account.color).frame(width: 7, height: 7)
+                .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 2 }
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: account.shortName).mailAddressLayout().foregroundStyle(MailColor.ink)
+                Text(verbatim: account.sample ? "Sample · \(account.email)" : account.provider.title)
+                    .mailAddressLayout().font(.callout).foregroundStyle(MailColor.secondary)
+                if let message = AccountAttention.summary(for: account, offer: model.addressChanges[account.id],
+                                                          issue: model.syncIssues[account.id],
+                                                          status: model.mailFailures[account.id]) {
+                    AttentionText(message).font(.callout)
+                }
+            }
+            .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// A full-width text action. The Mac's default form buttons are hard to scan in a long list.
+struct SettingsAction: View {
+    let title: String
+    var role: ButtonRole?
+    let action: () -> Void
+
+    init(_ title: String, role: ButtonRole? = nil, action: @escaping () -> Void) {
+        self.title = title
+        self.role = role
+        self.action = action
+    }
+
+    var body: some View {
+        Button(role: role, action: action) {
+            Text(title).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                #if os(macOS)
+                .foregroundStyle(role == .destructive ? Color.red : MailColor.accent)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                #endif
+        }
+        #if os(macOS)
+        .buttonStyle(.plain)
+        #endif
+    }
+}
+
+/// Everything here belongs to one account. Its address stays in the title while the page scrolls.
+struct AccountSettings: View {
+    private enum Panel: String, Identifiable {
+        case signature, snippets, ai, tracking, labels, achievements
+        var id: Self { self }
+    }
+
+    @Environment(Workspace.self) private var model
+    let account: MailAccount
+    /// Held by Settings because removing the account also removes this page.
+    @Binding var progress: String?
+    @State private var panel: Panel?
+    @State private var reviewing: AddressChange?
+    @State private var removing: MailAccount?
+
+    var body: some View {
+        Form {
+            status
+            Section("Writing and sending") {
+                action("Signature…") { panel = .signature }
+                action("Snippets…") { panel = .snippets }
+                action(model.enabledAI.contains(account.id) || model.deviceMailboxes.contains(account.id)
+                       ? "AI settings…" : "Set up AI…") { panel = .ai }
+                action("Tracking and receipts…") { panel = .tracking }
+            }
+            Section("Inbox") {
+                action("Auto-labels…") { panel = .labels }
+                action("Achievements…") { panel = .achievements }
+                if let alerts = model.alerts { ReminderAlertSetting(alerts: alerts, account: account) }
+            }
+            Section {
+                if !account.sample {
+                    ReviewAccess(account: account)
+                        #if os(macOS)
+                        .menuStyle(.button).buttonStyle(.plain).foregroundStyle(MailColor.accent)
+                        #endif
+                        .accessibilityValue(Text(verbatim: account.email))
+                        .help(Text(verbatim: account.email))
+                }
+                action("Remove account…", role: .destructive) { removing = account }
+            } footer: {
+                Text("Removing \(account.email) from this device also deletes local drafts, queued mail and scheduled mail.")
+                    .mailAddressLayout().fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .formStyle(.grouped)
+        .disabled(progress != nil || model.working)
+        .sheet(item: $panel) { panel in
+            switch panel {
+            case .signature: SignatureSettings(account: account)
+            case .snippets: SnippetSettings(account: account)
+            case .ai: AISettings(account: account)
+            case .tracking:
+                if let engine = model.engine { DeliveryOptionsSheet(engine: engine, account: account) }
+            case .labels: AutoLabels(account: account)
+            case .achievements: AchievementSettings(account: account)
+            }
+        }
+        .mailPrompt("Change the sending address?", isPresented: Binding(get: { reviewing != nil },
+                set: { if !$0 { reviewing = nil } }), presenting: reviewing) { offer in
+            MailPromptAction("Use new address") {
+                run("Changing address…") { try await model.confirmAddress(offer) }
+            }
+            MailPromptAction("Cancel", role: .cancel) {}.keyboardShortcut(.defaultAction)
+        } message: { offer in
+            Text("From \(offer.previousAddress)\nTo \(offer.newAddress)\n\nSaved drafts will use the new address. Queued messages will stay in Outbox for review. Sign in again to resume syncing.")
+        }
+        .mailPrompt("Remove from this device?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+                            titleVisibility: .visible, presenting: removing) { selected in
+            MailPromptAction("Remove account and unsent mail", role: .destructive) {
+                run("Removing \(selected.email)…") { try await model.remove(selected, discard: true) }
+            }
+            MailPromptAction("Cancel", role: .cancel) {}
+        } message: { selected in
+            Text(ProviderAccess.removalMessage(for: selected))
+        }
+    }
+
+    private var status: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: account.email)
+                    .mailAddressLayout().font(.headline).textSelection(.enabled)
+                    .accessibilityAddTraits(.isHeader)
+                Text(account.sample ? "Sample account" : account.provider.title)
+                    .font(.callout).foregroundStyle(MailColor.secondary)
+            }.fixedSize(horizontal: false, vertical: true)
+            if let offer = model.addressChanges[account.id], offer.matches(account) {
+                AttentionText("This account’s address changed.")
+                action("Review address change…") { reviewing = offer }
+            } else if let message = model.syncIssues[account.id] {
+                AttentionText(message)
+            }
+            if let failures = model.mailFailures[account.id] {
+                if let lost = failures.lostEdits, lost > 0 {
+                    AttentionText(lost == 1 ? "One change couldn’t be verified. The message moved or disappeared." :
+                                    "\(lost) changes couldn’t be verified. Messages moved or disappeared.")
+                    action("Dismiss notice") { resolve(missing: true) }
+                }
+                if failures.retryableChanges > 0 {
+                    action("Retry failed changes") { resolve(missing: false) }
+                }
+            }
+            if !account.sample {
+                action("Sign in again") { model.signIn(account.provider, existing: account) }
+            }
+        }
+    }
+
+    private func action(_ title: String, role: ButtonRole? = nil, perform: @escaping () -> Void) -> some View {
+        SettingsAction(title, role: role, action: perform)
+            .accessibilityValue(Text(verbatim: account.email))
+            .help(Text(verbatim: account.email))
+    }
+
+    private func resolve(missing: Bool) {
+        run("Updating changes…") { try await model.resolveChanges(account, dismissMissing: missing) }
+    }
+
+    private func run(_ label: String, _ work: @escaping @MainActor () async throws -> Void) {
+        guard progress == nil else { return }
+        progress = label
+        Task { @MainActor in
+            defer { progress = nil }
+            do { try await work() }
+            catch { model.show(error) }
+        }
+    }
+}

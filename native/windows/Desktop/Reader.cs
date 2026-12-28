@@ -47,7 +47,7 @@ internal sealed partial class Workspace
     {
         AutomationProperties.SetName(readerPane, "Message");
         AutomationProperties.SetLandmarkType(readerPane, AutomationLandmarkType.Main);
-        replyButton = Command("Reply", "\uE97A", "R", () => Compose(ComposeMode.Reply));
+        replyButton = Command("Reply", "\uE97A", "Enter or R", () => Compose(ComposeMode.Reply));
         replyAll = Command("Reply all", "\uE8C2", "A", () => Compose(ComposeMode.ReplyAll));
         openDraft = Command("Open draft", "\uE70F", "", OpenConversationDraft);
         AutomationProperties.SetName(openDraft, "Open draft");
@@ -189,7 +189,7 @@ internal sealed partial class Workspace
             if (help.Length > 0) ToolTipService.SetToolTip(button, $"{Hint(name, keys)}\n{help}");
         }
         if (ActiveReplies is not { } bar) return;
-        Inline(bar.Reply, ReplyAction(rows), ReplyLabel(rows, compact: false), "R");
+        Inline(bar.Reply, ReplyAction(rows), ReplyLabel(rows, compact: false), "Enter or R");
         Inline(bar.ReplyAll, ReplyAction(rows, all: true), ReplyLabel(rows, all: true, compact: false), "A");
         Inline(bar.Forward, "Forward", "Forward", "F");
     }
@@ -217,6 +217,13 @@ internal sealed partial class Workspace
         button.UseSystemFocusVisuals = true;
         Name(button, label, keys);
         AutomationProperties.SetAutomationId(button, id);
+        // A search match can be several screens above the reply controls.
+        // Tab and assistive technology must reveal the button that took focus.
+        button.GotFocus += (_, _) =>
+        {
+            if (button.FocusState != FocusState.Pointer && ActiveReplies?.Panel == panel)
+                button.StartBringIntoView(new() { AnimationDesired = false });
+        };
         button.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) => pressed = Current()), true);
         button.AddHandler(UIElement.PointerCanceledEvent, new PointerEventHandler((_, _) => pressed = null), true);
         return button;
@@ -227,7 +234,7 @@ internal sealed partial class Workspace
     private ReplyControls NewReplyActions()
     {
         var panel = new Flow { Margin = new(0, 16, 0, 0) };
-        var reply = InlineReply(panel, "Reply", ComposeMode.Reply, "R", "ConversationReply");
+        var reply = InlineReply(panel, "Reply", ComposeMode.Reply, "Enter or R", "ConversationReply");
         var all = InlineReply(panel, "Reply all", ComposeMode.ReplyAll, "A", "ConversationReplyAll");
         var forward = InlineReply(panel, "Forward", ComposeMode.Forward, "F", "ConversationForward");
         panel.Children.Add(reply);

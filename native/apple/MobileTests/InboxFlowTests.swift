@@ -472,6 +472,22 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testDelayedDoneCannotFileAnOpenReplyOrASelectionIncludingIt() async throws {
+        try await withInbox { mail, _ in
+            let session = try await reply(to: quote, in: mail)
+            write("Keep this attached to the print run.", in: session)
+            mail.perform(.archive, label: "Done", on: [quote])
+            mail.perform(.archive, label: "Done", on: [weekend, quote])
+            session.autosave(session.draft)
+            try await until { session.status.save == .saved && !mail.fetching }
+            XCTAssertTrue(mail.undo.isEmpty)
+            XCTAssertTrue(mail.areInInbox([quote, weekend]))
+            XCTAssertEqual(mail.editor?.id, session.id)
+            XCTAssertEqual(mail.selection, quote)
+            XCTAssertNil(mail.failure)
+        }
+    }
+
     func testBackgroundingKeepsTheLatestReplyAndArchiveAfterReopening() async throws {
         try await withInbox { mail, directory in
             let session = try await reply(to: quote, in: mail)

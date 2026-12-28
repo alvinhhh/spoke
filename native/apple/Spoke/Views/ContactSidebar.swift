@@ -1,22 +1,25 @@
 #if os(macOS)
 import SwiftUI
 
-/// The selected conversation is the only source of context. Moving the cursor
-/// cancels the lookup without opening the reader, sending mail or starting AI.
+/// Contact, attachments and actions follow the selection. Opens follows the
+/// mailbox and remains available without a selected conversation.
 struct ContactSidebar: View {
     @Environment(Workspace.self) private var model
     let collapse: () -> Void
     @State private var pane: Pane = .contact
     @State private var result: ContactResult?
     @State private var retry = 0
+    @State private var activity = OpenActivitySession()
+    @State private var activityRefresh = 0
 
     private enum Pane: String, CaseIterable {
-        case contact = "Contact", files = "Attachments", actions = "Actions"
+        case contact = "Contact", files = "Attachments", actions = "Actions", opens = "Opens"
         var icon: String {
             switch self {
             case .contact: "person.crop.circle"
             case .files: "paperclip"
             case .actions: "bolt"
+            case .opens: "eye"
             }
         }
     }
@@ -24,9 +27,16 @@ struct ContactSidebar: View {
     var body: some View {
         let row = model.marked.isEmpty && !model.selecting ? model.selectedRow : nil
         let visit = row.flatMap { model.contactVisit(for: $0.id) }
+        let scope = model.openActivityScope(accountId: model.accountId, revision: activity.revision)
         VStack(spacing: 0) {
             header
-            if let row, let visit {
+            if pane == .opens, activity.visible(in: scope) {
+                ScrollView {
+                    OpenActivityPane(session: activity, scope: scope, refresh: { activityRefresh &+= 1 },
+                                     open: { model.requestOpenActivity($0, in: $1) })
+                        .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 20)
+                }
+            } else if let row, let visit {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
                         switch pane {
@@ -57,6 +67,8 @@ struct ContactSidebar: View {
                             })
                         case .actions:
                             actions(row, visit: visit)
+                        case .opens:
+                            EmptyView()
                         }
                     }
                     .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 20)
@@ -73,6 +85,11 @@ struct ContactSidebar: View {
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Conversation sidebar")
         .modifier(ContactLookup(visit: pane == .contact ? visit : nil, retry: retry, result: $result))
+        .modifier(OpenActivityLookup(session: activity, accountId: model.accountId,
+                                     opened: pane == .opens, refresh: activityRefresh))
+        .onChange(of: activity.visible(in: scope)) { _, visible in
+            if !visible, pane == .opens { pane = .contact }
+        }
     }
 
     private var header: some View {
@@ -83,7 +100,8 @@ struct ContactSidebar: View {
             .help("Hide contact sidebar  ⌘.").accessibilityLabel("Hide contact sidebar")
             .accessibilityIdentifier("sidebar.toggleContact")
             Spacer(minLength: 10)
-            ForEach(Pane.allCases, id: \.self) { item in
+            ForEach(Pane.allCases.filter { $0 != .opens || activity.visible(in:
+                model.openActivityScope(accountId: model.accountId, revision: activity.revision)) }, id: \.self) { item in
                 let active = pane == item
                 Button { pane = item } label: {
                     Image(systemName: item.icon)
@@ -92,7 +110,7 @@ struct ContactSidebar: View {
                         .background(active ? MailColor.inboxSelection : .clear, in: RoundedRectangle(cornerRadius: 6))
                         .contentShape(Rectangle())
                 }
-                .accessibilityLabel(item.rawValue).help(item.rawValue)
+                .accessibilityLabel(item.rawValue).help(item == .opens ? "Recent opens" : item.rawValue)
                 .accessibilityAddTraits(active ? .isSelected : [])
                 .accessibilityIdentifier("sidebar." + item.rawValue)
             }
@@ -124,7 +142,6 @@ struct ContactSidebar: View {
 
     private func identity(_ contact: MailContact, visit: ContactVisit) -> some View {
         let account = visit.account
-        let accountLabel = MailAccount.inboxLabels(model.accounts)[account.id] ?? account.shortName
         let color = account.color
         let isNamed = !contact.name.isEmpty && contact.name != contact.email
         let monogram = (isNamed ? contact.name : contact.email).split(whereSeparator: \.isWhitespace)
@@ -155,18 +172,20 @@ struct ContactSidebar: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Button { model.writeTo(contact, for: visit.key) } label: {
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    Image(systemName: "square.and.pencil").font(.system(size: 12))
-                    Text("Write from " + accountLabel)
-                        .multilineTextAlignment(.leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                }.font(.system(size: 12, weight: .medium)).foregroundStyle(MailColor.accent)
-                    .padding(.vertical, 7).padding(.horizontal, 4).contentShape(Rectangle())
+            if model.editor?.replyThread == nil {
+                Button { model.writeTo(contact, for: visit.key) } label: {
+                    HStack(alignment: .firstTextBaseline, spacing: 5) {
+                        Image(systemName: "square.and.pencil").font(.system(size: 12))
+                        Text("New message")
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }.font(.system(size: 12, weight: .medium)).foregroundStyle(MailColor.read)
+                        .padding(.vertical, 7).padding(.horizontal, 4).contentShape(Rectangle())
+                }
+                .buttonStyle(QuietButton()).help("New message from " + account.email).padding(.leading, 42)
+                .accessibilityLabel("New message to \(contact.email) from \(account.email)")
+                .accessibilityIdentifier("contact.compose").disabled(model.working)
             }
-            .buttonStyle(QuietButton()).help("New message from " + account.email).padding(.leading, 42)
-            .accessibilityLabel("New message to \(contact.email) from \(account.email)")
-            .accessibilityIdentifier("contact.compose").disabled(model.working)
         }
     }
 

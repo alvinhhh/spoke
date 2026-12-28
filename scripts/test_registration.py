@@ -39,30 +39,12 @@ class RegistrationTests(unittest.TestCase):
         for env in ({}, {"SPOKE_APPLE_SPEC": "registered.yml"}):
             for platform in ("simulator", "macos", "test", "ios"):
                 check(platform, "Debug", env)
-        check("macos", "Debug", {"SPOKE_SAMPLE": "1"})
 
-    def test_sample_requires_its_own_mac_build(self):
-        sample = {"SPOKE_SAMPLE": "1"}
-        for platform, overrides in [
-            ("ios", {}), ("test", {}), ("macos", {"SPOKE_BENCHMARK": "1"}),
-            ("macos", {"SPOKE_APPLE_SPEC": "custom.yml"}), ("macos", {"SPOKE_SAMPLE": "true"}),
-            ("macos", {"SPOKE_SAMPLE": ""}), ("macos", {"SPOKE_BENCHMARK": "yes"}),
-        ]:
-            with self.subTest(platform=platform, overrides=overrides), self.assertRaises(ValueError):
-                check(platform, "Release", {**sample, **overrides})
-        with tempfile.TemporaryDirectory() as directory:
-            bundle = Path(directory) / "Contents"
-            (bundle / "MacOS").mkdir(parents=True)
-            (bundle / "MacOS/Spoke").touch()
-            for identifier in ("org.spoke.mail", "org.spoke.mail.sample"):
-                (bundle / "Info.plist").write_bytes(plistlib.dumps({
-                    "CFBundleIdentifier": identifier, "CFBundleExecutable": "Spoke",
-                }))
-                if identifier.endswith(".sample"):
-                    check("macos", "Release", sample, directory)
-                else:
-                    with self.assertRaises(ValueError):
-                        check("macos", "Release", sample, directory)
+    def test_removed_sample_build_never_opens_saved_mail(self):
+        for target in ("macos", "ios", "simulator", "test"):
+            for value in ("1", "true", ""):
+                with self.subTest(target=target, value=value), self.assertRaises(ValueError):
+                    check(target, "Debug", {"SPOKE_SAMPLE": value})
 
     def test_distribution_excludes_test_modes(self):
         for platform, config in (("simulator", "Release"), ("macos", "Debug"), ("test", "Release")):
@@ -138,6 +120,23 @@ class RegistrationTests(unittest.TestCase):
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(data)
                 verify()
+                if not ios:
+                    helper = bundle / "MacOS/spoke-signin"
+                    notices = resources / "LocalSignInNotices.txt"
+                    env["SPOKE_DISTRIBUTION"] = "0"
+                    with self.assertRaisesRegex(ValueError, "helper"):
+                        verify()
+                    helper.write_bytes(b"test")
+                    helper.chmod(0o755)
+                    with self.assertRaisesRegex(ValueError, "notices"):
+                        verify()
+                    notices.write_bytes(b"test")
+                    verify()
+                    env["SPOKE_DISTRIBUTION"] = "1"
+                    with self.assertRaisesRegex(ValueError, "Unexpected local"):
+                        verify()
+                    helper.unlink()
+                    notices.unlink()
                 for invalid in (b"", b"spoke.v1.benchmark", b"spoke.v1.callback",
                                 b"spoke.v1.mail:benchmarkSeed", b"spoke.v1.mail:synthetic-probe-client"):
                     executable.write_bytes(invalid)

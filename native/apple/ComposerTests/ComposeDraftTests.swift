@@ -9,6 +9,37 @@ final class ComposeDraftTests: XCTestCase {
         draft.issues(identities: [work], attachmentLimit: limit, now: now)
     }
 
+    @MainActor
+    func testSendAndDoneEligibilityAndShortcuts() {
+        var draft = ComposeDraft(id: "d", accountId: "work", threadId: "thread", to: "a@b.co")
+        XCTAssertTrue(ComposerSendIntent.sendAndDone.isAvailable(for: draft, isForward: false))
+        XCTAssertFalse(ComposerSendIntent.sendAndDone.isAvailable(for: draft, isForward: true))
+        draft.sendAt = now.unixSeconds
+        XCTAssertFalse(ComposerSendIntent.sendAndDone.isAvailable(for: draft, isForward: false))
+        XCTAssertTrue(ComposerSendIntent.send.isAvailable(for: draft, isForward: false))
+        draft.sendAt = nil
+        draft.threadId = nil
+        XCTAssertFalse(ComposerSendIntent.sendAndDone.isAvailable(for: draft, isForward: false))
+        draft.threadId = ""
+        XCTAssertFalse(ComposerSendIntent.sendAndDone.isAvailable(for: draft, isForward: false))
+        XCTAssertEqual(ComposerCommand.sendAndDone.key, .return)
+        XCTAssertEqual(ComposerCommand.sendAndDone.modifiers, [.command, .shift])
+        XCTAssertEqual(ComposerCommand.send.modifiers, .command)
+    }
+
+    func testSendConfirmationBindsIntentAndExactDraft() {
+        var draft = ComposeDraft(id: "d", accountId: "work", threadId: "thread", to: "a@b.co", body: "Caf\u{e9}")
+        let confirmation = ComposerSendConfirmation(draft: draft, intent: .sendAndDone)
+        XCTAssertTrue(confirmation.approves(draft, intent: .sendAndDone))
+        XCTAssertFalse(confirmation.approves(draft, intent: .send))
+        draft.revision += 1
+        XCTAssertFalse(confirmation.approves(draft, intent: .sendAndDone))
+        draft = confirmation.draft
+        draft.body = "Cafe\u{301}"
+        XCTAssertEqual(draft, confirmation.draft)
+        XCTAssertFalse(confirmation.approves(draft, intent: .sendAndDone))
+    }
+
     func testDraftUsesTheHostFieldNames() throws {
         let draft = ComposeDraft(
             id: "d", accountId: "work", threadId: "t", to: "a@b.co",

@@ -80,6 +80,7 @@ struct MailboxSidebar: View {
                 mailbox(.starred)
                 mailbox(.snoozed)
                 mailbox(.reminders)
+                mailbox(.archive)
             }
             VStack(spacing: 0) {
                 row(MailCommand.drafts.spec.0, icon: MailCommand.drafts.spec.1, count: draftCount) {
@@ -93,7 +94,7 @@ struct MailboxSidebar: View {
                 .accessibilityIdentifier("sidebar.more")
                 .accessibilityValue(moreExpanded ? "Expanded" : "Collapsed")
                 if moreExpanded || !model.outbox.isEmpty || model.sheet == .outbox { outbox }
-                ForEach([MailView.archive, .all, .trash]) { view in
+                ForEach([MailView.all, .trash]) { view in
                     if moreExpanded || isCurrent(view) { mailbox(view) }
                 }
             }
@@ -117,6 +118,8 @@ struct MailboxSidebar: View {
             ForEach(Array(model.accounts.enumerated()), id: \.element.id) { index, account in
                 accountChoice(account.inboxAccessibilityName, id: account.id, digit: index + 1)
             }
+            Divider()
+            Button("Manage accounts…") { MailCommand.accounts.run(in: model) }
         } label: {
             line(label, active: true) {
                 if let account = model.selectedAccount, let mark = MailAccount.inboxMarks(model.accounts)[account.id] {

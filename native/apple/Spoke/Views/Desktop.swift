@@ -10,8 +10,11 @@ struct AccountChoices: View {
         choice("All accounts", id: nil, digit: 0)
         Divider()
         ForEach(Array(model.accounts.enumerated()), id: \.element.id) { offset, account in
-            choice(account.shortName, id: account.id, digit: offset + 1)
+            choice(model.mailboxName(account), id: account.id, digit: offset + 1)
         }
+        Divider()
+        Button("Manage accounts…") { MailCommand.accounts.run(in: model) }
+            .disabled(!model.canChooseAccount)
     }
 
     private func choice(_ name: String, id: String?, digit: Int) -> some View {
@@ -70,6 +73,11 @@ struct DesktopColumns: Equatable {
     private static let previewMinimum: CGFloat = 352
     private static let readerAndDivider: CGFloat = 440 + 8
 
+    static func narrowReply(width: CGFloat, mailboxes: Bool) -> Bool {
+        // Keep the recipient, reply controls and an earlier excerpt readable together.
+        width < (mailboxes ? mailboxMinimum : 0) + 620 + contactMinimum
+    }
+
     static func narrowSplit(width: CGFloat, mailboxes: Bool, split: Bool) -> Bool {
         // The compact rail can leave room for both a preview and the contact.
         let minimum = mailboxes ? railWidth + previewMinimum + readerAndDivider : sideBySide
@@ -103,23 +111,25 @@ struct DesktopColumns: Equatable {
 struct DesktopMail: View {
     @Environment(Workspace.self) private var model
     @Environment(\.inboxCounts) private var counts
-    @Environment(\.locale) private var locale
     @AppStorage("readerBesideList") private var split = false
     @AppStorage("showMailShortcuts") private var showShortcuts = false
     @AppStorage("compactList") private var compact = false
     @AppStorage("showMailboxSidebar") private var mailboxes = true
     @AppStorage("showContactSidebar") private var showContact = true
     @AppStorage("showContactInNarrowSplit") private var narrowContact = false
+    @State private var narrowReplyContact = false
     @State private var mailboxMenu = false
     @FocusState private var searching: Bool
     @State private var activatingSearch = false
 
     var body: some View {
         let reading = !split && model.readerPresented && model.selectedRow != nil
+        let replying = model.editor?.replyThread != nil
         GeometryReader { layout in
             // Preserve the user's wide layout when a smaller window needs the room for the message.
             let narrow = DesktopColumns.narrowSplit(width: layout.size.width, mailboxes: mailboxes, split: split)
-            let contact = narrow ? $narrowContact : $showContact
+            let needsRoom = replying && DesktopColumns.narrowReply(width: layout.size.width, mailboxes: mailboxes)
+            let contact = needsRoom ? $narrowReplyContact : (narrow ? $narrowContact : $showContact)
             let columns = DesktopColumns(width: layout.size.width, mailboxes: mailboxes, contact: contact.wrappedValue, split: split)
             VStack(spacing: 0) {
                 HStack(spacing: 0) {
@@ -138,6 +148,7 @@ struct DesktopMail: View {
                         .frame(width: columns.left)
                         .background(MailColor.sidebar)
                         .padding(.top, columns.rail ? DesktopColumns.bar : 0)
+                        .disabled(replying)
                     }
                     VStack(spacing: 0) {
                         if !split || columns.center < DesktopColumns.sideBySide {
@@ -147,13 +158,23 @@ struct DesktopMail: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                     .frame(width: columns.center)
+                    .disabled(replying)
+                    .opacity(replying ? 0 : 1)
+                    .accessibilityHidden(replying)
+                    .overlay {
+                        if let session = model.editor, let thread = session.replyThread {
+                            ConversationReply(session: session, thread: thread)
+                                .id(session.id)
+                        }
+                    }
                     if contact.wrappedValue {
                         ContactSidebar { contact.wrappedValue = false }
                             .frame(width: columns.right)
+                            .disabled(replying)
                             .overlay(alignment: .leading) { sidebarEdge }
                     }
                 }
-                if showShortcuts && model.marked.isEmpty && !model.selecting {
+                if showShortcuts && !replying && model.marked.isEmpty && !model.selecting {
                     shortcuts(reading)
                 }
             }
@@ -161,7 +182,7 @@ struct DesktopMail: View {
             .focusedSceneValue(\.contactSidebar, contact)
         }
         .background(MailColor.paper)
-        .background(KeyMonitor(model: model))
+        .background(KeyMonitor(model: model, suspended: mailboxMenu || activatingSearch || searching))
         .ignoresSafeArea(.container, edges: .top)
         .onChange(of: model.searchFocus) {
             if model.searchFocus {
@@ -192,7 +213,7 @@ struct DesktopMail: View {
     }
 
     @ViewBuilder private var sidebarControls: some View {
-        icon("Commands  ⌘K", "command") { model.sheet = .commands }
+        icon("Commands and shortcuts  ? / ⌘K", "command") { model.sheet = .commands }
         mailboxToggle
     }
 
@@ -242,8 +263,6 @@ struct DesktopMail: View {
                     .accessibilityHidden(reading)
                 if reading {
                     ReadingPane()
-                        .environment(\.inboxColumns, InboxColumns(width: width, locale: locale,
-                                                       unified: model.accountId == nil ? model.accounts : []))
                 }
             }
         }
@@ -326,10 +345,6 @@ struct DesktopMail: View {
                 } else {
                     mailboxPicker(includesAccounts: !mailboxes)
                 }
-                if model.isSample && mailboxes && !columns.rail {
-                    Text("Sample").font(.system(size: 12)).foregroundStyle(MailColor.secondary)
-                        .lineLimit(1).layoutPriority(-1)
-                }
                 InboxActivity()
                 Spacer(minLength: 0)
                 if !mailboxes {
@@ -387,16 +402,12 @@ struct DesktopMail: View {
                     .help("Switch account  ⌘0–9")
                 }
             }
-            if model.isSample && !hasSearch && width >= 598 && !reading {
-                Text("Sample").font(.system(size: 12)).foregroundStyle(MailColor.secondary)
-                    .accessibilityLabel("Sample inbox")
-            }
             InboxActivity().padding(.leading, 4)
             Spacer(minLength: 4)
             if reading, let row = model.selectedRow {
                 MessageNavigation(row: row)
                 separator
-                ReaderControls(row: row, includesFiling: !showShortcuts || model.selecting || !model.marked.isEmpty)
+                ReaderControls(row: row)
             } else {
                 if hasSearch, !split, width >= (mailboxes ? 660 : 810), let row = model.selectedRow {
                     MessageNavigation(row: row)
@@ -503,9 +514,7 @@ struct DesktopMail: View {
 
     private func shortcuts(_ reading: Bool) -> some View {
         HStack(spacing: 16) {
-            Text("Sample inbox").font(.system(size: 11)).foregroundStyle(MailColor.secondary)
-                .opacity(model.isSample ? 1 : 0).accessibilityHidden(!model.isSample)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            Spacer(minLength: 0)
             if searching {
                 hint("↩", "Results") { searching = false }
                 hint("Esc", "Close search") { model.search(""); searching = false }
@@ -514,12 +523,7 @@ struct DesktopMail: View {
                 hint("Esc", "Close search") { model.search("") }
             } else {
                 if reading {
-                    Group {
-                        hint("R", MailCommand.reply.label(in: model)) { MailCommand.reply.run(in: model) }.accessibilityIdentifier("reply")
-                        hint("⇧R", MailCommand.replyAll.label(in: model)) { MailCommand.replyAll.run(in: model) }.accessibilityIdentifier("replyAll")
-                        hint("F", MailCommand.forward.label(in: model)) { MailCommand.forward.run(in: model) }.accessibilityIdentifier("forward")
-                    }
-                    .disabled(model.working || !MailCommand.reply.available(in: model))
+                    hint("Esc", "Back to list") { model.readerPresented = false }
                 } else {
                     ViewThatFits(in: .horizontal) {
                         if !model.query.isEmpty {
@@ -534,15 +538,22 @@ struct DesktopMail: View {
                         }
                     }
                     if !split {
-                        hint("↩", "Open") { model.readSelection() }
-                        if model.marked.isEmpty && model.selection != nil {
-                            hint("R", MailCommand.reply.label(in: model)) { MailCommand.reply.run(in: model) }
-                                .disabled(model.working || !MailCommand.reply.available(in: model))
-                        }
+                        hint("↩", "Open") { MailCommand.open.run(in: model) }
+                            .disabled(!MailCommand.open.available(in: model))
                     }
                 }
-                hint("E", "Archive") { MailCommand.archive.run(in: model) }
-                hint("H", "Snooze") { MailCommand.snooze.run(in: model) }
+                if model.selectedRow != nil {
+                    hint(MailCommand.reply.shortcut(in: model), MailCommand.reply.label(in: model)) {
+                        MailCommand.reply.run(in: model)
+                    }
+                    .disabled(model.working || !MailCommand.reply.available(in: model))
+                }
+                if !reading && !split {
+                    hint("E", "Done") { MailCommand.archive.run(in: model) }
+                        .disabled(!MailCommand.archive.available(in: model))
+                        .help("Done (Archive)  E")
+                    hint("H", "Snooze") { MailCommand.snooze.run(in: model) }
+                }
                 hint("Z", "Undo") { MailCommand.undo.run(in: model) }
                     .disabled(!model.canUndo)
                 if !reading && !model.query.isEmpty {

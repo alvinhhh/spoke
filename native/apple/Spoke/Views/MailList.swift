@@ -1,10 +1,13 @@
 import SwiftUI
 
 enum SwipeCommand: String, CaseIterable, Identifiable {
-    case archive, read, star, snooze, trash
+    case archive, read, star, snooze, trash, moveToInbox
     var id: String { rawValue }
+    static var swipeChoices: [Self] { allCases.filter { $0 != .moveToInbox } }
     var title: String {
         switch self {
+        case .archive: return "Done"
+        case .moveToInbox: return "Move to Inbox"
         case .read: return "Read or unread"
         case .star: return "Add or remove star"
         default: return rawValue.capitalized
@@ -12,7 +15,8 @@ enum SwipeCommand: String, CaseIterable, Identifiable {
     }
     func icon(_ row: MailRow) -> String {
         switch self {
-        case .archive: return "archivebox"
+        case .archive: return "checkmark"
+        case .moveToInbox: return MailView.inbox.icon
         case .trash: return "trash"
         case .star: return row.starred ? "star.slash" : "star"
         case .snooze: return "clock"
@@ -21,16 +25,31 @@ enum SwipeCommand: String, CaseIterable, Identifiable {
     }
     var color: Color {
         switch self {
-        case .archive: return ComposerStyle.accentFill
+        case .archive, .moveToInbox: return ComposerStyle.accentFill
         case .read: return .blue
         case .snooze: return .indigo
         case .star: return .orange
         case .trash: return .red
         }
     }
-    @MainActor func run(_ row: MailRow, in model: Workspace) {
+    @MainActor static func filing(_ row: MailRow, in model: Workspace) -> Self? {
+        if row.isInInbox { return .archive }
+        return model.folder == .archive || row.folder == "archive" || !model.query.isEmpty ? .moveToInbox : nil
+    }
+
+    @MainActor func available(_ row: MailRow, in model: Workspace) -> Bool {
         switch self {
-        case .archive: model.perform(.archive, label: "Archived", on: [row.id])
+        case .archive: return row.isInInbox && model.canMarkDone([row.id])
+        case .moveToInbox: return !row.isInInbox && model.canFileConversations
+        default: return true
+        }
+    }
+
+    @MainActor func run(_ row: MailRow, in model: Workspace) {
+        guard available(row, in: model) else { return }
+        switch self {
+        case .archive: model.perform(.archive, label: "Done", on: [row.id])
+        case .moveToInbox: model.perform(.restore, label: "Moved to Inbox", on: [row.id])
         case .trash: model.perform(.trash, label: "Moved to Trash", on: [row.id])
         case .star: model.perform(.star(!row.starred), label: row.starred ? "Star removed" : "Starred", on: [row.id])
         case .read: model.perform(.read(row.unread), label: row.unread ? "Marked read" : "Marked unread", on: [row.id])
@@ -405,7 +424,7 @@ struct MailList: View {
         .background((selected || checked) ? MailColor.selected : Color.clear)
         #else
         .fixedSize(horizontal: false, vertical: true)
-        .modifier(SplitRowActions(row: row, layout: quickActions, enabled: allowsActions, compact: compact) {
+        .modifier(SplitRowActions(row: row, layout: quickActions, enabled: allowsActions, compact: compact, selected: selected) {
             activateSplitRow(row, command: $0)
         })
         .modifier(SplitInboxRowSurface(selected: selected || checked))
@@ -419,9 +438,11 @@ struct MailList: View {
                 mark(row)
             }
             ForEach(SwipeCommand.allCases) { item in
-                Button { item.run(row, in: model) } label: { Label(item.title, systemImage: item.icon(row)) }
+                if (item != .archive || row.isInInbox) && (item != .moveToInbox || !row.isInInbox) {
+                    Button { item.run(row, in: model) } label: { Label(item.title, systemImage: item.icon(row)) }
+                        .disabled(!item.available(row, in: model))
+                }
             }
-            Button("Move to Inbox") { model.perform(.restore, label: "Moved to Inbox", on: [row.id]) }
         }
         #if os(iOS)
         .swipeActions(edge: .leading) { swipe(leadingAction, row) }
@@ -432,7 +453,7 @@ struct MailList: View {
     #if os(macOS)
     private func activateSplitRow(_ row: MailRow, command: SwipeCommand? = nil) {
         let marking = model.selecting || NSEvent.modifierFlags.contains(.command)
-        // Archive can replace the button under the pointer with a different
+        // Filing can replace the button under the pointer with a different
         // conversation. Keep the click sequence on the list, across row removal.
         if let event = NSApp.currentEvent, event.type == .leftMouseUp || event.type == .leftMouseDown {
             if event.clickCount > 1, let previous = lastArchiveClick,
@@ -440,7 +461,7 @@ struct MailList: View {
                 lastArchiveClick = event.timestamp
                 return
             }
-            lastArchiveClick = !marking && command == .archive ? event.timestamp : nil
+            lastArchiveClick = !marking && (command == .archive || command == .moveToInbox) ? event.timestamp : nil
         }
         endSearchEditing()
         if marking { mark(row) }
@@ -453,8 +474,13 @@ struct MailList: View {
         if !model.marked.insert(row.id).inserted { model.marked.remove(row.id) }
     }
 
-    private func swipe(_ item: SwipeCommand, _ row: MailRow) -> some View {
-        Button { item.run(row, in: model) } label: { Label(item.title, systemImage: item.icon(row)) }.tint(item.color)
+    @ViewBuilder private func swipe(_ item: SwipeCommand, _ row: MailRow) -> some View {
+        if let command = item == .archive ? SwipeCommand.filing(row, in: model) : item {
+            if command != .moveToInbox || !row.isInInbox {
+                Button { command.run(row, in: model) } label: { Label(command.title, systemImage: command.icon(row)) }
+                    .tint(command.color).disabled(!command.available(row, in: model))
+            }
+        }
     }
 }
 
@@ -509,6 +535,7 @@ private struct SplitIndicators: ViewModifier {
 /// The timestamp and controls share the end of the sender line. Only the
 /// controls intercept clicks, and the conversation remains the focus target.
 private struct SplitRowActions: ViewModifier {
+    @Environment(Workspace.self) private var model
     @Environment(\.appearsActive) private var active
     @Environment(\.dynamicTypeSize) private var textSize
     @State private var hovered = false
@@ -516,18 +543,19 @@ private struct SplitRowActions: ViewModifier {
     let layout: SplitActionLayout
     let enabled: Bool
     let compact: Bool
+    let selected: Bool
     let run: (SwipeCommand) -> Void
 
     func body(content: Content) -> some View {
         let available = active && enabled && layout != .none && !textSize.isAccessibilitySize
-        let revealed = available && hovered
+        let revealed = available && (hovered || selected)
         let width = CGFloat(layout.rawValue) * SplitActionLayout.target
         content
             .environment(\.splitActionSlot, SplitActionSlot(width: width, revealed: revealed))
             .overlay(alignment: .topTrailing) {
                 if revealed {
                     HStack(spacing: 0) {
-                        ForEach(layout.commands) { command in
+                        ForEach(layout.commands.compactMap { $0 == .archive ? SwipeCommand.filing(row, in: model) : $0 }) { command in
                             Button { run(command) } label: {
                                 Image(systemName: command.icon(row))
                                     .font(.system(size: 13, weight: .medium))
@@ -537,6 +565,7 @@ private struct SplitRowActions: ViewModifier {
                             .buttonStyle(SplitActionStyle())
                             .focusable(false)
                             .help(command.splitTitle(row))
+                            .disabled(!command.available(row, in: model))
                         }
                     }
                     .accessibilityHidden(true)

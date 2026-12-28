@@ -261,7 +261,7 @@ class DoneNavigationTest {
         runCurrent()
         assertEquals(InboxEmptyState.Clear, vm.emptyInboxState())
         val notice = vm.notice!!
-        assertTrue(notice.text.contains("threads done"))
+        assertTrue(notice.text.contains("threads moved to Done"))
         assertEquals("Undo", notice.action)
         notice.perform(); runCurrent()
         assertFalse(vm.page!!.rows.isEmpty())

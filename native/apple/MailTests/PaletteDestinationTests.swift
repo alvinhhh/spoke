@@ -4,9 +4,66 @@ import XCTest
 
 @MainActor
 final class PaletteDestinationTests: XCTestCase {
+    func testInboxMembershipDecodesMissingNullAndExplicitValuesIndependentlyOfNewestFolder() throws {
+        let base = MailRow(accountId: "work", threadId: "quote", sender: "Maya", subject: "Estimate",
+                           preview: "", at: 1, unread: true, starred: false, count: 2,
+                           hasAttachments: false, category: "", reason: "", folder: "inbox")
+        let encoded = try JSONEncoder().encode(base)
+        let memberships: [Any?] = [nil, NSNull(), true, false]
+        for folder in ["inbox", "sent", "archive", "snoozed", "trash"] {
+            for membership in memberships {
+                var fields = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+                fields["folder"] = folder
+                fields["inInbox"] = membership
+                let row = try JSONDecoder().decode(MailRow.self, from: JSONSerialization.data(withJSONObject: fields))
+                let expected = membership as? Bool ?? (folder == "inbox")
+                XCTAssertEqual(row.isInInbox, expected, "\(folder), \(String(describing: membership))")
+                XCTAssertEqual(row.folder, folder)
+            }
+        }
+    }
+
+    func testDoneRequiresInboxMembershipAndDoneRowsOfferRestore() {
+        let mail = Workspace()
+        var row = MailRow(accountId: "work", threadId: "quote", sender: "Maya", subject: "Estimate",
+                          preview: "", at: 1, unread: true, starred: false, count: 2,
+                          hasAttachments: false, category: "", reason: "", folder: "sent", inInbox: true)
+        for view in [MailView.inbox, .sent, .all, .starred] {
+            mail.folder = view
+            mail.rows = [row]
+            mail.selection = row.id
+            XCTAssertTrue(MailCommand.archive.available(in: mail))
+            XCTAssertTrue(SwipeCommand.archive.available(row, in: mail))
+            XCTAssertEqual(SwipeCommand.filing(row, in: mail), .archive)
+        }
+        row.folder = "inbox"
+        row.inInbox = false
+        mail.rows = [row]
+        XCTAssertFalse(MailCommand.archive.available(in: mail))
+        XCTAssertFalse(SwipeCommand.archive.available(row, in: mail))
+        XCTAssertNil(SwipeCommand.filing(row, in: mail))
+        mail.query = "estimate"
+        XCTAssertEqual(SwipeCommand.filing(row, in: mail), .moveToInbox)
+        XCTAssertTrue(MailCommand.moveToInbox.available(in: mail))
+        mail.query = ""
+        for folder in ["archive", "sent"] {
+            row.folder = folder
+            mail.rows = [row]
+            mail.folder = .archive
+            XCTAssertEqual(SwipeCommand.filing(row, in: mail), .moveToInbox)
+            XCTAssertTrue(SwipeCommand.moveToInbox.available(row, in: mail))
+            XCTAssertTrue(MailCommand.moveToInbox.available(in: mail))
+            XCTAssertEqual(SwipeCommand.moveToInbox.title, "Move to Inbox")
+        }
+        mail.selection = nil
+        XCTAssertFalse(MailCommand.archive.available(in: mail))
+    }
+
     func testGoToCommandsLeaveSearchInTheSameMailboxWithoutActingOnTheSelection() throws {
         let destinations: [(String, MailCommand, MailView)] = [
             ("Go to Inbox", .inbox, .inbox),
+            ("Go to Done", .done, .archive),
+            ("Go to Archive", .done, .archive),
             ("Go to Sent", .sent, .sent),
             ("Go to Starred", .starred, .starred),
             ("Go to Snoozed", .snoozed, .snoozed),
@@ -46,6 +103,96 @@ final class PaletteDestinationTests: XCTestCase {
                 XCTAssertFalse(mail.hasPendingEdits, query)
             }
         }
+    }
+
+    func testDoneUsesTheExistingArchiveIdentityAndKeepsReminderCommandsDistinct() throws {
+        let mail = Workspace()
+        XCTAssertEqual(MailView.archive.title, "Done")
+        XCTAssertEqual(MailView.archive.id, "archive")
+        XCTAssertEqual(String(decoding: try JSONEncoder().encode(MailView.archive), as: UTF8.self), "\"archive\"")
+        XCTAssertEqual(MailAction.archive.kind, "archive")
+        XCTAssertEqual(MailCommand.archive.id, "archive")
+        XCTAssertEqual(SwipeCommand.archive.id, "archive")
+        XCTAssertEqual(SwipeCommand.swipeChoices, [.archive, .read, .star, .snooze, .trash])
+        XCTAssertEqual(MailCommand.archive.label(in: mail), "Done")
+        XCTAssertEqual(MailCommand.archive.spec.2, "E")
+        XCTAssertEqual(MailCommand.undo.spec.2, "Z")
+        for query in ["Archive", "Done"] {
+            XCTAssertTrue(MailCommand.archive.matches(query.split(separator: " "), in: mail))
+        }
+        XCTAssertEqual(MailCommand.followUpDone.label(in: mail), "Follow-up done")
+        XCTAssertFalse(MailCommand.followUpDone.matches(["archive"], in: mail))
+        XCTAssertFalse(MailCommand.archive.matches("follow-up done".split(separator: " "), in: mail))
+        XCTAssertFalse(MailCommand.archive.matches("go to done".split(separator: " "), in: mail))
+        XCTAssertFalse(MailCommand.done.matches("follow-up done".split(separator: " "), in: mail))
+    }
+
+    func testMoveToInboxIsOfferedForSelectedDoneConversations() {
+        let mail = Workspace()
+        mail.selection = MailKey(accountId: "work", threadId: "quote")
+        XCTAssertFalse(MailCommand.moveToInbox.available(in: mail))
+        mail.folder = .archive
+        XCTAssertFalse(MailCommand.moveToInbox.available(in: mail), "A stale selection must not file a missing conversation")
+        mail.rows = [MailRow(accountId: "work", threadId: "quote", sender: "Maya", subject: "Estimate",
+                             preview: "", at: 1, unread: false, starred: false, count: 2,
+                             hasAttachments: false, category: "", reason: "", folder: "archive")]
+        XCTAssertTrue(MailCommand.moveToInbox.available(in: mail))
+        XCTAssertEqual(MailCommand.moveToInbox.label(in: mail), "Move to Inbox")
+        XCTAssertTrue(MailCommand.moveToInbox.matches(["restore"], in: mail))
+        mail.selection = nil
+        XCTAssertFalse(MailCommand.moveToInbox.available(in: mail))
+    }
+
+    func testClearConfirmationDoesNotRequireHistoryTrackingOrAnEarnedStreak() {
+        func history(complete: Bool = true, count: Int = 0, enabled: Bool = false) -> InboxHistory {
+            InboxHistory(enabled: enabled, complete: complete, today: false, inboxCount: count,
+                         days: 0, streak: 0, best: 0, milestones: [])
+        }
+        XCTAssertTrue(history().confirmsClear)
+        XCTAssertTrue(history(enabled: true).confirmsClear)
+        XCTAssertFalse(history(complete: false).confirmsClear)
+        XCTAssertFalse(history(count: 1).confirmsClear)
+    }
+
+    func testClearConfirmationWaitsForSyncAndCompleteAccessibleInboxCoverage() {
+        let mail = Workspace()
+        mail.connected = true
+        mail.loading = false
+        XCTAssertTrue(mail.canVerifyInboxClear)
+        mail.syncing = true
+        XCTAssertFalse(mail.canVerifyInboxClear)
+        mail.syncing = false
+        mail.incomplete = true
+        XCTAssertFalse(mail.canVerifyInboxClear)
+        mail.incomplete = false
+        mail.offline = true
+        XCTAssertFalse(mail.canVerifyInboxClear)
+        mail.offline = false
+        mail.fetching = true
+        XCTAssertFalse(mail.canVerifyInboxClear)
+        mail.fetching = false
+        mail.more = true
+        XCTAssertFalse(mail.canVerifyInboxClear)
+        mail.more = false
+        mail.failure = "Couldn’t open Inbox."
+        XCTAssertFalse(mail.canVerifyInboxClear)
+        mail.failure = nil
+        mail.accounts = [MailAccount(id: "work", provider: .imap, email: "work@example.test",
+                                    name: "Work", aliases: [], signature: "", sample: true)]
+        mail.syncIssues["work"] = "Sign in again."
+        XCTAssertFalse(mail.canVerifyInboxClear)
+        mail.syncIssues = [:]
+        XCTAssertTrue(mail.canVerifyInboxClear)
+        mail.rows = [MailRow(accountId: "work", threadId: "quote", sender: "Maya", subject: "Estimate",
+                            preview: "", at: 1, unread: false, starred: false, count: 1,
+                            hasAttachments: false, category: "", reason: "", folder: "inbox")]
+        XCTAssertFalse(mail.canVerifyInboxClear)
+        mail.rows = []
+        mail.query = "estimate"
+        XCTAssertFalse(mail.canVerifyInboxClear)
+        mail.query = ""
+        mail.folder = .archive
+        XCTAssertFalse(mail.canVerifyInboxClear)
     }
 }
 #endif

@@ -14,6 +14,7 @@ struct DeliveryOptionsSheet: View {
     @State private var working = false
     @State private var confirm = false
     @State private var history = false
+    @State private var activity = OpenActivitySession()
 
     private var site: String? {
         let value = origin.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -29,7 +30,7 @@ struct DeliveryOptionsSheet: View {
     }
     private var changed: Bool {
         guard let original else { return false }
-        return original.origin != site || original.receipt != receipt || original.pixel != pixel
+        return (!account.sample && original.origin != site) || original.receipt != receipt || original.pixel != pixel
     }
 
     var body: some View {
@@ -41,7 +42,7 @@ struct DeliveryOptionsSheet: View {
                     .font(.headline).accessibilityAddTraits(.isHeader)
                 Spacer()
                 Button("Save") {
-                    if draft == nil { confirm = true } else { save() }
+                    if draft == nil && !account.sample { confirm = true } else { save() }
                 }.keyboardShortcut(.defaultAction).disabled(!changed)
             }
             .padding(16)
@@ -49,26 +50,33 @@ struct DeliveryOptionsSheet: View {
             Form {
                 Section {
                     Text(verbatim: account.email).mailAddressLayout().textSelection(.enabled)
-                    if account.sample {
-                        Text("Sample mail won’t contact the image service or request a receipt.")
-                            .foregroundStyle(.secondary)
-                    }
                 }
                 if original != nil {
                     Section {
-                        if draft == nil {
-                            TextField("Image service", text: serviceAddress, prompt: Text("Not configured").foregroundStyle(.secondary))
-                                .autocorrectionDisabled()
-                                #if os(iOS)
-                                .keyboardType(.URL).textInputAutocapitalization(.never)
-                                #endif
-                        } else if let site {
-                            Text(verbatim: site).foregroundStyle(.secondary).textSelection(.enabled)
+                        if account.sample {
+                            Toggle("Show sample opens", isOn: $pixel)
+                                .disabled(draft != nil && site == nil)
+                                .accessibilityIdentifier("opens.sample.toggle")
+                        } else {
+                            if draft == nil {
+                                TextField("Image service", text: serviceAddress, prompt: Text("Not configured").foregroundStyle(.secondary))
+                                    .autocorrectionDisabled()
+                                    #if os(iOS)
+                                    .keyboardType(.URL).textInputAutocapitalization(.never)
+                                    #endif
+                            } else if let site {
+                                Text(verbatim: site).foregroundStyle(.secondary).textSelection(.enabled)
+                            }
+                            Toggle(draft == nil ? "Track image loads by default" : "Track image loads", isOn: $pixel)
+                                .disabled(site == nil)
                         }
-                        Toggle(draft == nil ? "Track image loads by default" : "Track image loads", isOn: $pixel)
-                            .disabled(site == nil)
+                        if draft == nil {
+                            OpenActivityEntry(session: activity, accountId: account.id).disabled(changed || working)
+                        }
                     } footer: {
-                        if site != nil {
+                        if account.sample {
+                            Text("Sample image loads stay on this device.")
+                        } else if site != nil {
                             Text("Mail apps and scanners can load images without anyone reading the message.")
                         } else {
                             Text(draft == nil ? "Add a compatible HTTPS image service to enable tracking."
@@ -78,7 +86,8 @@ struct DeliveryOptionsSheet: View {
                     Section {
                         Toggle(draft == nil ? "Request read receipts by default" : "Request a read receipt", isOn: $receipt)
                     } footer: {
-                        Text("Recipients can decline. No image service is needed.")
+                        Text(account.sample ? "Sample mail doesn’t request receipts."
+                             : "Recipients can decline. No image service is needed.")
                     }
                     if draft == nil && !account.sample {
                         Section {
@@ -102,10 +111,11 @@ struct DeliveryOptionsSheet: View {
         .disabled(working)
         .interactiveDismissDisabled(working || changed)
         .task { await load() }
+        .modifier(OpenActivityLookup(session: activity, accountId: account.id, opened: false, observing: draft == nil))
         .sheet(isPresented: $history) { ImageHistory(engine: engine, account: account) }
-        .confirmationDialog("Save delivery settings?", isPresented: $confirm, titleVisibility: .visible) {
-            Button("Save settings") { save() }
-            Button("Cancel", role: .cancel) {}
+        .mailPrompt("Save delivery settings?", isPresented: $confirm, titleVisibility: .visible) {
+            MailPromptAction("Cancel", role: .cancel) {}
+            MailPromptAction("Save settings") { save() }
         } message: {
             if let site {
                 Text("Tracked mail includes an image from \(site). The service can see request times and network addresses. Events expire after 14 days.")
@@ -140,12 +150,14 @@ struct DeliveryOptionsSheet: View {
             do {
                 let selection = try await DeliveryTracking.save(engine, account: account, draft: draft,
                     origin: site, pixel: pixel, receipt: receipt, confirmed: draft == nil)
+                if draft == nil { NotificationCenter.default.post(name: OpenActivity.changed, object: account.id) }
                 saved(selection)
                 dismiss()
-            } catch let error as MailFailure where error.code == "invalid" {
+            } catch let error as MailFailure where error.code == "invalid" && !account.sample {
                 problem = "Use a public HTTPS address with no path, query or credentials."
             } catch {
-                problem = "Couldn’t save delivery options. Try again after sync finishes."
+                problem = account.sample ? "Couldn’t save delivery options. Try again."
+                    : "Couldn’t save delivery options. Try again after sync finishes."
             }
         }
     }
@@ -183,11 +195,11 @@ private struct ImageHistory: View {
             }.formStyle(.grouped)
         }
         .task { await load() }
-        .confirmationDialog("Stop tracking this image?", isPresented: Binding(
+        .mailPrompt("Stop tracking this image?", isPresented: Binding(
             get: { stopping != nil }, set: { if !$0 { stopping = nil } }
         ), titleVisibility: .visible, presenting: stopping) { item in
-            Button("Stop tracking", role: .destructive) { update(item, revoke: true) }
-            Button("Cancel", role: .cancel) {}
+            MailPromptAction("Cancel", role: .cancel) {}
+            MailPromptAction("Stop tracking", role: .destructive) { update(item, revoke: true) }
         } message: { item in Text("This asks \(item.origin) to delete the recorded load and ignore future requests.") }
     }
 
@@ -238,6 +250,7 @@ private struct ImageHistory: View {
             defer { pending = nil }
             do {
                 let result = try await DeliveryTracking.update(item, engine: engine, account: account, revoke: revoke)
+                NotificationCenter.default.post(name: OpenActivity.changed, object: account.id)
                 if let index = items?.firstIndex(where: { $0.id == result.id }) { items?[index] = result }
             } catch {
                 if revoke, let index = items?.firstIndex(where: { $0.id == item.id }) {

@@ -66,7 +66,7 @@ struct MobileInboxHeader: View {
             )) {
                 Text("All accounts").tag(String?.none)
                 ForEach(model.accounts) { account in
-                    Text(verbatim: account.shortName).tag(Optional(account.id))
+                    Text(verbatim: model.mailboxName(account)).tag(Optional(account.id))
                 }
             }.pickerStyle(.inline)
         } label: {

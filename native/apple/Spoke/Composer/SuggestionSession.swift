@@ -58,6 +58,7 @@ final class SuggestionSession {
     /// How the engine divided the draft for `text`. Without it, the composer's own division counts.
     private(set) var split: DraftSplit?
     private(set) var sources: [SuggestionSource] = []
+    private(set) var notices: [String] = []
     private(set) var questions: [String] = []
     private(set) var editID: UUID?
     var isEditing: Bool { editID != nil }
@@ -131,6 +132,7 @@ final class SuggestionSession {
         text = ""
         split = nil
         sources = []
+        notices = []
         questions = []
         cancelCheck()
         editID = nil
@@ -298,6 +300,9 @@ final class SuggestionSession {
             split = new.showing(message)
         case .source(let source):
             if !sources.contains(source) { sources.append(source) }
+        case .notice(let notice):
+            let notice = Self.plainText(notice).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !notice.isEmpty, !notices.contains(notice) { notices.append(notice) }
         case .question(let question):
             addQuestion(question)
         }
@@ -320,7 +325,7 @@ final class SuggestionSession {
     private func finish(_ finished: SuggestionRequest) {
         guard isCurrent(finished) else { return }
         task = nil
-        phase = trimmedText.isEmpty && questions.isEmpty ? .failed("No suggestion came back.") : .ready
+        phase = trimmedText.isEmpty && questions.isEmpty && notices.isEmpty ? .failed("No suggestion came back.") : .ready
     }
 
     private func fail(_ failed: SuggestionRequest, _ error: Error) {

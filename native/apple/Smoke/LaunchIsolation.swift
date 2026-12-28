@@ -6,22 +6,25 @@ import Security
 @main
 struct LaunchIsolation {
     static func main() {
-        #if SPOKE_SAMPLE
-        precondition(MailRun.sample)
-        #elseif SPOKE_TEST_HOST
-        precondition(MailRun.testHost && !MailRun.sample && !MailRun.needsChoice)
-        #elseif SPOKE_BENCHMARK
-        precondition(!MailRun.sample && !MailRun.needsChoice)
-        #else
-        let hasSampleFlag = CommandLine.arguments.dropFirst().contains { ["--fresh-sample", "--sample"].contains($0) }
-        precondition(hasSampleFlag == MailRun.sample && hasSampleFlag != MailRun.needsChoice)
-        #endif
-        checkRefusals()
-        if MailRun.needsChoice {
-            precondition(MailRun.choose(sample: true) && MailRun.sample)
+        if MailRun.sampleRequested(arguments: CommandLine.arguments, identifier: nil) {
+            precondition(!MailRun.usesCredentials && !MailRun.needsChoice && !MailRun.openSaved())
             checkRefusals()
+            return
         }
-        precondition(!MailRun.choose(sample: false) && !MailRun.usesCredentials)
+        #if SPOKE_TEST_HOST || SPOKE_BENCHMARK
+        precondition(!MailRun.needsChoice && !MailRun.openSaved())
+        checkRefusals()
+        #elseif SPOKE_DEVELOPMENT || SPOKE_LOCAL_MAC
+        precondition(MailRun.cacheFolder == "Development" && !KeyVault.useDataProtection)
+        precondition(MailRun.needsChoice && !MailRun.usesCredentials)
+        checkRefusals()
+        precondition(MailRun.openSaved() && !MailRun.openSaved() && MailRun.usesCredentials)
+        print("Local Mac waits for an explicit request to open mail")
+        #else
+        precondition(MailRun.usesCredentials && !MailRun.needsChoice)
+        precondition(MailRun.cacheFolder == "Mail" && KeyVault.useDataProtection)
+        print("Distribution uses the data protection keychain and release cache")
+        #endif
     }
 
     static func checkRefusals() {

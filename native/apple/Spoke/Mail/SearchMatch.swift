@@ -49,7 +49,7 @@ struct SearchMatch: Codable, Hashable, Sendable, CustomStringConvertible {
     private var place: String {
         switch folder {
         case "drafts": "Draft"
-        case "archive": "Archive"
+        case "archive": "Done"
         case "sent": "Sent"
         case "trash": "Trash"
         case "spam": "Spam"

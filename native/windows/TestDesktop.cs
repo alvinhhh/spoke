@@ -130,8 +130,17 @@ public sealed class SpokeTestWindow
 
     public bool Press(string button, string id = null) { return Activate(Button, n => n == button, id); }
 
+    // Offscreen controls can be omitted from the automation tree. Scroll the
+    // reader, then look up the live button again before sending it a key.
+    private bool RevealReaderFooter(IUIAutomationElement page, string reason)
+    {
+        Problem = reason;
+        if (!Equals(page.GetCurrentPropertyValue(HasKeyboardFocus), true)) page.SetFocus();
+        else if (!Key(page, 0x23)) Problem += " Could not send End to the reader.";
+        return false;
+    }
+
     // These must be controls inside the conversation, not items in a toolbar menu.
-    // Focusing the last action also brings a long conversation's footer into view.
     public bool ReaderActions(string replyName, bool group)
     {
         return Try(delegate
@@ -140,8 +149,8 @@ public sealed class SpokeTestWindow
             if (page == null) return false;
             var reply = Find(page, Button, n => n == replyName, false, "ConversationReply");
             var forward = Find(page, Button, n => n == "Forward", false, "ConversationForward");
-            if (reply == null || forward == null) return false;
-            if (!Visible(forward)) { forward.SetFocus(); return false; }
+            if (reply == null || forward == null) return RevealReaderFooter(page, "Missing Reply or Forward in the reader.");
+            if (!Visible(forward)) return RevealReaderFooter(page, "Forward is offscreen.");
             var all = Find(page, Button, n => n.StartsWith("Reply all", StringComparison.Ordinal), false, "ConversationReplyAll");
             if (group != (all != null && Visible(all))) return false;
             var view = (double[])page.GetCurrentPropertyValue(BoundingRectangle);
@@ -162,14 +171,21 @@ public sealed class SpokeTestWindow
         return Try(delegate
         {
             var page = First(automation.ElementFromHandle(window), AutomationId, "ConversationReader", Visible);
-            var action = page == null ? null : Find(page, Button, n => n == name, false, id);
-            if (action == null || !Equals(action.GetCurrentPropertyValue(IsEnabled), true)) return false;
-            if (!Visible(action) || keyboard && !Equals(action.GetCurrentPropertyValue(HasKeyboardFocus), true))
+            if (page == null) { Problem = "The conversation reader is not visible."; return false; }
+            var action = First(page, AutomationId, id, e => Equals(e.GetCurrentPropertyValue(ControlType), Button));
+            if (action == null) return RevealReaderFooter(page, id + " is missing from the reader.");
+            if (!Equals(action.GetCurrentPropertyValue(Name), name)) { Problem = id + " has an unexpected label."; return false; }
+            if (!Equals(action.GetCurrentPropertyValue(IsEnabled), true)) { Problem = id + " is disabled."; return false; }
+            if (!Visible(action)) return RevealReaderFooter(page, id + " is offscreen.");
+            if (keyboard && !Equals(action.GetCurrentPropertyValue(HasKeyboardFocus), true))
             {
+                Problem = id + " has not taken focus.";
                 action.SetFocus();
                 return false;
             }
-            return keyboard ? Key(action, 0x0D) : Invoke(action);
+            if (keyboard ? Key(action, 0x0D) : Invoke(action)) return true;
+            Problem = "Could not activate " + id + ".";
+            return false;
         });
     }
 

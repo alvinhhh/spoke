@@ -13,6 +13,32 @@ struct SheetFrame<Content: View>: View {
     }
     var body: some View {
         VStack(spacing: 0) {
+            #if os(macOS)
+            HStack(spacing: 8) {
+                Text(verbatim: title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(MailColor.ink)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 8)
+                Button(action: done) {
+                    if doneTitle == "Done" {
+                        Image(systemName: "xmark").font(.system(size: 11, weight: .semibold))
+                            .frame(width: 26, height: 26)
+                    } else {
+                        Text(doneTitle).font(.system(size: 13, weight: .medium))
+                            .padding(.horizontal, 8).frame(height: 26)
+                    }
+                }
+                .accessibilityLabel(doneTitle == "Done" ? "Close" : doneTitle)
+                .help(doneTitle == "Done" ? "Close" : doneTitle)
+                .keyboardShortcut(.cancelAction)
+                .buttonStyle(QuietButton())
+                .foregroundStyle(MailColor.muted)
+            }
+            .padding(.leading, 19).padding(.trailing, 12)
+            .frame(height: 48)
+            MailColor.line.frame(height: 1)
+            #else
             HStack {
                 Text(title).font(.title3.bold()).accessibilityAddTraits(.isHeader)
                 Spacer()
@@ -21,10 +47,13 @@ struct SheetFrame<Content: View>: View {
                     .keyboardShortcut(.cancelAction).touchTarget()
             }.padding(17)
             Divider()
+            #endif
             content.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         #if os(macOS)
         .frame(minWidth: 460, idealWidth: 490, minHeight: 435, idealHeight: 535)
+        .background(MailColor.paper)
+        .presentationBackground(MailColor.paper)
         #endif
     }
 }
@@ -42,7 +71,7 @@ struct MailSheet: View {
         switch screen {
         case .commands: Palette()
         case .folders: SheetFrame("Mailboxes", done: close) { Sidebar(isModal: true).modifier(InboxCountSource()) }
-        case .options: SettingsPane()
+        case .options, .accounts: SettingsPane()
         case .servers: ServerSetup(existing: model.serverAccount)
         case .connect: SheetFrame("Add account", done: close) { ConnectionPane() }
         case .drafts: SheetFrame("Drafts", done: close) { DraftList() }
@@ -73,6 +102,13 @@ struct MailSheet: View {
         let options = model.accounts.filter {
             (model.pendingMode == .new || model.selection?.accountId == $0.id) && model.senderChoices[$0] != nil
         }
+        #if os(macOS)
+        return SenderChoices(
+            senders: options.map { .init(account: $0, addresses: model.senderChoices[$0] ?? []) },
+            working: model.working,
+            choose: { account, address in model.compose(model.pendingMode, from: account, address: address) },
+            close: close)
+        #else
         return SheetFrame("Send from", done: close) {
             List {
                 ForEach(options) { account in
@@ -90,12 +126,13 @@ struct MailSheet: View {
                         }
                     } header: {
                         if account.sample || addresses.count > 1 {
-                            Text(verbatim: account.shortName).textCase(nil)
+                            Text(verbatim: account.sampleLabel).textCase(nil)
                         }
                     }
                 }
             }
         }
+        #endif
     }
     private var queue: some View {
         SheetFrame("Outbox", done: close) {
@@ -130,22 +167,27 @@ struct MailSheet: View {
                 }
             }
         }.task { try? await model.loadSideLists() }
-            .confirmationDialog("Move this message to Drafts?", isPresented: Binding(get: { uncertain != nil },
+            .mailPrompt("Move this message to Drafts?", isPresented: Binding(get: { uncertain != nil },
                 set: { if !$0 { uncertain = nil } }), titleVisibility: .visible, presenting: uncertain) { item in
-                Button("Move to Drafts") {
+                MailPromptAction("Move to Drafts") {
                     Task {
                         do { try await model.withdraw(item) }
                         catch { model.show(error) }
                     }
                 }
-                Button("Cancel", role: .cancel) {}
+                MailPromptAction("Cancel", role: .cancel) {}
             } message: { _ in
                 Text("It may already have been delivered. This won’t recall it. Sending again could deliver a second copy.")
             }
     }
 
     private var snooze: some View {
-        SheetFrame("Snooze", done: close) {
+        #if os(macOS)
+        return SnoozeChoices(
+            date: $date, problem: $snoozeProblem, returnsToInbox: model.folder == .snoozed,
+            choose: snoozeUntil, close: close)
+        #else
+        return SheetFrame("Snooze", done: close) {
             Form {
                 Section {
                     Button("In one hour") { snoozeUntil(Date(timeIntervalSinceNow: 3600)) }
@@ -168,6 +210,7 @@ struct MailSheet: View {
                 }
             }.formStyle(.grouped)
         }
+        #endif
     }
     private func snoozeUntil(_ date: Date?) {
         if let message = TimeSheet.timeProblem(for: date, now: Date()) {
@@ -181,6 +224,15 @@ struct MailSheet: View {
 
     private var move: some View {
         let count = model.filingKeys.count
+        #if os(macOS)
+        return FilingChoices(
+            situation: .init(
+                count: count, inInbox: model.areInInbox(model.filingKeys),
+                canMarkDone: model.canMarkDone(model.filingKeys), working: model.working),
+            isOpen: model.sheet == .label, label: $label,
+            move: { action, notice in model.file(action, label: notice); close() },
+            changeLabel: changeLabel, close: close)
+        #else
         return SheetFrame("Move or label", done: close) {
             Form {
                 if count == 0 {
@@ -188,7 +240,10 @@ struct MailSheet: View {
                 }
                 Section(count > 1 ? "Move \(count) conversations to" : "Move to") {
                     Button("Inbox") { model.file(.restore, label: "Moved to Inbox"); close() }
-                    Button("Archive") { model.file(.archive, label: "Archived"); close() }
+                    if model.areInInbox(model.filingKeys) {
+                        Button("Done") { model.file(.archive, label: "Done"); close() }
+                            .disabled(!model.canMarkDone(model.filingKeys))
+                    }
                     Button("Trash") { model.file(.trash, label: "Moved to Trash"); close() }
                 }
                 Section {
@@ -199,6 +254,7 @@ struct MailSheet: View {
             }.formStyle(.grouped)
                 .disabled(model.working || count == 0)
         }
+        #endif
     }
     private func changeLabel(_ add: Bool) {
         model.file(.init(kind: "label", value: add, label: label.trimmingCharacters(in: .whitespaces)), label: add ? "Label added" : "Label removed")

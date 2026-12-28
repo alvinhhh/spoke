@@ -247,13 +247,14 @@ final class EditorSession: Identifiable {
     fileprivate var canRetryCopy: Bool { recovery != nil }
     private(set) var submitted = false
     private(set) var deliveryNotice: String?
-    private var ticket: String?
+    private var ticket: String? { queuedItem?.ticket }
+    private(set) var queuedItem: MailQueue?
     var inOutbox: Bool { !status.outbox.allowsEditing }
     private var pending: ComposeDraft?
     private var lastSaved: ComposeDraft?
     private var unconfirmedSave: ComposeDraft?
     /// The exact draft the engine refused because it is gone on another device. Only this can be approved.
-    @ObservationIgnored private var missingDraft: ComposeDraft?
+    @ObservationIgnored private var missingDraft: ComposerSendConfirmation?
     private var pendingDiscard: (request: MailRequest, delivery: DeliveryTracking.Selection?)?
     private let draftCall: @MainActor (MailRequest) async throws -> ComposeDraft
     var prepared: MailProposal?
@@ -434,23 +435,24 @@ final class EditorSession: Identifiable {
         }
     }
 
-    func queue(_ snapshot: ComposeDraft, acknowledgeMissing: Bool = false) async throws {
-        try await queue(snapshot, acknowledgeMissing: acknowledgeMissing) {
+    func queue(_ snapshot: ComposeDraft, intent: ComposerSendIntent = .send, acknowledgeMissing: Bool = false) async throws {
+        try await queue(snapshot, intent: intent, acknowledgeMissing: acknowledgeMissing) {
             try await self.engine.call($0, lane: .write)
         }
     }
 
-    func queue(_ snapshot: ComposeDraft, acknowledgeMissing: Bool = false,
+    func queue(_ snapshot: ComposeDraft, intent: ComposerSendIntent = .send, acknowledgeMissing: Bool = false,
                using submit: @MainActor (MailRequest) async throws -> MailQueue) async throws {
         guard !senderUnavailable else { throw MailFailure(code: "senderUnavailable") }
         guard !busy, !inOutbox, snapshot.id == id, snapshot.accountId == account.id,
               snapshot.threadId == replyThread, snapshot.matchesWrite(draft) else { throw MailFailure(code: "conflict") }
+        guard intent.isAvailable(for: snapshot, isForward: isForward) else { throw MailFailure(code: "conflict") }
         if let hold = input.hold(for: draft.body) { throw hold }
         guard !snapshot.emptyReply(signature: account.signature) else { throw MailFailure(code: "emptyReply") }
         // An approval covers one attempt with the draft the engine refused, never a later edit.
         let refused = missingDraft
         missingDraft = nil
-        guard !acknowledgeMissing || refused?.matchesWrite(snapshot) == true else { throw MailFailure(code: "conflict") }
+        guard !acknowledgeMissing || refused?.approves(snapshot, intent: intent) == true else { throw MailFailure(code: "conflict") }
         busy = true
         defer { busy = false }
         try await flush()
@@ -460,7 +462,7 @@ final class EditorSession: Identifiable {
         }
         committing = true
         defer { committing = false }
-        var request = MailRequest(op: "queue", draft: snapshot, sender: sender, expectedRevision: snapshot.revision)
+        var request = MailRequest(op: intent.operation, draft: snapshot, sender: sender, expectedRevision: snapshot.revision)
         if acknowledgeMissing { request.acknowledgeMissing = true }
         let result: MailQueue
         do {
@@ -473,7 +475,7 @@ final class EditorSession: Identifiable {
             throw error
         } catch let error as MailFailure where error.code == "draftMissing" {
             // Refused inside the queue transaction, so nothing was queued.
-            missingDraft = snapshot
+            missingDraft = ComposerSendConfirmation(draft: snapshot, intent: intent)
             throw error
         } catch let error as MailFailure where error.code == "senderUnavailable" {
             senderUnavailable = true
@@ -492,7 +494,7 @@ final class EditorSession: Identifiable {
             cancelSuggestion()
             throw MailFailure(code: "uncertain")
         }
-        ticket = result.ticket
+        queuedItem = result
         if result.state == "submitted" {
             status.outbox = .sending
             submitted = true
@@ -537,7 +539,7 @@ final class EditorSession: Identifiable {
                                   expectedRevision: draft.revision, ticket: ticket)
         let restored: ComposeDraft = try await engine.call(request, lane: .write)
         guard restored.matchesWrite(draft) else { throw MailFailure(code: "conflict") }
-        self.ticket = nil
+        queuedItem = nil
         submitted = false
         deliveryNotice = nil
         status = ComposerStatus(save: .saved)
@@ -945,9 +947,11 @@ struct ComposeHost: View {
     @State private var selectedTool: WritingTool?
     @State private var snippets: [ComposerSnippet] = []
 
-    private func queue(_ draft: ComposeDraft, acknowledgeMissing: Bool = false) async throws {
+    private func queue(_ draft: ComposeDraft, intent: ComposerSendIntent = .send, acknowledgeMissing: Bool = false) async throws {
         do {
-            try await session.queue(draft, acknowledgeMissing: acknowledgeMissing)
+            try await session.queue(draft, intent: intent, acknowledgeMissing: acknowledgeMissing)
+            workspace.didQueue(session, intent: intent)
+            return
         } catch let error as MailFailure where error.code == "uncertain" && session.inOutbox {
             // deliveryNotice closes the editor. A generic queue error would claim it never queued.
         }
@@ -970,7 +974,25 @@ struct ComposeHost: View {
             ? .allowed(destination: tool == .device ? "Apple Intelligence on this device" : "local templates",
                        sharedContext: session.draft.threadId == nil ? nil : "this conversation")
             : .unavailable(reason: "This writing tool is off for this account.")
-        let recheck: SuggestionRecheck? = tool == .templates ? session.recheckSuggestion : nil
+        let recheck: SuggestionRecheck = { id, input, edited in
+            switch tool {
+            case .templates:
+                return try await session.recheckSuggestion(id, input, edited)
+            case .device:
+                @MainActor func isCurrent() -> Bool {
+                    let messages = workspace.messages.filter {
+                        $0.accountId == account.id && $0.threadId == session.draft.threadId
+                    }
+                    let currentVersion = messages.map { $0.id + "/" + $0.revision }.joined(separator: "|")
+                    return workspace.deviceMailboxes.contains(account.id) && !session.busy && !session.inOutbox
+                        && SuggestionReviewInput(draft: session.draft, threadVersion: currentVersion) == input
+                }
+                guard isCurrent() else { throw MailFailure(code: "conflict") }
+                let warnings = try await session.deviceWriter.preview(id, input: input, message: edited)
+                guard isCurrent() else { throw MailFailure(code: "conflict") }
+                return warnings.map { $0.description }
+            }
+        }
         let assistance = ComposerAssistance(access: access, tool: tool, tools: tools,
             select: { selectedTool = $0 }, threadVersion: version, prepared: tool == .templates && session.prepared != nil,
             request: { request in
@@ -1010,6 +1032,7 @@ struct ComposeHost: View {
                          showOriginal: showOriginal, replyTarget: session.replyTarget, reviewConversation: reviewConversation,
                          endpoint: session.endpointWriter, paired: session.pairedWriter,
                          sendMissing: { try await queue($0, acknowledgeMissing: true) },
+                         sendMissingAndDone: { try await queue($0, intent: .sendAndDone, acknowledgeMissing: true) },
                          actions: ComposerActions(autosave: session.autosave,
                             queueSend: { try await queue($0) },
                             cancelSend: {
@@ -1018,7 +1041,8 @@ struct ComposeHost: View {
                             },
                             close: { session.finish(discard: false, in: workspace) },
                             discard: { _ in session.finish(discard: true, in: workspace) },
-                            openSource: session.showSource))
+                            openSource: session.showSource,
+                            queueSendAndDone: { try await queue($0, intent: .sendAndDone) }))
                 .id(session.id)
                 #if os(iOS)
                 .environment(session)
@@ -1058,7 +1082,8 @@ struct ComposeHost: View {
         }
         .interactiveDismissDisabled()
         #if os(macOS)
-        .frame(minWidth: 650, idealWidth: 860, minHeight: inlineReply == nil ? 540 : 0,
+        .frame(minWidth: inlineReply == nil ? 650 : 0, idealWidth: inlineReply == nil ? 860 : nil,
+               minHeight: inlineReply == nil ? 540 : 0,
                idealHeight: inlineReply == nil ? 640 : nil)
         #endif
         .task(id: session.id) {
@@ -1106,20 +1131,20 @@ struct ComposeHost: View {
                 }.padding()
             }
         }
-        .alert("Draft", isPresented: Binding(get: { session.failure != nil }, set: { if !$0 { session.failure = nil } })) {
+        .mailPrompt("Draft", isPresented: Binding(get: { session.failure != nil }, set: { if !$0 { session.failure = nil } })) {
             if session.needsRecovery {
                 if session.canRetryCopy {
-                    Button("Retry saving the copy") { session.resolveConflict(keepCopy: true, in: workspace) }
+                    MailPromptAction("Retry saving the copy") { session.resolveConflict(keepCopy: true, in: workspace) }
                 }
                 if !session.canRetryCopy || session.recoveryIssue != nil {
-                    Button(session.recoveryIssue == nil ? "Save a copy" : "Save a new copy") {
+                    MailPromptAction(session.recoveryIssue == nil ? "Save a copy" : "Save a new copy") {
                         session.resolveConflict(keepCopy: true, startNew: true, in: workspace)
                     }
                 }
-                Button("Discard my changes", role: .destructive) { session.resolveConflict(keepCopy: false, in: workspace) }
-                Button("Keep editing", role: .cancel) { session.failure = nil }
+                MailPromptAction("Discard my changes", role: .destructive) { session.resolveConflict(keepCopy: false, in: workspace) }
+                MailPromptAction("Keep editing", role: .cancel) { session.failure = nil }
             } else {
-                Button("OK") { session.failure = nil }
+                MailPromptAction("OK", role: .cancel) { session.failure = nil }.keyboardShortcut(.defaultAction)
             }
         } message: { Text(session.recoveryIssue ?? session.failure ?? "") }
     }

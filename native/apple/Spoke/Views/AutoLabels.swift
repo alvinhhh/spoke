@@ -88,10 +88,11 @@ struct AutoLabels: View {
                     }
                 }
             }
-            .confirmationDialog("Delete this rule?", isPresented: Binding(
+            .mailPrompt("Delete this rule?", isPresented: Binding(
                 get: { deleting != nil }, set: { if !$0 { deleting = nil } }
             ), titleVisibility: .visible, presenting: deleting) { row in
-                Button("Delete rule", role: .destructive) {
+                MailPromptAction("Cancel", role: .cancel) {}
+                MailPromptAction("Delete rule", role: .destructive) {
                     change(.init(accountId: account.id, action: .delete, id: row.id))
                 }
             } message: { _ in Text("Existing labels will stay on their messages.") }
@@ -415,13 +416,13 @@ private struct LabelReview: View {
     private var name: String {
         switch purpose {
         case let .apply(rule): return "Apply \(rule.label)"
-        case .archive: return "Archive older mail"
+        case .archive: return "Move older mail to Done"
         }
     }
     private var actionTitle: String {
         switch purpose {
         case .apply: return "Apply"
-        case .archive: return "Archive…"
+        case .archive: return "Move to Done…"
         }
     }
 
@@ -492,9 +493,10 @@ private struct LabelReview: View {
                 }
             }.disabled(busy)
         }.interactiveDismissDisabled(busy)
-        .confirmationDialog("Archive \(marked.count) conversations in \(account.shortName)?",
+        .mailPrompt("Move \(marked.count) conversations to Done in \(account.shortName)?",
                             isPresented: $confirm, titleVisibility: .visible) {
-            Button("Archive selected conversations") { submit() }
+            MailPromptAction("Cancel", role: .cancel) {}
+            MailPromptAction("Move selected conversations to Done") { submit() }
         }
     }
 

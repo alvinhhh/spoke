@@ -185,10 +185,23 @@ final class PairingContractTests: XCTestCase {
     #endif
 
     /// Without these, iOS ends Spoke when it asks for the camera, and never finds the computer.
-    func testTheAppSaysWhatTheCameraAndTheLocalNetworkAreFor() {
+    func testTheAppSaysWhatTheCameraAndTheLocalNetworkAreFor() throws {
+        // The background test host never requests hardware access. Both
+        // shipping apps use the same Info.plist for these permission strings.
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Info.plist")
+        let info = try PropertyListDecoder().decode(PermissionInfo.self, from: Data(contentsOf: url))
+        XCTAssertFalse(info.NSCameraUsageDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        XCTAssertFalse(info.NSLocalNetworkUsageDescription.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         for key in ["NSCameraUsageDescription", "NSLocalNetworkUsageDescription"] {
-            XCTAssertFalse((Bundle.main.object(forInfoDictionaryKey: key) as? String ?? "").isEmpty, key)
+            XCTAssertNil(Bundle.main.object(forInfoDictionaryKey: key), key)
         }
+    }
+
+    private struct PermissionInfo: Decodable {
+        let NSCameraUsageDescription: String
+        let NSLocalNetworkUsageDescription: String
     }
 
     // MARK: Parts

@@ -1,9 +1,40 @@
+import AppKit
 import Security
 import XCTest
 @testable import Spoke
 
 @MainActor
 final class LaunchIsolationTests: XCTestCase {
+    func testOlderCopiesAndCurrentBuildShareOneInbox() {
+        for id in ["org.spoke.mail.mac", "org.spoke.mail.sample", "org.spoke.mail.sample.copy"] {
+            XCTAssertTrue(MailLaunch.isMailbox(id), id)
+        }
+        for id in [nil, "org.spoke.mail.mac.testhost", "org.spoke.mail.samples", "org.spoke.mail.probe"] {
+            XCTAssertFalse(MailLaunch.isMailbox(id))
+        }
+    }
+
+    func testOnlyOneInboxStartsAndTheNextRunWorksAfterExit() throws {
+        let lock = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: lock) }
+        try Data("old pid".utf8).write(to: lock)
+        var starts: [Int] = []
+        MailLaunch.withExclusiveAccess(at: lock) {
+            starts.append(1)
+            MailLaunch.withExclusiveAccess(at: lock) { starts.append(2) }
+        }
+        MailLaunch.withExclusiveAccess(at: lock) { starts.append(3) }
+        XCTAssertEqual(starts, [1, 3])
+    }
+
+    func testMacTestProcessStaysInTheBackground() {
+        XCTAssertEqual(Bundle.main.bundleIdentifier, "org.spoke.mail.mac.testhost")
+        XCTAssertTrue(Bundle.main.object(forInfoDictionaryKey: "LSBackgroundOnly") as? Bool == true)
+        XCTAssertNil(Bundle.main.object(forInfoDictionaryKey: "CFBundleURLTypes"))
+        XCTAssertEqual(NSApp.activationPolicy(), .prohibited)
+        XCTAssertFalse(NSApp.windows.contains { $0.isVisible && $0.alphaValue > 0 && $0.canBecomeMain })
+    }
+
     func testStartingAHostedWindowDoesNotOpenTheMailStore() async {
         guard MailRun.testHost, !MailRun.usesCredentials else {
             XCTFail("An app test must be isolated from installed accounts")
@@ -22,19 +53,18 @@ final class LaunchIsolationTests: XCTestCase {
             XCTAssertTrue(MailRun.sampleRequested(arguments: ["Spoke", option], identifier: "org.spoke.mail.mac"))
         }
         XCTAssertTrue(MailRun.sampleRequested(arguments: ["Spoke"], identifier: "org.spoke.mail.sample"))
+        XCTAssertTrue(MailRun.sampleRequested(arguments: ["Spoke"], identifier: "org.spoke.mail.sample.copy"))
         XCTAssertFalse(MailRun.sampleRequested(arguments: ["Spoke"], identifier: "org.spoke.mail.mac"))
     }
 
-    func testStoreChoiceCannotEscalateOrSwitchAfterOpening() {
-        for chooseSample in [true, false] {
-            var choice = MailRun.StoreChoice.ask
-            XCTAssertTrue(choice.choose(sample: chooseSample))
-            XCTAssertFalse(choice.choose(sample: !chooseSample))
-            XCTAssertEqual(choice, chooseSample ? .sample : .saved)
-        }
+    func testStoreCanOnlyBeUnlockedOnceAndNeverByATestHost() {
+        var choice = MailRun.StoreChoice.ask
+        XCTAssertTrue(choice.openSaved())
+        XCTAssertFalse(choice.openSaved())
+        XCTAssertEqual(choice, .saved)
         var test = MailRun.StoreChoice.isolated
-        XCTAssertFalse(test.choose(sample: false))
-        XCTAssertFalse(MailRun.choose(sample: false))
+        XCTAssertFalse(test.openSaved())
+        XCTAssertFalse(MailRun.openSaved())
         XCTAssertFalse(MailRun.usesCredentials)
     }
 

@@ -634,6 +634,16 @@ internal sealed partial class Workspace
             app.list.UpdateLayout();
             app.FocusList(rows[at]);
             await Settle();
+            // ScrollIntoView can complete before the focus scroll. Establish the
+            // starting rows and space for Undo before accepting a timed input.
+            if (ListScroller(app.list) is not ScrollViewer viewer || app.RowTop(rows[at - 2]) is not double start)
+                throw new BenchmarkStop("The archive viewport has no starting row.");
+            if (Listing.Offset(viewer.VerticalOffset, viewer.ScrollableHeight, start, 0) is double target)
+                viewer.ChangeView(null, target, null, true);
+            await Settle(() => app.FocusedRow?.Key == key && InPlace(rows, at, 2) &&
+                app.RowTop(rows[at - 2]) is double above && above >= -1 &&
+                app.list.ContainerFromItem(rows[at + 1]) is ListViewItem below &&
+                Bounds(below).Bottom <= app.list.ActualHeight - 96, "archive");
             if (app.FocusedRow is not Entry focus || focus.Key != key || app.list.ContainerFromItem(focus) is not ListViewItem row)
                 throw new BenchmarkStop("The row did not take the focus.");
             var place = Beside(row, 4 * row.ActualHeight);
@@ -648,7 +658,13 @@ internal sealed partial class Workspace
                     return "missing or stale row container";
                 var origin = item.TransformToVisual(null).TransformPoint(default);
                 int top = screen.OnScreen(origin.X, origin.Y, item.ActualWidth, item.ActualHeight).Y;
-                return anchor.Problem(bound.Key, current[at + 1].Key, top) ?? Placement(current, at, 2).Problem;
+                if (anchor.Problem(bound.Key, current[at + 1].Key, top) is string moved) return moved;
+                var (index, reason) = Placement(current, at, 2);
+                if (reason != "visibility" || app.list.ContainerFromItem(current[index]) is not ListViewItem clipped)
+                    return reason;
+                var bounds = Bounds(clipped);
+                return $"visibility, row={index}, top={bounds.Top:F1}, bottom={bounds.Bottom:F1}, " +
+                    $"height={app.list.ActualHeight:F1}, offset={viewer.VerticalOffset:F1}, notice={app.notice.IsOpen}";
             }
 
             bool Placed(Entry[] current, BenchmarkAnchor anchor)
@@ -784,7 +800,7 @@ internal sealed partial class Workspace
         }
 
         // Follow-ups begin a moment after the call before them ended, so the app has to be quiet three times in a row.
-        private async Task Settle(Func<bool>? ready = null)
+        private async Task Settle(Func<bool>? ready = null, string operation = "search")
         {
             long limit = BenchmarkClock.Now + 20_000_000_000;
             for (int quiet = 0; quiet < 3;)
@@ -793,7 +809,7 @@ internal sealed partial class Workspace
                 if (failed != null) throw new BenchmarkStop(failed);
                 if (BenchmarkClock.Now > limit)
                     throw new BenchmarkStop(ready == null ? "The app did not come to rest." :
-                        $"The inbox did not settle before search in round {round}. " + RowState(app.Rows.ToArray()));
+                        $"The inbox did not settle before {operation} in round {round}. " + RowState(app.Rows.ToArray()));
                 quiet = app.acting || app.polling || filling || !app.mail.Idle || ready?.Invoke() == false ? 0 : quiet + 1;
             }
         }

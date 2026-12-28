@@ -2,151 +2,127 @@ import SwiftUI
 
 struct SettingsPane: View {
     @Environment(Workspace.self) private var model
-    @AppStorage("compactList") private var compact = false
-    @AppStorage("leadingAction") private var leading = SwipeCommand.read
-    @AppStorage("trailingAction") private var trailing = SwipeCommand.archive
-    @State private var reviewing: AddressChange?
-    @State private var removing: MailAccount?
-    @State private var editingSignature: MailAccount?
-    @State private var editingSnippets: MailAccount?
-    @State private var labelAccount: MailAccount?
-    @State private var milestoneAccount: MailAccount?
-    @State private var trackingAccount: MailAccount?
-    @State private var presentingNotices = false
-    @State private var presentingPairing = false
-    @State private var busy = false
+    #if os(iOS)
+    /// Account ids, so a changed address keeps its page and a removed account loses it.
+    @State private var path = [String]()
+    #endif
+    @State private var activity = OpenActivitySession()
+    @State private var progress: String?
 
-    private func resolve(_ account: MailAccount, missing: Bool) {
-        busy = true
-        Task {
-            defer { busy = false }
-            do { try await model.resolveChanges(account, dismissMissing: missing) }
-            catch { model.show(error) }
-        }
-    }
-
-    private func accountButton(_ title: String, for account: MailAccount, role: ButtonRole? = nil,
-                               action: @escaping () -> Void) -> some View {
-        Button(role: role, action: action) {
-            Text(title).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
-        }
-        .accessibilityValue(Text(verbatim: account.email))
-        .help(Text(verbatim: account.email))
-    }
+    // While signing in, Escape cancels that first.
+    private var escape: KeyboardShortcut? { model.signingIn ? nil : KeyboardShortcut.cancelAction }
 
     var body: some View {
-        SheetFrame("Settings", done: { model.sheet = nil }) {
-            Form {
-                Section("Inbox") {
-                    #if os(macOS)
-                    Toggle("Compact rows", isOn: $compact)
-                    #else
-                    PreviewLengthPicker()
-                    Picker("Swipe right", selection: $leading) { ForEach(SwipeCommand.allCases) { Text($0.title).tag($0) } }
-                    Picker("Swipe left", selection: $trailing) { ForEach(SwipeCommand.allCases) { Text($0.title).tag($0) } }
-                    #endif
+        VStack(spacing: 0) {
+            pages
+            if model.signingIn {
+                footer("Signing in…") {
+                    Button("Cancel sign-in") { model.access.cancelSignIn() }.keyboardShortcut(.cancelAction)
                 }
-                ForEach(model.accounts) { account in
-                    Section {
-                        Text(account.email)
-                            .mailAddressLayout().font(.headline).textSelection(.enabled)
-                            .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
-                            .accessibilityAddTraits(.isHeader)
-                        if let offer = model.addressChanges[account.id], offer.matches(account) {
-                            accountButton("Review address change…", for: account) { reviewing = offer }
-                        } else if let message = model.syncIssues[account.id] {
-                            Text(message).foregroundStyle(.orange)
-                        }
-                        if let failures = model.mailFailures[account.id] {
-                            if let lost = failures.lostEdits, lost > 0 {
-                                Text(lost == 1 ? "One change couldn’t be verified. The message moved or disappeared." :
-                                        "\(lost) changes couldn’t be verified. Messages moved or disappeared.")
-                                accountButton("Dismiss notice", for: account) { resolve(account, missing: true) }
-                            }
-                            if failures.retryableChanges > 0 {
-                                accountButton("Retry failed changes", for: account) { resolve(account, missing: false) }
-                            }
-                        }
-                        if !account.sample {
-                            accountButton("Sign in again", for: account) { model.signIn(account.provider, existing: account) }
-                            ReviewAccess(account: account)
-                                .accessibilityValue(Text(verbatim: account.email))
-                                .help(Text(verbatim: account.email))
-                        }
-                        accountButton("Signature…", for: account) { editingSignature = account }
-                        accountButton("Snippets…", for: account) { editingSnippets = account }
-                        accountButton("Auto-labels…", for: account) { labelAccount = account }
-                        accountButton("Achievements…", for: account) { milestoneAccount = account }
-                        accountButton("Tracking and receipts…", for: account) { trackingAccount = account }
-                        if let alerts = model.alerts { ReminderAlertSetting(alerts: alerts, account: account) }
-                        accountButton(model.enabledAI.contains(account.id) || model.deviceMailboxes.contains(account.id)
-                                      ? "AI settings…" : "Set up AI…", for: account) {
-                            model.setupAccount = account.id
-                            model.sheet = .ai
-                        }
-                        accountButton("Remove account…", for: account, role: .destructive) { removing = account }
-                    } header: {
-                        Text(account.sample ? "Sample account · \(account.shortName)" : account.provider.title)
-                    } footer: {
-                        Text("Removing \(account.email) from this device also deletes local drafts, queued mail and scheduled mail.")
-                            .mailAddressLayout().fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                if !MailRun.sample {
-                    Section {
-                        Button("Add account") { model.sheet = .connect }
-                    }
-                }
-                if model.pairing != nil {
-                    Section { Button(PairingSettings.menuTitle) { presentingPairing = true } }
-                }
-                Section {
-                    Link("Privacy", destination: HelpPages.privacy)
-                    Link("Support", destination: HelpPages.support)
-                    Button("Third-party notices") { presentingNotices = true }
-                }
-            }.formStyle(.grouped).disabled(busy || model.working)
-            if model.signingIn { Button("Cancel sign-in") { model.access.cancelSignIn() } }
+            } else if let progress {
+                footer(progress) { EmptyView() }
+            }
         }
+        #if os(macOS)
+        .frame(minWidth: 640, idealWidth: 700, minHeight: 435, idealHeight: 520)
+        #else
+        .onChange(of: model.accounts.map(\.id)) { _, ids in
+            path.removeAll { !ids.contains($0) }
+        }
+        #endif
+        .modifier(OpenActivityLookup(session: activity, accountId: model.accountId, opened: false))
+    }
+
+    private func footer<Action: View>(_ message: String, @ViewBuilder action: () -> Action) -> some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text(verbatim: message).mailAddressLayout().font(.callout).foregroundStyle(MailColor.secondary)
+                Spacer(minLength: 8)
+                action()
+            }.padding(.horizontal, 17).padding(.vertical, 10)
+        }
+    }
+
+    #if os(iOS)
+    private var pages: some View {
+        NavigationStack(path: $path) {
+            SettingsHome(activity: activity, busy: progress != nil)
+                .navigationTitle("Settings").navigationBarTitleDisplayMode(.inline)
+                .toolbar { done(escape) }
+                .navigationDestination(for: String.self) { id in
+                    AccountPage(id: id, progress: $progress).toolbar { done(nil) }
+                }
+        }
+    }
+
+    private func done(_ shortcut: KeyboardShortcut?) -> some ToolbarContent {
+        ToolbarItem(placement: .confirmationAction) {
+            Button("Done") { model.sheet = nil }.keyboardShortcut(shortcut)
+        }
+    }
+
+    private struct AccountPage: View {
+        @Environment(Workspace.self) private var model
+        let id: String
+        @Binding var progress: String?
+
+        var body: some View {
+            if let account = model.accounts.first(where: { $0.id == id }) {
+                AccountSettings(account: account, progress: $progress)
+                    .navigationTitle(Text(verbatim: account.shortName)).navigationBarTitleDisplayMode(.inline)
+            }
+        }
+    }
+    #else
+    private var pages: some View {
+        DesktopSettings(activity: activity, escape: escape, progress: $progress)
+    }
+    #endif
+}
+
+#if os(iOS)
+private struct SettingsHome: View {
+    @Environment(Workspace.self) private var model
+    @AppStorage("leadingAction") private var leading = SwipeCommand.read
+    @AppStorage("trailingAction") private var trailing = SwipeCommand.archive
+    let activity: OpenActivitySession
+    let busy: Bool
+    @State private var presentingNotices = false
+    @State private var presentingPairing = false
+
+    var body: some View {
+        Form {
+            Section("Accounts") {
+                ForEach(model.accounts) { account in
+                    NavigationLink(value: account.id) { AccountSummary(account: account) }
+                }
+                SettingsAction("Add account") { model.sheet = .connect }
+            }
+            Section("Inbox") {
+                PreviewLengthPicker()
+                Picker("Swipe right", selection: $leading) { ForEach(SwipeCommand.swipeChoices) { Text($0.title).tag($0) } }
+                Picker("Swipe left", selection: $trailing) { ForEach(SwipeCommand.swipeChoices) { Text($0.title).tag($0) } }
+                OpenActivityEntry(session: activity, accountId: model.accountId)
+            }
+            if model.pairing != nil {
+                Section("Devices") { SettingsAction(PairingSettings.menuTitle) { presentingPairing = true } }
+            }
+            Section("Help") {
+                Link("Privacy", destination: HelpPages.privacy)
+                Link("Support", destination: HelpPages.support)
+                SettingsAction("Third-party notices") { presentingNotices = true }
+            }
+        }
+        .formStyle(.grouped).disabled(busy || model.working)
         .sheet(isPresented: $presentingNotices) { Notices() }
         .sheet(isPresented: $presentingPairing) {
             if let pairing = model.pairing { PairingSettings(center: pairing, accounts: model.accounts) }
         }
-        .sheet(item: $labelAccount) { AutoLabels(account: $0) }
-        .sheet(item: $trackingAccount) { account in
-            if let engine = model.engine { DeliveryOptionsSheet(engine: engine, account: account) }
-        }
-        .sheet(item: $milestoneAccount) { AchievementSettings(account: $0) }
-        .sheet(item: $editingSnippets) { account in SnippetSettings(account: account) }
-        .sheet(item: $editingSignature) { account in SignatureSettings(account: account) }
-        .alert("Change the sending address?", isPresented: Binding(get: { reviewing != nil },
-                set: { if !$0 { reviewing = nil } }), presenting: reviewing) { offer in
-            Button("Use new address") {
-                Task {
-                    do { try await model.confirmAddress(offer) }
-                    catch { model.show(error) }
-                }
-            }
-            Button("Cancel", role: .cancel) {}.keyboardShortcut(.defaultAction)
-        } message: { offer in
-            Text("From \(offer.previousAddress)\nTo \(offer.newAddress)\n\nSaved drafts will use the new address. Queued messages will stay in Outbox for review. Sign in again to resume syncing.")
-        }
-        .confirmationDialog("Remove from this device?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
-                            titleVisibility: .visible, presenting: removing) { selected in
-            Button("Remove account and unsent mail", role: .destructive) {
-                busy = true
-                Task {
-                    defer { busy = false }
-                    do { try await model.remove(selected, discard: true) }
-                    catch { model.show(error) }
-                }
-            }
-            Button("Cancel", role: .cancel) {}
-        } message: { a in
-            Text(ProviderAccess.removalMessage(for: a))
-        }
     }
 }
+#endif
 
 struct AISettings: View {
     @Environment(Workspace.self) var model
@@ -246,13 +222,15 @@ struct AISettings: View {
     }
 }
 
-private struct SignatureSettings: View {
+struct SignatureSettings: View {
     @Environment(Workspace.self) private var model
     @Environment(\.dismiss) private var dismiss
     let account: MailAccount
     @State private var text: String
     @State private var saving = false
+    @State private var discarding = false
     @State private var failure: String?
+    @FocusState private var editing: Bool
 
     init(account: MailAccount) {
         self.account = account
@@ -262,17 +240,19 @@ private struct SignatureSettings: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+                Button("Cancel") {
+                    if text == account.signature { dismiss() } else { discarding = true }
+                }.keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("Save") { save() }
-                    .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent).tint(ComposerStyle.accentFill).keyboardShortcut(.defaultAction)
                     .disabled(text.utf8.count > 32_768 || text == account.signature)
             }
             Text("Signature").font(.title2.bold()).accessibilityAddTraits(.isHeader)
             Text(account.email).mailAddressLayout().foregroundStyle(.secondary)
             TextEditor(text: $text)
                 .accessibilityLabel("Signature for \(account.email)")
-                .font(.body)
+                .font(.body).focused($editing)
                 .frame(minHeight: 130)
                 .padding(8)
                 .overlay { RoundedRectangle(cornerRadius: 8).stroke(.secondary.opacity(0.5)) }
@@ -285,8 +265,13 @@ private struct SignatureSettings: View {
             }
         }
         .padding(20).disabled(saving).interactiveDismissDisabled(saving || text != account.signature)
+        .mailPrompt("Discard changes?", isPresented: $discarding, titleVisibility: .visible) {
+            MailPromptAction("Keep editing", role: .cancel) {}
+            MailPromptAction("Discard changes", role: .destructive) { dismiss() }
+        }
         #if os(macOS)
         .frame(width: 460, height: 360)
+        .onAppear { editing = true }
         #endif
     }
 

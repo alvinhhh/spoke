@@ -1,0 +1,23 @@
+# Only for a locally signed Mac with Microsoft sign-in enabled.
+include:
+  - registered.yml
+targets:
+  SpokeMac:
+    sources:
+      - path: ../../target/local-signin/LocalSignInNotices.txt
+        buildPhase: resources
+    postCompileScripts:
+      - name: Embed local Microsoft sign-in
+        inputFiles: ["$(SRCROOT)/../../target/local-signin/publish/SpokeSignIn"]
+        outputFiles:
+          - "$(TARGET_BUILD_DIR)/$(EXECUTABLE_FOLDER_PATH)/spoke-signin"
+          - "$(DERIVED_FILE_DIR)/spoke-signin"
+          - "$(DERIVED_FILE_DIR)/spoke-signin.cstemp"
+        script: |
+          set -eu
+          staged="$SCRIPT_OUTPUT_FILE_1"
+          /bin/rm -f "$SCRIPT_OUTPUT_FILE_2"
+          /bin/cp "$SCRIPT_INPUT_FILE_0" "$staged"
+          /usr/bin/codesign --force --sign - --options runtime "$staged"
+          /bin/cp "$staged" "$SCRIPT_OUTPUT_FILE_0"
+          /usr/bin/touch "$SCRIPT_OUTPUT_FILE_2"

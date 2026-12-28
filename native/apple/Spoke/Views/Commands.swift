@@ -3,45 +3,50 @@ import SwiftUI
 
 enum MailCommand: String, CaseIterable, Identifiable {
     case compose, reply, replyAll, forward, replyFrom, replyAllFrom, forwardFrom, archive, star, read, snooze, followUpDone, followUpLater, trash, move, undo, search, next, previous, summarize, drafts, outbox, all, settings, help
-    case inbox, sent, snoozed, starred, reminders
+    case inbox, done, moveToInbox, sent, snoozed, starred, reminders
     #if os(macOS)
-    case readingPane, mailboxSidebar, contactSidebar
+    case open, mark, readingPane, mailboxSidebar, contactSidebar, accounts
     #endif
     var id: String { rawValue }
     var spec: (String, String, String) {
         switch self {
         case .compose: return ("Compose", "square.and.pencil", "C")
         case .reply: return ("Reply", "arrowshape.turn.up.left", "R")
-        case .replyAll: return ("Reply all", "arrowshape.turn.up.left.2", "⇧R")
+        case .replyAll: return ("Reply all", "arrowshape.turn.up.left.2", "A")
         case .forward: return ("Forward", "arrowshape.turn.up.right", "F")
         case .replyFrom: return ("Reply from another address…", "arrowshape.turn.up.left", "")
         case .replyAllFrom: return ("Reply all from another address…", "arrowshape.turn.up.left.2", "")
         case .forwardFrom: return ("Forward from another address…", "arrowshape.turn.up.right", "")
-        case .archive: return ("Archive", "archivebox", "E")
+        case .archive: return ("Done", "checkmark", "E")
         case .star: return ("Toggle star", "star", "S")
         case .read: return ("Mark read or unread", "envelope", "U")
         case .snooze: return ("Snooze", "clock", "H")
         case .followUpDone: return ("Follow-up done", "checkmark", "D")
         case .followUpLater: return ("Follow up later…", "bell", "T")
         case .trash: return ("Move to Trash", "trash", "⌘⌫")
-        case .move: return ("Move or label", "folder", "L")
+        case .move: return ("Move or label", "folder", "V")
         case .undo: return ("Undo last action", "arrow.uturn.backward", "Z")
         case .search: return ("Search mail", "magnifyingglass", "/")
         case .next: return ("Next conversation", "arrow.down", "J")
         case .previous: return ("Previous conversation", "arrow.up", "K")
         case .summarize: return ("Summarize", "text.alignleft", "")
-        case .drafts: return ("Drafts", "doc", "")
-        case .outbox: return ("Outbox", "tray.and.arrow.up", "")
-        case .all: return ("All Mail", "tray.full", "")
-        case .inbox: return ("Go to Inbox", MailView.inbox.icon, "")
-        case .sent: return ("Go to Sent", MailView.sent.icon, "")
+        case .drafts: return ("Drafts", "doc", "G D")
+        case .outbox: return ("Outbox", "tray.and.arrow.up", "G L")
+        case .all: return ("All Mail", "tray.full", "G A")
+        case .inbox: return ("Go to Inbox", MailView.inbox.icon, "G I")
+        case .done: return ("Go to Done", MailView.archive.icon, "G E")
+        case .moveToInbox: return ("Move to Inbox", MailView.inbox.icon, "")
+        case .sent: return ("Go to Sent", MailView.sent.icon, "G T")
         case .snoozed: return ("Go to Snoozed", MailView.snoozed.icon, "")
-        case .starred: return ("Go to Starred", MailView.starred.icon, "")
-        case .reminders: return ("Go to Follow-ups", MailView.reminders.icon, "")
+        case .starred: return ("Go to Starred", MailView.starred.icon, "G S")
+        case .reminders: return ("Go to Follow-ups", MailView.reminders.icon, "G H")
         #if os(macOS)
+        case .open: return ("Open conversation", "envelope.open", "↩")
+        case .mark: return ("Select conversation", "checkmark.square", "X")
         case .readingPane: return ("Reading pane", "rectangle.split.2x1", "⌥⌘2")
         case .mailboxSidebar: return ("Mailbox sidebar", "sidebar.left", "⌘B")
         case .contactSidebar: return ("Contact sidebar", "sidebar.right", "⌘.")
+        case .accounts: return ("Manage accounts", "person.crop.circle", "")
         #endif
         case .settings: return ("Settings", "gearshape", "⌘,")
         case .help: return ("Commands and shortcuts", "command", "?")
@@ -60,6 +65,10 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .reply: return model.selectedRow?.replyLabel ?? spec.0
         case .replyAll: return model.selectedRow?.replyAllLabel ?? spec.0
         case .forward: return model.selectedRow?.forwardLabel ?? spec.0
+        #if os(macOS)
+        case .mark:
+            return model.selection.map { model.marked.contains($0) } == true ? "Deselect conversation" : spec.0
+        #endif
         case .star:
             let rows = targets(model)
             return rows.isEmpty || rows.contains(where: { !$0.starred }) ? "Star" : "Remove star"
@@ -83,6 +92,9 @@ enum MailCommand: String, CaseIterable, Identifiable {
         let aliases: String
         switch self {
         case .compose: aliases = "New message"
+        case .archive: aliases = "Archive"
+        case .done: aliases = "Archive"
+        case .moveToInbox: aliases = "Restore"
         case .trash: aliases = "Delete"
         case .settings: aliases = "Preferences"
         case .star: aliases = spec.0
@@ -92,6 +104,7 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .readingPane: aliases = "Split view preview side by side layout"
         case .mailboxSidebar: aliases = "Left navigation folders mailboxes"
         case .contactSidebar: aliases = "Right contacts people details"
+        case .accounts: aliases = "Add connect sign in settings mailboxes"
         #endif
         default: aliases = ""
         }
@@ -103,19 +116,35 @@ enum MailCommand: String, CaseIterable, Identifiable {
     @MainActor func available(in model: Workspace) -> Bool {
         switch self {
         case .replyFrom, .replyAllFrom, .forwardFrom:
-            return MailCommand.reply.available(in: model) && model.accounts.contains {
+            let base: MailCommand = self == .replyAllFrom ? .replyAll : .reply
+            return base.available(in: model) && model.accounts.contains {
                 $0.id == model.selection?.accountId && $0.provider == .gmail && !$0.sample
             }
         case .reply, .replyAll, .forward, .summarize:
             guard let selected = model.selection else { return false }
+            if self != .summarize && (model.selecting || model.working) { return false }
+            if self == .replyAll && !model.accounts.isEmpty {
+                let account = model.accounts.first { $0.id == selected.accountId }
+                let context = ReaderActionContext(key: selected, messages: model.messages, account: account)
+                guard context?.showsReplyAll == true else { return false }
+            }
             return !model.hasNewMessage && model.messages.contains {
                 $0.folder != "drafts" && $0.accountId == selected.accountId && $0.threadId == selected.threadId
             } && (model.marked.isEmpty || model.marked == [selected])
-        case .archive, .star, .read, .snooze, .move, .trash: return !model.activeKeys.isEmpty
+        case .archive: return model.canMarkDone(model.activeKeys)
+        case .star, .read, .snooze, .move, .trash: return !model.activeKeys.isEmpty
+        case .moveToInbox:
+            let rows = targets(model)
+            return model.canFileConversations && !rows.isEmpty && rows.count == model.activeKeys.count &&
+                rows.allSatisfy { SwipeCommand.filing($0, in: model) == .moveToInbox }
         case .followUpDone, .followUpLater:
             return model.commandFollowUp != nil
         case .undo: return model.canUndo
         case .next, .previous: return !model.rows.isEmpty
+        #if os(macOS)
+        case .open: return !model.readerVisible && model.selectedRow != nil
+        case .mark: return (model.showsSplitReader || !model.readerPresented) && model.selectedRow != nil
+        #endif
         default: return true
         }
     }
@@ -129,7 +158,8 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .replyFrom: model.chooseAddress(.reply)
         case .replyAllFrom: model.chooseAddress(.replyAll)
         case .forwardFrom: model.chooseAddress(.forward)
-        case .archive: model.perform(.archive, label: "Archived")
+        case .archive: model.perform(.archive, label: "Done")
+        case .moveToInbox: model.perform(.restore, label: "Moved to Inbox")
         case .star:
             let star = targets(model).contains { !$0.starred }
             model.perform(.star(star), label: star ? "Starred" : "Star removed")
@@ -157,12 +187,18 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .outbox: model.sheet = .outbox
         case .all: model.navigate(.all, account: model.accountId)
         case .inbox: model.navigate(.inbox, account: model.accountId)
+        case .done: model.navigate(.archive, account: model.accountId)
         case .sent: model.navigate(.sent, account: model.accountId)
         case .starred: model.navigate(.starred, account: model.accountId)
         case .snoozed: model.navigate(.snoozed, account: model.accountId)
         case .reminders: model.navigate(.reminders, account: model.accountId)
         #if os(macOS)
+        case .open: model.readSelection()
+        case .mark:
+            guard let key = model.selection else { return }
+            if !model.marked.insert(key).inserted { model.marked.remove(key) }
         case .readingPane, .mailboxSidebar, .contactSidebar: visibility?.wrappedValue.toggle()
+        case .accounts: model.sheet = .accounts
         #endif
         case .settings: model.sheet = .options
         case .help: model.sheet = .commands
@@ -173,63 +209,75 @@ enum MailCommand: String, CaseIterable, Identifiable {
 #if os(macOS)
 struct KeyMonitor: NSViewRepresentable {
     let model: Workspace
+    let suspended: Bool
+    private let inbox: InboxShortcuts.Context?
+
+    init(model: Workspace, suspended: Bool = false) {
+        self.model = model
+        self.suspended = suspended
+        // Observe transitions even when no keystroke occurs while a sheet or field is active.
+        inbox = suspended ? nil : InboxShortcuts.Context(model)
+    }
 
     final class Events: NSView {
+        private static let resets = [NSWindow.didResignKeyNotification, NSWindow.willBeginSheetNotification]
         private var monitor: Any?
+        private var shortcuts = InboxShortcuts()
         var model: Workspace?
+        var suspended = false
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             remove()
-            guard window != nil else { return }
-            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self, let window = self.window,
-                      window.isKeyWindow, window.attachedSheet == nil, event.window == window else { return event }
+            guard let window else { return }
+            for name in Self.resets {
+                NotificationCenter.default.addObserver(self, selector: #selector(windowChanged(_:)),
+                                                       name: name, object: window)
+            }
+            let events: NSEvent.EventTypeMask = [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
+            monitor = NSEvent.addLocalMonitorForEvents(matching: events) { [weak self] event in
+                guard let self else { return event }
+                guard event.type == .keyDown, let window = self.window, window.isKeyWindow,
+                      window.attachedSheet == nil, NSApp.modalWindow == nil, event.window == window else {
+                    self.shortcuts.reset()
+                    return event
+                }
                 return self.handle(event, firstResponder: window.firstResponder)
             }
         }
-        func handle(_ event: NSEvent, firstResponder: NSResponder?) -> NSEvent? {
-            guard let model, model.connected, model.failure == nil, model.editor == nil, model.sheet == nil,
-                  !model.searchFocus, !model.editingSearch,
-                  !(firstResponder is NSText), !(firstResponder is NSControl),
-                  !(firstResponder is NSTextInputClient) else { return event }
-            if event.keyCode == 51 && event.modifierFlags.intersection([.command, .control, .option, .shift]) == .command {
-                guard MailCommand.trash.available(in: model) else { return event }
-                if !event.isARepeat { MailCommand.trash.run(in: model) }
-                return nil
-            }
-            guard !event.modifierFlags.contains(.command), !event.modifierFlags.contains(.control),
-                  !event.modifierFlags.contains(.option), let raw = event.characters, !raw.isEmpty else { return event }
-            switch event.keyCode {
-            case 36, 76:
-                // Both split layouts already show the selected conversation.
-                if !model.showsSplitReader, !event.isARepeat { model.readSelection() }
-                return nil
-            case 53:
-                return model.escapeInbox() ? nil : event
-            case 125, 126:
-                model.step(event.keyCode == 125 ? 1 : -1)
-                return nil
-            case 49:
-                guard model.showsSplitReader || !model.readerPresented, let key = model.selection else { return event }
-                if !event.isARepeat, !model.marked.insert(key).inserted { model.marked.remove(key) }
-                return nil
-            default: break
-            }
-            let match = event.modifierFlags.contains(.shift) && raw.lowercased() == "r" ? "⇧R" : raw.uppercased()
-            guard let command = MailCommand.allCases.first(where: { $0.spec.2 == match }) else { return event }
-            if !event.isARepeat || [.next, .previous].contains(command) { command.run(in: model) }
-            return nil
+
+        @objc private func windowChanged(_ notification: Notification) { shortcuts.reset() }
+
+        func update(_ view: KeyMonitor) {
+            model = view.model
+            suspended = view.suspended
+            shortcuts.invalidate(unless: view.inbox)
         }
+
+        func handle(_ event: NSEvent, firstResponder: NSResponder?) -> NSEvent? {
+            guard let model else { shortcuts.reset(); return event }
+            switch shortcuts.resolve(event, in: model, firstResponder: firstResponder, suspended: suspended) {
+            case .command(let command):
+                command.run(in: model)
+                return nil
+            case .escape: return model.escapeInbox() ? nil : event
+            case .consume: return nil
+            case .pass: return event
+            }
+        }
+
         func remove() {
+            shortcuts.reset()
+            for name in Self.resets { NotificationCenter.default.removeObserver(self, name: name, object: nil) }
             if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
         }
     }
     func makeNSView(context: Context) -> Events {
         let view = Events()
-        view.model = model
+        view.update(self)
         return view
     }
-    func updateNSView(_ nsView: Events, context: Context) { nsView.model = model }
+    func updateNSView(_ nsView: Events, context: Context) { nsView.update(self) }
     static func dismantleNSView(_ nsView: Events, coordinator: ()) { nsView.remove() }
 }
 
@@ -307,6 +355,8 @@ struct Palette: View {
             commands.removeAll { $0 == .followUpDone || $0 == .followUpLater }
         }
         #if os(macOS)
+        if model.readerVisible { commands.removeAll { $0 == .open } }
+        if model.readerPresented && !model.showsSplitReader { commands.removeAll { $0 == .mark } }
         if contact == nil { commands.removeAll { $0 == .contactSidebar } }
         if model.activeKeys.count == 1 {
             // Keep the order stable while a selected conversation is loading.
@@ -343,6 +393,10 @@ struct Palette: View {
                 #if os(macOS)
                 PaletteInput(search: query, advance: advance, submit: submit, close: { model.sheet = nil })
                     .frame(minHeight: 24)
+                if search.isEmpty {
+                    Text("? / ⌘K").font(.system(size: 12, design: .monospaced)).foregroundStyle(MailColor.secondary)
+                        .help("Commands and shortcuts")
+                }
                 #else
                 TextField("Search commands", text: query).textFieldStyle(.plain)
                     .focused($focused).font(.title3).accessibilityIdentifier("commands.search")
@@ -425,7 +479,7 @@ struct Palette: View {
                 Text(name).foregroundStyle(enabled ? MailColor.ink : MailColor.secondary)
                 Spacer(minLength: 6)
                 #if os(macOS)
-                Text(command.spec.2).font(.system(size: 12, design: .monospaced)).foregroundStyle(MailColor.secondary)
+                Text(command.shortcut(in: model)).font(.system(size: 12, design: .monospaced)).foregroundStyle(MailColor.secondary)
                 #endif
             }
             .padding(.horizontal, 10)
@@ -443,6 +497,7 @@ struct Palette: View {
         .accessibilityLabel(name).accessibilityIdentifier("commands." + command.id)
         .accessibilityAddTraits(active && enabled ? .isSelected : [])
         #if os(macOS)
+        .help(command.shortcutHelp(name, in: model))
         .background(hover.command == command && enabled && !active ? MailColor.secondary.opacity(0.07) : .clear,
                     in: RoundedRectangle(cornerRadius: 5))
         .onContinuousHover { phase in

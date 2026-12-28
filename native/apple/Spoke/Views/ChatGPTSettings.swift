@@ -731,9 +731,9 @@ struct ChatGPTForm: View {
         .onChange(of: page.suggestion?.id) {
             if page.suggestion != nil { AccessibilityNotification.Announcement("Suggested reply ready").post() }
         }
-        .confirmationDialog("Remove this ChatGPT connection?", isPresented: $isRemoving, titleVisibility: .visible) {
-            Button("Remove connection", role: .destructive) { page.forget() }
-            Button("Cancel", role: .cancel) {}
+        .mailPrompt("Remove this ChatGPT connection?", isPresented: $isRemoving, titleVisibility: .visible) {
+            MailPromptAction("Cancel", role: .cancel) {}
+            MailPromptAction("Remove connection", role: .destructive) { page.forget() }
         } message: {
             Text("Spoke signs out and deletes the connection from this Mac. Do this before using a different ChatGPT account.")
         }

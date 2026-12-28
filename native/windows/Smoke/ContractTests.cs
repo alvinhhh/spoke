@@ -743,6 +743,10 @@ internal static class ContractTests
     // A late scroll after Done or Undo must not carry the row away.
     private static Task RowPlace()
     {
+        That(Listing.VisibleTop(218, 60, 500) == 218, "Opening Undo leaves a visible row in place");
+        That(Listing.VisibleTop(450, 60, 500) == 440, "A clipped row moves up just enough to fit");
+        That(Listing.VisibleTop(450, 60, 42) == 0 && Listing.VisibleTop(-12, 60, 500) == 0,
+            "The top stays visible even when the entire row cannot fit");
         That(Listing.Offset(326, 2000, 12, 218) == 120, "A row that went up by 206 comes back down");
         That(Listing.Offset(0, 2000, 218, 12) == 206, "A row that went down comes back up");
         That(Listing.Offset(120, 2000, 218, 218) == null && Listing.Offset(120, 2000, 218.3, 218) == null,

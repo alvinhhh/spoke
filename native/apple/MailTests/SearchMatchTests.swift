@@ -46,7 +46,7 @@ final class SearchMatchTests: XCTestCase {
         let latest = Date(timeIntervalSince1970: 1_764_770_400 + 5 * 86_400)
 
         XCTAssertEqual(match().spoken, "Match in latest message, Gmail match, Message text unavailable")
-        XCTAssertEqual(match(folder: "archive").context(latest: latest, calendar: calendar), "Archive")
+        XCTAssertEqual(match(folder: "archive").context(latest: latest, calendar: calendar), "Done")
         let sent = match(folder: "sent", earlier: true)
         let context = sent.context(latest: latest, calendar: calendar)
         XCTAssertTrue(context.hasPrefix("Earlier match · "))

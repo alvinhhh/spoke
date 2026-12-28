@@ -110,6 +110,8 @@ private final class Desk: IdentityProviding, AccountEngine {
     var now = Date(timeIntervalSince1970: 1_000_000)
     var pick = "ana"
     var cached = [String]()
+    var perAccountCache = false
+    var renewals: [Data?] = []
     var mailboxes = [MailAccount]()
     var rejected = Set<String>()
     var canForce = true
@@ -156,8 +158,9 @@ private final class Desk: IdentityProviding, AccountEngine {
 
     private func issue(_ subject: String) -> NativeToken {
         issued += 1
+        let cache = perAccountCache ? Data("\(subject).cache.\(issued)".utf8) : nil
         let token = NativeToken(accessToken: "\(subject).\(issued)", subject: subject,
-                                expiresAt: Int64(now.timeIntervalSince1970) + 3600, credential: nil)
+                                expiresAt: Int64(now.timeIntervalSince1970) + 3600, credential: cache)
         tokens[subject] = token
         return token
     }
@@ -176,8 +179,9 @@ private final class Desk: IdentityProviding, AccountEngine {
         } catch { throw NativeIdentity.category(of: error) }
     }
 
-    func renewMicrosoft(clientId: String, subject: String, forceRefresh: Bool) async throws -> NativeToken {
+    func renewMicrosoft(clientId: String, subject: String, credential: Data?, forceRefresh: Bool) async throws -> NativeToken {
         do {
+            renewals.append(credential)
             try await perform("renew", forceRefresh ? subject + " forced" : subject)
             guard cached.contains(subject) else { throw NativeIdentityError.interactionRequired }
             let isFresh = tokens[subject].map { $0.expiresAt > Int64(now.timeIntervalSince1970) } ?? false
@@ -1345,6 +1349,28 @@ final class AccountAccessTests: XCTestCase {
         _ = try await attempt.value
     }
 
+    func testMicrosoftRetainsOnlyTheVerifiedCachePerMailboxAcrossLaunches() async throws {
+        desk.perAccountCache = true
+        let access = try launch()
+        let ana = try await signIn(access, "ana")
+        let ben = try await signIn(access, "ben")
+        expireTokens()
+        let second = try launch()
+        _ = try await second.access(ben, engine: desk)
+        XCTAssertEqual(try secret(ana), "ana.cache.1")
+        XCTAssertEqual(try secret(ben), "ben.cache.3")
+        desk.rejected = ["ana.4"]
+        let rejected = await code { try await second.access(ana, engine: desk) }
+        XCTAssertEqual(rejected, "unauthorized")
+        XCTAssertEqual(try secret(ana), "ana.cache.1")
+        _ = try await second.access(ana, engine: desk)
+        XCTAssertEqual(try secret(ana), "ana.cache.5")
+        expireTokens()
+        let third = try launch()
+        _ = try await third.access(ben, engine: desk)
+        XCTAssertEqual(desk.renewals, ["ben.cache.2", "ana.cache.1", "ana.cache.1", "ben.cache.3"].map { Data($0.utf8) })
+    }
+
     func testCallersShareOneRenewal() async throws {
         let access = try launch()
         let ana = try await signIn(access, "ana")
@@ -1474,7 +1500,7 @@ final class AccountAccessTests: XCTestCase {
         let failures: [(NativeIdentityError, String)] = [
             (.interactionRequired, "unauthorized"), (.missingConsent, "denied"), (.wrongAccount, "wrongAccount"), (.offline, "offline"),
             (.rateLimited, "rateLimited"), (.locked, "storage"), (.unavailable, "unavailable"), (.configuration, "registration"),
-            (.authenticationFailed, "internal"),
+            (.authenticationFailed, "internal"), (.signInTimeout, "signInTimeout"),
         ]
         for (error, expected) in failures {
             desk.refusals = ["renew": error]

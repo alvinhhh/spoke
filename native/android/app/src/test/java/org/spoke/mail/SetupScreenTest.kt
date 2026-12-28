@@ -31,7 +31,7 @@ class SetupScreenTest {
     private val separate = "Use a different password for SMTP"
 
     private fun review() {
-        tap("IMAP or POP3")
+        tap("Other email account")
         input("Email address").performTextInput(FASTMAIL.email)
         tap("Continue")
     }

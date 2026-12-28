@@ -1,0 +1,211 @@
+#if os(macOS)
+import AppKit
+import XCTest
+@testable import Spoke
+
+@MainActor
+final class InboxShortcutTests: XCTestCase {
+    private func inbox() -> Workspace {
+        let mail = Workspace()
+        mail.connected = true
+        mail.accounts = [MailAccount(id: "work", provider: .imap, email: "me@example.test",
+                                     name: "Me", aliases: [], signature: "", sample: true)]
+        mail.accountId = "work"
+        mail.rows = [MailRow(accountId: "work", threadId: "quote", sender: "Maya", subject: "Estimate",
+                             preview: "", at: 1, unread: true, starred: false, count: 1,
+                             hasAttachments: false, category: "", reason: "", folder: "inbox")]
+        mail.selection = mail.rows[0].id
+        mail.messages = [MailMessage(id: "m", accountId: "work", threadId: "quote", internetId: "",
+                                     inReplyTo: "", references: [], from: "maya@example.test", senderName: "Maya",
+                                     subject: "Estimate", body: "", revision: "1", to: ["me@example.test"],
+                                     cc: [], at: 1, attachments: [], labels: [], unread: true, starred: false,
+                                     folder: "inbox")]
+        return mail
+    }
+
+    private func key(_ text: String, code: UInt16 = 0, flags: NSEvent.ModifierFlags = [],
+                     at time: TimeInterval = 1, repeating: Bool = false) throws -> NSEvent {
+        try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags,
+            timestamp: time, windowNumber: 0, context: nil, characters: text,
+            charactersIgnoringModifiers: text, isARepeat: repeating, keyCode: code))
+    }
+
+    func testReturnAndKeypadEnterOpenThenUseTheSameReplyAsR() throws {
+        for (code, text) in [(UInt16(36), "\r"), (UInt16(76), "\u{3}")] {
+            let mail = inbox()
+            let monitor = KeyMonitor.Events()
+            monitor.model = mail
+            var keys = InboxShortcuts()
+            let enter = try key(text, code: code)
+            XCTAssertEqual(keys.resolve(enter, in: mail, firstResponder: nil), .command(.open))
+            XCTAssertEqual(MailCommand.reply.shortcut(in: mail), "R")
+            XCTAssertNil(monitor.handle(enter, firstResponder: nil))
+            XCTAssertTrue(mail.readerPresented)
+            for split in [false, true] {
+                mail.showsSplitReader = split
+                mail.readerPresented = !split
+                XCTAssertEqual(MailCommand.reply.shortcut(in: mail), "↩ / R")
+                XCTAssertFalse(MailCommand.open.available(in: mail))
+                let reply = keys.resolve(try key("r"), in: mail, firstResponder: nil)
+                XCTAssertEqual(reply, .command(.reply))
+                XCTAssertEqual(keys.resolve(enter, in: mail, firstResponder: nil), reply)
+                XCTAssertEqual(keys.resolve(try key(text, code: code, repeating: true), in: mail, firstResponder: nil), .consume)
+            }
+            XCTAssertTrue(MailCommand.reply.available(in: mail))
+            mail.messages = []
+            XCTAssertFalse(MailCommand.reply.available(in: mail))
+            XCTAssertNil(monitor.handle(enter, firstResponder: nil))
+            XCTAssertFalse(mail.readerPresented)
+            XCTAssertNil(mail.editor)
+        }
+    }
+
+    func testBindingsAliasesAndReplyAllEligibility() throws {
+        let mail = inbox()
+        var keys = InboxShortcuts()
+        let commands: [(String, MailCommand)] = [
+            ("c", .compose), ("j", .next), ("k", .previous), ("x", .mark), ("e", .archive),
+            ("z", .undo), ("r", .reply), ("a", .replyAll), ("f", .forward), ("s", .star),
+            ("h", .snooze), ("v", .move), ("l", .move), ("u", .read), ("/", .search),
+            ("?", .help), ("d", .followUpDone), ("t", .followUpLater)
+        ]
+        for (text, command) in commands {
+            XCTAssertEqual(keys.resolve(try key(text), in: mail, firstResponder: nil), .command(command))
+            let repeated = try key(text, repeating: true)
+            XCTAssertEqual(keys.resolve(repeated, in: mail, firstResponder: nil),
+                           [.next, .previous].contains(command) ? .command(command) : .consume)
+        }
+        XCTAssertEqual(keys.resolve(try key("R", flags: .shift), in: mail, firstResponder: nil), .command(.replyAll))
+        XCTAssertEqual(keys.resolve(try key("?", flags: .shift), in: mail, firstResponder: nil), .command(.help))
+        XCTAssertEqual(keys.resolve(try key("k", flags: .command), in: mail, firstResponder: nil), .command(.help))
+        XCTAssertEqual(keys.resolve(try key(",", flags: .command), in: mail, firstResponder: nil), .command(.settings))
+        XCTAssertEqual(keys.resolve(try key("\u{7F}", code: 51, flags: .command), in: mail, firstResponder: nil), .command(.trash))
+        XCTAssertFalse(MailCommand.replyAll.available(in: mail))
+        mail.messages[0].canReplyAll = true
+        XCTAssertTrue(MailCommand.replyAll.available(in: mail))
+        mail.selecting = true
+        XCTAssertFalse(MailCommand.reply.available(in: mail))
+        XCTAssertFalse(MailCommand.replyAll.available(in: mail))
+        mail.selecting = false
+        mail.marked = [MailKey(accountId: "work", threadId: "other")]
+        XCTAssertFalse(MailCommand.replyAll.available(in: mail))
+        XCTAssertFalse(MailCommand.reply.available(in: mail))
+        XCTAssertTrue(MailCommand.archive.matches(["archive"], in: mail))
+        XCTAssertEqual(MailCommand.archive.label(in: mail), "Done")
+    }
+
+    func testGoToUsesTheCurrentMailboxAndNeverRunsTheSuffixAction() throws {
+        let destinations: [(String, MailCommand, MailView?, Workspace.Screen?)] = [
+            ("e", .done, .archive, nil), ("i", .inbox, .inbox, nil), ("a", .all, .all, nil), ("t", .sent, .sent, nil),
+            ("s", .starred, .starred, nil), ("h", .reminders, .reminders, nil),
+            ("d", .drafts, nil, .drafts), ("l", .outbox, nil, .outbox)
+        ]
+        for (suffix, command, folder, sheet) in destinations {
+            let mail = inbox()
+            mail.query = "estimate"
+            let monitor = KeyMonitor.Events()
+            monitor.model = mail
+            XCTAssertEqual(command.shortcut(in: mail), "G " + suffix.uppercased())
+            XCTAssertNil(monitor.handle(try key("g"), firstResponder: nil))
+            XCTAssertNil(monitor.handle(try key(suffix, at: 1.4), firstResponder: nil))
+            XCTAssertEqual(mail.accountId, "work")
+            XCTAssertEqual(mail.sheet, sheet)
+            if let folder {
+                XCTAssertEqual(mail.folder, folder)
+                XCTAssertTrue(mail.query.isEmpty)
+                XCTAssertNil(mail.selection)
+            }
+            XCTAssertTrue(mail.snoozeKeys.isEmpty)
+            XCTAssertNil(mail.editor)
+        }
+    }
+
+    func testPrefixExpiresAndEscapeCancelsOnlyTheSequence() throws {
+        let mail = inbox()
+        let monitor = KeyMonitor.Events()
+        monitor.model = mail
+        XCTAssertNil(monitor.handle(try key("x"), firstResponder: nil))
+        XCTAssertNil(monitor.handle(try key("g"), firstResponder: nil))
+        XCTAssertNil(monitor.handle(try key("\u{1b}", code: 53), firstResponder: nil))
+        XCTAssertEqual(mail.marked, [try XCTUnwrap(mail.selection)])
+        XCTAssertNil(monitor.handle(try key("x"), firstResponder: nil))
+        XCTAssertTrue(mail.marked.isEmpty)
+        var keys = InboxShortcuts()
+        for event in try [key("f"), key("s", repeating: true), key("x")] {
+            XCTAssertEqual(keys.resolve(try key("g"), in: mail, firstResponder: nil), .consume)
+            XCTAssertEqual(keys.resolve(event, in: mail, firstResponder: nil), .consume)
+            XCTAssertEqual(keys.resolve(try key("a"), in: mail, firstResponder: nil), .command(.replyAll))
+        }
+        XCTAssertEqual(keys.resolve(try key("g"), in: mail, firstResponder: nil), .consume)
+        XCTAssertEqual(keys.resolve(try key("s", at: 3), in: mail, firstResponder: nil), .command(.star))
+    }
+
+    func testFocusSheetsAndLifecycleCancelGoTo() throws {
+        let mail = inbox()
+        let monitor = KeyMonitor.Events()
+        monitor.model = mail
+        let prefix = try key("g"), suffix = try key("i")
+        for responder in [NSTextView(), NSTextField(), NSButton()] as [NSResponder] {
+            XCTAssertNil(monitor.handle(prefix, firstResponder: nil))
+            for event in try [suffix, key("z", flags: .command), key("x"), key("\r", code: 36), key("a"), key("v")] {
+                XCTAssertTrue(monitor.handle(event, firstResponder: responder) === event)
+            }
+            XCTAssertTrue(monitor.handle(suffix, firstResponder: nil) === suffix)
+        }
+        for cancel in [
+            { mail.selection = nil; mail.selection = mail.rows[0].id },
+            { mail.accountId = nil },
+            { mail.editingSearch = true; monitor.update(KeyMonitor(model: mail)); mail.editingSearch = false },
+            { mail.sheet = .commands; monitor.update(KeyMonitor(model: mail)); mail.sheet = nil },
+            { monitor.update(KeyMonitor(model: mail, suspended: true)); monitor.update(KeyMonitor(model: mail)) },
+            { monitor.remove() }
+        ] {
+            XCTAssertNil(monitor.handle(prefix, firstResponder: nil))
+            cancel()
+            XCTAssertTrue(monitor.handle(suffix, firstResponder: nil) === suffix)
+        }
+        XCTAssertFalse(mail.readerPresented)
+        XCTAssertTrue(mail.marked.isEmpty)
+        XCTAssertNil(mail.sheet)
+    }
+
+    func testModifiedKeysLeaveNativeControlsAlone() throws {
+        let mail = inbox()
+        let monitor = KeyMonitor.Events()
+        monitor.model = mail
+        let flags: [NSEvent.ModifierFlags] = [.command, .shift, .option, .control, [.command, .shift]]
+        for flag in flags {
+            for event in try [key("g", flags: flag), key("x", flags: flag), key("e", flags: flag),
+                              key("\r", code: 36, flags: flag), key(" ", code: 49, flags: flag)] {
+                XCTAssertTrue(monitor.handle(event, firstResponder: nil) === event)
+            }
+        }
+        XCTAssertFalse(mail.readerPresented)
+        XCTAssertTrue(mail.marked.isEmpty)
+    }
+
+    func testMenuEquivalentsDoNotReopenOrDismissWhileHeld() throws {
+        let mail = inbox()
+        let monitor = KeyMonitor.Events()
+        monitor.model = mail
+        let commands = try key("k", flags: .command)
+        let settings = try key(",", flags: .command)
+        mail.editingSearch = true
+        XCTAssertNil(monitor.handle(commands, firstResponder: NSTextField()))
+        XCTAssertNil(monitor.handle(settings, firstResponder: NSTextField()))
+        XCTAssertNil(mail.sheet)
+        mail.editingSearch = false
+        XCTAssertNil(monitor.handle(commands, firstResponder: nil))
+        XCTAssertEqual(mail.sheet, .commands)
+        let held = try key("k", flags: .command, repeating: true)
+        XCTAssertNil(monitor.handle(held, firstResponder: NSTextField()))
+        XCTAssertEqual(mail.sheet, .commands)
+        XCTAssertTrue(monitor.handle(commands, firstResponder: NSTextField()) === commands)
+        mail.sheet = nil
+        XCTAssertNil(monitor.handle(held, firstResponder: nil))
+        XCTAssertNil(mail.sheet)
+        XCTAssertNil(monitor.handle(settings, firstResponder: nil))
+        XCTAssertEqual(mail.sheet, .options)
+    }
+}
+#endif

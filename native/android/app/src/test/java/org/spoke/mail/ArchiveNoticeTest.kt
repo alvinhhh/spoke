@@ -51,6 +51,17 @@ class ArchiveNoticeTest {
     private fun undo(text: String) = rule.onNode(hasText("Undo") and hasContentDescription("Undo: $text") and hasClickAction())
     private fun notice(): String = rule.runOnIdle { vm.notice!!.text }
 
+    @Test fun shortReceiptAndUndoShareOneLineOnANarrowPhone() {
+        start(preview = InboxPreview.None)
+        archive(quote)
+        val text = notice()
+        val label = rule.onNodeWithText(text).assertIsDisplayed().getBoundsInRoot()
+        val action = undo(text).assertIsDisplayed().getBoundsInRoot()
+        assertTrue(label.top >= action.top && label.bottom <= action.bottom && label.right <= action.left)
+        undo(text).performTouchInput { click() }
+        rule.onNodeWithText(text).assertDoesNotExist()
+    }
+
     @Test fun confirmedClearInboxOpensDoneInTheSameAccount() {
         start()
         rule.runOnIdle { vm.narrow("personal") }
@@ -87,7 +98,7 @@ class ArchiveNoticeTest {
         })
         archive(quote)
         val first = notice()
-        assertEquals("Done · #1: Revised quote for the print run", first)
+        assertEquals("Moved to Done · #1: Revised quote for the print run", first)
         rule.onNodeWithText(first).assertIsDisplayed()
         val staleClick = undo(first).fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
 
@@ -100,8 +111,8 @@ class ArchiveNoticeTest {
         assertTrue(fake.thread(weekend).all { it.folder == "archive" })
         val latest = notice()
         assertNotEquals(first, latest)
-        assertTrue(latest.startsWith("Done · #2: Studio arrangements"))
-        assertTrue(latest.length <= "Done · #2: ".length + 40)
+        assertTrue(latest.startsWith("Moved to Done · #2: Studio arrangements"))
+        assertTrue(latest.length <= "Moved to Done · #2: ".length + 40)
         rule.onNodeWithText(latest).assertIsDisplayed()
         val button = undo(latest).assertIsDisplayed()
         val bounds = button.getBoundsInRoot()
@@ -127,7 +138,7 @@ class ArchiveNoticeTest {
         })
         archive(quote)
         val text = notice()
-        assertEquals("Done · #1: Revised quote for the print run", text)
+        assertEquals("Moved to Done · #1: Revised quote for the print run", text)
         assertFalse(text.contains("Private body marker"))
         undo(text).assertIsDisplayed()
     }
@@ -145,13 +156,13 @@ class ArchiveNoticeTest {
     private fun checkPrivateOffers() {
         archive(quote)
         archive(weekend)
-        assertEquals("Done · #1", notice())
-        undo("Done · #1").assertIsDisplayed().performClick()
+        assertEquals("Moved to Done · #1", notice())
+        undo("Moved to Done · #1").assertIsDisplayed().performClick()
         rule.waitForIdle()
         assertTrue(fake.thread(quote).all { it.folder == "inbox" })
         assertTrue(fake.thread(weekend).all { it.folder == "archive" })
-        assertEquals("Done · #2", notice())
-        undo("Done · #2").assertIsDisplayed().performClick()
+        assertEquals("Moved to Done · #2", notice())
+        undo("Moved to Done · #2").assertIsDisplayed().performClick()
         rule.waitForIdle()
         assertEquals(2, fake.operations("undo").size)
         assertTrue(fake.thread(weekend).all { it.folder == "inbox" })
@@ -165,15 +176,15 @@ class ArchiveNoticeTest {
         archive(weekend)
         rule.runOnIdle { vm.change(vm.settings.copy(preview = InboxPreview.None)) }
         rule.waitForIdle()
-        assertEquals("Done · #1", notice())
+        assertEquals("Moved to Done · #1", notice())
         rule.onNodeWithText(named).assertDoesNotExist()
         rule.runOnIdle { staleClick() }
         rule.waitForIdle()
         assertTrue(fake.operations("undo").isEmpty())
-        undo("Done · #1").performClick()
+        undo("Moved to Done · #1").performClick()
         rule.waitForIdle()
-        assertEquals("Done · #2", notice())
-        undo("Done · #2").assertIsDisplayed()
+        assertEquals("Moved to Done · #2", notice())
+        undo("Moved to Done · #2").assertIsDisplayed()
         assertTrue(fake.thread(quote).all { it.folder == "inbox" })
         assertTrue(fake.thread(weekend).all { it.folder == "archive" })
     }
@@ -192,7 +203,7 @@ class ArchiveNoticeTest {
         }
         val firstKeys = archivePair()
         val first = notice()
-        assertEquals("2 threads done · #1", first)
+        assertEquals("2 threads moved to Done · #1", first)
         val latestKeys = archivePair()
         assertEquals(first, notice())
         undo(first).performClick()
@@ -200,7 +211,7 @@ class ArchiveNoticeTest {
         assertTrue(firstKeys.all { key -> fake.thread(key).all { it.folder == "inbox" } })
         assertTrue(latestKeys.all { key -> fake.thread(key).all { it.folder == "archive" } })
         val latest = notice()
-        assertEquals("2 threads done · #2", latest)
+        assertEquals("2 threads moved to Done · #2", latest)
         undo(latest).performClick()
         rule.waitForIdle()
         assertTrue(firstKeys.all { key -> fake.thread(key).all { it.folder == "inbox" } })

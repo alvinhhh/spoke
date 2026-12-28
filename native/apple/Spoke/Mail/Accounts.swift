@@ -28,7 +28,7 @@ struct AccountHost {
     var open: @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) }
     #endif
 
-    private static func registeredClient(_ provider: MailProvider) throws -> String {
+    static func registeredClient(_ provider: MailProvider) throws -> String {
         #if SPOKE_DEVELOPMENT
         throw MailFailure(code: "registration")
         #else
@@ -459,7 +459,8 @@ final class AccountAccess {
 
     private func renewed(_ record: Credential, force: Bool, _ engine: any AccountEngine) async throws -> NativeToken {
         if record.provider == .graph {
-            return try await host.identity.renewMicrosoft(clientId: record.client, subject: record.subject, forceRefresh: force)
+            return try await host.identity.renewMicrosoft(clientId: record.client, subject: record.subject,
+                                                          credential: record.credential, forceRefresh: force)
         }
         guard record.provider == .gmail else { throw MailFailure(code: "unavailable") }
         guard let secret = record.credential else { throw MailFailure(code: "unauthorized") }
@@ -640,6 +641,7 @@ private extension NativeIdentityError {
     var failure: Error? {
         switch self {
         case .cancelled: return CancellationError()
+        case .signInTimeout: return MailFailure(code: "signInTimeout")
         case .interactionRequired: return MailFailure(code: "unauthorized")
         case .missingConsent: return MailFailure(code: "denied")
         case .wrongAccount: return MailFailure(code: "wrongAccount")

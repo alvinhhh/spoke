@@ -254,9 +254,9 @@ struct EndpointSettings: View {
         .onChange(of: setup.notice) { _, notice in
             if let notice { AccessibilityNotification.Announcement(notice.text).post() }
         }
-        .confirmationDialog("Disconnect this endpoint?", isPresented: $isDisconnecting, titleVisibility: .visible) {
-            Button("Disconnect", role: .destructive, action: setup.disconnect)
-            Button("Cancel", role: .cancel) {}
+        .mailPrompt("Disconnect this endpoint?", isPresented: $isDisconnecting, titleVisibility: .visible) {
+            MailPromptAction("Cancel", role: .cancel) {}
+            MailPromptAction("Disconnect", role: .destructive, action: setup.disconnect)
         } message: {
             Text("This deletes its API key from this device and ends open requests. Requests that were already sent can still be charged.")
         }

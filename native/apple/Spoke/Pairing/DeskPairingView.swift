@@ -40,23 +40,23 @@ struct DeskPairingView: View {
             if case .phone = model.prompt { isTypingCode = true }
         }
         .announcing(spoken)
-        .confirmationDialog("Do you trust this network?", isPresented: isPresent($model.offer), titleVisibility: .visible,
+        .mailPrompt("Do you trust this network?", isPresented: isPresent($model.offer), titleVisibility: .visible,
                             presenting: model.offer) { offer in
-            Button("Listen on this network") { model.listen(offer) }
-            Button("Cancel", role: .cancel) {}.keyboardShortcut(.defaultAction)
+            MailPromptAction("Cancel", role: .cancel) {}.keyboardShortcut(.defaultAction)
+            MailPromptAction("Listen on this network") { model.listen(offer) }
         } message: { offer in
             Text(verbatim: "Devices on \(offer.network.label) can reach Spoke at \(offer.address.text) while this window is open. Only phones that you pair can ask for text.")
         }
-        .confirmationDialog(removing.map { "Remove \($0.title)?" } ?? "", isPresented: isPresent($removing), titleVisibility: .visible,
+        .mailPrompt(removing.map { "Remove \($0.title)?" } ?? "", isPresented: isPresent($removing), titleVisibility: .visible,
                             presenting: removing) { device in
-            Button("Remove phone", role: .destructive) { model.remove(device) }
-            Button("Cancel", role: .cancel) {}
+            MailPromptAction("Cancel", role: .cancel) {}
+            MailPromptAction("Remove phone", role: .destructive) { model.remove(device) }
         } message: { _ in
             Text("It loses access at once, also for open requests. To use it again, pair it again.")
         }
-        .confirmationDialog("Turn off pairing?", isPresented: $isTurningOff, titleVisibility: .visible) {
-            Button("Turn off", role: .destructive, action: model.turnOff)
-            Button("Cancel", role: .cancel) {}
+        .mailPrompt("Turn off pairing?", isPresented: $isTurningOff, titleVisibility: .visible) {
+            MailPromptAction("Cancel", role: .cancel) {}
+            MailPromptAction("Turn off", role: .destructive, action: model.turnOff)
         } message: {
             Text("This removes every phone and ends open requests.")
         }

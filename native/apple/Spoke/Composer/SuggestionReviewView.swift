@@ -36,7 +36,7 @@ struct SuggestionReviewView: View {
         return session.isReviewable && !session.text.isEmpty && hasOwnText
     }
     private var offersEditing: Bool {
-        templates && assistance.recheck != nil && session.canEdit && fit == .unchanged
+        assistance.recheck != nil && session.canEdit && fit == .unchanged
     }
 
     private var hasText: Bool { !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -91,15 +91,15 @@ struct SuggestionReviewView: View {
         #if os(macOS)
         .onAppear { if session.phase == .idle { isInstructionFocused.wrappedValue = true } }
         #endif
-        .confirmationDialog(
+        .mailPrompt(
             "Replace the text you edited?",
             isPresented: Binding(get: { messageToReplace != nil }, set: { if !$0 { messageToReplace = nil } }),
             titleVisibility: .visible
         ) {
-            Button("Replace my text", role: .destructive) {
+            MailPromptAction("Replace my text", role: .destructive) {
                 if let messageToReplace { onAccept(.replaceMessage, messageToReplace) }
             }
-            Button("Keep my text", role: .cancel) {}
+            MailPromptAction("Keep my text", role: .cancel) {}
         } message: {
             Text("You changed your message after asking for this suggestion. Replacing removes those changes. You can undo it.")
         }
@@ -239,9 +239,14 @@ struct SuggestionReviewView: View {
                 SuggestionText(
                     text: session.reviewText,
                     original: showsComparison && showsChanges ? ownText : nil)
+                    .accessibilityIdentifier("suggestion.reviewText")
             }
         }
         editStatus
+        ForEach(session.notices, id: \.self) { notice in
+            ComposerNotice(symbol: "exclamationmark.circle", text: notice)
+                .accessibilityIdentifier("suggestion.sourceNotice")
+        }
         if !session.questions.isEmpty {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Check before sending").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
@@ -249,6 +254,7 @@ struct SuggestionReviewView: View {
                     ComposerNotice(symbol: "questionmark.circle", text: question)
                 }
             }
+            .accessibilityIdentifier("suggestion.warnings")
         }
         if !session.sources.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
@@ -411,8 +417,10 @@ struct SuggestionReviewView: View {
                     ComposerCommand.acceptSuggestion.key,
                     modifiers: ComposerCommand.acceptSuggestion.modifiers)
                 .help("\(primary) (\(ComposerCommand.acceptSuggestion.shortcutText))")
+                .accessibilityIdentifier("suggestion.accept")
             if let secondary {
                 Button(secondary, action: onSecondary).buttonStyle(.bordered).tint(MailColor.ink).touchTarget()
+                    .accessibilityIdentifier("suggestion.accept.secondary")
             }
         }
         .disabled(!canAccept || !session.isAcceptable)

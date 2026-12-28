@@ -5,6 +5,29 @@ import SwiftUI
 final class BodyEditorHandle {
     #if os(macOS)
     fileprivate weak var view: NSTextView?
+    private var initialCaret: Int?
+
+    // The editor can appear before its AppKit view is attached, especially
+    // when Undo replaces an outbox item with a saved reply.
+    func requestInitialFocus(at offset: Int) {
+        initialCaret = offset
+        focusWhenAttached()
+    }
+
+    func cancelInitialFocus() { initialCaret = nil }
+
+    fileprivate func focusWhenAttached() {
+        guard initialCaret != nil, let view, view.window != nil else { return }
+        DispatchQueue.main.async { [weak self, weak view] in
+            guard let self, let view, self.view === view, let window = view.window,
+                  let offset = self.initialCaret else { return }
+            self.initialCaret = nil
+            guard view.isEditable, !view.hasMarkedText(), !self.hasPlacedCaret,
+                  window.attachedSheet == nil,
+                  !((window.firstResponder as? NSTextView)?.isEditable == true && window.firstResponder !== view) else { return }
+            self.focus(at: offset)
+        }
+    }
     #else
     fileprivate weak var view: UITextView?
     #endif
@@ -87,9 +110,15 @@ enum BodySignature {
 
 final class MessageTextView: NSTextView {
     var onFocus: (() -> Void)?
+    var onAttach: (() -> Void)?
     var onBacktab: (() -> Void)?
     private var leading: CGFloat = 0
     private var trailing: CGFloat = 0
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { onAttach?() }
+    }
 
     /// Space around the text. It belongs to the view, so a click beside a line still places the
     /// caret and the scroll bar stays at the edge.
@@ -174,6 +203,7 @@ struct BodyEditor: NSViewRepresentable {
         view.setSelectedRange(NSRange(location: 0, length: 0))
         view.setAccessibilityLabel("Message")
         view.onFocus = { [weak handle] in handle?.hasPlacedCaret = true }
+        view.onAttach = { [weak handle] in handle?.focusWhenAttached() }
         view.onBacktab = { [weak handle] in handle?.onBacktab?() }
         handle.view = view
 

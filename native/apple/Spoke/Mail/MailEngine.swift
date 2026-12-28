@@ -75,7 +75,15 @@ final class MailEngine: @unchecked Sendable {
             guard let kind = spoke_build(), String(cString: kind) == expected else {
                 throw MailFailure(code: "native")
             }
-            let h = directory.path.withCString { path in key.withCString { spoke_open(path, $0) } }
+            let h = directory.path.withCString { path in
+                key.withCString { secret in
+                    #if SPOKE_TEST_HOST || SPOKE_BENCHMARK || SPOKE_CALLBACK_PROBE
+                    spoke_open(path, secret)
+                    #else
+                    spoke_open_connected(path, secret)
+                    #endif
+                }
+            }
             guard h != 0 else { throw MailFailure(code: "storage") }
             return MailEngine(handle: h)
         }.value

@@ -109,22 +109,22 @@ struct MailAlert: ViewModifier {
         let issueVisible = Binding(get: {
             model.threadDraftIssue != nil && (model.presentedSheet != nil) == inSheet
         }, set: { if !$0 { model.threadDraftIssue = nil } })
-        content.alert("Spoke", isPresented: Binding(get: { model.failure != nil }, set: { if !$0 { model.failure = nil } })) {
-            Button("OK") { model.failure = nil }
+        content.mailPrompt("Spoke", isPresented: Binding(get: { model.failure != nil && (model.presentedSheet != nil) == inSheet }, set: { if !$0 { model.failure = nil } })) {
+            Button("OK", role: .cancel) { model.failure = nil }.keyboardShortcut(.defaultAction)
         } message: { Text(model.failure ?? "") }
-        .alert(model.replyReview?.other == nil ? "Continue saved reply?" : "Start another reply?",
+        .mailPrompt(model.replyReview?.other == nil ? "Continue saved reply?" : "Start another reply?",
                isPresented: reviewVisible, presenting: model.replyReview) { review in
             let action = review.other.map { $0.inDrafts ? "Open Drafts" : "Open Outbox" } ?? "Continue draft"
-            Button(action) { model.resolveReply(review, continueDraft: true) }
-            Button("New reply") { model.resolveReply(review, continueDraft: false) }
-            Button("Cancel", role: .cancel) { model.replyReview = nil }
+            MailPromptAction("Cancel", role: .cancel) { model.replyReview = nil }
+            MailPromptAction(action) { model.resolveReply(review, continueDraft: true) }
+            MailPromptAction("New reply") { model.resolveReply(review, continueDraft: false) }
         } message: { review in
             Text(review.other?.explanation ?? "The saved reply has different recipients. Check To, Cc and Bcc before sending.")
         }
-        .alert("Couldn’t open this draft", isPresented: issueVisible, presenting: model.threadDraftIssue) { issue in
-            Button("Open Drafts") { model.resolveThreadDraft(issue, in: .drafts) }
-            Button("Open Outbox") { model.resolveThreadDraft(issue, in: .outbox) }
-            Button("Cancel", role: .cancel) { model.threadDraftIssue = nil }
+        .mailPrompt("Couldn’t open this draft", isPresented: issueVisible, presenting: model.threadDraftIssue) { issue in
+            MailPromptAction("Cancel", role: .cancel) { model.threadDraftIssue = nil }
+            MailPromptAction("Open Drafts") { model.resolveThreadDraft(issue, in: .drafts) }
+            MailPromptAction("Open Outbox") { model.resolveThreadDraft(issue, in: .outbox) }
         } message: { _ in
             Text("The saved replies in this conversation changed, or one may already be on its way. Check Drafts and Outbox.")
         }
@@ -136,101 +136,147 @@ enum HelpPages {
     static let support = URL(string: "https://github.com/alvinhhh/spoke/blob/main/docs/support.md")!
 }
 
+/// The browser sign-ins this build is configured for. Manual accounts are always available.
+struct ConnectionRoutes: Equatable {
+    let providers: [MailProvider]
+    init(offers: (MailProvider) -> Bool) { providers = [.gmail, .graph].filter(offers) }
+}
+
 struct ConnectionPane: View {
     @Environment(Workspace.self) private var model
+    @State private var connecting: MailProvider?
+    @State private var problem: String?
+    #if SPOKE_TEST_HOST
+    var testRoutes: ConnectionRoutes?
+    #endif
+
+    private var routes: ConnectionRoutes {
+        #if SPOKE_TEST_HOST
+        if let testRoutes { return testRoutes }
+        #endif
+        // Inspect the bundle without constructing the credential store before unlock.
+        return ConnectionRoutes { (try? AccountHost.registeredClient($0).isEmpty) == false }
+    }
+
     var body: some View {
         GeometryReader { bounds in
             ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
+                VStack(spacing: 30) {
                     if model.accounts.isEmpty {
-                        HStack(spacing: 12) {
-                            Emblem().frame(width: 44, height: 44).accessibilityHidden(true)
-                            Text("Spoke").font(.largeTitle.weight(.semibold))
+                        VStack(spacing: 10) {
+                            Emblem().frame(width: 64, height: 64).accessibilityHidden(true)
+                            Text("Spoke").font(.largeTitle.weight(.semibold)).accessibilityAddTraits(.isHeader)
                         }
                     }
-                    if model.engine != nil {
-                        if !MailRun.sample {
-                            Text("Spoke reads, organizes and sends mail, and keeps a copy on this device.")
-                                .fixedSize(horizontal: false, vertical: true).lineSpacing(2)
-                            providers.disabled(model.working)
-                        }
-                        if model.accounts.isEmpty {
-                            Button("Try sample inbox") {
-                                model.working = true
-                                Task {
-                                    defer { model.working = false }
-                                    do { try await model.installSample() }
-                                    catch { model.show(error) }
-                                }
-                            }.buttonStyle(.borderless).touchTarget().accessibilityIdentifier("sample").disabled(model.working)
-                        }
-                    } else if MailRun.needsChoice {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Button("Try sample inbox") { Task { await model.chooseStore(sample: true) } }
-                                .buttonStyle(.borderedProminent).keyboardShortcut(.defaultAction)
-                            Text("Sample mail resets when you quit.").font(.callout).foregroundStyle(.secondary)
-                        }
-                        VStack(alignment: .leading, spacing: 12) {
-                            Button("Open saved mail") { Task { await model.chooseStore(sample: false) } }
-                            Text("This development build may ask for Keychain access to open or connect accounts.")
-                                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                        }
+                    if model.engine == nil && !MailRun.needsChoice {
+                        recovery
+                    } else if model.engine == nil && model.savedInbox {
+                        option("Open inbox", icon: Image(systemName: "envelope")) {
+                            Task { await model.openInbox() }
+                        }.keyboardShortcut(.defaultAction)
                     } else {
-                        Button("Try again") { Task { await model.start(retry: true) } }.buttonStyle(.borderedProminent)
+                        providers.disabled(model.working)
                     }
-                    if model.working {
-                        HStack {
+                    if model.signingIn {
+                        HStack(spacing: 12) {
                             ProgressView().controlSize(.small)
-                            if model.signingIn { Button("Cancel sign-in") { model.access.cancelSignIn() } }
+                            Button("Cancel sign-in") { model.access.cancelSignIn() }
+                                .keyboardShortcut(model.accounts.isEmpty ? KeyboardShortcut.cancelAction : nil)
+                                .buttonStyle(.plain)
                         }
+                    } else if model.working {
+                        ProgressView().controlSize(.small)
                     }
-                    HStack(spacing: 24) {
-                        Link("Privacy", destination: HelpPages.privacy).touchTarget()
-                        Link("Support", destination: HelpPages.support).touchTarget()
-                    }.font(.callout)
                 }
-                .frame(maxWidth: 350, alignment: .leading)
-                .padding(28)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 316)
+                .padding(24)
                 .frame(maxWidth: .infinity, minHeight: bounds.size.height)
             }.scrollBounceBehavior(.basedOnSize)
         }
-    }
-
-    @ViewBuilder private var providers: some View {
-        let google = model.access.offersSignIn(.gmail)
-        let microsoft = model.access.offersSignIn(.graph)
-        VStack(alignment: .leading, spacing: 0) {
-            if google {
-                provider("Connect Google", id: .gmail)
-                Divider()
-            }
-            if microsoft {
-                provider("Connect Microsoft", id: .graph)
-                Divider()
-            }
-            provider("Add IMAP or POP3 account", id: .imap)
-                .accessibilityIdentifier("other-account")
+        .onChange(of: model.failure, initial: true) {
+            if model.engine == nil, let failure = model.failure { problem = failure }
         }
-        .overlay(alignment: .top) { Divider() }
-        .overlay(alignment: .bottom) { Divider() }
-        if !google && !microsoft {
-            Text("Google and Microsoft sign-in are unavailable in this build.")
-                .font(.callout).foregroundStyle(MailColor.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+        .onChange(of: model.signingIn) {
+            if !model.signingIn { connecting = nil }
         }
     }
 
-    private func provider(_ label: String, id: MailProvider) -> some View {
-        Button { model.signIn(id) } label: {
-            HStack(spacing: 16) {
-                Text(label).fontWeight(.medium).multilineTextAlignment(.leading)
-                Spacer(minLength: 0)
-                Image(systemName: "chevron.right").imageScale(.small).foregroundStyle(MailColor.secondary)
+    private var providers: some View {
+        let choices = routes.providers
+        return VStack(spacing: 12) {
+            ForEach(choices, id: \.self) { provider in
+                option("Sign in with \(provider.title)",
+                       icon: Image(provider == .gmail ? "GoogleSignIn" : "MicrosoftSignIn").renderingMode(.original),
+                       pending: model.signingIn && connecting == provider) {
+                    connect(provider)
+                }.accessibilityIdentifier("sign-in-\(provider.rawValue)")
             }
-            .padding(.vertical, 10)
-            .frame(maxWidth: .infinity, minHeight: 48)
+            option(choices.isEmpty ? "IMAP or POP3" : "Other email account", icon: Image(systemName: "envelope")) {
+                connect(.imap)
+            }.accessibilityIdentifier("other-account")
+                .help("IMAP or POP3 with SMTP")
+        }
+    }
+
+    private func connect(_ provider: MailProvider) {
+        guard !model.working else { return }
+        if model.engine != nil {
+            connecting = provider
+            model.signIn(provider)
+        } else {
+            Task { await model.openInbox(then: provider) }
+        }
+    }
+
+    private var recovery: some View {
+        VStack(spacing: 16) {
+            Text(problem ?? "Couldn’t open the inbox.")
+                .fixedSize(horizontal: false, vertical: true).lineSpacing(2)
+            option("Try again", icon: Image(systemName: "arrow.clockwise")) {
+                Task { await model.start(retry: true) }
+            }.keyboardShortcut(.defaultAction)
+        }
+    }
+
+    private func option(_ title: String, icon: Image, pending: Bool = false,
+                        action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                icon.resizable().scaledToFit().frame(width: 20, height: 20)
+                    .accessibilityHidden(true)
+                Text(pending ? "Signing in…" : title).fontWeight(.medium)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity)
+                Color.clear.frame(width: 20, height: 1)
+            }
+            #if os(macOS)
+            .font(.system(size: 15))
+            #else
+            .font(.body)
+            #endif
+            .padding(.vertical, 10).padding(.horizontal, 14)
+            .frame(maxWidth: .infinity, minHeight: 46)
             .contentShape(Rectangle())
-        }.buttonStyle(.plain)
+        }.buttonStyle(SignInStyle())
+    }
+}
+
+private struct SignInStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var hovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
+        let active = hovering && enabled
+        configuration.label
+            .foregroundStyle(MailColor.ink)
+            .background(configuration.isPressed ? MailColor.line : active ? MailColor.field : Color.clear, in: shape)
+            .overlay {
+                shape.strokeBorder(MailColor.secondary.opacity(contrast == .increased ? 0.85 : active ? 0.6 : 0.33))
+            }
+            .onHover { hovering = $0 }
     }
 }
 
@@ -271,18 +317,7 @@ struct MailColumns: View {
     #endif
     var body: some View {
         #if os(macOS)
-        let replying = model.editor?.replyThread != nil
-        DesktopMail()
-            .modifier(InboxCountSource())
-            .disabled(replying)
-            .allowsHitTesting(!replying)
-            .accessibilityHidden(replying)
-            .overlay {
-                if let session = model.editor, let thread = session.replyThread {
-                    ConversationReply(session: session, thread: thread)
-                        .id(session.id)
-                }
-            }
+        DesktopMail().modifier(InboxCountSource())
         #else
         GeometryReader { g in
             let split = size == .regular && g.size.width >= 780
@@ -323,6 +358,7 @@ struct MailColumns: View {
                 }
             }
         }
+        .background { TabletShortcuts() }
         #endif
     }
 }
@@ -363,7 +399,7 @@ struct Sidebar: View {
                                     HStack(spacing: 9) {
                                         Circle().fill(a.color).frame(width: 7, height: 7).frame(width: 18)
                                         VStack(alignment: .leading, spacing: 2) {
-                                            Text(verbatim: a.shortName)
+                                            Text(verbatim: model.mailboxName(a))
                                             if !a.email.isEmpty && a.shortName != a.email {
                                                 Text(verbatim: a.email).font(.footnote).foregroundStyle(MailColor.muted)
                                             }
@@ -395,13 +431,7 @@ struct Sidebar: View {
                 }.padding(.horizontal, 12).padding(.vertical, 14)
             }
             Divider()
-            VStack(spacing: 4) {
-                if model.isSample {
-                    Label("Sample inbox", systemImage: "tray.2").font(.caption).foregroundStyle(MailColor.muted)
-                        .frame(maxWidth: .infinity, alignment: .leading).padding(.leading, 10)
-                }
-                nav("Settings", icon: "gearshape") { model.sheet = .options }
-            }.padding(12)
+            nav("Settings", icon: "gearshape") { model.sheet = .options }.padding(12)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(MailColor.sidebar)

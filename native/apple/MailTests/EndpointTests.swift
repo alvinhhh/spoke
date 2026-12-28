@@ -217,7 +217,7 @@ private final class Wire: AccountEngine {
 
 private struct NoIdentity: IdentityProviding {
     func signInMicrosoft(clientId: String, hint: String?, presenting: IdentityPresenter) async throws -> NativeToken { throw MailFailure(code: "unavailable") }
-    func renewMicrosoft(clientId: String, subject: String, forceRefresh: Bool) async throws -> NativeToken { throw MailFailure(code: "unavailable") }
+    func renewMicrosoft(clientId: String, subject: String, credential: Data?, forceRefresh: Bool) async throws -> NativeToken { throw MailFailure(code: "unavailable") }
     func microsoftSubjects(clientId: String) throws -> [String] { [] }
     func disconnectMicrosoft(clientId: String, subject: String) throws {}
     func discardGoogleSession() {}

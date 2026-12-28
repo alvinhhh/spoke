@@ -82,19 +82,27 @@ final class SnippetPickerSelectionTests: XCTestCase {
         picker.query = "for"
         XCTAssertTrue(picker.move(1, among: rows))
         XCTAssertEqual(picker.submission(from: rows), rows[2])
+        picker.query = "fo"
+        XCTAssertEqual(picker.submission(from: rows), rows[2])
         picker.query = "no results"
         XCTAssertNil(picker.submission(from: rows))
+        picker.query = "fo"
+        XCTAssertEqual(picker.submission(from: rows), rows[1])
     }
 
-    func testQueryEditsResetSelectionEvenWhenTheOldChoiceStillMatches() {
+    func testManualChoiceStaysVisibleUntilItStopsMatching() {
         var picker = SnippetPickerState()
         for _ in 0..<12 { XCTAssertTrue(picker.move(1, among: snippets)) }
         picker.query = "Reply 1"
         let matches = picker.matches(in: snippets)
         XCTAssertTrue(matches.contains(snippets[12]))
-        XCTAssertEqual(picker.chosen(in: matches), snippets[1])
+        XCTAssertEqual(picker.chosen(in: matches), snippets[12])
         XCTAssertTrue(picker.move(1, among: snippets))
-        XCTAssertEqual(picker.chosen(in: matches), snippets[10])
+        XCTAssertEqual(picker.chosen(in: matches), snippets[13])
+        picker.query = ""
+        XCTAssertEqual(picker.submission(from: snippets), snippets[13])
+        picker.query = "Reply 80"
+        XCTAssertEqual(picker.submission(from: snippets), snippets[80])
         picker.query = ""
         XCTAssertEqual(picker.chosen(in: picker.matches(in: snippets)), snippets.first)
     }

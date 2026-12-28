@@ -363,12 +363,16 @@ final class SuggestionEditingTests: XCTestCase {
         ComposeDraft(id: "d1", accountId: "work", threadId: "t1", to: "dana@example.com", body: own + Self.kept)
     }
 
-    private func suggest(_ message: String, for draft: ComposeDraft) async throws {
+    private func suggest(
+        _ message: String, for draft: ComposeDraft, notice: String? = nil, source: SuggestionSource? = nil
+    ) async throws {
         let split = try XCTUnwrap(DraftSplit(of: draft.body, message: message, text: message + Self.kept))
         session.start(SuggestionRequest(draft: draft, threadVersion: "v1", action: .shorten, instruction: "")) { _ in
             AsyncThrowingStream {
                 $0.yield(.split(split))
                 $0.yield(.question("Old note"))
+                if let notice { $0.yield(.notice(notice)) }
+                if let source { $0.yield(.source(source)) }
                 $0.finish()
             }
         }
@@ -476,6 +480,43 @@ final class SuggestionEditingTests: XCTestCase {
         await wait { self.session.isAcceptable }
         XCTAssertEqual(session.questions, [])
         XCTAssertEqual(preview(draft), "Second" + Self.kept)
+    }
+
+    func testWarningRefreshKeepsSourceNoticesAndExcerpts() async throws {
+        let draft = reply(), checker = Checker()
+        let notice = "Some text was left out. Check the conversation for later corrections."
+        let source = SuggestionSource(messageId: "excerpt", label: "Correspondent", excerpt: "USD 650.\n[left out]")
+        try await suggest("Suggested", for: draft, notice: notice, source: source)
+        XCTAssertEqual(session.sources, [source])
+        session.beginEditing()
+        edit("Edited", draft, checker)
+        XCTAssertEqual(session.questions, [], "Warnings for the original reply disappear immediately")
+        XCTAssertEqual(session.notices, [notice])
+        await wait { checker.calls.count == 1 }
+        checker.finish(0, .success(["Check the new amount", "Check the new amount"]))
+        session.finishEditing()
+        await wait { self.session.isAcceptable }
+        XCTAssertEqual(session.questions, ["Check the new amount"])
+        XCTAssertEqual(session.notices, [notice])
+        XCTAssertEqual(session.sources, [source])
+
+        session.clear()
+        XCTAssertTrue(session.notices.isEmpty)
+    }
+
+    func testDismissalIgnoresAPendingWarningResponse() async throws {
+        let draft = reply(), checker = Checker()
+        try await suggest("Suggested", for: draft, notice: "Source omitted.")
+        session.beginEditing()
+        edit("Edited", draft, checker)
+        await wait { checker.calls.count == 1 }
+        session.clear()
+        checker.finish(0, .success(["Late warning"]))
+        await settle()
+        XCTAssertEqual(session.phase, .idle)
+        XCTAssertEqual(session.text, "")
+        XCTAssertTrue(session.questions.isEmpty)
+        XCTAssertTrue(session.notices.isEmpty)
     }
 
     func testALateAnswerCannotChangeALaterSuggestion() async throws {

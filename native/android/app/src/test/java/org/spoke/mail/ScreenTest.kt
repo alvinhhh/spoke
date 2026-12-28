@@ -264,7 +264,7 @@ class ScreenTest {
         touch("Done")
         assertEquals(listOf("archive" to listOf("quote", "weekend")), mutations())
         quote.assertDoesNotExist()
-        shown("2 threads done")
+        shown("2 threads moved to Done")
         tap("Undo")
         quote.assertIsDisplayed()
     }
@@ -360,12 +360,12 @@ class ScreenTest {
         named(); quote.assert(preview)
     }
 
-    @Test fun uniqueSendersKeepAccountContextForAccessibilityAndSearch() {
+    @Test fun allAccountsKeepsMailboxLabelsBeforeDuringAndAfterSearch() {
         start()
         quote.assert(hasText("Work"))
         weekend.assert(hasText("Personal"))
         val studio = row("Studio visit on Thursday")
-        studio.assert(hasText("Work").not())
+        studio.assert(hasText("Work"))
             .assert(hasContentDescription("Work, alex@northwind.example", substring = true))
         touch("Search")
         rule.onNode(hasSetTextAction()).performTextInput("Studio visit")
@@ -373,7 +373,7 @@ class ScreenTest {
         studio.assertIsDisplayed().assert(hasText("Work"))
             .assert(hasContentDescription("Work, alex@northwind.example", substring = true))
         back()
-        studio.assert(hasText("Work").not())
+        studio.assert(hasText("Work"))
     }
 
     @Test fun openThreadCanBeMarkedReadAndUnread() {
@@ -828,7 +828,7 @@ class ScreenTest {
         }
         tap("Sign in with Google")
         assertTrue(started)
-        rule.onNodeWithText("IMAP or POP3").assertDoesNotExist()
+        rule.onNodeWithText("Other email account").assertDoesNotExist()
         rule.onNodeWithText("Open sample mail").assertDoesNotExist()
         activity.recreate()
         rule.waitForIdle()
@@ -847,12 +847,12 @@ class ScreenTest {
     @Test fun firstScreenOffersOnlyTheSignInsThisBuildHas() {
         start { settings = Settings(sample = false); google.available = false }
         rule.onNodeWithText("Sign in with Google").assertDoesNotExist()
-        explainedBefore("Sign in with Microsoft")
-        explainedBefore("IMAP or POP3")
+        shown("Sign in with Microsoft")
+        shown("Other email account")
         tap("Sign in with Microsoft")
         shown("Sign-in canceled.")
         rule.onNodeWithText("Open sample mail").assertDoesNotExist()
-        tap("IMAP or POP3")
+        tap("Other email account")
         input("Email address").onFirst().assertIsFocused()
     }
 
@@ -914,7 +914,7 @@ class ScreenTest {
 
     @Test fun bothMailServersAreShownBeforeTheAppPasswordIsSent() {
         start { settings = Settings(sample = false) }
-        tap("IMAP or POP3")
+        tap("Other email account")
         input("Email address").onFirst().assertIsFocused().performTextInput("sam@icloud.com")
         tap("Continue")
         for (text in listOf("imap.mail.me.com", "IMAP, port 993, TLS", "User name sam", "smtp.mail.me.com", "SMTP, port 587, STARTTLS")) shown(text)
@@ -931,7 +931,7 @@ class ScreenTest {
     @Test fun incomingEncryptionIsNamedSeparatelyAndShownWithItsProtocolOnReview() {
         fun pane(title: String) = rule.onNode(SemanticsMatcher.expectValue(SemanticsProperties.PaneTitle, title)).assertExists()
         start { settings = Settings(sample = false) }
-        tap("IMAP or POP3")
+        tap("Other email account")
         pane("Email address")
         input("Email address").onFirst().performTextInput("sam@fastmail.com")
         tap("Continue"); tap("Edit servers")
@@ -964,7 +964,7 @@ class ScreenTest {
 
     @Test fun serverHintsDistinguishMissingHostsAndInvalidPorts() {
         start { settings = Settings(sample = false) }
-        tap("IMAP or POP3")
+        tap("Other email account")
         input("Email address").onFirst().performTextInput("sam@studio.example")
         tap("Continue")
         rule.onNodeWithText("Enter your provider’s", substring = true, useUnmergedTree = true).assertDoesNotExist()
@@ -985,7 +985,7 @@ class ScreenTest {
 
     @Test fun editingServersOrChangingAddressRequiresANewPassword() {
         start { settings = Settings(sample = false) }
-        tap("IMAP or POP3")
+        tap("Other email account")
         input("Email address").onFirst().performTextInput("sam@fastmail.com")
         tap("Continue")
         input("App password").onFirst().performTextInput("first")
@@ -1013,7 +1013,7 @@ class ScreenTest {
 
     @Test fun unknownMailServersAreTypedInAndConfirmed() {
         start { settings = Settings(sample = false) }
-        tap("IMAP or POP3")
+        tap("Other email account")
         input("Email address").onFirst().performTextInput("sam@studio.example")
         tap("Continue")
         shown("Spoke does not know the servers for this address.")
@@ -1029,12 +1029,12 @@ class ScreenTest {
         back(); back()
         input("Email address").onFirst().assertTextContains("sam@studio.example")
         back()
-        rule.onNode(hasText("IMAP or POP3") and hasClickAction()).assertIsDisplayed()
+        rule.onNode(hasText("Other email account") and hasClickAction()).assertIsDisplayed()
     }
 
     @Test fun addressesOfGoogleLeadToItsOwnSignIn() {
         start { settings = Settings(sample = false); google.asking = { Grant("home") } }
-        tap("IMAP or POP3")
+        tap("Other email account")
         input("Email address").onFirst().performTextInput("sam@gmail.com")
         tap("Continue")
         shown("This address uses Google’s own sign-in.")
@@ -1075,7 +1075,7 @@ class ScreenTest {
 
     @Test fun appPasswordSurvivesRotationButNeverEntersSavedState() {
         start { settings = Settings(sample = false) }
-        tap("IMAP or POP3")
+        tap("Other email account")
         input("Email address").onFirst().performTextInput("sam@fastmail.com")
         tap("Continue")
         input("App password").onFirst().performTextInput("abcdefgh")
@@ -1168,7 +1168,7 @@ class ScreenTest {
         RuntimeEnvironment.setFontScale(2f)
         start { settings = Settings(sample = false) }
         // Large text puts the provider buttons first. The address route is a scroll away.
-        rule.onNode(hasText("IMAP or POP3") and hasClickAction()).performScrollTo().performClick(); check("address")
+        rule.onNode(hasText("Other email account") and hasClickAction()).performScrollTo().performClick(); check("address")
         input("Email address").onFirst().performTextInput("sam@studio.example")
         tap("Continue"); check("servers")
         input("Incoming server").onFirst().performScrollTo().performTextInput("imap.studio.example")

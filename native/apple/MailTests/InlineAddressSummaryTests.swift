@@ -16,13 +16,29 @@ final class InlineAddressSummaryTests: XCTestCase {
     }
 
     #if os(macOS)
+    func testReadingAboveTheDraftPagesWithOverlapAndStopsBeforeBlankPadding() {
+        func page(_ y: CGFloat, height: CGFloat = 200, total: CGFloat = 700) -> CGFloat? {
+            ReplyScroll.next(height: total, viewport: CGRect(x: 0, y: y, width: 400, height: height), padding: 16)
+        }
+        XCTAssertEqual(page(0), 0.32)
+        XCTAssertEqual(page(-8), 0.32)
+        XCTAssertEqual(page(160), 0.64)
+        XCTAssertEqual(page(400), 1)
+        XCTAssertEqual(page(0, total: 240), 1)
+        XCTAssertNil(page(484))
+        XCTAssertNil(page(500))
+        XCTAssertNil(page(505))
+        XCTAssertNil(page(0, total: 150))
+        XCTAssertNil(page(0, height: 0))
+    }
+
     @MainActor func testShortWindowKeepsBothTheMessageAndReplyInView() {
-        for height: CGFloat in [540, 570, 640, 800, 1100, 1250] {
+        for height: CGFloat in [506, 518, 540, 570, 640, 800, 1100, 1250] {
             let editor = ConversationReply.editorHeight(in: height, comparing: false)
             let comparing = ConversationReply.editorHeight(in: height, comparing: true)
             XCTAssertGreaterThanOrEqual(height - editor, 256)
             XCTAssertLessThanOrEqual(comparing, editor)
-            XCTAssertGreaterThanOrEqual(comparing, 284)
+            XCTAssertGreaterThanOrEqual(comparing, height < 540 ? 250 : 284)
             XCTAssertLessThanOrEqual(editor, 550)
         }
     }
@@ -58,7 +74,7 @@ final class InlineAddressSummaryTests: XCTestCase {
 
     func testOriginalIsInViewOnlyOnceReadAndWhileTheReplySharesTheWindow() {
         func layout(expanded: Bool, subject: String?) -> InlineReplyLayout {
-            InlineReplyLayout(expanded: expanded, leading: 240, senderLeading: 90, originalSubject: subject, toggle: {})
+            InlineReplyLayout(expanded: expanded, leading: 240, originalSubject: subject, toggle: {})
         }
         XCTAssertTrue(layout(expanded: false, subject: "Quote").showsOriginal)
         var scrolled = layout(expanded: false, subject: "Quote")

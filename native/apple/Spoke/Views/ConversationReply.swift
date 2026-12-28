@@ -20,47 +20,54 @@ extension EditorSession.ReplySource {
 struct ConversationReply: View {
     let session: EditorSession
     let thread: String
-    @Environment(\.locale) private var locale
-    @Environment(Workspace.self) private var model
     private var expanded: Bool { session.expandedReply }
     @State private var source: EditorSession.ReplySource?
     @State private var failure: ReplyReadFailure?
     @State private var retry: UInt64 = 0
     @State private var visibleHeader: ReplyBoundary?
 
+    /// Budget for the editor while comparing long messages. A short original
+    /// sizes itself to its text, so a reply starts immediately after it.
     static func editorHeight(in height: CGFloat, comparing: Bool) -> CGFloat {
-        // Leave the corrected lines visible as well as the previous quote
-        // when opening the history in a short reply.
-        let preferred = floor(height * (comparing ? 0.41 : 0.5))
-        // At the minimum window height keep about 260 points for the
-        // question above the draft. Longer originals scroll independently.
-        return min(height, max(284, min(550, preferred)))
+        let minimum = min(284, max(250, height - 256))
+        return min(height, max(minimum, min(380, floor(height * (comparing ? 0.37 : 0.41)))))
     }
 
     var body: some View {
         GeometryReader { area in
-            let columns = InboxColumns(width: area.size.width, locale: locale,
-                                       unified: model.accountId == nil ? model.accounts : [])
             let comparing = source.map { $0.earlier > 0 && session.expandedHistory == ReplyBoundary($0.message) } ?? false
-            let originalHeight = expanded ? 0 : max(0, area.size.height - Self.editorHeight(in: area.size.height, comparing: comparing))
+            let top: CGFloat = expanded || area.size.height < 600 ? 36 : DesktopColumns.bar
+            let available = max(0, area.size.height - top - 16)
+            let editor = expanded ? available : Self.editorHeight(in: available, comparing: comparing)
+            let original = max(0, available - editor)
+            let inset = ConversationPage.inset
             VStack(spacing: 0) {
-                if originalHeight > 0 {
-                    ReplyOriginal(session: session, columns: columns, compact: originalHeight < 290,
-                                  source: source, failure: failure, retry: { retry &+= 1 }, visibleHeader: $visibleHeader)
-                        .frame(height: originalHeight)
+                if !expanded {
+                    ReplyOriginal(session: session, inset: inset, compact: original < 260, source: source,
+                                  failure: failure, retry: { retry &+= 1 }, visibleHeader: $visibleHeader)
+                        .frame(maxHeight: original)
+                        .fixedSize(horizontal: false, vertical: true)
                         .clipped()
-                        .overlay(alignment: .bottom) { Rectangle().fill(MailColor.line).frame(height: 0.5) }
+                    Rectangle().fill(MailColor.line).frame(height: 1).padding(.horizontal, inset)
                 }
                 ComposeHost(session: session)
-                    .environment(\.inlineReply, InlineReplyLayout(expanded: expanded, leading: columns.subject,
-                        senderLeading: columns.sender, originalSubject: source?.message.subject,
-                        headerVisible: originalHeight > 0 && source.map { ReplyBoundary($0.message) == visibleHeader } == true) {
+                    .environment(\.inlineReply, InlineReplyLayout(expanded: expanded, leading: inset,
+                        originalSubject: source?.message.subject,
+                        headerVisible: !expanded && source.map { ReplyBoundary($0.message) == visibleHeader } == true) {
                         session.expandedReply.toggle()
                     })
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(height: editor)
             }
+            .frame(maxWidth: expanded ? 920 : ConversationPage.width)
+            .background(MailColor.paper)
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay { RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(MailColor.line, lineWidth: 0.75).allowsHitTesting(false) }
+            .shadow(color: .black.opacity(0.055), radius: 10, y: 3)
+            .padding(.horizontal, ConversationPage.margin)
+            .padding(.top, top)
+            .frame(width: area.size.width, height: area.size.height, alignment: .top)
         }
-        .background(MailColor.paper.ignoresSafeArea())
+        .background(MailColor.sidebar)
         .accessibilityAddTraits(.isModal)
         .task(id: [session.replyVersion, retry]) {
             failure = nil
@@ -79,27 +86,29 @@ struct ConversationReply: View {
     }
 }
 
-private struct HistoryLoaded: PreferenceKey {
-    static let defaultValue = false
-    static func reduce(value: inout Bool, nextValue: () -> Bool) {
-        value = value || nextValue()
+/// ScrollViewReader aligns the same fraction of the content and the viewport.
+/// Keep a line or two of overlap when reading a long message above a draft.
+enum ReplyScroll {
+    static func next(height: CGFloat, viewport: CGRect, padding: CGFloat) -> CGFloat? {
+        let travel = height - viewport.height
+        guard viewport.height > 0, travel > 0, viewport.maxY < height - padding - 1 else { return nil }
+        return min(1, (max(0, viewport.minY) + viewport.height * 0.8) / travel)
     }
 }
 
 private struct ReplyOriginal: View {
     @Environment(Workspace.self) private var model
     let session: EditorSession
-    let columns: InboxColumns
+    let inset: CGFloat
     let compact: Bool
     let source: EditorSession.ReplySource?
     let failure: ReplyReadFailure?
     let retry: () -> Void
     @Binding var visibleHeader: ReplyBoundary?
-    @State private var filesBelow = false
-    @State private var hasFileGutter = false
+    @State private var contentHeight: CGFloat?
+    @State private var readerHeight: CGFloat = 0
     @State private var fileFocus: UInt = 0
-    @State private var overflow: Edge.Set = []
-    private let textWidth: CGFloat = 640
+    @State private var nextPage: CGFloat?
 
     private func earlier(_ source: EditorSession.ReplySource, expanded: Bool, preview: MailMessage?) -> some View {
         let count = source.earlier == 1 ? "1 earlier message" : "\(source.earlier) earlier messages"
@@ -108,16 +117,15 @@ private struct ReplyOriginal: View {
         } label: {
             if let preview {
                 HStack(alignment: .firstTextBaseline, spacing: 0) {
-                    EnvelopeClock(message: preview, columns: columns)
                     Image(systemName: "chevron.right").font(.system(size: 10, weight: .medium)).frame(width: 26)
                     Text(verbatim: preview.sender).font(.body.weight(.medium)).lineLimit(1)
-                        .frame(width: columns.readerSenderWidth, alignment: .leading).padding(.trailing, columns.afterSender)
+                        .padding(.trailing, 12).layoutPriority(1)
                     Text(verbatim: preview.historyExcerpt).font(.callout).lineLimit(1)
                     Spacer(minLength: 8)
                     Text("Earlier").font(.callout.weight(.medium)).fixedSize()
                 }
                 .foregroundStyle(MailColor.secondary)
-                .frame(minHeight: 24).padding(.leading, columns.time - columns.subject)
+                .frame(minHeight: 24)
                 .contentShape(Rectangle())
             } else {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -138,58 +146,58 @@ private struct ReplyOriginal: View {
     }
 
     private func messages(_ scroll: ScrollViewProxy) -> some View {
-        ScrollView {
+        let padding: CGFloat = compact ? 16 : 24
+        // Measure the whole reader. The paging control takes space from the
+        // scroll view and would otherwise keep itself visible after a resize.
+        let canPage = nextPage != nil && readerHeight > 0 && (contentHeight ?? 0) > readerHeight + padding + 1
+        return ScrollView {
             VStack(alignment: .leading, spacing: compact ? 6 : (session.expandedHistory == nil ? 17 : 10)) {
                 if let source {
                     let record = source.message
                     let boundary = ReplyBoundary(record)
                     let expanded = session.expandedHistory == boundary
-                    let preview = expanded || compact || model.hasNewMessage ? nil : source.previous(in: model.messages)
-                    let showCount = source.earlier > 0 && preview == nil
-                    HStack(alignment: .firstTextBaseline, spacing: 0) {
-                        if showCount {
-                            earlier(source, expanded: expanded, preview: nil)
-                                .frame(width: columns.subject - columns.time - columns.afterSender, alignment: .leading)
-                                .padding(.trailing, columns.afterSender)
+                    let preview = expanded || model.hasNewMessage ? nil : source.previous(in: model.messages)
+                    if compact {
+                        // The editor already shows the address. Leave the
+                        // available lines for the message being answered.
+                        HStack(alignment: .firstTextBaseline, spacing: 12) {
+                            ConversationHeading(subject: record.subject, account: nil, message: record, compact: true)
+                            if source.earlier > 0 {
+                                earlier(source, expanded: expanded, preview: nil)
+                            }
                         }
-                        Text(verbatim: record.subject.isEmpty ? "(No subject)" : record.subject)
-                            .font(.system(size: compact ? 18 : 22, weight: .semibold))
-                            .foregroundStyle(MailColor.ink).textSelection(.enabled)
-                            .accessibilityAddTraits(.isHeader)
-                    }
-                    .padding(.leading, showCount ? columns.time - columns.subject : 0)
-                    if let preview {
-                        earlier(source, expanded: false, preview: preview)
-                            .padding(.bottom, 5)
-                            .overlay(alignment: .bottom) { Divider() }
+                    } else {
+                        ConversationHeading(subject: record.subject, account: session.account, message: record)
+                        if source.earlier > 0 && preview == nil {
+                            earlier(source, expanded: expanded, preview: nil)
+                        }
+                        if let preview {
+                            earlier(source, expanded: false, preview: preview)
+                                .padding(.bottom, 5)
+                                .overlay(alignment: .bottom) { Divider() }
+                        }
                     }
                     if source.earlier > 0 && expanded {
-                        EarlierReplyMessages(session: session, original: record, columns: columns)
+                        EarlierReplyMessages(session: session, original: record)
                             .id(boundary)
                     }
                     VStack(alignment: .leading, spacing: compact ? 8 : 14) {
                         MessageCard(record: record, showsAttachments: false,
                                     identifyLatest: (expanded || preview != nil) && source.newer == 0,
-                                    identifyEarlier: source.newer > 0, replyTarget: true)
-                            .environment(\.inboxColumns, columns)
+                                    identifyEarlier: source.newer > 0, replyTarget: true,
+                                    showFiles: {
+                                        scroll.scrollTo("reply.files", anchor: .top)
+                                        fileFocus &+= 1
+                                    })
                             .accessibilityIdentifier("reply.original")
                             .onGeometryChange(for: ReplyBoundary?.self) { message in
                                 guard let viewport = message.bounds(of: .scrollView),
                                       viewport.minY <= 1, viewport.maxY >= min(26, message.size.height) else { return nil }
                                 return boundary
                             } action: { visibleHeader = $0 }
-                            .onGeometryChange(for: Bool.self) { message in
-                                // A two-line sender and the history control need their own space.
-                                guard let viewport = message.bounds(of: .scrollView) else { return false }
-                                return viewport.maxY >= 88
-                            } action: { hasFileGutter = $0 }
                         if !record.attachments.isEmpty {
                             MessageAttachments(record: record, focusRequest: fileFocus)
                                 .id("reply.files")
-                                .onGeometryChange(for: Bool.self) { files in
-                                    guard let viewport = files.bounds(of: .scrollView) else { return false }
-                                    return viewport.maxY < min(28, files.size.height)
-                                } action: { filesBelow = $0 }
                         }
                     }
                 } else if let failure {
@@ -203,96 +211,47 @@ private struct ReplyOriginal: View {
                     MailProgress()
                 }
             }
-            .frame(maxWidth: textWidth, alignment: .leading)
-            .padding(.leading, columns.subject).padding(.trailing, columns.trailing)
-            .onGeometryChange(for: Edge.Set.self) { content in
-                guard let viewport = content.bounds(of: .scrollView) else { return [] }
-                var edges: Edge.Set = []
-                if viewport.minY > 1 { edges.insert(.top) }
-                if content.size.height > viewport.maxY + 1 { edges.insert(.bottom) }
-                return edges
-            } action: { overflow = $0 }
-            // Reveal a short tail once when history arrives. Keep the start of
-            // longer exchanges in view and never follow subsequent scrolling.
-            .overlayPreferenceValue(HistoryLoaded.self) { loaded in
-                if loaded {
-                    GeometryReader { content in
-                        Color.clear.onAppear {
-                            guard let viewport = content.bounds(of: .scrollView), viewport.minY <= 0 else { return }
-                            let remaining = content.size.height - viewport.maxY
-                            if remaining > 0 && remaining < viewport.height / 3 {
-                                scroll.scrollTo("reply.end", anchor: .bottom)
-                            }
-                        }
-                    }
-                    .allowsHitTesting(false)
-                }
-            }
-            .padding(.top, compact ? 8 : 18)
-            .padding(.bottom, session.expandedHistory == nil ? 26 : 8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .id("reply.end")
+            .padding(.horizontal, inset)
+            .padding(.top, compact ? 14 : ConversationPage.top)
+            .padding(.bottom, padding)
+            .id("reply.content")
+            .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { contentHeight = $0 }
+            .onGeometryChange(for: CGFloat?.self) { content in
+                guard let viewport = content.bounds(of: .scrollView) else { return nil }
+                return ReplyScroll.next(height: content.size.height, viewport: viewport, padding: padding)
+            } action: { nextPage = $0 }
         }
-        .scrollIndicatorsFlash(trigger: overflow.contains(.bottom) ? source?.message.id : nil)
-        .overlay {
-            GeometryReader { area in
-                let edge = min(columns.subject + textWidth + 12, area.size.width - max(30, columns.trailing))
-                let useGutter = hasFileGutter && area.size.width - edge < 144 && columns.readerSenderWidth >= 85
-                VStack(alignment: .leading, spacing: 0) {
-                    if overflow.contains(.top) { cue(above: true).padding(.leading, edge) }
-                    Spacer(minLength: 0)
-                    if overflow.contains(.bottom) {
-                        if let message = source?.message, !message.attachments.isEmpty, filesBelow {
-                            let count = message.attachments.count
-                            let name = count == 1 ? "1 attachment" : "\(count) attachments"
-                            Button {
-                                scroll.scrollTo("reply.files", anchor: .top)
-                                fileFocus &+= 1
-                            } label: {
-                                Group {
-                                    if useGutter {
-                                        HStack(spacing: 5) {
-                                            Image(systemName: "paperclip")
-                                            Text(verbatim: count == 1 ? message.attachments[0].name : name)
-                                                .lineLimit(1).truncationMode(.middle)
-                                        }
-                                        .frame(maxWidth: columns.readerSenderWidth, alignment: .leading)
-                                    } else {
-                                        ViewThatFits(in: .horizontal) {
-                                            Label(name, systemImage: "paperclip").fixedSize()
-                                            Image(systemName: "paperclip")
-                                        }
-                                    }
-                                }
-                                .font(.callout.weight(.medium)).foregroundStyle(MailColor.read)
-                                .frame(minWidth: 24, minHeight: 28).contentShape(Rectangle())
-                            }
-                            .buttonStyle(QuietButton())
-                            .accessibilityLabel("Show \(name) from \(message.sender)")
-                            .help("Show \(name)").accessibilityIdentifier("reply.showFiles")
-                            .padding(.leading, useGutter ? columns.sender : edge)
-                        } else {
-                            cue(above: false).padding(.leading, edge)
-                        }
-                    }
-                }
-                .padding(.trailing, 6)
+        .scrollBounceBehavior(.basedOnSize)
+        .overlay(alignment: .bottom) {
+            if canPage {
+                LinearGradient(colors: [MailColor.paper.opacity(0), MailColor.paper],
+                               startPoint: .top, endPoint: .bottom)
+                    .frame(height: 14).allowsHitTesting(false)
             }
         }
-    }
-
-    private func cue(above: Bool) -> some View {
-        let arrow = Image(systemName: above ? "chevron.up" : "chevron.down")
-        return ViewThatFits(in: .horizontal) {
-            HStack(spacing: 4) {
-                arrow
-                Text(above ? "More above" : "More below")
-            }.fixedSize()
-            arrow
+        .padding(.bottom, canPage ? 28 : 0)
+        .frame(idealHeight: contentHeight ?? 160)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { readerHeight = $0 }
+        .overlay(alignment: .bottomTrailing) {
+            if canPage, let nextPage {
+                Button {
+                    scroll.scrollTo("reply.content", anchor: UnitPoint(x: 0, y: nextPage))
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("Read more")
+                        Image(systemName: "chevron.down").imageScale(.small)
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .padding(.leading, 10).padding(.trailing, inset / 2)
+                    .frame(height: 28)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).foregroundStyle(MailColor.read)
+                .help("Continue reading the original message").accessibilityLabel("Read more of the original message")
+                .accessibilityIdentifier("reply.continue")
+            }
         }
-        .font(.callout.weight(.medium)).foregroundStyle(MailColor.read)
-        .frame(height: 24)
-        .allowsHitTesting(false).accessibilityHidden(true)
     }
 
     var body: some View {
@@ -300,7 +259,7 @@ private struct ReplyOriginal: View {
             if let source, source.newer > 0 {
                 NewerMail(count: source.newer) { session.reading = .conversation }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.leading, columns.subject).padding(.vertical, 6)
+                    .padding(.horizontal, inset).padding(.vertical, 6)
                     .background(MailColor.paper)
             }
             ScrollViewReader { scroll in messages(scroll) }
@@ -313,7 +272,6 @@ private struct ReplyOriginal: View {
 private struct EarlierReplyMessages: View {
     let session: EditorSession
     let original: MailMessage
-    let columns: InboxColumns
     @State private var page: ReplyPage?
     @State private var failed = false
 
@@ -328,7 +286,6 @@ private struct EarlierReplyMessages: View {
                         Text(verbatim: item.subject).font(.headline)
                     }
                     MessageCard(record: item, identifyEarlier: true)
-                        .environment(\.inboxColumns, columns)
                         .accessibilityIdentifier("reply.history." + item.id)
                     Divider()
                 }
@@ -338,7 +295,6 @@ private struct EarlierReplyMessages: View {
                 MailProgress()
             }
         }
-        .preference(key: HistoryLoaded.self, value: page != nil)
         .task(id: session.replyVersion) {
             let version = session.replyVersion
             page = nil

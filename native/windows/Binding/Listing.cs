@@ -167,6 +167,10 @@ public sealed class ResultGroups<T> : ObservableCollection<T>
 
 public static class Listing
 {
+    // Keep the same reading position unless a shorter viewport would clip the row.
+    public static double VisibleTop(double top, double rowHeight, double viewport) =>
+        Math.Clamp(top, 0, Math.Max(0, viewport - rowHeight));
+
     // The scroll offset that returns a row to its place in the viewport.
     // Null if it is there already, or as close as the ends of the list allow.
     public static double? Offset(double offset, double scrollable, double top, double expected)

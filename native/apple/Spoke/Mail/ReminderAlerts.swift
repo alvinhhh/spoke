@@ -147,13 +147,8 @@ final class ReminderAlerts {
         case mail, development, sample
 
         static var current: Store? {
-            if MailRun.sample { return .sample }
             guard MailRun.usesCredentials else { return nil }
-            #if SPOKE_DEVELOPMENT
-            return .development
-            #else
-            return .mail
-            #endif
+            return MailRun.developmentStore ? .development : .mail
         }
 
         var prefix: String { SystemAlertCenter.namespace + rawValue + "." }

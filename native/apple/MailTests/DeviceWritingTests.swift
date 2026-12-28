@@ -28,6 +28,8 @@ final class DeviceWritingTests: XCTestCase {
     }
 
     override func tearDown() async throws {
+        writer?.cancel()
+        suggestion?.clear()
         await engine?.shutdown()
         try? FileManager.default.removeItem(at: folder)
     }
@@ -132,6 +134,24 @@ final class DeviceWritingTests: XCTestCase {
         XCTAssertEqual(result, "conflict")
         XCTAssertEqual(draft.body, DraftShape.inlineReply.body)
     }
+
+    func testEditedReviewPreviewsWithoutConsumingTheProposal() async throws {
+        let shape = DraftShape.inlineReply
+        await review(shape.body)
+        let id = try XCTUnwrap(suggestion.request?.id), snapshot = draft!
+        let input = SuggestionReviewInput(draft: snapshot, threadVersion: nil)
+        let warnings = try await writer.preview(id, input: input, message: "Please see the attached file.")
+        XCTAssertTrue(warnings.contains { $0.kind == "attachment" })
+        XCTAssertEqual(draft, snapshot, "Preview leaves the composer unchanged")
+
+        let edited = "Please see the attached document."
+        let updated = try await writer.preview(id, input: input, message: edited)
+        XCTAssertTrue(updated.contains { $0.kind == "attachment" })
+        let split = try XCTUnwrap(suggestion.split?.showing(edited))
+        let result = await check(snapshot, split.body(.replaceMessage))
+        XCTAssertEqual(result, "accepted", "Warnings remain advisory and preview does not consume the proposal")
+        XCTAssertEqual(draft, snapshot)
+    }
 }
 
 /// The review is built entirely from the request and its response.
@@ -156,16 +176,41 @@ final class DeviceSourceTests: XCTestCase {
             "sourceIds": ["z", "a"], "warnings": [String]()
         ]
         var calls = [String]()
+        var requests = [JSON]()
+        var preview: JSON = ["warnings": [["kind": "amount", "text": "9000"]]]
+        var holdPreviews = false
+        private(set) var previewCount = 0
+        private var waiting: [Int: CheckedContinuation<Void, Never>] = [:]
+        private(set) var previewUsesReadWorker = true
         var duringFinish: (() -> Void)?
 
         func extensionCall<Q: Encodable & Sendable, T: Decodable & Sendable>(_ command: Q, lane: MailEngine.Lane) async throws -> T {
             let fields = try JSONSerialization.jsonObject(with: JSONEncoder().encode(command)) as? JSON
             let action = try XCTUnwrap(fields?["action"] as? String)
             calls.append(action)
+            requests.append(try XCTUnwrap(fields))
             if action == "finish" { duringFinish?() }
-            let answer = action == "begin" ? begin : finish
+            let answer: JSON
+            switch action {
+            case "begin": answer = begin
+            case "preview":
+                if case .read = lane {} else { previewUsesReadWorker = false }
+                let index = previewCount
+                previewCount += 1
+                let result = preview
+                if holdPreviews { await withCheckedContinuation { waiting[index] = $0 } }
+                answer = result
+            case "check":
+                var checked = try XCTUnwrap(fields?["draft"] as? JSON)
+                checked["revision"] = (checked["revision"] as? Int ?? 0) + 1
+                checked["body"] = fields?["message"]
+                answer = checked
+            default: answer = finish
+            }
             return try JSONDecoder().decode(T.self, from: JSONSerialization.data(withJSONObject: answer))
         }
+
+        func finishPreview(_ index: Int) { waiting.removeValue(forKey: index)?.resume() }
 
         func extensionPerform<Q: Encodable & Sendable>(_ command: Q, lane: MailEngine.Lane) async throws {}
     }
@@ -175,9 +220,13 @@ final class DeviceSourceTests: XCTestCase {
     private lazy var writer = DeviceWriting(engine: engine, account: "work", model: DeviceModel(check: { nil }) { _, onText in
         try onText("Thanks.")
     })
+    private var requestID: UUID?
+
+    override func tearDown() async throws { writer.cancel() }
 
     private func review() async throws -> [SuggestionSource] {
         let request = SuggestionRequest(draft: draft, threadVersion: nil, action: .write, instruction: "Reply")
+        requestID = request.id
         let stream = try writer.propose(request) { [self] in draft }
         var links = [SuggestionSource]()
         for try await event in stream {
@@ -202,7 +251,7 @@ final class DeviceSourceTests: XCTestCase {
             let stream = try writer.propose(request) { [self] in draft }
             var warnings = [String]()
             for try await event in stream {
-                if case .question(let warning) = event { warnings.append(warning) }
+                if case .notice(let warning) = event { warnings.append(warning) }
             }
             XCTAssertEqual(warnings.count, key.isEmpty ? 0 : 1)
             writer.cancel()
@@ -279,6 +328,108 @@ final class DeviceSourceTests: XCTestCase {
         engine.finish["sourceIds"] = ["z", "a"]
         engine.duringFinish = { [unowned self] in draft.revision += 1 }
         await expectConflict()
+    }
+
+    private func waitForPreviews(_ count: Int, file: StaticString = #filePath, line: UInt = #line) async {
+        let deadline = Date().addingTimeInterval(2)
+        while engine.previewCount < count, Date() < deadline { try? await Task.sleep(for: .milliseconds(1)) }
+        XCTAssertEqual(engine.previewCount, count, file: file, line: line)
+    }
+
+    private func expectPreviewConflict(
+        _ task: Task<[WritingWarning], Error>, file: StaticString = #filePath, line: UInt = #line
+    ) async {
+        do {
+            _ = try await task.value
+            XCTFail("A stale preview succeeded", file: file, line: line)
+        } catch { XCTAssertEqual((error as? MailFailure)?.code, "conflict", file: file, line: line) }
+    }
+
+    func testPreviewUsesTheFullLiveSnapshotAndCheckStillDecodesABareDraft() async throws {
+        draft.attachments = [.init(name: "sample.txt", mime: "text/plain", data: "aGk=")]
+        _ = try await review()
+        draft.revision += 2
+        let id = try XCTUnwrap(requestID), snapshot = draft
+        let input = SuggestionReviewInput(draft: snapshot, threadVersion: nil)
+        XCTAssertTrue(input.draft.attachments.isEmpty)
+        let warnings = try await writer.preview(id, input: input, message: "Pay 9000.")
+        XCTAssertEqual(warnings, [.init(kind: "amount", text: "9000")])
+        XCTAssertTrue(engine.previewUsesReadWorker)
+        let request = try XCTUnwrap(engine.requests.last)
+        XCTAssertEqual(request["accountId"] as? String, "work")
+        XCTAssertEqual(request["proposalId"] as? String, "p")
+        XCTAssertEqual(request["message"] as? String, "Pay 9000.")
+        let sent = try JSONDecoder().decode(ComposeDraft.self, from: JSONSerialization.data(withJSONObject: try XCTUnwrap(request["draft"])))
+        XCTAssertEqual(sent, snapshot)
+        XCTAssertEqual(sent.attachments.first?.data, "aGk=")
+
+        try await writer.check(id, snapshot: snapshot, reviewed: "Pay 9000.")
+        XCTAssertEqual(engine.calls, ["begin", "finish", "preview", "check"])
+        XCTAssertEqual(draft, snapshot, "Only the composer applies accepted text")
+    }
+
+    func testPreviewRejectsAnotherAccountOrThreadVersionWithoutDispatching() async throws {
+        _ = try await review()
+        let id = try XCTUnwrap(requestID)
+        let other = ComposeDraft(id: draft.id, accountId: "personal", threadId: draft.threadId, body: draft.body)
+        for input in [SuggestionReviewInput(draft: other, threadVersion: nil),
+                      SuggestionReviewInput(draft: draft, threadVersion: "newer")] {
+            let task = Task { try await writer.preview(id, input: input, message: "Edited.") }
+            await expectPreviewConflict(task)
+        }
+        XCTAssertEqual(engine.calls, ["begin", "finish"])
+    }
+
+    func testOnlyTheLatestPreviewCanSupplyTheEditedSplit() async throws {
+        _ = try await review()
+        let id = try XCTUnwrap(requestID), snapshot = draft
+        let input = SuggestionReviewInput(draft: snapshot, threadVersion: nil)
+        engine.holdPreviews = true
+        let first = Task { try await writer.preview(id, input: input, message: "First.") }
+        await waitForPreviews(1)
+        let second = Task { try await writer.preview(id, input: input, message: "Second.") }
+        await waitForPreviews(2)
+        engine.finishPreview(1)
+        _ = try await second.value
+        engine.finishPreview(0)
+        await expectPreviewConflict(first)
+        try await writer.check(id, snapshot: snapshot, reviewed: "Second.")
+    }
+
+    func testPreviewRejectsLiveAttachmentChangesAndCancellation() async throws {
+        draft.attachments = [.init(name: "sample.txt", mime: "text/plain", data: "aGk=")]
+        _ = try await review()
+        let id = try XCTUnwrap(requestID)
+        let input = SuggestionReviewInput(draft: draft, threadVersion: nil)
+        engine.holdPreviews = true
+        let changed = Task { try await writer.preview(id, input: input, message: "Edited.") }
+        await waitForPreviews(1)
+        draft.attachments[0].data = "Ynll"
+        engine.finishPreview(0)
+        await expectPreviewConflict(changed)
+
+        let cancelled = Task { try await writer.preview(id, input: input, message: "Edited again.") }
+        await waitForPreviews(2)
+        cancelled.cancel()
+        engine.finishPreview(1)
+        do {
+            _ = try await cancelled.value
+            XCTFail("A cancelled check succeeded")
+        } catch is CancellationError {} catch { XCTFail("Unexpected error: \(error)") }
+    }
+
+    func testDismissalOrANewProposalInvalidatesPendingPreview() async throws {
+        for index in 0..<2 {
+            _ = try await review()
+            let id = try XCTUnwrap(requestID)
+            let input = SuggestionReviewInput(draft: draft, threadVersion: nil)
+            engine.holdPreviews = true
+            let pending = Task { try await writer.preview(id, input: input, message: "Late.") }
+            await waitForPreviews(index + 1)
+            if index == 0 { writer.cancel() } else { _ = try await review() }
+            engine.finishPreview(index)
+            await expectPreviewConflict(pending)
+        }
     }
 }
 

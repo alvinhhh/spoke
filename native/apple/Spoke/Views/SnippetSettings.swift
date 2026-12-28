@@ -141,18 +141,18 @@ struct SnippetSettings: View {
         }
         .interactiveDismissDisabled(busy || changed)
         .task(id: account.id) { await load() }
-        .confirmationDialog("Discard changes?", isPresented: $discarding, titleVisibility: .visible) {
-            Button("Discard changes", role: .destructive) { cancelEdit() }
-            Button("Keep editing", role: .cancel) {}
+        .mailPrompt("Discard changes?", isPresented: $discarding, titleVisibility: .visible) {
+            MailPromptAction("Keep editing", role: .cancel) {}
+            MailPromptAction("Discard changes", role: .destructive) { cancelEdit() }
         }
-        .confirmationDialog("Remove this snippet?", isPresented: $deleting, titleVisibility: .visible) {
-            Button("Delete snippet", role: .destructive) {
+        .mailPrompt("Remove this snippet?", isPresented: $deleting, titleVisibility: .visible) {
+            MailPromptAction("Delete snippet", role: .destructive) {
                 if let selected {
                     let request = SnippetRequest(accountId: account.id, action: .delete, id: selected.id, revision: selected.revision)
                     Task { await run(request) }
                 }
             }
-            Button("Cancel", role: .cancel) {}
+            MailPromptAction("Cancel", role: .cancel) {}
         }
     }
 

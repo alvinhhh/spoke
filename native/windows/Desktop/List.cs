@@ -331,7 +331,10 @@ internal sealed partial class Workspace
                 if (RowTop(current) is not double realized) return null;
                 found = realized;
             }
-            return Listing.Offset(viewer.VerticalOffset, viewer.ScrollableHeight, found, top);
+            if (list.ContainerFromItem(current) is not ListViewItem item || item.ActualHeight <= 0 || list.ActualHeight <= 0)
+                return null;
+            double target = Listing.VisibleTop(top, item.ActualHeight, list.ActualHeight);
+            return Listing.Offset(viewer.VerticalOffset, viewer.ScrollableHeight, found, target);
         }
         // The first frame lays out the edit, so there is nothing to measure yet.
         HoldPosition(() => before == (windowInput, results.Position(listInput)) && !panes && Selected?.Key == key &&
@@ -351,6 +354,7 @@ internal sealed partial class Workspace
             endPositioning = null;
             CompositionTarget.Rendered -= FirstFrame;
             viewer.ViewChanged -= Moved;
+            list.SizeChanged -= Resized;
             viewer.DirectManipulationStarted -= Touched;
             expiry.Stop();
             expiry.Tick -= Expired;
@@ -379,6 +383,12 @@ internal sealed partial class Workspace
             // Don't scroll recursively from a ViewChanged callback.
             if (!queued && !e.IsIntermediate) queued = DispatcherQueue.TryEnqueue(Position);
         }
+        void Resized(object sender, SizeChangedEventArgs e)
+        {
+            // The Undo bar can resize the list without changing its scroll offset.
+            if (!queued && !done && e.PreviousSize.Height != e.NewSize.Height)
+                queued = DispatcherQueue.TryEnqueue(Position);
+        }
         void FirstFrame(object? sender, object args)
         {
             CompositionTarget.Rendered -= FirstFrame;
@@ -386,6 +396,7 @@ internal sealed partial class Workspace
         }
         endPositioning = Stop;
         viewer.ViewChanged += Moved;
+        list.SizeChanged += Resized;
         viewer.DirectManipulationStarted += Touched;
         CompositionTarget.Rendered += FirstFrame;
         expiry.Tick += Expired;
@@ -1314,7 +1325,7 @@ internal sealed partial class Workspace
         if (rows.All(r => r.Thread == null)) return flyout;
         if (rows.Length == 1)
         {
-            var reply = item(ReplyLabel(rows, compact: false), () => Compose(ComposeMode.Reply), ReadingConversation ? "R or Enter" : "R");
+            var reply = item(ReplyLabel(rows, compact: false), () => Compose(ComposeMode.Reply), ReadingConversation ? "Enter or R" : "R");
             var forward = item("Forward", () => Compose(ComposeMode.Forward), "F");
             if (!ReadingConversation || replyAllThread == rows[0].Thread)
                 Add(reply, item(ReplyLabel(rows, all: true, compact: false), () => ReplyToAll(), "A or Shift+R"), forward);

@@ -38,22 +38,22 @@ class WelcomeScreenTest {
     private fun button(text: String) = rule.onNode(hasText(text) and hasClickAction())
     private fun heading(text: String) = rule.onNode(hasText(text) and isHeading())
     private val access = "Spoke reads, organizes and sends mail for the account you choose, and keeps a copy on this device."
-    private val choices = listOf("Sign in with Google", "Sign in with Microsoft", "IMAP or POP3")
+    private val choices = listOf("Sign in with Google", "Sign in with Microsoft", "Other email account")
 
-    @Test fun onlyProviderAndServerButtonsFollowTheDisclosure() {
+    @Test fun welcomeOffersOnlyTheThreeAccountChoices() {
         start()
         val title = heading("Spoke").assertIsDisplayed().getBoundsInRoot()
         rule.onNodeWithText("Add account").assertDoesNotExist()
-        val sentence = rule.onNodeWithText(access).assertIsDisplayed().getBoundsInRoot()
+        rule.onNodeWithText(access).assertDoesNotExist()
         val places = choices.map { button(it).assertIsDisplayed().getBoundsInRoot() }
-        assertTrue(title.bottom <= sentence.top && sentence.bottom <= places.first().top)
+        assertTrue(title.bottom <= places.first().top)
         val (google, microsoft) = places
         (title.left + title.right).assertIsEqualTo(google.left + google.right, "centered heading", 2.dp)
         google.left.assertIsEqualTo(microsoft.left, "left edge", 1.dp)
         google.right.assertIsEqualTo(microsoft.right, "right edge", 1.dp)
         google.height.assertIsEqualTo(microsoft.height, "height", 1.dp)
         for (link in listOf("Privacy", "Support")) {
-            assertTrue(button(link).assertIsDisplayed().getBoundsInRoot().top >= places.last().bottom)
+            rule.onNodeWithText(link).assertDoesNotExist()
         }
         for ((above, below) in places.zipWithNext()) assertTrue("$above is not above $below", above.bottom <= below.top)
         noSamples()
@@ -78,6 +78,7 @@ class WelcomeScreenTest {
         repeat(2) { attempt ->
             button("Sign in with Google").performTouchInput { click() }
             rule.onNodeWithText("Waiting for Google…").assertIsDisplayed()
+            rule.onNodeWithText(access).assertIsDisplayed()
             for (choice in choices) button(choice).assertDoesNotExist()
             if (attempt == 0) button("Cancel").performClick()
             else activity.onActivity { it.onBackPressedDispatcher.onBackPressed() }
@@ -102,7 +103,7 @@ class WelcomeScreenTest {
         start { microsoft.available = false }
         button("Sign in with Google").assertIsDisplayed()
         button("Sign in with Microsoft").assertDoesNotExist()
-        button("IMAP or POP3").assertIsDisplayed().performClick()
+        button("Other email account").assertIsDisplayed().performClick()
         rule.onNode(hasText("Email address") and hasSetTextAction()).performTextInput("sam@outlook.com")
         button("Continue").performClick()
         rule.onNodeWithText("This address requires Microsoft sign-in, which is unavailable.").assertIsDisplayed()
@@ -122,11 +123,10 @@ class WelcomeScreenTest {
     @Test fun phoneOnItsSideShowsTheChoicesBesideTheIntroduction() {
         start()
         val title = heading("Spoke").assertIsDisplayed().getBoundsInRoot()
-        val sentence = rule.onNodeWithText(access).assertIsDisplayed().getBoundsInRoot()
+        rule.onNodeWithText(access).assertDoesNotExist()
         for (choice in choices) {
             val place = button(choice).assertIsDisplayed().getBoundsInRoot()
             assertTrue("$choice starts at ${place.left}", place.left >= title.right)
-            assertTrue(sentence.bottom <= place.top)
         }
         noSamples()
     }
@@ -135,11 +135,11 @@ class WelcomeScreenTest {
     @Test fun everyChoiceStaysReachableInTheDarkAtTheLargestTextSize() {
         RuntimeEnvironment.setFontScale(2f)
         start()
-        rule.onNodeWithText(access).assertIsDisplayed()
+        rule.onNodeWithText(access).assertDoesNotExist()
         val google = button("Sign in with Google").getUnclippedBoundsInRoot()
         val microsoft = button("Sign in with Microsoft").getUnclippedBoundsInRoot()
         google.height.assertIsEqualTo(microsoft.height, "wrapped button heights", 1.dp)
-        for (choice in choices + listOf("Privacy", "Support")) {
+        for (choice in choices) {
             val place = button(choice).performScrollTo().assertIsDisplayed().getBoundsInRoot()
             assertTrue("$choice is ${place.height} high", place.height >= 47.dp)
         }
@@ -147,7 +147,7 @@ class WelcomeScreenTest {
 
     @Test fun incompleteAddressIsMarkedOnItsOwnField() {
         start()
-        button("IMAP or POP3").performClick()
+        button("Other email account").performClick()
         val field = rule.onNode(hasText("Email address") and hasSetTextAction())
         field.performTextInput("sam@studio")
         button("Continue").performClick()

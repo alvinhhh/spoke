@@ -104,6 +104,8 @@ struct ServerSetup: View {
                     } footer: {
                         Text("For iCloud, Yahoo, Fastmail and other IMAP or POP3 accounts.")
                     }
+                } else if let existing {
+                    Section { Text(verbatim: existing.email).mailAddressLayout().textSelection(.enabled) }
                 }
             }
             .formStyle(.grouped).disabled(busy)

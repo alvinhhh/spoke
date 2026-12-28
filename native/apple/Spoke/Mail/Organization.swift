@@ -5,6 +5,7 @@ struct InboxHistory: Decodable, Sendable {
     let enabled, complete, today: Bool
     let inboxCount, days, streak, best: Int
     let milestones: [Milestone]
+    var confirmsClear: Bool { complete && inboxCount == 0 }
     enum Action: String, Encodable, Sendable { case status, enable, disable, reset }
 
     private struct Query: Encodable, Sendable {

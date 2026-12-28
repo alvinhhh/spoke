@@ -72,6 +72,7 @@ struct ComposerView: View {
     let undoSendSeconds: Int
     /// Queues a draft that is gone on another device, once the user chose to send it anyway.
     let sendMissing: (@MainActor (ComposeDraft) async throws -> Void)?
+    let sendMissingAndDone: (@MainActor (ComposeDraft) async throws -> Void)?
     let actions: ComposerActions
 
     init(
@@ -94,6 +95,7 @@ struct ComposerView: View {
         attachmentLimit: Int = 18_000_000,
         undoSendSeconds: Int = 10,
         sendMissing: (@MainActor (ComposeDraft) async throws -> Void)? = nil,
+        sendMissingAndDone: (@MainActor (ComposeDraft) async throws -> Void)? = nil,
         actions: ComposerActions
     ) {
         _draft = draft
@@ -115,6 +117,7 @@ struct ComposerView: View {
         self.attachmentLimit = attachmentLimit
         self.undoSendSeconds = undoSendSeconds
         self.sendMissing = sendMissing
+        self.sendMissingAndDone = sendMissingAndDone
         self.actions = actions
     }
 
@@ -186,9 +189,9 @@ private struct ComposerContent: View {
     @State private var isCanceling = false
     @State private var problem: String?
     @State private var hasUnclearSignature = false
-    @State private var asksAboutSubject = false
+    @State private var subjectConfirmation: ComposerSendConfirmation?
     /// The exact draft the engine refused because it is gone on another device, while asking about it.
-    @State private var missingDraft: ComposeDraft?
+    @State private var missingDraft: ComposerSendConfirmation?
     @State private var asksToDiscard = false
     @Environment(\.composeAccountColor) private var accountColor
     #if os(iOS)
@@ -258,8 +261,14 @@ private struct ComposerContent: View {
             let short = false
             #endif
             VStack(spacing: 0) {
-                topBar(titleBar: area.safeAreaInsets.top, insets: bars, short: short)
-                #if os(iOS)
+                #if os(macOS)
+                if let inline {
+                    replyBar(inline)
+                } else {
+                    topBar(titleBar: area.safeAreaInsets.top, insets: bars)
+                }
+                #else
+                topBar(titleBar: area.safeAreaInsets.top, insets: bars)
                 ComposerRule()
                 #endif
                 HStack(spacing: 0) {
@@ -301,7 +310,7 @@ private struct ComposerContent: View {
                     bottomBar(insets: bars)
                 }
                 #else
-                ComposerRule()
+                if inline == nil { ComposerRule() }
                 bottomBar(insets: bars, short: short)
                 #endif
             }
@@ -326,6 +335,9 @@ private struct ComposerContent: View {
         let stacks = typeSize.isAccessibilitySize
         #if os(macOS)
         if let inline {
+            if compactRoute != nil {
+                return ComposerColumn(replyInset: inline.leading)
+            }
             return ComposerColumn(
                 width: width, labelWidth: labelWidth, stacksLabels: stacks, replyLeading: inline.leading)
         }
@@ -370,6 +382,9 @@ private struct ComposerContent: View {
             closeWriters()
             suggestion.stop()
             bodyHandle.onBacktab = nil
+            #if os(macOS)
+            bodyHandle.cancelInitialFocus()
+            #endif
         }
         .onChange(of: canEdit) {
             guard !canEdit, imports.isLoading else { return }
@@ -460,22 +475,26 @@ private struct ComposerContent: View {
             attach($0)
         }
         .sheet(item: $sheet, content: sheetContent)
-        .confirmationDialog("Send without a subject?", isPresented: $asksAboutSubject, titleVisibility: .visible) {
-            Button("Send without a subject") { send(.confirmSubject) }
-            Button("Add a subject", role: .cancel) { focus = .subject }
+        .mailPrompt("Send without a subject?", isPresented: Binding(get: { subjectConfirmation != nil },
+            set: { if !$0 { subjectConfirmation = nil } }), titleVisibility: .visible, presenting: subjectConfirmation) { confirmation in
+            MailPromptAction("Send without a subject") {
+                guard confirmation.approves(draft, intent: confirmation.intent) else { return }
+                send(.confirmSubject, intent: confirmation.intent)
+            }
+            MailPromptAction("Add a subject", role: .cancel) { focus = .subject }
         }
         // The question was about the draft as it was.
-        .onChange(of: draft.revision) { missingDraft = nil }
-        .alert("Send anyway?", isPresented: Binding(get: { missingDraft != nil }, set: { if !$0 { missingDraft = nil } }),
+        .onChange(of: draft.revision) { missingDraft = nil; subjectConfirmation = nil }
+        .mailPrompt("Send anyway?", isPresented: Binding(get: { missingDraft != nil }, set: { if !$0 { missingDraft = nil } }),
                presenting: missingDraft) { refused in
-            Button("Cancel", role: .cancel) {}.keyboardShortcut(.defaultAction)
-            Button("Send anyway", role: .destructive) { send(.confirmMissing, approved: refused) }
+            MailPromptAction("Cancel", role: .cancel) {}.keyboardShortcut(.defaultAction)
+            MailPromptAction("Send anyway", role: .destructive) { send(.confirmMissing, intent: refused.intent, approved: refused.draft) }
         } message: { _ in
             Text("The draft is missing from the server. It may have been sent on another device. Check Sent first.")
         }
-        .confirmationDialog("Discard this draft?", isPresented: $asksToDiscard, titleVisibility: .visible) {
-            Button("Discard draft", role: .destructive) { discard() }
-            Button("Keep draft", role: .cancel) {}
+        .mailPrompt("Discard this draft?", isPresented: $asksToDiscard, titleVisibility: .visible) {
+            MailPromptAction("Keep draft", role: .cancel) {}
+            MailPromptAction("Discard draft", role: .destructive) { discard() }
         } message: {
             Text("This removes the draft and its attachments.")
         }
@@ -562,8 +581,11 @@ private struct ComposerContent: View {
             focus = .to
         } else {
             let end = MessageBody(draft.body).message.utf16.count
-            // The text view joins the window after this pass.
+            #if os(macOS)
+            bodyHandle.requestInitialFocus(at: end)
+            #else
             Task { bodyHandle.focus(at: end) }
+            #endif
         }
     }
 
@@ -580,16 +602,10 @@ private struct ComposerContent: View {
     /// that row over instead of adding one below it. Its close button stays even beside the
     /// window's own, which does not go through `ComposerActions.close`.
     /// `short` gives some of the row's height to the text of an inline reply.
-    private func topBar(titleBar: CGFloat, insets: EdgeInsets, short: Bool) -> some View {
+    private func topBar(titleBar: CGFloat, insets: EdgeInsets) -> some View {
         #if os(macOS)
         // 78 clears the window's buttons, as in the inbox. 8 puts the glyphs on the 16 pt text margin.
         let start: CGFloat = titleBar > 0 ? 78 : 8
-        // What follows the heading of an inline reply starts above its text.
-        let afterClose = start + ComposerStyle.target + 6
-        let caption = max(afterClose, min(inline?.senderLeading ?? afterClose, insets.leading - 66))
-        let headingWidth: CGFloat? = inline == nil ? nil : max(0, insets.leading - caption - 10)
-        // The room up to the heading of an inline reply, which must not move for the shortcut.
-        let closeWidth: CGFloat? = inline == nil ? nil : caption - start - 6
         #endif
         return HStack(spacing: 6) {
             #if os(iOS)
@@ -597,13 +613,10 @@ private struct ComposerContent: View {
             phoneHeading
             #else
             closeButton
-                .frame(width: closeWidth, alignment: .leading)
                 .fixedSize(horizontal: true, vertical: false)
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                replyTitle
+                Text(heading).font(.body.weight(.semibold)).foregroundStyle(MailColor.ink)
                     .lineLimit(1).accessibilityAddTraits(.isHeader)
-                    .frame(minWidth: headingWidth, alignment: .leading)
-                    .overlay(alignment: .leadingFirstTextBaseline) { replyTime }
                     .layoutPriority(2)
                 if let show = host.showOriginal {
                     Button(action: show) {
@@ -624,15 +637,6 @@ private struct ComposerContent: View {
                     .layoutPriority(1)
                 }
                 Spacer(minLength: 4)
-                if host.sample {
-                    Text("Sample · No delivery")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(MailColor.read)
-                        .padding(.horizontal, 7).padding(.vertical, 3)
-                        .background(MailColor.field, in: RoundedRectangle(cornerRadius: 5))
-                        .fixedSize()
-                        .accessibilityIdentifier("compose.sample")
-                }
                 // Keeps its width, so that saving while someone types doesn't move the label.
                 ZStack(alignment: .trailingFirstTextBaseline) {
                     Text("Saving…").hidden()
@@ -642,23 +646,13 @@ private struct ComposerContent: View {
                 .layoutPriority(2)
             }
             .font(ComposerStyle.detail).foregroundStyle(MailColor.secondary)
-            if let inline {
-                iconButton(
-                    inline.expanded ? "Collapse reply" : "Expand reply",
-                    inline.expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                    help: (inline.expanded ? "Collapse reply" : "Expand reply") + " (⇧⌘E)",
-                    action: inline.toggle)
-                    .keyboardShortcut("e", modifiers: [.command, .shift])
-                    .padding(.trailing, 8)
-                    .accessibilityIdentifier("compose.expand")
-            }
             #endif
             iconButton("Discard draft", "trash") { asksToDiscard = true }.disabled(!canEdit)
         }
         #if os(macOS)
         // The window's edge is over the writing panel while that is open.
         .padding(.leading, start).padding(.trailing, (panelVisible ? ComposerColumn.margin : insets.trailing) - 8)
-        .frame(height: titleBar > 0 ? titleBar : short ? 32 : 40)
+        .frame(height: titleBar > 0 ? titleBar : 40)
         #else
         .padding(.horizontal, 8).frame(minHeight: 54)
         // Same limit as the bar at the bottom, so that both leave room to write.
@@ -677,10 +671,6 @@ private struct ComposerContent: View {
                 Text(heading).font(.body.weight(.semibold)).foregroundStyle(MailColor.ink)
                     .lineLimit(1).accessibilityAddTraits(.isHeader)
                     .accessibilityIdentifier("compose.title")
-                if host.sample {
-                    Text("Sample · No delivery").fixedSize(horizontal: false, vertical: true)
-                        .accessibilityIdentifier("compose.sample")
-                }
             }
             .layoutPriority(1)
             saveStatus.frame(maxWidth: .infinity, alignment: typeSize.isAccessibilitySize ? .leading : .trailing)
@@ -692,27 +682,89 @@ private struct ComposerContent: View {
     #endif
 
     #if os(macOS)
-    private var replyTitle: Text {
-        let title = inline == nil || draft.threadId == nil
-            ? heading : InlineReplyLayout.title(newer: host.replyTarget?.newer)
-        return Text(title).font(.body.weight(.semibold)).foregroundStyle(MailColor.ink)
+    private var compactRoute: (recipient: String, sender: ComposerIdentity)? {
+        guard !fieldsVisible, (host.replyTarget?.newer ?? 0) == 0,
+              let identity = host.identities.first(where: { $0.accountId == draft.accountId }) else { return nil }
+        let recipients = ReplyRecipients(draft)
+        guard recipients.sharesLine(with: identity), let recipient = recipients.lines.first?.addresses.first,
+              recipient.count + identity.senderWithLabel.count <= 72 else { return nil }
+        return (recipient, identity)
     }
 
-    /// Which message above is meant, if there is room for it before the text column. It goes when
-    /// that message scrolls away, because `originalLabel` names the time from then on.
-    @ViewBuilder private var replyTime: some View {
-        if let target = host.replyTarget, inline?.showsOriginal == true {
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    replyTitle.hidden()
-                    Text(verbatim: InlineReplyLayout.time(target, locale)).monospacedDigit()
+    /// Keep every address visible. Copies, aliases and multiple recipients use the full rows.
+    private func replyBar(_ layout: InlineReplyLayout) -> some View {
+        HStack(alignment: .center, spacing: 5) {
+            if let route = compactRoute {
+                Button { showsFields = true } label: {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            replyDestination(route.recipient)
+                            replySender(route.sender)
+                        }.fixedSize()
+                        VStack(alignment: .leading, spacing: 3) {
+                            replyDestination(route.recipient)
+                            replySender(route.sender)
+                        }.fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 6).padding(.vertical, 5)
+                    .contentShape(Rectangle())
                 }
-                .fixedSize()
-                Color.clear.frame(width: 0, height: 0)
+                .buttonStyle(ComposerToolStyle())
+                .padding(.leading, -6)
+                .help("Edit recipients and subject")
+                .accessibilityLabel(Text(verbatim: "To \(route.recipient), from \(route.sender.senderWithLabel)"))
+                .accessibilityHint("Edit recipients and subject")
+                .accessibilityIdentifier("compose.fields")
+            } else {
+                Label(InlineReplyLayout.title(newer: host.replyTarget?.newer),
+                      systemImage: "arrowshape.turn.up.left")
+                    .font(.body.weight(.medium)).foregroundStyle(MailColor.ink)
+                    .accessibilityAddTraits(.isHeader)
             }
-            // The value of the button for the original has it in full.
-            .accessibilityHidden(true)
+            Spacer(minLength: 2)
+            if let show = host.showOriginal {
+                Button(action: show) {
+                    ViewThatFits(in: .horizontal) {
+                        Label("Original", systemImage: "text.quote").labelStyle(.titleAndIcon).fixedSize()
+                        Image(systemName: "text.quote")
+                    }
+                    .foregroundStyle(MailColor.secondary)
+                    .padding(.horizontal, 6).frame(minHeight: 26).contentShape(Rectangle())
+                }
+                .buttonStyle(ComposerToolStyle())
+                .help(host.replyTarget.map { "Show original from \($0.details(locale)) (⇧⌘O)" }
+                      ?? "Show original (⇧⌘O)")
+                .accessibilityLabel(layout.showsOriginal ? "Show original details" : "Show original")
+                .keyboardShortcut("o", modifiers: [.command, .shift])
+                .accessibilityValue(Text(verbatim: host.replyTarget?.details(locale) ?? ""))
+                .accessibilityIdentifier("compose.original")
+            }
+            iconButton(layout.expanded ? "Collapse reply" : "Expand reply",
+                       layout.expanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                       help: (layout.expanded ? "Collapse reply" : "Expand reply") + " (⇧⌘E)", action: layout.toggle)
+                .keyboardShortcut("e", modifiers: [.command, .shift])
+                .accessibilityIdentifier("compose.expand")
+            iconButton("Close and keep draft", "xmark", help: ComposerCommand.close.help) { close() }
+                .accessibilityIdentifier("compose.close")
         }
+        .font(.system(size: 13))
+        .padding(.leading, layout.leading).padding(.trailing, layout.leading - 6)
+        .padding(.top, 10).padding(.bottom, 5)
+    }
+
+    private func replyDestination(_ recipient: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 7) {
+            Image(systemName: "arrowshape.turn.up.left.fill").foregroundStyle(MailColor.accent)
+            Text(verbatim: recipient).mailAddressLayout().fontWeight(.medium).foregroundStyle(MailColor.ink)
+            disclosure("chevron.down")
+        }
+    }
+
+    private func replySender(_ identity: ComposerIdentity) -> some View {
+        let label = identity.senderWithLabel == identity.address ? "" : "\(identity.label) · "
+        return (Text("from ") + Text(verbatim: label).fontWeight(.semibold).foregroundColor(MailColor.read)
+            + Text(verbatim: identity.address))
+            .mailAddressLayout().foregroundStyle(MailColor.secondary).font(.callout)
     }
 
     /// Shows its shortcut wherever there is room. While a writing panel is open, Escape closes
@@ -741,9 +793,8 @@ private struct ComposerContent: View {
     /// Shortens the sender before anything else, and never the time. Names neither while the
     /// original is in view, because both are right above.
     @ViewBuilder private var originalLabel: some View {
-        if let target = host.replyTarget, inline?.showsOriginal != true {
+        if let target = host.replyTarget {
             ViewThatFits(in: .horizontal) {
-                if inline != nil { namedOriginal(target, showsKeys: true) }
                 namedOriginal(target)
                 namedOriginal(target, senderWidth: 72)
                 genericOriginalLabel
@@ -753,35 +804,21 @@ private struct ComposerContent: View {
         }
     }
 
-    /// With the original right above, the button only adds its details.
     private var genericOriginalLabel: some View {
         ViewThatFits(in: .horizontal) {
-            if inline?.showsOriginal == true { originalLabel("Show original details") }
-            originalLabel("Show original")
-            Label("Show original", systemImage: "text.quote").fixedSize()
+            Label("Show original", systemImage: "text.quote").labelStyle(.titleAndIcon).fixedSize()
             Image(systemName: "text.quote")
         }
     }
 
-    private func originalLabel(_ title: String) -> some View {
-        HStack(spacing: 6) {
-            Label(title, systemImage: "text.quote")
-            if inline != nil { originalKeys }
-        }
-        .fixedSize()
-    }
-
-    private var originalKeys: some View { Text("⇧⌘O").font(.caption).accessibilityHidden(true) }
-
     /// With `senderWidth`, the label fits as soon as that much of the name does.
     private func namedOriginal(
-        _ target: ReplyTarget, senderWidth: CGFloat? = nil, showsKeys: Bool = false
+        _ target: ReplyTarget, senderWidth: CGFloat? = nil
     ) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 4) {
             Image(systemName: "text.quote").padding(.trailing, 2)
             Text(verbatim: target.sender).lineLimit(1).truncationMode(.tail).frame(idealWidth: senderWidth)
             Text(verbatim: "· " + target.time(locale)).foregroundStyle(MailColor.secondary).fixedSize()
-            if showsKeys { originalKeys.fixedSize().padding(.leading, 2) }
         }
     }
     #endif
@@ -862,7 +899,15 @@ private struct ComposerContent: View {
     #if os(macOS)
     /// The sender never scrolls away, which is why the bar at the bottom does not repeat it. The
     /// other fields scroll only when a long list of people would leave too little room to write.
-    private func header(_ column: ComposerColumn, short: Bool) -> some View {
+    @ViewBuilder private func header(_ column: ComposerColumn, short: Bool) -> some View {
+        if compactRoute != nil {
+            Color.clear.frame(height: 0)
+        } else {
+            addressFields(column, short: short)
+        }
+    }
+
+    private func addressFields(_ column: ComposerColumn, short: Bool) -> some View {
         VStack(spacing: 0) {
             row("From", column, short: short) { senderLine(short: short) }
                 .fixedSize(horizontal: false, vertical: true)
@@ -1406,6 +1451,7 @@ private struct ComposerContent: View {
         #if os(macOS)
         // The last menu ends in 6 pt of its own space.
         .padding(.trailing, insets.trailing - 6).padding(.vertical, short ? 5 : 8)
+        .padding(.bottom, inline == nil ? 0 : 9)
         #else
         .padding(.trailing, 8).padding(.vertical, 10)
         #endif
@@ -1483,8 +1529,8 @@ private struct ComposerContent: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text(details))
                 .accessibilityHint("Show delivery details")
-                .alert("Delivery details", isPresented: $showsRoute) {
-                    Button("Done", role: .cancel) {}
+                .mailPrompt("Delivery details", isPresented: $showsRoute) {
+                    MailPromptAction("Done", role: .cancel) {}
                 } message: { Text(details) }
             }
             .accessibilityIdentifier("compose.route")
@@ -1583,6 +1629,9 @@ private struct ComposerContent: View {
             timingAction(.sendLater, icon: "clock", date: draft.sendAt, labeled: labeled) { sheet = .sendLater }
             timingAction(.remind, icon: "bell", date: draft.remindAt, labeled: labeled) { sheet = .remind }
             Spacer(minLength: 6)
+            if inline != nil {
+                saveStatus.font(ComposerStyle.detail).foregroundStyle(MailColor.secondary)
+            }
             Group {
                 if fullTools {
                     titledButton("Attach", "paperclip", help: ComposerCommand.attach.help) { isPickingFiles = true }
@@ -1595,7 +1644,11 @@ private struct ComposerContent: View {
                 } else {
                     iconButton("Attach files", "paperclip", help: ComposerCommand.attach.help) { isPickingFiles = true }
                     suggestButton.labelStyle(.iconOnly)
-                    iconMenu("More actions", "ellipsis.circle") { extraItems }
+                    iconMenu("More actions", "ellipsis") { extraItems }
+                    if inline != nil {
+                        Divider().frame(height: 14).padding(.horizontal, 4)
+                        iconButton("Discard draft", "trash") { asksToDiscard = true }.disabled(!canEdit)
+                    }
                 }
             }
             .modifier(QuietTool(isTitled: fullTools))
@@ -1606,8 +1659,10 @@ private struct ComposerContent: View {
     private var sendActions: some View {
         ViewThatFits(in: .horizontal) {
             #if os(macOS)
-            desktopSendActions(labeled: true, fullTools: true)
-            desktopSendActions(labeled: true, fullTools: false)
+            if inline == nil {
+                desktopSendActions(labeled: true, fullTools: true)
+                desktopSendActions(labeled: true, fullTools: false)
+            }
             desktopSendActions(labeled: false, fullTools: false)
             #else
             HStack(spacing: 8) {
@@ -1668,6 +1723,12 @@ private struct ComposerContent: View {
     }
 
     @ViewBuilder private var extraItems: some View {
+        if canSendAndDone {
+            Button("Send & Done", systemImage: "paperplane") { send(.button, intent: .sendAndDone) }
+                .disabled(imports.isLoading || hold != nil || emptyReply)
+                .accessibilityIdentifier("compose.sendAndDone")
+                .help(ComposerCommand.sendAndDone.help)
+        }
         if let review = host.reviewConversation {
             Button("Review conversation", systemImage: "bubble.left.and.text.bubble.right", action: review)
                 .accessibilityIdentifier("compose.conversation")
@@ -1695,9 +1756,7 @@ private struct ComposerContent: View {
 
     /// Display the shortcut here. Only the shared keyboard handler may register it.
     private var sendButton: some View {
-        let title = host.sample
-            ? (draft.sendAt == nil ? "Simulate send" : "Schedule sample")
-            : (draft.sendAt == nil ? "Send" : "Schedule")
+        let title = draft.sendAt == nil ? "Send" : "Schedule"
         #if os(macOS)
         let button = Button { send(.button) } label: {
             HStack(spacing: 10) {
@@ -1719,7 +1778,6 @@ private struct ComposerContent: View {
 
     private var sendExplanation: String {
         if emptyReply { return "Write a reply or attach a file." }
-        if host.sample { return "Adds to the sample outbox without delivering mail." }
         return draft.sendAt == nil
             ? "Goes to the outbox first. You can cancel for \(host.undoSendSeconds) seconds."
             : "Waits in the outbox on this device. You can cancel until it is sent."
@@ -1823,6 +1881,11 @@ private struct ComposerContent: View {
             }
             Group {
                 shortcut(.send) { send(.shortcut) }
+                #if os(macOS)
+                if canSendAndDone {
+                    shortcut(.sendAndDone) { send(.shortcut, intent: .sendAndDone) }
+                }
+                #endif
                 shortcut(.sendLater) { sheet = .sendLater }
                 shortcut(.remind) { sheet = .remind }
                 if let delivery { shortcut(.delivery) { delivery.show() } }
@@ -1891,13 +1954,25 @@ private struct ComposerContent: View {
 
     // MARK: Sending
 
+    private var canSendAndDone: Bool {
+        host.actions.queueSendAndDone != nil && ComposerSendIntent.sendAndDone.isAvailable(for: draft, isForward: host.isForward)
+    }
+
+    private func missingSender(for intent: ComposerSendIntent) -> (@MainActor (ComposeDraft) async throws -> Void)? {
+        intent == .sendAndDone ? host.sendMissingAndDone : host.sendMissing
+    }
+
     private func announceProblem(_ message: String) {
         AccessibilityNotification.Announcement(message).post()
         revealNotice += 1
     }
 
     /// `approved` is the refused draft the user chose to send anyway. The usual checks still apply.
-    private func send(_ action: ComposerSendAction, approved: ComposeDraft? = nil) {
+    private func send(_ action: ComposerSendAction, intent: ComposerSendIntent = .send, approved: ComposeDraft? = nil) {
+        // A fresh Send always replaces any pending confirmation, including Send & Done.
+        subjectConfirmation = nil
+        missingDraft = nil
+        guard intent != .sendAndDone || canSendAndDone else { return }
         action.perform(canEdit: canEdit, importing: imports.isLoading, hold: hold, isInstructing: isInstructing,
                        announce: { AccessibilityNotification.Announcement($0).post() }, problem: { problem = $0 }) {
             guard bodyReady() else { return }
@@ -1916,14 +1991,14 @@ private struct ComposerContent: View {
                     announceProblem(first.message)
                 }
             } else if action != .confirmSubject, action != .confirmMissing, draft.subject.allSatisfy(\.isWhitespace) {
-                asksAboutSubject = true
+                subjectConfirmation = ComposerSendConfirmation(draft: draft, intent: intent)
             } else {
-                submit(approved: approved)
+                submit(intent: intent, approved: approved)
             }
         }
     }
 
-    private func submit(approved: ComposeDraft?) {
+    private func submit(intent: ComposerSendIntent, approved: ComposeDraft?) {
         // An empty edit still rewrites recipients the host filled in as bare addresses.
         guard let submitted = editor.apply({ _ in }) else { return }
         if let approved, !submitted.matchesWrite(approved) {
@@ -1936,16 +2011,18 @@ private struct ComposerContent: View {
         isSubmitting = true
         Task {
             do {
-                if approved != nil, let sendMissing = host.sendMissing {
+                if approved != nil, let sendMissing = missingSender(for: intent) {
                     try await sendMissing(submitted)
+                } else if intent == .sendAndDone, let sendAndDone = host.actions.queueSendAndDone {
+                    try await sendAndDone(submitted)
                 } else {
                     try await host.actions.queueSend(submitted)
                 }
                 // Queuing retires the engine proposal, even after Undo Send.
                 suggestion.clear()
                 showsSuggestion = false
-            } catch let error as MailFailure where error.code == "draftMissing" && host.sendMissing != nil {
-                missingDraft = submitted
+            } catch let error as MailFailure where error.code == "draftMissing" && missingSender(for: intent) != nil {
+                missingDraft = ComposerSendConfirmation(draft: submitted, intent: intent)
             } catch {
                 problem = "Not added to the outbox. \(error.localizedDescription)"
             }

@@ -321,7 +321,7 @@ private fun Mailbox.signIns() = listOf(Provider.gmail, Provider.graph).filter { 
     }
 }
 
-@Composable private fun HelpLinks(vm: Mailbox, centered: Boolean = false) {
+@Composable private fun HelpLinks(vm: Mailbox) {
     val browser = LocalUriHandler.current
     fun read(page: String) {
         try {
@@ -332,12 +332,9 @@ private fun Mailbox.signIns() = listOf(Provider.gmail, Provider.graph).filter { 
             vm.notice = Notice("This device blocks browser links.")
         }
     }
-    val colors = ButtonDefaults.textButtonColors(contentColor = if (centered) MaterialTheme.colorScheme.onSurfaceVariant
-        else MaterialTheme.colorScheme.primary)
-    FlowRow(if (centered) Modifier.fillMaxWidth() else Modifier.padding(horizontal = Edge).then(Flush),
-        horizontalArrangement = if (centered) Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally) else Arrangement.Start) {
-        TextButton(onClick = { read("privacy") }, colors = colors) { Text("Privacy") }
-        TextButton(onClick = { read("support") }, colors = colors) { Text("Support") }
+    FlowRow(Modifier.padding(horizontal = Edge).then(Flush)) {
+        TextButton(onClick = { read("privacy") }) { Text("Privacy") }
+        TextButton(onClick = { read("support") }) { Text("Support") }
     }
 }
 
@@ -377,31 +374,24 @@ private fun Mailbox.signIns() = listOf(Provider.gmail, Provider.graph).filter { 
     val pending = vm.signingIn
     if (pending != null) {
         BackHandler(onBack = vm::cancelSignIn)
-        SignInProgress(vm, pending)
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            SignInProgress(vm, pending)
+            Text(MAIL_ACCESS, Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
+        }
         return
     }
     val activity = LocalActivity.current
     val providers = vm.signIns()
-    Column(Modifier.fillMaxWidth(), Arrangement.spacedBy(12.dp)) {
-        if (providers.isEmpty()) {
-            ConnectionButton(SERVERS, icon = { Icon(Icons.Outlined.Email, null, Modifier.size(20.dp)) }) { vm.connectServers() }
-        } else {
-            Text(MAIL_ACCESS, Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
-            // Give both buttons the height of the longer label when text wraps.
-            Column(Modifier.height(IntrinsicSize.Max), Arrangement.spacedBy(12.dp)) {
-                providers.forEach { provider ->
-                    ProviderButton(provider, enabled = activity != null, modifier = Modifier.weight(1f)) {
-                        vm.signIn(activity!!, provider)
-                    }
-                }
-            }
-            TextButton(onClick = { vm.connectServers() }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)) {
-                Icon(Icons.Outlined.Email, null, Modifier.size(18.dp))
-                Text(SERVERS, Modifier.padding(start = 10.dp), textAlign = TextAlign.Center)
+    // Keep the provider marks and labels aligned when any of the choices wraps.
+    Column(Modifier.fillMaxWidth().height(IntrinsicSize.Max), Arrangement.spacedBy(12.dp)) {
+        providers.forEach { provider ->
+            ProviderButton(provider, enabled = activity != null, modifier = Modifier.weight(1f)) {
+                vm.signIn(activity!!, provider)
             }
         }
+        ConnectionButton(if (providers.isEmpty()) SERVERS else "Other email account", modifier = Modifier.weight(1f),
+            icon = { Icon(Icons.Outlined.Email, null, Modifier.size(20.dp)) }) { vm.connectServers() }
     }
 }
 
@@ -413,17 +403,13 @@ private fun Mailbox.signIns() = listOf(Provider.gmail, Provider.graph).filter { 
             // Keep all the choices together on a short phone. Larger type gets the full width.
             if (maxWidth >= 560.dp && maxHeight < 480.dp && LocalDensity.current.fontScale < 1.3f) {
                 HStack(page.fillMaxWidth(), Arrangement.spacedBy(24.dp), Alignment.CenterVertically) {
-                    Column(Modifier.weight(1f), spacing, Alignment.CenterHorizontally) {
-                        Wordmark()
-                        HelpLinks(vm, centered = true)
-                    }
+                    Box(Modifier.weight(1f), contentAlignment = Alignment.Center) { Wordmark() }
                     Box(Modifier.weight(1.25f)) { WelcomeChoices(vm) }
                 }
             } else {
                 Column(Modifier.widthIn(max = 316.dp + Edge * 2).then(page), spacing, Alignment.CenterHorizontally) {
                     Wordmark()
                     WelcomeChoices(vm)
-                    HelpLinks(vm, centered = true)
                 }
             }
         }

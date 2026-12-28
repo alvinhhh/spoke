@@ -150,6 +150,7 @@ internal sealed partial class Workspace
         await InTurn(change, async () =>
         {
             CancellationTokenSource? hold = null;
+            Entry? neighbor = null;
             try
             {
                 if (leaves && place == Inbox && Query == "")
@@ -163,14 +164,24 @@ internal sealed partial class Workspace
                         var gone = rows.Select(r => r.Key).ToHashSet();
                         Merge(Rows.Where(r => !gone.Contains(r.Key)), tryRealized: archive && !detail);
                     }
+                    else neighbor = FocusedRow;
                     if (panes && composer == null) _ = Run(() => Read(Selected));
                 }
                 if (leaves && detail && !panes) Return();
                 var writing = change.Write(write);
                 // Undo is there already, and the commands belong to the row that is selected now.
                 UpdateCommands();
+                var position = (windowInput, results.Position(listInput));
                 int count = await writing;
-                if (count > 0) Changed(change, count, done);
+                if (count > 0)
+                {
+                    // A slow write can outlast the original scroll correction. Preserve
+                    // focus across the notice only if the user hasn't moved on.
+                    if (neighbor != null && endPositioning == null && change.Current && !notice.IsOpen &&
+                        position == (windowInput, results.Position(listInput)) && ReferenceEquals(neighbor, FocusedRow) &&
+                        RowTop(neighbor, visible: true) is double top) HoldRow(neighbor, top);
+                    Changed(change, count, done);
+                }
                 else if (change.Current && MatchesMailbox(change) && !change.Overshadowed) Notify("Nothing to change.");
             }
             finally { if (hold != null) pages.Finish(hold); }

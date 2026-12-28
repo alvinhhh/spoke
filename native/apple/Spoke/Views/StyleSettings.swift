@@ -422,8 +422,8 @@ private struct StyleForm: View {
         }
         .formStyle(.grouped)
         .sheet(isPresented: $choosing) { ExamplePicker(store: store) }
-        .confirmationDialog("Clear the style for \(store.account.email)?", isPresented: $clearing, titleVisibility: .visible) {
-            Button("Clear style", role: .destructive) {
+        .mailPrompt("Clear the style for \(store.account.email)?", isPresented: $clearing, titleVisibility: .visible) {
+            MailPromptAction("Clear style", role: .destructive) {
                 failure = nil
                 Task {
                     do { try await store.clear() }
@@ -436,7 +436,7 @@ private struct StyleForm: View {
                     }
                 }
             }
-            Button("Cancel", role: .cancel) {}
+            MailPromptAction("Cancel", role: .cancel) {}
         } message: {
             Text("Erases saved greetings, example counts and pending suggestions. Sent mail stays intact.")
         }

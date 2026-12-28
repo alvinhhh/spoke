@@ -133,7 +133,17 @@ struct SelectionTools: View {
             Text("\(model.marked.count) selected").monospacedDigit().lineLimit(1)
             Spacer()
             Group {
-                Button { model.perform(.archive, label: "Archived") } label: { Image(systemName: "archivebox").touchTarget() }.accessibilityLabel("Archive")
+                if model.folder == .archive {
+                    Button { MailCommand.moveToInbox.run(in: model) } label: {
+                        Image(systemName: MailView.inbox.icon).touchTarget()
+                    }.accessibilityLabel("Move to Inbox")
+                        .disabled(!MailCommand.moveToInbox.available(in: model))
+                } else if model.rows.contains(where: { model.marked.contains($0.id) && $0.isInInbox }) {
+                    Button { MailCommand.archive.run(in: model) } label: {
+                        Image(systemName: "checkmark").touchTarget()
+                    }.accessibilityLabel("Done")
+                        .disabled(!MailCommand.archive.available(in: model))
+                }
                 Button { model.perform(.read(true), label: "Marked read") } label: { Image(systemName: "envelope.open").touchTarget() }.accessibilityLabel("Mark read")
                 Button { model.perform(.trash, label: "Moved to Trash") } label: { Image(systemName: "trash").touchTarget() }.accessibilityLabel("Move to Trash")
             }.disabled(model.marked.isEmpty)
@@ -146,7 +156,7 @@ struct SelectionTools: View {
 extension MailAccount {
     var inboxAccessibilityName: String {
         if email.isEmpty || shortName == email { return shortName }
-        return sample ? "\(shortName), \(email)" : email
+        return sample ? "\(sampleLabel), \(email)" : email
     }
 
     #if os(macOS)
@@ -181,6 +191,9 @@ extension MailAccount {
         let domains = Dictionary(grouping: parsed, by: \.domain)
         let locals = Dictionary(grouping: parsed) { $0.local.lowercased() }
         var names = Dictionary(accounts.map { ($0.id, $0.shortName) }, uniquingKeysWith: { first, _ in first })
+        if accounts.contains(where: { !$0.sample }) {
+            for account in accounts where account.sample { names[account.id] = account.sampleLabel }
+        }
         for address in parsed where !address.domain.isEmpty && !address.local.isEmpty {
             if domains[address.domain]?.count == 1 { names[address.id] = address.domain }
             else if locals[address.local.lowercased()]?.count == 1 { names[address.id] = address.local }
@@ -230,6 +243,7 @@ private struct InboxViewport: NSViewRepresentable {
     let selection: MailKey?
     let marked: Set<MailKey>
     let selecting, more, compact, editingSearch: Bool
+    let canFile: Bool
     let query: String
     let locale: Locale
     let now: Date
@@ -250,6 +264,7 @@ private struct InboxViewport: NSViewRepresentable {
         selection = model.selection
         marked = model.marked
         selecting = model.selecting
+        canFile = model.canFileConversations
         editingSearch = model.editingSearch
         more = model.more
         query = model.query
@@ -654,7 +669,9 @@ private final class InboxScroll: NSScrollView {
                                          ? marks[row.accountId] : nil,
                                      selecting: page.selecting, selected: !page.selecting && page.selection == row.id,
                                      marked: page.marked.contains(row.id), enabled: page.enabled,
-                                     focused: page.selection == row.id && !page.editingSearch))
+                                     focused: page.selection == row.id && !page.editingSearch,
+                                     filingCommand: row.isInInbox ? .archive : (page.folder == .archive ? .moveToInbox : nil),
+                                     filingEnabled: page.canFile))
                 #if SPOKE_BENCHMARK
                 view.markFrame(first: index == 0, victim: page.victim, query: page.query)
                 #endif
@@ -733,11 +750,14 @@ private struct TableEntry {
     let account: MailAccount?
     let accountMark: String?
     let selecting, selected, marked, enabled, focused: Bool
+    let filingCommand: SwipeCommand?
+    let filingEnabled: Bool
 
     func matches(_ other: Self) -> Bool {
         model === other.model && selected == other.selected && focused == other.focused && marked == other.marked
             && selecting == other.selecting && enabled == other.enabled && accountMark == other.accountMark
             && columns == other.columns && account == other.account && row == other.row && due == other.due
+            && filingCommand == other.filingCommand && filingEnabled == other.filingEnabled
     }
 
     private var rowTitle: String {
@@ -765,7 +785,8 @@ private struct TableEntry {
                                         graphAccount: account?.provider == .graph, due: due),
                          title: rowTitle, status: rowStatus, help: account?.inboxAccessibilityName ?? row.sender,
                          selected: selected, marked: marked, open: open, mark: mark,
-                         run: { $0.run(row, in: model) })
+                         run: { $0.run(row, in: model) },
+                         offersMoveToInbox: filingCommand == .moveToInbox, filingEnabled: filingEnabled)
     }
 
     func mark() {
@@ -785,17 +806,17 @@ private struct TableEntry {
 
     func menu() -> NSMenu {
         let menu = NSMenu()
+        menu.autoenablesItems = false
         menu.addItem(InboxAction(marked ? "Deselect" : "Select", run: mark))
         menu.addItem(InboxAction("Open") { model.open(row.id); model.readSelection() })
         menu.addItem(.separator())
         for action in SwipeCommand.allCases {
+            if action == .archive && !row.isInInbox || action == .moveToInbox && row.isInInbox { continue }
             let item = InboxAction(action.title) { action.run(row, in: model) }
             item.image = NSImage(systemSymbolName: action.icon(row), accessibilityDescription: nil)
+            item.isEnabled = action.available(row, in: model)
             menu.addItem(item)
         }
-        menu.addItem(InboxAction("Move to Inbox") {
-            model.perform(.restore, label: "Moved to Inbox", on: [row.id])
-        })
         return menu
     }
 }
@@ -933,6 +954,7 @@ private final class InboxRow: NSView {
         guard let entry else { return }
         needsDisplay = true
         let row = entry.row
+        // Keyboard selection leaves the time, star and attachment in place.
         let tools = hover && !entry.selecting && entry.columns.fitsActions(in: button.frame.width)
         let checkbox = (hover || entry.marked || entry.selecting) && button.frame.width >= InboxListColumns.checkboxWidth
         if rebind {
@@ -966,17 +988,20 @@ private final class InboxRow: NSView {
         guard tools else { return }
         let start = button.frame.minX + entry.columns.hoverActions(in: button.frame.width).lowerBound
         let width = InboxListColumns.toolWidth
-        let actions: [(SwipeCommand, String)] = [
+        var actions: [(SwipeCommand, String)] = [
             (.read, row.unread ? "Mark read" : "Mark unread"),
             (.star, row.starred ? "Remove star" : "Star"),
-            (.snooze, "Snooze"), (.archive, "Archive")
+            (.snooze, "Snooze")
         ]
+        if let command = entry.filingCommand { actions.append((command, command.title)) }
+        while controls.count > actions.count + 1 { controls.removeLast().removeFromSuperview() }
         for (index, item) in actions.enumerated() {
             let (command, label) = item
             let rect = NSRect(x: start + CGFloat(index) * width, y: extra + floor((height - 27) / 2),
                               width: width, height: 27)
             let tool = control(index + 1, frame: rect)
-            tool.toolTip = label
+            tool.isEnabled = entry.enabled && command.available(row, in: entry.model)
+            tool.toolTip = command == .archive ? "Done (Archive)  E" : label
             tool.configure(symbol: command.icon(row), label: label, tint: NSColor(MailColor.ink)) {
                 command.run(row, in: entry.model)
             }

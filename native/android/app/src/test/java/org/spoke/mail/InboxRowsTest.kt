@@ -22,22 +22,9 @@ class InboxRowsTest {
         assertFalse(decode("inbox", JsonPrimitive(false)).isInInbox)
     }
 
-    @Test fun onlyExactVisibleNamesAcrossAccountsNeedLabels() {
-        val work = row("work", "Maya Patel")
-        val rows = listOf(work, work.copy(threadId = "second"), row("personal", "Maya Patel"),
-            row("personal", "maya patel"), row("work", "Maya Patel "),
-            row("work", "Lena Ortiz"), row("work", "Lena Ortiz", "older"))
-        assertEquals(setOf("Maya Patel"), crossAccountSenders(rows))
-        assertTrue(crossAccountSenders(listOf(work, work.copy(threadId = "second"))).isEmpty())
-        assertTrue(crossAccountSenders(rows.filter { it.accountId == "work" }).isEmpty())
-    }
-
-    @Test fun followUpsCompareTheRecipientActuallyShown() {
+    @Test fun followUpsShowTheRecipientWhenAvailable() {
         val work = row("work", "Maya Patel").copy(followUp = FollowUp("sent", "revision", 0, "client@example.org"))
-        val personal = row("personal", "Another sender").copy(followUp = FollowUp("sent", "revision", 0, "client@example.org"))
         assertEquals("client@example.org", work.listSender)
-        assertEquals(setOf("client@example.org"), crossAccountSenders(listOf(work, personal)))
-        assertTrue(crossAccountSenders(listOf(work, row("personal", "Maya Patel"))).isEmpty())
         assertEquals("Maya Patel", work.copy(followUp = work.followUp!!.copy(recipient = " ")).listSender)
     }
 

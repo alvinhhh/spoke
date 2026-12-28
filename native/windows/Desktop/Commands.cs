@@ -324,7 +324,7 @@ internal sealed partial class Workspace
         var commands = new List<(string Name, string Keys, Func<Task> Run)>
         {
             ("New message", "C", () => Compose(ComposeMode.New)), ("New message from another address", "", () => Compose(ComposeMode.New, true)),
-            (ReplyLabel(rows, compact: false), readingNow ? "R or Enter" : "R", () => Compose(ComposeMode.Reply)),
+            (ReplyLabel(rows, compact: false), readingNow ? "Enter or R" : "R", () => Compose(ComposeMode.Reply)),
             ("Forward", "F", () => Compose(ComposeMode.Forward)),
             ("Reply from another address…", "", () => Compose(ComposeMode.Reply, true)),
             ("Forward from another address…", "", () => Compose(ComposeMode.Forward, true)),

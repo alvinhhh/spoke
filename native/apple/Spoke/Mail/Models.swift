@@ -74,6 +74,7 @@ struct MailAccount: Codable, Identifiable, Hashable, Sendable {
     let signature: String
     let sample: Bool
     var shortName: String { sample ? (id == "work" ? "Work" : "Personal") : email }
+    var sampleLabel: String { sample ? "\(shortName) · Sample" : shortName }
 }
 
 struct MailSenderOptions: Decodable, Sendable {
@@ -133,6 +134,9 @@ struct MailRow: Codable, Hashable, Identifiable, Sendable {
     var hasDraft: Bool? = nil
     var searchMatch: SearchMatch? = nil
     var followUp: FollowUp? = nil
+    var inInbox: Bool? = nil
+    // Older responses identify only the newest message's folder.
+    var isInInbox: Bool { inInbox ?? (folder == "inbox") }
     var replyLabel: String {
         if searchMatch?.earlier == true { return "Reply to latest" }
         return hasDraft == true ? "Reply or resume draft" : "Reply"
@@ -210,6 +214,7 @@ struct MailMessage: Codable, Equatable, Identifiable, Sendable {
     var remoteImages: Int? = nil
     var suspectedTrackers: Int? = nil
     var receiptRequested: Bool? = nil
+    var canReplyAll: Bool? = nil
     let folder: String
     var sender: String { senderName.isEmpty ? from : senderName }
     var date: Date { Date(timeIntervalSince1970: Double(at)) }
@@ -408,6 +413,7 @@ enum MailView: String, Codable, CaseIterable, Identifiable, Sendable {
     var title: String {
         switch self {
         case .all: return "All Mail"
+        case .archive: return "Done"
         case .needsReply: return "Needs Reply"
         case .reminders: return "Follow-ups"
         default: return rawValue.capitalized
@@ -421,7 +427,7 @@ enum MailView: String, Codable, CaseIterable, Identifiable, Sendable {
         case .sent: return "paperplane"
         case .reminders: return "bell"
         case .all: return "tray.full"
-        case .archive: return "archivebox"
+        case .archive: return "checkmark.circle"
         case .trash: return "trash"
         case .important: return "flag"
         case .needsReply: return "arrowshape.turn.up.left"
@@ -568,7 +574,7 @@ struct MailRequest: Encodable, Sendable {
     var restoreDelivery: DeliveryTracking.Selection?
     var undoDiscard: Bool? = nil
     var requireSingle: Bool?
-    /// Only for `queue`, after the user chose to send a draft that is gone on another device.
+    /// Only for `queue` or `queueAndDone`, after the user chose to send a missing draft.
     var acknowledgeMissing: Bool?
 }
 struct MailFailure: LocalizedError, Equatable, Sendable {
@@ -597,7 +603,10 @@ struct MailFailure: LocalizedError, Equatable, Sendable {
         case "uncertain": return "Delivery is uncertain. Check Sent before trying again."
         case "rateLimited": return "The provider asked Spoke to wait. Refresh will resume later."
         case "unavailable": return "That action is unavailable for this account."
-        case "registration": return "Provider sign-in isn’t configured in this build. You can try the sample inbox."
+        case "registration": return "This build isn’t configured for this provider. Install a build with sign-in enabled."
+        case "signInTimeout": return "Sign-in timed out. Try again."
+        case "googleClient": return "Google didn’t recognize this app. Check for an update to Spoke."
+        case "googleRequest": return "Google couldn’t complete sign-in. Try again or check for an update."
         case "cancelled": return "Canceled."
         default: return "Couldn’t complete the action. Try again."
         }

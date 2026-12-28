@@ -225,7 +225,7 @@ class OrganizationTest {
         review.toggleAll()
         page.confirm(); runCurrent()
         val first = vm.notice!!
-        assertEquals("100 threads done · #1", first.text)
+        assertEquals("100 threads moved to Done · #1", first.text)
         assertEquals(30 to emptySet<String>(), review.matches.size to review.selected)
         assertFalse(review.found!!.hasMore)
         review.toggleAll(); page.confirm(); runCurrent()
@@ -234,7 +234,7 @@ class OrganizationTest {
         assertSame(first, vm.notice)
         first.perform(); runCurrent()
         assertEquals(30, host.fake.messages.count { it.folder == "archive" && it.accountId == "personal" })
-        assertEquals("30 threads done · #2", vm.notice?.text)
+        assertEquals("30 threads moved to Done · #2", vm.notice?.text)
         vm.notice!!.perform(); runCurrent()
         assertEquals(0, host.fake.messages.count { it.folder == "archive" && it.accountId == "personal" })
     }
@@ -258,7 +258,7 @@ class OrganizationTest {
         val request = host.fake.operations("cleanupArchive").single()
         assertEquals(listOf("personal", "news@studio.example") to listOf("thread3", "thread1"),
             listOf(request.text("accountId"), request.text("sender")) to request.getValue("threadIds").jsonArray.map { it.jsonPrimitive.content })
-        assertEquals("2 threads done · #1" to "Undo", vm.notice!!.text to vm.notice!!.action)
+        assertEquals("2 threads moved to Done · #1" to "Undo", vm.notice!!.text to vm.notice!!.action)
         // The thread underneath is gone from the inbox like after any other archiving.
         assertNull(vm.opened)
         assertFalse(first in vm.keys())

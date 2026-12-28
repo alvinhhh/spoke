@@ -32,26 +32,14 @@ enum InboxPreview {
     }
 }
 
-/// The reader and inline reply keep the envelope clock before the sender.
-struct InboxColumns: Equatable {
-    let clock: ConversationLine.ClockColumn
-    let leading, trailing, readerSenderWidth: CGFloat
-    var time: CGFloat { leading + 12 }
-    var sender: CGFloat { time + clock.width + 26 }
-    var afterSender: CGFloat { 16 }
-    var subject: CGFloat { sender + readerSenderWidth + afterSender }
-
-    init(width: CGFloat, locale: Locale, unified: [MailAccount] = []) {
-        clock = .init(locale: locale)
-        let extra = max(0, floor((width - 1390) * 0.5))
-        leading = max(extra, min(78, max(10, floor((width - 860) * 0.23))))
-        trailing = max(extra, 10) + 14
-        let accountWidth: CGFloat
-        if unified.count < 2 { accountWidth = 0 }
-        else if unified.allSatisfy({ $0.sample }) { accountWidth = 65 }
-        else { accountWidth = max(85, min(120, floor(width * 0.11))) }
-        readerSenderWidth = min(134, max(112, floor(width * 0.15))) + accountWidth
-    }
+/// Identical margins keep the original in place when Reply opens.
+enum ConversationPage {
+    static let textWidth: CGFloat = 708
+    static let inset: CGFloat = 24
+    static let margin: CGFloat = 20
+    static let width = textWidth + 2 * inset
+    static let top: CGFloat = 24
+    static let subjectSize: CGFloat = 21
 }
 
 /// The list clock sits at the trailing edge. All offsets except the outer
@@ -89,16 +77,6 @@ struct InboxListColumns: Equatable {
     func fitsActions(in width: CGFloat) -> Bool {
         // Keep the sender and at least a short subject when space is tight.
         hoverActions(in: width).lowerBound - 8 >= subject + 72
-    }
-}
-
-private enum InboxColumnsKey: EnvironmentKey {
-    static let defaultValue: InboxColumns? = nil
-}
-extension EnvironmentValues {
-    var inboxColumns: InboxColumns? {
-        get { self[InboxColumnsKey.self] }
-        set { self[InboxColumnsKey.self] = newValue }
     }
 }
 
@@ -141,6 +119,12 @@ struct ConversationLine {
     var open: () -> Void
     var mark: () -> Void
     var run: (SwipeCommand) -> Void
+    var offersMoveToInbox = false
+    var filingEnabled = true
+
+    var filingCommand: SwipeCommand? {
+        content.row.isInInbox ? .archive : (offersMoveToInbox ? .moveToInbox : nil)
+    }
 
     final class RowButton: NSButton {
         let line = Line(frame: .zero)
@@ -198,7 +182,8 @@ struct ConversationLine {
                 setAccessibilityIdentifier("thread." + row.accountId + "." + row.threadId)
             }
             guard previous?.content.row.id != row.id || previous?.marked != next.marked ||
-                  previous?.content.row.unread != row.unread || previous?.content.row.starred != row.starred else { return }
+                  previous?.content.row.unread != row.unread || previous?.content.row.starred != row.starred ||
+                  previous?.filingCommand != next.filingCommand || previous?.filingEnabled != next.filingEnabled else { return }
             actionVersion &+= 1
             let version = actionVersion
             func action(_ name: String, _ perform: @escaping (ConversationLine) -> Void) -> NSAccessibilityCustomAction {
@@ -208,13 +193,16 @@ struct ConversationLine {
                     return true
                 }
             }
-            setAccessibilityCustomActions([
-                action(next.marked ? "Deselect" : "Select") { $0.mark() },
-                action("Archive") { $0.run(.archive) },
+            var actions = [action(next.marked ? "Deselect" : "Select") { $0.mark() }]
+            if let command = next.filingCommand, next.filingEnabled {
+                actions.append(action(command.title) { $0.run(command) })
+            }
+            actions += [
                 action(row.unread ? "Mark read" : "Mark unread") { $0.run(.read) },
                 action(row.starred ? "Remove star" : "Star") { $0.run(.star) },
                 action("Snooze") { $0.run(.snooze) }
-            ])
+            ]
+            setAccessibilityCustomActions(actions)
         }
     }
 

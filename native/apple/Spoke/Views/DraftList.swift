@@ -39,10 +39,11 @@ struct DraftList: View {
                 ContentUnavailableView("No drafts", systemImage: "doc")
             } else {
                 rows
-                    .confirmationDialog("Discard draft?", isPresented: Binding(
+                    .mailPrompt("Discard draft?", isPresented: Binding(
                         get: { confirmDelete != nil }, set: { if !$0 { deletion = nil } }
                     ), titleVisibility: .visible, presenting: confirmDelete) { draft in
-                        Button("Discard", role: .destructive) { discard(draft) }
+                        MailPromptAction("Cancel", role: .cancel) {}
+                        MailPromptAction("Discard", role: .destructive) { discard(draft) }
                     } message: { draft in
                         let account = model.accounts.first { $0.id == draft.accountId }
                         Text(verbatim: [account?.email, draft.to, draft.subject, draft.preview]
@@ -590,8 +591,9 @@ private struct DraftProblem: View {
                     Button("Keep both") { update("keepLocal") }
                     Button("Discard local copy…", role: .destructive) { confirming = true }
                 }
-                .confirmationDialog("Discard local changes?", isPresented: $confirming, titleVisibility: .visible) {
-                    Button("Discard local copy", role: .destructive) { update("discard") }
+                .mailPrompt("Discard local changes?", isPresented: $confirming, titleVisibility: .visible) {
+                    MailPromptAction("Cancel", role: .cancel) {}
+                    MailPromptAction("Discard local copy", role: .destructive) { update("discard") }
                 } message: { Text("The provider’s copy will remain unchanged.") }
             } else {
                 Text(issue.state == "missing" ? "Saved on this device. The draft may have been sent or deleted elsewhere. Check Sent before sending." :

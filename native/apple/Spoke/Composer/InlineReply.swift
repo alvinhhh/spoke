@@ -8,7 +8,6 @@ struct InlineReplyLayout {
     let expanded: Bool
     /// From the left edge of the composer to the reply text.
     let leading: CGFloat
-    let senderLeading: CGFloat
     /// Nil until the original has been read.
     let originalSubject: String?
 
@@ -52,6 +51,11 @@ extension EnvironmentValues {
 }
 
 extension ComposerColumn {
+    init(replyInset: CGFloat) {
+        leading = replyInset
+        trailing = replyInset
+    }
+
     /// The longest line of a reply, close to the messages above it.
     static let replyMeasure: CGFloat = 700
 

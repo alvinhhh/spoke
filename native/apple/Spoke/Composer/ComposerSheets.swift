@@ -19,6 +19,9 @@ struct TimeSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var customDate: Date
     @State private var problem: String?
+    #if os(macOS)
+    @FocusState private var focus: MailSheetFocus?
+    #endif
 
     init(
         title: String,
@@ -43,6 +46,68 @@ struct TimeSheet: View {
         _customDate = State(initialValue: Self.minute(current ?? fallback))
     }
 
+    #if os(macOS)
+    var body: some View {
+        MailActionSheet(title: title, close: { dismiss() }) {
+            MailChoiceList(
+                groups: [MailChoiceGroup(id: "times", choices: choices)],
+                focus: $focus, navigating: focus == .choices)
+            Rectangle().fill(MailColor.line)
+                .frame(height: 1)
+                .padding(.horizontal, MailChoiceMetrics.margin)
+                .padding(.top, 6)
+            HStack(spacing: MailChoiceMetrics.gap) {
+                MailSheetSymbol("calendar")
+                DatePicker("Another time", selection: $customDate, in: min(customDate, earliest)...)
+                    .labelsHidden()
+                    .onChange(of: customDate) { problem = nil }
+                Spacer(minLength: 8)
+                Button("Set time") { choose(Self.minute(customDate)) }
+                    .buttonStyle(.borderedProminent)
+                    .tint(ComposerStyle.accentFill)
+                    .keyboardShortcut(.defaultAction)
+            }
+            .padding(.horizontal, MailChoiceMetrics.margin)
+            .padding(.top, 10)
+            VStack(alignment: .leading, spacing: 4) {
+                if let problem {
+                    Text(problem).fontWeight(.medium).foregroundStyle(MailColor.ink)
+                }
+                Text(explanation).foregroundStyle(MailColor.secondary)
+            }
+            .font(.system(size: 11.5))
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.leading, MailChoiceMetrics.textColumn)
+            .padding(.trailing, MailChoiceMetrics.margin)
+            .padding(.top, 7)
+            .padding(.bottom, 14)
+        }
+        .tint(ComposerStyle.accent)
+        .onAppear { focus = .choices }
+    }
+
+    private var choices: [MailChoice] {
+        var rows = options.map { option in
+            MailChoice(
+                id: option.id, symbol: Self.symbol(for: option), title: Text(option.title),
+                detail: option.date.composerText
+            ) { choose(option.date) }
+        }
+        if current != nil {
+            rows.append(MailChoice(id: "remove", symbol: "minus.circle", title: Text(removeTitle)) { choose(nil) })
+        }
+        return rows
+    }
+
+    private static func symbol(for option: TimeOption) -> String {
+        switch option.title {
+        case "This evening": return "sunset"
+        case "Tomorrow morning", "Monday morning": return "sunrise"
+        default: return "clock"
+        }
+    }
+    #else
     var body: some View {
         ComposerSheetFrame(title: title, header: { EmptyView() }) {
             Text(explanation)
@@ -98,6 +163,7 @@ struct TimeSheet: View {
                 .keyboardShortcut(.defaultAction)
         }
     }
+    #endif
 
     nonisolated static func minute(_ date: Date, calendar: Calendar = .current) -> Date {
         calendar.dateInterval(of: .minute, for: date)?.start ?? date
@@ -131,57 +197,180 @@ struct SnippetSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @State private var picker = SnippetPickerState()
+    @State private var inserted = false
+    @State private var hiddenChoice: String?
     @FocusState private var isSearching: Bool
 
     var body: some View {
         let matches = picker.matches(in: snippets)
         let chosen = picker.chosen(in: matches)
         ScrollViewReader { scroll in
-            ComposerSheetFrame(title: "Insert snippet", header: {
-                if !snippets.isEmpty {
-                    SnippetSearch(query: $picker.query, focus: $isSearching)
-                        .onSubmit { if let row = picker.submission(from: snippets) { insert(row) } }
-                        .onKeyPress(.downArrow) { picker.move(1, among: snippets) ? .handled : .ignored }
-                        .onKeyPress(.upArrow) { picker.move(-1, among: snippets) ? .handled : .ignored }
-                        .padding(.horizontal)
-                        .padding(.top, 8)
+            sheet(matches, chosen: chosen, scroll: scroll)
+                .onChange(of: chosen?.id) {
+                    if let chosen { scroll.scrollTo(chosen.id) }
                 }
-            }) {
-                if snippets.isEmpty {
-                    Text("No snippets for this account.").foregroundStyle(MailColor.secondary)
-                } else if matches.isEmpty {
-                    Text("No matches").foregroundStyle(MailColor.secondary)
+                .onChange(of: picker.query) {
+                    if let chosen { scroll.scrollTo(chosen.id, anchor: .top) }
                 }
-                ForEach(matches) { snippet in
-                    Button { insert(snippet) } label: {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(verbatim: snippet.name).font(.headline)
-                            Text(verbatim: snippet.text).lineLimit(2).foregroundStyle(MailColor.secondary)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(8)
-                        .background(
-                            snippet.id == chosen?.id ? ComposerStyle.accent.opacity(0.12) : .clear,
-                            in: RoundedRectangle(cornerRadius: 6))
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .id(snippet.id)
-                    .accessibilityElement(children: .combine)
-                    .accessibilityAddTraits(snippet.id == chosen?.id ? .isSelected : [])
-                }
-            }
-            .onChange(of: chosen?.id) {
-                if let chosen { scroll.scrollTo(chosen.id) }
-            }
-            .onChange(of: picker.query) {
-                if let first = matches.first { scroll.scrollTo(first.id, anchor: .top) }
-            }
         }
         .onAppear { isSearching = true }
     }
 
+    #if os(macOS)
+    private static let rowHeight: CGFloat = 42
+
+    private func sheet(
+        _ matches: [ComposerSnippet], chosen: ComposerSnippet?, scroll: ScrollViewProxy
+    ) -> some View {
+        MailActionSheet(title: "Insert snippet", width: 420, close: { dismiss() }) {
+            if snippets.isEmpty {
+                message("No snippets for this account.")
+                    .padding(.bottom, 8)
+            } else {
+                search(scroll)
+                    .font(.system(size: 13))
+                    .foregroundStyle(MailColor.ink)
+                    .padding(.leading, 8)
+                    .padding(.trailing, 1)
+                    .frame(height: 28)
+                    .background(MailColor.field, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(isSearching ? MailColor.focus : Color.clear, lineWidth: 1)
+                            .allowsHitTesting(false)
+                    }
+                    .padding(.horizontal, MailChoiceMetrics.margin)
+                    .padding(.bottom, 8)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 0) {
+                        if matches.isEmpty { message("No matches") }
+                        ForEach(matches) { snippet in
+                            row(snippet, isChosen: snippet.id == chosen?.id)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                // Sized for the whole library, so the sheet keeps its height while a search narrows the
+                // list. Half a row shows that there is more below.
+                .frame(height: min(CGFloat(snippets.count), 7.5) * Self.rowHeight)
+                .padding(.bottom, 8)
+            }
+        }
+        .tint(ComposerStyle.accent)
+    }
+
+    private func message(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 13))
+            .foregroundStyle(MailColor.secondary)
+            .padding(.horizontal, MailChoiceMetrics.margin)
+            .frame(height: Self.rowHeight)
+    }
+
+    private func row(_ snippet: ComposerSnippet, isChosen: Bool) -> some View {
+        Button { insert(snippet) } label: {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(verbatim: snippet.name)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(MailColor.ink)
+                Text(verbatim: Self.preview(snippet.text))
+                    .font(.system(size: 12))
+                    .foregroundStyle(MailColor.secondary)
+            }
+            .lineLimit(1)
+            .padding(.horizontal, MailChoiceMetrics.padding)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: Self.rowHeight)
+        }
+        .buttonStyle(SnippetRowStyle(isChosen: isChosen))
+        .id(snippet.id)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(Text(verbatim: "\(snippet.name), \(snippet.text)"))
+        .accessibilityAddTraits(isChosen ? .isSelected : [])
+        .background { if isChosen { visibility(of: snippet) } }
+        .padding(.horizontal, MailChoiceMetrics.inset)
+    }
+
+    /// One line, so a greeting on its own line doesn't hide what follows it.
+    private static func preview(_ text: String) -> String {
+        text.prefix(300).split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+    #else
+    private func sheet(
+        _ matches: [ComposerSnippet], chosen: ComposerSnippet?, scroll: ScrollViewProxy
+    ) -> some View {
+        ComposerSheetFrame(title: "Insert snippet", header: {
+            if !snippets.isEmpty {
+                search(scroll)
+                    .padding(.horizontal)
+                    .padding(.top, 8)
+            }
+        }) {
+            if snippets.isEmpty {
+                Text("No snippets for this account.").foregroundStyle(MailColor.secondary)
+            } else if matches.isEmpty {
+                Text("No matches").foregroundStyle(MailColor.secondary)
+            }
+            ForEach(matches) { snippet in
+                Button { insert(snippet) } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: snippet.name).font(.headline)
+                        Text(verbatim: snippet.text).lineLimit(2).foregroundStyle(MailColor.secondary)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(8)
+                    .background(
+                        snippet.id == chosen?.id ? ComposerStyle.accent.opacity(0.12) : .clear,
+                        in: RoundedRectangle(cornerRadius: 6))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .id(snippet.id)
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(snippet.id == chosen?.id ? .isSelected : [])
+                .background { if snippet.id == chosen?.id { visibility(of: snippet) } }
+            }
+        }
+    }
+    #endif
+
+    private func search(_ scroll: ScrollViewProxy) -> some View {
+        SnippetSearch(query: $picker.query, focus: $isSearching, isPlain: true)
+            .onSubmit {
+                guard !composing, let row = picker.submission(from: snippets) else { return }
+                if hiddenChoice == row.id { scroll.scrollTo(row.id) }
+                else { insert(row) }
+            }
+            .onKeyPress(keys: [.downArrow, .upArrow], phases: [.down, .repeat]) { event in
+                guard !composing, event.modifiers.intersection([.command, .control, .option, .shift]).isEmpty
+                else { return .ignored }
+                return picker.move(event.key == .upArrow ? -1 : 1, among: snippets) ? .handled : .ignored
+            }
+    }
+
+    /// Return first brings a chosen row that was scrolled away back into view.
+    private func visibility(of snippet: ComposerSnippet) -> some View {
+        Color.clear.onGeometryChange(for: Bool.self) { row in
+            guard let viewport = row.bounds(of: .scrollView) else { return false }
+            return viewport.maxY <= 0 || viewport.minY >= row.size.height
+        } action: { hidden in
+            hiddenChoice = hidden ? snippet.id : nil
+        }
+    }
+
+    // Let the input method handle its candidates before navigating the list.
+    private var composing: Bool {
+        #if os(macOS)
+        (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true
+        #else
+        false
+        #endif
+    }
+
     private func insert(_ snippet: ComposerSnippet) {
+        guard !inserted else { return }
+        inserted = true
         dismiss()
         onInsert(snippet)
     }
@@ -190,10 +379,11 @@ struct SnippetSheet: View {
 struct SnippetPickerState {
     var query = "" {
         didSet {
-            if query != oldValue { selection = nil }
+            if let choice, matches(in: [choice]).isEmpty { self.choice = nil }
         }
     }
-    private(set) var selection: ComposerSnippet.ID?
+    // A default highlight follows ranking. Only arrow navigation pins a result.
+    private var choice: ComposerSnippet?
 
     func matches(in snippets: [ComposerSnippet]) -> [ComposerSnippet] {
         let search = query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -208,7 +398,7 @@ struct SnippetPickerState {
     }
 
     func chosen(in matches: [ComposerSnippet]) -> ComposerSnippet? {
-        matches.first { $0.id == selection } ?? matches.first
+        matches.first { $0.id == choice?.id } ?? matches.first
     }
 
     // Return and arrow events can arrive before the view redraws for a text edit.
@@ -219,7 +409,7 @@ struct SnippetPickerState {
     mutating func move(_ step: Int, among snippets: [ComposerSnippet]) -> Bool {
         let matches = matches(in: snippets)
         guard let chosen = chosen(in: matches), let index = matches.firstIndex(of: chosen) else { return false }
-        selection = matches[min(max(index + step, 0), matches.count - 1)].id
+        choice = matches[min(max(index + step, 0), matches.count - 1)]
         return true
     }
 }
@@ -227,11 +417,12 @@ struct SnippetPickerState {
 struct SnippetSearch: View {
     @Binding var query: String
     let focus: FocusState<Bool>.Binding
+    /// On the Mac, leaves the field's background and border to the sheet around it.
+    var isPlain = false
 
     var body: some View {
         HStack(spacing: 4) {
-            TextField("Find a snippet", text: $query)
-                .textFieldStyle(.roundedBorder)
+            field
                 .autocorrectionDisabled()
                 .focused(focus)
             if !query.isEmpty {
@@ -253,8 +444,70 @@ struct SnippetSearch: View {
             }
         }
     }
+
+    @ViewBuilder private var field: some View {
+        #if os(macOS)
+        if isPlain {
+            TextField(
+                "Find a snippet", text: $query,
+                prompt: Text("Find a snippet").foregroundStyle(MailColor.fieldHint)
+            )
+            .textFieldStyle(.plain)
+        } else {
+            TextField("Find a snippet", text: $query).textFieldStyle(.roundedBorder)
+        }
+        #else
+        TextField("Find a snippet", text: $query).textFieldStyle(.roundedBorder)
+        #endif
+    }
 }
 
+#if os(macOS)
+/// The search field keeps the keyboard, so its chosen row is filled like a selected conversation.
+/// Hover and press match the other mail sheets.
+private struct SnippetRowStyle: ButtonStyle {
+    let isChosen: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+        Face(label: configuration.label, pressed: configuration.isPressed, isChosen: isChosen)
+    }
+
+    private struct Face: View {
+        let label: ButtonStyleConfiguration.Label
+        let pressed: Bool
+        let isChosen: Bool
+        @Environment(\.accessibilityReduceMotion) private var reduceMotion
+        @Environment(\.colorSchemeContrast) private var contrast
+        @State private var hovered = false
+
+        private var fill: Color {
+            if pressed { return isChosen ? MailColor.inboxSelectedPressed : MailColor.inboxPressed }
+            if hovered { return isChosen ? MailColor.inboxSelectedHover : MailColor.inboxHover }
+            return isChosen ? MailColor.inboxSelection : .clear
+        }
+
+        var body: some View {
+            let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+            let outlined = contrast == .increased && (isChosen || hovered || pressed)
+            label
+                .contentShape(Rectangle())
+                .background {
+                    shape.fill(fill)
+                        .overlay {
+                            shape.strokeBorder(
+                                !outlined ? Color.clear : isChosen ? MailColor.focus : MailColor.ink.opacity(0.65),
+                                lineWidth: 1)
+                        }
+                        .padding(.vertical, 1)
+                        .animation(reduceMotion || pressed ? nil : .easeOut(duration: 0.10), value: hovered)
+                        .allowsHitTesting(false)
+                }
+                .onHover { hovered = $0 }
+                .onDisappear { hovered = false }
+        }
+    }
+}
+#else
 private struct ComposerSheetFrame<Header: View, Content: View>: View {
     let title: String
     @ViewBuilder let header: Header
@@ -278,10 +531,7 @@ private struct ComposerSheetFrame<Header: View, Content: View>: View {
             }
         }
         .tint(ComposerStyle.accent)
-        #if os(macOS)
-        .frame(width: 420, height: 380)
-        #else
         .presentationDetents([.medium, .large])
-        #endif
     }
 }
+#endif

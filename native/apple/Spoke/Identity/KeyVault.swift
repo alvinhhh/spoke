@@ -13,6 +13,16 @@ protocol Keychain: Sendable {
 /// Window activation and app launch can happen in either order in a hosted test.
 /// Neither callback may open a real store or reconcile credentials for synthetic mail.
 enum MailRun {
+    // A locally signed Mac can include the provider SDKs without a team profile.
+    // Keep its cache, secrets and reminders separate from the distributed app.
+    #if SPOKE_DEVELOPMENT || (os(macOS) && SPOKE_LOCAL_MAC)
+    static let developmentStore = true
+    #else
+    static let developmentStore = false
+    #endif
+
+    static var cacheFolder: String { developmentStore ? "Development" : "Mail" }
+
     static let testHost: Bool = {
         #if SPOKE_TEST_HOST
         return true
@@ -24,31 +34,27 @@ enum MailRun {
 
     static func sampleRequested(arguments: [String], identifier: String?) -> Bool {
         arguments.contains("--fresh-sample") || arguments.contains("--sample") || identifier == "org.spoke.mail.sample"
+            || identifier?.hasPrefix("org.spoke.mail.sample.") == true
     }
 
     enum StoreChoice: Sendable {
-        case ask, saved, sample, isolated
+        case ask, saved, isolated
 
-        mutating func choose(sample: Bool) -> Bool {
+        mutating func openSaved() -> Bool {
             guard self == .ask else { return false }
-            self = sample ? .sample : .saved
+            self = .saved
             return true
         }
     }
 
     private static let choice = OSAllocatedUnfairLock<StoreChoice>(initialState: {
-        #if SPOKE_SAMPLE
-        return .sample
-        #elseif SPOKE_TEST_HOST || SPOKE_BENCHMARK || SPOKE_CALLBACK_PROBE
+        #if SPOKE_TEST_HOST || SPOKE_BENCHMARK || SPOKE_CALLBACK_PROBE
         return .isolated
         #else
-        guard !testHost else { return .isolated }
-        #if SPOKE_DEVELOPMENT
-        if sampleRequested(arguments: ProcessInfo.processInfo.arguments, identifier: Bundle.main.bundleIdentifier) {
-            return .sample
-        }
-        #endif
-        #if SPOKE_DEVELOPMENT && os(macOS)
+        // An obsolete shortcut must never fall through to a real mailbox.
+        guard !testHost, !sampleRequested(arguments: ProcessInfo.processInfo.arguments,
+                                           identifier: Bundle.main.bundleIdentifier) else { return .isolated }
+        #if os(macOS) && (SPOKE_DEVELOPMENT || SPOKE_LOCAL_MAC)
         // A rebuilt ad hoc app may have a different Keychain identity.
         return .ask
         #else
@@ -58,11 +64,10 @@ enum MailRun {
     }())
 
     static var needsChoice: Bool { choice.withLock { $0 == .ask } }
-    static var sample: Bool { choice.withLock { $0 == .sample } }
     static var usesCredentials: Bool { choice.withLock { $0 == .saved } }
 
-    static func choose(sample: Bool) -> Bool {
-        choice.withLock { $0.choose(sample: sample) }
+    static func openSaved() -> Bool {
+        choice.withLock { $0.openSaved() }
     }
 }
 
@@ -74,7 +79,7 @@ private struct UnavailableKeychain: Keychain {
     func delete(_ query: [CFString: Any]) -> OSStatus { errSecInteractionNotAllowed }
 }
 
-#if !SPOKE_TEST_HOST && !SPOKE_SAMPLE && !SPOKE_BENCHMARK && !SPOKE_CALLBACK_PROBE
+#if !SPOKE_TEST_HOST && !SPOKE_BENCHMARK && !SPOKE_CALLBACK_PROBE
 private struct SystemKeychain: Keychain {
     func add(_ item: [CFString: Any]) -> OSStatus { SecItemAdd(item as CFDictionary, nil) }
     func copy(_ query: [CFString: Any], _ result: inout CFTypeRef?) -> OSStatus { SecItemCopyMatching(query as CFDictionary, &result) }
@@ -114,9 +119,9 @@ struct KeyVault: Sendable {
 
     // Select the store before making any queries. A failed read must never
     // trigger a retry in a different keychain.
-    private static var useDataProtection: Bool {
+    static var useDataProtection: Bool {
         guard MailRun.usesCredentials else { return false }
-        #if os(macOS) && (DEBUG || SPOKE_DEVELOPMENT)
+        #if os(macOS) && (DEBUG || SPOKE_DEVELOPMENT || SPOKE_LOCAL_MAC)
         guard let task = SecTaskCreateFromSelf(nil) else { return true }
         return SecTaskCopyValueForEntitlement(
             task, "com.apple.application-identifier" as CFString, nil
@@ -132,14 +137,10 @@ struct KeyVault: Sendable {
     private static let isOnlyInstallation = false
     #endif
 
-    #if SPOKE_DEVELOPMENT
-    private static let folder: String? = "development"
-    #else
-    private static let folder: String? = nil
-    #endif
+    private static let folder: String? = MailRun.developmentStore ? "development" : nil
 
     private static var systemKeychain: any Keychain {
-        #if !SPOKE_TEST_HOST && !SPOKE_SAMPLE && !SPOKE_BENCHMARK && !SPOKE_CALLBACK_PROBE
+        #if !SPOKE_TEST_HOST && !SPOKE_BENCHMARK && !SPOKE_CALLBACK_PROBE
         if MailRun.usesCredentials { return SystemKeychain() }
         #endif
         return UnavailableKeychain()

@@ -1,0 +1,577 @@
+#if os(macOS)
+import SwiftUI
+
+enum SettingsPage: String, CaseIterable, Identifiable {
+    case general, mail, ai, delivery, accounts
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .general: "General"
+        case .mail: "Mail"
+        case .ai: "AI"
+        case .delivery: "Delivery"
+        case .accounts: "Accounts"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .general: "gearshape"
+        case .mail: "envelope"
+        case .ai: "sparkles"
+        case .delivery: "paperplane"
+        case .accounts: "person.crop.circle"
+        }
+    }
+
+    /// These pages change one account, which stays named above the page while it scrolls.
+    var needsAccount: Bool { self == .mail || self == .ai || self == .delivery }
+
+    /// The arrow keys stop at either end of the column.
+    func moved(by step: Int) -> Self {
+        let pages = Self.allCases
+        guard let index = pages.firstIndex(of: self) else { return self }
+        return pages[min(max(index + step, 0), pages.count - 1)]
+    }
+
+    /// An address change that needs review takes priority over the requested page.
+    static func opening(_ accounts: [MailAccount], offers: [String: AddressChange], preferred: String?,
+                        showAccounts: Bool = false, now: Date = Date()) -> (page: Self, account: String?) {
+        if let changed = accounts.first(where: { offers[$0.id]?.matches($0, at: now) == true }) {
+            return (.accounts, changed.id)
+        }
+        return (showAccounts ? .accounts : .general, account(preferred, in: accounts)?.id)
+    }
+
+    /// A removed account gives way to the first one left.
+    static func account(_ id: String?, in accounts: [MailAccount]) -> MailAccount? {
+        accounts.first { $0.id == id } ?? accounts.first
+    }
+}
+
+struct DesktopSettings: View {
+    @Environment(Workspace.self) private var model
+    let activity: OpenActivitySession
+    /// Nil while Escape cancels a sign-in.
+    let escape: KeyboardShortcut?
+    /// Held by Settings because removing an account also removes its details.
+    @Binding var progress: String?
+    @State private var page = SettingsPage.general
+    @State private var accountId: String?
+
+    private var account: MailAccount? { SettingsPage.account(accountId, in: model.accounts) }
+    private var busy: Bool { progress != nil || model.working }
+
+    private var needsAttention: Bool {
+        model.accounts.contains {
+            AccountAttention.summary(for: $0, offer: model.addressChanges[$0.id], issue: model.syncIssues[$0.id],
+                                     status: model.mailFailures[$0.id]) != nil
+        }
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            SettingsColumn(page: $page, needsAttention: needsAttention)
+            ComposerRule(axis: .vertical)
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Text(page.title).font(.title3.bold()).accessibilityAddTraits(.isHeader)
+                    Spacer(minLength: 8)
+                    Button("Done") { model.sheet = nil }
+                        .buttonStyle(.borderless).foregroundStyle(MailColor.ink)
+                        .keyboardShortcut(escape).touchTarget()
+                }.padding(.horizontal, 24).frame(height: 54)
+                ComposerRule()
+                if page.needsAccount, let account {
+                    AccountScope(accounts: model.accounts, account: account) { accountId = $0 }
+                        .disabled(busy)
+                    ComposerRule()
+                }
+                ScrollView {
+                    content
+                        .frame(maxWidth: 480, alignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 24).padding(.vertical, 20)
+                }
+                .id(page)
+            }
+        }
+        .background(MailColor.paper)
+        .onAppear {
+            guard accountId == nil else { return }
+            (page, accountId) = SettingsPage.opening(model.accounts, offers: model.addressChanges,
+                                                     preferred: model.currentAccount?.id, showAccounts: model.sheet == .accounts)
+        }
+    }
+
+    @ViewBuilder private var content: some View {
+        switch page {
+        case .general: GeneralSettings(activity: activity, busy: busy)
+        case .mail: if let account { MailSettings(account: account, busy: busy).id(account.id) }
+        case .ai: if let account { AssistantPage(account: account, busy: busy).id(account.id) }
+        case .delivery: if let account { DeliverySettings(account: account, busy: busy).id(account.id) }
+        case .accounts: accounts
+        }
+    }
+
+    private var accounts: some View {
+        VStack(alignment: .leading, spacing: 24) {
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(model.accounts) { item in
+                    Button { accountId = item.id } label: {
+                        AccountSummary(account: item).padding(.vertical, 7)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .buttonStyle(SettingsChoiceStyle(selected: item.id == account?.id))
+                    .padding(.horizontal, -9)
+                    .help(Text(verbatim: item.email))
+                    .accessibilityAddTraits(item.id == account?.id ? [.isSelected] : [])
+                }
+                SettingsRow("Add account…", symbol: "plus") { model.sheet = .connect }
+            }.disabled(busy)
+            if let account {
+                ComposerRule()
+                AccountDetails(account: account, progress: $progress) { page = .mail }.id(account.id)
+            }
+        }
+    }
+}
+
+// MARK: - Navigation
+
+private struct SettingsColumn: View {
+    @Binding var page: SettingsPage
+    let needsAttention: Bool
+    @FocusState private var focused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("Settings").font(.headline).foregroundStyle(MailColor.secondary)
+                .accessibilityAddTraits(.isHeader)
+                .padding(.horizontal, 9).frame(height: 54)
+            ForEach(SettingsPage.allCases) { item in row(item) }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 10)
+        .frame(width: 172, alignment: .leading).frame(maxHeight: .infinity)
+        .background(MailColor.sidebar)
+        .focusable()
+        .focused($focused)
+        .focusEffectDisabled()
+        .defaultFocus($focused, true)
+        .onMoveCommand { direction in
+            switch direction {
+            case .up: page = page.moved(by: -1)
+            case .down: page = page.moved(by: 1)
+            default: break
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Settings pages")
+    }
+
+    private func row(_ item: SettingsPage) -> some View {
+        let selected = item == page
+        let flagged = item == .accounts && needsAttention
+        return Button {
+            page = item
+            focused = true
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: item.symbol).font(.system(size: 13))
+                    .foregroundStyle(selected ? MailColor.accent : MailColor.muted)
+                    .frame(width: 18).accessibilityHidden(true)
+                Text(item.title).fontWeight(selected ? .medium : .regular).foregroundStyle(MailColor.ink)
+                Spacer(minLength: 4)
+                if flagged {
+                    Image(systemName: "exclamationmark.triangle.fill").imageScale(.small)
+                        .foregroundStyle(MailColor.flag).accessibilityHidden(true)
+                }
+            }.frame(height: 31)
+        }
+        .buttonStyle(SettingsChoiceStyle(selected: selected, focused: focused))
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+        .accessibilityValue(flagged ? "Needs attention" : "")
+        .accessibilityIdentifier("settings." + item.rawValue)
+    }
+}
+
+/// One of several choices. The teal mark matches the inbox row that has the keyboard.
+private struct SettingsChoiceStyle: ButtonStyle {
+    let selected: Bool
+    var focused = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .padding(.horizontal, 9)
+            .contentShape(Rectangle())
+            .background(selected ? MailColor.selected : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay(alignment: .leading) {
+                if selected {
+                    Capsule().fill(MailColor.focus.opacity(focused ? 1 : 0.6)).frame(width: 3, height: 16)
+                }
+            }
+            .pointerHighlight(isPressed: configuration.isPressed)
+    }
+}
+
+/// Names the account that the page changes, and switches it when there are others.
+private struct AccountScope: View {
+    let accounts: [MailAccount]
+    let account: MailAccount
+    let choose: (String) -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text("Account").foregroundStyle(MailColor.secondary).accessibilityHidden(true)
+            if accounts.count > 1 {
+                Picker("Account", selection: Binding(get: { account.id }, set: { choose($0) })) {
+                    ForEach(accounts) { item in Text(verbatim: item.settingsName).tag(item.id) }
+                }
+                .labelsHidden().pickerStyle(.menu).frame(maxWidth: 340, alignment: .leading)
+                .help(Text(verbatim: account.email))
+                .accessibilityIdentifier("settings.account")
+            } else {
+                Text(verbatim: account.settingsName).mailAddressLayout().foregroundStyle(MailColor.ink)
+                    .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+                    .help(Text(verbatim: account.email))
+            }
+            Spacer(minLength: 0)
+        }.padding(.horizontal, 24).frame(minHeight: 44)
+    }
+}
+
+private extension MailAccount {
+    var settingsName: String { sample ? "\(shortName) · \(email)" : email }
+}
+
+// MARK: - Rows
+
+private struct SettingsGroup<Content: View>: View {
+    let title: String
+    let content: Content
+
+    init(_ title: String, @ViewBuilder content: () -> Content) {
+        self.title = title
+        self.content = content()
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(verbatim: title).mailAddressLayout().font(.headline).foregroundStyle(MailColor.ink)
+                .fixedSize(horizontal: false, vertical: true).accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: 2) { content }
+        }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct SettingsRow: View {
+    let title: String
+    let symbol: String
+    var role: ButtonRole?
+    let action: () -> Void
+
+    init(_ title: String, symbol: String, role: ButtonRole? = nil, action: @escaping () -> Void) {
+        self.title = title
+        self.symbol = symbol
+        self.role = role
+        self.action = action
+    }
+
+    var body: some View {
+        Button(role: role, action: action) { Label(title, systemImage: symbol) }
+            .buttonStyle(SettingsRowStyle())
+    }
+}
+
+/// A full-width row. Its highlight is wider than the text, which keeps the left edge of the page.
+private struct SettingsRowStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+
+    func makeBody(configuration: Configuration) -> some View {
+        let destructive = configuration.role == .destructive
+        configuration.label
+            .labelStyle(SettingsLabelStyle(tint: destructive ? .red : MailColor.muted))
+            .foregroundStyle(destructive ? Color.red : MailColor.ink)
+            .frame(maxWidth: .infinity, minHeight: 31, alignment: .leading)
+            .padding(.horizontal, 9)
+            .contentShape(Rectangle())
+            .pointerHighlight(isPressed: configuration.isPressed)
+            .opacity(isEnabled ? 1 : 0.48)
+            .padding(.horizontal, -9)
+    }
+}
+
+private struct SettingsLabelStyle: LabelStyle {
+    var tint = MailColor.muted
+
+    func makeBody(configuration: Configuration) -> some View {
+        HStack(spacing: 9) {
+            configuration.icon.foregroundStyle(tint).frame(width: 18).accessibilityHidden(true)
+            configuration.title.multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+private extension View {
+    /// The same account detail that the phone's rows give to VoiceOver and the pointer.
+    func names(_ account: MailAccount) -> some View {
+        accessibilityValue(Text(verbatim: account.email)).help(Text(verbatim: account.email))
+    }
+}
+
+// MARK: - Pages
+// Each page disables its own controls while Settings is busy, but never a sheet it has open.
+
+private struct GeneralSettings: View {
+    @Environment(Workspace.self) private var model
+    @AppStorage("compactList") private var compact = false
+    @AppStorage("readerBesideList") private var split = false
+    @AppStorage("showMailShortcuts") private var showShortcuts = false
+    let activity: OpenActivitySession
+    let busy: Bool
+    @State private var presentingNotices = false
+    @State private var presentingPairing = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 24) {
+            SettingsGroup("Inbox") {
+                VStack(alignment: .leading, spacing: 12) {
+                    Toggle(isOn: $compact) { Text("Compact rows").frame(maxWidth: .infinity, alignment: .leading) }
+                    Toggle(isOn: $split) { Text("Reading pane").frame(maxWidth: .infinity, alignment: .leading) }
+                    Toggle(isOn: $showShortcuts) { Text("Shortcut bar").frame(maxWidth: .infinity, alignment: .leading) }
+                }
+                .toggleStyle(.switch).controlSize(.small)
+                .frame(maxWidth: 360, alignment: .leading).padding(.vertical, 5)
+            }
+            // Delivery has the activity of a single account.
+            if model.accountId == nil,
+               activity.visible(in: model.openActivityScope(accountId: nil, revision: activity.revision)) {
+                SettingsGroup("All accounts") {
+                    OpenActivityEntry(session: activity, accountId: nil).buttonStyle(SettingsRowStyle())
+                }
+            }
+            if model.pairing != nil {
+                SettingsGroup("Devices") {
+                    SettingsRow(PairingSettings.menuTitle, symbol: "iphone") { presentingPairing = true }
+                }
+            }
+            SettingsGroup("Help") {
+                Link(destination: HelpPages.privacy) { Label("Privacy", systemImage: "hand.raised") }
+                    .buttonStyle(SettingsRowStyle())
+                Link(destination: HelpPages.support) { Label("Support", systemImage: "questionmark.circle") }
+                    .buttonStyle(SettingsRowStyle())
+                SettingsRow("Third-party notices", symbol: "doc.text") { presentingNotices = true }
+            }
+        }
+        .disabled(busy)
+        .sheet(isPresented: $presentingNotices) { Notices() }
+        .sheet(isPresented: $presentingPairing) {
+            if let pairing = model.pairing { PairingSettings(center: pairing, accounts: model.accounts) }
+        }
+    }
+}
+
+private struct MailSettings: View {
+    private enum Panel: String, Identifiable {
+        case signature, snippets, labels, achievements
+        var id: Self { self }
+    }
+
+    @Environment(Workspace.self) private var model
+    let account: MailAccount
+    let busy: Bool
+    @State private var panel: Panel?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 24) {
+            SettingsGroup("Writing") {
+                SettingsRow("Signature…", symbol: "signature") { panel = .signature }.names(account)
+                SettingsRow("Snippets…", symbol: "text.quote") { panel = .snippets }.names(account)
+            }
+            SettingsGroup("Inbox") {
+                SettingsRow("Auto-labels…", symbol: "tag") { panel = .labels }.names(account)
+                SettingsRow("Achievements…", symbol: "trophy") { panel = .achievements }.names(account)
+            }
+            if let alerts = model.alerts {
+                SettingsGroup("Notifications") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        ReminderAlertSetting(alerts: alerts, account: account)
+                    }.toggleStyle(.checkbox).padding(.vertical, 3)
+                }
+            }
+        }
+        .disabled(busy)
+        .sheet(item: $panel) { panel in
+            switch panel {
+            case .signature: SignatureSettings(account: account)
+            case .snippets: SnippetSettings(account: account)
+            case .labels: AutoLabels(account: account)
+            case .achievements: AchievementSettings(account: account)
+            }
+        }
+    }
+}
+
+private struct AssistantPage: View {
+    @Environment(Workspace.self) private var model
+    let account: MailAccount
+    let busy: Bool
+    @State private var presentingOptions = false
+    @State private var presentingStyle = false
+
+    private var templates: Bool { model.enabledAI.contains(account.id) }
+    private var device: Bool { model.deviceMailboxes.contains(account.id) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 24) {
+            SettingsGroup("On this device") {
+                state("Local templates", symbol: "internaldrive", on: templates)
+                state("Apple Intelligence", symbol: "cpu", on: device)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                SettingsRow(templates || device ? "AI settings…" : "Set up AI…", symbol: "slider.horizontal.3") {
+                    presentingOptions = true
+                }.names(account)
+                if templates {
+                    SettingsRow("Writing style and prepared replies…", symbol: "text.alignleft") {
+                        model.forgetPrepared(for: account.id)
+                        presentingStyle = true
+                    }.names(account)
+                }
+            }
+        }
+        .disabled(busy)
+        .sheet(isPresented: $presentingOptions) { AISettings(account: account) }
+        .sheet(isPresented: $presentingStyle, onDismiss: {
+            Task { await model.refreshPreparation(for: account.id) }
+        }) { StyleSettings(account: account) }
+    }
+
+    private func state(_ title: String, symbol: String, on: Bool) -> some View {
+        HStack(spacing: 8) {
+            Label(title, systemImage: symbol).labelStyle(SettingsLabelStyle()).foregroundStyle(MailColor.ink)
+            Spacer(minLength: 8)
+            Text(on ? "On" : "Off").foregroundStyle(MailColor.secondary)
+        }
+        .frame(minHeight: 28).accessibilityElement(children: .combine)
+    }
+}
+
+private struct DeliverySettings: View {
+    @Environment(Workspace.self) private var model
+    let account: MailAccount
+    let busy: Bool
+    @State private var activity = OpenActivitySession()
+    @State private var presenting = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            SettingsRow("Tracking and receipts…", symbol: "checkmark.message") { presenting = true }
+                .names(account).disabled(model.engine == nil)
+            OpenActivityEntry(session: activity, accountId: account.id).buttonStyle(SettingsRowStyle())
+        }
+        .disabled(busy)
+        .modifier(OpenActivityLookup(session: activity, accountId: account.id, opened: false))
+        .sheet(isPresented: $presenting) {
+            if let engine = model.engine { DeliveryOptionsSheet(engine: engine, account: account) }
+        }
+    }
+}
+
+private struct AccountDetails: View {
+    @Environment(Workspace.self) private var model
+    let account: MailAccount
+    @Binding var progress: String?
+    let openMail: () -> Void
+    @State private var reviewing: AddressChange?
+    @State private var removing: MailAccount?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 24) {
+            SettingsGroup(account.settingsName) {
+                attention
+                SettingsRow("Mail settings for " + account.shortName, symbol: "envelope", action: openMail).names(account)
+                if !account.sample {
+                    SettingsRow("Sign in again", symbol: "arrow.clockwise") {
+                        model.signIn(account.provider, existing: account)
+                    }.names(account)
+                    access
+                }
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                SettingsRow("Remove account…", symbol: "trash", role: .destructive) { removing = account }
+                    .names(account)
+                Text("Removing \(account.email) from this device also deletes local drafts, queued mail and scheduled mail.")
+                    .mailAddressLayout().font(.callout).foregroundStyle(MailColor.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .disabled(progress != nil || model.working)
+        .mailPrompt("Change the sending address?", isPresented: Binding(get: { reviewing != nil },
+                set: { if !$0 { reviewing = nil } }), presenting: reviewing) { offer in
+            MailPromptAction("Use new address") {
+                run("Changing address…") { try await model.confirmAddress(offer) }
+            }
+            MailPromptAction("Cancel", role: .cancel) {}.keyboardShortcut(.defaultAction)
+        } message: { offer in
+            Text("From \(offer.previousAddress)\nTo \(offer.newAddress)\n\nSaved drafts will use the new address. Queued messages will stay in Outbox for review. Sign in again to resume syncing.")
+        }
+        .mailPrompt("Remove from this device?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }),
+                            titleVisibility: .visible, presenting: removing) { selected in
+            MailPromptAction("Remove account and unsent mail", role: .destructive) {
+                run("Removing \(selected.email)…") { try await model.remove(selected, discard: true) }
+            }
+            MailPromptAction("Cancel", role: .cancel) {}
+        } message: { selected in
+            Text(ProviderAccess.removalMessage(for: selected))
+        }
+    }
+
+    @ViewBuilder private var attention: some View {
+        if let offer = model.addressChanges[account.id], offer.matches(account) {
+            AttentionText("This account’s address changed.")
+            SettingsRow("Review address change…", symbol: "at") { reviewing = offer }.names(account)
+        } else if let message = model.syncIssues[account.id] {
+            AttentionText(message)
+        }
+        if let failures = model.mailFailures[account.id] {
+            if let lost = failures.lostEdits, lost > 0 {
+                AttentionText(lost == 1 ? "One change couldn’t be verified. The message moved or disappeared." :
+                                "\(lost) changes couldn’t be verified. Messages moved or disappeared.")
+                SettingsRow("Dismiss notice", symbol: "xmark") { resolve(missing: true) }.names(account)
+            }
+            if failures.retryableChanges > 0 {
+                SettingsRow("Retry failed changes", symbol: "arrow.triangle.2.circlepath") { resolve(missing: false) }
+                    .names(account)
+            }
+        }
+    }
+
+    /// Microsoft has two access pages, so its row is a menu.
+    @ViewBuilder private var access: some View {
+        if ProviderAccess.destinations(for: account).count > 1 {
+            ReviewAccess(account: account)
+                .menuStyle(.button).buttonStyle(.plain).foregroundStyle(MailColor.ink)
+                .fixedSize().frame(minHeight: 31).padding(.leading, 27).names(account)
+        } else {
+            ReviewAccess(account: account).buttonStyle(SettingsRowStyle()).names(account)
+        }
+    }
+
+    private func resolve(missing: Bool) {
+        run("Updating changes…") { try await model.resolveChanges(account, dismissMissing: missing) }
+    }
+
+    private func run(_ label: String, _ work: @escaping @MainActor () async throws -> Void) {
+        guard progress == nil else { return }
+        progress = label
+        Task { @MainActor in
+            defer { progress = nil }
+            do { try await work() }
+            catch { model.show(error) }
+        }
+    }
+}
+#endif

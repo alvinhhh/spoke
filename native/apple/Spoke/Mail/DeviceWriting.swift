@@ -3,7 +3,7 @@ import Foundation
 /// The native model receives only the two strings returned by begin. It has no
 /// mailbox handle, tools, file access or facility for queueing an action.
 private struct DeviceCommand: Encodable, Sendable {
-    enum Action: String, Encodable, Sendable { case status, consent, begin, finish, check, cancel }
+    enum Action: String, Encodable, Sendable { case status, consent, begin, finish, preview, check, cancel }
     let op = "deviceModel"
     let action: Action
     let accountId: String
@@ -83,6 +83,7 @@ final class DeviceWriting {
         let sourceIds: [String]
         let warnings: [WritingWarning]
     }
+    private struct Preview: Decodable, Sendable { let warnings: [WritingWarning] }
     private let engine: any AccountEngine
     private let account: String
     private let model: DeviceModel
@@ -90,6 +91,10 @@ final class DeviceWriting {
     private var ticket: String?
     private var proposal: String?
     private var split: DraftSplit?
+    private var reviewedSplit: DraftSplit?
+    private var previewID: UUID?
+    private var currentDraft: (@MainActor () -> ComposeDraft?)?
+    private var reviewVersion: String?
     private var writer: Task<Void, Never>?
     private var review: (draftId: String, threadId: String?, revision: Int64, links: [SuggestionSource])?
 
@@ -107,6 +112,10 @@ final class DeviceWriting {
         ticket = nil
         proposal = nil
         split = nil
+        reviewedSplit = nil
+        previewID = nil
+        currentDraft = nil
+        reviewVersion = nil
         review = nil
     }
 
@@ -131,6 +140,8 @@ final class DeviceWriting {
         else { throw MailFailure(code: "conflict") }
         cancel()
         active = request.id
+        currentDraft = draft
+        reviewVersion = request.threadVersion
         let (stream, sink) = AsyncThrowingStream<SuggestionEvent, Error>.makeStream()
         let task = Task { [weak self] in
             guard let self else { sink.finish(throwing: CancellationError()); return }
@@ -171,13 +182,14 @@ final class DeviceWriting {
                 }
                 review = (latest.id, latest.threadId, latest.revision, links)
                 self.split = split
+                reviewedSplit = split
                 // The provisional stream can include quotes and a signature.
                 // Use exactly the engine's message and boundaries before enabling acceptance.
                 sink.yield(.reviewText(result.message))
                 sink.yield(.split(split))
                 for link in links { sink.yield(.source(link)) }
                 if input.omitted > 0 || input.withheld > 0 || input.shortened {
-                    sink.yield(.question("Some text was left out. Check the conversation for later corrections."))
+                    sink.yield(.notice("Some text was left out. Check the conversation for later corrections."))
                 }
                 for warning in result.warnings { sink.yield(.question(warning.description)) }
                 sink.finish()
@@ -195,18 +207,52 @@ final class DeviceWriting {
         return stream
     }
 
+    /// Checks the edited reply against the same full composer snapshot that acceptance uses.
+    /// The worker only reads the proposal and its sources; it never invokes the model.
+    func preview(_ id: UUID, input: SuggestionReviewInput, message: String) async throws -> [WritingWarning] {
+        try Task.checkCancellation()
+        guard active == id, let proposal, let split, let snapshot = currentDraft?(),
+              snapshot.accountId == account, let review,
+              snapshot.id == review.draftId, snapshot.threadId == review.threadId,
+              input.threadVersion == reviewVersion,
+              SuggestionReviewInput(draft: snapshot, threadVersion: reviewVersion) == input,
+              split.fits(snapshot.body) else { throw MailFailure(code: "conflict") }
+        let token = UUID()
+        previewID = token
+        reviewedSplit = nil
+        let command = DeviceCommand(action: .preview, accountId: account, draft: snapshot,
+                                    proposalId: proposal, message: message)
+        let result: Preview = try await engine.extensionCall(command, lane: .read)
+        try Task.checkCancellation()
+        guard active == id, self.proposal == proposal, previewID == token,
+              let latest = currentDraft?(), latest == snapshot,
+              latest.body.utf8.elementsEqual(snapshot.body.utf8) else { throw MailFailure(code: "conflict") }
+        previewID = nil
+        reviewedSplit = split.showing(message)
+        return result.warnings
+    }
+
     func check(_ id: UUID, snapshot: ComposeDraft, reviewed: String) async throws {
         // Refusing here doesn't use up the proposal.
+        try Task.checkCancellation()
         guard active == id, let proposal, snapshot.accountId == account,
-              let split, split.fits(snapshot.body), split.makes(reviewed) else { throw MailFailure(code: "conflict") }
+              let split, split.fits(snapshot.body), reviewedSplit?.makes(reviewed) == true,
+              let latest = currentDraft?(), latest == snapshot,
+              latest.body.utf8.elementsEqual(snapshot.body.utf8) else { throw MailFailure(code: "conflict") }
+        previewID = nil
         let command = DeviceCommand(action: .check, accountId: account, draft: snapshot,
                                     proposalId: proposal, message: reviewed)
         let checked: ComposeDraft = try await engine.extensionCall(command, lane: .write)
+        try Task.checkCancellation()
         var expected = snapshot
         expected.revision += 1
         expected.body = reviewed
-        guard active == id, self.proposal == proposal, checked == expected else { throw MailFailure(code: "conflict") }
+        guard active == id, self.proposal == proposal, checked == expected,
+              checked.body.utf8.elementsEqual(expected.body.utf8),
+              let current = currentDraft?(), current == snapshot,
+              current.body.utf8.elementsEqual(snapshot.body.utf8) else { throw MailFailure(code: "conflict") }
         self.proposal = nil
+        reviewedSplit = nil
     }
 }
 

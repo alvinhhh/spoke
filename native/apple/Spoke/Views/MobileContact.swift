@@ -64,6 +64,9 @@ struct MobileContact: View {
     @State private var result: ContactResult?
     @State private var retry = 0
     @State private var copied: ContactVisit?
+    @State private var activity = OpenActivitySession()
+    @State private var showingOpens = false
+    @State private var activityRefresh = 0
 
     var body: some View {
         let row = model.marked.isEmpty && !model.selecting ? model.selectedRow : nil
@@ -71,12 +74,24 @@ struct MobileContact: View {
         let current = result?.visit == visit ? result : nil
         let contact = current?.contact
         let failed = current?.failed == true
+        let scope = model.openActivityScope(accountId: model.accountId, revision: activity.revision)
+        let opens = showingOpens && activity.visible(in: scope)
         // Leave the full height for scrolling in landscape and at accessibility sizes.
         let pinCompose = width == .compact && height == .regular && !textSize.isAccessibilitySize
         VStack(spacing: 0) {
             HStack {
-                Text("Contact").font(.headline).accessibilityAddTraits(.isHeader)
+                Text(opens ? "Opens" : "Contact").font(.headline).accessibilityAddTraits(.isHeader)
                 Spacer(minLength: 8)
+                if activity.visible(in: scope) {
+                    Button { showingOpens.toggle() } label: {
+                        Image(systemName: opens ? "person.crop.circle" : "eye")
+                            .font(.body).foregroundStyle(MailColor.secondary).touchTarget()
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(opens ? "Show contact" : "Recent opens")
+                    .help(opens ? "Show contact" : "Recent opens")
+                    .accessibilityIdentifier("contact.opens")
+                }
                 Button(action: close) {
                     Image(systemName: "xmark").font(.callout.weight(.medium))
                         .foregroundStyle(MailColor.secondary).touchTarget()
@@ -88,7 +103,10 @@ struct MobileContact: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    if let row, let visit {
+                    if opens {
+                        OpenActivityPane(session: activity, scope: scope, refresh: { activityRefresh &+= 1 },
+                                         open: { model.requestOpenActivity($0, in: $1); close() })
+                    } else if let row, let visit {
                         if let contact {
                             identity(contact, visit: visit).disabled(failed)
                             if !pinCompose { compose(contact, visit: visit).disabled(failed) }
@@ -118,7 +136,7 @@ struct MobileContact: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .id(visit?.key)
-            if pinCompose, let visit, let contact {
+            if !opens, pinCompose, let visit, let contact {
                 compose(contact, visit: visit).disabled(failed)
                     .padding(.horizontal, 18).padding(.vertical, 8)
             }
@@ -127,7 +145,12 @@ struct MobileContact: View {
         .background(MailColor.paper)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Contact")
-        .modifier(ContactLookup(visit: visit, retry: retry, result: $result))
+        .modifier(ContactLookup(visit: opens ? nil : visit, retry: retry, result: $result))
+        .modifier(OpenActivityLookup(session: activity, accountId: model.accountId,
+                                     opened: showingOpens, refresh: activityRefresh))
+        .onChange(of: activity.visible(in: scope)) { _, visible in
+            if !visible { showingOpens = false }
+        }
     }
 
     private func identity(_ contact: MailContact, visit: ContactVisit) -> some View {

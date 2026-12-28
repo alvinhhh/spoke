@@ -41,7 +41,7 @@ final class CommandPaletteTests: XCTestCase {
 
     func testMailboxSearchIncludesCommonDestinations() {
         let (model, _) = inbox()
-        for (query, command) in [("inbox", MailCommand.inbox), ("sent", .sent), ("snoozed", .snoozed),
+        for (query, command) in [("inbox", MailCommand.inbox), ("done", .done), ("archive", .done), ("sent", .sent), ("snoozed", .snoozed),
                                  ("starred", .starred), ("reminders", .reminders), ("follow ups", .reminders)] {
             XCTAssertTrue(command.matches(("go to " + query).split(separator: " "), in: model))
         }

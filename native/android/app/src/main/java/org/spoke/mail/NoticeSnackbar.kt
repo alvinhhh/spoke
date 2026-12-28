@@ -1,5 +1,6 @@
 package org.spoke.mail
 
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Snackbar
@@ -13,8 +14,10 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
 
 /** Submission numbers identify receipts without exposing connected-mail content. */
 internal class ArchiveNotices(private val isShowing: (Notice) -> Boolean) {
@@ -27,7 +30,7 @@ internal class ArchiveNotices(private val isShowing: (Notice) -> Boolean) {
 
     fun complete(number: Long, count: Int, name: String? = null, eligible: () -> Boolean = { false }, undo: () -> Unit) {
         if (count <= 0) return
-        val text = (if (count == 1) "Done" else "$count threads done") + " · #$number"
+        val text = (if (count == 1) "Moved to Done" else "$count threads moved to Done") + " · #$number"
         fun restore(shown: Notice) { if (isShowing(shown) && dismiss(shown)) undo() }
         lateinit var plain: Notice
         plain = Notice(text, "Undo") { restore(plain) }
@@ -66,12 +69,17 @@ internal class NoticeVisuals(val notice: Notice, override val duration: Snackbar
         val notice = (data.visuals as? NoticeVisuals)?.notice
         val action = notice?.action
         if (notice == null || action == null) Snackbar(data)
-        else Snackbar(actionOnNewLine = true, action = {
-            TextButton(onClick = data::performAction,
-                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.inversePrimary),
-                modifier = Modifier.semantics { contentDescription = "$action: ${notice.text}" }) {
-                Text(action)
+        else Snackbar(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            shape = MaterialTheme.shapes.medium,
+            actionOnNewLine = LocalDensity.current.fontScale >= 1.5f,
+            action = {
+                TextButton(onClick = data::performAction,
+                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.inversePrimary),
+                    modifier = Modifier.semantics { contentDescription = "$action: ${notice.text}" }) {
+                    Text(action)
+                }
             }
-        }) { Text(notice.text) }
+        ) { Text(notice.text) }
     }
 }

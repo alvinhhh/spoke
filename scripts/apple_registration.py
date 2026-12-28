@@ -22,16 +22,15 @@ def check(platform, configuration, env, app=None):
     reverse = env.get("SPOKE_GOOGLE_REVERSE_ID", "")
     team = env.get("DEVELOPMENT_TEAM", "")
     require(distribution in ("0", "1"), "SPOKE_DISTRIBUTION must be 0 or 1.")
-    for flag in ("SPOKE_SAMPLE", "SPOKE_BENCHMARK"):
-        require(env.get(flag, "0") in ("0", "1"), f"{flag} must be 0 or 1.")
+    require(env.get("SPOKE_SAMPLE", "0") == "0", "The sample app has been removed.")
+    require(env.get("SPOKE_BENCHMARK", "0") in ("0", "1"), "SPOKE_BENCHMARK must be 0 or 1.")
     probe = env.get("SPOKE_CALLBACK_PROBE", "0")
     require(probe in ("0", "1"), "SPOKE_CALLBACK_PROBE must be 0 or 1.")
     if probe == "1":
         require(ios and not registered and distribution == "0"
-                and env.get("SPOKE_BENCHMARK", "0") == "0" and env.get("SPOKE_SAMPLE", "0") == "0",
+                and env.get("SPOKE_BENCHMARK", "0") == "0",
                 "The callback check needs a separate development build for iOS.")
     if distribution == "1":
-        require(env.get("SPOKE_SAMPLE", "0") == "0", "A sample-only build cannot be distributed.")
         require(registered, "Use SPOKE_APPLE_SPEC=registered.yml for distribution.")
         require(configuration == "Release" and platform in ("macos", "ios"),
                 "Distribution requires a Release build for macOS or iOS hardware.")
@@ -40,16 +39,6 @@ def check(platform, configuration, env, app=None):
                 "Distribution requires a release engine without benchmarks.")
         require(google and microsoft, "Both public OAuth client IDs are required for distribution.")
         require(team, "Provide the signing team's public DEVELOPMENT_TEAM identifier.")
-    if env.get("SPOKE_SAMPLE", "0") == "1":
-        require(platform == "macos" and env.get("SPOKE_APPLE_SPEC", "project.yml") == "project.yml"
-                and env.get("SPOKE_BENCHMARK", "0") == "0",
-                "The standalone sample requires the macOS development project without benchmarks.")
-        if app is not None:
-            bundle = Path(app) / "Contents"
-            info = plistlib.loads((bundle / "Info.plist").read_bytes())
-            require(info.get("CFBundleIdentifier") == "org.spoke.mail.sample"
-                    and info.get("CFBundleExecutable") == "Spoke" and (bundle / "MacOS/Spoke").is_file(),
-                    "Expected the standalone Spoke sample.")
     if not registered:
         require(not (google or microsoft or reverse), "OAuth settings require SPOKE_APPLE_SPEC=registered.yml.")
         return
@@ -80,6 +69,15 @@ def check(platform, configuration, env, app=None):
     if ios and google:
         require(schemes.count(reverse) == 1, "Missing or repeated iOS Google callback scheme.")
     require((bundle / "Frameworks/MSAL.framework/MSAL").is_file(), "The MSAL framework is missing.")
+    if not ios:
+        helper = bundle / "MacOS/spoke-signin"
+        notices = bundle / "Resources/LocalSignInNotices.txt"
+        if microsoft and distribution == "0":
+            require(helper.is_file() and os.access(helper, os.X_OK) and helper.stat().st_size,
+                    "Missing local Microsoft sign-in helper.")
+            require(notices.is_file() and notices.stat().st_size, "Missing local Microsoft sign-in notices.")
+        else:
+            require(not helper.exists() and not notices.exists(), "Unexpected local Microsoft sign-in files.")
     if distribution == "1":
         require(not info.get("SpokeBenchmarkBuild") and not info.get("SpokeBenchmarkFixture"),
                 "Benchmark configuration in distribution app.")

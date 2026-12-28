@@ -19,6 +19,7 @@ enum MailColor {
     static let searchHighlight = adaptive(0xF7E6AF, 0x684E1D)
     static let selected = wash
     #if os(macOS)
+    static let danger = adaptive(0xA5222B, 0xFFA29D)
     static let inboxHover = adaptive(0xF3F5F7, 0x22282E)
     static let inboxPressed = adaptive(0xE7ECF0, 0x303840)
     static let inboxSelectedHover = adaptive(0xDAEBE8, 0x284946)

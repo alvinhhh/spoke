@@ -126,6 +126,26 @@ struct ComposerStatus: Equatable, Sendable {
     }
 }
 
+enum ComposerSendIntent: Equatable, Sendable {
+    case send, sendAndDone
+
+    var operation: String { self == .sendAndDone ? "queueAndDone" : "queue" }
+
+    func isAvailable(for draft: ComposeDraft, isForward: Bool) -> Bool {
+        self == .send || (!isForward && draft.threadId?.isEmpty == false && draft.sendAt == nil)
+    }
+}
+
+/// A confirmation applies to one draft and one explicit send action.
+struct ComposerSendConfirmation {
+    let draft: ComposeDraft
+    let intent: ComposerSendIntent
+
+    func approves(_ snapshot: ComposeDraft, intent: ComposerSendIntent) -> Bool {
+        self.intent == intent && draft.matchesWrite(snapshot)
+    }
+}
+
 /// Callbacks to the host. All run on the main actor.
 struct ComposerActions {
     /// Called synchronously with the full draft after every user edit, including the last
@@ -135,6 +155,7 @@ struct ComposerActions {
     /// Puts the draft in the outbox. Return once it is stored durably, and set
     /// `ComposerStatus.outbox` before returning. Throw if it could not be queued.
     var queueSend: @MainActor (ComposeDraft) async throws -> Void
+    var queueSendAndDone: (@MainActor (ComposeDraft) async throws -> Void)?
     /// Takes the message back out of the outbox. Throw if it was already handed over.
     var cancelSend: @MainActor () async throws -> Void
     /// Leaves the composer. The draft is kept.
@@ -150,10 +171,12 @@ struct ComposerActions {
         cancelSend: @escaping @MainActor () async throws -> Void,
         close: @escaping @MainActor () -> Void,
         discard: @escaping @MainActor (ComposeDraft) -> Void,
-        openSource: @escaping @MainActor (SuggestionSource) -> Void = { _ in }
+        openSource: @escaping @MainActor (SuggestionSource) -> Void = { _ in },
+        queueSendAndDone: (@MainActor (ComposeDraft) async throws -> Void)? = nil
     ) {
         self.autosave = autosave
         self.queueSend = queueSend
+        self.queueSendAndDone = queueSendAndDone
         self.cancelSend = cancelSend
         self.close = close
         self.discard = discard
@@ -287,6 +310,8 @@ enum SuggestionEvent: Equatable, Sendable {
     /// The same text with the engine's division of the draft, which decides where it goes.
     case split(DraftSplit)
     case source(SuggestionSource)
+    /// A limitation of the source context that remains relevant after editing the reply.
+    case notice(String)
     /// Something the suggestion could not know, for the user to answer.
     case question(String)
 }

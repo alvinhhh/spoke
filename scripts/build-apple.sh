@@ -17,6 +17,16 @@ for selector in "${@:3}"; do
   fi
 done
 python3 ../../scripts/apple_registration.py "$platform" "$config"
+project_spec="$spec"
+if [[ "$platform" = macos && "$spec" = registered.yml && "${SPOKE_DISTRIBUTION:-0}" = 0 && -n "${SPOKE_MICROSOFT_CLIENT_ID:-}" ]]; then
+  if ! command -v dotnet >/dev/null; then
+    echo "Install the .NET 11 SDK for Microsoft sign-in on a locally signed Mac." >&2
+    exit 2
+  fi
+  dotnet publish LocalSignIn/SpokeSignIn.csproj -c Release -p:RestoreLockedMode=true
+  python3 LocalSignIn/notices.py
+  project_spec=registered-local.yml
+fi
 if [ "$platform" = test-simulator ]; then
   if [ "$config" != Debug ] || [ "$spec" != project.yml ] || [ "${SPOKE_BENCHMARK:-0}" != 0 ]; then
     echo "iPhone tests use the Debug development project without benchmarks." >&2
@@ -42,14 +52,14 @@ if [[ -n "$test_target" && "$config" = Debug && "$spec" = project.yml ]]; then
     project_checksums > "$cache.sha256"
   fi
 else
-  xcodegen generate --spec "$spec"
+  xcodegen generate --spec "$project_spec"
 fi
 derived="../../target/apple-$config"
+if [ "$platform" = test ]; then
+  derived="../../target/apple-mac-tests-$config"
+fi
 if [ "$platform" = test-simulator ]; then
   derived="../../target/apple-mobile-tests-$config"
-fi
-if [ "${SPOKE_SAMPLE:-0}" = 1 ]; then
-  derived="../../target/apple-sample-$config"
 fi
 if [ "${SPOKE_BENCHMARK:-0}" = 1 ]; then
   derived="../../target/apple-benchmark-$config"
@@ -76,20 +86,18 @@ if [ "${SPOKE_CALLBACK_PROBE:-0}" = 1 ]; then
   args+=("SWIFT_ACTIVE_COMPILATION_CONDITIONS=\$(inherited) SPOKE_CALLBACK_PROBE"
          PRODUCT_BUNDLE_IDENTIFIER=org.spoke.mail.probe INFOPLIST_FILE=CallbackInfo.plist "SPOKE_RUST_ROOT=\$(SRCROOT)/../../target/probe-rust")
 fi
-if [ "${SPOKE_SAMPLE:-0}" = 1 ]; then
-  if [ "$platform" != macos ] || [ "$spec" != project.yml ] || [ "${SPOKE_BENCHMARK:-0}" != 0 ]; then
-    echo "The standalone sample uses the macOS development project without benchmarks." >&2
-    exit 2
-  fi
-  args+=("SWIFT_ACTIVE_COMPILATION_CONDITIONS=\$(inherited) SPOKE_DEVELOPMENT SPOKE_SAMPLE" PRODUCT_BUNDLE_IDENTIFIER=org.spoke.mail.sample)
+if [ "$platform" = test-simulator ]; then
+  args+=("SWIFT_ACTIVE_COMPILATION_CONDITIONS=\$(inherited) SPOKE_TEST_HOST")
 fi
 if [ -n "$test_target" ]; then
-  args+=("SWIFT_ACTIVE_COMPILATION_CONDITIONS=\$(inherited) SPOKE_TEST_HOST")
   for selector in "${@:3}"; do
     args+=("-only-testing:$test_target/$selector")
   done
 fi
 if [ "$spec" = registered.yml ]; then
+  if [[ "$platform" = macos && "${SPOKE_DISTRIBUTION:-0}" = 0 ]]; then
+    args+=("SWIFT_ACTIVE_COMPILATION_CONDITIONS=\$(inherited) SPOKE_LOCAL_MAC")
+  fi
   resolved=Spoke.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
   mkdir -p "$resolved"
   cp Package.resolved "$resolved/"
@@ -110,9 +118,7 @@ case "$platform" in
   *) echo "Expected macos, simulator, ios, test or test-simulator" >&2; exit 2 ;;
 esac
 
-if [ "${SPOKE_SAMPLE:-0}" = 1 ]; then
-  python3 ../../scripts/apple_registration.py "$platform" "$config" "$derived/Build/Products/$config/Spoke.app"
-elif [ "$spec" = registered.yml ] && [ "$platform" != test ]; then
+if [ "$spec" = registered.yml ] && [ "$platform" != test ]; then
   case "$platform" in
     macos) suffix= ;;
     simulator) suffix=-iphonesimulator ;;

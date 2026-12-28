@@ -161,10 +161,11 @@ final class EditorRecoveryRaceTests: XCTestCase {
     }
 
     /// Queues with a stubbed engine and returns the request it got, or nil if none was made.
-    private func refuse(_ editor: EditorSession, code: String, acknowledging: Bool, expecting: String) async throws -> MailRequest? {
+    private func refuse(_ editor: EditorSession, intent: ComposerSendIntent = .send,
+                        code: String, acknowledging: Bool, expecting: String) async throws -> MailRequest? {
         var sent: MailRequest?
         do {
-            try await editor.queue(editor.draft, acknowledgeMissing: acknowledging) { request in
+            try await editor.queue(editor.draft, intent: intent, acknowledgeMissing: acknowledging) { request in
                 sent = request
                 throw MailFailure(code: code)
             }
@@ -178,6 +179,94 @@ final class EditorRecoveryRaceTests: XCTestCase {
         XCTAssertNil(editor.deliveryNotice)
         XCTAssertNil(editor.failure)
         return sent
+    }
+
+    func testSendAndDoneUsesExactQueueRequestAndNormalSendAfterUndo() async throws {
+        let (editor, _) = try await reply()
+        editor.draft.body = "Ready"
+        editor.draft.revision += 1
+        let snapshot = editor.draft
+        var operations = [String]()
+
+        for intent in [ComposerSendIntent.sendAndDone, .send] {
+            try await editor.queue(snapshot, intent: intent) { request in
+                operations.append(request.op)
+                let expected = MailRequest(op: intent.operation, draft: snapshot, sender: editor.sender,
+                                           expectedRevision: snapshot.revision)
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = .sortedKeys
+                XCTAssertEqual(try encoder.encode(request), try encoder.encode(expected))
+                return try await editor.engine.call(request, lane: .write)
+            }
+            guard case .queued = editor.status.outbox else { return XCTFail("Expected the ordinary undo window") }
+            XCTAssertTrue(editor.status.outbox.canCancel(at: .now))
+            do {
+                try await editor.queue(snapshot, intent: .sendAndDone) { _ in
+                    XCTFail("Must not queue a duplicate")
+                    throw MailFailure(code: "storage")
+                }
+                XCTFail("An outbox draft must be locked")
+            } catch let error as MailFailure {
+                XCTAssertEqual(error.code, "conflict")
+            }
+            try await editor.cancel()
+            XCTAssertEqual(editor.status.outbox, .editing)
+            XCTAssertTrue(editor.draft.matchesWrite(snapshot))
+            let rows: [MailQueue] = try await editor.engine.call(.init(op: "outbox"))
+            XCTAssertFalse(rows.contains { $0.draftId == snapshot.id })
+        }
+        XCTAssertEqual(operations, ["queueAndDone", "queue"])
+    }
+
+    func testSendAndDoneMissingDraftApprovalKeepsIntentAndIsConsumed() async throws {
+        let (editor, _) = try await reply()
+        editor.draft.body = "Ready"
+        editor.draft.revision += 1
+        let first = try await refuse(editor, intent: .sendAndDone, code: "draftMissing", acknowledging: false, expecting: "draftMissing")
+        XCTAssertEqual(first?.op, "queueAndDone")
+        XCTAssertNil(first?.acknowledgeMissing)
+        let approved = try await refuse(editor, intent: .sendAndDone, code: "storage", acknowledging: true, expecting: "storage")
+        XCTAssertEqual(approved?.op, "queueAndDone")
+        XCTAssertEqual(approved?.acknowledgeMissing, true)
+        XCTAssertTrue(try XCTUnwrap(approved?.draft).matchesWrite(editor.draft))
+        let reused = try await refuse(editor, intent: .sendAndDone, code: "storage", acknowledging: true, expecting: "conflict")
+        XCTAssertNil(reused)
+    }
+
+    func testMissingDraftApprovalCannotChangeBetweenSendAndSendAndDone() async throws {
+        let (editor, _) = try await reply()
+        editor.draft.body = "Ready"
+        editor.draft.revision += 1
+        for intent in [ComposerSendIntent.sendAndDone, .send] {
+            _ = try await refuse(editor, intent: intent, code: "draftMissing", acknowledging: false, expecting: "draftMissing")
+            let other: ComposerSendIntent = intent == .send ? .sendAndDone : .send
+            let changed = try await refuse(editor, intent: other, code: "storage", acknowledging: true, expecting: "conflict")
+            XCTAssertNil(changed)
+        }
+        // Choosing ordinary Send after canceling a Send & Done prompt needs no old approval.
+        let ordinary = try await refuse(editor, code: "storage", acknowledging: false, expecting: "storage")
+        XCTAssertEqual(ordinary?.op, "queue")
+        XCTAssertNil(ordinary?.acknowledgeMissing)
+    }
+
+    func testSendAndDoneRejectsNewForwardAndScheduledDraftsBeforeQueue() async throws {
+        let (base, _) = try await reply()
+        for (thread, forward, scheduled) in [(nil as String?, false, false), (nil, true, false), (base.replyThread, false, true)] {
+            var draft = base.draft
+            draft.body = "Ready"
+            draft.threadId = thread
+            draft.sendAt = scheduled ? Date.now.addingTimeInterval(3600).unixSeconds : nil
+            let editor = EditorSession(engine: base.engine, draft: draft, account: base.account,
+                                       sender: base.sender, existing: false, isForward: forward)
+            let request = try await refuse(editor, intent: .sendAndDone, code: "storage", acknowledging: false, expecting: "conflict")
+            XCTAssertNil(request)
+        }
+        base.draft.body = "Ready"
+        base.draft.sendAt = Date.now.addingTimeInterval(3600).unixSeconds
+        base.draft.revision += 1
+        let scheduled = try await refuse(base, code: "storage", acknowledging: false, expecting: "storage")
+        XCTAssertEqual(scheduled?.op, "queue")
+        XCTAssertEqual(scheduled?.draft?.sendAt, base.draft.sendAt)
     }
 
     func testMissingDraftIsSentOnlyAfterApprovalOfTheExactRevision() async throws {
@@ -417,12 +506,109 @@ final class EditorRecoveryRaceTests: XCTestCase {
         let (editor, _) = try await reply()
         let mail = Workspace()
         mail.engine = editor.engine
-        mail.accounts = [editor.account]
+        mail.accounts = try await editor.engine.call(.init(op: "accounts"))
         mail.editor = editor
         editor.draft.body = "First saved version"
         editor.draft.revision += 1
         try await editor.flush()
         return (mail, editor)
+    }
+
+    private func waitForEditor(_ mail: Workspace) async throws -> EditorSession {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while mail.editor == nil {
+            guard ContinuousClock.now < deadline else {
+                XCTFail(mail.notice?.message ?? "The canceled send did not reopen")
+                throw MailFailure(code: "timeout")
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        return try XCTUnwrap(mail.editor)
+    }
+
+    func testSendClosesImmediatelyAndUndoReopensTheExactSavedReply() async throws {
+        for intent in [ComposerSendIntent.send, .sendAndDone] {
+            let (mail, editor) = try await editableReply()
+            editor.draft.attachments = [ComposeAttachment(name: "details.txt", mime: "text/plain", data: "aGk=")]
+            editor.draft.revision += 1
+            let snapshot = editor.draft
+            try await editor.queue(snapshot, intent: intent)
+            mail.didQueue(editor, intent: intent)
+            XCTAssertNil(mail.editor)
+            XCTAssertTrue(mail.canUndo)
+            let receipt = try XCTUnwrap(mail.notice?.receipt)
+            XCTAssertFalse(mail.notice?.message.contains(snapshot.subject) ?? false)
+            mail.undoLast(receipt)
+            mail.undoLast(receipt) { _ in XCTFail("Duplicate cancellation"); throw MailFailure(code: "conflict") }
+            XCTAssertFalse(mail.canUndo)
+            let reopened = try await waitForEditor(mail)
+            XCTAssertTrue(reopened.draft.matchesWrite(snapshot))
+            XCTAssertEqual(reopened.sender, editor.sender)
+            XCTAssertEqual(reopened.replyThread, editor.replyThread)
+            XCTAssertFalse(reopened.inOutbox)
+            XCTAssertNil(mail.notice)
+            let queued: [MailQueue] = try await editor.engine.call(.init(op: "outbox"))
+            XCTAssertTrue(queued.isEmpty)
+        }
+    }
+
+    func testSendUndoExpiresAndCannotTargetAnotherAccount() async throws {
+        for expired in [true, false] {
+            let (mail, editor) = try await editableReply()
+            try await editor.queue(editor.draft)
+            let item = try XCTUnwrap(editor.queuedItem)
+            mail.didQueue(editor, now: expired ? item.date : .now)
+            let receipt = mail.notice?.receipt
+            XCTAssertEqual(receipt == nil, expired)
+            if !expired { mail.accountId = "personal" }
+            XCTAssertFalse(mail.canUndo)
+            mail.undoLast(receipt) { _ in XCTFail("Expired or out-of-scope ticket"); throw MailFailure(code: "wrongAccount") }
+            let _: ComposeDraft = try await editor.engine.call(item.cancellation, lane: .write)
+            XCTAssertNil(mail.editor)
+        }
+    }
+
+    func testLateCancellationDoesNotStealTheNextComposer() async throws {
+        let (mail, editor) = try await editableReply()
+        try await editor.queue(editor.draft)
+        mail.didQueue(editor)
+        let ticket = try XCTUnwrap(editor.queuedItem)
+        let next = try await reply().0
+        let completed = expectation(description: "Cancel returned to Drafts")
+        mail.undoLast(mail.notice?.receipt) { request in
+            XCTAssertEqual(request.ticket, ticket.ticket)
+            XCTAssertEqual(request.accountId, editor.account.id)
+            XCTAssertEqual(request.expectedRevision, editor.draft.revision)
+            let restored: ComposeDraft = try await editor.engine.call(request, lane: .write)
+            mail.editor = next
+            completed.fulfill()
+            return restored
+        }
+        await fulfillment(of: [completed], timeout: 5)
+        try await mail.loadSideLists()
+        XCTAssertTrue(mail.editor === next)
+        XCTAssertNil(mail.notice)
+        let restored: ComposeDraft = try await editor.engine.call(.init(op: "openDraft", accountId: editor.account.id,
+                                                                         draftId: editor.draft.id), lane: .write)
+        XCTAssertTrue(restored.matchesWrite(editor.draft))
+    }
+
+    func testUndoCannotOfferARetryAfterAmbiguousCancellation() async throws {
+        let (mail, editor) = try await editableReply()
+        try await editor.queue(editor.draft)
+        mail.didQueue(editor)
+        let ticket = try XCTUnwrap(editor.queuedItem)
+        let receipt = try XCTUnwrap(mail.notice?.receipt)
+        mail.undoLast(receipt) { _ in throw MailFailure(code: "uncertain") }
+        let until = ContinuousClock.now.advanced(by: .seconds(3))
+        while mail.notice == nil && ContinuousClock.now < until {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(mail.notice?.message.contains("Outbox") == true)
+        XCTAssertNil(mail.notice?.receipt)
+        XCTAssertNil(mail.editor)
+        XCTAssertFalse(mail.canUndo)
+        let _: ComposeDraft = try await editor.engine.call(ticket.cancellation, lane: .write)
     }
 
     private func settle(_ editor: EditorSession) async throws {

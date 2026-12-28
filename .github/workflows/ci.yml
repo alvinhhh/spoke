@@ -46,6 +46,10 @@ jobs:
         with:
           persist-credentials: false
       - run: brew install xcodegen
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '11.0.x'
+      - run: scripts/test-local-signin.sh
       - run: rustup update stable && rustup default stable && rustup target add aarch64-apple-ios aarch64-apple-ios-sim
       - run: scripts/test-apple-launch.sh
       - run: scripts/build-rust.sh macos && scripts/test-swift.sh release

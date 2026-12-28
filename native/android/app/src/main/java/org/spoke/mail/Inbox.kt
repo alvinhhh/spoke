@@ -53,18 +53,6 @@ private val InitialSize = 38.dp
 
 internal val Row.listSender: String get() = followUp?.recipient?.takeIf { it.isNotBlank() } ?: sender
 
-/** Equal display names need account context even when their rows are in different sections. */
-internal fun crossAccountSenders(rows: List<Row>): Set<String> {
-    val firstAccount = HashMap<String, String>()
-    val shared = HashSet<String>()
-    for (row in rows) {
-        val name = row.listSender
-        val previous = firstAccount.putIfAbsent(name, row.accountId)
-        if (previous != null && previous != row.accountId) shared.add(name)
-    }
-    return shared
-}
-
 /** Mail, drafts or the outbox, under the one heading that leads to all of them. [mail] keeps its position while a thread is open. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable internal fun ListPane(vm: Mailbox, mail: LazyListState, messages: SnackbarHostState, split: Boolean,
@@ -113,7 +101,6 @@ internal fun crossAccountSenders(rows: List<Row>): Set<String> {
 @Composable private fun Rows(vm: Mailbox, list: LazyListState, clock: Clock, split: Boolean, listPadding: PaddingValues,
                              messages: SnackbarHostState, choosingSender: Boolean, chooseSender: () -> Unit) {
     val rows = vm.page?.rows.orEmpty()
-    val sharedSenders = remember(rows) { crossAccountSenders(rows) }
     val now = vm.minute
     val sections = remember(rows, clock, now) { rows.groupBy { it.followUp?.section(now) ?: clock.place(it.at, now).first } }
     // Someone at the top sees new mail arrive. Someone further down keeps their place.
@@ -161,8 +148,7 @@ internal fun crossAccountSenders(rows: List<Row>): Set<String> {
             }
             items(group, { arrayListOf(it.accountId, it.threadId) }, { "row" }) { row ->
                 MailRow(vm, row, clock, split && row.key == vm.opened, Modifier,
-                    highlighted = vm.opened == null && row.key == cursor, onFocus = { cursor = row.key },
-                    showAccount = vm.terms.isNotBlank() || row.listSender in sharedSenders)
+                    highlighted = vm.opened == null && row.key == cursor, onFocus = { cursor = row.key })
             }
         }
         end(vm)
@@ -448,7 +434,7 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun MailRow(vm: Mailbox, row: Row, clock: Clock, open: Boolean, modifier: Modifier,
-                               highlighted: Boolean, onFocus: () -> Unit, showAccount: Boolean) {
+                               highlighted: Boolean, onFocus: () -> Unit) {
     val selecting = vm.selected != null
     val chosen = row.key in vm.selected.orEmpty()
     val interactions = remember { MutableInteractionSource() }
@@ -535,7 +521,7 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
                     row.unread, row.count, row.hasAttachments, row.starred,
                     hasDraft = (row.hasDraft || row.folder == "drafts" && vm.terms.isNotBlank()) && match?.folder != "drafts",
                     searchPreview = searchPreview, previewLines = settings.preview.lines, earlierMatchTime = earlier,
-                    latestTime = item == null && row.labelsLatest(match), showAccount = showAccount)
+                    latestTime = item == null && row.labelsLatest(match))
                 if (item != null) FollowUpLine(vm, row.key, item, clock, inList = true)
             }
             InboxRowDone(vm, row, Modifier.align(Alignment.CenterVertically))

@@ -3,6 +3,8 @@ import Foundation
 /// Only settings and local event IDs cross the native boundary. Mail never
 /// supplies a destination and the image service never receives a draft.
 enum DeliveryTracking {
+    static let sampleOrigin = "https://images.example.org"
+
     struct Selection: Codable, Equatable, Sendable {
         let accountId: String
         let sample: Bool
@@ -48,7 +50,7 @@ enum DeliveryTracking {
 
     enum Action: String, Encodable, Sendable { case status, configure, choose, events, refresh, revoke }
 
-    private struct Request: Encodable, Sendable {
+    struct Request: Encodable, Sendable {
         let op = "tracking"
         let action: Action
         let accountId: String
@@ -90,14 +92,22 @@ enum DeliveryTracking {
 
     static func save(_ engine: MailEngine, account: MailAccount, draft: String?,
                      origin: String?, pixel: Bool, receipt: Bool, confirmed: Bool) async throws -> Selection {
-        guard (draft != nil || confirmed), !pixel || origin != nil else { throw MailFailure(code: "denied") }
-        let change = Request(action: draft == nil ? .configure : .choose, accountId: account.id,
-                             draftId: draft, origin: origin, pixel: pixel, receipt: receipt,
-                             confirmed: draft == nil ? confirmed : nil)
+        let change = try selectionRequest(account: account, draft: draft, origin: origin,
+                                          pixel: pixel, receipt: receipt, confirmed: confirmed)
         let choice: Selection = try await engine.extensionCall(change, lane: .write)
         guard choice.accountId == account.id, choice.sample == account.sample,
               choice.pixel == pixel, choice.receipt == receipt else { throw MailFailure(code: "conflict") }
         return choice
+    }
+
+    static func selectionRequest(account: MailAccount, draft: String?, origin: String?,
+                                 pixel: Bool, receipt: Bool, confirmed: Bool) throws -> Request {
+        // A draft can override the pixel setting, but must keep the mailbox's origin.
+        let origin = account.sample ? (pixel || origin == sampleOrigin ? sampleOrigin : nil) : origin
+        guard (draft != nil || confirmed), !pixel || origin != nil else { throw MailFailure(code: "denied") }
+        return Request(action: draft == nil ? .configure : .choose, accountId: account.id,
+                       draftId: draft, origin: origin, pixel: pixel, receipt: receipt,
+                       confirmed: draft == nil ? confirmed : nil)
     }
 
     static func events(_ engine: MailEngine, account: MailAccount, offset: Int = 0) async throws -> [Event] {

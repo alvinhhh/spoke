@@ -3,8 +3,36 @@ import SwiftUI
 import BackgroundTasks
 #endif
 
+#if os(macOS) && !SPOKE_TEST_HOST && !SPOKE_BENCHMARK && !SPOKE_CALLBACK_PROBE
 @main
+enum MailApp {
+    @MainActor static func main() {
+        guard !MailRun.sampleRequested(arguments: ProcessInfo.processInfo.arguments,
+                                        identifier: Bundle.main.bundleIdentifier) else { return }
+        let current = ProcessInfo.processInfo.processIdentifier
+        let running = NSWorkspace.shared.runningApplications.contains { app in
+            app.processIdentifier != current && app.isFinishedLaunching && !app.isTerminated
+                && MailLaunch.isMailbox(app.bundleIdentifier)
+        }
+        guard !running else { return }
+        let lock = FileManager.default.temporaryDirectory.appendingPathComponent("org.spoke.mail.mac.lock")
+        MailLaunch.withExclusiveAccess(at: lock) { SpokeApp.main() }
+    }
+}
+#endif
+
+#if !os(macOS) || SPOKE_TEST_HOST || SPOKE_BENCHMARK || SPOKE_CALLBACK_PROBE
+@main
+#endif
 struct SpokeApp: App {
+    #if os(macOS) && SPOKE_TEST_HOST
+    // Hosted tests need the AppKit run loop, but no mail window, menus or saved session.
+    @MainActor static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        app.run()
+    }
+    #endif
     #if SPOKE_BENCHMARK
     private let started = DispatchTime.now().uptimeNanoseconds
     #endif
@@ -52,7 +80,7 @@ struct SpokeApp: App {
                         .disabled(!model.connected || model.editor != nil || model.sheet != nil)
                     Toggle("Contact sidebar", isOn: contact ?? .constant(false))
                         .keyboardShortcut(".")
-                        .disabled(contact == nil || !model.connected || model.editor != nil || model.sheet != nil)
+                        .disabled(contact == nil || !model.connected || (model.editor != nil && model.editor?.replyThread == nil) || model.sheet != nil)
                     Toggle("Reading pane", isOn: $split)
                         .keyboardShortcut("2", modifiers: [.command, .option])
                         .disabled(!model.connected || model.editor != nil || model.sheet != nil)
@@ -141,6 +169,25 @@ struct SpokeApp: App {
             }
     }
 }
+
+#if os(macOS)
+enum MailLaunch {
+    static func isMailbox(_ identifier: String?) -> Bool {
+        guard let identifier else { return false }
+        return identifier == "org.spoke.mail.mac" || identifier == "org.spoke.mail.sample"
+            || identifier.hasPrefix("org.spoke.mail.sample.")
+    }
+
+    static func withExclusiveAccess(at url: URL, run: () -> Void) {
+        // macOS releases the lock on process exit, including an interrupted launch.
+        let descriptor = open(url.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else { return }
+        defer { close(descriptor) }
+        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else { return }
+        run()
+    }
+}
+#endif
 
 #if os(iOS)
 extension Workspace {

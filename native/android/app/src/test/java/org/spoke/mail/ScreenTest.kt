@@ -72,6 +72,9 @@ class ScreenTest {
         rule.onNode(hasText("Reply") and hasClickAction()).assertIsDisplayed()
         back()
         quote.assertIsDisplayed()
+            .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.StateDescription))
+        assertEquals(1, fake.operations("markViewedRead").size)
+        assertTrue(mutations().isEmpty())
     }
 
     @OptIn(ExperimentalTestApi::class)
@@ -83,6 +86,7 @@ class ScreenTest {
             rule.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.ToggleableState)).assertCountEquals(0)
             rule.onNodeWithContentDescription("Compose").assertIsDisplayed()
             assertTrue(fake.operations("thread").isEmpty())
+            assertTrue(fake.operations("markViewedRead").isEmpty())
             assertTrue(mutations().isEmpty())
         }
         quote.performMouseInput { enter(center) }
@@ -156,6 +160,7 @@ class ScreenTest {
         rule.onNode(hasText("All unread") and hasClickAction()).assertIsDisplayed()
         quote.performClick()
         unreadFilter.performClick().assertIsSelected()
+        quote.assertDoesNotExist()
         row("Studio visit").assertDoesNotExist()
         rule.onNode(hasText("Reply") and hasClickAction()).assertIsDisplayed()
         unreadFilter.performClick().assertIsNotSelected()
@@ -698,7 +703,12 @@ class ScreenTest {
 
     @Test fun openThreadCanBeMarkedReadAndUnread() {
         start()
+        touch("More"); tap("Settings")
+        rule.onNodeWithText("Mark as read when opened").performScrollTo().assertIsOn().performClick().assertIsOff()
+        touch("Back")
+        assertFalse(host.settings.markReadOnOpen)
         quote.performClick()
+        assertTrue(fake.operations("markViewedRead").isEmpty())
         touch("More"); tap("Mark read")
         assertEquals(listOf("read" to listOf("quote")), mutations())
         shown("The new quote is USD 650")
@@ -1929,7 +1939,7 @@ class ScreenTest {
 
     @Config(qualifiers = "w1280dp-h800dp-land-mdpi")
     @Test fun wideWindowKeepsTheListBesideTheThread() {
-        start()
+        start { settings = settings.copy(markReadOnOpen = false) }
         val messageList = SemanticsMatcher.expectValue(SemanticsProperties.PaneTitle, "Message list")
         fun checkMessageList() {
             rule.onAllNodes(messageList).assertCountEquals(1)

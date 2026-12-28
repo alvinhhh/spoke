@@ -43,6 +43,11 @@ class ConversationTest {
     private val key = ThreadKey("work", "quote")
     @After fun stop() { if (::activity.isInitialized) activity.close() }
 
+    private fun keepUnreadOnOpen() {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        host.settings = host.settings.copy(markReadOnOpen = false)
+    }
+
     private fun open(prepare: FakeEngine.() -> Unit = {}) {
         fake.install().prepare()
         activity = ActivityScenario.launch(MainActivity::class.java); rule.waitForIdle()
@@ -410,7 +415,9 @@ class ConversationTest {
         host.settings = host.settings.copy(preview = InboxPreview.None)
         val earlier = fake.install().thread(key).first().copy(body = "Estimate USD 800")
         openResult(earlier, earlier.body, "Earlier")
-        header(earlier.sender, "Expanded").assertIsDisplayed().assert(hasText("Earlier match"))
+        // Both the matching message and the latest one can be from the same sender.
+        rule.onNode(hasText(earlier.sender) and hasText("Earlier match") and hasClickAction())
+            .assertIsDisplayed().assert(hasStateDescription("Expanded"))
         assertHighlighted(earlier.body)
         replyToLatest.assertIsDisplayed().assert(hasText("Work"))
     }
@@ -451,6 +458,7 @@ class ConversationTest {
     }
 
     @Test fun jumpsReopenCollapsedMessagesAndUnfoldTheQuotedHit() {
+        keepUnreadOnOpen()
         fake.install()
         (-15..-1).forEach { fake.add(it) }
         val old = fake.thread(key).first().copy(body = "Thanks\r\n\r\n> Estimate USD 800")
@@ -654,11 +662,13 @@ class ConversationTest {
     }
 
     @Test fun earlierUnreadMailSaysSoWhileCollapsed() {
+        keepUnreadOnOpen()
         open { add(-1, unread = true) }
         header("Sender -1", "Collapsed").assert(hasText("Unread")).assert(hasText("Body -1"))
     }
 
     @Test fun longThreadFoldsItsOldestMailInPlace() {
+        keepUnreadOnOpen()
         open { (-6..-1).forEach { add(it, unread = it == -5) } }
         rule.onNodeWithText("The new quote is USD 650", substring = true).assertIsDisplayed()
         rule.onNodeWithText("Sender -6").assertDoesNotExist()

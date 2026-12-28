@@ -104,7 +104,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
     val thread = vm.messages
     val draftOnly = vm.draftOnlySubject
     val starred = row?.starred ?: thread.any { it.starred }
-    val unread = row?.unread ?: thread.any { it.unread }
+    val unread = vm.readerUnread(row)
     val latest = latestIndex(thread)
     val delivered = thread.getOrNull(latest)?.takeUnless { it.folder == "drafts" }
     val visit = vm.visit

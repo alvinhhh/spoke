@@ -249,6 +249,9 @@ private val Outbox.actionLabel: String
             // What covers every mailbox comes first. Each section after it has one line for each mailbox.
             Section("Mail list")
             Line("Message preview", detail = settings.preview.title) { preview = true }
+            Toggle("Mark as read when opened", settings.markReadOnOpen) {
+                vm.change(settings.copy(markReadOnOpen = it))
+            }
             Line("Swipe right", detail = settings.right.title) { right = true }
             Line("Swipe left", detail = settings.left.title) { left = true }
             Section("Sending")

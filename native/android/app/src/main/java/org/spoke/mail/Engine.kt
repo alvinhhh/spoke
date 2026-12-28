@@ -185,6 +185,15 @@ internal class Engine internal constructor(
     suspend fun mutate(keys: List<ThreadKey>, action: Mutation) = request<Receipt>("mutate", edits) {
         put("keys", codec.encodeToJsonElement(keys)); put("action", codec.encodeToJsonElement(action))
     }
+    suspend fun markViewedRead(key: ThreadKey, messages: List<Message>) = request<Receipt>("markViewedRead", edits) {
+        thread(key)
+        putJsonArray("messages") {
+            for (message in messages) addJsonObject {
+                put("id", message.id)
+                put("revision", message.revision)
+            }
+        }
+    }
     suspend fun snooze(keys: List<ThreadKey>, until: Long) = request<Receipt>("snooze", edits) {
         put("keys", codec.encodeToJsonElement(keys)); put("until", until)
     }

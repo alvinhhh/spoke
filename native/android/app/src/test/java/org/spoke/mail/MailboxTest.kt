@@ -803,6 +803,304 @@ class MailboxTest {
         }
     }
 
+    @Test fun openingOnlyMarksLoadedUnreadRevisionsAndLeavesUndoAndLaterMailAlone() = runTest {
+        val io = GatedDispatcher()
+        val host = TestHost(backgroundScope, io) { 0 }
+        val fake = host.fake.install()
+        val base = fake.thread(quote).last()
+        fake.messages.removeAll { it.threadId == quote.threadId }
+        fun add(id: String, at: Long, unread: Boolean = true, folder: String = "inbox") =
+            fake.deliver(base.copy(id = id, at = NOW + at, unread = unread, folder = folder, revision = "0007"))
+        add("read", 1, unread = false)
+        add("old", 2)
+        add("draft", 3, folder = "drafts")
+        add("latest", 4)
+        val vm = open(host)
+        backgroundScope.launch { vm.foreground() }; runCurrent()
+        vm.act(Target.One(weekend), Mutation.archive); runCurrent()
+        val undo = checkNotNull(vm.notice)
+        io.holding = true
+        vm.open(vm.page!!.rows.single { it.key == quote }); runCurrent()
+        io.step(); runCurrent()
+        assertEquals(4, vm.messages.size)
+        assertTrue(vm.messages.single { it.id == "draft" }.unread)
+        val visit = vm.visit
+        fake.deliver(fake.thread(quote).first { it.id == "old" }.copy(revision = "0008"))
+        add("arrival", 5)
+        io.resume(); runCurrent()
+        assertEquals(Json.parseToJsonElement("""{"op":"markViewedRead","accountId":"work","threadId":"quote",
+            "messages":[{"id":"old","revision":"0007"},{"id":"latest","revision":"0007"}]}"""),
+            fake.operations("markViewedRead").single())
+        assertEquals(listOf("old", "draft", "arrival"), vm.messages.filter { it.unread }.map { it.id })
+        assertTrue(vm.visit!!.hasNewMessage)
+        assertTrue(vm.readerUnread(vm.page!!.rows.single { it.key == quote }))
+        assertSame(visit, vm.visit)
+        assertSame(undo, vm.notice)
+        undo.perform(); runCurrent()
+        assertTrue(weekend in vm.keys())
+        advanceTimeBy(3_000); runCurrent()
+        assertEquals(1, fake.operations("markViewedRead").size)
+        assertTrue(fake.thread(quote).last().unread)
+    }
+
+    @Test fun immediateMarkUnreadWinsBeforeTheOpenWriteOrItsListRefresh() = runTest {
+        for (swipe in listOf(false, true)) {
+            val io = GatedDispatcher()
+            val host = TestHost(backgroundScope, io) { 0 }
+            val fake = host.fake.install()
+            val other = quote.copy(accountId = weekend.accountId)
+            fake.deliver(fake.thread(quote).last().copy(accountId = other.accountId, id = "other", unread = true))
+            val vm = open(host)
+            val window = launch { vm.foreground() }; runCurrent()
+            vm.choose(null, Folder.unread); runCurrent()
+            vm.act(Target.One(weekend), Mutation.archive); runCurrent()
+            val undo = checkNotNull(vm.notice)
+            fun row() = vm.page!!.rows.single { it.key == quote }
+            val original = row()
+            io.holding = true
+            vm.open(original); runCurrent()
+            io.step(); runCurrent()
+            assertTrue(fake.operations("markViewedRead").isEmpty())
+            assertFalse(vm.readerUnread(row()))
+            assertFalse(vm.readerUnread(null))
+            assertTrue(vm.page!!.rows.single { it.key == other }.unread)
+            assertSame(undo, vm.notice)
+            if (swipe) {
+                while (fake.operations("markViewedRead").isEmpty()) io.step()
+                runCurrent()
+                assertTrue(vm.reading)
+                assertFalse(vm.readerUnread(row()))
+                vm.back()
+                vm.swipe(original, Swipe.Read)
+            } else {
+                vm.act(Target.One(quote), Mutation.read(vm.readerUnread(row())))
+            }
+            assertNull(vm.opened)
+            assertTrue(row().unread)
+            io.resume(); runCurrent()
+            advanceTimeBy(3_000); runCurrent()
+            assertEquals(1, fake.operations("markViewedRead").size)
+            assertTrue(fake.thread(quote).all { it.unread })
+            assertTrue(row().unread)
+            assertEquals("Marked unread · Action 2", vm.notice?.text)
+            window.cancelAndJoin()
+        }
+    }
+
+    @Test fun aPartialBodyOrANewerListRowStaysUnreadDuringOpen() = runTest {
+        for (partial in listOf(true, false)) {
+            val io = GatedDispatcher()
+            val host = TestHost(backgroundScope, io) { 0 }
+            val fake = host.fake.install()
+            val snapshot = fake.readerThread(quote)
+            if (!partial) fake.answers["thread"] = Json.encodeToJsonElement(snapshot)
+            fake.deliver(snapshot.last().copy(id = "latest", at = NOW, unread = true,
+                body = if (partial) "" else "New mail", labels = if (partial) listOf("spoke:body-unavailable") else emptyList()))
+            val vm = open(host)
+            val window = launch { vm.foreground() }; runCurrent()
+            io.holding = true
+            vm.open(quote); runCurrent()
+            io.step(); runCurrent()
+            fake.answers.remove("thread")
+            assertTrue(vm.page!!.rows.single { it.key == quote }.unread)
+            assertEquals(partial, vm.readerUnread(null))
+            io.resume(); runCurrent()
+            assertEquals(listOf("latest"), fake.thread(quote).filter { it.unread }.map { it.id })
+            assertTrue(vm.readerUnread(vm.page!!.rows.single { it.key == quote }))
+            window.cancelAndJoin()
+        }
+    }
+
+    @Test fun unreadListsDropTheRowAndRefreshCountsWithoutDismissingTheReader() = runTest {
+        for (view in listOf("unreadInbox", "unread", "is:unread")) {
+            val host = testHost()
+            val vm = open(host)
+            val window = launch { vm.foreground() }; runCurrent()
+            when (view) {
+                "unreadInbox" -> vm.toggleUnread()
+                "unread" -> vm.choose(null, Folder.unread)
+                else -> { vm.openSearch(); vm.search(view, 0) }
+            }
+            runCurrent()
+            val listing = vm.listing
+            val version = checkNotNull(vm.inboxCounts.version)
+            vm.open(vm.page!!.rows.single { it.key == quote })
+            val visit = checkNotNull(vm.visit)
+            runCurrent()
+            assertSame(visit, vm.visit)
+            assertEquals(listing, vm.listing)
+            assertTrue(vm.messages.isNotEmpty() && vm.messages.none { it.unread })
+            assertFalse(quote in vm.keys())
+            assertTrue(weekend in vm.keys())
+            assertTrue(vm.page!!.version > version)
+            assertEquals(vm.page!!.version, vm.inboxCounts.version)
+            assertNull(vm.notice)
+            vm.act(Target.One(quote), Mutation.read(false)); runCurrent()
+            advanceTimeBy(3_000); runCurrent()
+            assertNull(vm.visit)
+            assertTrue(quote in vm.keys())
+            assertEquals("Marked unread", vm.notice?.text)
+            assertEquals(1, host.fake.operations("markViewedRead").size)
+            window.cancelAndJoin()
+        }
+    }
+
+    private fun TestScope.archiveFromUnread(vm: Mailbox) {
+        backgroundScope.launch { vm.foreground() }; runCurrent()
+        vm.toggleUnread(); runCurrent()
+        vm.open(vm.page!!.rows.single { it.key == quote }); runCurrent()
+        vm.act(Target.One(quote), Mutation.archive); runCurrent()
+        assertNull(vm.opened)
+        assertEquals("Undo", vm.notice?.action)
+    }
+
+    @Test fun undoDoneConfirmsReadMailHiddenByUnreadWithoutChangingItsAccountOrFilter() = runTest {
+        val host = testHost()
+        val vm = open(host, sample = false)
+        vm.narrow(quote.accountId); runCurrent()
+        archiveFromUnread(vm)
+        assertEquals("Moved to Done", vm.notice?.text)
+        vm.notice!!.perform(); runCurrent()
+        assertEquals("Back in Inbox", vm.notice?.text)
+        assertNull(vm.notice!!.action)
+        assertEquals(quote.accountId, vm.filter)
+        assertTrue(vm.unreadOnly)
+        assertFalse(quote in vm.keys())
+        vm.toggleUnread(); runCurrent()
+        assertNull(vm.notice)
+        assertFalse(vm.page!!.rows.single { it.key == quote }.unread)
+    }
+
+    @Test fun undoDoneNeedsNoConfirmationWhenTheUnreadRowReturns() = runTest {
+        val vm = open(testHost())
+        vm.change(vm.settings.copy(markReadOnOpen = false))
+        archiveFromUnread(vm)
+        vm.notice!!.perform(); runCurrent()
+        assertTrue(vm.page!!.rows.single { it.key == quote }.unread)
+        assertNull(vm.notice)
+    }
+
+    @Test fun anotherAccountsUnreadThreadWithTheSameIdDoesNotHideTheConfirmation() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        archiveFromUnread(vm)
+        val other = ThreadKey(weekend.accountId, quote.threadId)
+        host.fake.deliver(mail(42, NOW).copy(accountId = other.accountId, threadId = other.threadId, unread = true))
+        vm.notice!!.perform(); runCurrent()
+        assertTrue(other in vm.keys())
+        assertFalse(quote in vm.keys())
+        assertEquals("Back in Inbox", vm.notice?.text)
+    }
+
+    @Test fun failedUndoDoneInUnreadKeepsTheConflictMessage() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        archiveFromUnread(vm)
+        host.fake.failures["undo"] = "conflict"
+        vm.notice!!.perform(); runCurrent()
+        assertEquals("This mail has changed since. It was not undone.", vm.notice?.text)
+        assertTrue(host.fake.thread(quote).none { it.folder == "inbox" })
+    }
+
+    @Test fun undoDoneInUnreadKeepsTheNextReceiptReachable() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        archiveFromUnread(vm)
+        val first = vm.notice!!
+        vm.act(Target.One(weekend), Mutation.archive); runCurrent()
+        first.perform(); runCurrent()
+        assertTrue(host.fake.thread(quote).any { it.folder == "inbox" })
+        assertEquals("Undo", vm.notice?.action)
+        vm.notice!!.perform(); runCurrent()
+        assertTrue(weekend in vm.keys())
+        assertNull(vm.notice)
+    }
+
+    @Test fun lateUndoDoneDoesNotConfirmInAnotherAccountOrReplaceANewerNotice() = runTest {
+        for (switchAccount in listOf(true, false)) {
+            val io = GatedDispatcher()
+            val host = TestHost(backgroundScope, io) { 0 }
+            val vm = open(host)
+            archiveFromUnread(vm)
+            io.holding = true
+            vm.notice!!.perform(); runCurrent()
+            val newer = if (switchAccount) null else Notice("Search saved")
+            if (switchAccount) vm.narrow(weekend.accountId) else vm.notice = newer
+            io.resume(); runCurrent()
+            assertTrue(host.fake.thread(quote).any { it.folder == "inbox" })
+            assertSame(newer, vm.notice)
+        }
+    }
+
+    @Test fun hiddenFailedAndDisabledOpensNeverWriteAndAReadFailureIsSilent() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        vm.open(quote); runCurrent()
+        backgroundScope.launch { vm.foreground() }; runCurrent()
+        val read = mail(1, NOW)
+        host.fake.deliver(read)
+        host.fake.deliver(read.copy(id = "draft", folder = "drafts", unread = true))
+        vm.open(ThreadKey(read.accountId, read.threadId)); runCurrent()
+        assertEquals(2, vm.messages.size)
+        vm.change(vm.settings.copy(markReadOnOpen = false))
+        vm.open(quote); runCurrent()
+        assertTrue(vm.readerUnread(vm.page!!.rows.single { it.key == quote }))
+        vm.change(vm.settings.copy(markReadOnOpen = true))
+        host.fake.failures["thread"] = "unavailable"
+        vm.open(quote); runCurrent()
+        assertEquals("unavailable", vm.threadProblem)
+        assertTrue(host.fake.operations("markViewedRead").isEmpty())
+        host.fake.failures.remove("thread")
+        host.fake.failures["markViewedRead"] = "storage"
+        vm.open(quote); runCurrent()
+        assertEquals(1, host.fake.operations("markViewedRead").size)
+        assertNull(vm.threadProblem)
+        assertNull(vm.notice)
+        assertTrue(vm.messages.any { it.unread })
+        assertTrue(vm.page!!.rows.single { it.key == quote }.unread)
+        assertEquals(quote, vm.opened)
+    }
+
+    @Test fun aReaderThatLeavesTheForegroundBeforeLoadingCannotMarkOnResume() = runTest {
+        val io = GatedDispatcher()
+        val host = TestHost(backgroundScope, io) { 0 }
+        val vm = open(host)
+        val window = launch { vm.foreground() }; runCurrent()
+        io.holding = true
+        vm.open(quote); runCurrent()
+        window.cancelAndJoin()
+        io.resume(); runCurrent()
+        assertTrue(vm.messages.any { it.unread })
+        backgroundScope.launch { vm.foreground() }
+        host.fake.changed(listOf(quote))
+        advanceTimeBy(3_000); runCurrent()
+        assertTrue(host.fake.operations("markViewedRead").isEmpty())
+        assertTrue(vm.messages.any { it.unread })
+    }
+
+    @Test fun anOldReadResponseCannotReplaceAManualUnreadOrAnotherAccount() = runTest {
+        val io = GatedDispatcher()
+        val host = TestHost(backgroundScope, io) { 0 }
+        val vm = open(host)
+        backgroundScope.launch { vm.foreground() }; runCurrent()
+        io.holding = true
+        vm.open(quote); runCurrent()
+        io.step(); runCurrent()
+        // Commit the write but leave its completion on the main dispatcher.
+        while (host.fake.operations("markViewedRead").isEmpty()) io.step()
+        assertTrue(host.fake.thread(quote).none { it.unread })
+        vm.act(Target.One(quote), Mutation.read(false))
+        vm.narrow(weekend.accountId)
+        vm.open(weekend)
+        io.resume(); runCurrent()
+        assertEquals(weekend, vm.opened)
+        assertEquals(weekend.accountId, vm.filter)
+        assertEquals(host.fake.readerThread(weekend), vm.messages)
+        assertTrue(vm.keys().all { it.accountId == weekend.accountId })
+        assertTrue(host.fake.thread(quote).all { it.unread })
+        assertEquals(listOf("quote", "weekend"), host.fake.operations("markViewedRead").map { it.getValue("threadId").jsonPrimitive.content })
+    }
+
     @Test fun aLatePageCannotPutAnArchivedRowBackWhileOtherActionsWait() = runTest {
         val io = GatedDispatcher()
         val host = TestHost(backgroundScope, io) { 0 }

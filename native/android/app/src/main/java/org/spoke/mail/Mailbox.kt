@@ -193,6 +193,7 @@ internal class Mailbox(
     var place by mutableStateOf(Place.Mail); private set
     private var beneath = Place.Mail
     private var otherNotice by mutableStateOf<Notice?>(null)
+    private val backInInbox = Notice("Back in Inbox")
     internal val mailActions = MailActionNotices(inScope = {
         account(it.accountId) != null && (filter == null || filter == it.accountId)
     }, elapsed = host::elapsedMillis) { notice === it }
@@ -332,6 +333,9 @@ internal class Mailbox(
     var senderEdit by mutableStateOf<SenderEdit?>(null); private set
     /** Only here does an empty list mean an empty inbox. */
     private val wholeInbox get() = folder == Folder.inbox && !unreadOnly && terms.isEmpty()
+    private fun inUnreadInbox(key: ThreadKey) = place == Place.Mail && folder == Folder.inbox &&
+        unreadOnly && !searching && terms.isEmpty() && account(key.accountId) != null &&
+        (filter == null || filter == key.accountId)
     var page by mutableStateOf<Page?>(null); private set
     var reading by mutableStateOf(false); private set
     /** An error code. */
@@ -352,7 +356,8 @@ internal class Mailbox(
     val inboxSettling get() = reading || pendingEdits > 0 || records.reading || sync.refreshing
 
     /** Fetches everything the list has been extended to, so new mail never shortens it. */
-    fun reload(wait: Long = 0) {
+    fun reload(wait: Long = 0) = loadList(wait)
+    private fun loadList(wait: Long, restored: ThreadKey? = null) {
         loading?.cancel()
         if (accounts.isEmpty()) return
         // The last edit reloads the current view, including any new search or account.
@@ -366,6 +371,9 @@ internal class Mailbox(
                 window = maxOf(window, next.rows.size)
                 show(next)
                 listProblem = null
+                // A failed or partial mark-read can put the row back in Unread after all.
+                if (restored != null && inUnreadInbox(restored) && opened == null && notice == null &&
+                    next.rows.none { it.key == restored }) notice = backInInbox
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { listProblem = if (e.code == "invalid" && terms.isNotEmpty()) "search" else e.code }
             reading = false
@@ -425,7 +433,10 @@ internal class Mailbox(
         // Mail that has left the list also leaves the selection.
         if (chosen.isNotEmpty()) selected = chosen.filterTo(mutableSetOf()) { it in visible }.ifEmpty { null }
     }
-    private fun restart(wait: Long = 0) { window = PAGE; page = null; selected = null; listProblem = null; reload(wait) }
+    private fun restart(wait: Long = 0) {
+        if (otherNotice === backInInbox) otherNotice = null
+        window = PAGE; page = null; selected = null; listProblem = null; reload(wait)
+    }
 
     fun refresh() { reload(); sync.refresh() }
 
@@ -767,7 +778,7 @@ internal class Mailbox(
         act(Target.One(row.key), when (swipe) {
             Swipe.Archive -> Mutation.archive
             Swipe.Trash -> Mutation.trash
-            Swipe.Read -> Mutation.read(row.unread)
+            Swipe.Read -> Mutation.read(page?.rows?.find { it.key == row.key }?.unread ?: row.unread)
             Swipe.Star -> Mutation.star(!row.starred)
             Swipe.Off -> return
         })
@@ -786,19 +797,33 @@ internal class Mailbox(
         return bounded.takeIf { it.isNotBlank() }?.let { if (it.length <= 40) it else it.take(39) + "…" }
     }
 
+    private fun beginEdit() {
+        if (otherNotice === backInInbox) otherNotice = null
+        // A read started before this edit must not undo its preview.
+        pendingEdits++
+        loading?.cancel()
+        reading = false
+    }
+
+    private fun finishEdit() {
+        pendingEdits--
+        if (pendingEdits == 0) reload()
+    }
+
     private fun perform(target: Target, one: String, many: String, hides: Boolean, closes: Boolean, destination: Folder? = null,
                         preview: (Row) -> Row = { it }, run: suspend (List<ThreadKey>) -> Receipt) {
         val keys = keys(target)
         if (keys.isEmpty()) { notice = Notice("The selected mail is no longer in this list."); return }
         val number = mailActions.submit()
-        val namedKey = keys.singleOrNull()?.takeIf { destination == Folder.archive }
-        val name = namedKey?.let(::archiveName)
+        val archiveKey = keys.singleOrNull()?.takeIf { destination == Folder.archive }
+        val name = archiveKey?.let(::archiveName)
+        val readArchive = archiveKey?.takeIf { key ->
+            opened == key && inUnreadInbox(key) && messages.any { it.folder == "inbox" } &&
+                !readerUnread(page?.rows?.find { it.key == key })
+        }
         if (target == Target.Selection) selected = null
         if (closes && opened in keys) closeThread()
-        // A read started before this edit must not undo its preview.
-        pendingEdits++
-        loading?.cancel()
-        reading = false
+        beginEdit()
         // Show the result at once. The reload below replaces this with the stored state.
         page = page?.let { shown ->
             val leaves = hides && folder == Folder.inbox && terms.isEmpty()
@@ -811,22 +836,31 @@ internal class Mailbox(
             finally {
                 val done = receipt
                 val count = done?.changed ?: 0
-                mailActions.complete(number, count, done?.affected(keys).orEmpty(), destination,
+                val affected = done?.affected(keys).orEmpty()
+                mailActions.complete(number, count, affected, destination,
                     message = if (count == 1) one else "$count threads $many",
-                    name = name.takeIf { count == keys.size }, eligible = { canNameArchive(namedKey) }) { done?.let(::undo) }
-                pendingEdits--
-                if (pendingEdits == 0) reload()
+                    name = name.takeIf { count == keys.size }, eligible = { canNameArchive(archiveKey) }) {
+                    if (done != null) undo(done, readArchive?.takeIf { affected.singleOrNull() == it })
+                }
+                finishEdit()
                 if (opened in keys) loadThread()
                 records.refresh()
             }
         }
     }
-    private fun undo(receipt: Receipt) = work {
-        try { engine.undo(receipt.receipt) }
-        catch (e: MailError) {
+    private fun undo(receipt: Receipt, readArchive: ThreadKey?) = work {
+        var restored: ThreadKey? = null
+        try {
+            engine.undo(receipt.receipt)
+            restored = readArchive
+        } catch (e: MailError) {
             if (e.code != "conflict") throw e
             notice = Notice("This mail has changed since. It was not undone.")
-        } finally { reload(); if (opened != null) loadThread(); records.refresh() }
+        } finally {
+            loadList(0, restored)
+            if (opened != null) loadThread()
+            records.refresh()
+        }
     }
 
     fun classify(key: ThreadKey, group: Group?) = work { engine.classify(key, group); reload() }
@@ -942,7 +976,11 @@ internal class Mailbox(
         startEditor(contact.source.owner.id, Mode.new, null, contact = contact)
     }
 
-    private fun open(next: ThreadVisit) { closeThread(); visit = next; loadThread() }
+    private fun open(next: ThreadVisit) {
+        closeThread()
+        visit = next
+        loadThread(opening = visible && settings.markReadOnOpen)
+    }
     fun closeThread() {
         contactPreview = null
         clearCompose()
@@ -991,14 +1029,53 @@ internal class Mailbox(
         }
     }
 
-    private fun loadThread() {
+    fun readerUnread(row: Row?) = row?.unread == true || messages.any { it.unread }
+
+    private suspend fun markViewedRead(key: ThreadKey): Boolean {
+        fun eligible(mail: Message) = mail.accountId == key.accountId && mail.threadId == key.threadId &&
+            mail.unread && mail.folder != "drafts" && "spoke:body-unavailable" !in mail.labels
+        val loaded = messages
+        val viewed = loaded.filter(::eligible)
+        if (viewed.isEmpty()) return false
+
+        // Keep the row swipeable even in Unread until the store confirms the edit.
+        beginEdit()
+        val preview = loaded.map { if (eligible(it)) it.copy(unread = false) else it }
+        messages = preview
+        // The list may already include an arrival that wasn't in the reader's snapshot.
+        val row = page?.rows?.find { it.key == key && it.unread && it.count <= loaded.size && it.at <= loaded.last().at }
+        val read = row?.takeIf { preview.none { it.unread } }?.copy(unread = false)
+        fun replace(before: Row, after: Row) {
+            page = page?.let { shown -> shown.copy(rows = shown.rows.map { if (it === before) after else it }) }
+        }
+        if (row != null && read != null) replace(row, read)
+        fun rollback() {
+            // A later gesture or another account may already own either snapshot.
+            if (messages === preview) messages = loaded
+            if (row != null && read != null) replace(read, row)
+        }
+
+        // Enter the edit lane before the next gesture. Back cancels the reader, not this write.
+        return scope.async(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                if (engine.markViewedRead(key, viewed).changed == 0) rollback()
+                true
+            } catch (_: MailError) {
+                rollback()
+                false
+            } finally {
+                finishEdit()
+            }
+        }.await()
+    }
+
+    private fun loadThread(opening: Boolean = false) {
         val current = visit ?: return
         val key = current.key
+        val owner = account(key.accountId)
         reader?.cancel()
         reader = scope.launch {
-            try {
-                val thread = engine.thread(key)
-                if (!isActive || visit !== current) return@launch
+            fun showMessages(thread: List<Message>) {
                 val loaded = if (current.fromSearch) thread.filterNot { it.folder == "drafts" } else thread
                 current.checkMatch(loaded)
                 current.checkNewMessages(thread)
@@ -1006,6 +1083,25 @@ internal class Mailbox(
                 draftOnlySubject = if (loaded.isEmpty()) thread.lastOrNull()?.subject else null
                 messages = loaded; threadProblem = if (thread.isEmpty()) "unavailable" else null
                 known.merge(key.accountId, visibleLabels(loaded.flatMap { it.labels }).toSet()) { a, b -> a + b }
+            }
+            fun sameVisit() = isActive && visit === current && owner != null && account(key.accountId) == owner &&
+                (filter == null || filter == key.accountId) && !removing && !changingAddress
+            try {
+                val thread = engine.thread(key)
+                if (!isActive || visit !== current) return@launch
+                showMessages(thread)
+                if (opening && sameVisit() && visible && settings.markReadOnOpen && place == Place.Mail &&
+                    editor == null && setup == null && labeling == null) {
+                    if (markViewedRead(key)) try {
+                        if (!sameVisit()) return@launch
+                        // The receipt counts threads. Some revisions may have changed during the write.
+                        val stored = engine.thread(key)
+                        if (!sameVisit()) return@launch
+                        showMessages(stored)
+                    } catch (_: MailError) {
+                        // Keep the loaded conversation and any existing Undo.
+                    }
+                }
                 // The mail can be read without them.
                 localLabels = try { organizer.labels(key) } catch (_: MailError) { emptyList() }
             } catch (e: CancellationException) { throw e }
@@ -1166,7 +1262,7 @@ internal class Mailbox(
         cancelThreadDraft()
         labeling = Labeling(organizer, scope, account, thread, { notice = it }, { reload(); loadThread() },
             mailActions::submit) { number, receipt, keys ->
-            mailActions.complete(number, receipt?.changed ?: 0, receipt?.affected(keys).orEmpty()) { receipt?.let(::undo) }
+            mailActions.complete(number, receipt?.changed ?: 0, receipt?.affected(keys).orEmpty()) { receipt?.let { undo(it, readArchive = null) } }
             if (receipt == null || receipt.changed == 0) return@Labeling
             if (opened in keys) closeThread()
             reload(); records.refresh()

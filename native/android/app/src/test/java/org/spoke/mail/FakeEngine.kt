@@ -140,6 +140,21 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
         }
         "attachment" -> json(messages.first { it.id == request.text("messageId") }.attachments[request.long("index").toInt()])
         "mutate" -> mutate(request.keys(), request.getValue("action").jsonObject, mutationCounts.removeFirstOrNull())
+        "markViewedRead" -> {
+            val key = request.thread()
+            val viewed = request.getValue("messages").jsonArray.map {
+                it.jsonObject.text("id") to it.jsonObject.text("revision")
+            }.toSet()
+            val before = thread(key).filter {
+                it.unread && it.folder != "drafts" && (it.id to it.revision) in viewed
+            }.associateBy { it.id }
+            if (before.isEmpty()) receipt(emptyList(), 0) {} else {
+                messages.replaceAll { if (it.key == key && it.id in before) it.copy(unread = false) else it }
+                receipt(listOf(key), 1) {
+                    messages.replaceAll { if (it.key == key) before[it.id] ?: it else it }
+                }
+            }
+        }
         "snooze" -> {
             val keys = request.keys()
             val before = keys.associateWith { snoozed[it] ?: 0 }
@@ -432,7 +447,11 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
         if (limit !in 1..200) throw MailError("invalid")
         val query = request.text("query").trim()
         if ("after:" in query && !Regex("""after:\d{4}-\d\d-\d\d""").containsMatchIn(query)) throw MailError("invalid")
-        val view = if (query.isEmpty()) request.text("view") else "all"
+        val view = when {
+            query.isEmpty() -> request.text("view")
+            query.equals("is:unread", ignoreCase = true) -> "unread"
+            else -> "all"
+        }
         val label = Regex("""label:(?:"([^"]+)"?|(\S+))""").find(query)
         val words = query.replace(label?.value.orEmpty(), "").trim().lowercase()
         val wanted = label?.run { groupValues[1] + groupValues[2] }

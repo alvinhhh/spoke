@@ -40,6 +40,7 @@ internal data class Settings(
     val sample: Boolean = false, val preview: InboxPreview = InboxPreview.One,
     val left: Swipe = Swipe.Archive, val right: Swipe = Swipe.Read,
     val undoSend: UndoSend = UndoSend.Ten,
+    val markReadOnOpen: Boolean = true,
 )
 
 /** What screens and background work need from the app. Tests supply their own. */
@@ -118,7 +119,8 @@ internal class Spoke : Application(), Host {
             if (prefs.contains("compact")) prefs.getBoolean("compact", false) else null)
         Settings(opening.withLock { benchmarkInstalled() }, preview,
             swipe("left", standard.left), swipe("right", standard.right),
-            UndoSend.restored(prefs.all["undoSeconds"] as? Int))
+            UndoSend.restored(prefs.all["undoSeconds"] as? Int),
+            prefs.getBoolean("markReadOnOpen", standard.markReadOnOpen))
     }
     override fun save(settings: Settings) = prefs.edit {
         remove("sample")
@@ -126,6 +128,7 @@ internal class Spoke : Application(), Host {
         putBoolean("compact", settings.preview == InboxPreview.None)
         putString("left", settings.left.name); putString("right", settings.right.name)
         putInt("undoSeconds", settings.undoSend.seconds)
+        putBoolean("markReadOnOpen", settings.markReadOnOpen)
     }
 
     private fun name(sample: Boolean) = "mail-$sample"

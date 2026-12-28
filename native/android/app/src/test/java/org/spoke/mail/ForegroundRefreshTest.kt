@@ -47,6 +47,8 @@ class ForegroundRefreshTest {
     @Test fun switchingAccountsDuringASyncRefreshKeepsOnlyTheNewSearchAndReader() = runTest {
         val host = testHost()
         val vm = open(host)
+        // Count only reads caused by navigation and sync, without a read-state edit on open.
+        vm.change(vm.settings.copy(markReadOnOpen = false))
         val visible = launch { vm.foreground() }
         vm.choose("work"); vm.openSearch(); vm.open(quote); runCurrent()
         host.fake.calls.clear()

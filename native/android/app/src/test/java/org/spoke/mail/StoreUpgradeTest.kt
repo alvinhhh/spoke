@@ -12,6 +12,15 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Spoke::class)
 class StoreUpgradeTest {
+    @Test fun openingMarksReadByDefaultAndTheOptOutSurvivesOtherChanges() = runBlocking {
+        val app = RuntimeEnvironment.getApplication() as Spoke
+        assertTrue(app.settings().markReadOnOpen)
+        app.save(app.settings().copy(markReadOnOpen = false))
+        assertFalse(app.settings().markReadOnOpen)
+        app.save(app.settings().copy(preview = InboxPreview.Two))
+        assertFalse(app.settings().markReadOnOpen)
+    }
+
     @Test fun undoSendRestoresOnlySupportedIntegerDurations() = runBlocking {
         val app = RuntimeEnvironment.getApplication() as Spoke
         val prefs = app.getSharedPreferences("settings", Context.MODE_PRIVATE)

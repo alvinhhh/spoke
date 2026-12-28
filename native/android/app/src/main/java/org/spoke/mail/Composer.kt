@@ -12,6 +12,7 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.text.modifiers.TextAutoSizeLayoutScope
@@ -233,6 +234,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     @Composable fun Attach() {
         Action(Symbols.Attach, "Attach files", enabled = enabled) { files.launch(arrayOf("*/*")) }
     }
+    val bodyFocus = remember(editor) { FocusRequester() }
     var copyFocus by remember(editor) { mutableStateOf<CopyField?>(null) }
     Scaffold(Modifier.imePadding().onPreviewKeyEvent { event ->
         val key = event.nativeKeyEvent
@@ -292,7 +294,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             Problems(vm, editor)
             if (!editor.recoveryPending) TrackingProblem(editor.tracking)
             Sender(editor, mailbox, column, Modifier.onPlaced { senderEnd = (it.positionInParent().y + it.size.height).roundToInt() })
-            Fields(editor, enabled, column, copyFocus) { copyFocus = null }
+            Fields(editor, enabled, column, bodyFocus, copyFocus) { copyFocus = null }
             if (!editor.recoveryPending) draft.sendAt?.let { Extra("Schedule for ${clock.full(it)}", "Remove send time", enabled) { editor.edit { copy(sendAt = null) } } }
             if (!editor.recoveryPending) draft.remindAt?.let { Extra("Remind me ${clock.full(it)} if no reply", "Remove reminder", enabled) { editor.edit { copy(remindAt = null) } } }
             if (!editor.recoveryPending) TrackingRows(editor.tracking, enabled)
@@ -316,7 +318,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             Suggestions(vm, editor, clock, comparison, { comparing = !comparing }) { reading = ReplyView.Conversation }
             if (comparison != null) Text("Current draft", Modifier.padding(start = Edge, top = 12.dp),
                 style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Body(editor, body, enabled, comparison?.draft, ::update)
+            Body(editor, body, enabled, comparison?.draft, bodyFocus, ::update)
             if (draft.threadId != null && vm.editor === editor) key(editor, draft.key, draft.id) {
                 ReplyCard(vm, editor, clock, vm.minute, enabled, reference) { reading = it }
             }
@@ -465,25 +467,27 @@ private object AddressSize : TextAutoSize {
 
 private enum class CopyField { Cc, Bcc }
 
-@Composable private fun Fields(editor: Editor, enabled: Boolean, column: Dp?, copyFocus: CopyField?, onFocused: () -> Unit) {
+@Composable private fun Fields(editor: Editor, enabled: Boolean, column: Dp?, bodyFocus: FocusRequester,
+                               copyFocus: CopyField?, onFocused: () -> Unit) {
     val draft = editor.draft
     var copies by rememberSaveable { mutableStateOf(draft.cc.isNotEmpty() || draft.bcc.isNotEmpty()) }
     val showCopies = copies || copyFocus != null
     val start = remember { FocusRequester() }
+    val cc = remember { FocusRequester() }
+    val subject = remember { FocusRequester() }
     var focused by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(Unit) { if (!focused && draft.to.isBlank()) start.requestFocus(); focused = true }
     val address = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next)
-    Field("To", draft.to, enabled, address, column, Modifier.focusRequester(start), if (showCopies) null else ({
+    Field("To", draft.to, enabled, address, column, start, if (showCopies) cc else subject, if (showCopies) null else ({
         TextButton(onClick = { copies = true }, enabled = enabled,
             colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)) {
             Text("Cc/Bcc", style = MaterialTheme.typography.bodyMedium)
         }
     })) { editor.edit { copy(to = it) } }
     if (showCopies) {
-        val cc = remember { FocusRequester() }
         val bcc = remember { FocusRequester() }
-        Field("Cc", draft.cc, enabled, address, column, Modifier.focusRequester(cc)) { editor.edit { copy(cc = it) } }
-        Field("Bcc", draft.bcc, enabled, address, column, Modifier.focusRequester(bcc)) { editor.edit { copy(bcc = it) } }
+        Field("Cc", draft.cc, enabled, address, column, cc, bcc) { editor.edit { copy(cc = it) } }
+        Field("Bcc", draft.bcc, enabled, address, column, bcc, subject) { editor.edit { copy(bcc = it) } }
         // Request focus only after both text fields are attached, including on the first shortcut.
         if (copyFocus != null) LaunchedEffect(copyFocus) {
             copies = true
@@ -491,15 +495,26 @@ private enum class CopyField { Cc, Bcc }
             onFocused()
         }
     }
-    Field("Subject", draft.subject, enabled, KeyboardOptions(KeyboardCapitalization.Sentences, imeAction = ImeAction.Next), column) {
+    Field("Subject", draft.subject, enabled, KeyboardOptions(KeyboardCapitalization.Sentences, imeAction = ImeAction.Next),
+        column, subject, bodyFocus) {
         editor.edit { copy(subject = it) }
     }
 }
 
-@Composable private fun Input(value: String, label: String, enabled: Boolean, keyboard: KeyboardOptions, height: Dp, modifier: Modifier, change: (String) -> Unit) =
-    BasicTextField(value, change, modifier.semantics { contentDescription = label }, enabled,
+@Composable private fun Input(value: String, label: String, enabled: Boolean, keyboard: KeyboardOptions,
+                              height: Dp, modifier: Modifier, next: FocusRequester, change: (String) -> Unit) =
+    BasicTextField(value, change, modifier.semantics { contentDescription = label }.onPreviewKeyEvent {
+        // Headers wrap. Handle Return before the text field turns it into a line break.
+        val key = it.nativeKeyEvent
+        if (enabled && (key.keyCode == KeyEvent.KEYCODE_ENTER || key.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) &&
+            key.hasNoModifiers() && key.isPhysicalKeyDown()) {
+            next.requestFocus()
+            true
+        } else false
+    }, enabled,
         textStyle = MaterialTheme.typography.bodyLarge.copy(color = MaterialTheme.colorScheme.onSurface),
-        cursorBrush = SolidColor(LocalPalette.current.unread), keyboardOptions = keyboard, decorationBox = { text ->
+        cursorBrush = SolidColor(LocalPalette.current.unread), keyboardOptions = keyboard,
+        keyboardActions = KeyboardActions(onNext = { next.requestFocus() }), decorationBox = { text ->
             // The padding is part of the field, so touching anywhere in it starts typing.
             Box(Modifier.heightIn(min = height).padding(vertical = 12.dp), propagateMinConstraints = true) { text() }
         })
@@ -531,14 +546,17 @@ private enum class CopyField { Cc, Bcc }
     HorizontalDivider(Modifier.padding(horizontal = Edge))
 }
 
-@Composable private fun Field(label: String, value: String, enabled: Boolean, keyboard: KeyboardOptions, column: Dp?, modifier: Modifier = Modifier,
-                              button: (@Composable () -> Unit)? = null, change: (String) -> Unit) = FieldRow(label, column, button = button) {
+@Composable private fun Field(label: String, value: String, enabled: Boolean, keyboard: KeyboardOptions, column: Dp?,
+                              focus: FocusRequester, next: FocusRequester, button: (@Composable () -> Unit)? = null,
+                              change: (String) -> Unit) = FieldRow(label, column, button = button) {
     // Addresses and subjects wrap so they can be checked, but never contain a line break.
-    Input(value, label, enabled, keyboard, 48.dp, modifier.weight(1f).alignByBaseline()) { change(it.replace(Regex("[\\r\\n]+"), " ")) }
+    Input(value, label, enabled, keyboard, 48.dp, Modifier.weight(1f).alignByBaseline().focusRequester(focus), next) {
+        change(it.replace(Regex("[\\r\\n]+"), " "))
+    }
 }
 
-@Composable private fun Body(editor: Editor, value: TextFieldValue, enabled: Boolean, marks: WordMarks?, change: (TextFieldValue) -> Unit) {
-    val focus = remember { FocusRequester() }
+@Composable private fun Body(editor: Editor, value: TextFieldValue, enabled: Boolean, marks: WordMarks?,
+                             focus: FocusRequester, change: (TextFieldValue) -> Unit) {
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     var focused by rememberSaveable { mutableStateOf(false) }
     val hint = when {

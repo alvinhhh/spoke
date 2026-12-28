@@ -6,16 +6,27 @@ import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityManager
 import androidx.activity.compose.LocalActivity
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Row as HStack
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.launch
 
 internal fun KeyEvent.isPhysicalKeyDown(): Boolean =
     action == KeyEvent.ACTION_DOWN && repeatCount == 0 && !isCanceled &&
@@ -196,19 +207,80 @@ internal fun Mailbox.mailShortcut(code: Int, host: SnackbarHostState, chooseSend
 
 @Composable internal fun keyboardHelpItem(): Item? {
     if (LocalConfiguration.current.keyboard != Configuration.KEYBOARD_QWERTY) return null
-    var showing by remember { mutableStateOf(false) }
-    if (showing) AlertDialog(onDismissRequest = { showing = false }, title = { Text("Keyboard shortcuts") },
-        text = {
-            Text("Ctrl+K    Commands\nG then I    Inbox\nG then E    Done\nG then D    Drafts\nG then L    Outbox\n" +
-                "G then T    Sent\nG then S    Starred\nG then H    Follow-ups\nG then A    All mail\n\n" +
-                "J / K    Next / previous conversation\nEnter    Open conversation\nEnter or R    Reply in a conversation\n" +
-                "A    Reply all\nF    Forward\nE    Done\nS    Star or remove star\nU    Mark read or unread\n" +
-                "H    Snooze\nV    Move to\nL    Labels\n" +
-                "Z    Undo\nC    Compose\n/    Search\n\n" +
-                "In a message draft\nCtrl+Shift+C    Focus Cc\nCtrl+Shift+B    Focus Bcc",
-                Modifier.verticalScroll(rememberScrollState()))
-        }, confirmButton = { TextButton(onClick = { showing = false }) { Text("Close") } })
-    return Item("Keyboard shortcuts") { showing = true }
+    var showing by rememberSaveable { mutableStateOf(false) }
+    val title = "Keyboard shortcuts"
+    if (showing) KeyboardHelp(title) { showing = false }
+    return Item(title) { showing = true }
+}
+
+@Composable private fun KeyboardHelp(title: String, dismiss: () -> Unit) {
+    val scroll = rememberScrollState()
+    val scope = rememberCoroutineScope()
+    val step = with(LocalDensity.current) { 40.dp.toPx() }
+    val close = remember { FocusRequester() }
+    AlertDialog(onDismissRequest = dismiss, title = { Text(title) }, modifier = Modifier.onPreviewKeyEvent {
+        val key = it.nativeKeyEvent
+        if (key.action != KeyEvent.ACTION_DOWN || !key.hasNoModifiers()) return@onPreviewKeyEvent false
+        val distance = when (key.keyCode) {
+            KeyEvent.KEYCODE_DPAD_UP -> -step
+            KeyEvent.KEYCODE_DPAD_DOWN -> step
+            KeyEvent.KEYCODE_PAGE_UP -> -scroll.viewportSize.toFloat()
+            KeyEvent.KEYCODE_PAGE_DOWN -> scroll.viewportSize.toFloat()
+            KeyEvent.KEYCODE_ESCAPE -> { dismiss(); return@onPreviewKeyEvent true }
+            else -> return@onPreviewKeyEvent false
+        }
+        scope.launch { scroll.scrollBy(distance) }
+        true
+    }, text = {
+        Column(Modifier.verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Shortcut("Commands", "Ctrl+K / Meta+K")
+            Shortcut(MailCommand.Compose)
+            Shortcut(MailCommand.Search)
+            Shortcut(MailCommand.Undo)
+
+            Heading("Mail list", Modifier.padding(top = 8.dp))
+            Shortcut("Select next or previous conversation", "J / K")
+            Shortcut("Open conversation", "Enter / Return")
+
+            Heading("Conversation actions", Modifier.padding(top = 8.dp))
+            Text("Select a conversation with J or K, or open it first.", style = MaterialTheme.typography.bodySmall)
+            Shortcut(MailCommand.Done)
+            Shortcut(MailCommand.Star, "Star or remove star")
+            Shortcut(MailCommand.MarkRead, "Mark read or unread")
+            Shortcut(MailCommand.Snooze)
+            Shortcut(MailCommand.Move)
+            Shortcut(MailCommand.Labels)
+
+            Heading("Reading", Modifier.padding(top = 8.dp))
+            Shortcut(MailCommand.Reply.title, "Enter / Return / R")
+            Shortcut(MailCommand.ReplyAll)
+            Shortcut(MailCommand.Forward)
+
+            Heading("Mailboxes", Modifier.padding(top = 8.dp))
+            MailCommand.entries.filter { it.shortcut.startsWith("G ") }.forEach {
+                Shortcut(it.title, it.shortcut.replace("G ", "G then "))
+            }
+
+            Heading("Writing", Modifier.padding(top = 8.dp))
+            Shortcut("Focus Cc", "Ctrl+Shift+C")
+            Shortcut("Focus Bcc", "Ctrl+Shift+B")
+        }
+    }, confirmButton = {
+        TextButton(onClick = dismiss, modifier = Modifier.focusRequester(close).focusProperties { canFocus = true }) { Text("Close") }
+        LaunchedEffect(close) { close.requestFocus() }
+    })
+}
+
+@Composable private fun Shortcut(command: MailCommand, action: String = command.title) =
+    Shortcut(action, command.shortcut)
+
+@Composable private fun Shortcut(action: String, keys: String) {
+    HStack(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
+        horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(action, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+        Text(keys, Modifier.maxShare(0.5f), color = MaterialTheme.colorScheme.primary,
+            style = MaterialTheme.typography.labelLarge, textAlign = TextAlign.End)
+    }
 }
 
 /** Include the notes and section headers in the scroll position, never in the conversation order. */

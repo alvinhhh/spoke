@@ -397,11 +397,11 @@ class MailShortcutsTest {
         assertEquals(MailCommand.Compose, first("write"))
         assertEquals(MailCommand.Archived, first("go to done"))
         assertEquals(MailCommand.Archived, first("archived"))
-        assertEquals(MailCommand.Done, first("done"))
         val unavailable = commands - MailCommand.Done
         for (term in listOf("done", "  ARCHIVE ")) {
-            assertTrue(unavailable.matchingCommands(term, reading = true).isEmpty())
-            assertEquals(MailCommand.Archived, unavailable.matchingCommands(term).first())
+            assertEquals(listOf(MailCommand.Done, MailCommand.Archived), commands.matchingCommands(term, reading = true))
+            assertEquals(listOf(MailCommand.Archived), unavailable.matchingCommands(term, reading = true))
+            assertEquals(listOf(MailCommand.Archived), unavailable.matchingCommands(term))
         }
         assertEquals(MailCommand.Archived, unavailable.matchingCommands("go to done", reading = true).first())
         assertEquals(MailCommand.Snooze, first("snooze"))
@@ -413,7 +413,7 @@ class MailShortcutsTest {
         assertEquals(MailCommand.Restore, first("move inbox"))
         assertEquals(MailCommand.Restore, first("unarchive"))
         assertFalse(MailCommand.Restore in unavailable.matchingCommands("arch"))
-        assertEquals(listOf(MailCommand.Done), commands.matchingCommands("archive", reading = true))
+        assertEquals(listOf(MailCommand.Inbox, MailCommand.Restore), unavailable.matchingCommands("inbox", reading = true))
         assertEquals(MailCommand.Inbox, first("inbox"))
         assertEquals(MailCommand.Outbox, first("scheduled"))
         assertEquals(MailCommand.FollowUps, first("reminders"))

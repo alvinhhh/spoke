@@ -199,9 +199,9 @@ internal class Mailbox(
     private var beneath = Place.Mail
     private var otherNotice by mutableStateOf<Notice?>(null)
     private val backInInbox = Notice("Back in Inbox")
-    internal val mailActions = MailActionNotices(inScope = {
-        account(it.accountId) != null && (filter == null || filter == it.accountId)
-    }, elapsed = host::elapsedMillis) { notice === it }
+    private fun inMailScope(key: ThreadKey) =
+        account(key.accountId) != null && (filter == null || filter == key.accountId)
+    internal val mailActions = MailActionNotices(inScope = ::inMailScope, elapsed = host::elapsedMillis) { notice === it }
     private val sendNotices = SendNotices(scope, host, eligible = { owner, item ->
         !removing && canChangeSend(item) && account(owner.id) == owner && (filter == null || filter == owner.id)
     }) { finishSendNotice(it, performed = true) }
@@ -838,6 +838,7 @@ internal class Mailbox(
         work {
             var receipt: Receipt? = null
             try { receipt = run(keys) }
+            catch (e: Exception) { mailActionFailed(keys, e) }
             finally {
                 val done = receipt
                 val count = done?.changed ?: 0
@@ -845,7 +846,7 @@ internal class Mailbox(
                 mailActions.complete(number, count, affected, destination,
                     message = if (count == 1) one else "$count threads $many",
                     name = name.takeIf { count == keys.size }, eligible = { canNameArchive(archiveKey) }) {
-                    if (done != null) undo(done, readArchive?.takeIf { affected.singleOrNull() == it })
+                    if (done != null) undo(done, affected, readArchive?.takeIf { affected.singleOrNull() == it })
                 }
                 finishEdit()
                 if (opened in keys) loadThread()
@@ -853,14 +854,22 @@ internal class Mailbox(
             }
         }
     }
-    private fun undo(receipt: Receipt, readArchive: ThreadKey?) = work {
+
+    private fun mailActionFailed(keys: List<ThreadKey>, error: Exception, undo: Boolean = false) {
+        if (error is CancellationException) throw error
+        // A late failure must not cover the Undo in another mailbox.
+        if (!keys.all(::inMailScope)) return
+        notice = Notice(if (undo && error.code == "conflict") "This mail has changed since. It was not undone."
+            else error.description())
+    }
+
+    private fun undo(receipt: Receipt, affected: List<ThreadKey>, readArchive: ThreadKey?) = work {
         var restored: ThreadKey? = null
         try {
             engine.undo(receipt.receipt)
             restored = readArchive
-        } catch (e: MailError) {
-            if (e.code != "conflict") throw e
-            notice = Notice("This mail has changed since. It was not undone.")
+        } catch (e: Exception) {
+            mailActionFailed(affected, e, undo = true)
         } finally {
             loadList(0, restored)
             if (opened != null) loadThread()
@@ -1267,7 +1276,10 @@ internal class Mailbox(
         cancelThreadDraft()
         labeling = Labeling(organizer, scope, account, thread, { notice = it }, { reload(); loadThread() },
             mailActions::submit) { number, receipt, keys ->
-            mailActions.complete(number, receipt?.changed ?: 0, receipt?.affected(keys).orEmpty()) { receipt?.let { undo(it, readArchive = null) } }
+            val affected = receipt?.affected(keys).orEmpty()
+            mailActions.complete(number, receipt?.changed ?: 0, affected) {
+                receipt?.let { undo(it, affected, readArchive = null) }
+            }
             if (receipt == null || receipt.changed == 0) return@Labeling
             if (opened in keys) closeThread()
             reload(); records.refresh()

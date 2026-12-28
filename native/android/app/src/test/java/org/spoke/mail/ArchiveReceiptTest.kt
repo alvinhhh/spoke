@@ -325,6 +325,58 @@ class ArchiveReceiptTest {
         assertTrue(fixture.fake.thread(quote).all { it.folder == "archive" })
     }
 
+    @Test fun lateDoneFailureCannotCoverAnotherAccountsUndo() = failedAfterSwitch(undo = false)
+    @Test fun lateUndoConflictCannotCoverAnotherAccountsUndo() = failedAfterSwitch(undo = true)
+
+    private fun failedAfterSwitch(undo: Boolean) = runTest {
+        val fixture = open()
+        val vm = fixture.vm
+        if (undo) {
+            vm.act(Target.One(quote), Mutation.archive)
+            runCurrent()
+        }
+        vm.act(Target.One(weekend), Mutation.archive)
+        runCurrent()
+        fixture.main.holding = true
+        try {
+            if (undo) {
+                fixture.fake.failures["undo"] = "conflict"
+                vm.notice!!.perform()
+            } else {
+                fixture.fake.failures["mutate"] = "offline"
+                vm.act(Target.One(quote), Mutation.archive)
+            }
+            vm.narrow(weekend.accountId)
+            val personal = vm.notice!!
+            fixture.main.resume()
+            runCurrent()
+            assertSame(personal, vm.notice)
+            fixture.fake.failures.clear()
+            personal.perform()
+            runCurrent()
+            assertTrue(fixture.fake.thread(weekend).all { it.folder == "inbox" })
+            assertTrue(fixture.fake.thread(quote).all { it.folder == if (undo) "archive" else "inbox" })
+            assertNull(vm.notice)
+        } finally { fixture.main.resume() }
+    }
+
+    @Test fun partialUndoFailureStillAppearsInTheOnlyAccountThatChanged() = runTest {
+        val fixture = open()
+        val vm = fixture.vm
+        fixture.fake.mutationCounts.addLast(1)
+        vm.toggle(quote)
+        vm.toggle(weekend)
+        vm.act(Target.Selection, Mutation.archive)
+        runCurrent()
+        val moved = listOf(quote, weekend).single { key -> fixture.fake.thread(key).all { it.folder == "archive" } }
+        vm.narrow(moved.accountId)
+        runCurrent()
+        fixture.fake.failures["undo"] = "offline"
+        vm.notice!!.perform()
+        runCurrent()
+        assertEquals(MailError("offline").description, vm.notice?.text)
+    }
+
     @Test fun staleCompletionAfterDismissalCannotRestoreAnObsoleteUndo() {
         val queue = MailActionNotices { true }
         val first = queue.submit()

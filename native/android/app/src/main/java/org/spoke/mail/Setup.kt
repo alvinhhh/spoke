@@ -528,13 +528,34 @@ private fun MailSettings.unavailableReason() = when {
         onKeyboardAction = perform?.let { { _ -> it() } })
 }
 
+private class ServerFocus {
+    val host = FocusRequester()
+    val port = FocusRequester()
+    val user = FocusRequester()
+}
+
 @Composable private fun ServersStep(form: ServerForm, known: Boolean, editAddress: () -> Unit, review: () -> Unit) {
     var typing by remember { mutableStateOf(false) }
     val expanded = form.detailsExpanded
-    val incomingFocus = remember { FocusRequester() }
-    val smtpFocus = remember { FocusRequester() }
+    val incoming = remember { ServerFocus() }
+    val outgoing = remember { ServerFocus() }
+    fun invalidDetail() = when {
+        form.port.number() == null -> incoming.port
+        form.user.text.isBlank() -> incoming.user
+        form.smtpPort.number() == null -> outgoing.port
+        form.smtpUser.text.isBlank() -> outgoing.user
+        else -> null
+    }
     LaunchedEffect(form) {
-        if (!expanded && form.host.text.isBlank()) incomingFocus.requestFocus()
+        if (!expanded && form.host.text.isBlank()) incoming.host.requestFocus()
+    }
+    // A collapsed field has no focus target until the expanded form is composed.
+    var pendingFocus by remember(form, form.provider) { mutableStateOf<FocusRequester?>(null) }
+    pendingFocus?.let { target ->
+        LaunchedEffect(target) {
+            target.requestFocus()
+            pendingFocus = null
+        }
     }
     Line(form.email, inset = 0.dp, trailing = {
         Text("Edit", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
@@ -548,27 +569,29 @@ private fun MailSettings.unavailableReason() = when {
     }, detail = if (expanded) null else form.portSummary(), inset = 0.dp, trailing = {
         Icon(if (expanded) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown, null)
     }) { form.detailsExpanded = !expanded }
-    if (!expanded && (form.port.number() == null || form.smtpPort.number() == null ||
-        form.user.text.isBlank() || form.smtpUser.text.isBlank())) {
+    if (!expanded && invalidDetail() != null) {
         Note("Open Ports and security to check ports and user names.", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
     }
     if (expanded) Heading("Incoming mail", Modifier.padding(top = 8.dp, bottom = 4.dp))
     val showHints = known || form.provider == Provider.pop3 || form.host.text.isNotBlank() || form.smtpHost.text.isNotBlank()
     key(form.provider) {
-        Server("Incoming", form.host, form.port, form.user, form.provider.protocol, showHints, expanded,
-            Modifier.focusRequester(incomingFocus)) {
-            smtpFocus.requestFocus()
+        Server("Incoming", form.host, form.port, form.user, form.provider.protocol, showHints, expanded, incoming) {
+            outgoing.host.requestFocus()
         }
     }
     if (expanded) {
         EncryptionChoice("Incoming encryption", form.incomingStartTls, form.provider, form::encryptIncoming)
         Heading("Outgoing mail", Modifier.padding(top = 24.dp, bottom = 4.dp))
     } else Spacer(Modifier.height(12.dp))
-    Server("Outgoing", form.smtpHost, form.smtpPort, form.smtpUser, "SMTP", showHints, expanded,
-        Modifier.focusRequester(smtpFocus)) {
+    Server("Outgoing", form.smtpHost, form.smtpPort, form.smtpUser, "SMTP", showHints, expanded, outgoing) {
+        val detail = invalidDetail()
         when {
-            form.host.text.isBlank() -> incomingFocus.requestFocus()
-            form.smtpHost.text.isBlank() -> smtpFocus.requestFocus()
+            form.host.text.isBlank() -> incoming.host.requestFocus()
+            form.smtpHost.text.isBlank() -> outgoing.host.requestFocus()
+            detail != null -> {
+                form.detailsExpanded = true
+                pendingFocus = detail
+            }
             else -> review()
         }
     }
@@ -595,14 +618,18 @@ private fun encryption(startTls: Boolean, incoming: Provider? = null) = when {
 }
 
 @Composable private fun Server(direction: String, host: TextFieldState, port: TextFieldState, user: TextFieldState,
-                               protocol: String, showHints: Boolean, expanded: Boolean, modifier: Modifier, next: () -> Unit) {
+                               protocol: String, showHints: Boolean, expanded: Boolean, focus: ServerFocus, next: () -> Unit) {
     val hint = if (showHints && host.text.isBlank()) "Enter your provider’s $protocol server." else null
-    Input(host, "$direction server", KeyboardType.Uri, modifier.fillMaxWidth(),
-        hint = hint, example = if (showHints) null else "${protocol.lowercase()}.example.com",
-        perform = if (expanded) null else next)
+    Input(host, "$direction server", KeyboardType.Uri, Modifier.fillMaxWidth().focusRequester(focus.host),
+        hint = hint, example = if (showHints) null else "${protocol.lowercase()}.example.com") {
+        if (expanded) focus.port.requestFocus() else next()
+    }
     if (!expanded) return
-    Input(port, "$direction port", KeyboardType.Number, Modifier.fillMaxWidth().padding(top = 8.dp), digits = true)
-    Input(user, "$direction user name", KeyboardType.Email, Modifier.fillMaxWidth().padding(top = 8.dp),
+    val below = Modifier.fillMaxWidth().padding(top = 8.dp)
+    Input(port, "$direction port", KeyboardType.Number, below.focusRequester(focus.port), digits = true) {
+        focus.user.requestFocus()
+    }
+    Input(user, "$direction user name", KeyboardType.Email, below.focusRequester(focus.user),
         hint = if (user.text.isBlank()) "Enter your user name." else null, perform = next)
 }
 

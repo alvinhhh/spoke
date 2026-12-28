@@ -46,9 +46,8 @@ internal fun List<MailCommand>.matchingCommands(query: String, reading: Boolean 
         return filter { it == MailCommand.Move }
     if (reading && words.singleOrNull() == "snooze") return filter { it == MailCommand.Snooze }
     if (words.singleOrNull() in listOf("done", "archive")) {
-        // "Archive" is also a substring of "unarchive". It must never move a message back.
-        val target = if (reading || MailCommand.Done in this) MailCommand.Done else MailCommand.Archived
-        return filter { it == target }
+        // Keep Enter on Done when available. Always offer the folder, never unarchive.
+        return listOf(MailCommand.Done, MailCommand.Archived).filter { it in this }
     }
     return filter { command ->
         val title = command.title.lowercase()

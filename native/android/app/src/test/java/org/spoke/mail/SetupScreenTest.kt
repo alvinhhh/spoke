@@ -104,6 +104,49 @@ class SetupScreenTest {
         }
     }
 
+    @Config(qualifiers = "w320dp-h400dp-420dpi")
+    @Test fun nextRevealsInvalidServerDetailsAndKeepsTypedValuesThroughRetry() {
+        host.settings = Settings(sample = false)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openAddress()
+            input("Email address").performTextInput("ada@studio.example")
+            input("Email address").performImeAction()
+            input("Incoming server").performTextInput("imap.studio.example")
+            input("Incoming server").performImeAction()
+            input("Outgoing server").assertIsFocused().performTextInput("smtp.studio.example")
+            fun toggleDetails() = rule.onNode(hasText("Ports and security") and hasClickAction())
+                .performScrollTo().performClick()
+            toggleDetails()
+            input("Incoming port").performScrollTo().performTextReplacement("65536")
+            input("Incoming user name").performScrollTo().performTextReplacement("ada")
+            input("Outgoing port").performScrollTo().performTextReplacement("2525")
+            input("Outgoing user name").performScrollTo().performTextClearance()
+            toggleDetails()
+            next().assertIsNotEnabled()
+            input("Outgoing server").performScrollTo().performClick().performImeAction()
+            input("Incoming port").assertIsFocused().assertIsDisplayed().assertTextContains("65536")
+                .assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Error))
+                .performTextReplacement("1993")
+            input("Incoming port").performImeAction()
+            input("Incoming user name").assertIsFocused().assertTextContains("ada").performImeAction()
+            input("Outgoing server").assertIsFocused().assertTextContains("smtp.studio.example").performImeAction()
+            input("Outgoing port").assertIsFocused().assertTextContains("2525").performImeAction()
+            input("Outgoing user name").assertIsFocused()
+            next().assertIsNotEnabled()
+            toggleDetails()
+            input("Outgoing server").performScrollTo().performClick().performImeAction()
+            input("Outgoing user name").assertIsFocused().assertIsDisplayed().performTextInput("sender")
+            input("Outgoing user name").performImeAction()
+            rule.onNodeWithText("imap.studio.example").assertExists()
+            rule.onNodeWithText("IMAP, port 1993, TLS").assertExists()
+            rule.onNodeWithText("SMTP, port 2525, TLS").assertExists()
+            rule.onNodeWithText("User name ada").assertExists()
+            rule.onNodeWithText("User name sender").assertExists()
+            connect().assertIsNotEnabled()
+            assertTrue(host.fake.operations("connectStandard").isEmpty())
+        }
+    }
+
     @Test fun keyboardMovesThroughTheServerFieldsAndStopsBeforeSignIn() {
         host.settings = Settings(sample = false)
         ActivityScenario.launch(MainActivity::class.java).use {

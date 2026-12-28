@@ -243,8 +243,8 @@ private val Outbox.actionLabel: String
     val scroll = rememberScrollState()
     var preview by rememberSaveable { mutableStateOf(false) }
     var undoSend by rememberSaveable { mutableStateOf(false) }
-    var left by remember { mutableStateOf(false) }
-    var right by remember { mutableStateOf(false) }
+    var left by rememberSaveable { mutableStateOf(false) }
+    var right by rememberSaveable { mutableStateOf(false) }
     var licenses by rememberSaveable { mutableStateOf(false) }
     var pairing by rememberSaveable { mutableStateOf(false) }
     if (pairing && vm.sample) { PairingPage(vm.pairing, messages, modifier, close = { pairing = false }); return }
@@ -274,14 +274,15 @@ private val Outbox.actionLabel: String
             if (!vm.sample) SignInOptions(vm, activity)
             // What covers every mailbox comes first. Each section after it has one line for each mailbox.
             Section("Mail list")
-            Line("Message preview", detail = settings.preview.title) { preview = true }
+            keyboardHelpItem()?.let { Line(it.text, onClick = it.action) }
+            Preference("Message preview", settings.preview.title) { preview = true }
             Toggle("Mark as read when opened", settings.markReadOnOpen) {
                 vm.change(settings.copy(markReadOnOpen = it))
             }
-            Line("Swipe right", detail = settings.right.title) { right = true }
-            Line("Swipe left", detail = settings.left.title) { left = true }
+            Preference("Swipe right", settings.right.title) { right = true }
+            Preference("Swipe left", settings.left.title) { left = true }
             Section("Sending")
-            Line("Undo send", detail = settings.undoSend.title) { undoSend = true }
+            Preference("Undo send", settings.undoSend.title) { undoSend = true }
             Section("Suggestions")
             Text("Summaries and replies, written on this device", Modifier.padding(horizontal = Edge, vertical = 4.dp),
                 MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
@@ -310,6 +311,16 @@ private val Outbox.actionLabel: String
     val swipes = Swipe.entries.map { it to it.title }
     if (left) Choice("Swipe left", swipes, settings.left, dismiss = { left = false }) { vm.change(settings.copy(left = it)) }
     if (right) Choice("Swipe right", swipes, settings.right, dismiss = { right = false }) { vm.change(settings.copy(right = it)) }
+}
+
+/** Keep the value beside its label when both fit on one line. */
+@Composable private fun Preference(title: String, value: String, choose: () -> Unit) {
+    FlowRow(Modifier.fillMaxWidth().clickable(role = Role.Button, onClick = choose)
+        .heightIn(min = 48.dp).padding(horizontal = Edge, vertical = 8.dp),
+        horizontalArrangement = Arrangement.SpaceBetween, verticalArrangement = Arrangement.Center) {
+        Text(title, Modifier.padding(end = 12.dp), style = MaterialTheme.typography.bodyLarge)
+        Text(value, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge)
+    }
 }
 
 /** The notices that the licenses of the software in this app ask for. */

@@ -656,6 +656,66 @@ class ScreenTest {
         for (option in InboxPreview.entries) assertEquals(option, InboxPreview.restored(option.name, false))
     }
 
+    @Config(qualifiers = "w411dp-h891dp-420dpi-nokeys")
+    @Test fun touchOnlyMailAndSettingsOmitKeyboardHelp() {
+        start()
+        touch("More")
+        rule.onNodeWithText("Keyboard shortcuts").assertDoesNotExist()
+        tap("Settings")
+        row("Message preview").assertExists()
+        rule.onNodeWithText("Keyboard shortcuts").assertDoesNotExist()
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-mdpi-keysexposed-qwerty")
+    @Test fun keyboardHelpDistinguishesActionsFromDestinationsAndSupportsPaging() {
+        start()
+        touch("More"); tap("Keyboard shortcuts")
+        fun shortcut(action: String, keys: String) =
+            rule.onNode(hasText(action) and hasText(keys)).performScrollTo().assertIsDisplayed()
+        shortcut("Open conversation", "Enter / Return")
+        shortcut("Done", "E")
+        shortcut("Star or remove star", "S")
+        shortcut("Mark read or unread", "U")
+        shortcut("Snooze", "H")
+        shortcut("Move to", "V")
+        shortcut("Labels", "L")
+        shortcut("Reply", "Enter / Return / R")
+        shortcut("Go to Done", "G then E")
+        shortcut("Go to Starred", "G then S")
+        shortcut("Go to Follow-ups", "G then H")
+        shortcut("Go to Outbox", "G then L")
+        tap("Close")
+
+        touch("More"); tap("Settings")
+        row("Keyboard shortcuts").performScrollTo().performClick()
+        val commands = rule.onNode(hasText("Commands") and hasText("Ctrl+K / Meta+K"))
+        commands.assertIsDisplayed()
+        val close = row("Close").assertIsFocused()
+        close.performKeyInput { pressKey(Key.PageDown) }
+        commands.assertIsNotDisplayed()
+        close.performKeyInput { pressKey(Key.PageUp) }
+        commands.assertIsDisplayed()
+        close.performKeyInput { pressKey(Key.Escape) }
+        commands.assertDoesNotExist()
+        rule.onNode(hasText("Settings") and isHeading()).assertIsDisplayed()
+        assertTrue(mutations().isEmpty())
+    }
+
+    @Test fun recreatingSettingsKeepsTheSwipeDirectionAndCurrentChoice() {
+        start()
+        touch("More"); tap("Settings")
+        row("Swipe left").performScrollTo().assert(hasText("Done")).performClick()
+        activity.recreate(); rule.waitForIdle()
+        fun option(text: String) = rule.onNode(hasText(text) and
+            SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton))
+        option("Done").assertIsSelected()
+        option("Star").performClick()
+        row("Swipe left").assert(hasText("Star"))
+        row("Swipe right").assert(hasText("Mark read or unread"))
+        assertEquals(Swipe.Star, host.settings.left)
+        assertEquals(Swipe.Read, host.settings.right)
+    }
+
     @Test fun undoSendPickerAnnouncesTheSelectedDurationAndUpdatesSettings() {
         start()
         touch("More"); tap("Settings")
@@ -908,7 +968,7 @@ class ScreenTest {
         input.performTextInput("reply")
         input.performImeAction()
         field("Search commands").assertDoesNotExist()
-        field("Message").assertIsDisplayed().performTextInput("Please hold this quote.")
+        field("Message").assertIsFocused().assertIsDisplayed().performTextInput("Please hold this quote.")
         val request = fake.operations("beginReply").single()
         assertEquals(JsonPrimitive("work"), request["accountId"])
         assertEquals(JsonPrimitive("quote"), request["threadId"])
@@ -981,6 +1041,35 @@ class ScreenTest {
         quote.assertIsDisplayed()
         assertTrue(mutations().isEmpty())
         assertTrue(fake.operations("beginReply").isEmpty())
+    }
+
+    @Test fun doneSearchCanOpenTheFolderWithoutFilingAndRestoreOnlyTheChosenThread() {
+        start()
+        quote.performClick()
+        rule.waitForIdle()
+        composerKey(KeyEvent.KEYCODE_K, KeyEvent.META_META_ON)
+        val input = field("Search commands")
+        input.assertIsFocused().performTextInput("done")
+        input.assert(hasStateDescription("Done"))
+        rule.onNodeWithText("Go to Done").assertIsDisplayed()
+        input.performKeyInput { pressKey(Key.DirectionDown); pressKey(Key.Enter) }
+        row("Forwarding request").assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        assertTrue(mutations().isEmpty())
+        val key = requireNotNull(mailbox.opened)
+
+        touch("More")
+        tap("Commands")
+        input.assertIsFocused().performTextInput("done")
+        input.assert(hasStateDescription("Go to Done"))
+        touch("Clear search")
+        input.performTextInput("inbox")
+        input.assert(hasStateDescription("Go to Inbox"))
+        tap("Move to Inbox")
+        rule.waitForIdle()
+        val request = fake.operations("mutate").single()
+        assertEquals(Json.encodeToJsonElement(listOf(key)), request["keys"])
+        assertEquals(JsonPrimitive("inbox"), request.getValue("action").jsonObject["folder"])
     }
 
     @Test fun commandDoneAndKeyboardUndoReturnTheSameMessageToTheInbox() {
@@ -1120,7 +1209,7 @@ class ScreenTest {
         composerKey(KeyEvent.KEYCODE_K, KeyEvent.META_CTRL_ON)
         field("Search commands").assertIsFocused().performTextInput("reply")
         field("Search commands").performKeyInput { pressKey(Key.Enter) }
-        field("Message").performClick().performTextInput("Keep this text.")
+        field("Message").assertIsFocused().performTextInput("Keep this text.")
         composerKey(KeyEvent.KEYCODE_K, KeyEvent.META_CTRL_ON)
         field("Search commands").assertDoesNotExist()
         field("Message").assertTextContains("Keep this text.", substring = true)
@@ -1151,6 +1240,39 @@ class ScreenTest {
         field("Cc").assertTextContains("team@")
         field("To").assertTextContains("maya@")
         shown("From alex@harbor.example")
+    }
+
+    @Test fun returnAndImeNextFollowTheReplyFieldsWithoutEditingHeaders() {
+        start()
+        quote.performClick()
+        rule.waitForIdle()
+        composerKey(KeyEvent.KEYCODE_ENTER, 0)
+        field("Message").assertIsFocused()
+        val vm = mailbox
+        val before = rule.runOnIdle { vm.editor!!.draft }
+        assertEquals(ThreadKey("work", "quote"), before.key)
+
+        field("To").performClick().performImeAction()
+        field("Subject").assertIsFocused()
+        composerKey(KeyEvent.KEYCODE_NUMPAD_ENTER, 0)
+        field("Message").assertIsFocused()
+
+        tap("Cc/Bcc")
+        field("To").performClick().assertIsFocused()
+        composerKey(KeyEvent.KEYCODE_ENTER, 0)
+        field("Cc").assertIsFocused().performImeAction()
+        field("Bcc").assertIsFocused()
+        composerKey(KeyEvent.KEYCODE_ENTER, 0)
+        field("Subject").assertIsFocused().performImeAction()
+        field("Message").assertIsFocused()
+        rule.runOnIdle { assertEquals(before, vm.editor!!.draft) }
+
+        field("Message").performTextInput("Line one")
+        composerKey(KeyEvent.KEYCODE_ENTER, 0)
+        field("Message").assertIsFocused().performTextInput("Line two")
+        field("Message").assertTextContains("Line one\nLine two", substring = true)
+        assertEquals(1, fake.operations("beginReply").size)
+        assertTrue(fake.outbox.isEmpty())
     }
 
     @Test fun replyShortcutsRevealCcFromTheBodyWithoutEditingTheDraftOrChangingSender() {

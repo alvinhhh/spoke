@@ -69,6 +69,21 @@ final class ReaderHistory {
     }
 }
 
+private struct ReceivingMailbox: View {
+    let account: MailAccount
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Image(systemName: "tray").font(.caption)
+            Text(verbatim: account.email + (account.sample ? " · " + account.shortName : ""))
+                .mailAddressLayout()
+        }
+        .font(.callout).foregroundStyle(MailColor.secondary)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Mailbox " + account.email)
+    }
+}
+
 #if os(macOS)
 struct ConversationHeading: View {
     let subject: String
@@ -85,11 +100,8 @@ struct ConversationHeading: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .accessibilityAddTraits(.isHeader)
             if let account, message == nil || account.id == message?.accountId {
-                let direct = message?.to.contains { $0.caseInsensitiveCompare(account.email) == .orderedSame } == true
-                Text(verbatim: (direct ? "To " : "Mailbox  ") + account.email + (account.sample ? " · " + account.shortName : ""))
-                    .mailAddressLayout().font(.callout).foregroundStyle(MailColor.secondary)
+                ReceivingMailbox(account: account)
                     .lineLimit(2).truncationMode(.middle)
-                    .accessibilityLabel("Mailbox " + account.email)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -210,12 +222,9 @@ struct ReadingPane: View {
                         subject
                     }
                     if let account = model.currentAccount, account.id == row.accountId {
-                        let direct = visible.last?.to.contains(where: { $0.caseInsensitiveCompare(account.email) == .orderedSame }) == true
-                        Text(verbatim: (direct ? "To " : "Mailbox  ") + account.email + (account.sample ? " · " + account.shortName : "")).mailAddressLayout()
-                            .font(.callout).foregroundStyle(MailColor.secondary)
+                        ReceivingMailbox(account: account)
                             .fixedSize(horizontal: false, vertical: true)
                             .padding(.top, 6)
-                            .accessibilityLabel("Mailbox " + account.email)
                     }
                     #endif
                     if !delivered.isEmpty { PendingReply(key: row.id) }
@@ -467,19 +476,23 @@ private struct PendingReply: View {
                     VStack(alignment: .leading, spacing: 3) {
                         if replies.count == 1 {
                             TimelineView(.periodic(from: .now, by: 60)) { context in
-                                Text(first.date <= context.date
-                                     ? "Reply waiting to send · Due \(first.deliveryTime)"
-                                     : "Reply scheduled for \(first.deliveryTime)")
+                                let time = first.date.deliveryTime(relativeTo: context.date)
+                                Text(first.date <= context.date ? "Waiting to send · \(time)" : "Reply scheduled · \(time)")
+                            }
+                            if let recipient = first.recipientLine {
+                                Text(verbatim: recipient).mailAddressLayout()
+                                    .lineLimit(1).truncationMode(.middle)
+                                    .help(Text(verbatim: recipient))
                             }
                             if first.doneAfterSend == true {
-                                Text("Move to Done after sending").foregroundStyle(MailColor.secondary)
+                                Text("Moves to Done after sending").foregroundStyle(MailColor.secondary)
                             }
                         } else {
                             Text("\(replies.count) replies in Outbox")
                         }
                     }.multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
-                    Text("Manage").fontWeight(.medium).foregroundStyle(MailColor.ink)
+                    Text("Outbox").fontWeight(.medium).foregroundStyle(MailColor.ink)
                     Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
                 }
                 .font(.callout).foregroundStyle(MailColor.read)

@@ -376,15 +376,14 @@ final class MessageLinksTests: XCTestCase {
     @MainActor private final class Reader {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 300), styleMask: [.titled],
                               backing: .buffered, defer: false)
-        let view = LinkedTextView(usingTextLayoutManager: false)
+        let view = LinkedTextView.reader()
         var chosen = [String]()
 
         init(_ text: NSAttributedString) {
             window.isReleasedWhenClosed = false
-            view.isEditable = false
             view.frame = NSRect(x: 0, y: 0, width: 600, height: 300)
             window.contentView?.addSubview(view)
-            view.textStorage?.setAttributedString(text)
+            view.replaceMessage(text)
             view.activate = { [weak self] in self?.chosen.append($0) }
         }
 
@@ -418,6 +417,47 @@ final class MessageLinksTests: XCTestCase {
             NSApplication.shared.postEvent(try event(.leftMouseUp, at: point), atStart: true)
             window.makeFirstResponder(view)
             view.mouseDown(with: try event(.leftMouseDown, at: point))
+        }
+    }
+
+    @MainActor func testLinkLayoutProbesKeepSelectionAndHitTestingAtActualWidth() throws {
+        let record = twoLinks()
+        let review = try XCTUnwrap(LinkReview(record))
+        let reader = Reader(render(record, review: review))
+        defer { reader.window.close() }
+        let view = reader.view
+        let container = try XCTUnwrap(view.textContainer)
+        let link = range(of: proof, in: record)
+        let target = try reader.point(in: link)
+        let original = container.size
+        let frame = view.frame
+        let selected = range(of: "Sam Rivera", in: record)
+        view.setSelectedRange(selected)
+        for width: CGFloat? in [nil, 0, -1, .nan, .infinity] {
+            XCTAssertNil(view.measureMessage(width: width))
+        }
+        let narrow = try XCTUnwrap(view.measureMessage(width: 120))
+        let wide = try XCTUnwrap(view.measureMessage(width: 560))
+        XCTAssertGreaterThan(narrow.height, wide.height)
+        XCTAssertEqual(view.measureMessage(width: 120), narrow)
+        XCTAssertEqual(view.measureMessage(width: 560), wide)
+        XCTAssertEqual(container.size, original)
+        XCTAssertEqual(view.frame, frame)
+        XCTAssertEqual(view.selectedRange(), selected)
+        try reader.pressLink(target)
+        XCTAssertEqual(reader.chosen, [review.identifier(at: link.location)])
+    }
+
+    @MainActor func testReplacingMessageInvalidatesBothWidthsEvenWhenOnlyFontChanges() throws {
+        let reader = Reader(NSAttributedString(string: ""))
+        defer { reader.window.close() }
+        let view = reader.view
+        let text = String(repeating: "Line of type ", count: 12)
+        view.replaceMessage(NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 12)]))
+        let small = try [160, 400].map { try XCTUnwrap(view.measureMessage(width: CGFloat($0))) }
+        view.replaceMessage(NSAttributedString(string: text, attributes: [.font: NSFont.systemFont(ofSize: 24)]))
+        for size in small {
+            XCTAssertGreaterThan(try XCTUnwrap(view.measureMessage(width: size.width)).height, size.height)
         }
     }
 

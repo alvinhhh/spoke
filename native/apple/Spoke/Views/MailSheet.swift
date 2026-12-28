@@ -3,10 +3,10 @@ import SwiftUI
 struct SheetFrame<Content: View>: View {
     let title: String
     let doneTitle: String
-    let idealHeight: CGFloat
+    let idealHeight: CGFloat?
     let done: () -> Void
     let content: Content
-    init(_ title: String, doneTitle: String = "Done", idealHeight: CGFloat = 535,
+    init(_ title: String, doneTitle: String = "Done", idealHeight: CGFloat? = 535,
          done: @escaping () -> Void, @ViewBuilder content: () -> Content) {
         self.title = title
         self.idealHeight = idealHeight
@@ -54,7 +54,7 @@ struct SheetFrame<Content: View>: View {
             content.frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         #if os(macOS)
-        .frame(minWidth: 460, idealWidth: 490, minHeight: min(435, idealHeight), idealHeight: idealHeight)
+        .frame(minWidth: 460, idealWidth: 490, minHeight: idealHeight.map { min(435, $0) }, idealHeight: idealHeight)
         .background(MailColor.paper)
         .presentationBackground(MailColor.paper)
         #endif
@@ -151,16 +151,20 @@ struct MailSheet: View {
         catch { if !Task.isCancelled { queueFailed = true } }
     }
 
-    private var outboxHeight: CGFloat {
+    private var outboxHeight: CGFloat? {
         guard !model.visibleOutbox.isEmpty, !queueFailed else { return 265 }
+        #if os(macOS)
+        // A single row determines the size, including a wrapping subject or inline time editor.
+        if model.visibleOutbox.count == 1 { return nil }
+        #endif
         let height = model.visibleOutbox.prefix(4).reduce(CGFloat(100)) { height, item in
-            height + (item.state == "uncertain" ? 174 : 115)
+            height + (item.state == "uncertain" ? 174 : 115) + (item.recipientLine == nil ? 0 : 23)
         }
         return min(height + (editingTime == nil ? 0 : 80), 535)
     }
 
     private var queue: some View {
-        SheetFrame(model.outboxThread == nil ? "Outbox" : "Replies in Outbox", idealHeight: outboxHeight, done: close) {
+        SheetFrame(model.outboxThread == nil ? "Outbox" : "Outbox · This thread", idealHeight: outboxHeight, done: close) {
             if queueFailed {
                 ContentUnavailableView {
                     Label("Couldn’t load Outbox", systemImage: "tray.and.arrow.up")
@@ -170,21 +174,29 @@ struct MailSheet: View {
             } else if model.visibleOutbox.isEmpty {
                 ContentUnavailableView(model.outboxThread == nil ? "Outbox is empty" : "No pending replies", systemImage: "tray.and.arrow.up")
             } else {
-                List {
-                    ForEach(model.visibleOutbox) { item in
-                        queueRow(item)
-                            .listRowInsets(EdgeInsets(top: 14, leading: 19, bottom: 14, trailing: 16))
-                            .listRowBackground(MailColor.paper)
+                // Keep the footer at its natural height. SheetFrame otherwise
+                // gives it half the available space, clipping the send controls.
+                VStack(spacing: 0) {
+                    #if os(macOS)
+                    if model.visibleOutbox.count == 1, let message = model.visibleOutbox.first {
+                        queueRow(message)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 19).padding(.vertical, 14)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        queueList
                     }
-                }
-                .listStyle(.plain)
-                .scrollContentBackground(.hidden)
-                .background(MailColor.paper)
-                if model.visibleOutbox.contains(where: { $0.state == "queued" }) {
-                    Text("This device must be awake and online to send.")
-                        .font(.callout).foregroundStyle(MailColor.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 19).padding(.vertical, 12)
+                    #else
+                    queueList
+                    #endif
+                    if model.visibleOutbox.contains(where: { $0.state == "queued" }) {
+                        ComposerRule()
+                        Text("Scheduled mail waits until Spoke is open and online.")
+                            .font(.callout).foregroundStyle(MailColor.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 19).padding(.vertical, 12)
+                    }
                 }
             }
         }.task { await refreshQueue() }
@@ -208,6 +220,19 @@ struct MailSheet: View {
             }
     }
 
+    private var queueList: some View {
+        List {
+            ForEach(model.visibleOutbox) { item in
+                queueRow(item)
+                    .listRowInsets(EdgeInsets(top: 14, leading: 19, bottom: 14, trailing: 16))
+                    .listRowBackground(MailColor.paper)
+            }
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+        .background(MailColor.paper)
+    }
+
     private func queueRow(_ item: MailQueue) -> some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 10) {
@@ -216,15 +241,22 @@ struct MailSheet: View {
                 }
                 Spacer(minLength: 0)
                 if item.state == "queued", item.doneAfterSend == true {
-                    Text("Move to Done after sending").font(.callout).foregroundStyle(MailColor.secondary)
+                    Text("Moves to Done after sending").font(.callout).foregroundStyle(MailColor.secondary)
                 } else if item.state == "sending" {
                     Text("Sending…").foregroundStyle(MailColor.secondary)
                 } else if item.state == "failed" {
                     Text("Couldn’t send").foregroundStyle(MailColor.accent)
                 }
             }
-            Text(item.subject.isEmpty ? "(No subject)" : item.subject)
-                .font(.headline).foregroundStyle(MailColor.ink).lineLimit(3)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: item.subject.isEmpty ? "(No subject)" : item.subject)
+                    .font(.headline).foregroundStyle(MailColor.ink).lineLimit(3)
+                if let recipient = item.recipientLine {
+                    Text(verbatim: recipient).font(.callout).foregroundStyle(MailColor.read)
+                        .lineLimit(1).truncationMode(.middle)
+                        .help(Text(verbatim: recipient))
+                }
+            }
             if item.state == "uncertain" {
                 Text("Delivery unconfirmed. Check Sent before trying again.").foregroundStyle(MailColor.accent)
                 if let issue = model.delivery[item.accountId]?.uncertain.first(where: { $0.draftId == item.draftId }) {
@@ -257,7 +289,8 @@ struct MailSheet: View {
     private func sendTime(_ item: MailQueue) -> some View {
         if item.state != "failed" {
             TimelineView(.periodic(from: .now, by: 60)) { context in
-                Label(item.date <= context.date ? "Waiting to send · Due \(item.deliveryTime)" : "Sends \(item.deliveryTime)", systemImage: "clock")
+                let time = item.date.deliveryTime(relativeTo: context.date)
+                Label(item.date <= context.date ? "Waiting to send · \(time)" : "Scheduled · \(time)", systemImage: "clock")
                     .font(.callout).foregroundStyle(MailColor.read)
             }
         }
@@ -297,10 +330,10 @@ struct MailSheet: View {
             HStack(spacing: 12) {
                 Spacer(minLength: 0)
                 Button("Cancel") { editingTime = nil }
-                    .buttonStyle(.borderless).foregroundStyle(MailColor.secondary).touchTarget()
+                    .buttonStyle(ComposerToolStyle()).foregroundStyle(MailColor.read).touchTarget()
                 Button("Save") {
-                    guard busyTicket == nil, editingTime == item else { return }
-                    let chosen = TimeSheet.minute(date)
+                    guard busyTicket == nil, editingTime == item,
+                          let chosen = TimeSheet.replacement(for: item.date, selection: date) else { return }
                     guard chosen.unixSeconds >= Date.now.unixSeconds + 10 else {
                         timeProblem = "Choose a later time."
                         return
@@ -323,8 +356,8 @@ struct MailSheet: View {
                         }
                     }
                 }
-                .buttonStyle(.borderedProminent).tint(ComposerStyle.accentFill)
-                .disabled(TimeSheet.minute(date).unixSeconds == item.due)
+                .buttonStyle(DeliveryButtonStyle())
+                .disabled(TimeSheet.replacement(for: item.date, selection: date) == nil)
                 .keyboardShortcut(.defaultAction)
                 .accessibilityIdentifier("outbox.saveTime")
             }

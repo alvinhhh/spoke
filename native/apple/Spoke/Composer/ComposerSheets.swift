@@ -169,6 +169,13 @@ struct TimeSheet: View {
         calendar.dateInterval(of: .minute, for: date)?.start ?? date
     }
 
+    // The picker displays minutes. Saving an unchanged value must not discard
+    // seconds from the original time or invalidate its cancellation ticket.
+    nonisolated static func replacement(for original: Date, selection: Date) -> Date? {
+        let chosen = minute(selection)
+        return chosen == minute(original) ? nil : chosen
+    }
+
     nonisolated static func timeProblem(for date: Date?, now: Date, earliest: Date? = nil, before: Date? = nil) -> String? {
         guard let date else { return nil }
         if let before, before <= max(earliest ?? now, now) { return "Move or remove the reminder first." }

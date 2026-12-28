@@ -1,5 +1,50 @@
 import SwiftUI
 
+struct UndoSendPicker: View {
+    @AppStorage(UndoSendDelay.preference) private var delay: UndoSendDelay = .ten
+
+    var body: some View {
+        #if os(macOS)
+        HStack(spacing: 16) {
+            Text("Undo send")
+            Spacer(minLength: 0)
+            HStack(spacing: 2) {
+                ForEach(UndoSendDelay.allCases, id: \.self) { value in
+                    let selected = value == delay
+                    Button {
+                        delay = value
+                    } label: {
+                        Text("\(value.rawValue)s")
+                            .fontWeight(selected ? .semibold : .regular)
+                            .monospacedDigit()
+                            .foregroundStyle(selected ? MailColor.paper : MailColor.read)
+                            .frame(width: 44, height: 26)
+                            .background(selected ? MailColor.ink : .clear, in: RoundedRectangle(cornerRadius: 6))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(QuietButton())
+                    .accessibilityLabel("\(value.rawValue) seconds")
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    .help("Allow \(value.rawValue) seconds to undo a send")
+                }
+            }
+            .padding(3)
+            .background(MailColor.field, in: RoundedRectangle(cornerRadius: 9))
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Time to undo send")
+            .accessibilityIdentifier("settings.undoSend")
+        }
+        #else
+        Picker("Time to undo send", selection: $delay) {
+            ForEach(UndoSendDelay.allCases, id: \.self) { value in
+                Text("\(value.rawValue) seconds").tag(value)
+            }
+        }
+        .accessibilityIdentifier("settings.undoSend")
+        #endif
+    }
+}
+
 struct SettingsPane: View {
     @Environment(Workspace.self) private var model
     #if os(iOS)
@@ -107,6 +152,7 @@ private struct SettingsHome: View {
                 Picker("Swipe left", selection: $trailing) { ForEach(SwipeCommand.swipeChoices) { Text($0.title).tag($0) } }
                 OpenActivityEntry(session: activity, accountId: model.accountId)
             }
+            Section("Sending") { UndoSendPicker() }
             if showPairing && model.pairing != nil {
                 Section("Devices") { SettingsAction(PairingSettings.menuTitle) { presentingPairing = true } }
             }

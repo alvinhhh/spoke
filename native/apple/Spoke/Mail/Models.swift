@@ -272,6 +272,11 @@ struct MailQueue: Decodable, Equatable, Identifiable, Sendable {
     let due: Int64
     var threadId: String?
     var doneAfterSend: Bool?
+    var toPreview: String?
+    var recipientLine: String? {
+        guard let to = toPreview?.trimmingCharacters(in: .whitespacesAndNewlines), !to.isEmpty else { return nil }
+        return "To " + to
+    }
     var id: String { ticket }
     func belongs(to key: MailKey) -> Bool {
         !key.threadId.isEmpty && accountId == key.accountId && threadId == key.threadId
@@ -280,13 +285,6 @@ struct MailQueue: Decodable, Equatable, Identifiable, Sendable {
         .init(op: "cancelSend", accountId: accountId, draftId: draftId, ticket: ticket)
     }
     var date: Date { Date(timeIntervalSince1970: Double(due)) }
-    var deliveryTime: String {
-        if Calendar.current.isDateInToday(date) { return date.formatted(date: .omitted, time: .shortened) }
-        if Calendar.current.isDate(date, equalTo: .now, toGranularity: .year) {
-            return date.formatted(.dateTime.month(.abbreviated).day().hour().minute())
-        }
-        return date.formatted(date: .abbreviated, time: .shortened)
-    }
 }
 struct MailDraftRow: Decodable, Equatable, Identifiable, Sendable {
     let id, accountId, subject, to: String
@@ -554,6 +552,12 @@ struct MailPassword: Encodable, Sendable, CustomStringConvertible, CustomDebugSt
 }
 
 /// Typed envelope shared by the worker queues. Secrets are never persisted in a request log.
+enum UndoSendDelay: Int, CaseIterable, Sendable {
+    case five = 5, ten = 10, twenty = 20, thirty = 30
+
+    static let preference = "undoSendSeconds"
+}
+
 struct MailRequest: Encodable, Sendable {
     let op: String
     var accountId, threadId, messageId, draftId: String?
@@ -590,6 +594,7 @@ struct MailRequest: Encodable, Sendable {
     var requireSingle: Bool?
     /// Only for `queue` or `queueAndDone`, after the user chose to send a missing draft.
     var acknowledgeMissing: Bool?
+    var undoSeconds: Int?
 }
 struct MailFailure: LocalizedError, Equatable, Sendable {
     let code: String

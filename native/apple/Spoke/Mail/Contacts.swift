@@ -9,8 +9,7 @@ struct ContactVisit: Equatable, Sendable {
     let sender: String
     let at: Int64
     let count: Int
-    let messageID: String?
-    let readerAddress: String?
+    let messageVersion: UInt64
 }
 
 /// Only a temporary read failure for the exact same selection may leave

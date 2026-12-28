@@ -94,20 +94,36 @@ struct ShortcutGuide {
 
 struct ShortcutSettings: View {
     @State private var query = ""
+    @FocusState private var searching: Bool
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(MailColor.muted)
                 TextField("Find a shortcut", text: $query)
-                    .textFieldStyle(.plain).accessibilityIdentifier("settings.shortcutFilter")
+                    .textFieldStyle(.plain)
+                    .focused($searching)
+                    .accessibilityIdentifier("settings.shortcutFilter")
                 if !query.isEmpty {
-                    Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .buttonStyle(.plain).foregroundStyle(MailColor.secondary).accessibilityLabel("Clear search")
+                    Button {
+                        query = ""
+                        searching = true
+                    } label: {
+                        Image(systemName: "xmark.circle.fill").frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(QuietButton()).foregroundStyle(MailColor.secondary).accessibilityLabel("Clear search")
                 }
             }
-            .padding(.horizontal, 10).frame(height: 32)
-            .background(MailColor.raised, in: RoundedRectangle(cornerRadius: 8))
+            .padding(.horizontal, 10).frame(height: 34)
+            .background(MailColor.field, in: RoundedRectangle(cornerRadius: 8))
+            .overlay {
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(searching ? MailColor.accent : MailColor.line)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture { searching = true }
+            .onAppear { searching = true }
             .padding(.horizontal, 24).padding(.vertical, 16)
             let results = ShortcutGuide.results(for: query)
             if results.isEmpty {
@@ -121,20 +137,7 @@ struct ShortcutSettings: View {
                                 Text(group.title).font(.headline).accessibilityAddTraits(.isHeader)
                                     .padding(.bottom, 7)
                                 ForEach(group.rows) { row in
-                                    HStack(spacing: 6) {
-                                        Text(row.title)
-                                        Spacer(minLength: 8)
-                                        ForEach(row.keys, id: \.self) { key in
-                                            if key != row.keys.first {
-                                                Text("or").font(.caption).foregroundStyle(MailColor.muted)
-                                            }
-                                            CommandKey(key)
-                                        }
-                                    }
-                                    .frame(minHeight: 30)
-                                    .accessibilityElement(children: .ignore)
-                                    .accessibilityLabel(Text(row.title))
-                                    .accessibilityValue(Text(verbatim: row.spoken))
+                                    ShortcutLine(row: row)
                                 }
                             }
                         }
@@ -142,6 +145,35 @@ struct ShortcutSettings: View {
                 }.id(query)
             }
         }.foregroundStyle(MailColor.ink)
+    }
+}
+
+private struct ShortcutLine: View {
+    let row: ShortcutGuide.Row
+    @State private var hovered = false
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(row.title)
+            Spacer(minLength: 8)
+            ForEach(row.keys, id: \.self) { key in
+                if key != row.keys.first {
+                    Text("or").font(.caption).foregroundStyle(MailColor.muted)
+                }
+                CommandKey(key)
+            }
+        }
+        .frame(minHeight: 31)
+        .contentShape(Rectangle())
+        .background {
+            RoundedRectangle(cornerRadius: 6)
+                .fill(hovered ? MailColor.inboxHover : .clear)
+                .padding(.horizontal, -8)
+        }
+        .onHover { hovered = $0 }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(row.title))
+        .accessibilityValue(Text(verbatim: row.spoken))
     }
 }
 #endif

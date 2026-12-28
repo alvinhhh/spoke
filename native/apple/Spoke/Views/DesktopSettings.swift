@@ -83,7 +83,7 @@ struct DesktopSettings: View {
                     Text(page.title).font(.title3.bold()).accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 8)
                     if !editingDelivery {
-                        Button("Done") { model.sheet = nil }
+                        Button("Close") { model.sheet = nil }
                             .buttonStyle(ComposerToolStyle()).fontWeight(.medium)
                             .foregroundStyle(MailColor.ink).keyboardShortcut(escape).touchTarget()
                     }
@@ -358,13 +358,48 @@ private extension View {
 // MARK: - Pages
 // Each page disables its own controls while Settings is busy, but never a sheet it has open.
 
+private struct LayoutSwitch: ToggleStyle {
+    @Environment(\.accessibilityDifferentiateWithoutColor) private var differentiate
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        Button {
+            configuration.isOn.toggle()
+        } label: {
+            HStack(spacing: 12) {
+                configuration.label
+                let on = configuration.isOn
+                Capsule()
+                    .fill(on ? MailColor.accent : MailColor.secondary.opacity(0.34))
+                    .frame(width: 33, height: 19)
+                    .overlay(alignment: on ? .trailing : .leading) {
+                        Circle().fill(.white).shadow(color: .black.opacity(0.15), radius: 1, y: 1)
+                            .overlay {
+                                if differentiate && on {
+                                    Image(systemName: "checkmark").font(.system(size: 9, weight: .bold))
+                                        .foregroundStyle(MailColor.accent)
+                                }
+                            }
+                            .frame(width: 15, height: 15).padding(2)
+                    }
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: on)
+            }
+            .frame(minHeight: 22).contentShape(Rectangle())
+        }
+        .buttonStyle(SettingsRowStyle())
+        .accessibilityRepresentation {
+            Toggle(isOn: configuration.$isOn) { configuration.label }.toggleStyle(.switch)
+        }
+    }
+}
+
 private struct GeneralSettings: View {
     @Environment(Workspace.self) private var model
     @AppStorage("compactList") private var compact = false
     @AppStorage("readerBesideList") private var split = false
     @AppStorage("showMailShortcuts") private var showShortcuts = false
     @AppStorage("showMailboxSidebar") private var mailboxes = true
-    @FocusedValue(\.contactSidebar) private var contact
+    var contacts = ContactVisibility()
     let activity: OpenActivitySession
     let busy: Bool
     @State private var presentingNotices = false
@@ -379,17 +414,19 @@ private struct GeneralSettings: View {
                     InboxLayoutChoice(split: true, selection: $split)
                 }.padding(.top, 6)
             }
-            VStack(spacing: 12) {
+            VStack(spacing: 3) {
                 Toggle(isOn: $compact) { Text("Compact rows").frame(maxWidth: .infinity, alignment: .leading) }
                 Toggle(isOn: $mailboxes) { Text("Mailbox sidebar").frame(maxWidth: .infinity, alignment: .leading) }
                     .accessibilityIdentifier("settings.mailboxes")
-                if let contact {
-                    Toggle(isOn: contact) { Text("Contact sidebar").frame(maxWidth: .infinity, alignment: .leading) }
-                        .accessibilityIdentifier("settings.contact")
+                Toggle(isOn: contacts.binding(for: model.contactLayout)) {
+                    Text("Contact sidebar").frame(maxWidth: .infinity, alignment: .leading)
                 }
-                Toggle(isOn: $showShortcuts) { Text("Shortcut bar").frame(maxWidth: .infinity, alignment: .leading) }
+                .accessibilityIdentifier("settings.contact")
+                Toggle(isOn: $showShortcuts) { Text("Show shortcuts below mail").frame(maxWidth: .infinity, alignment: .leading) }
             }
-            .toggleStyle(.switch).controlSize(.small).tint(MailColor.accent)
+            .toggleStyle(LayoutSwitch()).padding(.vertical, -4)
+            ComposerRule()
+            UndoSendPicker()
             // Delivery has the activity of a single account.
             if model.accountId == nil,
                activity.visible(in: model.openActivityScope(accountId: nil, revision: activity.revision)) {

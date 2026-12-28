@@ -117,6 +117,20 @@ final class ComposeDraftTests: XCTestCase {
         XCTAssertTrue(ComposerOutboxState.failed("Offline.").deliveryProblem?.contains("Offline.") == true)
     }
 
+    func testFollowUpMustComeAfterTheUndoWindow() {
+        var draft = ComposeDraft(id: "d", accountId: "work", to: "a@b.co", remindAt: now.unixSeconds + 30)
+        func check(_ seconds: Int) -> [DraftIssue] {
+            draft.issues(identities: [work], attachmentLimit: 100, undoSendSeconds: seconds, now: now)
+        }
+        XCTAssertEqual(check(30), [.reminderTooEarly])
+        XCTAssertTrue(check(20).isEmpty)
+        draft.sendAt = now.unixSeconds + 15
+        XCTAssertTrue(check(30).isEmpty)
+        draft.sendAt = now.unixSeconds + 4
+        draft.remindAt = now.unixSeconds + 10
+        XCTAssertEqual(check(5), [.reminderTooEarly])
+    }
+
     func testTimesMustBeAheadAndInOrder() {
         var draft = ComposeDraft(id: "d", accountId: "work", to: "a@b.co", sendAt: now.unixSeconds)
         XCTAssertEqual(issues(draft), [.sendTimePassed])
@@ -125,6 +139,17 @@ final class ComposeDraftTests: XCTestCase {
         XCTAssertEqual(issues(draft), [.reminderTooEarly])
         draft.remindAt = now.unixSeconds + 101
         XCTAssertEqual(issues(draft), [])
+    }
+
+    func testUnchangedDeliveryMinuteKeepsTheExactScheduledTime() {
+        let start = TimeSheet.minute(now)
+        let original = start.addingTimeInterval(52)
+        XCTAssertNil(TimeSheet.replacement(for: original, selection: start))
+        XCTAssertNil(TimeSheet.replacement(for: original, selection: start.addingTimeInterval(59)))
+        XCTAssertEqual(TimeSheet.replacement(for: original, selection: start.addingTimeInterval(60)),
+                       start.addingTimeInterval(60))
+        XCTAssertEqual(TimeSheet.replacement(for: original, selection: start.addingTimeInterval(-1)),
+                       start.addingTimeInterval(-60))
     }
 
     func testPickerRechecksTheTimeWhenTheActionIsInvoked() {

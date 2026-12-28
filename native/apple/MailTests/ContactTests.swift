@@ -167,8 +167,11 @@ final class ContactTests: XCTestCase {
         XCTAssertFalse(mail.working)
 
         mail.messages = rows
+        // Restoring the same name and address must not revive the old actions.
+        XCTAssertFalse(mail.canActOnContact(visit))
         let current = try await mail.contactContext(quote)
         XCTAssertEqual(current?.email, "maya@paper.example")
+        XCTAssertTrue(mail.canActOnContact(try XCTUnwrap(current?.visit)))
     }
 
     func testNewMessageMustBeRevealedBeforeContactActionsResume() async throws {

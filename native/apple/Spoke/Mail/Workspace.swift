@@ -6,6 +6,7 @@ struct Notice: Identifiable {
     var message: String
     var receipt: String?
     var sendDeadline: ContinuousClock.Instant?
+    var sendDuration: Duration = .seconds(10)
     var scheduled = false
 }
 
@@ -136,7 +137,12 @@ final class Workspace {
         }
     }
     var marked = Set<MailKey>()
-    var messages: [MailMessage] = []
+    // A replacement can retain both the message ID and the sender's display name.
+    // Invalidate contact actions immediately. Resolve addresses only after lookup.
+    private var messageVersion: UInt64 = 0
+    var messages: [MailMessage] = [] {
+        didSet { messageVersion &+= 1 }
+    }
     private(set) var threadFailure: String?
     private(set) var loadingMessage: MessageLoad?
     private(set) var messageLoadIssue: (target: MessageLoad, text: String)?
@@ -383,6 +389,10 @@ final class Workspace {
             if !readerPresented && !showsSplitReader { revealLatest() }
         }
     }
+    #if os(macOS)
+    var contactLayout: ContactVisibility.Layout = .standard
+    var narrowReplyContact = false
+    #endif
     var showsSplitReader = false {
         didSet { if showsSplitReader != oldValue && sheet != .threadDrafts { invalidateDraftVisit() } }
     }
@@ -1952,7 +1962,8 @@ final class Workspace {
     func announce(_ text: String, receipt: String? = nil, for time: Duration = .seconds(6)) {
         noticeTask?.cancel()
         let send = receipt.flatMap { id in undoEntries.last(where: { $0.id == id })?.send }
-        notice = Notice(message: text, receipt: receipt, sendDeadline: send?.deadline, scheduled: send?.scheduled == true)
+        notice = Notice(message: text, receipt: receipt, sendDeadline: send?.deadline,
+                        sendDuration: send?.duration ?? .seconds(10), scheduled: send?.scheduled == true)
         #if os(iOS)
         if UIAccessibility.isVoiceOverRunning {
             UIAccessibility.post(notification: .announcement, argument: receipt == nil ? text : text + ". Undo available.")
@@ -2469,8 +2480,7 @@ extension Workspace {
         return ContactVisit(store: ObjectIdentifier(engine), account: account, key: key,
                             selection: selectionVersion, readerVisible: readerVisible,
                             sender: row.sender, at: row.at, count: row.count,
-                            messageID: messages.last(where: { $0.folder != "drafts" })?.id,
-                            readerAddress: readerVisible ? MailContact.readerAddress(messages, account: account, key: key) : nil)
+                            messageVersion: messageVersion)
     }
 
     // Once opened, a related thread has its own lifetime. Changes to the
@@ -2973,6 +2983,7 @@ extension Workspace {
         let isForward: Bool
         let label: String
         let deadline: ContinuousClock.Instant
+        let duration: Duration
         let scheduled: Bool
         var dismissed = false
     }
@@ -3081,7 +3092,8 @@ extension Workspace {
             }
         }
         let scheduled = session.draft.sendAt != nil
-        let remaining = min(10, item.date.timeIntervalSince(now))
+        let window = Double(session.queuedDelay.rawValue)
+        let remaining = min(window, item.date.timeIntervalSince(now))
         guard item.state == "queued", remaining > 0 else {
             switch item.state {
             case "submitted": announce("Submitted to provider")
@@ -3100,7 +3112,7 @@ extension Workspace {
         let send = QueuedSend(account: session.account, ticket: item.ticket, draftId: item.draftId,
                               sender: session.sender, thread: session.replyThread, revision: session.draft.revision,
                               isForward: session.isForward, label: label, deadline: .now.advanced(by: time),
-                              scheduled: scheduled)
+                              duration: .seconds(window), scheduled: scheduled)
         let receipt = "send-" + UUID().uuidString
         let entry = UndoEntry(id: receipt, accounts: [item.accountId], anchor: nil, send: send)
         undoEntries.append(entry)

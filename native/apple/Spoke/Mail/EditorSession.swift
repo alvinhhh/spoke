@@ -249,12 +249,13 @@ final class EditorSession: Identifiable {
     private(set) var deliveryNotice: String?
     private var ticket: String? { queuedItem?.ticket }
     private(set) var queuedItem: MailQueue?
+    private(set) var queuedDelay: UndoSendDelay = .ten
     var inOutbox: Bool { !status.outbox.allowsEditing }
     private var pending: ComposeDraft?
     private var lastSaved: ComposeDraft?
     private var unconfirmedSave: ComposeDraft?
     /// The exact draft the engine refused because it is gone on another device. Only this can be approved.
-    @ObservationIgnored private var missingDraft: ComposerSendConfirmation?
+    @ObservationIgnored private var missingDraft: (approval: ComposerSendConfirmation, delay: UndoSendDelay)?
     private var pendingDiscard: (request: MailRequest, delivery: DeliveryTracking.Selection?)?
     private let draftCall: @MainActor (MailRequest) async throws -> ComposeDraft
     var prepared: MailProposal?
@@ -435,13 +436,15 @@ final class EditorSession: Identifiable {
         }
     }
 
-    func queue(_ snapshot: ComposeDraft, intent: ComposerSendIntent = .send, acknowledgeMissing: Bool = false) async throws {
-        try await queue(snapshot, intent: intent, acknowledgeMissing: acknowledgeMissing) {
+    func queue(_ snapshot: ComposeDraft, intent: ComposerSendIntent = .send,
+               acknowledgeMissing: Bool = false, undoDelay: UndoSendDelay = .ten) async throws {
+        try await queue(snapshot, intent: intent, acknowledgeMissing: acknowledgeMissing, undoDelay: undoDelay) {
             try await self.engine.call($0, lane: .write)
         }
     }
 
-    func queue(_ snapshot: ComposeDraft, intent: ComposerSendIntent = .send, acknowledgeMissing: Bool = false,
+    func queue(_ snapshot: ComposeDraft, intent: ComposerSendIntent = .send,
+               acknowledgeMissing: Bool = false, undoDelay: UndoSendDelay = .ten,
                using submit: @MainActor (MailRequest) async throws -> MailQueue) async throws {
         guard !senderUnavailable else { throw MailFailure(code: "senderUnavailable") }
         guard !busy, !inOutbox, snapshot.id == id, snapshot.accountId == account.id,
@@ -452,7 +455,8 @@ final class EditorSession: Identifiable {
         // An approval covers one attempt with the draft the engine refused, never a later edit.
         let refused = missingDraft
         missingDraft = nil
-        guard !acknowledgeMissing || refused?.approves(snapshot, intent: intent) == true else { throw MailFailure(code: "conflict") }
+        guard !acknowledgeMissing || refused?.approval.approves(snapshot, intent: intent) == true else { throw MailFailure(code: "conflict") }
+        let delay = acknowledgeMissing ? (refused?.delay ?? undoDelay) : undoDelay
         busy = true
         defer { busy = false }
         try await flush()
@@ -463,6 +467,7 @@ final class EditorSession: Identifiable {
         committing = true
         defer { committing = false }
         var request = MailRequest(op: intent.operation, draft: snapshot, sender: sender, expectedRevision: snapshot.revision)
+        if snapshot.sendAt == nil && delay != .ten { request.undoSeconds = delay.rawValue }
         if acknowledgeMissing { request.acknowledgeMissing = true }
         let result: MailQueue
         do {
@@ -475,7 +480,7 @@ final class EditorSession: Identifiable {
             throw error
         } catch let error as MailFailure where error.code == "draftMissing" {
             // Refused inside the queue transaction, so nothing was queued.
-            missingDraft = ComposerSendConfirmation(draft: snapshot, intent: intent)
+            missingDraft = (ComposerSendConfirmation(draft: snapshot, intent: intent), delay)
             throw error
         } catch let error as MailFailure where error.code == "senderUnavailable" {
             senderUnavailable = true
@@ -494,6 +499,7 @@ final class EditorSession: Identifiable {
             cancelSuggestion()
             throw MailFailure(code: "uncertain")
         }
+        queuedDelay = snapshot.sendAt == nil ? delay : .ten
         queuedItem = result
         if result.state == "submitted" {
             status.outbox = .sending
@@ -942,6 +948,7 @@ struct ComposeHost: View {
         guard session.draft.threadId != nil else { return nil }
         return { session.reading = .conversation }
     }
+    @AppStorage(UndoSendDelay.preference) private var undoDelay: UndoSendDelay = .ten
     @State private var deliveryOptions = false
     @State private var selection: DeliveryTracking.Selection?
     @State private var selectedTool: WritingTool?
@@ -949,7 +956,7 @@ struct ComposeHost: View {
 
     private func queue(_ draft: ComposeDraft, intent: ComposerSendIntent = .send, acknowledgeMissing: Bool = false) async throws {
         do {
-            try await session.queue(draft, intent: intent, acknowledgeMissing: acknowledgeMissing)
+            try await session.queue(draft, intent: intent, acknowledgeMissing: acknowledgeMissing, undoDelay: undoDelay)
             workspace.didQueue(session, intent: intent)
             return
         } catch let error as MailFailure where error.code == "uncertain" && session.inOutbox {
@@ -1031,6 +1038,7 @@ struct ComposeHost: View {
                          isForward: session.isForward, configureAssistance: { setup = true }, handoff: offerHandoff,
                          showOriginal: showOriginal, replyTarget: session.replyTarget, reviewConversation: reviewConversation,
                          endpoint: session.endpointWriter, paired: session.pairedWriter,
+                         undoSendSeconds: undoDelay.rawValue,
                          sendMissing: { try await queue($0, acknowledgeMissing: true) },
                          sendMissingAndDone: { try await queue($0, intent: .sendAndDone, acknowledgeMissing: true) },
                          actions: ComposerActions(autosave: session.autosave,

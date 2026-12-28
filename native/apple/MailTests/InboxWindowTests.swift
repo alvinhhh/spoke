@@ -73,7 +73,9 @@ final class InboxWindowTests: XCTestCase {
         let initialCount = mail.rows.count
         let counts: InboxCounts = try await engine.call(.init(op: "inboxCounts", accountId: "work"))
         XCTAssertGreaterThan(counts.inbox, 0)
-        let sidebar = NSHostingView(rootView: MailboxSidebar().environment(mail).environment(\.inboxCounts, counts))
+        var appeared = false
+        let sidebar = NSHostingView(rootView: MailboxSidebar().environment(mail).environment(\.inboxCounts, counts)
+            .onAppear { appeared = true })
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 188, height: 716),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isRestorable = false
@@ -81,12 +83,13 @@ final class InboxWindowTests: XCTestCase {
         window.contentView = sidebar
         window.orderForLayout()
         defer { window.close() }
+        try await ready(waitingFor: "mailbox sidebar") { appeared && mail.connected }
         try window.clickContent(160, 113)
-        try await ready { mail.folder == .unreadInbox && mail.query.isEmpty && !mail.fetching && !mail.rows.isEmpty }
+        try await ready(waitingFor: "unread inbox") { mail.folder == .unreadInbox && mail.query.isEmpty && !mail.fetching && !mail.rows.isEmpty }
         XCTAssertTrue(mail.rows.allSatisfy { $0.accountId == "work" && $0.isInInbox && $0.unread })
         XCTAssertLessThan(mail.rows.count, initialCount)
         try window.clickContent(160, 113)
-        try await ready { mail.folder == .inbox && mail.query.isEmpty && !mail.fetching && mail.rows.count == initialCount }
+        try await ready(waitingFor: "all inbox mail") { mail.folder == .inbox && mail.query.isEmpty && !mail.fetching && mail.rows.count == initialCount }
         XCTAssertEqual(mail.accountId, "work")
         await engine.shutdown()
     }
@@ -2056,6 +2059,43 @@ final class InboxWindowTests: XCTestCase {
         await mail.engine?.shutdown()
     }
 
+    func testGeneralSettingsEditCurrentSidebarAndUndoDelayWithoutInboxFocus() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        let suite = "Spoke.SettingsTests." + UUID().uuidString
+        let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { settings.removePersistentDomain(forName: suite) }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 520),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.isRestorable = false
+        defer { window.close() }
+        mail.sheet = .options
+        func present() async throws {
+            var appeared = false
+            window.contentView = NSHostingView(rootView: SettingsPane().environment(mail)
+                .defaultAppStorage(settings).onAppear { appeared = true })
+            window.orderForLayout()
+            try await ready(waitingFor: "General") { appeared }
+        }
+        try await present()
+        try window.clickContent(659, 325)
+        try await ready(waitingFor: "contact sidebar hidden") { settings.object(forKey: "showContactSidebar") as? Bool == false }
+        mail.contactLayout = .narrowSplit
+        try await present()
+        try window.clickContent(659, 325)
+        try await ready(waitingFor: "contact sidebar in split view") { settings.bool(forKey: "showContactInNarrowSplit") }
+        XCTAssertFalse(settings.bool(forKey: "showContactSidebar"))
+        try window.clickContent(652, 431)
+        try await ready(waitingFor: "30-second undo") { settings.integer(forKey: UndoSendDelay.preference) == 30 }
+        try await present()
+        try window.clickContent(508, 431)
+        try await ready(waitingFor: "5-second undo") { settings.integer(forKey: UndoSendDelay.preference) == 5 }
+        await engine.shutdown()
+    }
+
     func testDeliverySettingsCancelAndSaveInPlace() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -2076,14 +2116,14 @@ final class InboxWindowTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(150))
         try window.clickContent(65, 180) // Delivery
         try await Task.sleep(for: .milliseconds(280))
-        try window.clickContent(650, 130) // Request read receipts
+        try window.clickContent(650, 130, tracksMouse: true) // Request read receipts
         try await Task.sleep(for: .milliseconds(100))
         try window.clickContent(65, 73) // The page cannot change mid-edit.
         try window.clickContent(579, 493) // Cancel
         try await Task.sleep(for: .milliseconds(100))
         let cancelled = try await DeliveryTracking.status(engine, account: work)
         XCTAssertEqual(cancelled, before)
-        try window.clickContent(650, 130)
+        try window.clickContent(650, 130, tracksMouse: true)
         try await Task.sleep(for: .milliseconds(100))
         try window.clickContent(645, 493) // Save
         var after = before
@@ -3024,22 +3064,25 @@ final class InboxWindowTests: XCTestCase {
             if path == .notice {
                 try window.clickContent(bounds.midX + 67, root.bounds.height - 37)
             } else {
-                try window.clickContent(bounds.maxX - 65, 136) // Manage
+                try window.clickContent(bounds.maxX - 65, 136) // Outbox
             }
             try await ready(waitingFor: "Outbox from the scheduled reply") {
                 mail.sheet == .outbox && window.sheets.first != nil && mail.outbox.count == 1
             }
             let sheet = try XCTUnwrap(window.sheets.first)
             XCTAssertEqual(mail.outboxThread, path == .reader ? origin : nil)
+            XCTAssertEqual(mail.outbox.first?.recipientLine, "To " + snapshot.to)
             try await record(sheet, path == .reader ? "reply-outbox" : "scheduled-outbox")
             let content = try XCTUnwrap(sheet.contentView)
             XCTAssertLessThan(content.bounds.height, 320)
             if path == .reader {
-                let originalHeight = content.bounds.height
-                try sheet.clickContent(content.bounds.width - 158, 120) // Change time
-                try await ready(waitingFor: "Inline delivery time picker") {
-                    content.bounds.height > originalHeight + 30
+                func hasDatePicker(_ view: NSView) -> Bool {
+                    if view is NSDatePicker { return !view.visibleRect.isEmpty }
+                    return view.subviews.contains { hasDatePicker($0) }
                 }
+                XCTAssertFalse(hasDatePicker(content))
+                try sheet.clickContent(content.bounds.width - 158, 142) // Change time
+                try await ready(waitingFor: "Inline delivery time picker") { hasDatePicker(content) }
                 try await record(sheet, "change-time")
                 mail.sheet = nil
                 try await ready { window.sheets.isEmpty }
@@ -3049,7 +3092,7 @@ final class InboxWindowTests: XCTestCase {
                 await engine.shutdown()
                 return
             }
-            try sheet.clickContent(content.bounds.width - 62, 120) // Cancel send
+            try sheet.clickContent(content.bounds.width - 62, 142) // Cancel send
         } else {
             mail.undoLast(try XCTUnwrap(mail.notice?.receipt))
         }
@@ -3856,7 +3899,7 @@ final class InboxWindowTests: XCTestCase {
 }
 
 private extension NSWindow {
-    func clickContent(_ x: CGFloat, _ y: CGFloat) throws {
+    func clickContent(_ x: CGFloat, _ y: CGFloat, tracksMouse: Bool = false) throws {
         let content = try XCTUnwrap(contentView)
         content.layoutSubtreeIfNeeded()
         let point = content.convert(NSPoint(x: x, y: content.isFlipped ? y : content.bounds.height - y), to: nil)
@@ -3865,10 +3908,15 @@ private extension NSWindow {
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: windowNumber,
                 context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
         }
-        // A native switch can wait for mouse-up inside mouseDown. Put the release in
-        // the test app's own queue first. SwiftUI buttons can leave it for us to deliver.
         let down = try mouse(.leftMouseDown)
         let up = try mouse(.leftMouseUp)
+        // SwiftUI buttons need both events sent directly. Native switches and segmented
+        // controls run their own tracking loop until they read the mouse-up.
+        if !tracksMouse {
+            sendEvent(down)
+            sendEvent(up)
+            return
+        }
         NSApp.postEvent(up, atStart: true)
         sendEvent(down)
         if NSApp.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: false) === up,

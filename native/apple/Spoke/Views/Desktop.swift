@@ -106,18 +106,102 @@ struct DesktopColumns: Equatable {
     }
 }
 
+/// The Settings sheet can take keyboard focus away from the inbox.
+/// Both views must still edit the preference for the same layout.
+struct ContactVisibility: DynamicProperty {
+    enum Layout { case standard, narrowSplit, narrowReply }
+
+    @Environment(Workspace.self) private var model
+    @AppStorage("showContactSidebar") private var standard = true
+    @AppStorage("showContactInNarrowSplit") private var narrow = false
+
+    @MainActor func binding(for layout: Layout) -> Binding<Bool> {
+        switch layout {
+        case .standard: return $standard
+        case .narrowSplit: return $narrow
+        case .narrowReply:
+            @Bindable var model = model
+            return $model.narrowReplyContact
+        }
+    }
+}
+
+// Sync can change the unread counts and the loaded selection without changing the
+// message on screen. Keep those dependencies in the menus that display them.
+private struct InboxViewMenu: View {
+    @Environment(Workspace.self) private var model
+    @Environment(\.inboxCounts) private var counts
+
+    static let splits: [MailView] = [.inbox, .unreadInbox, .important, .needsReply, .waiting, .newsletters]
+
+    var body: some View {
+        Menu {
+            ForEach(Self.splits) { folder in
+                Button {
+                    if model.folder != folder || !model.query.isEmpty { model.navigate(folder, account: model.accountId) }
+                } label: {
+                    let unread = counts?.label(in: folder).map { "  " + $0 } ?? ""
+                    let title = folder.title + unread
+                    if folder == model.folder { Label(title, systemImage: "checkmark") }
+                    else { Text(title) }
+                }
+                .accessibilityIdentifier("mail.group." + folder.rawValue)
+            }
+        } label: {
+            HStack(alignment: .center, spacing: 7) {
+                Text(model.heading).font(.system(size: 18, weight: .semibold))
+                Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(MailColor.secondary)
+            }
+            .foregroundStyle(MailColor.ink).lineLimit(1).padding(.horizontal, 6).frame(height: 34)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button).menuIndicator(.hidden).buttonStyle(QuietButton())
+        .accessibilityLabel("Inbox views, " + model.heading).help("Inbox views")
+    }
+}
+
+private struct InboxViewOptions: View {
+    @Environment(Workspace.self) private var model
+    @Binding var contact: Bool
+    @Binding var mailboxes: Bool
+    @Binding var compact: Bool
+    @Binding var split: Bool
+    @Binding var showShortcuts: Bool
+
+    var body: some View {
+        Menu {
+            if model.selecting || !model.marked.isEmpty {
+                Button("Clear selection") { model.clearMarks() }
+            } else {
+                Button("Select conversations") { model.selecting = true }.disabled(!model.canSelectLoaded)
+            }
+            Button(model.selectLoadedTitle) { model.selectLoaded() }.disabled(!model.canSelectLoaded)
+            Button("Refresh") { model.reload(); model.refresh() }
+            Button("Commands") { model.sheet = .commands }
+            Divider()
+            Toggle("Mailbox sidebar", isOn: $mailboxes)
+            Toggle("Contact sidebar", isOn: $contact)
+            Toggle("Compact rows", isOn: $compact)
+            Toggle("Reading pane", isOn: $split)
+            Toggle("Shortcut bar", isOn: $showShortcuts)
+            Divider()
+            Button("Settings…") { model.sheet = .options }
+        } label: { Image(systemName: "ellipsis").frame(width: 26, height: 28) }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(MailColor.secondary)
+            .accessibilityLabel("View options")
+    }
+}
+
 /// The list and the conversation occupy the same window. Keeping the list
 /// mounted while reading preserves its scroll anchor and keyboard selection.
 struct DesktopMail: View {
     @Environment(Workspace.self) private var model
-    @Environment(\.inboxCounts) private var counts
     @AppStorage("readerBesideList") private var split = false
     @AppStorage("showMailShortcuts") private var showShortcuts = false
     @AppStorage("compactList") private var compact = false
     @AppStorage("showMailboxSidebar") private var mailboxes = true
-    @AppStorage("showContactSidebar") private var showContact = true
-    @AppStorage("showContactInNarrowSplit") private var narrowContact = false
-    @State private var narrowReplyContact = false
+    private var contacts = ContactVisibility()
     @State private var mailboxMenu = false
     @State private var readerWidth: CGFloat = 0
     @FocusState private var searching: Bool
@@ -130,7 +214,8 @@ struct DesktopMail: View {
             // Preserve the user's wide layout when a smaller window needs the room for the message.
             let narrow = DesktopColumns.narrowSplit(width: layout.size.width, mailboxes: mailboxes, split: split)
             let needsRoom = replying && DesktopColumns.narrowReply(width: layout.size.width, mailboxes: mailboxes)
-            let contact = needsRoom ? $narrowReplyContact : (narrow ? $narrowContact : $showContact)
+            let mode: ContactVisibility.Layout = needsRoom ? .narrowReply : (narrow ? .narrowSplit : .standard)
+            let contact = contacts.binding(for: mode)
             let columns = DesktopColumns(width: layout.size.width, mailboxes: mailboxes, contact: contact.wrappedValue, split: split)
             VStack(spacing: 0) {
                 HStack(spacing: 0) {
@@ -194,6 +279,7 @@ struct DesktopMail: View {
             }
             .frame(width: layout.size.width, height: layout.size.height)
             .focusedSceneValue(\.contactSidebar, contact)
+            .onChange(of: mode, initial: true) { model.contactLayout = mode }
         }
         .background(MailColor.paper)
         .background(KeyMonitor(model: model, suspended: mailboxMenu || activatingSearch || searching))
@@ -283,34 +369,6 @@ struct DesktopMail: View {
         }
     }
 
-    private static let splits: [MailView] = [.inbox, .unreadInbox, .important, .needsReply, .waiting, .newsletters]
-
-    private var inboxMenu: some View {
-        Menu {
-            ForEach(Self.splits) { folder in
-                Button {
-                    if model.folder != folder || !model.query.isEmpty { model.navigate(folder, account: model.accountId) }
-                } label: {
-                    let unread = counts?.label(in: folder).map { "  " + $0 } ?? ""
-                    let title = folder.title + unread
-                    if folder == model.folder { Label(title, systemImage: "checkmark") }
-                    else { Text(title) }
-                }
-                .accessibilityIdentifier("mail.group." + folder.rawValue)
-            }
-        } label: {
-            HStack(alignment: .center, spacing: 7) {
-                Text(model.heading).font(.system(size: 18, weight: .semibold))
-                Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(MailColor.secondary)
-            }
-            .foregroundStyle(MailColor.ink).lineLimit(1).padding(.horizontal, 6).frame(height: 34)
-            .contentShape(Rectangle())
-        }
-        .menuStyle(.button).menuIndicator(.hidden).buttonStyle(QuietButton())
-        .accessibilityLabel("Inbox views, " + model.heading).help("Inbox views")
-    }
-
     private func mailboxPicker(includesAccounts: Bool) -> some View {
         Button { mailboxMenu.toggle() } label: {
             HStack(spacing: 7) {
@@ -330,26 +388,8 @@ struct DesktopMail: View {
     }
 
     private func viewOptions(_ contact: Binding<Bool>) -> some View {
-        Menu {
-            if model.selecting || !model.marked.isEmpty {
-                Button("Clear selection") { model.clearMarks() }
-            } else {
-                Button("Select conversations") { model.selecting = true }.disabled(!model.canSelectLoaded)
-            }
-            Button(model.selectLoadedTitle) { model.selectLoaded() }.disabled(!model.canSelectLoaded)
-            Button("Refresh") { model.reload(); model.refresh() }
-            Button("Commands") { model.sheet = .commands }
-            Divider()
-            Toggle("Mailbox sidebar", isOn: $mailboxes)
-            Toggle("Contact sidebar", isOn: contact)
-            Toggle("Compact rows", isOn: $compact)
-            Toggle("Reading pane", isOn: $split)
-            Toggle("Shortcut bar", isOn: $showShortcuts)
-            Divider()
-            Button("Settings…") { model.sheet = .options }
-        } label: { Image(systemName: "ellipsis").frame(width: 26, height: 28) }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().tint(MailColor.secondary)
-            .accessibilityLabel("View options")
+        InboxViewOptions(contact: contact, mailboxes: $mailboxes, compact: $compact,
+                         split: $split, showShortcuts: $showShortcuts)
     }
 
     // Live inside the resizable list so its controls never drift over the message.
@@ -360,8 +400,8 @@ struct DesktopMail: View {
                 searchField(wide: false, fillsPane: true)
             } else {
                 if columns.rail || !mailboxes { mailboxToggle }
-                if mailboxes && Self.splits.contains(model.folder) {
-                    inboxMenu
+                if mailboxes && InboxViewMenu.splits.contains(model.folder) {
+                    InboxViewMenu()
                 } else {
                     mailboxPicker(includesAccounts: !mailboxes)
                 }
@@ -385,7 +425,7 @@ struct DesktopMail: View {
         let controls: CGFloat = columns.rail ? 2 * (28 + 5) + columns.navigationInset - 10 : 0
         let width = columns.center - controls
         let hasSearch = activatingSearch || !model.query.isEmpty
-        let inboxViews = mailboxes && !hasSearch && Self.splits.contains(model.folder)
+        let inboxViews = mailboxes && !hasSearch && InboxViewMenu.splits.contains(model.folder)
         return HStack(spacing: 5) {
             if columns.rail { sidebarControls }
             if !mailboxes { mailboxToggle }
@@ -400,7 +440,7 @@ struct DesktopMail: View {
                 .keyboardShortcut(model.editor == nil ? KeyboardShortcut(.escape, modifiers: []) : nil)
                 .help("Back  Esc")
             } else if inboxViews && width >= 410 {
-                inboxMenu.padding(.leading, min(22, max(10, floor(columns.center * 0.01) + 10)))
+                InboxViewMenu().padding(.leading, min(22, max(10, floor(columns.center * 0.01) + 10)))
             } else {
                 mailboxPicker(includesAccounts: false)
                 if !mailboxes && !hasSearch && (model.accounts.count > 1 || model.selectedAccount != nil) {

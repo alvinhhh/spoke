@@ -104,6 +104,53 @@ private struct DeliveryFill: ViewModifier {
     }
 }
 
+#if os(iOS)
+/// The menu stays available while writing. Only actions that can submit mail
+/// depend on the draft being ready.
+struct MobileSendButton<Options: View>: View {
+    let title: String
+    let hint: String
+    let ready: Bool
+    let send: () -> Void
+    @ViewBuilder let options: () -> Options
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        let ink: Color = scheme == .dark ? .black : .white
+        HStack(spacing: 0) {
+            Button(action: send) {
+                Text(title)
+                    .font(.body.weight(.semibold))
+                    .padding(.horizontal, 16)
+                    .frame(minWidth: ComposerStyle.target, minHeight: ComposerStyle.target)
+                    .contentShape(Rectangle())
+                    .foregroundStyle(ink.opacity(ready ? 1 : 0.55))
+            }
+            .buttonStyle(.plain)
+            .disabled(!ready)
+            .accessibilityHint(hint)
+            .accessibilityIdentifier("compose.send")
+            Rectangle().fill(ink.opacity(0.28)).frame(width: 1, height: 20)
+                .accessibilityHidden(true)
+            Menu(content: options) {
+                Image(systemName: "chevron.down")
+                    .font(.callout.weight(.semibold))
+                    .frame(minWidth: ComposerStyle.target, minHeight: ComposerStyle.target)
+                    .foregroundStyle(ink)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .accessibilityLabel("More send options")
+            .accessibilityIdentifier("compose.sendOptions")
+            .accessibilityShowsLargeContentViewer { Label("More send options", systemImage: "chevron.down") }
+        }
+        .modifier(DeliveryFill())
+        .fixedSize()
+    }
+}
+#endif
+
 /// The quiet controls around the message. On a Mac they answer the pointer like the inbox toolbar.
 struct ComposerToolStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled

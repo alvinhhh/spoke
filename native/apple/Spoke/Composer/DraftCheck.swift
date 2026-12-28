@@ -45,7 +45,7 @@ extension ComposeDraft {
         return normalized(String(text[end...])) == expected
     }
 
-    func issues(identities: [ComposerIdentity], attachmentLimit: Int, now: Date = Date()) -> [DraftIssue] {
+    func issues(identities: [ComposerIdentity], attachmentLimit: Int, undoSendSeconds: Int = 10, now: Date = Date()) -> [DraftIssue] {
         var issues: [DraftIssue] = []
         if !identities.contains(where: { $0.accountId == accountId }) {
             issues.append(accountId.isEmpty ? .noAccount : .accountUnavailable)
@@ -56,7 +56,8 @@ extension ComposeDraft {
 
         let current = now.unixSeconds
         if let sendAt, sendAt <= current { issues.append(.sendTimePassed) }
-        if let remindAt, remindAt <= max(current, sendAt ?? current) { issues.append(.reminderTooEarly) }
+        let earliest = current + Int64(sendAt == nil ? undoSendSeconds : 10)
+        if let remindAt, remindAt <= max(earliest, sendAt ?? current) { issues.append(.reminderTooEarly) }
         if attachments.reduce(0, { $0 + $1.byteCount }) > attachmentLimit {
             issues.append(.attachmentsTooLarge(limit: attachmentLimit))
         }

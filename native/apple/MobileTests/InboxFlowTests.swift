@@ -151,6 +151,27 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testSendAndTimeMenuFitBesideMoreOnANarrowPhone() {
+        for title in ["Send", "Schedule"] {
+            for size in [DynamicTypeSize.large, .accessibility2] {
+                for ready in [true, false] {
+                    let button = MobileSendButton(title: title, hint: "", ready: ready, send: {}) {
+                        Button("Change time") {}
+                        Button("Schedule & Done") {}
+                    }
+                    .environment(\.dynamicTypeSize, size)
+                    let host = UIHostingController(rootView: button)
+                    // Leave 28 points for the bar insets, 44 for More and 8 for spacing.
+                    let available = CGFloat(320 - 28 - 44 - 8)
+                    let fit = host.sizeThatFits(in: CGSize(width: available, height: 120))
+                    XCTAssertGreaterThanOrEqual(fit.height, 44)
+                    XCTAssertGreaterThanOrEqual(fit.width, 89)
+                    XCTAssertLessThanOrEqual(fit.width, available)
+                }
+            }
+        }
+    }
+
     private struct AccountSearch: View {
         @FocusState private var focused: Bool
 

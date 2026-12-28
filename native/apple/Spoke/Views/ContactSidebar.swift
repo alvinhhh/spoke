@@ -26,7 +26,7 @@ struct ContactSidebar: View {
 
     var body: some View {
         let row = model.marked.isEmpty && !model.selecting ? model.selectedRow : nil
-        let visit = row.flatMap { model.contactVisit(for: $0.id) }
+        let visit = pane == .opens ? nil : row.flatMap { model.contactVisit(for: $0.id) }
         let scope = model.openActivityScope(accountId: model.accountId, revision: activity.revision)
         VStack(spacing: 0) {
             header

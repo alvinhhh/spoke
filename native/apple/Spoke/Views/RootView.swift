@@ -3,12 +3,13 @@ import SwiftUI
 /// Uses the outbox's undo deadline, including when another notice briefly covers it.
 private struct SendUndoProgress: View {
     let deadline: ContinuousClock.Instant
+    let duration: Duration
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         if !reduceMotion {
             TimelineView(.periodic(from: .now, by: 0.2)) { _ in
-                let remaining = ContinuousClock.now.duration(to: deadline) / .seconds(10)
+                let remaining = ContinuousClock.now.duration(to: deadline) / duration
                 Capsule()
                     .fill(MailColor.paper.opacity(0.65))
                     .scaleEffect(x: min(1, max(0, remaining)), anchor: .leading)
@@ -89,7 +90,7 @@ struct MailNotice: View {
             #endif
             .background(MailColor.ink, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
             .overlay(alignment: .bottom) {
-                if let deadline = notice.sendDeadline { SendUndoProgress(deadline: deadline) }
+                if let deadline = notice.sendDeadline { SendUndoProgress(deadline: deadline, duration: notice.sendDuration) }
             }
             .shadow(color: .black.opacity(0.17), radius: 12, y: 4)
             .padding(.horizontal)

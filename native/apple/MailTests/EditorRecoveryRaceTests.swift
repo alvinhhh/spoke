@@ -162,10 +162,10 @@ final class EditorRecoveryRaceTests: XCTestCase {
 
     /// Queues with a stubbed engine and returns the request it got, or nil if none was made.
     private func refuse(_ editor: EditorSession, intent: ComposerSendIntent = .send,
-                        code: String, acknowledging: Bool, expecting: String) async throws -> MailRequest? {
+                        code: String, acknowledging: Bool, expecting: String, delay: UndoSendDelay = .ten) async throws -> MailRequest? {
         var sent: MailRequest?
         do {
-            try await editor.queue(editor.draft, intent: intent, acknowledgeMissing: acknowledging) { request in
+            try await editor.queue(editor.draft, intent: intent, acknowledgeMissing: acknowledging, undoDelay: delay) { request in
                 sent = request
                 throw MailFailure(code: code)
             }
@@ -222,11 +222,14 @@ final class EditorRecoveryRaceTests: XCTestCase {
         let (editor, _) = try await reply()
         editor.draft.body = "Ready"
         editor.draft.revision += 1
-        let first = try await refuse(editor, intent: .sendAndDone, code: "draftMissing", acknowledging: false, expecting: "draftMissing")
+        let first = try await refuse(editor, intent: .sendAndDone, code: "draftMissing", acknowledging: false,
+                                     expecting: "draftMissing", delay: .twenty)
+        XCTAssertEqual(first?.undoSeconds, 20)
         XCTAssertEqual(first?.op, "queueAndDone")
         XCTAssertNil(first?.acknowledgeMissing)
         let approved = try await refuse(editor, intent: .sendAndDone, code: "storage", acknowledging: true, expecting: "storage")
         XCTAssertEqual(approved?.op, "queueAndDone")
+        XCTAssertEqual(approved?.undoSeconds, 20)
         XCTAssertEqual(approved?.acknowledgeMissing, true)
         XCTAssertTrue(try XCTUnwrap(approved?.draft).matchesWrite(editor.draft))
         let reused = try await refuse(editor, intent: .sendAndDone, code: "storage", acknowledging: true, expecting: "conflict")
@@ -267,9 +270,11 @@ final class EditorRecoveryRaceTests: XCTestCase {
         let scheduled = try await refuse(base, code: "storage", acknowledging: false, expecting: "storage")
         XCTAssertEqual(scheduled?.op, "queue")
         XCTAssertEqual(scheduled?.draft?.sendAt, base.draft.sendAt)
+        XCTAssertNil(scheduled?.undoSeconds)
         let done = try await refuse(base, intent: .sendAndDone, code: "storage", acknowledging: false, expecting: "storage")
         XCTAssertEqual(done?.op, "queueAndDone")
         XCTAssertEqual(done?.draft?.sendAt, base.draft.sendAt)
+        XCTAssertNil(done?.undoSeconds)
     }
 
     func testMissingDraftIsSentOnlyAfterApprovalOfTheExactRevision() async throws {
@@ -552,6 +557,28 @@ final class EditorRecoveryRaceTests: XCTestCase {
             XCTAssertNil(mail.notice)
             let queued: [MailQueue] = try await editor.engine.call(.init(op: "outbox"))
             XCTAssertTrue(queued.isEmpty)
+        }
+    }
+
+    func testUndoDelayGovernsTheQueueAndProgressForEachReceipt() async throws {
+        for (delay, intent) in [(UndoSendDelay.five, ComposerSendIntent.send), (.thirty, .sendAndDone)] {
+            let (mail, editor) = try await editableReply()
+            let start = Date.now.unixSeconds
+            try await editor.queue(editor.draft, intent: intent, undoDelay: delay)
+            let item = try XCTUnwrap(editor.queuedItem)
+            let seconds = Int64(delay.rawValue)
+            XCTAssertGreaterThanOrEqual(item.due, start + seconds)
+            XCTAssertLessThanOrEqual(item.due, Date.now.unixSeconds + seconds)
+            let clock = ContinuousClock.now
+            mail.didQueue(editor, intent: intent, now: item.date.addingTimeInterval(-Double(seconds) + 1))
+            let receipt = try XCTUnwrap(mail.notice)
+            XCTAssertEqual(receipt.sendDuration, .seconds(seconds))
+            let deadline = try XCTUnwrap(receipt.sendDeadline)
+            XCTAssertGreaterThanOrEqual(clock.duration(to: deadline), .seconds(seconds - 1))
+            XCTAssertLessThanOrEqual(ContinuousClock.now.duration(to: deadline), .seconds(seconds - 1))
+            mail.undoLast(receipt.receipt)
+            let reopened = try await waitForEditor(mail)
+            XCTAssertEqual(reopened.draft.id, item.draftId)
         }
     }
 

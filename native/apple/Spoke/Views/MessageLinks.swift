@@ -582,27 +582,15 @@ struct LinkedText {
 #if os(macOS)
 extension LinkedText: NSViewRepresentable {
     func makeNSView(context: Context) -> LinkedTextView {
-        let view = LinkedTextView(usingTextLayoutManager: false)
-        view.isEditable = false
-        view.isSelectable = true
-        view.isAutomaticLinkDetectionEnabled = false
-        view.isAutomaticDataDetectionEnabled = false
-        view.drawsBackground = false
-        view.isVerticallyResizable = false
-        view.isHorizontallyResizable = false
-        view.textContainerInset = .zero
-        view.textContainer?.lineFragmentPadding = 0
-        view.textContainer?.widthTracksTextView = true
-        view.setAccessibilityLabel("Message")
+        let view = LinkedTextView.reader()
         view.activate = { [weak coordinator = context.coordinator] in coordinator?.activate($0) }
         return view
     }
 
     func updateNSView(_ view: LinkedTextView, context: Context) {
         guard let review = context.coordinator.update(self) else { return }
-        view.textStorage?.setAttributedString(Self.render(content, review: review, regular: .systemFont(ofSize: 15),
-                                                          heading: .preferredFont(forTextStyle: .headline)))
-        view.setSelectedRange(NSRange(location: 0, length: 0))
+        view.replaceMessage(Self.render(content, review: review, regular: .systemFont(ofSize: 15),
+                                        heading: .preferredFont(forTextStyle: .headline)))
         view.setAccessibilityCustomActions(review.destinations.map { destination in
             let identifier = review.identifier(for: destination)
             return NSAccessibilityCustomAction(name: "Review link, " + review.spokenTarget(destination)) { [weak view] in
@@ -613,14 +601,7 @@ extension LinkedText: NSViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView view: LinkedTextView, context: Context) -> CGSize? {
-        guard let width = proposal.width, width.isFinite, width > 0,
-              let container = view.textContainer, let layout = view.layoutManager else { return nil }
-        let current = container.size
-        container.size = NSSize(width: width, height: .greatestFiniteMagnitude)
-        layout.ensureLayout(for: container)
-        let height = layout.usedRect(for: container).height
-        container.size = NSSize(width: current.width, height: .greatestFiniteMagnitude)
-        return CGSize(width: width, height: ceil(height))
+        view.measureMessage(width: proposal.width)
     }
 
     static func dismantleNSView(_ view: LinkedTextView, coordinator: Coordinator) {
@@ -631,6 +612,23 @@ extension LinkedText: NSViewRepresentable {
 
 /// Links here are only marks. System actions that read an address from the text are left out around them.
 final class LinkedTextView: NSTextView {
+    static func reader() -> LinkedTextView {
+        let view = LinkedTextView(usingTextLayoutManager: false)
+        view.isEditable = false
+        view.isSelectable = true
+        view.isAutomaticLinkDetectionEnabled = false
+        view.isAutomaticDataDetectionEnabled = false
+        view.drawsBackground = false
+        // AppKit must not resize the view during a SwiftUI width proposal.
+        view.isVerticallyResizable = false
+        view.isHorizontallyResizable = false
+        view.textContainerInset = .zero
+        view.textContainer?.lineFragmentPadding = 0
+        view.textContainer?.widthTracksTextView = true
+        view.setAccessibilityLabel("Message")
+        return view
+    }
+
     var activate: ((String) -> Void)?
     private struct Press {
         let identifier: String
@@ -640,6 +638,32 @@ final class LinkedTextView: NSTextView {
         var dragged = false
     }
     private var press: Press?
+
+    // SwiftUI can probe different widths before placing the message. Keep the
+    // last two measurements and leave hit testing at the actual view width.
+    private var measurements: [CGSize] = []
+
+    func replaceMessage(_ text: NSAttributedString) {
+        press = nil
+        measurements.removeAll(keepingCapacity: true)
+        textStorage?.setAttributedString(text)
+        setSelectedRange(NSRange(location: 0, length: 0))
+    }
+
+    func measureMessage(width: CGFloat?) -> CGSize? {
+        guard let width, width.isFinite, width > 0,
+              let container = textContainer, let layout = layoutManager else { return nil }
+        if let size = measurements.first(where: { $0.width == width }) { return size }
+        let original = container.size
+        let proposed = NSSize(width: width, height: .greatestFiniteMagnitude)
+        if proposed != original { container.size = proposed }
+        layout.ensureLayout(for: container)
+        let size = CGSize(width: width, height: ceil(layout.usedRect(for: container).height))
+        if proposed != original { container.size = original }
+        if measurements.count == 2 { measurements.removeFirst() }
+        measurements.append(size)
+        return size
+    }
 
     // Tab goes on to the Review links button, as it does for other messages.
     override var canBecomeKeyView: Bool { false }

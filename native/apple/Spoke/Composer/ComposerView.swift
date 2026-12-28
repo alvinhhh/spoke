@@ -43,7 +43,7 @@ final class ComposerInput {
 ///   because the user may have typed more by then.
 /// - The account is chosen before the composer opens and cannot be changed in it. To send from
 ///   another account, open a new draft with a new ID.
-/// - `undoSendSeconds` is the outbox delay the host applies. It is only used for wording.
+/// - `undoSendSeconds` sets the earliest follow-up for an immediate send.
 /// - Suggestions are off unless `assistance` turns them on.
 /// - On a Mac, `inlineReply` in the environment lays a reply out below the message it answers.
 ///   Keep the composer in one place in the view tree and change only its frame, so that the
@@ -1307,7 +1307,7 @@ private struct ComposerContent: View {
 
     @ViewBuilder private var notices: some View {
         let issues = showsIssues && canEdit
-            ? draft.issues(identities: host.identities, attachmentLimit: host.attachmentLimit) : []
+            ? draft.issues(identities: host.identities, attachmentLimit: host.attachmentLimit, undoSendSeconds: host.undoSendSeconds) : []
         VStack(alignment: .leading, spacing: 10) {
             outboxNotice
             if case .failed(let reason, _) = host.status.save {
@@ -1792,7 +1792,6 @@ private struct ComposerContent: View {
                 iconMenu("More actions", "ellipsis.circle") {
                     Button("Attach files", systemImage: "paperclip") { isPickingFiles = true }
                     suggestButton
-                    Button(draft.sendAt == nil ? "Send later" : "Change time", systemImage: "clock") { sheet = .sendLater }
                     moreItems
                 }
             }
@@ -1812,7 +1811,9 @@ private struct ComposerContent: View {
         iconButton("Attach files", "paperclip", help: ComposerCommand.attach.help) { isPickingFiles = true }
         suggestButton.labelStyle(.iconOnly)
         iconMenu("More actions", "ellipsis.circle") {
+            #if os(macOS)
             Button(draft.sendAt == nil ? "Send later" : "Change time", systemImage: "clock") { sheet = .sendLater }
+            #endif
             moreItems
         }
     }
@@ -1829,9 +1830,6 @@ private struct ComposerContent: View {
     }
 
     @ViewBuilder private var moreItems: some View {
-        #if os(iOS)
-        sendAndDoneItem
-        #endif
         Button(draft.remindAt == nil ? "Remind me" : "Change reminder", systemImage: "bell") { sheet = .remind }
         if let review = host.reviewConversation {
             Button("Review conversation", systemImage: "bubble.left.and.text.bubble.right", action: review)
@@ -1894,14 +1892,18 @@ private struct ComposerContent: View {
             }
         }
         .modifier(DesktopSendGroup())
-        #else
-        let button = Button { send(.button) } label: { Label(title, systemImage: "paperplane") }
-            .buttonStyle(DeliveryButtonStyle())
-        #endif
         return button
             .disabled(imports.isLoading || hold != nil || emptyReply)
             .help(hold?.text ?? "\(ComposerCommand.send.help). \(sendExplanation)")
             .accessibilityHint(hold?.text ?? sendExplanation)
+        #else
+        return MobileSendButton(title: title, hint: hold?.text ?? sendExplanation,
+                                ready: !imports.isLoading && hold == nil && !emptyReply,
+                                send: { send(.button) }) {
+            Button(draft.sendAt == nil ? "Send later" : "Change time", systemImage: "clock") { sheet = .sendLater }
+            sendAndDoneItem
+        }
+        #endif
     }
 
     private var sendExplanation: String {
@@ -1909,7 +1911,7 @@ private struct ComposerContent: View {
         if let time = draft.sendAt {
             return "Schedule for \(Date(unixSeconds: time).composerText). This device must be online to send."
         }
-        return "Goes to the outbox first. You can cancel for \(host.undoSendSeconds) seconds."
+        return "Undo is available for \(host.undoSendSeconds) seconds."
     }
 
     @ViewBuilder private var suggestButton: some View {
@@ -2119,7 +2121,7 @@ private struct ComposerContent: View {
                 announceProblem("Write a reply or attach a file.")
                 return
             }
-            let issues = draft.issues(identities: host.identities, attachmentLimit: host.attachmentLimit)
+            let issues = draft.issues(identities: host.identities, attachmentLimit: host.attachmentLimit, undoSendSeconds: host.undoSendSeconds)
             showsIssues = !issues.isEmpty
             if let first = issues.first {
                 if let field = ComposerField.correction(for: first, in: draft) {

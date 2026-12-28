@@ -142,6 +142,8 @@ class ConversationActionsScreenTest {
 
     @Test fun readerDoneArchivesOneThreadAndKeepsUndo() {
         open()
+        assertLabelFits("Done")
+        done().assertHeightIsAtLeast(48.dp)
         done().assertIsDisplayed().performTouchInput { click() }
         rule.waitForIdle()
         assertArchivedOnlyThisThread()

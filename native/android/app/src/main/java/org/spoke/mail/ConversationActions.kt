@@ -1,18 +1,27 @@
 package org.spoke.mail
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Check
 import androidx.compose.material.icons.outlined.Email
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.PathParser
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 
 /** Only show Reply all when it adds a visible recipient to an ordinary reply.
@@ -50,13 +59,24 @@ internal val ReplyAllIcon: ImageVector by lazy {
     }
 }
 
-@Composable internal fun ConversationDone(vm: Mailbox, key: ThreadKey, modifier: Modifier = Modifier) {
+@Composable internal fun ConversationDone(vm: Mailbox, key: ThreadKey, compact: Boolean, modifier: Modifier = Modifier) {
     val target = Target.One(key)
     val visit = vm.visit
-    if (vm.canDone(target)) ThreadActionButton(restore = false, modifier = modifier) {
-        if (vm.visit === visit && vm.opened == key) vm.act(target, Mutation.archive)
-    }
-    else if (vm.canRestoreToInbox(key)) ThreadActionButton(restore = true, modifier = modifier) {
+    if (vm.canDone(target)) {
+        val done = {
+            if (vm.visit === visit && vm.opened == key && vm.canDone(target)) vm.act(target, Mutation.archive)
+        }
+        if (compact || LocalDensity.current.fontScale >= 1.4f) {
+            ThreadActionButton(restore = false, modifier = modifier, onClick = done)
+        } else {
+            TextButton(onClick = done, modifier = modifier.heightIn(min = 48.dp).semantics { contentDescription = "Done" },
+                contentPadding = PaddingValues(horizontal = 8.dp)) {
+                Icon(Icons.Outlined.Check, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Done", maxLines = 1)
+            }
+        }
+    } else if (vm.canRestoreToInbox(key)) ThreadActionButton(restore = true, modifier = modifier) {
         if (vm.visit === visit && vm.opened == key && vm.canRestoreToInbox(key)) vm.act(target, Mutation.move("inbox"))
     }
 }

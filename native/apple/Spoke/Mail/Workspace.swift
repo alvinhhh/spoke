@@ -522,6 +522,14 @@ final class Workspace {
     // A newer list snapshot alone does not refresh its body.
     @ObservationIgnored private var observedChanges: UInt64 = 0
     private(set) var countsVersion: UInt64 = 0
+    @ObservationIgnored private(set) var localCountsVersion: UInt64?
+
+    // A local edit can finish while the change feed is paused. Keep its cursor
+    // intact so a subsequent poll still refreshes other views of the thread.
+    private func refreshCountsAfterEdit() {
+        countsVersion &+= 1
+        localCountsVersion = countsVersion
+    }
     @ObservationIgnored private var lastRefresh = Date.distantPast
     #if os(macOS)
     @ObservationIgnored private var nextDeliveryCheck = Date.distantPast
@@ -1421,6 +1429,7 @@ final class Workspace {
                       let pending = undoEntries.firstIndex(where: { $0.token == entry.token }) else { return }
                 undoEntries[pending].id = receipt.receipt
                 trimUndoHistory()
+                refreshCountsAfterEdit()
                 if scopeGeneration == scope {
                     marked.subtract(keys)
                     if let selected = selection, keys.contains(selected), ["archive","trash","move"].contains(request.action?.kind ?? "") || request.op == "snooze" {
@@ -1433,9 +1442,13 @@ final class Workspace {
                     refreshVisiblePage()
                     return
                 }
-                let message = label + (receipt.changed > 1 ? " · \(receipt.changed) threads" : "")
-                if request.action?.kind == "archive" { announceArchive(message, receipt: receipt.receipt) }
-                else { announce(message, receipt: receipt.receipt) }
+                if markingDone {
+                    let source = entry.accounts.count == 1 && accountId == nil ? entry.accounts.first : nil
+                    let message = Self.doneNotice(changed: receipt.changed, account: source, in: accounts)
+                    announceArchive(message, receipt: receipt.receipt)
+                } else {
+                    announce(label + (receipt.changed > 1 ? " · \(receipt.changed) threads" : ""), receipt: receipt.receipt)
+                }
             } catch {
                 if engine === self.engine {
                     editFailures &+= 1
@@ -1545,6 +1558,7 @@ final class Workspace {
 
     func recordCleanup(_ receipt: MailReceipt, account: String) {
         guard receipt.changed > 0, accounts.contains(where: { $0.id == account }) else { return }
+        refreshCountsAfterEdit()
         let anchor = selection?.accountId == account ? selection : nil
         undoEntries.append(UndoEntry(id: receipt.receipt, accounts: [account], anchor: anchor))
         trimUndoHistory()
@@ -1553,6 +1567,23 @@ final class Workspace {
         refreshVisiblePage()
         let noun = receipt.changed == 1 ? "conversation" : "conversations"
         announceArchive("Moved \(receipt.changed) \(noun) to Done", receipt: receipt.receipt)
+    }
+
+    // Use only the account menu's position or a fixed label. The notice can
+    // outlive the row, and the undo history must not retain mail or addresses.
+    static func doneNotice(changed: Int, account id: String?, in accounts: [MailAccount]) -> String {
+        let action = changed == 1 ? "Moved to Done" : "Moved \(changed) conversations to Done"
+        guard accounts.count > 1, let id, let index = accounts.firstIndex(where: { $0.id == id }) else { return action }
+        let account = accounts[index]
+        let label: String
+        if account.sample {
+            label = account.shortName
+        } else if !account.provider.isStandard && accounts.filter({ $0.provider == account.provider }).count == 1 {
+            label = account.provider.title
+        } else {
+            label = "Account \(index + 1)"
+        }
+        return action + " · " + label
     }
 
     // Only group consecutive archives while their Undo is visible. Keep labels
@@ -1722,6 +1753,7 @@ final class Workspace {
                 else { try await engine.perform(.init(op: "undo", receipt: receipt)) }
                 guard engine === self.engine else { return }
                 undoEntries.removeAll { $0.token == entry.token }
+                if entry.followUp == nil { refreshCountsAfterEdit() }
                 finishUndoNotice(entry, receipt: receipt)
                 if let edit = entry.followUp {
                     settleFollowUp(edit.draftId, in: edit.key)

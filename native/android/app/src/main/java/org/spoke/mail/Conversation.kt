@@ -164,7 +164,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                     list.requestScrollToItem(firstMessage + destination - if (unfold) 0 else hidden)
                     backToMatch = !backToMatch
                 }
-                ConversationDone(vm, key)
+                ConversationDone(vm, key, compact = earlier)
                 if (!earlier) Action(Icons.Outlined.Delete, "Move to Trash") { vm.act(target, Mutation.trash) }
                 Overflow(listOfNotNull(
                     if (earlier) Item("Move to Trash") { vm.act(target, Mutation.trash) } else null,

@@ -74,7 +74,8 @@ struct InboxCountSource: ViewModifier {
                 }
                 // Never put the count ahead of an inbox read or a burst of keyboard actions.
                 do {
-                    try await Task.sleep(for: .milliseconds(loaded == current ? 320 : 90))
+                    let localEdit = model.localCountsVersion == request.version
+                    try await Task.sleep(for: .milliseconds(loaded == current && !localEdit ? 320 : 90))
                     let result: InboxCounts = try await engine.call(.init(op: "inboxCounts", accountId: current.accountId))
                     guard !Task.isCancelled, current == scope else { return }
                     if loaded != current { loaded = current }

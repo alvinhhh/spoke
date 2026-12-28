@@ -206,8 +206,11 @@ struct ServerSetup: View {
                     .font(.callout).foregroundStyle(MailColor.secondary).fixedSize(horizontal: false, vertical: true)
             }
         }
-        .onChange(of: loading ? nil : credentials.entryID, initial: true) { _, entry in
-            if entry != nil { focus = .password }
+        .task(id: loading ? nil : credentials.entryID) {
+            // Let the server field finish handling Return before handing off its editor.
+            await Task.yield()
+            guard !Task.isCancelled, !busy, reviewing, !addressStep, connected == nil else { return }
+            focus = .password
         }
     }
 
@@ -341,6 +344,7 @@ struct ServerSetup: View {
             return
         }
         issue = nil
+        focus = nil
         self.settings = review
         credentials.clear()
         reviewing = true

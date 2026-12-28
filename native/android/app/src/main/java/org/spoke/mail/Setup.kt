@@ -53,7 +53,7 @@ private fun TextFieldState.number() = text.toString().toIntOrNull()?.takeIf { it
 
 /** Mail servers while someone edits them. */
 internal class ServerForm(initial: MailServerSettings, pop3Settings: MailServerSettings? = null) {
-    private val email = initial.email
+    val email = initial.email
     var advanced by mutableStateOf(false)
     private class Incoming(val provider: Provider, email: String, settings: MailServerSettings?) {
         val host = TextFieldState(settings?.incomingHost.orEmpty())
@@ -406,7 +406,7 @@ private val SetupWidth = 420.dp
         val form = setup.form
         when (setup.step) {
             Setup.Step.Address -> AddressStep(vm, setup)
-            Setup.Step.Servers -> if (form != null) ServersStep(form, setup.known)
+            Setup.Step.Servers -> if (form != null) ServersStep(form, setup.known, setup::review)
             Setup.Step.Connect -> when (setup.load) {
                 Setup.Load.Loading -> Busy("Loading server settings…", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Setup.Load.Failed -> Problem("Couldn’t load saved server settings.", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
@@ -528,18 +528,23 @@ private fun MailSettings.unavailableReason() = when {
         onKeyboardAction = perform?.let { { _ -> it() } })
 }
 
-@Composable private fun ServersStep(form: ServerForm, known: Boolean) {
+@Composable private fun ServersStep(form: ServerForm, known: Boolean, review: () -> Unit) {
     var typing by remember { mutableStateOf(false) }
     val advanced = form.advanced
+    val incomingFocus = remember { FocusRequester() }
     val smtpFocus = remember { FocusRequester() }
-    if (!known && !advanced) Note("Enter the server names from your mail provider.", Modifier.padding(bottom = 8.dp))
+    LaunchedEffect(form) {
+        if (!advanced && form.host.text.isBlank()) incomingFocus.requestFocus()
+    }
+    Text(form.email, Modifier.padding(bottom = 8.dp), style = MaterialTheme.typography.titleMedium)
     if (advanced) Heading("Incoming mail")
     Line("Incoming protocol", detail = form.provider.protocol, inset = 0.dp, trailing = {
         Icon(Icons.Outlined.KeyboardArrowDown, null)
     }) { typing = true }
     val showHints = known || form.provider == Provider.pop3 || form.host.text.isNotBlank() || form.smtpHost.text.isNotBlank()
     key(form.provider) {
-        Server("Incoming", form.host, form.port, form.user, if (showHints) form.provider.protocol else null, advanced) {
+        Server("Incoming", form.host, form.port, form.user, if (showHints) form.provider.protocol else null, advanced,
+            Modifier.focusRequester(incomingFocus)) {
             smtpFocus.requestFocus()
         }
     }
@@ -548,7 +553,13 @@ private fun MailSettings.unavailableReason() = when {
         Heading("Outgoing mail", Modifier.padding(top = 24.dp, bottom = 4.dp))
     } else Spacer(Modifier.height(12.dp))
     Server("Outgoing", form.smtpHost, form.smtpPort, form.smtpUser, if (showHints) "SMTP" else null, advanced,
-        Modifier.focusRequester(smtpFocus))
+        Modifier.focusRequester(smtpFocus)) {
+        when {
+            form.host.text.isBlank() -> incomingFocus.requestFocus()
+            form.smtpHost.text.isBlank() -> smtpFocus.requestFocus()
+            else -> review()
+        }
+    }
     if (advanced) EncryptionChoice("Outgoing encryption", form.startTls, choose = form::encrypt)
     Line("Advanced", Modifier.padding(top = 8.dp).semantics {
         stateDescription = if (advanced) "Expanded" else "Collapsed"
@@ -577,15 +588,13 @@ private fun encryption(startTls: Boolean, incoming: Provider? = null) = when {
 }
 
 @Composable private fun Server(direction: String, host: TextFieldState, port: TextFieldState, user: TextFieldState,
-                               protocol: String?, advanced: Boolean, modifier: Modifier = Modifier, next: (() -> Unit)? = null) {
+                               protocol: String?, advanced: Boolean, modifier: Modifier, next: () -> Unit) {
     val hint = if (protocol != null && host.text.isBlank()) "Enter your provider’s $protocol server." else null
     Input(host, "$direction server", KeyboardType.Uri, modifier.fillMaxWidth(),
-        if (advanced || next != null) ImeAction.Next else ImeAction.Done,
         hint = hint, perform = if (advanced) null else next)
     if (!advanced) return
     Input(port, "$direction port", KeyboardType.Number, Modifier.fillMaxWidth().padding(top = 8.dp), digits = true)
     Input(user, "$direction user name", KeyboardType.Email, Modifier.fillMaxWidth().padding(top = 8.dp),
-        if (next == null) ImeAction.Done else ImeAction.Next,
         hint = if (user.text.isBlank()) "Enter your user name." else null, perform = next)
 }
 
@@ -613,10 +622,8 @@ private fun encryption(startTls: Boolean, incoming: Provider? = null) = when {
         }
     }
     if (setup.expected != null) Note("To change servers, remove this account and add it again.", Modifier.padding(top = 8.dp))
-    else {
-        Note(MAIL_ACCESS, Modifier.padding(top = 12.dp))
-        Note(if (servers.provider == Provider.pop3) "Drafts, moving mail to Done, labels and other changes stay on this device." else "Drafts stay on this device.")
-    }
+    else Note(if (servers.provider == Provider.pop3) "POP3 leaves mail on the server. Drafts, labels and Done stay on this device."
+        else "Spoke can read, organize and send mail. Drafts stay on this device.", Modifier.padding(top = 12.dp))
     Row(Modifier.fillMaxWidth().padding(top = 8.dp).toggleable(separate, enabled = !setup.connecting, role = Role.Checkbox,
         onValueChange = setup::useDifferentSmtpPassword).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
         Checkbox(separate, onCheckedChange = null, enabled = !setup.connecting)

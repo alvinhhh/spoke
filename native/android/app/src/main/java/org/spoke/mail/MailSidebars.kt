@@ -88,7 +88,7 @@ internal fun mailLayout(width: Dp): MailLayout {
                 vm.show(Place.Outbox)
             }
             FolderLink(Folder.sent, Icons.AutoMirrored.Outlined.Send)
-            FolderLink(Folder.archive, Symbols.Archive)
+            FolderLink(Folder.archive, if (rail) Symbols.Archive else Icons.Outlined.CheckCircle)
             FolderLink(Folder.spam, Icons.Outlined.Warning)
             FolderLink(Folder.trash, Icons.Outlined.Delete)
             if (!rail) {

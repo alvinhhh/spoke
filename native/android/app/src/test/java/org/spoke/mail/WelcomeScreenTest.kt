@@ -157,7 +157,7 @@ class WelcomeScreenTest {
         rule.onAllNodesWithText(refusal, useUnmergedTree = true).assertCountEquals(1)
         field.performTextReplacement(FASTMAIL.email)
         button("Continue").performClick()
-        rule.onNodeWithText(access).assertIsDisplayed()
+        rule.onNodeWithText("Spoke can read, organize and send mail. Drafts stay on this device.").assertIsDisplayed()
         rule.onNodeWithText(FASTMAIL.incomingHost).assertIsDisplayed()
         assertTrue(host.fake.operations("connectStandard").isEmpty())
     }

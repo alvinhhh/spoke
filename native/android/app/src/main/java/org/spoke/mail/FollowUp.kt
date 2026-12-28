@@ -33,7 +33,7 @@ internal fun FollowUp.section(now: Long) = if (due <= now) "Overdue" else "Upcom
             val target = listOfNotNull(recipient, deadline).joinToString(", ")
             TextButton(enabled = enabled, onClick = { vm.changeFollowUp(key, item) },
                 modifier = Modifier.semantics { contentDescription = "Mark follow-up done, $target" },
-                contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Done") }
+                contentPadding = PaddingValues(horizontal = 8.dp)) { Text(if (inList) "Done" else "Complete") }
             TextButton(enabled = enabled, onClick = { choosing = vm.now() },
                 modifier = Modifier.semantics { contentDescription = "Reschedule follow-up, $target" },
                 contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Later") }

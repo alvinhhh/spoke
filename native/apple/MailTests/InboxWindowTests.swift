@@ -82,6 +82,23 @@ final class InboxWindowTests: XCTestCase {
         window.orderForLayout()
         defer { window.close() }
         try await ready { latest == first }
+        // Local edits must refresh the sidebar while provider polling is paused.
+        let version = mail.countsVersion
+        mail.perform(.archive, label: "Done", on: [row.id])
+        let filed = await mail.waitForEdits()
+        XCTAssertTrue(filed)
+        let notice = try XCTUnwrap(mail.notice)
+        let receipt = try XCTUnwrap(notice.receipt)
+        XCTAssertTrue(notice.message.contains("Moved to Done"))
+        XCTAssertTrue(notice.message.contains(row.accountId == "work" ? "Work" : "Personal"))
+        XCTAssertFalse(notice.message.contains(row.subject))
+        guard mail.countsVersion != version else { return XCTFail("Done left the unread badge stale") }
+        try await ready(waitingFor: "Done to update the unread badge") { latest?.inbox == first.inbox - 1 }
+        mail.undoLast(receipt)
+        let restored = await mail.waitForEdits()
+        XCTAssertTrue(restored)
+        try await ready(waitingFor: "Undo to restore the unread badge") { latest == first }
+
         let _: MailReceipt = try await engine.call(.init(op: "mutate", keys: [row.id], action: .read(true)), lane: .write)
         try await mail.applyChanges()
         let next: InboxCounts = try await engine.call(.init(op: "inboxCounts"))
@@ -1621,6 +1638,22 @@ final class InboxWindowTests: XCTestCase {
         await mail.engine?.shutdown()
     }
 
+    func testDoneNoticeNamesOnlyUnambiguousProvidersOrAccountNumbers() {
+        func account(_ id: String, _ provider: MailProvider) -> MailAccount {
+            MailAccount(id: id, provider: provider, email: "\(id)@private.example",
+                        name: "Private", aliases: [], signature: "", sample: false)
+        }
+        let work = account("operations", .gmail), home = account("home", .graph)
+        let server = account("billing", .imap), second = account("team", .gmail)
+        let both = [work, home]
+        XCTAssertEqual(Workspace.doneNotice(changed: 1, account: work.id, in: both), "Moved to Done · Google")
+        XCTAssertEqual(Workspace.doneNotice(changed: 1, account: work.id, in: [second, work]), "Moved to Done · Account 2")
+        XCTAssertEqual(Workspace.doneNotice(changed: 1, account: server.id, in: [server, home]), "Moved to Done · Account 1")
+        XCTAssertEqual(Workspace.doneNotice(changed: 1, account: work.id, in: [work]), "Moved to Done")
+        XCTAssertEqual(Workspace.doneNotice(changed: 1, account: work.id, in: [home, server]), "Moved to Done")
+        XCTAssertEqual(Workspace.doneNotice(changed: 2, account: nil, in: both), "Moved 2 conversations to Done")
+    }
+
     func testRepeatedArchivesKeepDistinctNoticesAndReofferThePreviousUndo() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -3097,23 +3130,37 @@ final class InboxWindowTests: XCTestCase {
         window.setContentSize(NSSize(width: 580, height: 580))
         window.orderForLayout()
         defer { window.close() }
-        func typeAndContinue(_ value: String) throws {
+        @discardableResult
+        func typeAndContinue(_ value: String) async throws -> NSTextField {
             let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
             guard !(editor.delegate is NSSecureTextField) else { throw MailFailure(code: "unexpected-password-field") }
+            let field = try XCTUnwrap(editor.delegate as? NSTextField)
             editor.insertText(value, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+            await Task.yield()
+            try await ready(waitingFor: "text committed to the active setup field") {
+                field.currentEditor() === editor && field.stringValue == value
+            }
             editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+            return field
         }
 
         window.appearance = NSAppearance(named: .aqua)
         try await ready(waitingFor: "email address focus") { window.firstResponder is NSTextView }
         try await record(window, "server-email")
-        try typeAndContinue("incomplete")
-        try await ready(waitingFor: "refused address to regain focus") {
-            (window.firstResponder as? NSTextView)?.string == "incomplete"
+        let addressField = try XCTUnwrap((window.firstResponder as? NSTextView)?.delegate as? NSTextField)
+        let initialY = addressField.convert(addressField.bounds, to: nil).midY
+        try await typeAndContinue("incomplete")
+        // The centered form grows when the error appears. Checking just the text
+        // also matched the old editor before the address check even started.
+        try await ready(waitingFor: "refused address to show its error and regain focus") {
+            guard let editor = window.firstResponder as? NSTextView,
+                  let field = editor.delegate as? NSTextField else { return false }
+            return field.isEnabled && editor.string == "incomplete"
+                && abs(field.convert(field.bounds, to: nil).midY - initialY) > 1
         }
         try await record(window, "server-incomplete")
         XCTAssertEqual((window.firstResponder as? NSTextView)?.string, "incomplete")
-        try typeAndContinue("ada@icloud.com")
+        try await typeAndContinue("ada@icloud.com")
         try await ready(waitingFor: "iCloud app password focus") {
             (window.firstResponder as? NSTextView)?.delegate is NSSecureTextField
         }
@@ -3128,17 +3175,25 @@ final class InboxWindowTests: XCTestCase {
         window.setContentSize(NSSize(width: 396, height: 608))
         mail.signIn(.imap)
         try await ready(waitingFor: "reopened email field") { window.firstResponder is NSTextView }
-        try typeAndContinue("ada@custom.example")
+        try await typeAndContinue("alex@northwind.example")
         try await ready(waitingFor: "incoming server focus") { (window.firstResponder as? NSTextView)?.string == "" }
         try await record(window, "server-fields")
         XCTAssertEqual((window.firstResponder as? NSTextView)?.string, "")
         XCTAssertFalse((window.firstResponder as? NSTextView)?.delegate is NSSecureTextField)
-        try typeAndContinue("imap.custom.example")
+        let incoming = try await typeAndContinue("imap.northwind.example")
         try await ready(waitingFor: "outgoing server focus after Return") {
-            (window.firstResponder as? NSTextView)?.string == ""
+            guard let editor = window.firstResponder as? NSTextView,
+                  let field = editor.delegate as? NSTextField else { return false }
+            return field !== incoming && editor.string.isEmpty
         }
         XCTAssertFalse((window.firstResponder as? NSTextView)?.delegate is NSSecureTextField)
-        try typeAndContinue("smtp.custom.example")
+        try await typeAndContinue("smtp.northwind.example")
+        func hasPasswordField(_ view: NSView) -> Bool {
+            if view is NSSecureTextField { return true }
+            return view.subviews.contains { hasPasswordField($0) }
+        }
+        let content = try XCTUnwrap(window.contentView)
+        try await ready(waitingFor: "password field to appear after both servers") { hasPasswordField(content) }
         try await ready(waitingFor: "custom server app password focus") {
             (window.firstResponder as? NSTextView)?.delegate is NSSecureTextField
         }

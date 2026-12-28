@@ -79,6 +79,29 @@ class SetupScreenTest {
 
     @Test fun blankAddressIsRefusedOnItsFocusedFieldUntilItChanges() = blankAddressIsRefusedInView()
 
+    @Test fun keyboardMovesThroughTheServerFieldsAndStopsBeforeSignIn() {
+        host.settings = Settings(sample = false)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openAddress()
+            input("Email address").performTextInput("ada@studio.example")
+            input("Email address").performImeAction()
+            rule.onNodeWithText("ada@studio.example").assertIsDisplayed()
+            input("Incoming server").assertIsFocused().performImeAction()
+            input("Outgoing server").assertIsFocused().performImeAction()
+            input("Incoming server").assertIsFocused().performTextInput("imap.studio.example")
+            input("Incoming server").performImeAction()
+            input("Outgoing server").assertIsFocused().performImeAction()
+            next().assertIsNotEnabled()
+            input("Outgoing server").performTextInput("smtp.studio.example")
+            input("Outgoing server").performImeAction()
+            rule.onNodeWithText("imap.studio.example").assertIsDisplayed()
+            rule.onNodeWithText("smtp.studio.example").assertIsDisplayed()
+            input("App password").assertExists()
+            connect().assertIsNotEnabled()
+            assertTrue(host.fake.operations("connectStandard").isEmpty())
+        }
+    }
+
     @Test fun manualSetupKeepsServerDetailsAcrossDisclosureAndReview() {
         host.settings = Settings(sample = false)
         ActivityScenario.launch(MainActivity::class.java).use {

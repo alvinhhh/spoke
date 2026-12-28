@@ -58,6 +58,7 @@ $subject = 'Revised quote for the print run'
 $schedule = 'Schedule sending' + [char]0x2026
 # The list adds the number of messages. The mailbox tells the work account from the personal one.
 $quote = [string[]] ("$subject (2)", 'Mailbox alex@northwind.example')
+$queuedQuote = [string[]] ($quote + 'Reply in Outbox')
 $weekend = [string[]] ('Saturday at the ceramics studio', 'Mailbox alex@harbor.example')
 $script:app = $null
 $script:ui = $null
@@ -861,6 +862,10 @@ function Test-QueuedReply([string] $DraftSubject, [string] $DraftBody) {
         $script:ui.Absent($edit, 'Message') -and $script:ui.ShowsParts($text, $queued) -and $script:ui.Press('Back to the list')
     }
     Assert-SampleInbox $StepSeconds
+    Wait-Until 'the scheduled reply marked only on the Work quote' $StepSeconds {
+        $script:ui.ShowsParts($row, $queuedQuote) -and
+            $script:ui.RowAbsent([string[]] ($weekend + 'Reply in Outbox'))
+    }
     Open-Quote
     Wait-Until 'Change time beside the same queued reply after reopening the quote' $StepSeconds {
         $script:ui.ShowsParts($text, $queued) -and $script:ui.Shows($button, 'Cancel send') -and $script:ui.Press('Change time')
@@ -909,7 +914,7 @@ function Test-SendAndDone([string] $DraftSubject, [string] $DraftBody) {
     }
     # No confirmation key, screenshot or layout wait during the send window.
     Wait-Until 'Send & Done queued with Undo send and list focus for Z' $StepSeconds {
-        $script:ui.UndoQuoteSend()
+        $script:ui.UndoQuoteSend($queuedQuote)
     }
     Wait-Until 'Z to restore the focused Work reply with the typed text' $StepSeconds {
         $script:ui.Shows($text, 'Undone.') -and $script:ui.Absent($button, 'Undo send') -and
@@ -923,7 +928,8 @@ function Test-SendAndDone([string] $DraftSubject, [string] $DraftBody) {
     }
     Wait-Until 'Back from the withdrawn reply' $StepSeconds { $script:ui.Press('Back') }
     Wait-Until 'the unchanged Work conversation in the sample inbox' $StepSeconds {
-        $script:ui.Absent($edit, 'Message') -and $script:ui.ShowsParts($row, $quote) -and (Test-CombinedScope)
+        $script:ui.Absent($edit, 'Message') -and $script:ui.ShowsParts($row, $quote) -and
+            $script:ui.RowAbsent($queuedQuote) -and (Test-CombinedScope)
     }
 
     Send-SpokeKeys '^k'
@@ -1197,8 +1203,9 @@ function Test-ServerReview {
         $script:ui.ShowsParts($text, 'User name for both servers', 'sample@web.de') -and $script:ui.Disabled('Connect') -and
         $script:ui.Absent($button, 'Add email account')
     }
+    Wait-Until 'one Edit servers button above the focused password field' $StepSeconds { $script:ui.EditBeforePassword() }
     Save-Screenshot 'server-review'
-    Wait-Until 'Edit servers' $StepSeconds { $script:ui.Press('Edit servers') }
+    Wait-Until 'Edit servers without a password' $StepSeconds { $script:ui.Press('Edit servers') }
     Wait-Until 'the incoming and outgoing ports' $StepSeconds {
         $script:ui.PreviewHolds('Incoming port', '993') -and $script:ui.PreviewHolds('Outgoing port', '587')
     }
@@ -1207,18 +1214,38 @@ function Test-ServerReview {
     Wait-Until 'validation before any password prompt' $StepSeconds { $script:ui.Press('Continue') }
     Wait-Until 'the port error in view with the server editor still open' $StepSeconds {
         $script:ui.ShowsParts($text, 'Outgoing port 465 needs TLS', '587') -and $script:ui.FocusedEdit('Outgoing port', '465') -and
-        $script:ui.Shows($button, 'Continue')
+        $script:ui.Shows($button, 'Use TLS for outgoing mail') -and $script:ui.Shows($button, 'Continue')
     }
     Save-Screenshot 'server-port-error'
-    Wait-Until 'separate user names and a custom SMTP port' $StepSeconds { $script:ui.EditSetupServers() }
-    Wait-Until 'the port correction clears the warning' $StepSeconds {
-        $script:ui.HiddenParts($text, 'Outgoing port 465 needs TLS') -and $script:ui.Press('Continue')
+    Wait-Until 'the usual STARTTLS port' $StepSeconds { $script:ui.RestoreSetupPort() }
+    Wait-Until 'the port correction to clear the warning' $StepSeconds {
+        $script:ui.HiddenParts($text, 'Outgoing port 465 needs TLS')
     }
+    Wait-Until 'port 465 with STARTTLS again' $StepSeconds { $script:ui.MismatchSetupPort() }
+    Wait-Until 'validation of port 465' $StepSeconds { $script:ui.Press('Continue') }
+    Wait-Until 'the explicit switch to TLS' $StepSeconds { $script:ui.Press('Use TLS for outgoing mail') }
+    Wait-Until 'TLS to clear the warning and keep port 465' $StepSeconds {
+        $script:ui.HiddenParts($text, 'Outgoing port 465 needs TLS') -and $script:ui.PreviewHolds('Outgoing port', '465')
+    }
+    Wait-Until 'separate user names and a custom SMTP port' $StepSeconds { $script:ui.EditSetupServers() }
+    Wait-Until 'Continue after the server changes' $StepSeconds { $script:ui.Press('Continue') }
     Wait-Until 'the edited destinations with no password' $StepSeconds {
         $script:ui.ShowsParts($text, 'imap.web.de', '993', 'IMAP') -and
-        $script:ui.ShowsParts($text, 'smtp.web.de', '2525', 'STARTTLS') -and
+        $script:ui.ShowsParts($text, 'smtp.web.de', '2525', 'SMTP, TLS') -and
         $script:ui.ShowsParts($text, 'User name', 'sample-in') -and $script:ui.ShowsParts($text, 'User name', 'sample-out') -and
-        $script:ui.Disabled('Connect') -and $script:ui.Shows($button, 'Edit servers') -and $script:ui.Press('Cancel')
+        $script:ui.Disabled('Connect') -and $script:ui.EditBeforePassword()
+    }
+    Wait-Until 'separate incoming and outgoing sign-in' $StepSeconds { $script:ui.ChooseSeparatePasswords() }
+    Wait-Until 'editing with both password fields empty' $StepSeconds {
+        $script:ui.Shows([SpokeTestWindow]::Edit, 'SMTP app password') -and
+        $script:ui.Disabled('Connect') -and $script:ui.Press('Edit servers')
+    }
+    Wait-Until 'the custom port to survive another edit' $StepSeconds {
+        $script:ui.PreviewHolds('Outgoing port', '2525') -and $script:ui.Press('Continue')
+    }
+    Wait-Until 'review to remember both password fields and focus the first' $StepSeconds {
+        $script:ui.ShowsParts($text, 'smtp.web.de', '2525', 'SMTP, TLS') -and
+        $script:ui.Disabled('Connect') -and $script:ui.EditBeforePassword($true) -and $script:ui.Press('Cancel')
     }
     Wait-Until 'a return to the empty mailbox' $StepSeconds {
         $script:ui.Absent($button, 'Edit servers') -and $script:ui.Shows($button, 'Add email account') -and

@@ -172,6 +172,8 @@ internal class HeldPlace(private val list: LazyListState) {
     val notes = vm.notes()
     val lead = (if (notes.isNotEmpty()) 1 else 0) + if (vm.terms.isNotEmpty()) 1 else 0
     val listing = vm.listing
+    // One pass over the queue serves every row. A row redraws only when its own answer changes.
+    val queuedReplies by remember(vm) { derivedStateOf { vm.shownOutbox.queuedReplyKeys() } }
     // Someone at the top sees new mail arrive. Someone further down keeps their place.
     val first = rows.firstOrNull()?.key
     val previous = remember { arrayOf(first) }
@@ -221,7 +223,7 @@ internal class HeldPlace(private val list: LazyListState) {
             }
             items(group, { it.itemKey }, { "row" }) { row ->
                 MailRow(vm, row, clock, split && row.key == vm.opened, Modifier,
-                    highlighted = vm.opened == null && row.key == cursor, onFocus = { cursor = row.key })
+                    highlighted = vm.opened == null && row.key == cursor, queuedReply = row.key in queuedReplies, onFocus = { cursor = row.key })
             }
         }
         end(vm)
@@ -568,7 +570,7 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun MailRow(vm: Mailbox, row: Row, clock: Clock, open: Boolean, modifier: Modifier,
-                               highlighted: Boolean, onFocus: () -> Unit) {
+                               highlighted: Boolean, queuedReply: Boolean, onFocus: () -> Unit) {
     val selecting = vm.selected != null
     val chosen = row.key in vm.selected.orEmpty()
     val interactions = remember { MutableInteractionSource() }
@@ -659,7 +661,7 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
                     row.unread, row.count, row.hasAttachments, row.starred,
                     hasDraft = (row.hasDraft || row.folder == "drafts" && vm.terms.isNotBlank()) && match?.folder != "drafts",
                     searchPreview = searchPreview, previewLines = settings.preview.lines, earlierMatchTime = earlier,
-                    latestTime = item == null && row.labelsLatest(match))
+                    latestTime = item == null && row.labelsLatest(match), queuedReply = queuedReply)
                 if (item != null) FollowUpLine(vm, row.key, item, clock, inList = true)
             }
             CompositionLocalProvider(LocalContentColor provides colors.onSurfaceVariant) {

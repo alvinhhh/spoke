@@ -99,6 +99,12 @@ internal fun LazyListScope.drafts(vm: Mailbox, clock: Clock) {
 internal fun List<Outbox>.waitingReplies(key: ThreadKey) =
     filter { it.state != "submitted" && it.accountId == key.accountId && it.threadId == key.threadId }.sortedBy { it.due }
 
+/** The conversations with a reply that is still queued, now or for later. Built once for a whole list of rows. */
+internal fun List<Outbox>.queuedReplyKeys(): Set<ThreadKey> = mapNotNullTo(HashSet<ThreadKey>()) { item ->
+    val thread = item.threadId
+    if (item.state != "queued" || item.accountId.isBlank() || thread.isNullOrBlank()) null else ThreadKey(item.accountId, thread)
+}
+
 private val addressSpace = Regex("\\s+")
 internal val Outbox.toLine: String?
     get() = toPreview?.replace(addressSpace, " ")?.trim()?.takeIf { it.isNotEmpty() }?.let { "To: $it" }

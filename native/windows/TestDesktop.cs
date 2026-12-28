@@ -11,7 +11,7 @@ using System.Threading;
 public sealed class SpokeTestWindow
 {
     // UI Automation control types.
-    public const int Button = 50000, Edit = 50004, Hyperlink = 50005, ListItem = 50007, List = 50008, Text = 50020, Thumb = 50027;
+    public const int Button = 50000, CheckBox = 50002, Edit = 50004, Hyperlink = 50005, ListItem = 50007, List = 50008, Text = 50020, Thumb = 50027;
 
     private const int BoundingRectangle = 30001, ControlType = 30003, Name = 30005, IsEnabled = 30010, IsOffscreen = 30022;
     private const int HasKeyboardFocus = 30008, AutomationId = 30011, HasValue = 30043, Value = 30045, ExpandCollapseState = 30070, IsSelected = 30079;
@@ -90,11 +90,52 @@ public sealed class SpokeTestWindow
 
     public bool MismatchSetupPort() { return SetSetupField("Outgoing port", "587", "465"); }
 
+    public bool RestoreSetupPort() { return SetSetupField("Outgoing port", "465", "587"); }
+
     public bool EditSetupServers()
     {
         return SetSetupField("User name for incoming mail", "sample@web.de", "sample-in") &&
             SetSetupField("User name for outgoing mail", "sample@web.de", "sample-out") &&
             SetSetupField("Outgoing port", "465", "2525");
+    }
+
+    public bool ChooseSeparatePasswords()
+    {
+        return Try(delegate
+        {
+            if (Find(Edit, n => n == "SMTP app password", true) != null) return true;
+            var choice = Find(CheckBox, n => n == "Use a different password for SMTP", true);
+            if (choice == null) return false;
+            choice.SetFocus();
+            return Key(choice, 0x20);
+        });
+    }
+
+    // One enabled Edit servers button above the password field, which keeps the initial focus. Does not read the password.
+    public bool EditBeforePassword(bool separate = false)
+    {
+        return Try(delegate
+        {
+            var root = automation.ElementFromHandle(window);
+            var password = Find(root, Edit, n => n == (separate ? "IMAP app password" : "App password"), true);
+            if (separate != (Find(root, Edit, n => n == "SMTP app password", true) != null)) return false;
+            var buttons = root.FindAll(Descendants, automation.CreatePropertyCondition(Name, "Edit servers"));
+            IUIAutomationElement edit = null;
+            for (int i = 0, count = buttons == null ? 0 : buttons.GetLength(); i < count; i++)
+            {
+                var element = buttons.GetElement(i);
+                if (!Equals(element.GetCurrentPropertyValue(ControlType), Button)) continue;
+                if (edit != null) { Problem = "Edit servers appears twice."; return false; }
+                edit = element;
+            }
+            if (password == null || edit == null || !Visible(edit) || !Equals(edit.GetCurrentPropertyValue(IsEnabled), true)) return false;
+            var above = (double[])edit.GetCurrentPropertyValue(BoundingRectangle);
+            var below = (double[])password.GetCurrentPropertyValue(BoundingRectangle);
+            if (above[1] + above[3] > below[1]) { Problem = "Edit servers is not above the password."; return false; }
+            if (Equals(password.GetCurrentPropertyValue(HasKeyboardFocus), true)) return true;
+            Problem = "The password field does not have keyboard focus.";
+            return false;
+        });
     }
 
     private bool SetSetupField(string field, string initial, string replacement)
@@ -588,7 +629,7 @@ public sealed class SpokeTestWindow
 
     // The send has a short deadline. Query by name and send Z in the same poll,
     // only after the list has focus and the new notice has an enabled Undo send.
-    public bool UndoQuoteSend()
+    public bool UndoQuoteSend(params string[] queuedQuote)
     {
         return Try(delegate
         {
@@ -597,7 +638,7 @@ public sealed class SpokeTestWindow
             {
                 if (First(root, Name, "You can undo this for a few seconds.", Visible) != null)
                     throw new System.IO.IOException("The sample reply asked for send confirmation.");
-                if (First(root, Name, "Sending…", Visible) != null)
+                if (First(root, Name, "Sending\u2026", Visible) != null)
                     throw new System.IO.IOException("The sample reply used Send instead of Send & Done.");
                 return false;
             }
@@ -611,8 +652,16 @@ public sealed class SpokeTestWindow
             if (First(root, Name, "Undo send", e => button(e) && Visible(e) && Equals(e.GetCurrentPropertyValue(IsEnabled), true)) == null)
                 return false;
             var row = Focused();
-            return row != null && Visible(row) && Equals(row.GetCurrentPropertyValue(ControlType), ListItem)
-                && Key(row, 'Z');
+            if (row == null || !Visible(row) || !Equals(row.GetCurrentPropertyValue(ControlType), ListItem)) return false;
+            // Usually the quote still has focus. Avoid a tree search during the short undo window.
+            var name = row.GetCurrentPropertyValue(Name) as string;
+            if ((name == null || !ContainsAll(name, queuedQuote)) &&
+                Find(root, ListItem, n => ContainsAll(n, queuedQuote), true) == null)
+            {
+                Problem = "Expected the Work quote to announce Reply in Outbox.";
+                return false;
+            }
+            return Key(row, 'Z');
         });
     }
 

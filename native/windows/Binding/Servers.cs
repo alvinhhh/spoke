@@ -72,7 +72,10 @@ public sealed class ServerForm
     {
         if (startTls == Incoming.StartTls) return;
         int usual = Provider == Provider.Pop3 ? (startTls ? 110 : 995) : (startTls ? 143 : 993);
-        Incoming = Incoming with { StartTls = startTls, Port = Incoming.Number is 993 or 995 or 143 or 110 ? Text(usual) : Incoming.Port };
+        // A port typed for the requested mode is already explicit, even if it
+        // happens to be the other incoming protocol's default.
+        bool switchPort = startTls ? Incoming.Number is 993 or 995 : Incoming.Number is 143 or 110;
+        Incoming = Incoming with { StartTls = startTls, Port = switchPort ? Text(usual) : Incoming.Port };
     }
 
     public void EncryptOutgoing(bool startTls)

@@ -33,6 +33,7 @@ internal sealed partial class Workspace
     }
 
     private const string Attention = "Needs attention";
+    private const string ReplyInOutbox = "Reply in Outbox";
 
     private sealed partial class Day(string name, IEnumerable<Entry> rows) : ObservableCollection<Entry>(rows)
     {
@@ -979,7 +980,7 @@ internal sealed partial class Workspace
         private double accountWidth;
         private bool keepDetail, followUp, showDetail;
         private readonly TextRun? title, detail;
-        private TextBlock? match, latest;
+        private TextBlock? match, latest, replyClock;
         public const string Passage = "SearchPassage", Latest = "LatestPreview";
         private double scale, inset;
         private bool? compact, bold, files, starred, showMailbox, showPreview;
@@ -1007,6 +1008,7 @@ internal sealed partial class Workspace
             // The native cell can outlive its managed cache entry. Reuse its
             // passage and padding even when it comes back for ordinary mail.
             inset = cell.Padding.Top;
+            replyClock = cell.Children.OfType<TextBlock>().FirstOrDefault(line => line.Name == "ReplyClock");
             match = cell.Children.OfType<TextBlock>().FirstOrDefault(line => line.Name == Passage);
             if (match != null) latest = cell.Children.OfType<TextBlock>().FirstOrDefault(line => line.Name == Latest);
             preview = cell.FindName("Preview") as TextBlock;
@@ -1176,6 +1178,25 @@ internal sealed partial class Workspace
             return true;
         }
 
+        // Keep the clock in the sender's column. Hover replaces the trailing marks
+        // with actions and the leading dot with a checkbox.
+        public void SetReplyClock(Grid cell, bool queued, double textScale)
+        {
+            if (replyClock == null)
+            {
+                if (!queued) return;
+                replyClock = new TextBlock
+                {
+                    Name = "ReplyClock", Text = "\uE917", Style = marks.Style,
+                    HorizontalAlignment = HorizontalAlignment.Left
+                };
+                ToolTipService.SetToolTip(replyClock, ReplyInOutbox);
+                Place(cell, replyClock, 0, Grid.GetColumn(from));
+            }
+            replyClock.Visibility = Shown(queued);
+            from.Margin = new(queued ? 18 * textScale : 0, 0, from.Margin.Right, 0);
+        }
+
         public void Bind(Grid cell, Entry entry, string label, double labelWidth, bool showAccount, bool dense, double textScale, DataTemplate template, bool canFinish)
         {
             bool matched = ShowMatch(cell, entry, template);
@@ -1251,9 +1272,11 @@ internal sealed partial class Workspace
             Reveal(null);
         // A mailbox that was just removed can still have rows on screen for a moment.
         var email = mailboxEmails.GetValueOrDefault(entry.Key.Account);
+        bool queued = entry.Thread is { } key && queuedReplies.ContainsKey(key);
         AutomationProperties.SetName(item, string.Join(", ", new[]
         {
             entry.Unread ? "Unread" : "", entry.From, entry.Subject + entry.CountSuffix,
+            queued ? ReplyInOutbox : "",
             entry.Spoken != "" ? entry.Spoken : $"{entry.Heading} {entry.Time}", entry.Starred ? "Starred" : "",
             entry.Files ? "Has attachments" : "", accounts.Length > 1 && email != null ? "Mailbox " + email : "",
             entry.Match?.Spoken(CultureInfo.CurrentCulture) ?? "",
@@ -1268,6 +1291,7 @@ internal sealed partial class Workspace
             rowParts.Add(cell, parts);
         }
         double accountSpace = MultipleMailboxes ? labelWidth : 0;
+        parts.SetReplyClock(cell, queued, display.TextScaleFactor);
         parts.Bind(cell, entry, compactLabels.GetValueOrDefault(entry.Key.Account, email ?? ""), accountSpace,
             ShowRowMailbox(item, entry), look.Compact, display.TextScaleFactor, matchTemplate, CanFinish([entry]));
         if (Equals(hover?.Cell, cell)) SizeActions(cell);

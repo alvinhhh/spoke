@@ -19,6 +19,7 @@ internal static class SendUndoTests
         ("a second send undo cannot join the first", Concurrent),
         ("send time choices use calendar days and reject skipped, repeated and elapsed times", TimeChoices),
         ("reader actions identify one future reply in one mailbox", ReaderReplies),
+        ("conversation clocks follow queued replies through cancellation", ReplyClocks),
         ("a canceled reader reply only reopens for its visit, revision and sender", ReaderRecovery),
         ("a new send time names one ticket and keeps the message queued", Rescheduled),
         ("a stale ticket cannot change the send time", StaleReschedule)
@@ -330,6 +331,31 @@ internal static class SendUndoTests
         long expected = new DateTimeOffset(2026, 3, 8, 8, 0, 0, TimeSpan.FromHours(-7)).ToUnixTimeSeconds();
         That(Timeline.FutureTime(spring, new(8, 0, 0), expected - 1, zone) == expected &&
              Timeline.FutureTime(spring, new(8, 0, 0), expected, zone) == null, "Apply the chosen day's offset and recheck the deadline");
+        return Task.CompletedTask;
+    }
+
+    private static Task ReplyClocks()
+    {
+        var key = new ThreadKey("work", "thread");
+        var immediate = Queued with { ThreadId = key.ThreadId, DoneAfterSend = true };
+        var scheduled = immediate with { DraftId = "d2", Ticket = "two", Due = Start + 86400, DoneAfterSend = false };
+        var other = immediate with { AccountId = "personal" };
+        var personal = new ThreadKey(other.AccountId, key.ThreadId);
+        var index = Outgoing.ReaderReplies([immediate, scheduled, other], _ => "soon", Start);
+        That(index.Count == 2 && index.ContainsKey(key) && index.ContainsKey(personal) && index[key].Item == null,
+            "Multiple queued replies share a clock even when no single reply can be edited");
+        index = Outgoing.ReaderReplies([scheduled, other], _ => "soon", Start);
+        That(index.ContainsKey(key), "Undoing Send & Done leaves the scheduled reply marked");
+        index = Outgoing.ReaderReplies([other], _ => "soon", Start);
+        That(!index.ContainsKey(key) && index.ContainsKey(personal), "Canceling the last reply clears only its mailbox");
+        That(Outgoing.ReaderReplies([immediate], _ => "soon", immediate.Due).ContainsKey(key),
+            "An immediate send stays marked until its state changes");
+        That(Outgoing.ReaderReplies([Queued, immediate with { ThreadId = "" }, immediate with { ThreadId = " " },
+            immediate with { AccountId = "" }, immediate with { AccountId = " " }], _ => "soon", Start).Count == 0,
+            "Missing thread or mailbox IDs cannot mark a conversation");
+        foreach (var state in new[] { "sending", "submitted", "failed", "uncertain", "canceled", "unknown" })
+            That(Outgoing.ReaderReplies([immediate with { State = state }], _ => "soon", Start).Count == 0,
+                "Only queued replies mark a conversation");
         return Task.CompletedTask;
     }
 

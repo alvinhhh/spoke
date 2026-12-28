@@ -28,6 +28,44 @@ class InboxRowsTest {
         assertEquals("Maya Patel", work.copy(followUp = work.followUp!!.copy(recipient = " ")).listSender)
     }
 
+    private fun queued(id: String, account: String = "work", thread: String? = "quote", state: String = "queued", due: Long = 0) =
+        Outbox(account, id, "Proofs", due, state, "send-$id", thread)
+
+    @Test fun queuedRepliesMarkOnlyTheRowWithTheSameAccountAndThread() {
+        val keys = listOf(queued("now"), queued("later", thread = "renewal", due = 7200)).queuedReplyKeys()
+        assertEquals(setOf(ThreadKey("work", "quote"), ThreadKey("work", "renewal")), keys)
+        assertTrue(row("work", "Maya", "quote").key in keys)
+        assertFalse(row("personal", "Maya", "quote").key in keys)
+        assertFalse(row("work", "Maya", "other").key in keys)
+    }
+
+    @Test fun queuedMailWithoutAnAccountOrThreadMarksNoRow() {
+        val items = listOf(queued("new", thread = null), queued("empty", thread = ""), queued("blank", thread = " "),
+            queued("unowned", account = ""))
+        assertTrue(items.queuedReplyKeys().isEmpty())
+        assertTrue(emptyList<Outbox>().queuedReplyKeys().isEmpty())
+    }
+
+    @Test fun onlyQueuedRepliesMarkARow() {
+        val states = listOf("sending", "submitted", "failed", "uncertain", "")
+        assertTrue(states.map { queued(it, state = it) }.queuedReplyKeys().isEmpty())
+        assertEquals(setOf(ThreadKey("work", "quote")), (states.map { queued(it, state = it) } + queued("next")).queuedReplyKeys())
+    }
+
+    @Test fun aRowStaysMarkedUntilItsLastQueuedReplyIsGone() {
+        val quote = ThreadKey("work", "quote")
+        val first = queued("first")
+        val second = queued("second", due = 7200)
+        val both = listOf(first, second)
+        assertEquals(setOf(quote), both.queuedReplyKeys())
+        // A reload can bring the same queue in another order, or with a new time and ticket.
+        assertEquals(both.queuedReplyKeys(), listOf(second.copy(due = 9000, ticket = "send-3"), first.copy()).queuedReplyKeys())
+        val afterCancel = both.filterNot { it.draftId == first.draftId }
+        assertEquals(setOf(quote), afterCancel.queuedReplyKeys())
+        assertTrue(afterCancel.map { it.copy(state = "submitted") }.queuedReplyKeys().isEmpty())
+        assertTrue(afterCancel.filterNot { it.draftId == second.draftId }.queuedReplyKeys().isEmpty())
+    }
+
     @Test fun mutedTintsVaryAcrossTheFirstVisibleSendersAndStayStable() {
         val names = listOf("Maya Patel", "Maya Patel", "Theo Grant", "Registry Bulletin", "Lena Ortiz")
         for (palette in listOf(LightPalette, DarkPalette, LightContrastPalette, DarkContrastPalette)) {

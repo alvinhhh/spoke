@@ -2,6 +2,7 @@ package org.spoke.mail
 
 import android.os.Bundle
 import android.os.Parcel
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -26,7 +27,7 @@ class SetupScreenTest {
     private val host get() = (RuntimeEnvironment.getApplication() as TestApp).host
     private fun tap(text: String) {
         val node = rule.onNode(hasText(text) and hasClickAction())
-        if (text == separate) node.performScrollTo()
+        if (text == separate || text == "Edit servers") node.performScrollTo()
         node.performClick()
     }
     private fun input(label: String) = rule.onNode(hasText(label) and hasSetTextAction())
@@ -139,19 +140,26 @@ class SetupScreenTest {
             input("Incoming server").performImeAction()
             input("Outgoing server").assertIsFocused().performTextInput("smtp.studio.example")
             next().assertIsEnabled()
-            fun advanced() = rule.onNode(hasText("Advanced") and hasClickAction()).performScrollTo().performClick()
-            advanced()
+            fun details() = rule.onNode(hasText("Ports and security") and hasClickAction()).performScrollTo()
+            details().assertHeightIsAtLeast(48.dp)
+                .assert(SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Button))
+                .assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Collapsed"))
+                .assertTextContains("IMAP 993 · TLS\nSMTP 465 · TLS").performClick()
             input("Incoming port").performScrollTo().performTextReplacement("0")
-            advanced()
-            rule.onNodeWithText("Check the ports and user names in Advanced.").performScrollTo().assertIsDisplayed()
+            details().assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Expanded")).performClick()
+            details().assertTextContains("IMAP invalid port · TLS\nSMTP 465 · TLS")
+            rule.onNodeWithText("Open Ports and security to check ports and user names.").performScrollTo().assertIsDisplayed()
             next().assertIsNotEnabled()
-            advanced()
+            details().performClick()
             input("Incoming port").performScrollTo().performTextReplacement("1993")
+            input("Outgoing port").performScrollTo().performTextReplacement("587")
             input("Outgoing user name").performScrollTo().performTextReplacement("ada")
-            advanced()
+            details().performClick()
+            details().assertTextContains("IMAP 1993 · TLS\nSMTP 587 · STARTTLS")
             next().assertIsEnabled().performClick()
             rule.onNodeWithText("Connect account").assertIsDisplayed()
             rule.onNodeWithText("IMAP, port 1993, TLS").assertExists()
+            rule.onNodeWithText("SMTP, port 587, STARTTLS").assertExists()
             rule.onNodeWithText("User name ada").assertExists()
             tap("Edit servers")
             input("Incoming port").assertTextContains("1993")
@@ -215,7 +223,12 @@ class SetupScreenTest {
         host.settings = Settings(sample = false)
         ActivityScenario.launch(MainActivity::class.java).use {
             review()
+            connect().assertIsNotEnabled()
+            val edit = rule.onNode(hasText("Edit servers") and hasClickAction())
+                .assertIsDisplayed().assertIsEnabled().getUnclippedBoundsInRoot()
             fun bottom(text: String) = rule.onNodeWithText(text, substring = true, useUnmergedTree = true).getUnclippedBoundsInRoot().bottom
+            assertTrue(bottom("SMTP, port 465, TLS") <= edit.top)
+            assertTrue(edit.bottom <= rule.onNode(hasText(separate) and isToggleable()).getUnclippedBoundsInRoot().top)
             fun before(label: String, text: String) = assertTrue("$text is not above $label",
                 bottom(text) <= input(label).getUnclippedBoundsInRoot().top)
             for (text in listOf(FASTMAIL.incomingHost, "IMAP, port 993, TLS", FASTMAIL.smtpHost, "SMTP, port 465, TLS",

@@ -58,10 +58,10 @@ internal sealed partial class Workspace
         else await ConnectServers(owner, provider.Settings ?? MailServerSettings.Blank(typed), pop3: provider.Pop3Settings);
     }
 
-    private void ServerError(ContentDialog form, InfoBar note, TextBox field, string message)
+    private void ServerError(ContentDialog form, InfoBar note, TextBox field, string message, Button? action = null)
     {
         if (closing || dialog != form) return;
-        Say(note, message, InfoBarSeverity.Error);
+        Say(note, message, InfoBarSeverity.Error, action);
         // Wait for the primary button's deferral before returning focus to the field.
         form.DispatcherQueue.TryEnqueue(() =>
         {
@@ -133,12 +133,19 @@ internal sealed partial class Workspace
             view.MaxHeight = Math.Max(96, root.ActualHeight - margins - chrome - feedback);
         }
         void Resized(object sender, SizeChangedEventArgs e) => Fit();
+        // On first launch the dialog is part of the page. WinUI can restore its shadow after opening, so keep every step flat.
+        void Flatten(object? sender, object e)
+        {
+            if (stage.Children.Contains(form) && TemplatePart(form, "BackgroundElement") is { Shadow: not null } surface) surface.Shadow = null;
+        }
         Fit();
+        form.LayoutUpdated += Flatten;
         root.SizeChanged += Resized;
         note.SizeChanged += Resized;
         try { return await Show(form, setup: true); }
         finally
         {
+            form.LayoutUpdated -= Flatten;
             root.SizeChanged -= Resized;
             note.SizeChanged -= Resized;
         }
@@ -214,6 +221,21 @@ internal sealed partial class Workspace
         }
         foreach (var field in new[] { host, port, user, sendHost, sendPort, sendUser })
             field.TextChanged += (_, _) => { if (field == invalid) ClearProblem(); };
+        // A port never changes the encryption by itself. This button does, and names the mode it selects.
+        static Button ModeButton(ComboBox encryption, string mail)
+        {
+            int other = 1 - encryption.SelectedIndex;
+            var label = other == 1 ? "Use STARTTLS" : "Use TLS";
+            var button = new Button { Content = label };
+            AutomationProperties.SetName(button, $"{label} for {mail} mail");
+            button.Click += (_, _) =>
+            {
+                // The change closes the error with this button in it. Move the focus first.
+                encryption.Focus(FocusState.Programmatic);
+                encryption.SelectedIndex = other;
+            };
+            return button;
+        }
         // Encryption changes on its own, together with a usual port. Everything else is taken over from the fields here.
         void Keep()
         {
@@ -295,7 +317,8 @@ internal sealed partial class Workspace
                 if (mismatch.Header is string mode) mismatch.Header = ServerText(mode, "InvalidFieldLabel");
             }
             AutomationProperties.SetHelpText(invalid, message);
-            ServerError(form, note, invalid, message);
+            ServerError(form, note, invalid, message,
+                mismatch == null ? null : ModeButton(mismatch, mismatch == security ? "incoming" : "outgoing"));
         });
         var result = await ShowServerDialog(form, "Servers for " + servers.Settings.Email, content, note);
         return result == ContentDialogResult.Primary ? edited : null;
@@ -320,6 +343,16 @@ internal sealed partial class Workspace
             Destination("Incoming mail", settings.IncomingText, servers[0].User),
             Destination("Outgoing mail", settings.OutgoingText, servers[1].User));
         if (sharedUser) places.Children.Add(ServerText("User name for both servers: " + settings.Username, Theme.Secondary));
+        // A mailbox belongs to its servers, so signing in again keeps them.
+        var edit = expected == null ? new Button { Content = "Edit servers", VerticalAlignment = VerticalAlignment.Top } : null;
+        FrameworkElement summary = places;
+        if (edit != null)
+        {
+            var pair = ServerPair(places, edit, 12, 440, 3);
+            pair.SizeChanged += (_, _) =>
+                edit.HorizontalAlignment = Grid.GetColumn(edit) == 1 ? HorizontalAlignment.Right : HorizontalAlignment.Left;
+            summary = pair;
+        }
         var password = new PasswordBox();
         var separatePassword = new CheckBox
         {
@@ -330,24 +363,20 @@ internal sealed partial class Workspace
         AutomationProperties.SetName(outgoingPassword, "SMTP app password");
         // The focus starts in this field, so a screen reader names both servers and user names there.
         var destinations = string.Join(" ", servers.Select(s => $"{s.Server}. {s.User}."));
-        var routing = ServerText("", Theme.Secondary);
+        var guidance = ServerText("", Theme.Secondary);
         var note = DialogNote();
-        var content = Column(16, places, Column(4, separatePassword, routing),
-            Column(10, password, outgoingPassword,
-                ServerText("Create an app password in your provider’s security settings.", Theme.Secondary)),
+        var content = Column(16, summary, Column(8, separatePassword, password, outgoingPassword, guidance),
             ServerText(settings.Provider == Provider.Pop3 ? "Drafts and mailbox changes stay on this device."
                 : "Mailbox changes sync with the server. Drafts stay on this device.", Theme.Secondary));
         var title = (expected == null ? "Connect " : "Sign in to ") + settings.Email;
         var window = new ContentDialog
         {
-            PrimaryButtonText = "Connect", IsPrimaryButtonEnabled = false,
-            // A mailbox belongs to its servers, so signing in again keeps them.
-            SecondaryButtonText = expected == null ? "Edit servers" : "", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary
+            PrimaryButtonText = "Connect", IsPrimaryButtonEnabled = false, CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary
         };
         Task? submission = null;
         CancellationTokenSource? active = null;
         Account? connected = null;
-        bool dismissed = false;
+        bool dismissed = false, editing = false;
         void ClearPasswords()
         {
             password.Password = "";
@@ -369,12 +398,13 @@ internal sealed partial class Workspace
         void ShowPasswordMode()
         {
             bool separate = separatePassword.IsChecked == true;
-            routing.Text = separate ? "Each server receives only its own password." : "Both servers receive the same password.";
+            var routing = separate ? "Each server receives only its own password." : "Both servers receive the same password.";
+            guidance.Text = routing + " Create an app password in your provider’s security settings.";
             var label = !separate ? "App password" : settings.Provider == Provider.Pop3 ? "POP3 app password" : "IMAP app password";
             password.Header = label;
             AutomationProperties.SetName(password, label);
-            AutomationProperties.SetHelpText(password, routing.Text + " " + destinations);
-            AutomationProperties.SetHelpText(outgoingPassword, routing.Text + " " + destinations);
+            AutomationProperties.SetHelpText(password, routing + " " + destinations);
+            AutomationProperties.SetHelpText(outgoingPassword, routing + " " + destinations);
             outgoingPassword.Visibility = separate ? Visibility.Visible : Visibility.Collapsed;
             outgoingPassword.IsEnabled = separate && !dismissed && active == null;
             UpdateConnect();
@@ -388,6 +418,14 @@ internal sealed partial class Workspace
         }
         separatePassword.Checked += ChangePasswordMode;
         separatePassword.Unchecked += ChangePasswordMode;
+        if (edit != null) edit.Click += (_, _) =>
+        {
+            if (dismissed || active != null || connected != null) return;
+            editing = true;
+            // Clears both passwords before the dialog starts to close.
+            Dismiss();
+            window.Hide();
+        };
         window.Opened += (_, _) => password.Focus(FocusState.Programmatic);
         // Cancel before the closing animation. Hide on success has already set connected.
         window.Closing += (_, _) => Dismiss();
@@ -401,7 +439,8 @@ internal sealed partial class Workspace
         async Task Submit(string secret, string? outgoingSecret)
         {
             var source = active = login.Start();
-            password.IsEnabled = outgoingPassword.IsEnabled = separatePassword.IsEnabled = window.IsSecondaryButtonEnabled = false;
+            password.IsEnabled = outgoingPassword.IsEnabled = separatePassword.IsEnabled = false;
+            if (edit != null) edit.IsEnabled = false;
             ClearPasswords();
             UpdateConnect();
             try
@@ -430,7 +469,8 @@ internal sealed partial class Workspace
                 login.Finish(source);
                 if (!dismissed && connected == null && dialog == window)
                 {
-                    password.IsEnabled = separatePassword.IsEnabled = window.IsSecondaryButtonEnabled = true;
+                    password.IsEnabled = separatePassword.IsEnabled = true;
+                    if (edit != null) edit.IsEnabled = true;
                     outgoingPassword.IsEnabled = separatePassword.IsChecked == true;
                     UpdateConnect();
                     password.Focus(FocusState.Programmatic);
@@ -438,8 +478,7 @@ internal sealed partial class Workspace
             }
         }
 
-        ContentDialogResult result;
-        try { result = await ShowServerDialog(window, title, content, note); }
+        try { await ShowServerDialog(window, title, content, note); }
         finally
         {
             Dismiss();
@@ -457,6 +496,6 @@ internal sealed partial class Workspace
             }
             else if (submission != null) await submission;
         }
-        return (connected, result == ContentDialogResult.Secondary, separatePassword.IsChecked == true);
+        return (connected, editing, separatePassword.IsChecked == true);
     }
 }

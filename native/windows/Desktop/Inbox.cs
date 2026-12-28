@@ -692,7 +692,13 @@ internal sealed partial class Workspace
             var outgoing = await store.Outbox();
             if (store != mail || closing || !outboxReads.Active(request)) return false;
             pendingByAccount = outgoing.Where(o => o.State != "submitted").GroupBy(o => o.AccountId).ToDictionary(g => g.Key, g => g.Count());
+            var previous = queuedReplies;
             queuedReplies = Outgoing.ReaderReplies(outgoing, When, Now);
+            // Outbox changes can leave the conversation and its container untouched.
+            if (previous.Count != 0 || queuedReplies.Count != 0)
+                foreach (var (item, entry) in realized)
+                    if (entry.Thread is { } key && previous.ContainsKey(key) != queuedReplies.ContainsKey(key))
+                        Fill(item, entry);
             UpdateQueuedReplies();
             ShowOutboxCount();
             return true;

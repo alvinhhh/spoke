@@ -1578,6 +1578,8 @@ class ScreenTest {
         hint.assertDoesNotExist()
         rule.onNode(hasText("Incoming encryption") and hasText("TLS") and hasClickAction()).performScrollTo().performClick()
         tap("STARTTLS (STLS)")
+        rule.onNode(hasText("Ports and security") and hasClickAction()).performScrollTo().performClick()
+        rule.onNode(hasText("POP3 110 · STARTTLS (STLS)\nSMTP 465 · TLS") and hasClickAction()).assertIsDisplayed()
         tap("Continue")
         pane("Confirm mail servers")
         shown("download.example")
@@ -1599,7 +1601,7 @@ class ScreenTest {
         input("Incoming server").onFirst().performTextInput("imap.studio.example")
         rule.onNodeWithText("Enter your provider’s SMTP server.", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
         input("Outgoing server").onFirst().performTextInput("smtp.studio.example")
-        rule.onNode(hasText("Advanced") and hasClickAction()).performScrollTo().performClick()
+        rule.onNode(hasText("Ports and security") and hasClickAction()).performScrollTo().performClick()
         val issue = rule.onNodeWithText("Enter a port from 1 to 65535.", useUnmergedTree = true)
         for ((label, invalid, valid) in listOf(Triple("Incoming port", "0", "993"), Triple("Outgoing port", "65536", "465"))) {
             val field = input(label).onFirst()
@@ -1800,10 +1802,7 @@ class ScreenTest {
         rule.onNode(hasText("Other email account") and hasClickAction()).performScrollTo().performClick(); check("address")
         input("Email address").onFirst().performTextInput("sam@studio.example")
         tap("Continue"); check("servers")
-        input("Incoming server").onFirst().performScrollTo().performTextInput("imap.studio.example")
-        input("Outgoing server").onFirst().performScrollTo().performTextInput("smtp.studio.example")
-        tap("Continue"); check("connect")
-        for (detail in listOf("imap.studio.example", "IMAP, port 993, TLS", "smtp.studio.example", "SMTP, port 465, TLS")) {
+        fun fits(detail: String) {
             val layouts = mutableListOf<TextLayoutResult>()
             rule.onNodeWithText(detail, useUnmergedTree = true).performScrollTo().assertIsDisplayed()
                 .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
@@ -1811,8 +1810,15 @@ class ScreenTest {
             assertFalse("$detail overflowed ${layout.size} on ${layout.lineCount} lines " +
                 "(width=${layout.didOverflowWidth}, height=${layout.didOverflowHeight})", layout.hasVisualOverflow)
         }
+        fits("Ports and security")
+        fits("IMAP 993 · TLS\nSMTP 465 · TLS")
+        input("Incoming server").onFirst().performScrollTo().performTextInput("imap.studio.example")
+        input("Outgoing server").onFirst().performScrollTo().performTextInput("smtp.studio.example")
+        tap("Continue"); check("connect")
+        for (detail in listOf("imap.studio.example", "IMAP, port 993, TLS", "smtp.studio.example", "SMTP, port 465, TLS")) fits(detail)
+        fits("Edit servers")
         input("App password").onFirst().performScrollTo().assertIsDisplayed()
-        rule.onNode(hasText("Edit servers") and hasClickAction()).assertIsDisplayed()
+        rule.onNode(hasText("Edit servers") and hasClickAction()).performScrollTo().assertIsDisplayed().assertIsEnabled()
         rule.onNode(hasText("Connect") and hasClickAction()).assertIsDisplayed()
     }
 

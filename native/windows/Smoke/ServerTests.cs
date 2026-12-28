@@ -81,6 +81,15 @@ internal static class ServerTests
             form.EncryptOutgoing(true);
             That(form.Settings == settings, "And back");
 
+            foreach (var entered in new[] { 993, 995 })
+            {
+                form = new(settings with { IncomingStartTls = true, IncomingPort = entered });
+                That(form.Settings.PortProblem != null, "An implicit TLS port needs an explicit correction");
+                form.EncryptIncoming(false);
+                That(form.Settings == settings with { IncomingPort = entered } && form.Settings.PortProblem == null,
+                    "Use TLS keeps the port from the form");
+            }
+
             var custom = settings with { IncomingPort = 9993, SmtpPort = 2587 };
             form = new(custom);
             form.EncryptIncoming(true);

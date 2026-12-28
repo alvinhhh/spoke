@@ -262,7 +262,7 @@ class SetupPasswordScreenTest {
                 }
                 button("Connect").assertIsEnabled()
                 if (leave == "Back") rule.onNodeWithContentDescription("Back").performClick()
-                else button("Edit servers").performClick()
+                else button("Edit servers").performScrollTo().performClick()
                 button("Continue").performClick()
                 choice().performScrollTo().assertIsOff()
                 visibility("Show", "App password").assertExists()

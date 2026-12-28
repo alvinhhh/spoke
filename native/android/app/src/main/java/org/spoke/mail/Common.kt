@@ -113,7 +113,8 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
                                preview: String? = null, time: String = "", fullTime: String = time, unread: Boolean = false,
                                count: Int = 1, files: Boolean = false, starred: Boolean = false,
                                hasDraft: Boolean = false, copies: String? = null, searchPreview: AnnotatedString? = null,
-                               previewLines: Int? = null, earlierMatchTime: String? = null, latestTime: Boolean = false) {
+                               previewLines: Int? = null, earlierMatchTime: String? = null, latestTime: Boolean = false,
+                               queuedReply: Boolean = false) {
     val type = MaterialTheme.typography
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val fontScale = LocalDensity.current.fontScale
@@ -127,6 +128,7 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
     val entry = if (vm.place != Place.Mail) modifier else modifier.semantics {
         contentDescription = listOfNotNull(
             title, if (count > 1) "$count messages" else null, if (hasDraft) "Draft" else null,
+            if (queuedReply) "Reply in Outbox" else null,
             detail, if (files) "Has files" else null, if (starred) "Starred" else null,
             accountDescription, if (latestTime) "Latest message, $fullTime" else fullTime,
             preview?.takeIf { it.isNotBlank() },
@@ -151,6 +153,7 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
         val accountBySender = mail && !stack && account.isNotBlank()
         val ink = LocalPalette.current.accountInk(vm.account(accountId)?.provider)
         val accountStyle = type.bodySmall
+        val queued = @Composable { Icon(Symbols.Snooze, null, Modifier.size(15.dp), tint = quiet) }
         Column {
             HStack(horizontalArrangement = gap) {
                 HStack(Modifier.weight(1f).alignByBaseline(), gap) {
@@ -160,6 +163,8 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
                         style = type.labelMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)
                     if (count > 1) Text("($count)", Modifier.maxShare(0.3f).alignByBaseline(), quiet,
                         style = type.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    // The last line of a stacked row can be empty. An icon there would make the row taller.
+                    if (queuedReply && stack) Box(Modifier.align(Alignment.CenterVertically)) { queued() }
                     if (accountBySender) {
                         Text("·", Modifier.alignByBaseline().clearAndSetSemantics {}, quiet, style = accountStyle)
                         Text(account, Modifier.maxShare(0.44f).alignByBaseline(), ink,
@@ -188,6 +193,7 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
             HStack(Modifier.fillMaxWidth(), gap, Alignment.CenterVertically) {
                 // A send time must stay whole beside the account, even in a narrow window.
                 if (!stack) Rest(detail, subjectStyle, lines = if (vm.place == Place.Outbox) Int.MAX_VALUE else lines)
+                if (queuedReply && !stack) queued()
                 if (files) Icon(Symbols.Attach, null, Modifier.size(15.dp), tint = quiet)
                 if (starred) Icon(Icons.Default.Star, null, Modifier.size(16.dp), tint = LocalPalette.current.star)
                 if (hasDraft) Text("Draft", color = MaterialTheme.colorScheme.primary, style = type.labelMedium, fontWeight = FontWeight.SemiBold)
@@ -264,8 +270,9 @@ internal class Item(val text: String, val enabled: Boolean = true, val action: (
         .heightIn(min = 56.dp).padding(horizontal = inset, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         if (icon != null) Icon(icon, null, Modifier.padding(end = 16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
         Column(Modifier.weight(1f)) {
-            Text(title, style = MaterialTheme.typography.bodyLarge)
-            if (detail != null) Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(title, Modifier.fillMaxWidth(), style = MaterialTheme.typography.bodyLarge)
+            if (detail != null) Text(detail, Modifier.fillMaxWidth(), style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         trailing()
     }

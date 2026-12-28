@@ -186,7 +186,8 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
                 snippet()
             }
             HStack(Modifier.fillMaxWidth(), gap, Alignment.CenterVertically) {
-                if (!stack) Rest(detail, subjectStyle, lines = lines)
+                // A send time must stay whole beside the account, even in a narrow window.
+                if (!stack) Rest(detail, subjectStyle, lines = if (vm.place == Place.Outbox) Int.MAX_VALUE else lines)
                 if (files) Icon(Symbols.Attach, null, Modifier.size(15.dp), tint = quiet)
                 if (starred) Icon(Icons.Default.Star, null, Modifier.size(16.dp), tint = LocalPalette.current.star)
                 if (hasDraft) Text("Draft", color = MaterialTheme.colorScheme.primary, style = type.labelMedium, fontWeight = FontWeight.SemiBold)

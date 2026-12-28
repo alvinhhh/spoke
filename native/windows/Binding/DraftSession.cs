@@ -37,14 +37,18 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
     public Draft Current { get; private set; } = draft;
     // New messages and forwards have no bound reply thread.
     public bool CanSendAndDone => Current.ThreadId != null;
-    private readonly string openedId = draft.Id;
+    private readonly string openedId = draft.Id, openedTo = draft.To, openedCc = draft.Cc;
+    private readonly string openedAccount = draft.AccountId;
+    private readonly string? openedThread = draft.ThreadId;
     public string SendLabel(bool andDone = false) =>
         (Current.SendAt == null ? "Send" : "Schedule") + (andDone ? " & Done" : "");
 
     // A recovered copy has a new ID and may have lost its original delivery warnings.
     // Keep the confirmation for that copy, scheduled mail and any uncertain choice.
     public bool CanSendReplyDirectly(Draft requested, TrackingSettings? settings, DeliveryIssues issues) =>
-        Current == requested && Current.Id == openedId && !string.IsNullOrEmpty(Current.ThreadId)
+        Current == requested && Current.Id == openedId && Current.AccountId == openedAccount
+        && !string.IsNullOrEmpty(openedThread) && Current.ThreadId == openedThread
+        && Current.To == openedTo && Current.Cc == openedCc
         && !RecoveryPending && !SendUncertain && !DiscardPending && !saveUnverified
         && Current.SendAt == null && !string.IsNullOrWhiteSpace(Current.Subject)
         && !string.IsNullOrWhiteSpace(Current.To) && string.IsNullOrWhiteSpace(Current.Bcc)

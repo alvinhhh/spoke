@@ -35,6 +35,9 @@ internal static class PaletteTests
         foreach (var query in new[] { "go to reminders", "reminder", "follow ups", "followup", "follow-ups" })
             That(PaletteSearch.Matches("Go to Follow-ups", query), query);
         That(!PaletteSearch.Matches("Done with reminder", "go to reminders"), "navigation does not complete a reminder");
+        foreach (var query in new[] { "Outbox", "Scheduled", "Scheduled mail", "Send later", "Go to scheduled" })
+            That(PaletteSearch.Matches("Go to Outbox", query), query);
+        That(!PaletteSearch.Matches("Go to Outbox projects", "scheduled"), "literal folder name");
         foreach (var query in new[] { "Done", "archive", "  ARCHIVE  " })
             That(PaletteSearch.Matches("Done", query), "archive action alias: " + query);
         foreach (var query in new[] { "go to done", "go to archive", "archive", "done" })

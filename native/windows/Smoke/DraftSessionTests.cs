@@ -656,7 +656,16 @@ internal static class DraftSessionTests
                 That(other.SendLabel() == "Schedule" && other.SendLabel(true) == "Schedule & Done",
                     "Show the deferred action before confirmation");
         }
+        var replyAll = new DraftSession(mail, draft with { Cc = "other@example.test" }, Sender);
+        That(replyAll.CanSendReplyDirectly(replyAll.Current, settings, clear), "Reply all keeps the original audience");
+        replyAll.Edit(d => d with { Cc = "new@example.test" });
+        That(!replyAll.CanSendReplyDirectly(replyAll.Current, settings, clear), "Review a changed copy list before sending");
+        replyAll.Edit(d => d with { Cc = "other@example.test", To = "added@example.test" });
+        That(!replyAll.CanSendReplyDirectly(replyAll.Current, settings, clear), "Review a changed reply address before sending");
+        replyAll.Edit(d => d with { To = draft.To });
+        That(replyAll.CanSendReplyDirectly(replyAll.Current, settings, clear), "Restoring the original audience clears the warning");
         session.Edit(d => d with { Body = "Later edit" });
+        That(session.CanSendReplyDirectly(session.Current, settings, clear), "Editing just the body does not require review");
         That(!session.CanSendReplyDirectly(draft, settings, clear), "Edits during the checks need review");
         await session.Flush();
         That(session.Current.Id == "other" && !session.CanSendReplyDirectly(session.Current, settings, clear),

@@ -1128,7 +1128,7 @@ internal sealed partial class Workspace
             }
             return;
         }
-        var message = draft.SendAt != null ? (sendAndDone ? $"Sends {When(item.Due)} · Done after sending" : $"Sends {When(item.Due)}.")
+        var message = draft.SendAt != null ? (sendAndDone ? $"Sends {When(item.Due)} · Done after sending." : $"Sends {When(item.Due)}.")
             : sendAndDone ? "Sending, then Done." : "Sending…";
         var undo = new SendUndo(store, item, open.Session.Current, () => Now);
         Task? refresh = null;
@@ -1136,6 +1136,7 @@ internal sealed partial class Workspace
         // Undo is on its key before the list reloads. Until then Z would take back whatever was done before this message.
         if (undo.Offered && (chosen == null || chosen == item.AccountId))
         {
+            if (draft.SendAt != null) message += " Edit in Outbox.";
             Offer(message, () => TakeBackSend(undo, refresh!), undo.Until,
                 retryMessage: () => undo.CanRetry ? "Undo wasn’t confirmed. Check Drafts and Outbox." : null, send: undo);
             step = last;

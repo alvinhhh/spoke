@@ -1541,8 +1541,8 @@ internal class Mailbox(
                 place = Place.Mail
                 otherNotice = null
                 sendNotices.complete(number, current.account, item, when {
-                    scheduled && andDone -> "Scheduled · Done after sending"
-                    scheduled -> "Scheduled"
+                    scheduled && andDone -> "Scheduled in Outbox · Done after sending"
+                    scheduled -> "Scheduled in Outbox"
                     andDone -> "Sending, then Done"
                     else -> "Sending"
                 })

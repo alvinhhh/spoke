@@ -1023,8 +1023,37 @@ class ScreenTest {
         tap("Inbox"); rule.onNode(hasText("Outbox") and hasClickAction()).assert(hasText("2")).performClick()
         shown("Waiting to send")
         rule.onAllNodesWithText("Sends ", substring = true).assertCountEquals(1)
-        rule.onAllNodes(hasText("Stop and edit") and hasClickAction()).onFirst().performClick()
-        field("Subject").assertTextContains("late")
+        touch("Cancel and edit, planned")
+        assertEquals("planned", fake.operations("cancelSend").single().getValue("draftId").jsonPrimitive.content)
+        assertEquals(setOf("late"), fake.outbox.keys)
+        field("Subject").assertTextContains("planned")
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    @Test fun scheduledTimeStaysWholeInANarrowOutbox() = checkScheduledTime()
+
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    @Test fun scheduledTimeStaysWholeInANarrowOutboxWithLargeText() {
+        RuntimeEnvironment.setFontScale(2f)
+        checkScheduledTime()
+    }
+
+    private fun checkScheduledTime() {
+        start {
+            fake.install()
+            fake.drafts["planned"] = Draft("planned", "work", to = "maya@paper.example", subject = "Proofs", revision = 1)
+            fake.outbox["planned"] = Outbox("work", "planned", "Proofs", NOW + 20 * 86_400, "queued", "send-1")
+        }
+        activity.onActivity { ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!.show(Place.Outbox) }
+        rule.waitForIdle()
+        val layouts = mutableListOf<TextLayoutResult>()
+        rule.onNodeWithText("Sends ", substring = true).assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        val layout = layouts.single()
+        val last = layout.lineCount - 1
+        assertFalse(layout.isLineEllipsized(last))
+        assertEquals(layout.layoutInput.text.length, layout.getLineEnd(last, visibleEnd = true))
+        rule.onNode(hasText("Cancel and edit") and hasClickAction()).assertIsDisplayed()
     }
 
     // Accounts and layout

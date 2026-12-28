@@ -68,7 +68,7 @@ class ComposerSendTest {
         val normal = host.fake.operations("queue").single()
         assertEquals(due, Json.decodeFromJsonElement<Draft>(normal.getValue("draft")).sendAt)
         assertEquals(due, host.scheduled.last())
-        assertEquals("Scheduled", vm.notice?.text)
+        assertEquals("Scheduled in Outbox", vm.notice?.text)
         assertTrue(host.fake.operations("queueAndDone").isEmpty())
         vm.notice!!.perform(); runCurrent()
 
@@ -76,7 +76,8 @@ class ComposerSendTest {
         val done = host.fake.operations("queueAndDone").single()
         assertEquals(JsonObject(normal + ("op" to JsonPrimitive("queueAndDone"))), done)
         assertEquals(due, host.scheduled.last())
-        assertEquals("Scheduled · Done after sending · #2", vm.notice?.text)
+        assertEquals("Scheduled in Outbox · Done after sending · #2", vm.notice?.text)
+        assertEquals("Undo", vm.notice?.action)
     }
 
     @Test fun doneReviewCarriesMissingRetryIntentButNeverGrantsNormalSendConsent() = runTest {

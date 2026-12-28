@@ -314,6 +314,13 @@ internal sealed partial class Workspace : Window
                 next.Resources["ContentDialogSmokeFill"] = clear;
                 next.Resources["ContentDialogSeparatorThickness"] = new Thickness(0);
                 next.Resources["ContentDialogPadding"] = new Thickness(20, 12, 20, 12);
+                // The default height leaves a gap below a single field.
+                next.Resources["ContentDialogMinHeight"] = 0d;
+                next.SecondaryButtonStyle = next.CloseButtonStyle = Theme.Get<Style>(Theme.Subtle);
+                // WinUI adds the shadow outside its template. Remove it at the first layout, and again if opening restores it.
+                void Flatten() { if (TemplatePart(next, "BackgroundElement") is { } surface) surface.Shadow = null; }
+                next.SizeChanged += (_, _) => Flatten();
+                next.Opened += (_, _) => Flatten();
                 welcome.Visibility = Visibility.Collapsed;
                 try
                 {
@@ -330,6 +337,17 @@ internal sealed partial class Workspace : Window
             return await next.ShowAsync();
         }
         finally { dialog = null; }
+    }
+
+    private static FrameworkElement? TemplatePart(DependencyObject parent, string name)
+    {
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
+        {
+            if (VisualTreeHelper.GetChild(parent, i) is not FrameworkElement child) continue;
+            if (child.Name == name) return child;
+            if (TemplatePart(child, name) is { } found) return found;
+        }
+        return null;
     }
 
     private async Task<bool> Ask(string title, object content, string accept, string cancel = "Cancel", bool safe = true) =>

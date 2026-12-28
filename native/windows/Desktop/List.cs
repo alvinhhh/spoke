@@ -618,7 +618,7 @@ internal sealed partial class Workspace
                     entries.Add(new(item, (item.AccountId, item.DraftId), null, item.State switch
                     {
                         "uncertain" or "failed" => order[0], "submitted" => order[2], _ => order[1]
-                    }, State(item), Named(item.Subject), "", Soon(item.Due)));
+                    }, State(item), Named(item.Subject), "", item.State == "queued" ? When(item.Due) : Soon(item.Due)));
                 return ([.. entries.OrderBy(e => Array.IndexOf(order, e.Heading))], false, null);
         }
         var view = current.Kind == Kind.Reminders ? View.FollowUps : current.View;

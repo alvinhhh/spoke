@@ -1127,16 +1127,18 @@ internal sealed partial class Workspace
 
     private void ShowOutgoing(Outgoing item)
     {
-        Button edit = Action("Edit message", () => Reopen(item)), sent = Action("Open Sent", () => Go(View.Sent)),
+        Button edit = Action(item.State == "queued" ? "Cancel send and edit" : "Edit message", () => Reopen(item)),
+            sent = Action("Open Sent", () => Go(View.Sent)),
             again = Action("Edit again…", () => Abandon(item)),
             retry = Action("Try again", async () => { await mail.Retry(item.AccountId); pump.Request(); await Sync(); await Load(reread: true); });
         var (text, actions) = item.State switch
         {
-            "queued" => ($"Waiting on this device. It leaves {(item.Due <= Now ? "as soon as Spoke is online" : When(item.Due))}.", new[] { edit }),
-            "sending" => ("Spoke is handing this message to the mail provider. It can no longer be changed.", []),
-            "uncertain" => ("The provider didn’t confirm delivery. Check Sent first. Spoke won’t send it a second time on its own.", [sent, again]),
-            "failed" => ("The provider didn’t accept this message. Nothing was sent.", [edit, retry]),
-            "submitted" => ("The mail provider accepted this message.", [sent]),
+            "queued" when item.Due > Now => ($"Scheduled for {When(item.Due)}", new[] { edit }),
+            "queued" => ("Waiting to send", [edit]),
+            "sending" => ("Sending…", []),
+            "uncertain" => ("Delivery unconfirmed. Check Sent before trying again.", [sent, again]),
+            "failed" => ("The mail provider rejected this message.", [edit, retry]),
+            "submitted" => ("Accepted by the mail provider.", [sent]),
             _ => (item.State, Array.Empty<Button>())
         };
         bool inside = HasFocus(reader);

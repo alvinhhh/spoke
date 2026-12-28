@@ -114,7 +114,9 @@ internal sealed partial class Workspace
         var view = new ScrollViewer
         {
             Content = Column(12, ServerText(title, Theme.Heading), content),
-            HorizontalContentAlignment = HorizontalAlignment.Stretch, Padding = new(0, 0, 12, 0), IsTabStop = false
+            HorizontalContentAlignment = HorizontalAlignment.Stretch, IsTabStop = false,
+            // The scroll bar sits in the dialog's own padding, so the fields end in line with the buttons.
+            Padding = new(0, 0, 12, 0), Margin = new(0, 0, -12, 0)
         };
         // A validation error or a failed sign-in must remain visible even
         // if the password field regains focus and scrolls back into view.
@@ -122,7 +124,7 @@ internal sealed partial class Workspace
         form.Content = body;
         void Fit()
         {
-            view.MinWidth = DialogWidth;
+            view.MinWidth = DialogWidth + view.Padding.Right;
             // The dialog is centered. Reserve the caption buttons' height on both sides, plus padding and the command row.
             double margins = 2 * (titleBar.Height + 8);
             double chrome = 132 + 32 * (display.TextScaleFactor - 1);

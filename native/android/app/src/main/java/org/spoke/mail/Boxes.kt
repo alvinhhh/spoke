@@ -33,6 +33,7 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.style.TextAlign
@@ -108,15 +109,18 @@ private fun LazyListScope.problem(vm: Mailbox) {
 @Composable private fun OutboxItem(vm: Mailbox, item: Outbox, clock: Clock, modifier: Modifier) {
     var again by remember { mutableStateOf(false) }
     val send = vm.uncertain(item)
+    val subject = item.subject.ifBlank { "No subject" }
     Column(modifier.fillMaxWidth().padding(horizontal = Edge)) {
-        Entry(vm, item.accountId, item.subject.ifBlank { "No subject" }, when (item.state) {
-            "queued" -> if (item.due > vm.minute) "Sends ${clock.sent(item.due, vm.minute)}" else "Waiting to send"
+        Entry(vm, item.accountId, subject, when (item.state) {
+            "queued" -> if (item.due > vm.minute) "Sends ${clock.full(item.due)}" else "Waiting to send"
             "sending" -> "Sending now"
             "failed" -> "Not sent"
             else -> "Delivery not confirmed"
         })
         when (item.state) {
-            "queued" -> TextButton(onClick = { vm.recover(item) }, Flush) { Text("Stop and edit") }
+            "queued" -> TextButton(onClick = { vm.recover(item) }, Flush.semantics { contentDescription = "Cancel and edit, $subject" }) {
+                Text("Cancel and edit")
+            }
             "sending" -> {}
             "failed" -> Problem("The provider did not accept this message.", action = "Edit and send again") { vm.recover(item) }
             else -> {

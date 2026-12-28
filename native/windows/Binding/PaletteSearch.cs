@@ -14,6 +14,7 @@ public static class PaletteSearch
             "Show mailbox sidebar" or "Hide mailbox sidebar" => "mailboxes folders left sidebar layout",
             "Show shortcut bar" or "Hide shortcut bar" => "layout",
             "Go to Follow-ups" => "reminders followups",
+            "Go to Outbox" => "scheduled mail send later",
             _ => ""
         };
         query = query.Trim();

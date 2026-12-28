@@ -5,6 +5,9 @@ use crate::standard::{imap, incoming, incoming::Incoming, pop3, smtp};
 use rustls::{ServerConfig, ServerConnection, pki_types::PrivatePkcs8KeyDer};
 use std::{io::BufRead, net::TcpListener};
 
+mod imap_mailbox;
+mod pop3_mailbox;
+
 const HOST: &str = "inbox.example.test";
 const TIMEOUT: Duration = Duration::from_secs(8);
 

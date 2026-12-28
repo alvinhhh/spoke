@@ -78,6 +78,12 @@ pub enum Error {
     RateLimited,
     #[error("cancelled")]
     Cancelled,
+    #[error("signInTimeout")]
+    SignInTimeout,
+    #[error("googleClient")]
+    GoogleClient,
+    #[error("googleRequest")]
+    GoogleRequest,
     #[error("internal")]
     Internal,
 }

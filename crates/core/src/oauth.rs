@@ -25,6 +25,15 @@ struct Attempt {
     listener: TcpListener,
     started: Instant,
 }
+impl Attempt {
+    fn check_active(&self, cancel: &Cancel) -> Result<()> {
+        check(cancel)?;
+        if self.started.elapsed() >= TTL {
+            return Err(Error::SignInTimeout);
+        }
+        Ok(())
+    }
+}
 fn nonce() -> Result<String> {
     let mut bytes = [0; 32];
     rand::rngs::OsRng
@@ -36,12 +45,19 @@ fn check_client(id: &str) -> Result<()> {
     if cfg!(any(target_os = "android", target_os = "ios")) {
         return Err(Error::Unavailable);
     }
-    if !id.ends_with(".apps.googleusercontent.com")
-        || id.len() > 256
-        || !id.as_bytes().first().is_some_and(u8::is_ascii_digit)
-        || !id
+    if id.len() > 256 {
+        return Err(Error::Invalid);
+    }
+    let (project, client) = id
+        .strip_suffix(".apps.googleusercontent.com")
+        .and_then(|prefix| prefix.split_once('-'))
+        .ok_or(Error::Invalid)?;
+    if project.is_empty()
+        || !project.bytes().all(|b| b.is_ascii_digit())
+        || client.is_empty()
+        || !client
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     {
         return Err(Error::Invalid);
     }
@@ -138,10 +154,7 @@ impl Sessions {
 
     fn listen(p: &Attempt, cancel: &Cancel) -> Result<String> {
         loop {
-            check(cancel)?;
-            if p.started.elapsed() >= TTL {
-                return Err(Error::Cancelled);
-            }
+            p.check_active(cancel)?;
             let (mut conn, addr) = match p.listener.accept() {
                 Ok(c) => c,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -165,7 +178,7 @@ impl Sessions {
             let mut n = 0;
             let start = Instant::now();
             while n < bytes.len() && start.elapsed() < Duration::from_secs(2) {
-                check(cancel)?;
+                p.check_active(cancel)?;
                 let previous = n;
                 match conn.read(&mut bytes[n..]) {
                     Ok(0) | Err(_) => break,
@@ -178,6 +191,7 @@ impl Sessions {
                     break;
                 }
             }
+            p.check_active(cancel)?;
             let code = std::str::from_utf8(&bytes[..n])
                 .map_err(|_| Error::Invalid)
                 .and_then(|s| callback(s, &p.redirect, &p.state));
@@ -290,6 +304,8 @@ fn parse_token(status: u16, data: &[u8], previous: Option<&str>) -> Result<Value
         _ => {
             let problem = serde_json::from_slice::<Value>(data).unwrap_or(Value::Null);
             return Err(match problem["error"].as_str() {
+                Some("invalid_client" | "unauthorized_client") => Error::GoogleClient,
+                Some("invalid_request") => Error::GoogleRequest,
                 Some("invalid_grant") => Error::Unauthorized,
                 Some("access_denied" | "insufficient_scope") => Error::Denied,
                 Some("temporarily_unavailable" | "server_error") => Error::Offline,
@@ -326,6 +342,27 @@ fn parse_token(status: u16, data: &[u8], previous: Option<&str>) -> Result<Value
 mod tests {
     use super::*;
     #[test]
+    fn desktop_client_ids_require_a_numeric_project_and_ascii_client() {
+        let suffix = ".apps.googleusercontent.com";
+        for prefix in ["0-_", "1--", "0123-aZ_09-b"] {
+            assert_eq!(check_client(&format!("{prefix}{suffix}")), Ok(()));
+        }
+        for prefix in ["", "1", "-a", "1-", "1x-a", "1-a.b", "1-a b", "1-é", "１-a"] {
+            assert_eq!(
+                check_client(&format!("{prefix}{suffix}")),
+                Err(Error::Invalid)
+            );
+        }
+        let longest = format!("1-{}{suffix}", "a".repeat(256 - 2 - suffix.len()));
+        assert_eq!(check_client(&longest), Ok(()));
+        assert_eq!(check_client(&format!("1{longest}")), Err(Error::Invalid));
+        assert_eq!(
+            check_client("1-a.apps.googleusercontent.com.test"),
+            Err(Error::Invalid)
+        );
+    }
+
+    #[test]
     fn reject_swapped_origin_issuer_state_and_duplicates() {
         let redirect = "http://127.0.0.1:41839/";
         let valid = "GET /?state=bound&code=ab%2Fcd HTTP/1.1\r\nHost: 127.0.0.1:41839\r\n\r\n";
@@ -361,9 +398,25 @@ mod tests {
         let scope: Vec<&str> = fields["scope"].split_ascii_whitespace().collect();
         assert_eq!(scope, ["openid", "email", MAIL_SCOPE]);
         assert!(!fields.contains_key("code_verifier"));
+        assert!(!fields.contains_key("client_secret"));
         let id = a["session"].as_str().unwrap();
         assert_eq!(s.finish(id, &Arc::new(true.into())), Err(Error::Cancelled));
         assert_eq!(s.finish(id, &Arc::new(false.into())), Err(Error::Invalid));
+    }
+
+    #[test]
+    fn expired_attempts_report_timeout_unless_explicitly_cancelled() {
+        let sessions = Sessions::default();
+        for (cancel, expected) in [(false, "signInTimeout"), (true, "cancelled")] {
+            let session = sessions
+                .start("123-test.apps.googleusercontent.com", None)
+                .unwrap();
+            let id = session["session"].as_str().unwrap();
+            sessions.0.lock().unwrap().get_mut(id).unwrap().started = Instant::now() - TTL;
+            let error = sessions.finish(id, &Arc::new(cancel.into())).unwrap_err();
+            assert_eq!(error.to_string(), expected);
+            assert!(sessions.0.lock().unwrap().is_empty());
+        }
     }
 
     #[test]
@@ -439,25 +492,51 @@ mod tests {
     }
 
     #[test]
-    fn refreshing_distinguishes_a_revoked_grant_from_a_temporary_failure() {
-        for (status, text, error) in [
-            (400, "invalid_grant", Error::Unauthorized),
-            (400, "invalid_client", Error::Unavailable),
-            (503, "invalid_grant", Error::Offline),
-            (429, "rate_limit", Error::RateLimited),
-            (403, "access_denied", Error::Denied),
+    fn both_grants_return_only_stable_error_codes_and_prioritize_http_failures() {
+        for (status, text, expected) in [
+            (400, "invalid_grant", "unauthorized"),
+            (401, "invalid_client", "googleClient"),
+            (400, "unauthorized_client", "googleClient"),
+            (400, "invalid_request", "googleRequest"),
+            (503, "invalid_grant", "offline"),
+            (500, "invalid_client", "offline"),
+            (408, "unauthorized_client", "offline"),
+            (429, "invalid_request", "rateLimited"),
+            (403, "access_denied", "denied"),
+            (403, "insufficient_scope", "denied"),
+            (400, "temporarily_unavailable", "offline"),
+            (400, "server_error", "offline"),
+            (400, "private-provider-detail", "unavailable"),
         ] {
-            let data = serde_json::to_vec(&json!({"error":text})).unwrap();
-            assert_eq!(parse_token(status, &data, Some("previous")), Err(error));
+            let data = serde_json::to_vec(&json!({
+                "error": text,
+                "error_description": "synthetic private description",
+                "access_token": "synthetic private token"
+            }))
+            .unwrap();
+            for previous in [None, Some("previous")] {
+                let error = parse_token(status, &data, previous).unwrap_err();
+                assert_eq!(error.to_string(), expected);
+            }
         }
+    }
+
+    #[test]
+    fn both_grants_require_mail_scope_and_only_refresh_can_reuse_a_token() {
         let response = |scopes| {
             serde_json::to_vec(&json!({"token_type":"Bearer","scope":scopes,
             "access_token":"synthetic","expires_in":3600}))
             .unwrap()
         };
+        for previous in [None, Some("previous")] {
+            assert_eq!(
+                parse_token(200, &response("openid"), previous),
+                Err(Error::Denied)
+            );
+        }
         assert_eq!(
-            parse_token(200, &response("openid"), None),
-            Err(Error::Denied)
+            parse_token(200, &response(SCOPE), None),
+            Err(Error::Unauthorized)
         );
         assert_eq!(
             parse_token(200, &response(SCOPE), Some("previous")).unwrap()["refreshToken"],

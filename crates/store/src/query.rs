@@ -77,18 +77,16 @@ fn date(v: &str) -> Result<i64> {
         .assume_utc()
         .unix_timestamp())
 }
-fn tokens(input: &str) -> Vec<String> {
+fn tokens(input: &str) -> impl Iterator<Item = &str> {
     let mut quoted = false;
     input
-        .split(|c: char| {
+        .split(move |c: char| {
             if c == '"' {
                 quoted = !quoted;
             }
             c.is_whitespace() && !quoted
         })
         .filter(|v| !v.is_empty())
-        .map(|s| s.replace('"', ""))
-        .collect()
 }
 impl Filter {
     pub(crate) fn for_query(input: &str) -> Result<Option<Self>> {
@@ -167,8 +165,14 @@ impl Filter {
             return Err(Error::Invalid);
         }
         let mut f = Self::default();
-        for part in tokens(input) {
-            let (prefix, word) = part.split_once(':').unwrap_or(("", &part));
+        for raw in tokens(input) {
+            // Read the key before removing quotes. "from:Maya Chen" is a
+            // literal phrase, while from:"Maya Chen" scopes it to the sender.
+            let prefix = raw.split_once(':').map_or("", |(key, _)| key);
+            let part = raw.replace('"', "");
+            let word = part
+                .split_once(':')
+                .map_or(part.as_str(), |(_, value)| value);
             let field = match prefix.to_ascii_lowercase().as_str() {
                 "from" | "sender" => SearchField::Sender,
                 "to" | "recipient" => SearchField::Recipients,
@@ -187,15 +191,18 @@ impl Filter {
                     f.intersect_dates(Some(d), Some(d + 86_400));
                     continue;
                 }
-                "has" if matches!(word, "attachment" | "attachments") => {
+                "has"
+                    if word.eq_ignore_ascii_case("attachment")
+                        || word.eq_ignore_ascii_case("attachments") =>
+                {
                     f.files = true;
                     continue;
                 }
-                "is" if word == "unread" => {
+                "is" if word.eq_ignore_ascii_case("unread") => {
                     f.unread = true;
                     continue;
                 }
-                "is" if word == "starred" => {
+                "is" if word.eq_ignore_ascii_case("starred") => {
                     f.starred = true;
                     continue;
                 }

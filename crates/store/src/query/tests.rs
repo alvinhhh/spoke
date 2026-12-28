@@ -4,6 +4,96 @@ use spoke_model::{Attachment, Message, Page};
 mod archive;
 
 #[test]
+fn quoted_operators_are_literal_search_phrases() {
+    for phrase in [
+        "from:Maya Chen",
+        "recipient:Sales Team",
+        "is:unread",
+        "has:attachment",
+        "date:later",
+        "label:Project Atlas",
+    ] {
+        let filter = Filter::parse(&format!("\"{phrase}\"")).unwrap();
+        assert_eq!(filter.plain_search(), Some(format!("\"{phrase}\"*")));
+    }
+    let mixed = Filter::parse(r#"sender:"Maya Chen" recipient:"Sales Team" "is:unread""#).unwrap();
+    assert!(!mixed.unread);
+    assert_eq!(
+        mixed.expression(),
+        r#"sender:"Maya Chen"* AND recipients:"Sales Team"* AND "is:unread"*"#
+    );
+    assert!(Filter::parse("date:later").is_err());
+    assert!(Filter::parse("from:\"\"").is_err());
+}
+
+#[test]
+fn quoted_phrases_and_filters_select_the_same_message_across_views() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = live_boxes(&dir);
+    let guide = Message {
+        account_id: "work".into(),
+        thread_id: "tips".into(),
+        id: "guide".into(),
+        internet_id: "guide@example.test".into(),
+        from: "maya@example.test".into(),
+        sender_name: "Maya Chen".into(),
+        to: vec!["sales@example.test".into()],
+        folder: "archive".into(),
+        body: "Try is:unread and has:attachment together.".into(),
+        at: 1,
+        ..Default::default()
+    };
+    let reply = Message {
+        id: "reply".into(),
+        internet_id: "reply@example.test".into(),
+        folder: "inbox".into(),
+        body: "Here is the file.".into(),
+        unread: true,
+        starred: true,
+        attachments: vec![Attachment {
+            name: "tips.txt".into(),
+            mime: "text/plain".into(),
+            data: "MQ==".into(),
+        }],
+        at: 2,
+        ..guide.clone()
+    };
+    store
+        .mailbox_mut("work")
+        .unwrap()
+        .apply(&missing_page(vec![guide, reply]), None)
+        .unwrap();
+    let readers = store.inbox_readers().unwrap();
+    let pages = readers.pages().unwrap();
+    for view in [View::Inbox, View::UnreadInbox, View::Archive, View::All] {
+        let search = |query: &str| {
+            pages
+                .list(None, view, query, 0, 0..10, Arc::default())
+                .unwrap()
+                .rows
+        };
+        for (query, expected) in [
+            (r#""is:unread" "has:attachment""#, "guide"),
+            (
+                r#"from:"Maya Chen" to:sales is:unread has:attachment"#,
+                "reply",
+            ),
+            (
+                r#"sender:"Maya Chen" recipient:"sales@example.test" IS:Unread HAS:Attachments is:STARRED"#,
+                "reply",
+            ),
+        ] {
+            let rows = search(query);
+            assert_eq!(rows.len(), 1, "{view:?} {query}");
+            let hit = rows[0].search_match.as_ref().unwrap();
+            assert_eq!(hit.message_id, expected, "{view:?} {query}");
+        }
+        // The older message mentions the operator. Only the reply has a file.
+        assert!(search(r#""is:unread" has:attachment"#).is_empty());
+    }
+}
+
+#[test]
 fn repeated_date_bounds_keep_the_tightest_interval() {
     let start = date("2026-01-02").unwrap();
     let end = date("2026-01-03").unwrap();

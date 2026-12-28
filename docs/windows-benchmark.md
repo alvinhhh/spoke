@@ -12,6 +12,8 @@ The table shows the slowest p95 upper bound in each category, in milliseconds. E
 
 | Build | Background sync | Open thread | Done | Undo | Search | Type to search |
 |---|---|---:|---:|---:|---:|---:|
+| [d760b370](https://github.com/alvinhhh/spoke/actions/runs/52262894286/job/161620865276) | idle | 102.2 | 107.2 | 92.3 | 119.1 | 157.0 |
+| [d760b370](https://github.com/alvinhhh/spoke/actions/runs/52262894286/job/161620865276) | sync | 117.2 | 101.9 | 97.0 | 126.1 | 165.7 |
 | [881a8789](https://github.com/alvinhhh/spoke/actions/runs/52247876859/job/161572054240) | idle | 101.1 | 93.2 | 84.2 | 121.9 | 149.5 |
 | [881a8789](https://github.com/alvinhhh/spoke/actions/runs/52247876859/job/161572054240) | sync | 103.0 | 87.1 | 81.0 | 126.2 | 157.1 |
 | [c444409b](https://github.com/alvinhhh/spoke/actions/runs/52242620039/job/161555363806) | idle | 93.6 | 91.6 | 77.5 | 114.1 | 138.6 |
@@ -21,7 +23,7 @@ The table shows the slowest p95 upper bound in each category, in milliseconds. E
 | [06a163a1](https://github.com/alvinhhh/spoke/actions/runs/52219091151/job/161490122448) | idle | 111.5 | 92.7 | 83.6 | 163.9 | 150.0 |
 | [06a163a1](https://github.com/alvinhhh/spoke/actions/runs/52219091151/job/161490122448) | sync | 100.2 | 91.3 | 85.1 | 158.2 | 152.6 |
 
-Done archives a conversation. The table covers actions on the first page and later pages. On 881a8789, only the longest thread straddled the 100 ms target. Its p95 was between 31.6 and 101.1 ms at rest and between 46.2 and 103.0 ms during sync. The capture interval includes time spent copying the screen, so this run cannot establish whether the thread appeared within 100 ms.
+Done archives a conversation. The table covers actions on the first page and later pages. On d760b370, opening a typical thread during sync took 36.3–117.2 ms at p95. Moving a conversation on a later page to Done took 25.4–101.9 ms. Both intervals include the 100 ms target. Undo restored all 120 conversations on each page in each run.
 
 ## Previous compact runs
 

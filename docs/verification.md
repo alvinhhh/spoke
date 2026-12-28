@@ -4,10 +4,10 @@
 
 | Platform | Implemented | Built | Tested on device or host | Still required |
 |---|---|---|---|---|
-| macOS arm64 | SwiftUI, keyboard navigation, inline replies, split view and follow-ups | Release app with Google and Microsoft sign-in configured | 889 Mac tests passed. First account setup stays in the main window and moves focus to the email, server or password field. Return, the command palette and the reader button open the same reply editor. Done and Undo update the unread count without waiting for sync. Changing the tracking service clears the image tracking selection for that mailbox. Tests also cover reply identity, draft recovery and queued sends after switching mailboxes or waking the Mac. Pairing tests covered existing devices and recovery after a storage error. Microsoft callback and renewal tests used a local test service. | Live grants, supported local models, notification delivery, VoiceOver, distribution signing and notarization |
+| macOS arm64 | SwiftUI, keyboard navigation, inline replies, split view and follow-ups | Release app with Google and Microsoft sign-in configured | 908 Mac tests passed. First account setup stays in the main window and moves focus to the email, server or password field. Return, the command palette and the reader button open the same reply editor. Done and Undo update the unread count without waiting for sync. Shortcut tests submit ordinary and scheduled replies, undo each and check the sender, text, send time and Outbox. They also open pending replies from a conversation and from the Undo notice. Changing the tracking service clears the image tracking selection for that mailbox. Tests also cover reply identity, draft recovery and queued sends after switching mailboxes or waking the Mac. Pairing tests covered existing devices and recovery after a storage error. Microsoft callback and renewal tests used a local test service. | Live grants, supported local models, notification delivery, VoiceOver, distribution signing and notarization |
 | iOS arm64 | SwiftUI, keyboard shortcuts, gestures, attachments, native authorization, refresh and alerts | Release simulator app and unsigned device app | The [hosted iPhone suite](https://github.com/alvinhhh/spoke/actions/runs/52257664680/job/161603597265) passed on 13a10b43. An earlier run on the iPhone 17 Pro simulator with iOS 26.3.1 passed 47 tests. [Inbox flows](../native/apple/MobileTests/InboxFlowTests.swift) cover late search results, reply identity, background saves and swipe actions. A separate test handled a synthetic browser callback. | Physical device tests, provider grants, locked launch, scheduling, Dynamic Type, VoiceOver and latency |
-| Android arm64 | Compose, JNI, Keystore, gestures, offline drafts, WorkManager, alerts and optional CPU inference | Debug APK, release APK and AAB | 942 host tests passed, including setup in short windows and at large text sizes, overlapping Done actions, Undo and draft recovery. Lint and native library checks passed. The debug signing certificate matched the Google registration. Earlier runs passed 16 checks on an API 36 emulator, including browser return with a synthetic result. | Current device tests, provider grants, process death under load, background restrictions, TalkBack and latency |
-| Windows x64 | C# binding, WinUI 3, DPAPI adapter, command palette, reply review, alerts and MSIX packaging tools | MSVC engine and WinUI ZIP built on Windows Server 2025. The current x64 development ZIP was cross-built on macOS with Google and Microsoft sign-in configured | On macOS, 327 contract checks and 369 checks with the native library passed. The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52257664680/job/161603597539) on 13a10b43 passed the desktop walkthrough, MSIX extraction and test registration. The desktop test searched for a match in an earlier message, opened a work reply, used Ctrl+Shift+O to review both quotes, then verified that Esc restored reply focus. The test also opened Cc and Bcc from the To row and checked that Cc received focus. Hover revealed actions without changing the selection. The runner undid an archive, reopened an edited Work draft after restart and used Z to restore a completed follow-up. | Saved-account DPAPI, notification behavior, signed MSIX installation, Narrator and latency on a Windows PC |
+| Android arm64 | Compose, JNI, Keystore, gestures, offline drafts, WorkManager, alerts and optional CPU inference | Debug APK, release APK and AAB | 965 host tests passed, including setup in short windows and at large text sizes, overlapping Done actions, Undo, draft recovery and switching between unread and all messages on a phone and tablet. Lint and native library checks passed. The debug signing certificate matched the Google registration. Earlier runs passed 16 checks on an API 36 emulator, including browser return with a synthetic result. | Current device tests, provider grants, process death under load, background restrictions, TalkBack and latency |
+| Windows x64 | C# binding, WinUI 3, DPAPI adapter, command palette, reply review, alerts and MSIX packaging tools | MSVC engine and WinUI ZIP built on Windows Server 2025. The current x64 development ZIP was cross-built on macOS with Google and Microsoft sign-in configured | On macOS, 331 contract checks and 375 checks with the native library passed. The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52262894420/job/161620865991) on d760b370 passed the desktop walkthrough, MSIX extraction and test registration. The desktop test searched for a match in an earlier message, opened a work reply, used Ctrl+Shift+O to review both quotes, then verified that Esc restored reply focus. The test also opened Cc and Bcc from the To row and checked that Cc received focus. Hover revealed actions without changing the selection. The runner undid an archive, reopened an edited Work draft after restart and used Z to restore a completed follow-up. | Saved-account DPAPI, notification behavior, signed MSIX installation, Narrator and latency on a Windows PC |
 
 See the [setup guide](build.md), [mobile browser test](mobile-authorization.md), [Android checks](../native/android/README.md#checks) and [Windows package guide](windows-installation.md). The [CI workflow](../.github/workflows/ci.yml) describes what a clean runner should do. Check each run for its actual result.
 
@@ -17,9 +17,11 @@ On Mac, selecting Maya’s Work quote and then her Personal invitation changed t
 
 - [Attachment selection](../crates/store/tests/cache.rs) checks the file before saving, even after replacement with the same name and size. The Mac save panel exported the 23-byte quote unchanged. The iPhone simulator and Android emulator showed the same file size and receiving account.
 
-The Rust workspace passed 1,562 tests, plus formatting and Clippy. Six tests were excluded from that run. Two passed separately against [GreenMail](build.md#test-mail-delivery) over TLS. The other four use Keychain, live discovery or a recovery subprocess.
+The Rust workspace passed 1,573 tests, plus formatting and Clippy. Six tests were excluded from that run. Two passed separately against [GreenMail](build.md#test-mail-delivery) over TLS. The other four use Keychain, live discovery or a recovery subprocess.
 
-The [delivery test](../crates/core/src/online/standard/tests/greenmail.rs) sends via SMTP, cancels and requeues a reply, restarts the client and checks for duplicate delivery on the server. It verifies IMAP archive and restore through a fresh cache, local Done on POP3, attachment bytes, reply headers and cancellation of a follow-up when the reply arrives.
+[Scheduled replies](../crates/store/src/outbox/filing/tests.rs) stay in the inbox until the server accepts the send. Only the original messages move to Done. A new reply stays in the inbox. [Changing the delivery time](../crates/store/src/outbox/tests/reschedule.rs) keeps the recipients, message ID, attachments and follow-up. Attempts to cancel or deliver with the old ticket fail. Canceling a scheduled reply and sending it normally leaves no second delivery at the original time.
+
+The [delivery test](../crates/core/src/online/standard/tests/greenmail.rs) sends via SMTP, cancels and requeues a reply, changes its delivery time and restarts the client. It checks the server for early or duplicate deliveries. It verifies IMAP archive and restore through a fresh cache, local Done on POP3, attachment bytes, reply headers and cancellation of a follow-up when the reply arrives.
 
 - Connecting to [local test mail servers](../crates/sync/src/standard/tls/upgrade_tests.rs) with IMAP STARTTLS, POP3 STLS and SMTP STARTTLS. A refused upgrade, a certificate from an unknown issuer, a wrong server name or cancellation before authentication prevents the client from sending a password.
 - Searching for a low-priority renewal during backfill, then finding it in the encrypted cache after restart. Prefix searches include matches in older messages of recent threads. The [search checks](../crates/store/tests/cache.rs) compare a short page with a full search, including ties and a page boundary that falls outside the fast path.
@@ -44,14 +46,14 @@ The [release harness](benchmark.md) ran three rounds on 50,000 messages split ev
 
 | Load | Layer | Cached thread | Action feedback | First search page |
 |---|---|---:|---:|---:|
-| Idle | Rust | 6.17 | 7.59 | 33.2 |
-| Idle | Binding | 7.23 | 7.97 | 32.3 |
-| Backfill | Rust | 4.44 | 8.79 | 33.5 |
-| Backfill | Binding | 6.62 | 9.40 | 32.1 |
+| Idle | Rust | 5.51 | 7.65 | 33.0 |
+| Idle | Binding | 6.46 | 7.59 | 32.2 |
+| Backfill | Rust | 4.12 | 8.65 | 32.4 |
+| Backfill | Binding | 6.15 | 8.43 | 32.0 |
 
-The 27 December run used [c444409b](https://github.com/alvinhhh/spoke/commit/c444409b021ee48b9a9be3c7c148a91f1625e406), Rust sources `14646221f8e16f22`, on the M2 Mac. Each layer ran in a separate process. The binding runs committed 1,551 pages during backfill and reached a peak footprint of 33.0 MiB.
+The 28 December run used Rust sources `f4882ab006687377` on the M2 Mac, before the delivery time editor was added. Each layer ran in a separate process. The binding runs committed 1,434 pages during backfill and reached a peak footprint of 32.9 MiB.
 
-In ten launches with the store files evicted from the file cache, process start to first page took a median of 24.2 ms and a maximum of 24.8 ms. With those files cached, the median was 12.1 ms and the maximum was 13.4 ms. The program itself stayed cached in both runs.
+In ten launches with the store files evicted from the file cache, process start to first page took a median of 23.5 ms and a maximum of 24.2 ms. With those files cached, the median was 12.3 ms and the maximum was 13.3 ms. The program itself stayed cached in both runs.
 
 ### macOS
 
@@ -63,6 +65,8 @@ The [50,000-message workload](benchmark.md) ran on an M2 MacBook Air with 24 GB 
 | Sync, 1,151 pages | 203.7 | 94.4 | 91.0 | 398.6 | 300.4 | 508.1 | 203.4 MiB |
 
 Both runs reported elevated thermal state. The sync run missed both open and search targets. In its slowest cached-open group, p95 was 4.1 ms in Rust, 5.7 ms in the binding, 152.4 ms from the reply to drawing and 38.0 ms from drawing to the estimated display time. The percentiles are independent. In an earlier run of [a16194c](https://github.com/alvinhhh/spoke/commit/a16194ccde7504ba5eb3407a4a9ce8a12d5822a1) with a different build and fixture fingerprint, sync opens were 87.6 ms and local search 129.2 ms. Recheck the more recent workload under controlled host load.
+
+A separate [hosted Mac run](https://github.com/alvinhhh/spoke/actions/runs/52262894328/job/161620865194) on d760b370 used a 1024 × 674 window. Under sync, p95 reached 275.6 ms for cached threads, 131.7 ms for Done, 85.3 ms for Undo and 190.3 ms for local search. For a typical thread, p95 was 0.7 ms in Rust, 0.6 ms in the binding and 176.2 ms from the reply to the first draw. The host reported high or unavailable load averages. These timings estimate the next frame on a virtual display.
 
 ### iPhone simulator
 
@@ -90,9 +94,9 @@ All eight groups met the targets on this emulator. During backfill, p95 search t
 
 ### Windows
 
-The [Windows benchmark](windows-benchmark.md#windows-desktop-runs) used 50,000 messages. During sync on [881a8789](https://github.com/alvinhhh/spoke/actions/runs/52247876859/job/161572054240), the slowest p95 upper bounds were 87.1 ms for Done, 81.0 ms for Undo, 126.2 ms for submitted search and 157.1 ms for typed search. The longest thread opened in 46.2–103.0 ms at p95. That interval spans the 100 ms target. A more precise measurement on a Windows PC is still needed.
+The [Windows benchmark](windows-benchmark.md#windows-desktop-runs) used 50,000 messages. During sync on [d760b370](https://github.com/alvinhhh/spoke/actions/runs/52262894286/job/161620865276), p95 upper bounds reached 101.9 ms for Done, 97.0 ms for Undo, 126.1 ms for submitted search and 165.7 ms for typed search. Opening a typical thread took 36.3–117.2 ms. The capture intervals for opening a thread and marking it Done both span the 100 ms target.
 
-The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52247876776/job/161572054652) logged SQLCipher `VirtualLock` failures (1453). Verify memory locking on a Windows PC before relying on it. The cache encryption tests cover files on disk.
+The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52262894420/job/161620865991) logged SQLCipher `VirtualLock` failures (1453). Verify memory locking on a Windows PC before relying on it. The cache encryption tests cover files on disk.
 
 ## Release gates
 

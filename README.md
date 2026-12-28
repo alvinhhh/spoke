@@ -16,8 +16,8 @@
 
 <p align="center">
   <a href="./docs/gallery.md#inbox"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/mac-split-dark.png">
-    <img width="100%" src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/mac-split.png" alt="The Mac inbox with mailboxes on the left, a revised quote open in the middle and Maya’s Work conversations on the right">
+    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@2aa000b8fa8673a4548d4bbfb67bf174a5de90e3/.github/readme/mac-split-dark.png">
+    <img width="100%" src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@2aa000b8fa8673a4548d4bbfb67bf174a5de90e3/.github/readme/mac-split.png" alt="The Mac inbox with mailboxes on the left, a revised quote open in the middle and Maya’s Work conversations on the right">
   </picture></a>
 </p>
 
@@ -28,7 +28,7 @@ Spoke connects directly to your mail server. Search works offline. The mail cach
 ## Screenshots
 
 <p align="center">
-  <a href="./.github/readme/mac-reply-compact-dark.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/mac-reply-compact-dark.png" width="49%" alt="Replying from Work with the latest price above the editor on Mac"></a>
+  <a href="./.github/readme/mac-reply-compact-dark.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@2aa000b8fa8673a4548d4bbfb67bf174a5de90e3/.github/readme/mac-reply-compact-dark.png" width="49%" alt="Replying from Work with the latest price above the editor on Mac"></a>
   <a href="./.github/readme/windows-matched-price.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/windows-matched-price.png" width="49%" alt="A Windows search for 800 finds the estimate and shows the revised price"></a>
 </p>
 
@@ -70,7 +70,7 @@ See [account setup](docs/build.md#connect-a-mailbox) for provider sign-in and ma
 
 ### Keyboard shortcuts
 
-Press <kbd>Enter</kbd> to open a conversation. Press it again to reply. In the editor, Enter starts a new line.
+Press <kbd>Enter</kbd> to open a conversation. Press it again to reply. In the editor, Enter starts a new line. Find more keys in [Settings → Shortcuts](docs/gallery.md#keyboard-shortcuts) on Mac.
 
 | Action | Shortcut |
 |---|---|
@@ -85,7 +85,9 @@ Press <kbd>Enter</kbd> to open a conversation. Press it again to reply. In the e
 | Send | ⌘ Return on Mac · Ctrl Enter on Windows |
 | Send & Done | ⌘ Shift Return on Mac · Ctrl Shift Enter on Windows |
 
-**Done** clears a conversation from the inbox and keeps it searchable. Use **Undo** to bring it back. After sending, **Undo** reopens the draft while the message is still queued.
+**Done** moves a conversation out of the inbox. You can still search for it or press **Z** to bring it back.
+
+**Send & Done** files the conversation after the reply goes out. Pick a time first to **Schedule & Done**. New replies stay in the inbox. [Undo send](docs/gallery.md#undo-send) reopens the draft. To move a scheduled send, choose [Outbox → Change time](docs/gallery.md#scheduled-mail).
 
 ## Development
 

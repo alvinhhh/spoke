@@ -103,12 +103,12 @@ Press **C** to compose. In **All accounts**, choose the sending address first. S
 Press **Enter** or **Return** in the reader to reply from the address that received the message. Choose **Send & Done** in the reply toolbar on Mac or Android. On iPhone, Windows or a narrow Mac window, open the arrow beside **Send**.
 
 <p align="center">
-  <a href="../.github/readme/mac-reply-history.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-reply-history.png" width="49%" alt="A Work reply below both price quotes"></a>
-  <a href="../.github/readme/mac-reply-compact-dark.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-reply-compact-dark.png" width="49%" alt="The latest message and the reply in a smaller window"></a>
+  <a href="../.github/readme/mac-reply-history.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@c8ce54840dbcdbc4db84330af519e67ad4d4238f/.github/readme/mac-reply-history.png" width="49%" alt="A Work reply below both price quotes"></a>
+  <a href="../.github/readme/mac-reply-compact-dark.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@c8ce54840dbcdbc4db84330af519e67ad4d4238f/.github/readme/mac-reply-compact-dark.png" width="49%" alt="The latest message and the reply in a smaller window"></a>
 </p>
 
 <p align="center">
-  <a href="../.github/readme/mac-reply-split.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@03065773de9bb73905c7623aa786e3ca3a994c12/.github/readme/mac-reply-split.png" width="54%" alt="Replying with the inbox and contact history in view"></a>
+  <a href="../.github/readme/mac-reply-split.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@c8ce54840dbcdbc4db84330af519e67ad4d4238f/.github/readme/mac-reply-split.png" width="54%" alt="Replying with the inbox and contact history in view"></a>
   <a href="../.github/readme/windows-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/windows-reply.png" width="45%" alt="The original quote and an inline reply from Work on Windows"></a>
 </p>
 
@@ -125,7 +125,7 @@ Press **Enter** or **Return** in the reader to reply from the address that recei
 On Mac, click **Undo send** or press **Z** to reopen the reply. If you move on to another conversation, the notice still shows the sending account, subject and time left. Change the delay in **Settings → General → Undo send**.
 
 <p align="center">
-  <a href="../.github/readme/mac-reply-actions.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@03065773de9bb73905c7623aa786e3ca3a994c12/.github/readme/mac-reply-actions.png" width="49%" alt="Send, Send &amp; Done and Send later beneath an inline Work reply"></a>
+  <a href="../.github/readme/mac-reply-actions.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@c8ce54840dbcdbc4db84330af519e67ad4d4238f/.github/readme/mac-reply-actions.png" width="49%" alt="Send, Send &amp; Done and Send later beneath an inline Work reply"></a>
   <a href="../.github/readme/mac-send-undo.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@03065773de9bb73905c7623aa786e3ca3a994c12/.github/readme/mac-send-undo.png" width="49%" alt="An Undo send countdown for a work reply while a personal conversation is open"></a>
 </p>
 
@@ -147,10 +147,10 @@ Check the sending address in the conversation or in **Outbox**. Choose **Change 
 
 ## Saved drafts
 
-Open a saved reply by its first line. If the recipients have changed, review them before you continue.
+On Mac and Windows, press **G** then **D** to open Drafts. Press **Enter** to resume a message. **Esc** saves it and returns to the list. If the recipients have changed, review them before you continue.
 
 <p align="center">
-  <a href="../.github/readme/mac-drafts-light.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/mac-drafts-light.png" width="42%" alt="Two replies to the same thread on Mac"></a>
+  <a href="../.github/readme/mac-drafts-light.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@c8ce54840dbcdbc4db84330af519e67ad4d4238f/.github/readme/mac-drafts-light.png" width="54%" alt="Two saved replies in the Mac Drafts mailbox"></a>
   <a href="../.github/readme/iphone-drafts.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/iphone-drafts.png" width="21%" alt="Choose a reply on iPhone"></a>
   <a href="../.github/readme/android-drafts.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/android-drafts.png" width="21%" alt="Choose a reply on Android"></a>
 </p>

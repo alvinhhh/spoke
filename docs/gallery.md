@@ -171,7 +171,7 @@ Click **Done** or press **E** to archive a conversation. Press **Z** to undo. La
 On Mac, **Select all** selects the conversations loaded in the list. Choose **Clear selection** to start over.
 
 <p align="center">
-  <a href="../.github/readme/mac-done.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4d3e0c171caadae3e6bc2e5782bd84af572cc2c3/.github/readme/mac-done.png" width="49%" alt="The next conversation is selected and Undo appears below the list"></a>
+  <a href="../.github/readme/mac-done.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@7d55758833c9c86b8f393cd7fe9a49fd51cc2b61/.github/readme/mac-done.png" width="49%" alt="The next conversation is selected and Undo appears below the list"></a>
   <a href="../.github/readme/mac-selection.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4d3e0c171caadae3e6bc2e5782bd84af572cc2c3/.github/readme/mac-selection.png" width="49%" alt="24 conversations selected on Mac with Done, Snooze and Move or label in the sidebar"></a>
 </p>
 

@@ -63,7 +63,7 @@ struct ConversationReply: View {
             let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
             VStack(spacing: 0) {
                 if !expanded {
-                    ReplyOriginal(session: session, inset: inset, compact: original < 260, source: source,
+                    ReplyOriginal(session: session, inset: inset, limit: original, source: source,
                                   failure: failure, retry: { retry &+= 1 }, visibleHeader: $visibleHeader, placed: $placed)
                         .frame(maxHeight: original)
                         .fixedSize(horizontal: false, vertical: true)
@@ -132,6 +132,10 @@ struct ConversationReply: View {
 /// ScrollViewReader aligns the same fraction of the content and the viewport.
 /// Keep a line or two of overlap when reading a long message above a draft.
 enum ReplyScroll {
+    static func overflows(height: CGFloat, limit: CGFloat, padding: CGFloat) -> Bool {
+        limit > 0 && height > limit + padding + 1
+    }
+
     static func next(height: CGFloat, viewport: CGRect, padding: CGFloat) -> CGFloat? {
         let travel = height - viewport.height
         guard viewport.height > 0, travel > 0, viewport.maxY < height - padding - 1 else { return nil }
@@ -143,16 +147,16 @@ private struct ReplyOriginal: View {
     @Environment(Workspace.self) private var model
     let session: EditorSession
     let inset: CGFloat
-    let compact: Bool
+    let limit: CGFloat
+    private var compact: Bool { limit < 260 }
     let source: EditorSession.ReplySource?
     let failure: ReplyReadFailure?
     let retry: () -> Void
     @Binding var visibleHeader: ReplyBoundary?
     @Binding var placed: Bool
     @State private var contentHeight: CGFloat?
-    @State private var readerHeight: CGFloat = 0
-    @State private var fileFocus: UInt = 0
-    @State private var nextPage: CGFloat?
+    @State private var bannerHeight: CGFloat = 0
+    @State private var viewport = CGRect.zero
 
     private func earlier(_ source: EditorSession.ReplySource, expanded: Bool, preview: MailMessage?) -> some View {
         let count = source.earlier == 1 ? "1 earlier message" : "\(source.earlier) earlier messages"
@@ -191,10 +195,12 @@ private struct ReplyOriginal: View {
 
     private func messages(_ scroll: ScrollViewProxy) -> some View {
         let padding: CGFloat = compact ? 16 : 24
-        // Measure the whole reader. The paging control takes space from the
-        // scroll view and would otherwise keep itself visible after a resize.
-        let overflows = readerHeight > 0 && (contentHeight ?? 0) > readerHeight + padding + 1
-        let canPage = nextPage != nil && overflows
+        // Decide whether to reserve the paging strip using the available space
+        // before the strip is added. Scrolling to the end must not resize the page.
+        let available = max(0, limit - ((source?.newer ?? 0) > 0 ? bannerHeight : 0))
+        let height = contentHeight ?? available
+        let overflows = ReplyScroll.overflows(height: height, limit: available, padding: padding)
+        let nextPage = overflows ? ReplyScroll.next(height: height, viewport: viewport, padding: padding) : nil
         return ScrollView {
             VStack(alignment: .leading, spacing: compact ? 6 : (session.expandedHistory == nil ? 17 : 10)) {
                 if let source {
@@ -226,25 +232,14 @@ private struct ReplyOriginal: View {
                         EarlierReplyMessages(session: session, original: record)
                             .id(boundary)
                     }
-                    VStack(alignment: .leading, spacing: compact ? 8 : 14) {
-                        MessageCard(record: record, showsAttachments: false,
-                                    identifyLatest: (expanded || preview != nil) && source.newer == 0,
-                                    identifyEarlier: source.newer > 0, replyTarget: true,
-                                    showFiles: overflows ? {
-                                        scroll.scrollTo("reply.files", anchor: .top)
-                                        fileFocus &+= 1
-                                    } : nil)
-                            .accessibilityIdentifier("reply.original")
-                            .onGeometryChange(for: ReplyBoundary?.self) { message in
-                                guard let viewport = message.bounds(of: .scrollView),
-                                      viewport.minY <= 1, viewport.maxY >= min(26, message.size.height) else { return nil }
-                                return boundary
-                            } action: { visibleHeader = $0 }
-                        if !record.attachments.isEmpty {
-                            MessageAttachments(record: record, focusRequest: fileFocus)
-                                .id("reply.files")
-                        }
-                    }
+                    MessageCard(record: record, identifyLatest: (expanded || preview != nil) && source.newer == 0,
+                                identifyEarlier: source.newer > 0, replyTarget: true)
+                        .accessibilityIdentifier("reply.original")
+                        .onGeometryChange(for: ReplyBoundary?.self) { message in
+                            guard let viewport = message.bounds(of: .scrollView),
+                                  viewport.minY <= 1, viewport.maxY >= min(26, message.size.height) else { return nil }
+                            return boundary
+                        } action: { visibleHeader = $0 }
                 } else if let failure {
                     Text(failure.message).foregroundStyle(MailColor.secondary)
                     if failure.canReview {
@@ -269,24 +264,22 @@ private struct ReplyOriginal: View {
                 contentHeight = height
                 placed = true
             }
-            .onGeometryChange(for: CGFloat?.self) { content in
-                guard let viewport = content.bounds(of: .scrollView) else { return nil }
-                return ReplyScroll.next(height: content.size.height, viewport: viewport, padding: padding)
-            } action: { nextPage = $0 }
+            .onGeometryChange(for: CGRect.self) { content in
+                content.bounds(of: .scrollView) ?? .zero
+            } action: { viewport = $0 }
         }
         .scrollBounceBehavior(.basedOnSize)
         .overlay(alignment: .bottom) {
-            if canPage {
+            if nextPage != nil {
                 LinearGradient(colors: [MailColor.paper.opacity(0), MailColor.paper],
                                startPoint: .top, endPoint: .bottom)
                     .frame(height: 14).allowsHitTesting(false)
             }
         }
-        .padding(.bottom, canPage ? 28 : 0)
-        .frame(idealHeight: contentHeight ?? 160)
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { readerHeight = $0 }
+        .padding(.bottom, overflows ? 28 : 0)
+        .frame(idealHeight: height)
         .overlay(alignment: .bottomTrailing) {
-            if canPage, let nextPage {
+            if let nextPage {
                 Button {
                     scroll.scrollTo("reply.content", anchor: UnitPoint(x: 0, y: nextPage))
                 } label: {
@@ -301,7 +294,7 @@ private struct ReplyOriginal: View {
                 }
                 .buttonStyle(.plain).foregroundStyle(MailColor.read)
                 .help("Continue reading the original message").accessibilityLabel("Read more of the original message")
-                .accessibilityIdentifier("reply.continue")
+                .desktopIdentifier("reply.continue")
             }
         }
     }
@@ -313,6 +306,7 @@ private struct ReplyOriginal: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, inset).padding(.vertical, 6)
                     .background(MailColor.paper)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { bannerHeight = $0 }
             }
             ScrollViewReader { scroll in messages(scroll) }
         }

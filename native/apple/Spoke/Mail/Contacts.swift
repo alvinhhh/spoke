@@ -10,6 +10,16 @@ struct ContactVisit: Equatable, Sendable {
         case reply(ObjectIdentifier, ReplyTarget, address: String)
     }
     let source: Source
+
+    #if os(macOS)
+    // The original can supply its own sender immediately. History must come
+    // from a separate lookup in the draft's account, even for the same address.
+    var replySender: MailContact? {
+        guard case let .reply(_, target, email) = source, target.key == key, account.id == key.accountId,
+              (target.address ?? target.sender).caseInsensitiveCompare(email) == .orderedSame else { return nil }
+        return MailContact(name: target.sender, email: email, recent: [], followUps: [])
+    }
+    #endif
 }
 
 /// Only a temporary read failure for the exact same selection may leave

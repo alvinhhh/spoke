@@ -31,7 +31,7 @@ struct ContactSidebar: View {
             let key = MailKey(accountId: editor.account.id, threadId: thread)
             let visit = model.contactVisit(for: key)
             ScrollView {
-                if let visit, let result, result.visit == visit, let contact = result.contact {
+                if let visit, let contact = result?.visit == visit ? result?.contact : visit.replySender {
                     VStack(alignment: .leading, spacing: 20) {
                         identity(contact, visit: visit)
                         if !contact.recent.isEmpty {

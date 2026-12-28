@@ -17,16 +17,14 @@ final class BodyEditorHandle {
     func cancelInitialFocus() { initialCaret = nil }
 
     fileprivate func focusWhenAttached() {
-        guard initialCaret != nil, let view, view.window != nil else { return }
-        DispatchQueue.main.async { [weak self, weak view] in
-            guard let self, let view, self.view === view, let window = view.window,
-                  let offset = self.initialCaret else { return }
-            self.initialCaret = nil
-            guard view.isEditable, !view.hasMarkedText(), !self.hasPlacedCaret,
-                  window.attachedSheet == nil,
-                  !((window.firstResponder as? NSTextView)?.isEditable == true && window.firstResponder !== view) else { return }
-            self.focus(at: offset)
-        }
+        guard let offset = initialCaret, let view, let window = view.window else { return }
+        initialCaret = nil
+        // A keystroke can arrive as soon as AppKit attaches the editor.
+        // Yielding here leaves the first character with the inbox.
+        guard view.isEditable, !view.hasMarkedText(), !hasPlacedCaret,
+              window.attachedSheet == nil,
+              !((window.firstResponder as? NSTextView)?.isEditable == true && window.firstResponder !== view) else { return }
+        focus(at: offset)
     }
     #else
     fileprivate weak var view: UITextView?

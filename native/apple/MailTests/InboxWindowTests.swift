@@ -3563,6 +3563,120 @@ final class InboxWindowTests: XCTestCase {
         await engine.shutdown()
     }
 
+    func testReplyAcceptsTypingAsSoonAsItAppearsWithoutTakingOverAnotherField() async throws {
+        let window = InboxTestWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 360),
+                                     styleMask: [.titled], backing: .buffered, defer: false)
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        window.pointer = .zero
+        let content = try XCTUnwrap(window.contentView)
+        window.orderForLayout()
+        defer { window.close() }
+
+        let text = "Looks good 👍"
+        let body = text + "\n\n-- \nAlex"
+        let caret = NSRange(location: text.utf16.count, length: 0)
+        func mount(_ handle: BodyEditorHandle) throws -> MessageTextView {
+            let root = NSHostingView(rootView: BodyEditor(
+                text: body, isEditable: true, leading: 12, trailing: 12, handle: handle,
+                verticalInset: 8, onEdit: { _ in }
+            ))
+            root.frame = content.bounds
+            content.addSubview(root)
+            root.layoutSubtreeIfNeeded()
+            return try XCTUnwrap(message(in: root))
+        }
+
+        let reply = BodyEditorHandle()
+        reply.requestInitialFocus(at: caret.location)
+        let view = try mount(reply)
+        XCTAssertTrue(window.firstResponder === view)
+        XCTAssertEqual(view.selectedRange(), caret)
+        if let editor = window.firstResponder as? MessageTextView {
+            editor.insertText("!", replacementRange: editor.selectedRange())
+        }
+        XCTAssertEqual(view.string, text + "!\n\n-- \nAlex")
+
+        let copy = NSTextView(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
+        content.addSubview(copy)
+        XCTAssertTrue(window.makeFirstResponder(copy))
+        let other = BodyEditorHandle()
+        other.requestInitialFocus(at: caret.location)
+        _ = try mount(other)
+        await Task.yield()
+        XCTAssertTrue(window.firstResponder === copy)
+        XCTAssertTrue(window.makeFirstResponder(nil))
+        let cancelled = BodyEditorHandle()
+        cancelled.requestInitialFocus(at: caret.location)
+        cancelled.cancelInitialFocus()
+        _ = try mount(cancelled)
+        await Task.yield()
+        XCTAssertFalse(window.firstResponder is MessageTextView)
+    }
+
+    func testReplyAttachmentExpandsInPlaceWithoutPagingAPreviouslyFittingMessage() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let suite = "Spoke.FilesTests." + UUID().uuidString
+        let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { settings.removePersistentDomain(forName: suite) }
+        settings.set(false, forKey: "readerBesideList")
+        var controls = [String: CGRect]()
+        let observe: @MainActor ([String: CGRect]) -> Void = { controls = $0 }
+        let root = NSHostingView(rootView: RootView().environment(mail).defaultAppStorage(settings)
+            .coordinateSpace(name: "contentWindow")
+            .ignoresSafeArea(.container, edges: .top)
+            .onPreferenceChange(DesktopControlBounds.self) { frames in
+                MainActor.assumeIsolated { observe(frames) }
+            })
+        let window = InboxTestWindow(contentRect: NSRect(x: 0, y: 0, width: 1216, height: 750),
+                                    styleMask: [.titled, .resizable, .fullSizeContentView],
+                                    backing: .buffered, defer: false)
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.pointer = .zero
+        window.contentView = root
+        window.setContentSize(NSSize(width: 1216, height: 750))
+        window.orderForLayout()
+        defer { window.close() }
+        mail.readSelection()
+        mail.compose(.reply)
+        try await ready {
+            root.layoutSubtreeIfNeeded()
+            return controls["reply.showFiles"] != nil && self.message(in: root) != nil
+        }
+        let editor = try XCTUnwrap(message(in: root))
+        let caret = editor.selectedRange()
+        XCTAssertNil(controls["reply.files"])
+        XCTAssertNil(controls["reply.continue"])
+        func toggle() throws {
+            let button = try XCTUnwrap(controls["reply.showFiles"])
+            XCTAssertTrue(root.bounds.contains(button))
+            try window.clickContent(button.midX, button.midY)
+        }
+        try toggle()
+        try await ready { controls["reply.files"] != nil }
+        let files = try XCTUnwrap(controls["reply.files"])
+        XCTAssertTrue(root.bounds.contains(files))
+        XCTAssertGreaterThan(files.height, 0)
+        let preview = try XCTUnwrap(controls["previewAttachment.0"])
+        let save = try XCTUnwrap(controls["saveAttachment.0"])
+        XCTAssertTrue(files.contains(preview) && files.contains(save))
+        XCTAssertFalse(preview.intersects(save))
+        XCTAssertNil(controls["reply.continue"])
+        try toggle()
+        try await ready { controls["reply.files"] == nil && controls["reply.continue"] == nil }
+        window.setContentSize(NSSize(width: 1040, height: 620))
+        try await ready { controls["reply.continue"] != nil }
+        window.setContentSize(NSSize(width: 1216, height: 750))
+        try await ready { controls["reply.continue"] == nil }
+        XCTAssertTrue(editor === message(in: root))
+        XCTAssertEqual(editor.selectedRange(), caret)
+    }
+
     func testInlineReplyKeepsItsTextViewCaretAndUndoHistory() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

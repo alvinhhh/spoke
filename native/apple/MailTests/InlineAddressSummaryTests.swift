@@ -16,6 +16,14 @@ final class InlineAddressSummaryTests: XCTestCase {
     }
 
     #if os(macOS)
+    func testAReplyOnlyNeedsPagingWhenTheMessageItselfExceedsTheSpaceAboveTheEditor() {
+        XCTAssertFalse(ReplyScroll.overflows(height: 420, limit: 0, padding: 24))
+        XCTAssertFalse(ReplyScroll.overflows(height: 420, limit: 412, padding: 24))
+        XCTAssertFalse(ReplyScroll.overflows(height: 420, limit: 395, padding: 24))
+        XCTAssertTrue(ReplyScroll.overflows(height: 420, limit: 394, padding: 24))
+        XCTAssertTrue(ReplyScroll.overflows(height: 420, limit: 395, padding: 16))
+    }
+
     func testReadingAboveTheDraftPagesWithOverlapAndStopsBeforeBlankPadding() {
         func page(_ y: CGFloat, height: CGFloat = 200, total: CGFloat = 700) -> CGFloat? {
             ReplyScroll.next(height: total, viewport: CGRect(x: 0, y: y, width: 400, height: height), padding: 16)

@@ -994,14 +994,15 @@ struct SearchJump: View {
 
 struct MessageCard: View {
     let record: MailMessage
-    var showsAttachments = true
     var latestInReader = false
     var reviewsLinks = false
     var loadTarget: MessageLoad? = nil
     var identifyLatest = false
     var identifyEarlier = false
     var replyTarget = false
-    var showFiles: (() -> Void)? = nil
+    #if os(macOS)
+    @State private var filesExpanded = false
+    #endif
     private var positionLabel: String {
         if replyTarget && identifyEarlier { return "Replying to this message" }
         return identifyLatest ? "Latest" : "Earlier"
@@ -1133,28 +1134,30 @@ struct MessageCard: View {
             #endif
             Spacer(minLength: 0)
             #if os(macOS)
-            if let showFiles, !record.attachments.isEmpty {
+            if replyTarget, !record.attachments.isEmpty {
                 let count = record.attachments.count
                 let name = count == 1 ? "1 attachment" : "\(count) attachments"
-                Button(action: showFiles) {
+                let action = filesExpanded ? "Hide \(name)" : "Show \(name)"
+                Button { filesExpanded.toggle() } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "paperclip")
-                        if count == 1, let file = record.attachments.first, !file.name.isEmpty {
+                        if !filesExpanded, count == 1, let file = record.attachments.first, !file.name.isEmpty {
                             Text(verbatim: file.name).lineLimit(1).truncationMode(.middle).frame(maxWidth: 130)
                                 .fixedSize(horizontal: false, vertical: true)
                         } else {
                             Text(verbatim: String(count)).fixedSize()
                         }
+                        Image(systemName: filesExpanded ? "chevron.up" : "chevron.down").imageScale(.small)
                     }
                     .font(.callout.weight(.medium)).foregroundStyle(MailColor.read)
                     .padding(.horizontal, 6).frame(minHeight: 24)
                     .background(MailColor.field, in: RoundedRectangle(cornerRadius: 6))
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(QuietButton()).help("Show \(name)")
+                .buttonStyle(QuietButton()).help(action)
                 .accessibilityValue(Text(verbatim: count == 1 ? record.attachments.first?.name ?? "" : ""))
-                .accessibilityLabel("Show \(name) from \(record.sender)")
-                .accessibilityIdentifier("reply.showFiles")
+                .accessibilityLabel("\(action) from \(record.sender)")
+                .desktopIdentifier("reply.showFiles")
             }
             #endif
             if inlineTime { timing }
@@ -1190,6 +1193,10 @@ struct MessageCard: View {
             VStack(alignment: .leading, spacing: 4) {
                 matchHeader
                 narrowHeader()
+            }
+            if replyTarget, filesExpanded, !record.attachments.isEmpty {
+                MessageAttachments(record: record, focusFirst: true)
+                    .desktopIdentifier("reply.files")
             }
             #else
             VStack(alignment: .leading, spacing: 0) {
@@ -1248,7 +1255,7 @@ struct MessageCard: View {
                 }
                 #endif
             if !destinations.isEmpty { MessageLinks(record: record, destinations: destinations) }
-            if showsAttachments, !record.attachments.isEmpty {
+            if !replyTarget, !record.attachments.isEmpty {
                 MessageAttachments(record: record)
             }
             let visibleLabels = record.labels.filter { !$0.hasPrefix("spoke:") }
@@ -1292,7 +1299,7 @@ private struct MessageLoadControl: View {
 struct MessageAttachments: View {
     @Environment(Workspace.self) private var model
     let record: MailMessage
-    var focusRequest: UInt = 0
+    var focusFirst = false
     #if os(macOS)
     private enum FileAction: Hashable {
         case preview(Int), save(Int), unavailable
@@ -1326,8 +1333,8 @@ struct MessageAttachments: View {
         }
         .disabled(model.engine == nil)
         #if os(macOS)
-        .task(id: focusRequest) {
-            guard focusRequest != 0 else { return }
+        .task {
+            guard focusFirst else { return }
             await Task.yield()
             guard !Task.isCancelled else { return }
             let target: FileAction
@@ -1392,15 +1399,18 @@ struct MessageAttachments: View {
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
             : AnyLayout(HStackLayout(spacing: 10))
         #else
-        let layout = AnyLayout(HStackLayout(spacing: 14))
+        let layout = AnyLayout(HStackLayout(spacing: 4))
         #endif
         let name = HStack(spacing: 9) {
+            #if os(macOS)
+            Image(systemName: "doc")
+                .foregroundStyle(MailColor.secondary)
+                .accessibilityHidden(true)
+            #else
             Image(systemName: canPreview ? "doc.text.magnifyingglass" : "doc")
                 .foregroundStyle(MailColor.secondary)
-                #if os(macOS)
-                .font(.system(size: 18)).frame(width: 23, height: 30)
-                #endif
                 .accessibilityHidden(true)
+            #endif
             let label = Text(verbatim: metadata.name).multilineTextAlignment(.leading)
                 .lineLimit(2).truncationMode(.middle).foregroundStyle(MailColor.read)
             #if os(iOS)
@@ -1421,35 +1431,45 @@ struct MessageAttachments: View {
                 }
             }
             #else
-            VStack(alignment: .leading, spacing: 2) {
-                label.foregroundStyle(MailColor.ink)
-                if let file {
-                    Text(file.displaySize).font(.caption).foregroundStyle(MailColor.secondary).fixedSize()
-                }
+            label.foregroundStyle(MailColor.ink).truncationMode(.middle)
+            if let file {
+                Text(file.displaySize).font(.caption).foregroundStyle(MailColor.secondary).fixedSize()
             }
             #endif
         }
         .touchTarget().contentShape(Rectangle())
         return layout {
+            #if os(macOS)
+            name.padding(.trailing, 6)
+            #endif
             if canPreview {
-                Button { open(index, previewing: true) } label: { name }
+                Button { open(index, previewing: true) } label: {
+                    #if os(macOS)
+                    Text("Preview").fixedSize().padding(.horizontal, 6).frame(height: 26)
+                    #else
+                    name
+                    #endif
+                }
                     .accessibilityLabel(Text(verbatim: "Preview " + metadata.name))
+                    #if os(iOS)
                     .accessibilityIdentifier("previewAttachment.\(index)")
+                    #else
+                    .desktopIdentifier("previewAttachment.\(index)")
+                    #endif
                     .accessibilityValue(Text(verbatim: file?.displaySize ?? ""))
                     .help("Preview attachment")
                     #if os(macOS)
                     .focused($fileFocus, equals: .preview(index))
                     .accessibilityFocused($spokenFile, equals: .preview(index))
                     #endif
-            } else {
-                name
             }
+            #if os(iOS)
+            if !canPreview { name }
+            #endif
             if file != nil {
                 Button { open(index, previewing: false) } label: {
                     #if os(macOS)
-                    Image(systemName: "arrow.down.to.line").font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(MailColor.ink).frame(width: 32, height: 32)
-                        .contentShape(Rectangle())
+                    Text("Save").fixedSize().padding(.horizontal, 6).frame(height: 26)
                     #else
                     Text("Save").fontWeight(.semibold).foregroundStyle(MailColor.ink)
                         .fixedSize().touchTarget().contentShape(Rectangle())
@@ -1458,6 +1478,7 @@ struct MessageAttachments: View {
                 .accessibilityLabel(Text(verbatim: "Save " + metadata.name))
                 .accessibilityHint("Save attachment to a location you choose")
                 #if os(macOS)
+                .desktopIdentifier("saveAttachment.\(index)")
                 .help("Save attachment…")
                 .focused($fileFocus, equals: .save(index))
                 .accessibilityFocused($spokenFile, equals: .save(index))
@@ -1483,8 +1504,8 @@ struct MessageAttachments: View {
         .buttonStyle(.plain).padding(.horizontal, 12).padding(.vertical, 2)
         .background(MailColor.field, in: RoundedRectangle(cornerRadius: 10))
         #else
-        .buttonStyle(QuietButton())
-        .padding(.leading, 10).padding(.trailing, 6).padding(.vertical, 7)
+        .buttonStyle(QuietButton()).foregroundStyle(MailColor.ink)
+        .padding(.leading, 10).padding(.trailing, 4).padding(.vertical, 3)
         .background(MailColor.sidebar, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(MailColor.line))
         #endif

@@ -40,7 +40,7 @@ struct ContactLookup: ViewModifier {
             let next: ContactResult
             do {
                 // Arrow, J and K presses can skip several rows in a fraction of a second.
-                try await Task.sleep(for: .milliseconds(70))
+                if case .row = visit.source { try await Task.sleep(for: .milliseconds(70)) }
                 let contact = try await model.contactContext(visit.key)
                 next = ContactResult(visit, contact: contact)
             } catch {

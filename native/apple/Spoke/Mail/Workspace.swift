@@ -160,6 +160,7 @@ final class Workspace {
     var editor: EditorSession? {
         didSet {
             guard editor !== oldValue else { return }
+            draftLocation = nil
             invalidateDraftVisit()
             if editor == nil { offerSendNotice() }
         }
@@ -322,6 +323,14 @@ final class Workspace {
     var failure: String?
     // Visiting Drafts or Outbox from a reply should preserve the unified inbox.
     private(set) var replyListAccount: String?
+
+    struct DraftLocation {
+        let key: MailDraftRow.Key
+        let account: String?
+        let loaded: Int
+        let scope: UInt64
+    }
+    private(set) var draftLocation: DraftLocation?
     private(set) var outboxThread: MailKey?
     private var requestedTimeTicket: String?
     var visibleOutbox: [MailQueue] {
@@ -337,13 +346,19 @@ final class Workspace {
             guard oldValue != sheet else { return }
             invalidateDraftVisit()
             sheetGeneration &+= 1
+            if sheet != .drafts { draftLocation = nil }
             if sheet == nil { offerSendNotice() }
             if oldValue == .related { relatedThread = nil }
             if oldValue == .label { filing = nil }
             if oldValue == .chooseFrom { senderChoices.removeAll() }
             guard oldValue == .drafts || oldValue == .outbox else { return }
             sideGeneration &+= 1
-            if oldValue == .drafts { clearExcerpts() }
+            if oldValue == .drafts {
+                #if os(macOS)
+                draftCommands = false
+                #endif
+                clearExcerpts()
+            }
             if oldValue == .outbox {
                 outboxThread = nil
                 requestedTimeTicket = nil
@@ -360,7 +375,7 @@ final class Workspace {
     private func clearExcerpts() {
         drafts = drafts.map { item in
             var metadata = item
-            metadata.preview = nil
+            metadata.clearPreviews()
             return metadata
         }
     }
@@ -391,7 +406,7 @@ final class Workspace {
     var presentedSheet: Screen? {
         if sheet == .firstServer { return nil }
         #if os(macOS)
-        if sheet == .commands { return nil }
+        if sheet == .commands || sheet == .drafts { return nil }
         #endif
         return sheet
     }
@@ -478,6 +493,10 @@ final class Workspace {
 
     /// Leave one layer at a time. In split view the reader is always visible.
     func escapeInbox() -> Bool {
+        if sheet == .drafts {
+            if showingCommands { showingCommands = false } else { sheet = nil }
+            return true
+        }
         if selecting || !marked.isEmpty {
             clearMarks()
         } else if readerPresented && !showsSplitReader {
@@ -613,6 +632,26 @@ final class Workspace {
               let receipt = entry.id, canRequestUndo(entry) else { return nil }
         return (receipt, archive.text)
     }
+    var draftDiscardNotice: Bool {
+        guard let notice, let discardNotice, notice.id == discardNotice.id else { return false }
+        return listAccount == nil || listAccount == discardNotice.account.id
+    }
+
+    // A Drafts shortcut cannot act on an unseen inbox edit.
+    var draftUndoReceipt: String? {
+        guard sheet == .drafts, let receipt = notice?.receipt, let entry = nextUndo(nil),
+              entry.id == receipt, entry.applies(to: listAccount), canRequestUndo(entry) else { return nil }
+        return receipt
+    }
+
+    func undoNotice(_ shown: Notice) {
+        guard notice?.id == shown.id, let receipt = shown.receipt else { return }
+        #if os(macOS)
+        if sheet == .drafts && shown.sendDeadline != nil { sheet = nil }
+        #endif
+        undoLast(receipt)
+    }
+
     func undoShortcutTargets(_ receipt: String) -> Bool {
         guard let entry = nextUndo(nil), entry.id == receipt else { return false }
         return canRequestUndo(entry)
@@ -636,6 +675,7 @@ final class Workspace {
     @ObservationIgnored private var scopeGeneration: UInt64 = 0 {
         didSet {
             resetReadVisit()
+            draftLocation = nil
             if let notice, notice.restored != nil { dismissNotice(notice) }
             invalidateDraftVisit()
             closeFollowUpTime()
@@ -896,14 +936,39 @@ final class Workspace {
     }
 
     #if os(macOS)
+    // Drafts uses the main window, so the command palette can close without
+    // throwing away its selection, account scope, or loaded pages.
+    private var draftCommands = false
+    var showingCommands: Bool {
+        get { sheet == .commands || draftCommands }
+        set {
+            if sheet == .drafts { draftCommands = newValue }
+            else if newValue { sheet = .commands }
+            else if sheet == .commands { sheet = nil }
+        }
+    }
+    var browsingMailboxes: Bool { sheet == nil || (sheet == .drafts && !draftCommands) }
+    private var activeDraftOrigin: DraftLocation? {
+        guard let origin = editor?.draftOrigin, origin.scope == scopeGeneration else { return nil }
+        return origin
+    }
+
+    var inDrafts: Bool { sheet == .drafts || activeDraftOrigin != nil }
+    var sidebarAccountId: String? { activeDraftOrigin?.account ?? (sheet == .drafts ? listAccount : accountId) }
+
     var canChooseAccount: Bool {
-        connected && !working && editor == nil && sheet == nil && failure == nil
+        connected && !working && editor == nil && browsingMailboxes && failure == nil
             && !removingAccount && !changingAddress && !signingIn && !loading
     }
 
     func chooseAccount(_ id: String?) {
-        guard canChooseAccount, id != accountId,
+        guard canChooseAccount, id != sidebarAccountId,
               id == nil || accounts.contains(where: { $0.id == id }) else { return }
+        if sheet == .drafts {
+            replyListAccount = nil
+            drafts = []
+            moreDrafts = false
+        }
         // Keep the folder. A search submitted in one account must not be
         // repeated against a new provider as a side effect of switching.
         navigate(folder, account: id)
@@ -1461,6 +1526,9 @@ final class Workspace {
     private func markViewedMessages() {
         guard readVisitGeneration == messageGeneration else { return }
         readVisitGeneration = nil
+        #if os(macOS)
+        guard sheet != .drafts else { return }
+        #endif
         guard markReadOnOpen, readerVisible, let engine, var row = selectedRow, row.unread,
               !removingAccount, !changingAddress, marked.isEmpty, !selecting,
               editor == nil, pendingEditor == nil, threadFailure == nil else { return }
@@ -2217,7 +2285,7 @@ extension Workspace {
         }
 
         // The overview and draftRows both default to 100 and accept at most 200.
-        let target = previews ? max(100, drafts.count) : 100
+        let target = previews ? max(100, drafts.count, draftLocation?.loaded ?? 0) : 100
         let overview: MailboxOverview = try await engine.call(.init(
             op: "mailboxOverview", accountId: mailbox, limit: min(target, 200), includePreview: previews
         ))
@@ -2269,18 +2337,49 @@ extension Workspace {
     }
 
     func present(_ row: MailDraftRow) async throws {
-        guard let engine, sheet == .drafts, listAccount == nil || listAccount == row.accountId else { return }
+        guard let draft = try await listedDraft(row) else { return }
+        let origin = DraftLocation(key: row.key, account: replyListAccount, loaded: drafts.count, scope: scopeGeneration)
+        try await present(draft, origin: origin)
+    }
+
+    private func listedDraft(_ row: MailDraftRow) async throws -> ComposeDraft? {
+        guard let engine, sheet == .drafts, listAccount == nil || listAccount == row.accountId else { return nil }
         let scope = scopeGeneration
         let visit = sheetGeneration
         let draft: ComposeDraft = try await engine.call(.init(op: "openDraft", accountId: row.accountId, draftId: row.id))
         guard engine === self.engine, scope == scopeGeneration, visit == sheetGeneration, sheet == .drafts,
-              listAccount == nil || listAccount == row.accountId else { return }
+              listAccount == nil || listAccount == row.accountId else { return nil }
         guard row.id == draft.id, row.accountId == draft.accountId else { throw MailFailure(code: "wrongAccount") }
         guard row.revision == draft.revision else {
             try await loadSideLists()
             throw MailFailure(code: "conflict")
         }
-        try await present(draft)
+        return draft
+    }
+
+    func discardListedDraft(_ row: MailDraftRow) async throws {
+        guard let engine, let account = accounts.first(where: { $0.id == row.accountId }) else { return }
+        let generation = discardGeneration
+        let visit = sheetGeneration
+        let scope = scopeGeneration
+        func current() -> Bool {
+            generation == discardGeneration && engine === self.engine && accounts.contains(account)
+                && sheet == .drafts && visit == sheetGeneration && scope == scopeGeneration
+                && (listAccount == nil || listAccount == row.accountId) && editor == nil && pendingEditor == nil
+                && !removingAccount && !changingAddress && draftListActive
+        }
+        guard current(), drafts.contains(where: { $0.key == row.key && $0.revision == row.revision }),
+              let draft = try await listedDraft(row), current() else { return }
+        let sender: String = try await engine.call(.init(op: "identity", accountId: row.accountId, draft: draft))
+        guard current() else { return }
+        let delivery = try? await DeliveryTracking.status(engine, account: account, draft: row.id)
+        guard current() else { return }
+        let request = MailRequest(op: "discard", accountId: row.accountId, draftId: row.id, expectedRevision: row.revision)
+        try await DiscardedDraft.remove(request, while: current) { try await engine.perform($0) }
+        // Record Undo before refreshing. A failed refresh must not cost the saved copy.
+        recordDiscard(DiscardedDraft(account: account, sender: sender, draft: draft, delivery: delivery),
+                      engine: engine, generation: generation)
+        if current() { try await loadSideLists() }
     }
 
     /// Returns whether this poll requested a refresh of the visible page.
@@ -3046,7 +3145,8 @@ extension Workspace {
 
     func present(_ d: ComposeDraft, existing: Bool = true, prepared: MailProposal? = nil,
                  selectionAtStart: UInt64? = nil, expectedSender: String? = nil, isForward: Bool = false,
-                 trackDraftVisit: Bool = false, validate: @MainActor () throws -> Void = {}) async throws {
+                 trackDraftVisit: Bool = false, origin: DraftLocation? = nil,
+                 validate: @MainActor () throws -> Void = {}) async throws {
         guard let engine, let account = accounts.first(where: { $0.id == d.accountId }), editor == nil else {
             throw MailFailure(code: "wrongAccount")
         }
@@ -3075,6 +3175,7 @@ extension Workspace {
               visit == sheetGeneration, scope == scopeGeneration, accounts.contains(account),
               canPresentEditor(selectionAtStart, savedDraft: trackDraftVisit),
               existing || d.threadId == nil || (selection?.accountId == d.accountId && selection?.threadId == d.threadId) else { return }
+        session.draftOrigin = origin
         if presentedSheet != nil {
             pendingEditor = PendingEditor(session: session, selectionAtStart: selectionAtStart)
             sheet = nil
@@ -3096,6 +3197,10 @@ extension Workspace {
         }
         let replacement = EditorSession(engine: engine, draft: copy, account: account, sender: account.email,
                                         existing: true, isForward: source.isForward, endpointKeys: access.endpointKeys, pairing: pairing)
+        if let origin = source.draftOrigin {
+            replacement.draftOrigin = DraftLocation(key: .init(accountId: account.id, draftId: copy.id),
+                account: origin.account, loaded: origin.loaded, scope: origin.scope)
+        }
         activateEditor(replacement)
         Task { try? await loadSideLists() }
     }
@@ -3125,13 +3230,33 @@ extension Workspace {
         activateEditor(session)
     }
 
-    func closeEditor(_ id: String) {
-        guard editor?.draft.id == id else { return }
+    func closeEditor(_ id: String, returnToList: Bool = false) {
+        guard let session = editor, session.draft.id == id else { return }
         editor = nil
+        if returnToList, let origin = session.draftOrigin, origin.scope == scopeGeneration,
+           origin.key.accountId == session.account.id, origin.key.draftId == id,
+           engine === session.engine, accounts.contains(session.account), sheet == nil, !removingAccount, !changingAddress {
+            draftLocation = origin
+            #if os(macOS)
+            restoreDraftList()
+            #endif
+            // DraftList refreshes its own pages, including the saved excerpt.
+            reload()
+            return
+        }
         Task {
             try? await loadSideLists()
             reload()
         }
+    }
+
+    // iOS has to dismiss the editor sheet before it can present the list.
+    func restoreDraftList() {
+        guard let location = draftLocation, location.scope == scopeGeneration,
+              editor == nil, pendingEditor == nil, sheet == nil, !removingAccount, !changingAddress,
+              let account = accounts.first(where: { $0.id == location.key.accountId }) else { return }
+        if location.account != nil { scopeReplyList(to: account) }
+        sheet = .drafts
     }
 
     func withdraw(_ item: DeliveryIssues.Unconfirmed) async throws {

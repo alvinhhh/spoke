@@ -575,6 +575,27 @@ final class InboxFlowTests: XCTestCase {
             XCTAssertEqual(mail.editor?.draft, session.draft)
             XCTAssertEqual(mail.editor?.sender, "alex@northwind.example")
             XCTAssertNil(mail.failure)
+            let resumed = try XCTUnwrap(mail.editor)
+            write("Thursday instead.", in: resumed)
+            resumed.finish(discard: false, in: mail)
+            try await until { mail.editor == nil }
+            XCTAssertNil(mail.sheet)
+            mail.restoreDraftList()
+            XCTAssertEqual(mail.sheet, .drafts)
+            XCTAssertEqual(mail.draftLocation?.key, row.key)
+            try await mail.loadSideLists()
+            let updated = try XCTUnwrap(mail.drafts.first { $0.key == row.key })
+            XCTAssertEqual(updated.preview, "Thursday instead.")
+            try await mail.present(updated)
+            mail.sheetDismissed()
+            let next = try XCTUnwrap(mail.editor)
+            next.finish(discard: false, in: mail)
+            try await until { mail.editor == nil }
+            mail.navigate(.inbox, account: "personal")
+            mail.restoreDraftList()
+            XCTAssertNil(mail.sheet)
+            XCTAssertNil(mail.draftLocation)
+            XCTAssertEqual(mail.accountId, "personal")
         }
     }
 

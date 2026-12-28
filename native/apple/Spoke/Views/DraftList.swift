@@ -2,16 +2,27 @@ import SwiftUI
 
 struct DraftSelection {
     typealias Key = MailDraftRow.Key
-    var key: Key?
+    private(set) var key: Key?
+    private var navigated = false
+
+    mutating func select(_ id: Key) {
+        navigated = true
+        key = id
+    }
 
     // Keep the same draft through a sync reorder. If it left, keep the same place in the list.
-    mutating func refresh(from old: [Key], to keys: [Key]) {
+    mutating func refresh(from old: [Key], to keys: [Key], resuming target: Key? = nil) {
+        // The first onChange receives the same array twice. A deeper page can arrive later.
+        if !navigated, let target, keys.contains(target), key == nil || !old.contains(target) {
+            key = target
+        }
         guard let last = keys.indices.last else { key = nil; return }
         guard let key else { self.key = keys.first; return }
         if !keys.contains(key) { self.key = keys[min(old.firstIndex(of: key) ?? 0, last)] }
     }
 
     mutating func step(_ amount: Int, in keys: [Key]) {
+        navigated = true
         guard let key, let index = keys.firstIndex(of: key) else { self.key = keys.first; return }
         self.key = keys[min(max(index + amount, 0), keys.count - 1)]
     }
@@ -52,9 +63,14 @@ struct DraftList: View {
             }
         }
         .background(MailColor.paper)
+        #if os(iOS)
+        .safeAreaInset(edge: .bottom) {
+            if model.draftDiscardNotice { MailNotice(inDrafts: true) }
+        }
+        #endif
         .onChange(of: scenePhase) { if scenePhase == .background { deletion = nil } }
         .onChange(of: model.drafts.map(\.key), initial: true) { old, keys in
-            selection.refresh(from: old, to: keys)
+            selection.refresh(from: old, to: keys, resuming: model.draftLocation?.key)
             if confirmDelete == nil { deletion = nil }
         }
         .task {
@@ -76,16 +92,21 @@ struct DraftList: View {
                     }
                 }
             }
-            #if os(macOS)
+            #if os(iOS)
+            .onChange(of: selection.key, initial: true) { _, key in
+                if let key, key == model.draftLocation?.key { scroll.scrollTo(key) }
+            }
+            #else
             .focusable()
             .focusEffectDisabled()
             .focused($navigating)
             .onAppear { navigating = true }
+            .onChange(of: model.showingCommands) { if !model.showingCommands { navigating = true } }
             .onChange(of: selection.key) { _, key in
                 if let key { scroll.scrollTo(key) }
             }
             .onKeyPress(phases: [.down, .repeat]) { event in
-                guard navigating, confirmDelete == nil, model.sheet == .drafts, !opening,
+                guard navigating, confirmDelete == nil, model.sheet == .drafts, !model.showingCommands, !opening,
                       event.modifiers.intersection([.command, .control, .option, .shift]).isEmpty,
                       let draft = model.drafts.first(where: { $0.key == selection.key }) else { return .ignored }
                 switch event.key {
@@ -114,8 +135,8 @@ struct DraftList: View {
         #endif
         return VStack(alignment: .leading, spacing: 4) {
             DraftLine(draft: draft, account: account, selected: selected,
-                      select: { selection.key = draft.key }, open: { open(draft) }, discard: {
-                          selection.key = draft.key
+                      select: { selection.select(draft.key) }, open: { open(draft) }, discard: {
+                          selection.select(draft.key)
                           deletion = (draft.key, draft.revision)
                       })
             if let issues = model.delivery[draft.accountId] {
@@ -131,10 +152,10 @@ struct DraftList: View {
         .padding(.leading, 18).padding(.trailing, 12)
         #if os(macOS)
         .modifier(SplitInboxRowSurface(selected: selected))
-        .overlay {
-            RoundedRectangle(cornerRadius: 9)
-                .strokeBorder(selected && navigating ? MailColor.focus : .clear, lineWidth: 1)
-                .allowsHitTesting(false)
+        .overlay(alignment: .leading) {
+            if selected && navigating {
+                Capsule().fill(MailColor.focus).frame(width: 3).padding(.vertical, 11).allowsHitTesting(false)
+            }
         }
         .padding(.horizontal, 8).padding(.vertical, 2)
         #else
@@ -146,7 +167,7 @@ struct DraftList: View {
 
     private func open(_ draft: MailDraftRow) {
         guard !opening else { return }
-        selection.key = draft.key
+        selection.select(draft.key)
         opening = true
         Task {
             defer { opening = false }
@@ -168,12 +189,12 @@ struct DraftList: View {
     }
 
     private func discard(_ draft: MailDraftRow) {
+        guard !opening else { return }
+        opening = true
         Task {
-            do {
-                try await model.engine?.perform(.init(op: "discard", accountId: draft.accountId,
-                                                     draftId: draft.id, expectedRevision: draft.revision))
-                try await model.loadSideLists()
-            } catch { model.show(error) }
+            defer { opening = false }
+            do { try await model.discardListedDraft(draft) }
+            catch { model.show(error) }
         }
     }
 }
@@ -243,7 +264,7 @@ private struct ThreadDraftList: View {
             .onChange(of: keys, initial: true) { old, keys in selection.refresh(from: old, to: keys) }
             #if os(macOS)
             .onChange(of: focusedDraft) { _, key in
-                if let key { selection.key = key }
+                if let key { selection.select(key) }
             }
             .focusable()
             .focusEffectDisabled()
@@ -276,7 +297,7 @@ private struct ThreadDraftList: View {
         let selected = draft.key == selection.key
         #endif
         return Button {
-            selection.key = draft.key
+            selection.select(draft.key)
             model.chooseThreadDraft(draft)
         } label: {
             SavedReplyChoice(draft: draft, sharedSubject: sharedSubject)
@@ -478,7 +499,7 @@ private struct DraftLine: View {
     @FocusState private var focusedAction: Action?
 
     private enum Action: Hashable {
-        case open, discard
+        case open, more
     }
     #endif
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -547,23 +568,29 @@ private struct DraftLine: View {
             .accessibilityAddTraits(selected ? .isSelected : [])
             #if os(macOS)
             .accessibilityAction(named: "Discard draft") { discard() }
+            .contextMenu { rowActions }
             #endif
+            #if os(macOS)
+            Menu { rowActions } label: {
+                Image(systemName: "ellipsis").foregroundStyle(MailColor.secondary).frame(width: 28, height: 28)
+            }
+            .menuStyle(.button).menuIndicator(.hidden).buttonStyle(QuietButton())
+            .help("Draft actions").accessibilityLabel("Draft actions").accessibilityValue(Text(verbatim: description))
+            .focusEffectDisabled()
+            .focused($focusedAction, equals: .more)
+            .overlay {
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(focusedAction == .more ? MailColor.focus : .clear, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+            .opacity(hovering || focusedAction != nil ? 1 : 0)
+            .allowsHitTesting(hovering || focusedAction != nil)
+            .accessibilityHidden(!hovering && focusedAction == nil)
+            #else
             Button(action: discard) {
                 Image(systemName: "trash").foregroundStyle(MailColor.secondary).frame(width: 28, height: 28).touchTarget()
             }
-            .buttonStyle(.plain).help("Discard draft").accessibilityLabel("Discard draft").accessibilityValue(Text(verbatim: description))
-            #if os(macOS)
-            .focusEffectDisabled()
-            .focused($focusedAction, equals: .discard)
-            .overlay {
-                RoundedRectangle(cornerRadius: 6)
-                    .strokeBorder(focusedAction == .discard ? MailColor.focus : .clear, lineWidth: 1)
-                    .allowsHitTesting(false)
-            }
-            .opacity(selected || hovering || focusedAction != nil ? 1 : 0)
-            .allowsHitTesting(selected || hovering || focusedAction != nil)
-            .disabled(!selected && !hovering && focusedAction == nil)
-            .accessibilityHidden(!selected && !hovering && focusedAction == nil)
+            .buttonStyle(.plain).accessibilityLabel("Discard draft").accessibilityValue(Text(verbatim: description))
             #endif
         }
         #if os(macOS)
@@ -574,6 +601,14 @@ private struct DraftLine: View {
         }
         #endif
     }
+
+    #if os(macOS)
+    @ViewBuilder private var rowActions: some View {
+        Button("Open draft", systemImage: "doc.text", action: open)
+        Divider()
+        Button("Discard draft…", systemImage: "trash", role: .destructive, action: discard)
+    }
+    #endif
 }
 
 private struct DraftProblem: View {

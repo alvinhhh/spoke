@@ -60,6 +60,56 @@ final class InboxShortcutTests: XCTestCase {
         }
     }
 
+    func testDraftMailboxOwnsNavigationAndNeverActsOnTheConversationBehindIt() throws {
+        let mail = inbox()
+        let original = mail.selection
+        let monitor = KeyMonitor.Events()
+        monitor.model = mail
+        mail.readerPresented = true
+        XCTAssertNil(monitor.handle(try key("g"), firstResponder: nil))
+        XCTAssertNil(monitor.handle(try key("d"), firstResponder: nil))
+        XCTAssertEqual(mail.sheet, .drafts)
+        XCTAssertNil(mail.presentedSheet)
+        for (text, code) in [("\r", UInt16(36)), ("j", 0), ("k", 0), ("\u{7f}", 51), ("e", 0), ("r", 0)] {
+            let event = try key(text, code: code)
+            XCTAssertTrue(monitor.handle(event, firstResponder: nil) === event)
+        }
+        XCTAssertTrue(mail.readerPresented)
+        XCTAssertEqual(mail.selection, original)
+        XCTAssertNil(mail.editor)
+        XCTAssertNil(monitor.handle(try key("k", flags: .command), firstResponder: nil))
+        XCTAssertTrue(mail.showingCommands)
+        XCTAssertNil(InboxShortcuts.Context(mail))
+        let choices = MailCommand.palette(in: mail)
+        XCTAssertTrue(choices.contains(.compose))
+        XCTAssertTrue(choices.contains(.sent))
+        XCTAssertFalse(choices.contains(.reply))
+        XCTAssertFalse(choices.contains(.archive))
+        XCTAssertFalse(choices.contains(.trash))
+        mail.showingCommands = false
+        XCTAssertEqual(mail.sheet, .drafts)
+        XCTAssertNil(monitor.handle(try key("\u{1b}", code: 53), firstResponder: nil))
+        XCTAssertNil(mail.sheet)
+        XCTAssertTrue(mail.readerPresented)
+        XCTAssertEqual(mail.selection, original)
+        XCTAssertTrue(MailCommand.palette(in: mail).contains(.reply))
+    }
+
+    func testDraftMailboxLetsGoToAndSearchLeaveTheList() throws {
+        let mail = inbox()
+        let monitor = KeyMonitor.Events()
+        monitor.model = mail
+        mail.sheet = .drafts
+        XCTAssertNil(monitor.handle(try key("g"), firstResponder: nil))
+        XCTAssertNil(monitor.handle(try key("t"), firstResponder: nil))
+        XCTAssertNil(mail.sheet)
+        XCTAssertEqual(mail.folder, .sent)
+        mail.sheet = .drafts
+        XCTAssertNil(monitor.handle(try key("/"), firstResponder: nil))
+        XCTAssertNil(mail.sheet)
+        XCTAssertTrue(mail.searchFocus)
+    }
+
     func testBindingsAliasesAndReplyAllEligibility() throws {
         let mail = inbox()
         var keys = InboxShortcuts()

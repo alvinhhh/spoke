@@ -10,6 +10,23 @@ import XCTest
 final class InboxWindowTests: XCTestCase {
     private let secret = Data(repeating: 39, count: 32).base64EncodedString()
 
+    func testDraftCursorResumesTheSameRowUnlessTheUserHasAlreadyMoved() {
+        let a = MailDraftRow.Key(accountId: "personal", draftId: "same")
+        let b = MailDraftRow.Key(accountId: "work", draftId: "same")
+        let c = MailDraftRow.Key(accountId: "work", draftId: "other")
+        var cursor = DraftSelection()
+        cursor.refresh(from: [a, b], to: [a, b], resuming: b)
+        XCTAssertEqual(cursor.key, b)
+        cursor = DraftSelection()
+        cursor.refresh(from: [a, c], to: [a, c], resuming: b)
+        var moved = cursor
+        moved.step(1, in: [a, c])
+        moved.refresh(from: [a, c], to: [a, c, b], resuming: b)
+        XCTAssertEqual(moved.key, c)
+        cursor.refresh(from: [a, c], to: [a, c, b], resuming: b)
+        XCTAssertEqual(cursor.key, b)
+    }
+
     func testDraftCursorFollowsTheAccountAndDraftThroughRefreshAndRemoval() {
         let a = MailDraftRow.Key(accountId: "personal", draftId: "same")
         let b = MailDraftRow.Key(accountId: "work", draftId: "same")
@@ -193,7 +210,7 @@ final class InboxWindowTests: XCTestCase {
             accountId: "personal", draftId: "same", internetId: "delayed@example.org",
             subject: "Personal", attemptedAt: 123, replied: false
         )], earlier: [])
-        let draft = MailDraftRow(
+        var draft = MailDraftRow(
             id: "same", accountId: "work", subject: "Quote", to: "maya@paper.example",
             revision: 1, updated: 123, hasAttachments: false, hasCc: nil, hasBcc: nil, preview: "For review"
         )
@@ -204,6 +221,14 @@ final class InboxWindowTests: XCTestCase {
         }
         XCTAssertNoThrow(try read(["work":work]))
         XCTAssertThrowsError(try read(["work":work], previews: false))
+        draft.preview = nil
+        draft.ccPreview = "team@example.test"
+        XCTAssertThrowsError(try read(["work":work], previews: false))
+        draft.ccPreview = nil
+        draft.bccPreview = "review@example.test"
+        XCTAssertThrowsError(try read(["work":work], previews: false))
+        draft.clearPreviews()
+        XCTAssertNoThrow(try read(["work":work], previews: false))
         XCTAssertThrowsError(try read(["work":foreign]))
         XCTAssertThrowsError(try read(["personal":foreign]))
         XCTAssertThrowsError(try read(["work":work, "personal":foreign]))
@@ -1517,6 +1542,41 @@ final class InboxWindowTests: XCTestCase {
         await engine.shutdown()
     }
 
+    func testClosingAReopenedDraftRestoresItsPageAndOnlyThatVisit() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        _ = try await seedDraftPages(engine)
+        mail.sheet = .drafts
+        try await mail.loadSideLists()
+        try await mail.nextDrafts()
+        let target = try XCTUnwrap(mail.drafts.last)
+        try await mail.present(target)
+        let draft = try XCTUnwrap(mail.editor)
+        try await mail.loadSideLists()
+        XCTAssertEqual(mail.drafts.count, 100)
+        draft.finish(discard: false, in: mail)
+        try await ready { mail.editor == nil && !mail.fetching }
+        XCTAssertEqual(mail.sheet, .drafts)
+        XCTAssertEqual(mail.draftLocation?.key, target.key)
+        try await mail.loadSideLists()
+        XCTAssertEqual(mail.drafts.count, 200)
+        let again = try XCTUnwrap(mail.drafts.first { $0.key == target.key })
+        try await mail.present(again)
+        let resumed = try XCTUnwrap(mail.editor)
+        mail.navigate(.sent, account: "personal")
+        XCTAssertFalse(mail.inDrafts)
+        XCTAssertEqual(mail.sidebarAccountId, "personal")
+        resumed.finish(discard: false, in: mail)
+        try await ready { mail.editor == nil && !mail.fetching }
+        XCTAssertNil(mail.sheet)
+        XCTAssertNil(mail.draftLocation)
+        XCTAssertEqual(mail.accountId, "personal")
+        XCTAssertEqual(mail.folder, .sent)
+        await engine.shutdown()
+    }
+
     func testDraftRefreshRejectsFailedForeignAndSupersededPages() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -1599,16 +1659,51 @@ final class InboxWindowTests: XCTestCase {
         try await ready { mail.drafts.contains { $0.preview == second.preview } }
         XCTAssertNil(mail.accountId)
         XCTAssertEqual(mail.selection, key)
+        XCTAssertNil(mail.presentedSheet)
+        XCTAssertEqual(mail.sidebarAccountId, "work")
+        mail.showingCommands = true
+        XCTAssertFalse(mail.canChooseAccount)
+        mail.showingCommands = false
+        XCTAssertEqual(mail.drafts.count, 2)
         try await mail.present(second)
         XCTAssertNil(mail.sheet)
+        XCTAssertNil(mail.pendingEditor)
+        XCTAssertTrue(mail.inDrafts)
+        XCTAssertEqual(mail.sidebarAccountId, "work")
         XCTAssertTrue(mail.drafts.allSatisfy { $0.preview == nil })
-        mail.sheetDismissed()
         XCTAssertEqual(mail.editor?.draft.body, second.preview)
         XCTAssertEqual(mail.editor?.draft.bcc, "review@print.example")
         XCTAssertEqual(mail.editor?.sender, "alex@northwind.example")
         XCTAssertEqual(mail.selection, key)
         XCTAssertNil(mail.replyListAccount)
         try await ready { mail.drafts.count == 3 }
+        let resumed = try XCTUnwrap(mail.editor)
+        let editor = DraftEditor(identity: DraftIdentity(resumed.draft),
+            draft: Binding(get: { resumed.draft }, set: { resumed.draft = $0 }), autosave: resumed.autosave)
+        XCTAssertNotNil(editor.apply { $0.body += " Approved." })
+        resumed.finish(discard: false, in: mail)
+        try await ready { mail.editor == nil }
+        XCTAssertEqual(mail.sheet, .drafts)
+        XCTAssertNil(mail.presentedSheet)
+        XCTAssertEqual(mail.sidebarAccountId, "work")
+        XCTAssertNil(mail.accountId)
+        XCTAssertEqual(mail.selection, key)
+        XCTAssertEqual(mail.draftLocation?.key, second.key)
+        XCTAssertTrue(mail.drafts.allSatisfy { $0.accountId == "work" })
+        try await mail.loadSideLists()
+        let saved = try XCTUnwrap(mail.drafts.first { $0.key == second.key })
+        XCTAssertEqual(saved.preview, "Could you hold the quote? Approved.")
+        mail.chooseAccount(nil)
+        XCTAssertNil(mail.sidebarAccountId)
+        XCTAssertNil(mail.draftLocation)
+        try await ready { mail.drafts.count == 3 && !mail.fetching }
+        XCTAssertEqual(mail.sheet, .drafts)
+        mail.chooseAccount("personal")
+        XCTAssertTrue(mail.drafts.isEmpty)
+        try await ready { mail.drafts.count == 1 && !mail.fetching }
+        XCTAssertEqual(mail.drafts.first?.accountId, "personal")
+        mail.sheet = nil
+        XCTAssertTrue(mail.drafts.allSatisfy { $0.preview == nil })
         await engine.shutdown()
     }
 
@@ -4018,7 +4113,7 @@ final class InboxWindowTests: XCTestCase {
         try await mail.loadSideLists()
         let row = try XCTUnwrap(mail.drafts.first { $0.id == first.id })
         try await mail.present(row)
-        mail.sheetDismissed()
+        XCTAssertNil(mail.pendingEditor)
         let restored = try XCTUnwrap(mail.editor)
         XCTAssertEqual(restored.draft, first.draft)
         XCTAssertEqual(mail.selection, other)
@@ -4817,8 +4912,8 @@ final class InboxWindowTests: XCTestCase {
         try await mail.loadSideLists()
         for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
             window.appearance = NSAppearance(named: appearance)
-            try await capture(MailSheet(screen: .drafts).environment(mail).tint(ComposerStyle.accent)
-                .background(ComposerStyle.surface), window, "drafts-\(name)", 510, 500)
+            try await capture(RootView().environment(mail).defaultAppStorage(settings)
+                .tint(ComposerStyle.accent), window, "drafts-\(name)", 1120, 650)
         }
         mail.sheet = nil
         await mail.engine?.shutdown()

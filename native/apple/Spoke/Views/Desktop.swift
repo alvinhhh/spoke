@@ -42,7 +42,7 @@ struct AccountChoices: View {
 
     private func choice(_ name: String, id: String?, digit: Int) -> some View {
         let key = shortcuts && digit < 10 ? KeyboardShortcut(KeyEquivalent(Character(String(digit)))) : nil
-        return Toggle(isOn: Binding(get: { model.accountId == id },
+        return Toggle(isOn: Binding(get: { model.sidebarAccountId == id },
                                     set: { if $0 { model.chooseAccount(id) } })) {
             Text(verbatim: name)
         }
@@ -291,6 +291,7 @@ struct DesktopMail: View {
     @State private var activity = OpenActivitySession()
 
     var body: some View {
+        let drafts = model.sheet == .drafts
         let reading = !split && model.drawsReader && model.selectedRow != nil
         let replying = model.editor?.replyThread != nil
         GeometryReader { layout in
@@ -339,13 +340,18 @@ struct DesktopMail: View {
                         }
                         mailContent(reading, columns: columns, contact: contact, showReader: showReader)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        if !reading && !showReader {
+                        if !drafts && !reading && !showReader {
                             MailNotice(belowList: true)
                         }
                     }
                     .frame(width: columns.center)
-                    .disabled(replying)
-                    .accessibilityHidden(replying)
+                    .disabled(replying || drafts)
+                    .accessibilityHidden(replying || drafts)
+                    .opacity(drafts ? 0 : 1)
+                    .frame(width: drafts ? columns.center + columns.right : columns.center, alignment: .leading)
+                    .overlay {
+                        if drafts { draftMailbox(columns) }
+                    }
                     .overlay(alignment: .trailing) {
                         if let session = model.editor, let thread = session.replyThread {
                             // Keep one editor alive as a divider moves or the window
@@ -361,13 +367,13 @@ struct DesktopMail: View {
                         }
                     }
                     .overlay(alignment: .bottom) {
-                        if reading || showReader {
+                        if !drafts && (reading || showReader) {
                             // In split view keep the notice on the reader side of the divider.
                             let besideList = showReader && columns.center >= DesktopColumns.sideBySide && readerWidth >= 440
                             MailNotice().padding(.leading, besideList ? max(0, columns.center - readerWidth) : 0)
                         }
                     }
-                    if contact.wrappedValue {
+                    if contact.wrappedValue && !drafts {
                         ContactSidebar(activity: activity) { contact.wrappedValue = false }
                             .frame(width: columns.right)
                             .disabled(replying || hideContact)
@@ -376,7 +382,7 @@ struct DesktopMail: View {
                             .accessibilityHidden(hideContact)
                     }
                 }
-                if showShortcuts && !replying && model.marked.isEmpty && !model.selecting {
+                if showShortcuts && !replying && !drafts && model.marked.isEmpty && !model.selecting {
                     shortcuts(reading)
                 }
             }
@@ -394,6 +400,7 @@ struct DesktopMail: View {
                 model.searchFocus = false
             }
         }
+        .onChange(of: drafts) { if drafts { leaveSearch() } }
         .onChange(of: model.accountId) { leaveSearch() }
         .onChange(of: model.folder) { leaveSearch() }
         .onChange(of: model.selection) { if model.selection == nil { model.readerPresented = false } }
@@ -413,8 +420,36 @@ struct DesktopMail: View {
     }
 
     @ViewBuilder private var sidebarControls: some View {
-        icon("Commands and keyboard shortcuts  ? / ⌘K", "command") { model.sheet = .commands }
+        icon("Commands and keyboard shortcuts  ? / ⌘K", "command") { model.showingCommands = true }
         mailboxToggle
+    }
+
+    private func draftMailbox(_ columns: DesktopColumns) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 9) {
+                if !mailboxes || columns.rail { sidebarControls }
+                icon("Back  Esc", "chevron.left") { model.sheet = nil }
+                    .keyboardShortcut(.escape, modifiers: [])
+                    .accessibilityIdentifier("drafts.back")
+                Text("Drafts").font(.system(size: 16, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                if !mailboxes || columns.rail {
+                    Menu { AccountChoices(model: model) } label: {
+                        Text(verbatim: model.accounts.first { $0.id == model.sidebarAccountId }?.shortName ?? "All accounts")
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                    .menuStyle(.borderlessButton).fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 170, alignment: .trailing)
+                }
+            }
+            .padding(.leading, columns.navigationInset).padding(.trailing, 16)
+            .frame(height: DesktopColumns.bar)
+            DraftList()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            MailNotice(belowList: true)
+        }
+        .background(MailColor.paper)
     }
 
     @ViewBuilder private func mailContent(_ reading: Bool, columns: DesktopColumns, contact: Binding<Bool>, showReader: Bool) -> some View {
@@ -795,7 +830,7 @@ struct DesktopInbox: NSViewRepresentable {
     }
 }
 
-private struct KeyCap: View {
+struct KeyCap: View {
     let key: String
     init(_ key: String) { self.key = key }
 

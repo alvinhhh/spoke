@@ -1774,11 +1774,6 @@ private struct ComposerContent: View {
                 }
                 iconMenu("More actions", "ellipsis") { moreItems }
                     .modifier(QuietTool())
-                if inline != nil {
-                    Divider().frame(height: 15)
-                    iconButton("Discard draft", "trash") { asksToDiscard = true }.disabled(!canEdit)
-                        .modifier(QuietTool())
-                }
             }
         }
     }
@@ -1878,6 +1873,13 @@ private struct ComposerContent: View {
         }
         Button("Insert snippet", systemImage: "text.badge.plus") { sheet = .snippets }
         Menu("Signature", systemImage: "signature") { signatureItems }
+        #if os(macOS)
+        if inline != nil {
+            Divider()
+            Button("Discard draft…", systemImage: "trash", role: .destructive) { asksToDiscard = true }
+                .disabled(!canEdit)
+        }
+        #endif
     }
 
     private func menuLabel(_ title: String, _ symbol: String) -> some View {

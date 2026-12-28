@@ -116,6 +116,17 @@ struct DiscardedDraft {
                     restoreDelivery: delivery, undoDiscard: true)
     }
 
+    // A lost acknowledgement is safe to retry only for this exact revision.
+    @MainActor static func remove(_ request: MailRequest, while current: () -> Bool,
+                                  using erase: @MainActor (MailRequest) async throws -> Void) async throws {
+        for attempt in 0...1 {
+            guard current() else { throw MailFailure(code: "wrongAccount") }
+            do { try await erase(request); return }
+            catch let failure as MailFailure where failure.code == "conflict" { throw failure }
+            catch { if attempt == 1 { throw error } }
+        }
+    }
+
     func accepts(_ copy: ComposeDraft) -> Bool {
         !copy.id.isEmpty && copy.id != draft.id && (copy.threadId == nil || copy.threadId == draft.threadId)
             && copy.matchesWrite(draft.recoveredContent(for: copy, revision: 1))
@@ -125,6 +136,7 @@ struct DiscardedDraft {
 @MainActor @Observable
 final class EditorSession: Identifiable {
     nonisolated let id: String
+    var draftOrigin: Workspace.DraftLocation?
     let engine: MailEngine
     let account: MailAccount
     let sender: String
@@ -600,20 +612,13 @@ final class EditorSession: Identifiable {
                                                       expectedRevision: lastSaved?.revision ?? -1), delivery)
                     }
                     guard let pendingDiscard else { return }
-                    // Only the same guarded delete can distinguish a lost reply from a newer draft.
-                    for attempt in 0...1 {
-                        guard workspace.editor === self, workspace.canDiscard(self, generation: generation) else {
-                            throw MailFailure(code: "wrongAccount")
-                        }
-                        do {
-                            try await remove(pendingDiscard.request)
-                            break
-                        } catch let error as MailFailure where error.code == "conflict" {
-                            self.pendingDiscard = nil
-                            throw error
-                        } catch {
-                            if attempt == 1 { throw error }
-                        }
+                    do {
+                        try await DiscardedDraft.remove(pendingDiscard.request, while: {
+                            workspace.editor === self && workspace.canDiscard(self, generation: generation)
+                        }, using: remove)
+                    } catch let error as MailFailure where error.code == "conflict" {
+                        self.pendingDiscard = nil
+                        throw error
                     }
                     self.pendingDiscard = nil
                     let saved = DiscardedDraft(account: account, sender: sender, draft: snapshot,
@@ -648,7 +653,7 @@ final class EditorSession: Identifiable {
         input.imports.cancel()
         endpointWriter?.close()
         pairedWriter?.close()
-        if workspace.editor === self { workspace.closeEditor(id) }
+        if workspace.editor === self { workspace.closeEditor(id, returnToList: !inOutbox) }
     }
 
     func copyFromPrimary(in workspace: Workspace) {

@@ -342,7 +342,9 @@ struct MailboxOverview: Decodable, Sendable {
         guard allowed.isSubset(of: accounts),
               Set(delivery.keys) == allowed,
               delivery.allSatisfy({ id, issues in issues.uncertain.allSatisfy { $0.accountId == id } }),
-              drafts.rows.allSatisfy({ allowed.contains($0.accountId) && (previews || $0.preview == nil) }),
+              drafts.rows.allSatisfy({
+                  allowed.contains($0.accountId) && (previews || ($0.preview == nil && $0.ccPreview == nil && $0.bccPreview == nil))
+              }),
               outbox.allSatisfy({ allowed.contains($0.accountId) }),
               scope != nil || searches.isEmpty else { throw MailFailure(code: "wrongAccount") }
     }

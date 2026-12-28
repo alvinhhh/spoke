@@ -64,11 +64,11 @@ struct SpokeApp: App {
             .windowStyle(.hiddenTitleBar)
             .commands {
                 CommandGroup(replacing: .newItem) {
-                    Button("New message") { model.compose() }.keyboardShortcut("n").disabled(!model.connected || model.editor != nil || model.sheet != nil)
-                    Button("Search mail") { MailCommand.search.run(in: model) }.keyboardShortcut("f").disabled(!model.connected || model.editor != nil || model.sheet != nil)
-                    Button("Commands") { model.sheet = model.sheet == .commands ? nil : .commands }
+                    Button("New message") { MailCommand.compose.run(in: model) }.keyboardShortcut("n").disabled(!model.connected || model.editor != nil || !model.browsingMailboxes)
+                    Button("Search mail") { MailCommand.search.run(in: model) }.keyboardShortcut("f").disabled(!model.connected || model.editor != nil || !model.browsingMailboxes)
+                    Button("Commands") { model.showingCommands.toggle() }
                         .keyboardShortcut("k")
-                        .disabled(!model.connected || model.editor != nil || (model.sheet != nil && model.sheet != .commands))
+                        .disabled(!model.connected || model.editor != nil || (!model.browsingMailboxes && !model.showingCommands))
                     Button("Refresh mail") { model.refresh(); model.reload() }.keyboardShortcut("r").disabled(!model.connected || model.editor != nil || model.sheet != nil)
                 }
                 CommandMenu("Mailbox") {
@@ -77,7 +77,7 @@ struct SpokeApp: App {
                 CommandGroup(after: .toolbar) {
                     Toggle("Mailbox sidebar", isOn: $mailboxes)
                         .keyboardShortcut("b")
-                        .disabled(!model.connected || model.editor != nil || model.sheet != nil)
+                        .disabled(!model.connected || model.editor != nil || !model.browsingMailboxes)
                     Toggle("Contact sidebar", isOn: contact ?? .constant(false))
                         .keyboardShortcut(".")
                         .disabled(contact == nil || !model.connected || (model.editor != nil && model.editor?.replyThread == nil) || model.sheet != nil)
@@ -86,7 +86,7 @@ struct SpokeApp: App {
                         .disabled(!model.connected || model.editor != nil || model.sheet != nil)
                 }
                 CommandGroup(replacing: .appSettings) {
-                    Button("Accounts and settings…") { model.sheet = .options }.keyboardShortcut(",").disabled(!model.connected || model.editor != nil || model.sheet != nil)
+                    Button("Accounts and settings…") { MailCommand.settings.run(in: model) }.keyboardShortcut(",").disabled(!model.connected || model.editor != nil || !model.browsingMailboxes)
                 }
             }
         #elseif SPOKE_CALLBACK_PROBE

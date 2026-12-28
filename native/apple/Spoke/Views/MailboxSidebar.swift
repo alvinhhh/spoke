@@ -16,7 +16,7 @@ struct MailboxSidebar: View {
     @State private var moreExpanded = false
 
     private var ready: Bool {
-        model.connected && model.editor == nil && model.sheet == nil && model.failure == nil
+        model.connected && model.editor == nil && model.browsingMailboxes && model.failure == nil
     }
 
     var body: some View {
@@ -96,7 +96,8 @@ struct MailboxSidebar: View {
             }
             Rectangle().fill(MailColor.line).frame(height: 1).padding(.horizontal, 9)
             VStack(spacing: 0) {
-                row(MailCommand.drafts.spec.0, icon: MailCommand.drafts.spec.1, count: draftCount) {
+                row(MailCommand.drafts.spec.0, icon: MailCommand.drafts.spec.1,
+                    selected: model.inDrafts, count: draftCount) {
                     MailCommand.drafts.run(in: model)
                 }
                 .accessibilityIdentifier("sidebar.drafts")
@@ -121,8 +122,9 @@ struct MailboxSidebar: View {
 
     private var accounts: some View {
         let names = MailAccount.inboxLabels(model.accounts)
-        let current = model.selectedAccount?.inboxAccessibilityName ?? "All accounts"
-        let label = model.selectedAccount.map { names[$0.id] ?? $0.shortName } ?? "All accounts"
+        let account = model.accounts.first { $0.id == model.sidebarAccountId }
+        let current = account?.inboxAccessibilityName ?? "All accounts"
+        let label = account.map { names[$0.id] ?? $0.shortName } ?? "All accounts"
         let lastShortcut = min(9, model.accounts.count)
         return Menu {
             accountChoice("All accounts", id: nil, digit: 0)
@@ -134,12 +136,12 @@ struct MailboxSidebar: View {
             Button("Manage accounts…") { MailCommand.accounts.run(in: model) }
         } label: {
             line(label, active: true) {
-                if let account = model.selectedAccount, let mark = MailAccount.inboxMarks(model.accounts)[account.id] {
+                if let account, let mark = MailAccount.inboxMarks(model.accounts)[account.id] {
                     Text(verbatim: mark).font(.system(size: 11, weight: .semibold).monospacedDigit())
                         .foregroundStyle(account.color).frame(width: 22, height: 22)
                         .background(account.color.opacity(0.13), in: Circle())
                 } else {
-                    if model.selectedAccount == nil {
+                    if account == nil {
                         Emblem().frame(width: 22, height: 22).accessibilityHidden(true)
                     } else {
                         symbol("person.crop.circle")
@@ -161,7 +163,7 @@ struct MailboxSidebar: View {
 
     // The menu bar owns the keyboard shortcuts. Keep full addresses here even when labels are compact.
     private func accountChoice(_ name: String, id: String?, digit: Int) -> some View {
-        Toggle(isOn: Binding(get: { model.accountId == id }, set: { chosen in
+        Toggle(isOn: Binding(get: { model.sidebarAccountId == id }, set: { chosen in
             guard chosen else { return }
             endSearchEditing()
             model.chooseAccount(id)
@@ -176,7 +178,7 @@ struct MailboxSidebar: View {
     @ViewBuilder private func mailbox(_ view: MailView) -> some View {
         let count = counts?.label(in: view)
         if view == .inbox, !rail, let count {
-            let filtered = model.folder == .unreadInbox && model.query.isEmpty
+            let filtered = !model.inDrafts && model.folder == .unreadInbox && model.query.isEmpty
             ZStack(alignment: .trailing) {
                 row(view.title, icon: view.icon, selected: isCurrent(view) || filtered) { open(view) }
                     .accessibilityIdentifier("sidebar.inbox")
@@ -214,7 +216,7 @@ struct MailboxSidebar: View {
     }
 
     private func isCurrent(_ view: MailView) -> Bool {
-        guard model.query.isEmpty else { return false }
+        guard !model.inDrafts, model.query.isEmpty else { return false }
         if view == .inbox {
             // The filters above the list belong to Inbox.
             return [.inbox, .unreadInbox, .important, .needsReply, .waiting, .newsletters].contains(model.folder)
@@ -224,6 +226,7 @@ struct MailboxSidebar: View {
 
     private func open(_ view: MailView) {
         endSearchEditing()
+        if model.sheet == .drafts { model.sheet = nil }
         // Returning from a conversation keeps the list, its selection and its scroll position.
         if model.folder == view && model.query.isEmpty && !model.dueOnly {
             model.readerPresented = false
@@ -257,11 +260,12 @@ struct MailboxSidebar: View {
     }
 
     private func isSavedSearch(_ filter: String) -> Bool {
-        !filter.isEmpty && model.folder == .all && model.query == filter
+        !model.inDrafts && !filter.isEmpty && model.folder == .all && model.query == filter
     }
 
     private func openSavedSearch(_ filter: String) {
         endSearchEditing()
+        if model.sheet == .drafts { model.sheet = nil }
         model.navigate(.all, account: model.accountId, search: filter)
     }
 

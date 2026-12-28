@@ -4,6 +4,7 @@ struct MailNotice: View {
     #if os(macOS)
     var belowList = false
     #else
+    var inDrafts = false
     @ScaledMetric(relativeTo: .callout) private var noticeClearance = MobileInboxMetrics.composeClearance
     #endif
     @Environment(Workspace.self) private var model
@@ -33,7 +34,7 @@ struct MailNotice: View {
             .shadow(color: .black.opacity(0.17), radius: 12, y: 4)
             .padding(.horizontal)
             #if os(iOS)
-            .padding(.bottom, max(MobileInboxMetrics.composeClearance, noticeClearance))
+            .padding(.bottom, inDrafts ? 8 : max(MobileInboxMetrics.composeClearance, noticeClearance))
             #else
             .padding(.top, belowList ? 6 : 0)
             .padding(.bottom, belowList ? 10 : 16)
@@ -84,7 +85,13 @@ struct MailNotice: View {
 
     @ViewBuilder private func actions(_ notice: Notice) -> some View {
         if notice.restored != nil {
-            Button { model.showRestored(notice) } label: {
+            Button {
+                guard model.notice?.id == notice.id else { return }
+                #if os(macOS)
+                if model.sheet == .drafts { model.sheet = nil }
+                #endif
+                model.showRestored(notice)
+            } label: {
                 Text("Show").fontWeight(.semibold).fixedSize().touchTarget()
             }
             .buttonStyle(.plain)
@@ -94,7 +101,12 @@ struct MailNotice: View {
         }
         if notice.scheduled {
             Button {
-                guard model.sheet == nil, model.notice?.id == notice.id else { return }
+                guard model.notice?.id == notice.id else { return }
+                #if os(macOS)
+                guard model.browsingMailboxes else { return }
+                #else
+                guard model.sheet == nil else { return }
+                #endif
                 model.sheet = .outbox
             } label: {
                 Text("Outbox").underline().fixedSize().touchTarget()
@@ -110,13 +122,12 @@ struct MailNotice: View {
         if let receipt = notice.receipt {
             let action = notice.scheduled ? "Cancel and edit" : (notice.sendDeadline == nil ? "Undo" : "Undo send")
             Button {
-                guard model.notice?.id == notice.id else { return }
-                model.undoLast(receipt)
+                model.undoNotice(notice)
             } label: {
                 HStack(spacing: 6) {
                     Text(action).fontWeight(.semibold)
                     #if os(macOS)
-                    if model.undoShortcutTargets(receipt) && InboxShortcuts.Context(model) != nil {
+                    if model.undoShortcutTargets(receipt) && InboxShortcuts.Context(model) != nil && MailCommand.undo.available(in: model) {
                         Text("Z").font(.system(size: 10, weight: .medium))
                             .frame(width: 17, height: 17)
                             .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(MailColor.paper.opacity(0.35)))
@@ -152,7 +163,7 @@ struct RootView: View {
         }, set: { value in
             if value == nil && model.sheet == .firstServer { return }
             #if os(macOS)
-            if value == nil && model.sheet == .commands { return }
+            if value == nil && (model.sheet == .commands || model.sheet == .drafts) { return }
             #endif
             model.sheet = value
         })
@@ -194,13 +205,13 @@ struct RootView: View {
             #endif
         }
         #if os(macOS)
-        .allowsHitTesting(model.sheet != .commands)
-        .accessibilityHidden(model.sheet == .commands)
+        .allowsHitTesting(!model.showingCommands)
+        .accessibilityHidden(model.showingCommands)
         .overlay(alignment: .top) {
-            if model.sheet == .commands {
+            if model.showingCommands {
                 ZStack(alignment: .top) {
                     Color.black.opacity(0.08).ignoresSafeArea()
-                        .onTapGesture { model.sheet = nil }
+                        .onTapGesture { model.showingCommands = false }
                         .accessibilityHidden(true)
                     Palette().padding(.top, 82)
                         .accessibilityAddTraits(.isModal)
@@ -214,7 +225,11 @@ struct RootView: View {
                 .tint(ComposerStyle.accent)
                 .modifier(MailAlert(inSheet: true))
         }
-        .sheet(item: editorSheet) { session in
+        .sheet(item: editorSheet, onDismiss: {
+            #if os(iOS)
+            model.restoreDraftList()
+            #endif
+        }) { session in
             ComposeHost(session: session).environment(model)
                 #if os(macOS)
                 .background { ComposerQuitPolicy().allowsHitTesting(false) }

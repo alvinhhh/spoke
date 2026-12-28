@@ -92,17 +92,21 @@ struct ConversationReply: View {
             .frame(width: area.size.width, height: area.size.height, alignment: .top)
             .overlay(alignment: .topLeading) {
                 if showsBack {
+                    let saving = session.draft.revision > 0
+                    let back = session.draftOrigin != nil ? "Back to Drafts" : (saving ? "Save & close" : "Back to message")
+                    let hint = session.draftOrigin != nil ? "Save and return to Drafts" : (saving ? "Save and close reply" : back)
                     Button { session.finish(discard: false, in: model) } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
-                            Text("Close reply").font(.system(size: 13, weight: .medium))
+                            Text(back).font(.system(size: 13, weight: .medium))
+                            KeyCap("Esc").opacity(0.72)
                         }
                         .foregroundStyle(MailColor.read)
                         .padding(.horizontal, 8).frame(height: 28).contentShape(Rectangle())
                     }
                     .buttonStyle(QuietButton())
-                    .accessibilityLabel("Close reply and keep draft")
-                    .help("Close reply and keep draft  Esc")
+                    .accessibilityLabel(hint)
+                    .help(hint + "  Esc")
                     .accessibilityIdentifier("reply.back")
                     .frame(height: top)
                     .padding(.leading, besideList ? 14 : navigationInset)

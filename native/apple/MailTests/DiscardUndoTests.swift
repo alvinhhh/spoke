@@ -349,6 +349,86 @@ final class DiscardUndoTests: XCTestCase {
         XCTAssertNil(mail.notice)
     }
 
+    func testDiscardInDraftsAndUndoRestoreOnlyTheSelectedReply() async throws {
+        let (mail, engine) = try await sample()
+        let editor = try await compose(mail, reply: true)
+        editor.draft.cc = "copy@example.test"
+        editor.draft.bcc = "private@example.test"
+        editor.draft.attachments = [.init(name: "note.txt", mime: "text/plain", data: "SGVsbG8=")]
+        editor.draft.revision += 1
+        try await editor.flush()
+        let expected = editor.draft
+        mail.editor = nil
+        mail.sheet = .drafts
+        try await mail.loadSideLists()
+        let row = try XCTUnwrap(mail.drafts.first { $0.key.accountId == "work" && $0.id == expected.id })
+        try await mail.discardListedDraft(row)
+        XCTAssertFalse(mail.drafts.contains { $0.key == row.key })
+        let saved = try XCTUnwrap(mail.notice)
+        XCTAssertTrue(mail.draftDiscardNotice)
+        XCTAssertNotNil(saved.receipt)
+        XCTAssertEqual(mail.draftUndoReceipt, saved.receipt)
+        XCTAssertTrue(MailCommand.undo.available(in: mail))
+        MailCommand.undo.run(in: mail)
+        mail.undoNotice(saved)
+        await mail.waitForEdits()
+        XCTAssertEqual(mail.sheet, .drafts)
+        XCTAssertNil(mail.editor)
+        XCTAssertNil(mail.draftUndoReceipt)
+        XCTAssertFalse(MailCommand.undo.available(in: mail))
+        let work = mail.drafts.filter { $0.accountId == "work" && $0.id != expected.id }
+        let copy = try XCTUnwrap(work.first)
+        XCTAssertEqual(work.count, 1)
+        let draft: ComposeDraft = try await engine.call(.init(op: "openDraft", accountId: "work", draftId: copy.id))
+        XCTAssertEqual(draft.threadId, expected.threadId)
+        XCTAssertEqual(draft.to, expected.to)
+        XCTAssertEqual(draft.cc, expected.cc)
+        XCTAssertEqual(draft.bcc, expected.bcc)
+        XCTAssertEqual(draft.body, expected.body)
+        XCTAssertEqual(draft.attachments, expected.attachments)
+    }
+
+    func testDraftListRefusesANewerSaveOrAnAccountChange() async throws {
+        let (mail, engine) = try await sample()
+        let editor = try await compose(mail)
+        mail.editor = nil
+        mail.sheet = .drafts
+        try await mail.loadSideLists()
+        let row = try XCTUnwrap(mail.drafts.first { $0.id == editor.id })
+        var changed = editor.draft
+        changed.revision += 1
+        changed.body = "A later change"
+        try await engine.perform(.init(op: "save", draft: changed))
+        do {
+            try await mail.discardListedDraft(row)
+            XCTFail("A newer revision must survive")
+        } catch let failure as MailFailure { XCTAssertEqual(failure.code, "conflict") }
+        let updated = try XCTUnwrap(mail.drafts.first { $0.id == editor.id })
+        XCTAssertEqual(updated.revision, changed.revision)
+        mail.accountId = "personal"
+        try await mail.discardListedDraft(updated)
+        XCTAssertTrue(mail.undo.isEmpty)
+        let stored: ComposeDraft = try await engine.call(.init(op: "openDraft", accountId: "work", draftId: editor.id))
+        XCTAssertEqual(stored.body, changed.body)
+    }
+
+    func testDraftsShortcutCannotUndoAnInvisibleEdit() async throws {
+        let (mail, _) = try await sample()
+        let editor = try await compose(mail)
+        editor.finish(discard: true, in: mail)
+        try await finished(editor)
+        let discarded = try XCTUnwrap(mail.notice)
+        mail.sheet = .drafts
+        mail.dismissNotice(discarded)
+        XCTAssertTrue(mail.canUndo)
+        XCTAssertFalse(MailCommand.undo.available(in: mail))
+        MailCommand.undo.run(in: mail)
+        await mail.waitForEdits()
+        XCTAssertEqual(mail.sheet, .drafts)
+        XCTAssertEqual(mail.undo, [try XCTUnwrap(discarded.receipt)])
+        XCTAssertTrue(mail.drafts.isEmpty)
+    }
+
     func testDifferentMailboxFilterRefusesDiscardBeforeDelete() async throws {
         let (mail, engine) = try await sample()
         let editor = try await compose(mail)

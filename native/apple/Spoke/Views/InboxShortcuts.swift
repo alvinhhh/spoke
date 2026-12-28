@@ -16,11 +16,11 @@ struct InboxShortcuts {
         let dueOnly: Bool
         let selection: UInt64
         let marked: Set<MailKey>
-        let selecting, split, reading: Bool
+        let selecting, split, reading, drafts: Bool
 
         @MainActor init?(_ model: Workspace) {
             guard model.connected, model.failure == nil, model.editor == nil, model.pendingEditor == nil,
-                  model.sheet == nil, model.afterSheet == nil, model.replyReview == nil, model.threadDraftIssue == nil,
+                  model.browsingMailboxes, model.afterSheet == nil, model.replyReview == nil, model.threadDraftIssue == nil,
                   !model.searchFocus, !model.editingSearch else { return nil }
             workspace = ObjectIdentifier(model)
             account = model.accountId
@@ -32,6 +32,7 @@ struct InboxShortcuts {
             selecting = model.selecting
             split = model.showsSplitReader
             reading = model.readerPresented
+            drafts = model.sheet == .drafts
         }
     }
 
@@ -57,7 +58,7 @@ struct InboxShortcuts {
             reset()
             // The menu also registers these equivalents. A held ⌘K must not
             // close the palette it just opened, or open it over a search.
-            if menuKey && model.editor == nil && (model.sheet == nil || (model.sheet == .commands && event.isARepeat)) {
+            if menuKey && model.editor == nil && (model.sheet == nil || (model.showingCommands && event.isARepeat)) {
                 return .consume
             }
             return .pass
@@ -110,6 +111,8 @@ struct InboxShortcuts {
                 command = match
             }
         }
+        // Return, arrows, J/K and Delete belong to the focused draft list.
+        if context.drafts && !command.available(in: model) { return .pass }
         if event.isARepeat && command != .next && command != .previous { return .consume }
         return .command(command)
     }

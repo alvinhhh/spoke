@@ -130,6 +130,18 @@ enum MailCommand: String, CaseIterable, Identifiable {
     }
 
     @MainActor func available(in model: Workspace) -> Bool {
+        #if os(macOS)
+        if model.sheet == .drafts {
+            switch self {
+            case .undo: return model.draftUndoReceipt != nil
+            case .compose, .search, .inbox, .unreadInbox, .sent, .all, .starred, .reminders, .snoozed,
+                 .done, .outbox, .drafts, .mailboxSidebar, .settings, .accounts, .shortcuts, .help:
+                return true
+            default:
+                return false
+            }
+        }
+        #endif
         switch self {
         case .replyFrom, .replyAllFrom, .forwardFrom:
             let base: MailCommand = self == .replyAllFrom ? .replyAll : .reply
@@ -169,7 +181,7 @@ enum MailCommand: String, CaseIterable, Identifiable {
     @MainActor static func palette(in model: Workspace) -> [MailCommand] {
         var commands = allCases.filter { $0 != .help && $0.available(in: model) }
         #if os(macOS)
-        if model.activeKeys.count == 1 {
+        if model.sheet != .drafts && model.activeKeys.count == 1 {
             commands.removeAll { $0 == .compose }
             // Keep Reply first even in Done, where archive isn't available.
             let index = commands.firstIndex { $0 == .archive || $0 == .star } ?? commands.endIndex
@@ -181,6 +193,17 @@ enum MailCommand: String, CaseIterable, Identifiable {
 
     @MainActor func run(in model: Workspace, visibility: Binding<Bool>? = nil) {
         guard available(in: model) else { return }
+        #if os(macOS)
+        if model.sheet == .drafts {
+            if self == .help { model.showingCommands = true; return }
+            if self == .undo {
+                if let notice = model.notice { model.undoNotice(notice) }
+                return
+            }
+            if self == .drafts { return }
+            if self != .mailboxSidebar { model.sheet = nil }
+        }
+        #endif
         switch self {
         case .compose: model.compose()
         case .reply: model.compose(.reply)
@@ -412,6 +435,7 @@ struct Palette: View {
     }
 
     private var selectionLabel: String? {
+        if model.sheet == .drafts { return nil }
         let keys = model.activeKeys
         if keys.count > 1 { return "\(keys.count) conversations" }
         guard let key = keys.first, let row = model.rows.first(where: { $0.id == key }) else { return nil }
@@ -427,7 +451,7 @@ struct Palette: View {
                 Image(systemName: "command").frame(width: 20).foregroundStyle(MailColor.secondary)
                     .accessibilityHidden(true)
                 #if os(macOS)
-                DesktopSearchInput(search: query, advance: advance, submit: submit, close: { model.sheet = nil },
+                DesktopSearchInput(search: query, advance: advance, submit: submit, close: close,
                                    purpose: .commands)
                     .frame(minHeight: 24)
                 #else
@@ -444,13 +468,13 @@ struct Palette: View {
                     .autocorrectionDisabled().textInputAutocapitalization(.never)
                 #endif
                 #if os(macOS)
-                Button { model.sheet = nil } label: {
+                Button(action: close) {
                     CommandKey("esc").padding(3)
                 }
                     .buttonStyle(QuietButton()).keyboardShortcut(.cancelAction)
                     .accessibilityLabel("Close commands")
                 #else
-                Button("Close") { model.sheet = nil }.frame(minHeight: 44)
+                Button("Close", action: close).frame(minHeight: 44)
                 #endif
             }
             .padding(.horizontal, 16)
@@ -488,7 +512,7 @@ struct Palette: View {
         .onAppear { focused = true }
         #endif
         #if os(macOS)
-        .onExitCommand { model.sheet = nil }
+        .onExitCommand(perform: close)
         .frame(width: 492, height: min(425, max(112, (selectionLabel == nil ? 59 : 85) + CGFloat(matches.count) * 34)))
         .foregroundStyle(MailColor.ink)
         .background(MailColor.paper, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -557,13 +581,23 @@ struct Palette: View {
         run(selected)
     }
 
-    private func run(_ command: MailCommand) {
-        guard model.sheet == .commands, filtered.contains(command), command.available(in: model) else { return }
+    private func close() {
         #if os(macOS)
-        let target = visibility(command)
+        model.showingCommands = false
+        #else
         model.sheet = nil
+        #endif
+    }
+
+    private func run(_ command: MailCommand) {
+        guard filtered.contains(command), command.available(in: model) else { return }
+        #if os(macOS)
+        guard model.showingCommands else { return }
+        let target = visibility(command)
+        close()
         command.run(in: model, visibility: target)
         #else
+        guard model.sheet == .commands else { return }
         model.afterSheet = command
         model.sheet = nil
         #endif

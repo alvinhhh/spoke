@@ -27,7 +27,14 @@ import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
     // The focused control gets first refusal. Compose only installs this handler while mail owns the window.
+    internal val mailSequence = MailSequence()
     internal var mailKey: ((KeyEvent) -> Boolean)? = null
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        if (!hasFocus) mailSequence.invalidate()
+        super.onWindowFocusChanged(hasFocus)
+    }
+
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
         mailKey?.invoke(event) == true || super.onKeyDown(keyCode, event)
 

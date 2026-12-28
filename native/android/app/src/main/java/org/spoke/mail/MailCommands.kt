@@ -13,7 +13,15 @@ internal enum class MailCommand(val title: String, val shortcut: String = "", va
     Search("Search mail", "/", "find"),
     Undo("Undo", "Z"),
     Done("Done", "E", "archive"),
+    Snooze("Snooze", "H"),
+    Move("Move to", "V"),
+    Labels("Labels", "L"),
     Restore("Move to Inbox", aliases = "restore unarchive"),
+    // Each direction is its own command, so the menu names what will happen.
+    Star("Star", "S"),
+    Unstar("Remove star", "S", "unstar"),
+    MarkRead("Mark read", "U"),
+    MarkUnread("Mark unread", "U"),
     Inbox("Go to Inbox", "G I", folder = Folder.inbox),
     Drafts("Go to Drafts", "G D"),
     Outbox("Go to Outbox", "G L", "scheduled send later"),
@@ -33,6 +41,10 @@ internal enum class MailCommand(val title: String, val shortcut: String = "", va
 internal fun List<MailCommand>.matchingCommands(query: String, reading: Boolean = false): List<MailCommand> {
     val words = query.trim().lowercase().split(Regex("\\s+"))
     if (words.first().isEmpty()) return this
+    // Without an eligible picker, "move" could immediately restore mail or remove a star.
+    if (reading && (words.singleOrNull() == "move" || words == listOf("move", "to")))
+        return filter { it == MailCommand.Move }
+    if (reading && words.singleOrNull() == "snooze") return filter { it == MailCommand.Snooze }
     if (words.singleOrNull() in listOf("done", "archive")) {
         // "Archive" is also a substring of "unarchive". It must never move a message back.
         val target = if (reading || MailCommand.Done in this) MailCommand.Done else MailCommand.Archived
@@ -40,7 +52,12 @@ internal fun List<MailCommand>.matchingCommands(query: String, reading: Boolean 
     }
     return filter { command ->
         val title = command.title.lowercase()
-        words.all { word -> word in title || command.aliases.split(' ').any { it.startsWith(word) } }
+        // "Read" is also a substring of "unread". It must never mark a conversation unread.
+        val whole = command == MailCommand.MarkUnread
+        words.all { word ->
+            (if (whole) title.split(' ').any { it.startsWith(word) } else word in title) ||
+                command.aliases.split(' ').any { it.startsWith(word) }
+        }
     }.sortedBy { command ->
         val title = command.title.lowercase().removePrefix("go to ")
         when {
@@ -80,6 +97,30 @@ internal fun Mailbox.replyTarget(): Message? {
     }
 }
 
+/** Hold the same conversation from keypress (or command search) through confirmation. */
+internal class FilingTarget(private val vm: Mailbox, val target: Target.One, private val row: Row? = null) {
+    private val visit = vm.visit
+    private val listing = vm.listing
+    private val owner = vm.account(target.key.accountId)
+    private val messages = vm.messages
+    val more = MoreState()
+
+    fun current(): Boolean {
+        if (vm.place != Place.Mail || !vm.acceptsCommands() || vm.listing != listing || vm.visit !== visit ||
+            owner == null || vm.account(owner.id) != owner || vm.filter?.let { it != owner.id } == true) return false
+        return if (visit != null) visit.key == target.key && vm.messages == messages &&
+            vm.replyTarget() != null && vm.readerFlags()?.seen == true
+        else row != null && row.key == target.key && row.folder != "drafts" && row in vm.page?.rows.orEmpty()
+    }
+
+    fun available(command: MailCommand) = current() && when (command) {
+        MailCommand.Snooze -> true
+        MailCommand.Move -> moveItems(vm, target).isNotEmpty()
+        MailCommand.Labels -> labelItem(vm, listOf(target.key.accountId), more).isNotEmpty()
+        else -> false
+    }
+}
+
 /** Keep a menu stable while typing. A refresh must never silently retarget a command. */
 internal class CommandSession(vm: Mailbox, host: SnackbarHostState) {
     private val place = vm.place
@@ -88,9 +129,16 @@ internal class CommandSession(vm: Mailbox, host: SnackbarHostState) {
     private val latest = vm.replyTarget()
     private val undo = vm.visibleUndo(host)
     private val target = vm.opened?.let { Target.One(it) }
+    private val flags = vm.readerFlags()
+    private val filing = target?.let { FilingTarget(vm, it) }
     val reading = visit != null
     val commands = MailCommand.entries.filter { command ->
         when (command) {
+            MailCommand.Snooze, MailCommand.Move, MailCommand.Labels -> filing?.available(command) == true
+            MailCommand.Star -> flags?.starred == false
+            MailCommand.Unstar -> flags?.starred == true
+            MailCommand.MarkRead -> flags?.unread == true
+            MailCommand.MarkUnread -> flags?.unread == false
             MailCommand.Reply, MailCommand.Forward -> latest != null
             MailCommand.ReplyAll -> latest != null &&
                 vm.account(latest.accountId)?.let { latest.hasAdditionalReplyRecipients(it) } == true
@@ -104,7 +152,8 @@ internal class CommandSession(vm: Mailbox, host: SnackbarHostState) {
 
     fun current(vm: Mailbox) = vm.place == place && vm.visit === visit && vm.listing == listing && vm.acceptsCommands()
 
-    fun perform(command: MailCommand, vm: Mailbox, host: SnackbarHostState, chooseSender: () -> Unit): Boolean {
+    fun perform(command: MailCommand, vm: Mailbox, host: SnackbarHostState,
+                menu: MailCommandMenu? = null, chooseSender: () -> Unit): Boolean {
         if (command !in commands || !current(vm)) return false
         fun press(key: Int) = vm.mailShortcut(key, host, chooseSender, { null }, { false })
         when (command) {
@@ -117,7 +166,16 @@ internal class CommandSession(vm: Mailbox, host: SnackbarHostState) {
                     else -> KeyEvent.KEYCODE_ENTER
                 })
             }
+            MailCommand.Snooze, MailCommand.Move, MailCommand.Labels ->
+                return filing != null && menu?.file(command, filing) == true
             MailCommand.Done -> return press(KeyEvent.KEYCODE_E)
+            MailCommand.Star, MailCommand.Unstar, MailCommand.MarkRead, MailCommand.MarkUnread -> {
+                // The menu named one direction. If the mail no longer matches, refuse rather than apply the other.
+                val now = vm.readerFlags() ?: return false
+                val star = command == MailCommand.Star || command == MailCommand.Unstar
+                if (flags == null || (if (star) now.starred != flags.starred else now.unread != flags.unread)) return false
+                return press(if (star) KeyEvent.KEYCODE_S else KeyEvent.KEYCODE_U)
+            }
             MailCommand.Restore -> {
                 if (target == null || visit == null || !vm.canRestoreToInbox(visit.key)) return false
                 vm.act(target, Mutation.move("inbox"))
@@ -141,7 +199,9 @@ internal class MailCommandMenu(private val vm: Mailbox, private val host: Snackb
     var choosing by mutableStateOf(false)
     var pending by mutableStateOf(false)
         private set
-    val active get() = pending || session != null || choosing
+    var filing by mutableStateOf<FilingTarget?>(null)
+        private set
+    val active get() = pending || session != null || choosing || filing != null
     val loading get() = vm.opened != null && vm.messages.isEmpty() && vm.draftOnlySubject == null && vm.threadProblem == null
 
     override fun invoke() {
@@ -155,12 +215,48 @@ internal class MailCommandMenu(private val vm: Mailbox, private val host: Snackb
         invoke()
     }
 
+    fun filingShortcut(code: Int, selected: () -> Row?): Boolean {
+        val command = when (code) {
+            KeyEvent.KEYCODE_H -> MailCommand.Snooze
+            KeyEvent.KEYCODE_V -> MailCommand.Move
+            KeyEvent.KEYCODE_L -> MailCommand.Labels
+            else -> return false
+        }
+        val row = if (vm.opened == null) selected() ?: return false else null
+        val key = vm.opened ?: row?.key ?: return false
+        return file(command, FilingTarget(vm, Target.One(key), row))
+    }
+
+    fun file(command: MailCommand, source: FilingTarget): Boolean {
+        if (active || !source.available(command)) return false
+        when (command) {
+            MailCommand.Snooze -> source.more.snoozing = true
+            MailCommand.Move -> source.more.moving = true
+            MailCommand.Labels -> source.more.labeling = true
+            else -> return false
+        }
+        filing = source
+        return true
+    }
+
+    fun dismiss(source: FilingTarget) {
+        if (filing === source) filing = null
+    }
+
+    // Choice and TextPrompt dismiss before calling back. Check ownership here, before the next frame.
+    fun confirm(source: FilingTarget): Boolean {
+        if (filing !== source) return false
+        filing = null
+        return source.current()
+    }
+
     fun consumeWhileOpening(event: KeyEvent): Boolean {
         if (!active || !event.isPhysicalKeyDown()) return false
         if (event.keyCode == KeyEvent.KEYCODE_ESCAPE) {
             pending = false
             session = null
             choosing = false
+            filing = null
         }
         return true
     }
@@ -169,6 +265,10 @@ internal class MailCommandMenu(private val vm: Mailbox, private val host: Snackb
 @Composable internal fun mailCommandMenu(vm: Mailbox, host: SnackbarHostState): MailCommandMenu {
     val menu = remember(vm, host, vm.place, vm.listing, vm.visit) { MailCommandMenu(vm, host) }
     if (menu.pending && !menu.loading) SideEffect { menu.finishLoading() }
+    menu.filing?.let { source ->
+        if (!source.more.filing || !source.current()) SideEffect { menu.dismiss(source) }
+        else MoreDialogs(vm, source.target, source.more) { menu.confirm(source) }
+    }
     if (menu.choosing) {
         Choice("Send from", vm.accounts.map { it.id to it.email }, null, dismiss = { menu.choosing = false }) {
             menu.choosing = false
@@ -180,10 +280,11 @@ internal class MailCommandMenu(private val vm: Mailbox, private val host: Snackb
         else MailCommandDialog(session, dismiss = { menu.session = null }) { command ->
             if (menu.session === session) {
                 menu.session = null
-                if (!session.perform(command, vm, host) { menu.choosing = true }) {
+                if (!session.perform(command, vm, host, menu) { menu.choosing = true }) {
                     vm.notice = Notice(when {
                         command == MailCommand.Undo -> "Undo expired"
                         command == MailCommand.Done && vm.visit?.hasNewMessage == true -> "Read the new message before marking Done"
+                        command == MailCommand.MarkRead && vm.visit?.hasNewMessage == true -> "Read the new message before marking it read"
                         else -> "Conversation changed"
                     })
                 }

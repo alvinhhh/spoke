@@ -951,6 +951,151 @@ class ScreenTest {
         assertTrue(mutations().isEmpty())
     }
 
+    @Test fun commandSequenceCannotFileAMessageOpenedBetweenKeys() {
+        start()
+        rule.waitForIdle()
+        composerKey(KeyEvent.KEYCODE_G, 0)
+        quote.performClick()
+        rule.waitForIdle()
+        composerKey(KeyEvent.KEYCODE_E, 0)
+        assertTrue("E filed the new conversation: " + mutations(), mutations().isEmpty())
+        shown("The new quote is USD 650")
+        composerKey(KeyEvent.KEYCODE_E, 0)
+        assertEquals(listOf("archive" to listOf("quote")), mutations())
+    }
+
+    @Test fun commandSequencesFromTheReaderMoveBetweenFoldersWithoutFilingMail() {
+        start()
+        quote.performClick()
+        rule.waitForIdle()
+        fun go(code: Int) {
+            composerKey(KeyEvent.KEYCODE_G, 0)
+            composerKey(code, 0)
+        }
+        go(KeyEvent.KEYCODE_E)
+        row("Forwarding request").assertIsDisplayed()
+        quote.assertDoesNotExist()
+        go(KeyEvent.KEYCODE_D)
+        rule.onNodeWithText("Drafts").assertIsDisplayed()
+        go(KeyEvent.KEYCODE_I)
+        quote.assertIsDisplayed()
+        assertTrue(mutations().isEmpty())
+        assertTrue(fake.operations("beginReply").isEmpty())
+    }
+
+    @Test fun commandDoneAndKeyboardUndoReturnTheSameMessageToTheInbox() {
+        start()
+        quote.performClick()
+        touch("More")
+        tap("Commands")
+        field("Search commands").performTextInput("archive")
+        field("Search commands").performImeAction()
+        quote.assertDoesNotExist()
+        assertEquals(listOf("archive" to listOf("quote")), mutations())
+        rule.onNode(hasText("Undo") and hasClickAction()).assertIsDisplayed()
+        composerKey(KeyEvent.KEYCODE_Z, 0)
+        quote.assertIsDisplayed()
+        composerKey(KeyEvent.KEYCODE_Z, 0)
+        assertEquals(1, fake.operations("undo").size)
+        assertEquals(listOf("archive" to listOf("quote")), mutations())
+    }
+
+    private fun flagged() = fake.operations("mutate").map { request ->
+        val action = request.getValue("action").jsonObject
+        action.getValue("kind").jsonPrimitive.content to (action["value"] == JsonPrimitive(true))
+    }
+
+    @Test fun starAndReadKeysActOnTheOpenConversationAndCommandsNameWhatTheyWillDo() {
+        start { settings = settings.copy(markReadOnOpen = false) }
+        quote.performClick()
+        rule.waitForIdle()
+        shown("The new quote is USD 650")
+        // The sample quote arrives starred and unread.
+        composerKey(KeyEvent.KEYCODE_S, 0)
+        assertEquals(listOf("star" to false), flagged())
+        touch("More")
+        tap("Commands")
+        field("Search commands").performTextInput("star")
+        rule.onNode(hasText("Remove star") and hasClickAction()).assertDoesNotExist()
+        rule.onNode(hasText("Star") and hasClickAction()).assertIsDisplayed()
+        field("Search commands").performImeAction()
+        field("Search commands").assertDoesNotExist()
+        assertEquals(listOf("star" to false, "star" to true), flagged())
+        composerKey(KeyEvent.KEYCODE_U, 0)
+        assertEquals(listOf("star" to false, "star" to true, "read" to true), flagged())
+        shown("The new quote is USD 650")
+        composerKey(KeyEvent.KEYCODE_K, KeyEvent.META_CTRL_ON)
+        field("Search commands").assertIsFocused().performTextInput("mark")
+        rule.onNode(hasText("Mark read") and hasClickAction()).assertDoesNotExist()
+        rule.onNode(hasText("Mark unread") and hasClickAction()).assertIsDisplayed()
+        field("Search commands").performImeAction()
+        // Mail that is marked unread is put away for later.
+        quote.assert(hasStateDescription("Unread"))
+        assertEquals(listOf("star" to false, "star" to true, "read" to true, "read" to false), flagged())
+        assertEquals(listOf("quote"), mutations().flatMap { it.second }.distinct())
+    }
+
+    @Test fun starAndReadKeysWaitForAKeyboardSelectionInTheInbox() {
+        start()
+        val first = mailbox.page!!.rows.first()
+        composerKey(KeyEvent.KEYCODE_S, 0)
+        composerKey(KeyEvent.KEYCODE_U, 0)
+        assertTrue("A flag key chose a conversation: " + mutations(), mutations().isEmpty())
+        composerKey(KeyEvent.KEYCODE_J, 0)
+        composerKey(KeyEvent.KEYCODE_S, 0)
+        assertEquals(listOf("star" to !first.starred), flagged())
+        composerKey(KeyEvent.KEYCODE_U, 0)
+        assertEquals(listOf("star" to !first.starred, "read" to first.unread), flagged())
+        assertEquals(listOf(first.threadId), mutations().flatMap { it.second }.distinct())
+        assertNull(mailbox.opened)
+    }
+
+    @Test fun moveKeyWaitsForJKAndFilesOnlyAfterChoosingADestination() {
+        start()
+        val first = mailbox.page!!.rows.first()
+        composerKey(KeyEvent.KEYCODE_V, 0)
+        rule.onNodeWithText("Move to Done").assertDoesNotExist()
+        composerKey(KeyEvent.KEYCODE_J, 0)
+        composerKey(KeyEvent.KEYCODE_V, 0)
+        rule.onNodeWithText("Move to Inbox").assertDoesNotExist()
+        assertTrue(mutations().isEmpty())
+        tap("Move to Done")
+        assertEquals(listOf("move" to listOf(first.threadId)), mutations())
+        assertNull(mailbox.opened)
+    }
+
+    @Test fun readerCommandsOpenLabelsAndSnoozeWithoutFilingImmediately() {
+        start { settings = settings.copy(markReadOnOpen = false) }
+        quote.performClick()
+        touch("More")
+        tap("Commands")
+        field("Search commands").performTextInput("label")
+        field("Search commands").performImeAction()
+        input("Add a label").onFirst().performTextInput("Project")
+        assertTrue(mutations().isEmpty())
+        tap("Cancel")
+        touch("More")
+        tap("Commands")
+        field("Search commands").performTextInput("snooze")
+        field("Search commands").performImeAction()
+        shown("Snooze until")
+        assertTrue(fake.operations("snooze").isEmpty())
+        assertTrue(mutations().isEmpty())
+    }
+
+    @Test fun goToStarredFromTheReaderNeitherStarsNorMarksTheOpenConversation() {
+        start()
+        quote.performClick()
+        rule.waitForIdle()
+        composerKey(KeyEvent.KEYCODE_G, 0)
+        composerKey(KeyEvent.KEYCODE_S, 0)
+        assertEquals(Folder.starred, mailbox.folder)
+        assertNull(mailbox.opened)
+        composerKey(KeyEvent.KEYCODE_G, 0)
+        composerKey(KeyEvent.KEYCODE_U, 0)
+        assertTrue(mutations().isEmpty())
+    }
+
     @Test fun commandOpeningConsumesTheNextKeyEvenBeforeTheDialogTakesFocus() {
         start()
         quote.performClick()

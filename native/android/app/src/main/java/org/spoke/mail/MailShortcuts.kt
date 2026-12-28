@@ -25,6 +25,10 @@ internal fun KeyEvent.isPhysicalKeyDown(): Boolean =
 /** A second key completes navigation before any single-key action can run. */
 internal class MailSequence {
     private var prefix: Long? = null
+    private var cancelled = false
+
+    // Keep the original deadline so a late E cannot file a newly opened conversation.
+    fun invalidate() { cancelled = true }
 
     fun handle(event: KeyEvent, commands: () -> Unit, navigate: (MailCommand) -> Boolean,
                shortcut: (Int) -> Boolean): Boolean {
@@ -38,6 +42,7 @@ internal class MailSequence {
         }
         if (!event.hasNoModifiers()) return false
         if (event.keyCode == KeyEvent.KEYCODE_G) {
+            cancelled = false
             prefix = event.eventTime
             return true
         }
@@ -53,7 +58,7 @@ internal class MailSequence {
                 KeyEvent.KEYCODE_S -> MailCommand.Starred
                 else -> return false
             }
-            return navigate(next)
+            return cancelled || navigate(next)
         }
         return shortcut(event.keyCode)
     }
@@ -63,6 +68,7 @@ internal class MailSequence {
  * The listener belongs to the mail window only, never a popup, dialog or editor. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable internal fun MailKeys(vm: Mailbox, messages: SnackbarHostState, commands: MailCommandMenu, chooseSender: () -> Unit,
+                                  filingRow: () -> Row? = { null },
                                   current: (allowFirst: Boolean) -> Row? = { null }, navigate: (Int) -> Boolean) {
     val activity = LocalActivity.current as? MainActivity ?: return
     val view = LocalView.current
@@ -70,26 +76,49 @@ internal class MailSequence {
     val visit = vm.visit
     val listing = vm.listing
     val place = vm.place
-    val keys = remember(vm, visit, listing, place) { MailSequence() }
+    val keys = activity.mailSequence
     val handle by rememberUpdatedState { event: KeyEvent ->
         if (commands.active) commands.consumeWhileOpening(event)
         else vm.visit === visit && vm.listing == listing && vm.place == place && vm.acceptsCommands() &&
-            keys.handle(event, commands, vm::goTo) { code -> vm.mailShortcut(code, messages, chooseSender, current, navigate) }
+            keys.handle(event, commands, vm::goTo) { code ->
+                commands.filingShortcut(code, filingRow) || vm.mailShortcut(code, messages, chooseSender, current, navigate)
+            }
     }
-    DisposableEffect(activity, view) {
+    DisposableEffect(activity, view, vm, visit, listing, place) {
         val accessibility = view.context.getSystemService(AccessibilityManager::class.java)
         val listener: (KeyEvent) -> Boolean = { event ->
             view.hasWindowFocus() && accessibility?.isTouchExplorationEnabled != true &&
                 view.findFocus()?.onCheckIsTextEditor() != true && handle(event)
         }
         activity.mailKey = listener
-        onDispose { if (activity.mailKey === listener) activity.mailKey = null }
+        onDispose {
+            keys.invalidate()
+            if (activity.mailKey === listener) activity.mailKey = null
+        }
     }
 }
 
 internal fun Mailbox.newMessage(chooseSender: () -> Unit) {
     val only = filter ?: accounts.singleOrNull()?.id
     if (only == null) chooseSender() else compose(only, Mode.new)
+}
+
+/** The open conversation's flags, read as its own toolbar reads them. */
+internal class ReaderFlags(val starred: Boolean, val unread: Boolean, val seen: Boolean)
+
+private fun Mailbox.shows(key: ThreadKey) = account(key.accountId) != null && (filter == null || filter == key.accountId)
+
+/** Null wherever the reader offers neither Star nor Mark read: while loading, on a draft, or for another account. */
+internal fun Mailbox.readerFlags(): ReaderFlags? {
+    val source = visit ?: return null
+    val key = source.key
+    if (draftOnlySubject != null || messages.isEmpty() || !shows(key) ||
+        messages.any { it.accountId != key.accountId || it.threadId != key.threadId }) return null
+    val row = page?.rows?.find { it.key == key }
+    // The list can already count mail that the reader has not shown yet.
+    val seen = !source.hasNewMessage && (row == null || row.count <= source.loadedMessageCount &&
+        (row.folder == "drafts" || row.at <= (messages.lastOrNull { it.folder != "drafts" }?.at ?: Long.MIN_VALUE)))
+    return ReaderFlags(row?.starred ?: messages.any { it.starred }, readerUnread(row), seen)
 }
 
 internal fun Mailbox.mailShortcut(code: Int, host: SnackbarHostState, chooseSender: () -> Unit,
@@ -113,6 +142,20 @@ internal fun Mailbox.mailShortcut(code: Int, host: SnackbarHostState, chooseSend
             val target = Target.One(key ?: current(false)?.key ?: return false)
             if (draftOnlySubject != null || !canDone(target)) return false
             act(target, Mutation.archive)
+        }
+        KeyEvent.KEYCODE_S, KeyEvent.KEYCODE_U -> {
+            val star = code == KeyEvent.KEYCODE_S
+            if (key != null) {
+                val flags = readerFlags() ?: return false
+                // A key shows no label. It must not mark mail read that arrived unseen.
+                if (!star && flags.unread && !flags.seen) return false
+                act(Target.One(key), if (star) Mutation.star(!flags.starred) else Mutation.read(flags.unread))
+            } else {
+                // Like a swipe, follow the row as the list shows it now, never an older copy.
+                val chosen = current(false)?.key ?: return false
+                val row = page?.rows?.find { it.key == chosen }?.takeIf { shows(chosen) } ?: return false
+                act(Target.One(chosen), if (star) Mutation.star(!row.starred) else Mutation.read(row.unread))
+            }
         }
         KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_R,
         KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_F -> {
@@ -159,7 +202,9 @@ internal fun Mailbox.mailShortcut(code: Int, host: SnackbarHostState, chooseSend
             Text("Ctrl+K    Commands\nG then I    Inbox\nG then E    Done\nG then D    Drafts\nG then L    Outbox\n" +
                 "G then T    Sent\nG then S    Starred\nG then H    Follow-ups\nG then A    All mail\n\n" +
                 "J / K    Next / previous conversation\nEnter    Open conversation\nEnter or R    Reply in a conversation\n" +
-                "A    Reply all\nF    Forward\nE    Done\nZ    Undo\nC    Compose\n/    Search\n\n" +
+                "A    Reply all\nF    Forward\nE    Done\nS    Star or remove star\nU    Mark read or unread\n" +
+                "H    Snooze\nV    Move to\nL    Labels\n" +
+                "Z    Undo\nC    Compose\n/    Search\n\n" +
                 "In a message draft\nCtrl+Shift+C    Focus Cc\nCtrl+Shift+B    Focus Bcc",
                 Modifier.verticalScroll(rememberScrollState()))
         }, confirmButton = { TextButton(onClick = { showing = false }) { Text("Close") } })

@@ -13,6 +13,8 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -30,6 +32,19 @@ class MailShortcutsTest {
 
     private fun Mailbox.press(code: Int, row: Row? = null) =
         mailShortcut(code, snackbar, { error("Unexpected sender choice") }, { row }, { false })
+
+    private val flagCommands = listOf(MailCommand.Star, MailCommand.Unstar, MailCommand.MarkRead, MailCommand.MarkUnread)
+    private fun Mailbox.offered() = CommandSession(this, snackbar).commands.filter { it in flagCommands }
+    private fun TestHost.flagged() = fake.operations("mutate").map {
+        it.getValue("action").jsonObject.getValue("kind").jsonPrimitive.content
+    }
+    private fun TestHost.starred() = fake.thread(quote).any { it.starred }
+    private fun TestHost.unread() = fake.thread(quote).any { it.unread }
+    /** An unread conversation without a star, whatever the sample mail says. */
+    private fun TestHost.unreadQuote() {
+        fake.install()
+        for (mail in fake.thread(quote)) fake.deliver(mail.copy(unread = true, starred = false))
+    }
 
     @Test fun enterOpensTheCurrentRowThenReturnNumpadEnterAndRReplyToItsOwner() = runTest {
         for (code in listOf(KEYCODE_ENTER, KEYCODE_NUMPAD_ENTER, KEYCODE_R)) {
@@ -148,6 +163,233 @@ class MailShortcutsTest {
         assertFalse(vm.press(KEYCODE_SLASH))
     }
 
+    @Test fun starAndReadKeysNeedAKeyboardSelectionAndFollowTheRowAsShown() = runTest {
+        val host = testHost()
+        host.unreadQuote()
+        val vm = mail(host)
+        val row = vm.page!!.rows.single { it.key == quote }
+        for (code in listOf(KEYCODE_S, KEYCODE_U)) {
+            assertFalse(vm.press(code))
+            // Enter may open the first result. A flag key never chooses it.
+            assertFalse(vm.mailShortcut(code, snackbar, { fail() }, { first -> row.takeIf { first } }, { false }))
+        }
+        assertTrue(host.flagged().isEmpty())
+        assertTrue(vm.press(KEYCODE_S, row))
+        runCurrent()
+        assertTrue(host.starred())
+        // The selection still holds the row from before. The list as shown decides the direction.
+        assertTrue(vm.press(KEYCODE_S, row))
+        runCurrent()
+        assertFalse(host.starred())
+        assertTrue(vm.press(KEYCODE_U, row))
+        runCurrent()
+        assertFalse(host.unread())
+        assertTrue(vm.press(KEYCODE_U, row))
+        runCurrent()
+        assertTrue(host.unread())
+        assertNull(vm.opened)
+        assertEquals(listOf("star", "star", "read", "read"), host.flagged())
+        assertTrue(host.fake.thread(quote).all { it.folder == "inbox" })
+    }
+
+    @Test fun flagKeysIgnoreASelectionFromAnotherAccountAndAMailboxBeingSelected() = runTest {
+        val host = testHost()
+        host.unreadQuote()
+        val vm = mail(host)
+        val row = vm.page!!.rows.single { it.key == quote }
+        vm.choose("personal", Folder.inbox)
+        runCurrent()
+        for (code in listOf(KEYCODE_S, KEYCODE_U)) assertFalse(vm.press(code, row))
+        vm.choose(null, Folder.inbox)
+        runCurrent()
+        vm.startSelecting()
+        for (code in listOf(KEYCODE_S, KEYCODE_U)) assertFalse(vm.press(code, row))
+        vm.stopSelecting()
+        // A conversation of an account that this mailbox does not show has no reader actions either.
+        vm.choose("personal", Folder.inbox)
+        runCurrent()
+        vm.open(quote)
+        runCurrent()
+        assertEquals(quote, vm.opened)
+        assertTrue(vm.offered().isEmpty())
+        for (code in listOf(KEYCODE_S, KEYCODE_U)) assertFalse(vm.press(code))
+        assertTrue(host.flagged().isEmpty())
+        vm.choose(null, Folder.inbox)
+        runCurrent()
+        assertTrue(vm.press(KEYCODE_S, row))
+        runCurrent()
+        assertTrue(host.starred())
+    }
+
+    @Test fun readerKeysAndCommandsNameTheSameFlagAndRefuseAStaleLabel() = runTest {
+        val host = testHost()
+        host.unreadQuote()
+        val vm = mail(host)
+        assertTrue(vm.offered().isEmpty())
+        vm.open(quote)
+        // Nothing has loaded, so there is no state to name or to toggle.
+        assertTrue(vm.offered().isEmpty())
+        assertFalse(vm.press(KEYCODE_S))
+        assertFalse(vm.press(KEYCODE_U))
+        runCurrent()
+        val first = CommandSession(vm, snackbar)
+        assertEquals(listOf(MailCommand.Star, MailCommand.MarkRead), vm.offered())
+        assertTrue(vm.press(KEYCODE_S))
+        runCurrent()
+        assertTrue(host.starred())
+        assertEquals(quote, vm.opened)
+        // This menu offered Star before the key. It can neither repeat it nor remove the star.
+        assertFalse(first.perform(MailCommand.Star, vm, snackbar) { fail() })
+        assertFalse(first.perform(MailCommand.Unstar, vm, snackbar) { fail() })
+        val second = CommandSession(vm, snackbar)
+        assertEquals(listOf(MailCommand.Unstar, MailCommand.MarkRead), vm.offered())
+        assertTrue(vm.press(KEYCODE_S))
+        runCurrent()
+        assertFalse(host.starred())
+        assertFalse(second.perform(MailCommand.Unstar, vm, snackbar) { fail() })
+        runCurrent()
+        assertFalse(host.starred())
+        assertTrue(second.perform(MailCommand.MarkRead, vm, snackbar) { fail() })
+        runCurrent()
+        assertFalse(host.unread())
+        assertEquals(quote, vm.opened)
+        assertFalse(second.perform(MailCommand.MarkRead, vm, snackbar) { fail() })
+        val third = CommandSession(vm, snackbar)
+        assertEquals(listOf(MailCommand.Star, MailCommand.MarkUnread), vm.offered())
+        assertTrue(third.perform(MailCommand.Star, vm, snackbar) { fail() })
+        runCurrent()
+        assertTrue(host.starred())
+        // Marking unread puts the conversation away, exactly as the reader's own menu does.
+        assertTrue(third.perform(MailCommand.MarkUnread, vm, snackbar) { fail() })
+        runCurrent()
+        assertTrue(host.unread())
+        assertNull(vm.opened)
+        assertFalse(third.perform(MailCommand.Unstar, vm, snackbar) { fail() })
+        assertFalse(third.perform(MailCommand.Star, vm, snackbar) { fail() })
+        assertEquals(listOf("star", "star", "read", "star", "read"), host.flagged())
+    }
+
+    @Test fun readKeyWaitsUntilNewMailInTheReaderHasBeenSeen() = runTest {
+        val host = testHost()
+        host.unreadQuote()
+        val vm = mail(host)
+        vm.open(quote)
+        runCurrent()
+        val menu = CommandSession(vm, snackbar)
+        vm.visit!!.checkNewMessages(vm.messages + vm.messages.last().copy(id = "unseen"))
+        assertFalse(vm.press(KEYCODE_U))
+        assertFalse(menu.perform(MailCommand.MarkRead, vm, snackbar) { fail() })
+        assertTrue(host.flagged().isEmpty())
+        assertTrue(host.unread())
+        vm.visit!!.acknowledgeMessages(setOf("unseen"))
+        assertTrue(vm.press(KEYCODE_U))
+        runCurrent()
+        assertFalse(host.unread())
+        assertEquals(quote, vm.opened)
+        assertEquals(listOf("read"), host.flagged())
+    }
+
+    @Test fun aDraftOnlyResultHasNoFlagKeysOrCommands() = runTest {
+        val host = testHost()
+        host.fake.install()
+        for (mail in host.fake.thread(quote)) host.fake.deliver(mail.copy(folder = "drafts", body = "Unsent 650"))
+        val vm = mail(host)
+        vm.openSearch(); vm.search("650", 0); runCurrent()
+        vm.open(vm.page!!.rows.single { it.key == quote })
+        runCurrent()
+        assertNotNull(vm.draftOnlySubject)
+        assertTrue(vm.offered().isEmpty())
+        assertFalse(vm.press(KEYCODE_S))
+        assertFalse(vm.press(KEYCODE_U))
+        assertTrue(CommandSession(vm, snackbar).commands.none { it in filingKeys.values })
+        assertTrue(host.flagged().isEmpty())
+    }
+
+    private val filingKeys = mapOf(KEYCODE_H to MailCommand.Snooze, KEYCODE_V to MailCommand.Move, KEYCODE_L to MailCommand.Labels)
+
+    @Test fun filingRequiresAnExplicitCurrentRowAndDoesNotMutateOnOpen() = runTest {
+        val host = testHost()
+        host.fake.install()
+        val vm = mail(host)
+        val menu = MailCommandMenu(vm, snackbar)
+        val row = vm.page!!.rows.single { it.key == quote }
+        assertTrue(CommandSession(vm, snackbar).commands.none { it in filingKeys.values })
+        for (code in filingKeys.keys) {
+            assertFalse(menu.filingShortcut(code) { null })
+            assertTrue(menu.filingShortcut(code) { row })
+            val source = menu.filing!!
+            assertEquals(quote, source.target.key)
+            assertTrue(menu.active)
+            menu()
+            assertNull(menu.session)
+            assertFalse(menu.filingShortcut(code) { row })
+            assertTrue(menu.confirm(source))
+            assertFalse(menu.confirm(source))
+        }
+        assertTrue(menu.filingShortcut(KEYCODE_V) { row })
+        val pending = menu.filing!!
+        val latest = host.fake.thread(quote).last()
+        host.fake.deliver(latest.copy(id = "arrival", at = latest.at + 1))
+        vm.reload()
+        runCurrent()
+        assertFalse(menu.confirm(pending))
+        for (code in filingKeys.keys) assertFalse(menu.filingShortcut(code) { row })
+        val refreshed = vm.page!!.rows.single { it.key == quote }
+        assertTrue(menu.filingShortcut(KEYCODE_H) { refreshed })
+        vm.choose("personal", Folder.inbox)
+        runCurrent()
+        assertFalse(menu.confirm(menu.filing!!))
+        assertTrue(host.flagged().isEmpty())
+        assertTrue(host.fake.operations("snooze").isEmpty())
+    }
+
+    @Test fun readerFilingCommandsAndKeysUseTheSameDialogsAndRejectNewMail() = runTest {
+        val host = testHost()
+        host.fake.install()
+        val vm = mail(host)
+        val menu = MailCommandMenu(vm, snackbar)
+        vm.open(quote)
+        for (code in filingKeys.keys) assertFalse(menu.filingShortcut(code) { error("Reader owns input") })
+        runCurrent()
+        fun dialog() = menu.filing!!.more.let { listOf(it.snoozing, it.moving, it.labeling) }
+        for ((code, command) in filingKeys) {
+            assertTrue(menu.filingShortcut(code) { error("Reader owns input") })
+            val opened = dialog()
+            assertEquals(filingKeys.values.map { it == command }, opened)
+            menu.dismiss(menu.filing!!)
+            assertTrue(CommandSession(vm, snackbar).perform(command, vm, snackbar, menu) { fail() })
+            assertEquals(opened, dialog())
+            menu.dismiss(menu.filing!!)
+        }
+        val session = CommandSession(vm, snackbar)
+        assertTrue(menu.filingShortcut(KEYCODE_L) { null })
+        vm.visit!!.checkNewMessages(vm.messages + vm.messages.last().copy(id = "unseen"))
+        assertFalse(menu.confirm(menu.filing!!))
+        for ((code, command) in filingKeys) {
+            assertFalse(menu.filingShortcut(code) { null })
+            assertFalse(session.perform(command, vm, snackbar, menu) { fail() })
+        }
+        assertTrue(CommandSession(vm, snackbar).commands.none { it in filingKeys.values })
+        assertTrue(host.flagged().isEmpty())
+        assertTrue(host.fake.operations("snooze").isEmpty())
+    }
+
+    @Test fun gmailWithoutSampleLabelsOffersOnlyMoveAndSnooze() = runTest {
+        val host = testHost()
+        host.fake.install()
+        val accounts = host.fake.accounts
+        val index = accounts.indexOfFirst { it.id == quote.accountId }
+        accounts[index] = accounts[index].copy(provider = Provider.gmail, sample = false)
+        val vm = mail(host)
+        val menu = MailCommandMenu(vm, snackbar)
+        assertFalse(menu.filingShortcut(KEYCODE_L) { vm.page!!.rows.single { it.key == quote } })
+        vm.open(quote)
+        runCurrent()
+        assertFalse(menu.filingShortcut(KEYCODE_L) { null })
+        assertEquals(listOf(MailCommand.Snooze, MailCommand.Move),
+            CommandSession(vm, snackbar).commands.filter { it in filingKeys.values })
+    }
+
     @Test fun commandSearchKeepsActionsDistinctFromDestinations() {
         val commands = MailCommand.entries
         fun first(text: String) = commands.matchingCommands(text).first()
@@ -162,6 +404,12 @@ class MailShortcutsTest {
             assertEquals(MailCommand.Archived, unavailable.matchingCommands(term).first())
         }
         assertEquals(MailCommand.Archived, unavailable.matchingCommands("go to done", reading = true).first())
+        assertEquals(MailCommand.Snooze, first("snooze"))
+        assertEquals(MailCommand.Snoozed, first("snoozed"))
+        assertEquals(MailCommand.Move, first("move"))
+        assertTrue((commands - MailCommand.Move).matchingCommands("move", reading = true).isEmpty())
+        assertTrue((commands - MailCommand.Snooze).matchingCommands("snooze", reading = true).isEmpty())
+        assertEquals(MailCommand.Labels, first("label"))
         assertEquals(MailCommand.Restore, first("move inbox"))
         assertEquals(MailCommand.Restore, first("unarchive"))
         assertFalse(MailCommand.Restore in unavailable.matchingCommands("arch"))
@@ -170,6 +418,18 @@ class MailShortcutsTest {
         assertEquals(MailCommand.Outbox, first("scheduled"))
         assertEquals(MailCommand.FollowUps, first("reminders"))
         assertEquals(MailCommand.Settings, first("accounts"))
+        assertEquals(MailCommand.Star, first("star"))
+        assertEquals(MailCommand.Unstar, first("unstar"))
+        assertEquals(MailCommand.Unstar, first("remove"))
+        assertEquals(MailCommand.Starred, first("starred"))
+        assertEquals(MailCommand.Starred, (commands - MailCommand.Star).matchingCommands("star").first())
+        assertEquals(MailCommand.MarkRead, first("read"))
+        assertEquals(MailCommand.MarkUnread, first("unread"))
+        assertEquals(MailCommand.Unread, (commands - MailCommand.MarkUnread).matchingCommands("unread").first())
+        // An already read conversation offers only Mark unread. "Read" must not choose it.
+        for (term in listOf("read", "mark read", "rea"))
+            assertFalse(MailCommand.MarkUnread in commands.matchingCommands(term))
+        assertEquals(listOf(MailCommand.MarkRead, MailCommand.MarkUnread), commands.matchingCommands("mark"))
         assertTrue(commands.matchingCommands("unavailable command").isEmpty())
         assertEquals(commands, commands.matchingCommands("   "))
     }
@@ -236,9 +496,12 @@ class MailShortcutsTest {
         vm.open(ThreadKey("personal", "weekend"))
         runCurrent()
         assertFalse(first.perform(MailCommand.Reply, vm, snackbar) { fail() })
+        for (flag in first.commands.filter { it in flagCommands }.also { assertEquals(2, it.size) })
+            assertFalse(first.perform(flag, vm, snackbar) { fail() })
         vm.open(quote)
         runCurrent()
         assertFalse(first.perform(MailCommand.Done, vm, snackbar) { fail() })
+        for (flag in first.commands.filter { it in flagCommands }) assertFalse(first.perform(flag, vm, snackbar) { fail() })
         assertFalse(first.perform(MailCommand.Forward, vm, snackbar) { fail() })
         val current = CommandSession(vm, snackbar)
         vm.visit!!.checkNewMessages(vm.messages + vm.messages.last().copy(id = "unseen"))
@@ -251,6 +514,7 @@ class MailShortcutsTest {
             assertEquals(quote, vm.opened)
         }
         assertTrue(host.fake.thread(quote).all { it.folder == "inbox" })
+        assertTrue(host.flagged().isEmpty())
         assertTrue(host.fake.operations("beginReply").isEmpty())
         assertTrue(host.fake.operations("compose").isEmpty())
     }
@@ -277,6 +541,7 @@ class MailShortcutsTest {
             val host = testHost()
             host.fake.install()
             val vm = mail(host)
+            val row = vm.page!!.rows.single { it.key == quote }
             vm.show(place)
             runCurrent()
             var asked = false
@@ -285,6 +550,9 @@ class MailShortcutsTest {
             assertFalse(vm.press(KEYCODE_E))
             assertFalse(vm.press(KEYCODE_ENTER))
             assertFalse(vm.press(KEYCODE_Z))
+            assertFalse(vm.press(KEYCODE_S, row))
+            assertFalse(vm.press(KEYCODE_U, row))
+            assertTrue(host.fake.operations("mutate").isEmpty())
         }
     }
 
@@ -374,14 +642,39 @@ class MailKeyEventTest {
             assertTrue(press(KEYCODE_A + (command.shortcut.last() - 'A')))
             assertEquals(command, destinations.last())
         }
+        val before = destinations.toList()
+        for (key in listOf(KEYCODE_E, KEYCODE_A, KEYCODE_S, KEYCODE_H, KEYCODE_L)) {
+            assertTrue(press(KEYCODE_G))
+            keys.invalidate()
+            assertTrue(press(key))
+        }
+        assertEquals(before, destinations)
+        assertTrue(press(KEYCODE_G))
+        keys.invalidate()
+        assertTrue(press(KEYCODE_G))
+        assertTrue(press(KEYCODE_E))
+        assertEquals(before + MailCommand.Archived, destinations)
         assertTrue(press(KEYCODE_G))
         assertFalse(press(KEYCODE_R))
+        // G then S is a destination. G then U is nothing, so it must not reach Mark read either.
+        assertTrue(press(KEYCODE_G))
+        assertTrue(press(KEYCODE_S))
+        assertEquals(before + MailCommand.Archived + MailCommand.Starred, destinations)
+        assertTrue(press(KEYCODE_G))
+        assertFalse(press(KEYCODE_U))
+        assertTrue(press(KEYCODE_G))
+        assertFalse(press(KEYCODE_V))
         assertTrue(singles.isEmpty())
         assertTrue(press(KEYCODE_K))
         assertTrue(press(KEYCODE_G))
         time += 2000
         assertTrue(press(KEYCODE_E))
         assertEquals(listOf(KEYCODE_K, KEYCODE_E), singles)
+        assertTrue(press(KEYCODE_S))
+        assertTrue(press(KEYCODE_U))
+        assertFalse(press(KEYCODE_S, META_SHIFT_ON))
+        assertFalse(press(KEYCODE_U, META_CTRL_ON))
+        assertEquals(listOf(KEYCODE_K, KEYCODE_E, KEYCODE_S, KEYCODE_U), singles)
     }
 
     @Test fun onlyUnmodifiedPhysicalKeyDownsAreEligible() {

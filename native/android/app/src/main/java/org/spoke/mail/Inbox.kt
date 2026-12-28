@@ -193,13 +193,17 @@ internal class HeldPlace(private val list: LazyListState) {
     }
     val focus = LocalFocusManager.current
     var cursor by remember(vm.listing, vm.opened, vm.selected != null) { mutableStateOf<ThreadKey?>(null) }
+    // Only J/K selects a filing target. Ordinary focus can also move the highlight.
+    var filingRow by remember(vm.listing, vm.opened, vm.selected != null) { mutableStateOf<Row?>(null) }
     if (!vm.searching && vm.selected == null && !choosingSender) {
         // Visible keys survive new arrivals, changing section headings and a sync warning above the list.
         fun visibleKeys() = list.layoutInfo.visibleItemsInfo.mapNotNull { item ->
             val key = item.key as? List<*> ?: return@mapNotNull null
             ThreadKey(key[0] as String, key[1] as String)
         }
-        MailKeys(vm, messages, commands, chooseSender, current = { allowFirst ->
+        MailKeys(vm, messages, commands, chooseSender, filingRow = {
+            filingRow?.takeIf { it.key == cursor && it.key in visibleKeys() }
+        }, current = { allowFirst ->
             val visible = visibleKeys()
             val key = cursor?.takeIf { it in visible } ?: if (allowFirst) visible.firstOrNull() else null
             vm.page?.rows?.find { it.key == key }
@@ -209,7 +213,10 @@ internal class HeldPlace(private val list: LazyListState) {
             val next = adjacentMail(sections.values, notes.isNotEmpty(), current, visible.firstOrNull(), direction)
                 ?: return@MailKeys false
             focus.clearFocus()
-            if (vm.opened == null) cursor = next.value.key else vm.open(next.value)
+            if (vm.opened == null) {
+                cursor = next.value.key
+                filingRow = next.value
+            } else vm.open(next.value)
             val layout = list.layoutInfo
             val item = layout.visibleItemsInfo.find { it.index == next.index }
             if (item == null || item.offset < layout.viewportStartOffset || item.offset + item.size > layout.viewportEndOffset)
@@ -233,7 +240,10 @@ internal class HeldPlace(private val list: LazyListState) {
             }
             items(group, { it.itemKey }, { "row" }) { row ->
                 MailRow(vm, row, clock, split && row.key == vm.opened, Modifier,
-                    highlighted = vm.opened == null && row.key == cursor, queuedReply = row.key in queuedReplies, onFocus = { cursor = row.key })
+                    highlighted = vm.opened == null && row.key == cursor, queuedReply = row.key in queuedReplies, onFocus = {
+                        if (cursor != row.key) filingRow = null
+                        cursor = row.key
+                    })
             }
         }
         end(vm)
@@ -912,7 +922,9 @@ private class Filters(vm: Mailbox) {
 internal class MoreState {
     var snoozing by mutableStateOf(false)
     var labeling by mutableStateOf(false)
+    var moving by mutableStateOf(false)
     var grouping by mutableStateOf(false)
+    val filing get() = snoozing || labeling || moving
 }
 
 internal fun moveItems(vm: Mailbox, target: Target) = listOf(Folder.inbox, Folder.archive, Folder.spam)
@@ -924,16 +936,25 @@ internal fun labelItem(vm: Mailbox, accounts: List<String>, more: MoreState) =
     if (accounts.mapNotNull(vm::account).any { it.provider == Provider.gmail && !it.sample }) emptyList()
     else listOf(Item("Labels") { more.labeling = true })
 
-@Composable internal fun MoreDialogs(vm: Mailbox, target: Target, more: MoreState) {
+@Composable internal fun MoreDialogs(vm: Mailbox, target: Target, more: MoreState, valid: () -> Boolean = { true }) {
+    if (more.moving) {
+        Choice("Move to", moveItems(vm, target).map { it to it.text }, null, dismiss = { more.moving = false }) {
+            if (valid()) it.action()
+        }
+    }
     if (more.snoozing) {
         val clock = rememberClock()
         TimeSheet("Snooze until", laterTimes(clock.at(vm.now())), vm.now(), { more.snoozing = false },
-            note = "Snoozed mail returns to the inbox on this device. Android can delay it.") { vm.snooze(target, it, clock.full(it)) }
+            note = "Snoozed mail returns to the inbox on this device. Android can delay it.") {
+            if (valid()) vm.snooze(target, it, clock.full(it))
+        }
     }
-    if (more.labeling) Labels(vm, target) { more.labeling = false }
+    if (more.labeling) Labels(vm, target, dismiss = { more.labeling = false }) {
+        if (valid()) vm.act(target, it)
+    }
 }
 
-@Composable private fun Labels(vm: Mailbox, target: Target, dismiss: () -> Unit) {
+@Composable private fun Labels(vm: Mailbox, target: Target, dismiss: () -> Unit, applyLabel: (Mutation) -> Unit) {
     val open = (target as? Target.One)?.key == vm.opened && vm.opened != null
     val current = if (open) visibleLabels(vm.messages.flatMap { it.labels }) else emptyList()
     val accounts = if (target is Target.One) listOf(target.key.accountId) else vm.rows(target).map { it.accountId }.distinct()
@@ -944,14 +965,14 @@ internal fun labelItem(vm: Mailbox, accounts: List<String>, more: MoreState) =
     TextPrompt("Labels", "Add a label", "Add", max = if (imap) IMAP_LABEL else 120, problem = problem, dismiss = dismiss, extra = {
         current.forEach { label ->
             Line(label, inset = 0.dp, trailing = {
-                TextButton(onClick = { dismiss(); vm.act(target, Mutation.label(label, false)) }) { Text("Remove") }
+                TextButton(onClick = { dismiss(); applyLabel(Mutation.label(label, false)) }) { Text("Remove") }
             })
         }
         others.forEach { label ->
             Line(label, inset = 0.dp, trailing = {
-                TextButton(onClick = { dismiss(); vm.act(target, Mutation.label(label, true)) }) { Text("Add") }
-                if (!open) TextButton(onClick = { dismiss(); vm.act(target, Mutation.label(label, false)) }) { Text("Remove") }
+                TextButton(onClick = { dismiss(); applyLabel(Mutation.label(label, true)) }) { Text("Add") }
+                if (!open) TextButton(onClick = { dismiss(); applyLabel(Mutation.label(label, false)) }) { Text("Remove") }
             })
         }
-    }) { vm.act(target, Mutation.label(it, true)) }
+    }) { applyLabel(Mutation.label(it, true)) }
 }

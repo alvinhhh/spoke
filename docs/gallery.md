@@ -50,7 +50,7 @@ Open **Settings → Shortcuts** on Mac. Search by action or key. In the inbox, *
 
 ## Commands and search
 
-Press **⌘ K** on Mac or **Ctrl K** on Windows and Android to find a command. On Android, you can also tap **More → Commands**. Press **/** to search mail.
+Press **⌘ K** on Mac or iPad, or **Ctrl K** on Windows or Android, to find a command. On Android, you can also tap **More → Commands**. Press **/** to search mail.
 
 <p align="center">
   <a href="../.github/readme/mac-commands.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@2aa000b8fa8673a4548d4bbfb67bf174a5de90e3/.github/readme/mac-commands.png" width="49%" alt="Commands for the selected Work conversation"></a>
@@ -147,7 +147,7 @@ Check the sending address in the conversation or in **Outbox**. Choose **Change 
 
 ## Saved drafts
 
-On Mac and Windows, press **G** then **D** to open Drafts. Press **Enter** to resume a message. **Esc** saves it and returns to the list. If the recipients have changed, review them before you continue.
+Press **G** then **D** to open Drafts. On Mac and Windows, press **Enter** to resume a message. **Esc** saves it and returns to the list. If the recipients have changed, review them before you continue.
 
 <p align="center">
   <a href="../.github/readme/mac-drafts-light.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@c8ce54840dbcdbc4db84330af519e67ad4d4238f/.github/readme/mac-drafts-light.png" width="54%" alt="Two saved replies in the Mac Drafts mailbox"></a>

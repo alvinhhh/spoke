@@ -74,6 +74,7 @@ Press <kbd>Enter</kbd> to open a conversation. Press it again to reply. In the e
 
 | Action | Shortcut |
 |---|---|
+| Compose | C |
 | Next or previous conversation | J / K |
 | Reply in the reader | Enter or R |
 | Reply all, forward | A / F |
@@ -81,12 +82,16 @@ Press <kbd>Enter</kbd> to open a conversation. Press it again to reply. In the e
 | Select loaded conversations (up to 500) | ⌘ A on Mac · Ctrl A on Windows |
 | Clear selection | Esc on Mac · Ctrl Shift A on Windows |
 | Done (archive) | E |
-| Open Done | G then E |
-| [Open Drafts](docs/gallery.md#saved-drafts) | G then D on Mac, Windows and Android |
-| Move or label | V or L |
+| Star or remove star | S |
+| Mark read or unread | U |
+| Snooze | H |
+| Move or label | V or L (Android uses V for Move and L for Labels) |
+| Open Inbox, Done or All Mail | G then I, E or A |
+| Open [Drafts](docs/gallery.md#saved-drafts), Outbox or Sent | G then D, L or T |
+| Open Starred or Follow-ups | G then S or H |
 | Undo | Z |
 | [Search mail](docs/gallery.md#commands-and-search) | / |
-| [Command palette](docs/gallery.md#commands-and-search) | ⌘ K on Mac · Ctrl K on Windows and Android |
+| [Command palette](docs/gallery.md#commands-and-search) | ⌘ K on Mac and iPad · Ctrl K on Windows and Android |
 | Send | ⌘ Return on Mac · Ctrl Enter on Windows |
 | Send & Done | ⌘ Shift Return on Mac · Ctrl Shift Enter on Windows |
 

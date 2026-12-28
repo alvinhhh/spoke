@@ -16,8 +16,8 @@
 
 <p align="center">
   <a href="./docs/gallery.md#inbox"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@2aa000b8fa8673a4548d4bbfb67bf174a5de90e3/.github/readme/mac-split-dark.png">
-    <img width="100%" src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@2aa000b8fa8673a4548d4bbfb67bf174a5de90e3/.github/readme/mac-split.png" alt="The Mac inbox with mailboxes on the left, a revised quote open in the middle and Maya’s Work conversations on the right">
+    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-split-dark.png">
+    <img width="100%" src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-split.png" alt="The Mac inbox with mailboxes on the left, a revised quote open in the middle and Maya’s Work conversations on the right">
   </picture></a>
 </p>
 
@@ -28,7 +28,7 @@ Spoke connects directly to your mail server. Search works offline. The mail cach
 ## Screenshots
 
 <p align="center">
-  <a href="./.github/readme/mac-reply-compact-dark.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@aab735ce187f19b75acb99fcc5d8cbd3fabd105f/.github/readme/mac-reply-compact-dark.png" width="49%" alt="Replying from Work with the latest price above the editor on Mac"></a>
+  <a href="./.github/readme/mac-reply-compact-dark.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-reply-compact-dark.png" width="49%" alt="Replying from Work with the latest price above the editor on Mac"></a>
   <a href="./.github/readme/windows-matched-price.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/windows-matched-price.png" width="49%" alt="A Windows search for 800 finds the estimate and shows the revised price"></a>
 </p>
 
@@ -91,7 +91,7 @@ Press <kbd>Enter</kbd> to open a conversation. Press it again to reply. In the e
 
 **Done** archives a conversation. Press **Z** to undo or **G** then **E** to browse archived mail. When the last conversation leaves the inbox, [Inbox clear](docs/gallery.md#inbox-zero) links to **Done**.
 
-On Mac, iPhone and Windows, choose **Send & Done** from the arrow beside **Send**. On Android, tap **Send & Done** in the reply toolbar. It files the conversation after the reply goes out. Pick a time first for **Schedule & Done**. New replies stay in the inbox.
+**Send & Done** moves the conversation to Done after the reply goes out. New replies return to the inbox. On Mac and Android, use the reply toolbar. On iPhone, Windows or a narrow Mac window, open the arrow beside **Send**. Pick a time first for **Schedule & Done**.
 
 [Undo send](docs/gallery.md#undo-send) reopens the draft. You have 10 seconds by default. Choose 5, 10, 20 or 30 seconds in **Settings**. To reschedule a reply, choose [Change time](docs/gallery.md#scheduled-mail) in the conversation. If you have several replies queued, pick one in **Outbox**.
 

@@ -11,7 +11,7 @@ The left sidebar switches mailboxes. The right sidebar shows the selected contac
 Select the unread count on a desktop or the filter in the mobile inbox to see unread conversations. To include Done and Snoozed, search for `is:unread`.
 
 <p align="center">
-  <a href="../.github/readme/mac-split.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@2aa000b8fa8673a4548d4bbfb67bf174a5de90e3/.github/readme/mac-split.png" width="100%" alt="Mac reading pane with the inbox, a revised quote and Maya’s Work correspondence"></a>
+  <a href="../.github/readme/mac-split.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-split.png" width="100%" alt="Mac reading pane with the inbox, a revised quote and Maya’s Work correspondence"></a>
 </p>
 
 [Dark mode](../.github/readme/mac-split-dark.png) · [Narrow window](../.github/readme/mac-split-narrow.png) · [Contact panel](../.github/readme/mac-split-narrow-contact.png) · [Inbox only](../.github/readme/mac-inbox.png) · [Dark inbox](../.github/readme/mac-inbox-dark.png)
@@ -52,13 +52,14 @@ Press **⌘ K** on Mac or **Ctrl K** on Windows to find a command. Press **/** t
 
 <p align="center">
   <a href="../.github/readme/mac-commands.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@2aa000b8fa8673a4548d4bbfb67bf174a5de90e3/.github/readme/mac-commands.png" width="49%" alt="Commands for the selected Work conversation"></a>
-  <a href="../.github/readme/mac-search.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/mac-search.png" width="49%" alt="Search for a filing renewal across accounts"></a>
+  <a href="../.github/readme/mac-search.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-search.png" width="49%" alt="Search for a filing renewal across accounts"></a>
 </p>
 
-Narrow the results to unread mail, starred conversations or messages with attachments. **Clear filters** keeps the rest of the query.
+On Mac, iPhone and Android, choose **From** and enter a name or email address. Combine it with **Unread**, **Starred** or **Attachments**. **Clear filters** keeps the rest of the query.
 
 <p align="center">
-  <a href="../.github/readme/mac-search-filters.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@588b8df55b2ef6f6cbc9061285e2bfafd06a1dc8/.github/readme/mac-search-filters.png" width="78%" alt="A search for mail with attachments, with Unread and Starred available below the search field"></a>
+  <a href="../.github/readme/mac-search-filters.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-search-filters.png" width="49%" alt="Search results filtered to mail with attachments"></a>
+  <a href="../.github/readme/mac-search-from.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-search-from.png" width="49%" alt="Filtering those results by sender with Maya Patel in the From field"></a>
 </p>
 
 [Search on Windows](../.github/readme/windows-search.png) · [Search on Android](../.github/readme/android-search.png)
@@ -97,15 +98,15 @@ Press **C** to compose. In **All accounts**, choose the sending address first. S
 
 ## Replies
 
-Press **Enter** or **Return** in the reader to reply from the address that received the message. On Mac, iPhone and Windows, the arrow beside **Send** opens **Send & Done**.
+Press **Enter** or **Return** in the reader to reply from the address that received the message. Choose **Send & Done** in the reply toolbar on Mac or Android. On iPhone, Windows or a narrow Mac window, open the arrow beside **Send**.
 
 <p align="center">
-  <a href="../.github/readme/mac-reply-history.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@aab735ce187f19b75acb99fcc5d8cbd3fabd105f/.github/readme/mac-reply-history.png" width="49%" alt="A Work reply below both price quotes"></a>
-  <a href="../.github/readme/mac-reply-compact-dark.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@aab735ce187f19b75acb99fcc5d8cbd3fabd105f/.github/readme/mac-reply-compact-dark.png" width="49%" alt="The latest message and the reply in a smaller window"></a>
+  <a href="../.github/readme/mac-reply-history.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-reply-history.png" width="49%" alt="A Work reply below both price quotes"></a>
+  <a href="../.github/readme/mac-reply-compact-dark.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-reply-compact-dark.png" width="49%" alt="The latest message and the reply in a smaller window"></a>
 </p>
 
 <p align="center">
-  <a href="../.github/readme/mac-reply-split.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@aab735ce187f19b75acb99fcc5d8cbd3fabd105f/.github/readme/mac-reply-split.png" width="54%" alt="A Mac reply in the reading pane with the inbox and contact history still visible"></a>
+  <a href="../.github/readme/mac-reply-split.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-reply-split.png" width="54%" alt="A Mac reply in the reading pane with the inbox and contact history still visible"></a>
   <a href="../.github/readme/windows-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/windows-reply.png" width="45%" alt="The original quote and an inline reply from Work on Windows"></a>
 </p>
 
@@ -119,11 +120,11 @@ Press **Enter** or **Return** in the reader to reply from the address that recei
 
 ## Undo send
 
-Click **Undo** or press **Z** to reopen the reply while the timer runs. With **Send & Done**, the reader advances to the next conversation and the notice names the reply. On Mac, choose **Settings → General → Undo send** to change the delay.
+On Mac, click **Undo send** or press **Z** to reopen the reply. If you move on to another conversation, the notice still shows the sending account, subject and time left. Change the delay in **Settings → General → Undo send**.
 
 <p align="center">
-  <a href="../.github/readme/mac-scheduled-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@8bb5eb2aa34d66938f9dd770cb6fea54070f59d8/.github/readme/mac-scheduled-reply.png" width="49%" alt="A scheduled reply with the delivery time above Schedule in split view"></a>
-  <a href="../.github/readme/mac-send-undo.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@dc7c4c2b759a28c018f517c9be6988b45652a176/.github/readme/mac-send-undo.png" width="49%" alt="The inbox remains available while Undo is on screen"></a>
+  <a href="../.github/readme/mac-scheduled-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-scheduled-reply.png" width="49%" alt="A scheduled reply with the delivery time above Schedule in split view"></a>
+  <a href="../.github/readme/mac-send-undo.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-send-undo.png" width="49%" alt="An Undo send countdown for a work reply while a personal conversation is open"></a>
 </p>
 
 ## Scheduled mail
@@ -131,8 +132,8 @@ Click **Undo** or press **Z** to reopen the reply while the timer runs. With **S
 For one scheduled reply, choose **Change time** or **Cancel send** in the conversation. If you see **Open Outbox**, check the recipient and delivery time there. Changing the time keeps the message queued. Canceling saves it in Drafts. On Windows, open the saved send time and choose **Remove time** to keep the follow-up. Choose **Send** when you’re ready.
 
 <p align="center">
-  <a href="../.github/readme/mac-scheduled-undo.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@dc7c4c2b759a28c018f517c9be6988b45652a176/.github/readme/mac-scheduled-undo.png" width="49%" alt="Outbox and Undo on the scheduled reply notice"></a>
-  <a href="../.github/readme/mac-pending-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@8bb5eb2aa34d66938f9dd770cb6fea54070f59d8/.github/readme/mac-pending-reply.png" width="49%" alt="A reply to Maya with its delivery time, Change time and Cancel send"></a>
+  <a href="../.github/readme/mac-scheduled-undo.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-scheduled-undo.png" width="49%" alt="Outbox and Cancel send on the scheduled reply notice"></a>
+  <a href="../.github/readme/mac-pending-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-pending-reply.png" width="49%" alt="A reply to Maya with its delivery time, Change time and Cancel send"></a>
 </p>
 
 <p align="center">
@@ -168,7 +169,7 @@ Click **Done** or press **E** to archive a conversation. Press **Z** to undo. La
 On Mac, **Select all** selects the conversations loaded in the list. Choose **Clear selection** to start over.
 
 <p align="center">
-  <a href="../.github/readme/mac-done.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@8bb5eb2aa34d66938f9dd770cb6fea54070f59d8/.github/readme/mac-done.png" width="49%" alt="The next conversation is selected and Undo appears below the list"></a>
+  <a href="../.github/readme/mac-done.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-done.png" width="49%" alt="The next conversation is selected and Undo appears below the list"></a>
   <a href="../.github/readme/mac-selection.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@8bb5eb2aa34d66938f9dd770cb6fea54070f59d8/.github/readme/mac-selection.png" width="49%" alt="24 conversations selected on Mac with Done, Snooze and Move or label in the sidebar"></a>
 </p>
 
@@ -183,7 +184,7 @@ On Mac, **Select all** selects the conversations loaded in the list. Choose **Cl
 Spoke checks the selected accounts before showing **Inbox clear**. If all remaining conversations are snoozed, choose **View Snoozed**. A filtered list with no matches offers a way back to the inbox or the full search.
 
 <p align="center">
-  <a href="../.github/readme/mac-inbox-clear.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@588b8df55b2ef6f6cbc9061285e2bfafd06a1dc8/.github/readme/mac-inbox-clear.png" width="78%" alt="Two clear inboxes on Mac with Go to Done and Undo for the last 24 conversations"></a>
+  <a href="../.github/readme/mac-inbox-clear.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-inbox-clear.png" width="78%" alt="Two clear inboxes on Mac with Go to Done and Undo for the last 24 conversations"></a>
 </p>
 
 ## Follow-ups

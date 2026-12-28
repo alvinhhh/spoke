@@ -4,11 +4,9 @@ using Microsoft.UI;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
-using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
-using Microsoft.UI.Xaml.Media.Imaging;
 using Windows.Foundation;
 using Windows.UI.ViewManagement;
 
@@ -389,126 +387,11 @@ internal sealed partial class Workspace : Window
         timer.Stop();
         ResetInboxCounts();
         RefreshContextSidebar(false);
+        ResetOpenActivity();
         pendingByAccount.Clear();
         alerts?.Stop();
         pages.Cancel(); threads.Cancel(); draftReads.Cancel(); online.Cancel(); suggestions.Cancel(); login.Cancel();
         work.Cancel();
-    }
-
-    private void StartPage(StackPanel page)
-    {
-        timer.Stop();
-        page.MaxWidth = 440;
-        page.Margin = new(24);
-        page.VerticalAlignment = VerticalAlignment.Center;
-        AutomationProperties.SetLandmarkType(page, AutomationLandmarkType.Main);
-        stage.Children.Clear();
-        UpdateSidebarButtons();
-        RefreshContextSidebar(false);
-        PlaceGuide();
-        stage.Children.Add(new ScrollViewer { Content = page });
-        Title = "Spoke";
-    }
-
-    private void Recover(Exception problem) => StartPage(Column(12, Theme.Text("Couldn’t open mail on this device", Theme.Heading),
-        Theme.Text(Explain(problem)), Action("Try again", Start),
-        vault.UsingSample ? Action("Open connected mail", () => Open(false), quiet: true) : Action("Try sample inbox", () => Open(true), quiet: true)));
-
-    private static async Task ShowMark(Image image)
-    {
-        // The mark is part of the executable. First launch never downloads artwork.
-        try
-        {
-            using var icon = typeof(Workspace).Assembly.GetManifestResourceStream("Spoke.icon.svg");
-            if (icon == null) return;
-            using var stream = icon.AsRandomAccessStream();
-            var source = new SvgImageSource();
-            if (await source.SetSourceAsync(stream) == SvgImageSourceLoadStatus.Success)
-                image.Source = source;
-        }
-        catch (Exception) { image.Visibility = Visibility.Collapsed; }
-    }
-
-    private void Welcome()
-    {
-        var icon = new Image { Width = 32, Height = 32 };
-        AutomationProperties.SetAccessibilityView(icon, AccessibilityView.Raw);
-        var name = Theme.Text("Spoke", Theme.Body);
-        name.FontSize = 22;
-        name.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
-        name.VerticalAlignment = VerticalAlignment.Center;
-        var brand = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Children = { icon, name } };
-
-        Button WelcomeAction(string label, string glyph, Func<Task> run, bool primary = false, string? detail = null)
-        {
-            var button = Action(label, run);
-            if (primary) button.Style = Theme.Get<Style>("AccentButtonStyle");
-            button.HorizontalAlignment = HorizontalAlignment.Stretch;
-            button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
-            button.VerticalContentAlignment = VerticalAlignment.Center;
-            button.MinHeight = 52;
-            button.Padding = new(16, 14, 16, 14);
-            button.CornerRadius = new(8);
-            AutomationProperties.SetName(button, label);
-
-            var symbol = Theme.Icon(glyph);
-            var arrow = Theme.Icon("\uE76C");
-            arrow.FontSize = 12;
-            AutomationProperties.SetAccessibilityView(symbol, AccessibilityView.Raw);
-            AutomationProperties.SetAccessibilityView(arrow, AccessibilityView.Raw);
-            var title = new TextBlock
-            {
-                Text = label, TextWrapping = TextWrapping.Wrap,
-                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold
-            };
-            var copy = Column(4, title);
-            if (detail != null)
-            {
-                var note = Theme.Text(detail, Theme.Secondary);
-                note.TextWrapping = TextWrapping.Wrap;
-                copy.Children.Add(note);
-                AutomationProperties.SetHelpText(button, detail);
-            }
-            var content = new Grid { ColumnSpacing = 12 };
-            content.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-            content.ColumnDefinitions.Add(new() { Width = new(1, GridUnitType.Star) });
-            content.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-            Place(content, symbol, 0);
-            Place(content, copy, 0, 1);
-            Place(content, arrow, 0, 2);
-            button.Content = content;
-            return button;
-        }
-
-        bool google = Accounts.Configured(Provider.Gmail), microsoft = Accounts.Configured(Provider.Graph);
-        var connect = Column(10);
-        if (google) connect.Children.Add(WelcomeAction("Connect Google", "\uE77B", () => SignIn(Provider.Gmail), primary: true));
-        if (microsoft) connect.Children.Add(WelcomeAction("Connect Microsoft", "\uE77B", () => SignIn(Provider.Graph), primary: !google));
-        connect.Children.Add(WelcomeAction("Connect by email address", "\uE8F2", ConnectOther, primary: !google && !microsoft));
-
-        string availability = (google, microsoft) switch
-        {
-            (true, true) => "IMAP or POP: connect by email address.",
-            (true, false) => "Microsoft sign-in is unavailable in this build. Use IMAP or POP for other mailboxes.",
-            (false, true) => "Google sign-in is unavailable in this build. Use IMAP or POP for other mailboxes.",
-            _ => "IMAP or POP. Google and Microsoft sign-in are unavailable in this build."
-        };
-        var availabilityNote = Theme.Text(availability, Theme.Secondary);
-        availabilityNote.TextWrapping = TextWrapping.Wrap;
-        availabilityNote.Margin = new(2, 2, 2, 0);
-        connect.Children.Add(availabilityNote);
-        var sampleButton = WelcomeAction("Try sample inbox", "\uE8A5", () => Open(true),
-            detail: "Fictional mail. Sending is disabled.");
-        var heading = Theme.Text("Connect a mailbox", Theme.Heading);
-        heading.FontSize = 30;
-        heading.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
-        heading.TextWrapping = TextWrapping.Wrap;
-        var description = Theme.Text("Mail is kept on this device.", Theme.Secondary);
-        description.FontSize = 14;
-        description.TextWrapping = TextWrapping.Wrap;
-        var divider = new Microsoft.UI.Xaml.Shapes.Rectangle { Style = Theme.Get<Style>("LineStyle") };
-        StartPage(Column(24, brand, Column(8, heading, description), connect, divider, sampleButton, HelpLinks()));
-        _ = ShowMark(icon);
     }
 
     private async Task Home()
@@ -578,10 +461,18 @@ internal sealed partial class Workspace : Window
 
     private async Task Sync()
     {
-        if (mail == null || sample || accounts.Length == 0) return;
+        if (mail == null || sample || accounts.Length == 0 || pump.Running) return;
         var current = pump;
-        await current.Run(accounts, () => Run(async () => { CheckAlerts(); await ReloadAfterSync(); }), work.Token);
-        if (current == pump && !current.Running) ShowSync();
+        var running = current.Run(accounts, () => Run(async () => { CheckAlerts(); await ReloadAfterSync(); }), work.Token);
+        RefreshInboxCoverage();
+        await running;
+        if (current == pump && !current.Running)
+        {
+            ShowSync();
+            // The last change callback runs before the pump settles its status.
+            // Even a page with no changed rows can finish initial Inbox coverage.
+            if (ShowingInboxCoverage && !Rows.Any()) await ReloadAfterSync();
+        }
     }
 
     private async Task Refresh()
@@ -812,6 +703,8 @@ internal sealed partial class Workspace : Window
 
     private void EndSync()
     {
+        RefreshContextSidebar(false);
+        ResetOpenActivity();
         online.Cancel();
         work.Cancel();
         work = new();
@@ -826,6 +719,7 @@ internal sealed partial class Workspace : Window
         accounts = updated;
         ResetInboxCounts();
         RefreshContextSidebar(false);
+        ResetOpenActivity();
         if (!closing) _ = alerts?.AccountsChanged();
         bool Gone(string? id) => id != null && accounts.All(a => a.Id != id);
         if (Gone(composer?.Account.Id)) CloseComposer();

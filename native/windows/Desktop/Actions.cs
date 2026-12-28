@@ -10,6 +10,7 @@ internal sealed partial class Workspace
     private sealed record Reversal(Func<Task> Run, long? Until, Func<string>? Completion, Func<string?>? RetryMessage) : IUndoStep
     {
         public string? Account { get; init; }
+        public SendUndo? Send { get; init; }
     }
 
     private void ForgetOtherAccountUndo(string? account)
@@ -40,11 +41,24 @@ internal sealed partial class Workspace
     private bool acting { get => alone || changes.Busy; set => alone = value; }
 
     private Task Archive() => Archive(Targets);
-    private Task Archive(Entry[] rows) => Change(rows, "archived", (store, keys) => store.Mutate(keys, Mutation.Archive), leaves: true, archive: true);
+    private bool CanFinish(Entry[] rows, bool checkReader = true) => rows.Length > 0 && rows.All(entry =>
+    {
+        if (entry is not { Source: Row expected, Thread: not null } || !expected.InInbox) return false;
+        var current = (Rows.FirstOrDefault(row => row.Key == entry.Key)?.Source as Row) ?? expected;
+        if (!current.InInbox || current.HasNewMessagesSince(expected)) return false;
+        return !checkReader || !(panes || detail) || shown?.Thread != entry.Thread ||
+            !readerHasNewMessage && readerRow != null && !current.HasNewMessagesSince(readerRow);
+    });
+    private Task Archive(Entry[] rows) => CanFinish(rows)
+        ? Change(rows, "archived", (store, keys) => CanFinish(rows, checkReader: false) ? store.Mutate(keys, Mutation.Archive)
+            : Task.FromResult(new Receipt("", 0)), leaves: true, archive: true)
+        : Task.CompletedTask;
     private Task Trash() => Trash(Targets);
     private Task Trash(Entry[] rows) => rows.Length > 0 && rows.All(r => r.Source is DraftRow) ? Discard([.. rows.Select(r => (DraftRow)r.Source)])
         : Change(rows, "moved to trash", (store, keys) => store.Mutate(keys, Mutation.Trash), leaves: true);
-    private Task ToInbox() => Change(Targets, "moved to the inbox", (store, keys) => store.Mutate(keys, Mutation.MoveTo("inbox")));
+    private Task ToInbox() => ToInbox(Targets);
+    private Task ToInbox(Entry[] rows) => Change(rows, "moved to the inbox", (store, keys) => store.Mutate(keys, Mutation.MoveTo("inbox")),
+        leaves: place.View == View.Archive && Query == "");
 
     private static string StarLabel(Entry[] rows) => rows.Length > 0 && rows.All(r => r.Starred) ? "Remove star" : "Star";
     private Task ToggleStar() => ToggleStar(Targets);
@@ -130,7 +144,7 @@ internal sealed partial class Workspace
         // A draft on the page gives way. One beside the list can stay open.
         if (alone || (composer != null && !panes && !await Leave())) return;
         // Saving the draft takes time, in which other work can start or the store can change.
-        if (closing || alone || store != mail || keys.Any(key => chosen != null && key.AccountId != chosen) ||
+        if (closing || alone || store != mail || (archive && !CanFinish(rows)) || keys.Any(key => chosen != null && key.AccountId != chosen) ||
             changes.Add(store, keys, done, reread: !leaves, archive: archive, unified: chosen == null) is not ConversationChange change) return;
         archived = null;
         await InTurn(change, async () =>
@@ -201,6 +215,7 @@ internal sealed partial class Workspace
         if (closing) return;
         if (chosen != null && keys.Any(key => key.AccountId != chosen))
         {
+            if (done == "archived") done = "marked done";
             Notify(result.Changed == 1 ? $"Conversation {done} in another account."
                 : $"{result.Changed} conversations {done} in another account.");
             return;
@@ -220,9 +235,9 @@ internal sealed partial class Workspace
 
     // The notice goes away by itself. Undo stays on its key and in the menus until something replaces it or its time is over.
     private void Offer(string message, Func<Task> run, long? until = null, Func<string>? completion = null,
-        Func<string?>? retryMessage = null, int noticeSeconds = 20, string? account = null)
+        Func<string?>? retryMessage = null, int noticeSeconds = 20, string? account = null, SendUndo? send = null)
     {
-        var step = new Reversal(run, until, completion, retryMessage) { Account = account };
+        var step = new Reversal(run, until, completion, retryMessage) { Account = send?.Item.AccountId ?? account, Send = send };
         if (!MatchesMailbox(step)) return;
         lastLabelUndo = null;
         last = step;
@@ -237,7 +252,9 @@ internal sealed partial class Workspace
         if (notice.ActionButton is Button button) button.Tag = step;
     }
 
-    private Task Undo() => Undo(last);
+    // While the editor hands a send to the store, the previous ticket is still
+    // current. A generic keyboard/toolbar Undo must never withdraw that message.
+    private Task Undo() => finishing ? Task.CompletedTask : Undo(last);
 
     private async Task Undo(IUndoStep? step)
     {
@@ -334,7 +351,7 @@ internal sealed partial class Workspace
         {
             if (last is ConversationChange previous && MatchesMailbox(previous) && previous.Notice is string message)
             {
-                if (previous.ArchiveNumber == 1) message = "Archive 1: " + message;
+                if (previous.ArchiveNumber == 1) message = "Done 1: " + message;
                 NotifyUndo(Undone + " " + message, previous);
                 UpdateCommands();
             }

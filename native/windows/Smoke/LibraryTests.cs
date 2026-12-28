@@ -862,7 +862,7 @@ internal static class LibraryTests
         That(Label(match with { At = At(today.AddHours(9)) }) == "Earlier match · 09:00", "Today needs only the time");
         That(Label(match with { At = At(today.AddDays(-3).AddHours(9)), Folder = "sent" }) == "Earlier match · Mon 09:00 · Sent", "This week names the day");
         That(Label(match with { At = At(today.AddDays(-30)), Field = MatchField.Sender }) == "Earlier match · Aug 25 · From", "Older mail has a date");
-        That(Label(match with { Earlier = false, Folder = "archive", Field = MatchField.Filename }) == "Archive · File", "The latest message has its time in the row");
+        That(Label(match with { Earlier = false, Folder = "archive", Field = MatchField.Filename }) == "Done · File", "The latest message has its time in the row");
         That(Label(match with { At = At(today.AddHours(9)), Folder = "drafts" }) == "Draft · 09:00", "A draft is not earlier mail");
         That(match.Spoken(culture).StartsWith("Found in an earlier message from ") && match.Spoken(culture).EndsWith(": Text"), "Say where it was found first");
         That(!(match with { Earlier = false, Highlights = [] }).Informative, "A filter alone adds nothing to the latest message");

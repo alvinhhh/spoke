@@ -19,7 +19,7 @@ public sealed record SearchMatch([property: JsonRequired] string MessageId, [pro
     private bool Draft => Folder == "drafts";
     private string Place => Folder switch
     {
-        "inbox" or "drafts" => "", "archive" => "Archive", "sent" => "Sent", "trash" => "Trash", "spam" => "Spam", _ => "Other folder"
+        "inbox" or "drafts" => "", "archive" => "Done", "sent" => "Sent", "trash" => "Trash", "spam" => "Spam", _ => "Other folder"
     };
 
     // A filter such as is:unread finds the latest message without a passage. The row then says everything already.

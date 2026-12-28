@@ -395,6 +395,9 @@ public sealed partial class Mail : IAsyncDisposable
         Call<Unit>(new { op = "discard", accountId, draftId, expectedRevision }, lane: edits);
     public Task<Outgoing> Queue(Draft draft, string? sender = null, long? expectedRevision = null, bool acknowledgeMissing = false) =>
         Call<Outgoing>(new { op = "queue", draft, sender, expectedRevision, acknowledgeMissing }, lane: edits);
+    // The engine archives original inbox messages after submission; the same ticket supports cancellation before delivery.
+    public Task<Outgoing> QueueAndDone(Draft draft, string? sender = null, long? expectedRevision = null, bool acknowledgeMissing = false) =>
+        Call<Outgoing>(new { op = "queueAndDone", draft, sender, expectedRevision, acknowledgeMissing }, lane: edits);
     public Task<Outgoing[]> Outbox(string? accountId = null) => Call<Outgoing[]>(new { op = "outbox", accountId });
     public async Task<Draft> CancelSend(Outgoing item)
     {
@@ -404,6 +407,8 @@ public sealed partial class Mail : IAsyncDisposable
         if (draft.AccountId != item.AccountId || draft.Id != item.DraftId) throw new MailException("wrongAccount");
         return draft;
     }
+    // What became of this one send: queued, sending, failed, uncertain, submitted or withdrawn.
+    public Task<string> SendState(Outgoing item) => Call<string>(new { op = "sendState", item.AccountId, item.DraftId, item.Ticket });
     public Task Tick() => Call<Unit>(new { op = "tick" }, lane: edits);
     public Task<Changes> Changes(long since) => Call<Changes>(new { op = "changes", since });
     // Removing can also withdraw a sign-in at its provider, which takes as long as the network does. It shares the lane of

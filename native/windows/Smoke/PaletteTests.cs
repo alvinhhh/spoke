@@ -35,6 +35,17 @@ internal static class PaletteTests
         foreach (var query in new[] { "go to reminders", "reminder", "follow ups", "followup", "follow-ups" })
             That(PaletteSearch.Matches("Go to Follow-ups", query), query);
         That(!PaletteSearch.Matches("Done with reminder", "go to reminders"), "navigation does not complete a reminder");
+        foreach (var query in new[] { "Done", "archive", "  ARCHIVE  " })
+            That(PaletteSearch.Matches("Done", query), "archive action alias: " + query);
+        foreach (var query in new[] { "go to done", "go to archive", "archive", "done" })
+            That(PaletteSearch.Matches("Go to Done", query), "Done navigation alias: " + query);
+        That(!PaletteSearch.Matches("Done with reminder", "archive") &&
+            !PaletteSearch.Matches("Go to Follow-ups", "archive"), "archive aliases do not complete or navigate to reminders");
+        That(!PaletteSearch.Matches("Done", "go to archive"), "navigation does not run the Done action");
+        That(PaletteSearch.Matches("Move to Inbox", "restore") && PaletteSearch.Matches("Move to Inbox", "return inbox"),
+            "restore conversations from Done");
+        That(!PaletteSearch.Matches("Go to Archive", "done") &&
+            !PaletteSearch.Matches("Go to Archive projects", "done"), "literal provider folders retain their names");
         return Task.CompletedTask;
     }
 }

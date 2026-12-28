@@ -90,6 +90,136 @@ internal sealed partial class Workspace
         return (true, message == suggested ? null : message);
     }
 
+    private async Task<(bool Apply, string? Edit)> ReviewWriting(Draft original, DeviceModelProposal proposal,
+        DeviceModelRequest request, Mail.DeviceModelClient client, Func<bool> current, CancellationToken ct)
+    {
+        if (!proposal.Text.StartsWith(proposal.Message, StringComparison.Ordinal)) throw new MailException("invalid");
+        if (composer is not { } open) return (false, null);
+        var session = open.Session;
+        var edited = Input("Proposed message", lines: true);
+        edited.Text = proposal.Message;
+        AutomationProperties.SetAutomationId(edited, "DeviceModelReviewMessage");
+        var note = DialogNote();
+        AutomationProperties.SetAutomationId(note, "DeviceModelReviewWarnings");
+        AutomationProperties.SetName(note, "Message warnings");
+        var excerpts = SourceReview(request.Sources, request.Omitted, request.Withheld, request.Shortened);
+        AutomationProperties.SetAutomationId(excerpts, "DeviceModelReviewSources");
+        var content = Column(10, Theme.Text("Check facts and commitments. Warnings can miss errors."), edited, excerpts);
+        if (proposal.Text.Length > proposal.Message.Length)
+        {
+            content.Children.Add(Theme.Text("Retained text", Theme.Strong));
+            content.Children.Add(ModelText(proposal.Text[proposal.Message.Length..]));
+        }
+        content.Children.Add(Theme.Text("Current message", Theme.Strong));
+        content.Children.Add(ModelText(original.Body.Length == 0 ? "(Empty)" : original.Body));
+        var page = ModelPage(content);
+        var layout = new Grid { MinWidth = DialogWidth, MaxHeight = page.MaxHeight };
+        layout.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
+        layout.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        var warningPage = new ScrollViewer { Content = note, MaxHeight = layout.MaxHeight * .4 };
+        Grid.SetRow(warningPage, 1);
+        layout.Children.Add(page);
+        layout.Children.Add(warningPage);
+        var form = new ContentDialog
+        {
+            Title = "Review local draft", Content = layout, PrimaryButtonText = "Replace message",
+            CloseButtonText = "Keep current", DefaultButton = ContentDialogButton.Close, IsPrimaryButtonEnabled = false
+        };
+        AutomationProperties.SetAutomationId(form, "DeviceModelReview");
+        var checks = new QuerySlot();
+        bool live = true;
+        string? reviewed = null;
+        string Message() => edited.Text.ReplaceLineEndings("\n").TrimEnd();
+        bool Current() => live && !ct.IsCancellationRequested && !closing && !finishing && composer == open &&
+            open.Account.Id == original.AccountId && proposal.AccountId == original.AccountId &&
+            proposal.DraftId == original.Id && proposal.ThreadId == original.ThreadId &&
+            request.AccountId == original.AccountId && request.DraftId == original.Id && request.ThreadId == original.ThreadId &&
+            proposal.ExpiresAt > Now && current() && live && session.Current == original;
+        void EndReview()
+        {
+            live = false;
+            checks.Cancel();
+            form.IsPrimaryButtonEnabled = false;
+        }
+        void Invalidate()
+        {
+            EndReview();
+            if (dialog == form) form.Hide();
+        }
+        async Task RefreshWarnings()
+        {
+            checks.Cancel();
+            reviewed = null;
+            form.IsPrimaryButtonEnabled = false;
+            if (!Current())
+            {
+                Say(note, "The draft or review changed. Keep the current message and start a new preview.", InfoBarSeverity.Warning);
+                return;
+            }
+            var message = Message();
+            if (string.IsNullOrWhiteSpace(message) || Proposal.TooLong(message))
+            {
+                Say(note, "Enter a message of up to 16,384 characters.", InfoBarSeverity.Warning);
+                return;
+            }
+            // Clear old warnings immediately, including while an earlier preview is still returning.
+            Say(note, "Checking message…");
+            var source = checks.Start();
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, source.Token);
+            try
+            {
+                await Task.Delay(250, linked.Token);
+                var preview = await Task.Run(() => client.Preview(original, proposal,
+                    message == proposal.Message ? null : message, linked.Token), linked.Token);
+                if (!checks.Active(source) || linked.IsCancellationRequested || !Current() || Message() != message) return;
+                Say(note, preview.Warnings.Length == 0 ? "No warnings found." : string.Join("\n", preview.Warnings.Select(WarningLine)),
+                    preview.Warnings.Length == 0 ? InfoBarSeverity.Informational : InfoBarSeverity.Warning);
+                reviewed = message;
+                form.IsPrimaryButtonEnabled = true;
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception)
+            {
+                if (!checks.Active(source) || linked.IsCancellationRequested || !Current() || Message() != message) return;
+                Say(note, "Couldn’t check this message. Edit it to retry, or keep the current message.", InfoBarSeverity.Error);
+            }
+            finally { checks.Finish(source); }
+        }
+
+        async void Changed(object sender, TextChangedEventArgs args) => await RefreshWarnings();
+        edited.TextChanged += Changed;
+        session.Changed += Invalidate;
+        session.Copied += Invalidate;
+        form.PrimaryButtonClick += (_, e) =>
+        {
+            // The control can already hold new text before TextChanged is delivered.
+            e.Cancel = reviewed == null || reviewed != Message() || !Current();
+            if (!e.Cancel) EndReview();
+        };
+        form.CloseButtonClick += (_, _) => EndReview();
+        form.Closing += (_, _) => EndReview();
+        using var canceled = ct.Register(() => { DispatcherQueue.TryEnqueue(Invalidate); });
+        ContentDialogResult choice;
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!Current()) return (false, null);
+            _ = RefreshWarnings();
+            choice = await Show(form);
+        }
+        finally
+        {
+            edited.TextChanged -= Changed;
+            session.Changed -= Invalidate;
+            session.Copied -= Invalidate;
+            EndReview();
+        }
+        if (choice != ContentDialogResult.Primary || ct.IsCancellationRequested || reviewed == null ||
+            reviewed != Message() || !current() || composer != open || session.Current != original || proposal.ExpiresAt <= Now)
+            return (false, null);
+        return (true, reviewed == proposal.Message ? null : reviewed);
+    }
+
     private async Task AskModel()
     {
         if (closing || finishing || composer is not { Account.Sample: true } open || dialog != null || open.ModelProgress.IsOpen) return;

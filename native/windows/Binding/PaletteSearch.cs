@@ -6,6 +6,9 @@ public static class PaletteSearch
     {
         var aliases = name switch
         {
+            "Done" => "archive",
+            "Go to Done" => "archive",
+            "Move to Inbox" => "restore return",
             "Show reading pane" or "Hide reading pane" => "split view preview side by side layout",
             "Show context sidebar" or "Hide context sidebar" => "contacts contact details right sidebar layout",
             "Show mailbox sidebar" or "Hide mailbox sidebar" => "mailboxes folders left sidebar layout",

@@ -11,6 +11,7 @@ internal static class TrackingTests
     public static readonly (string Name, Func<Task> Run)[] All =
     [
         ("tracking requests of one mailbox", Requests), ("image service confirmed by its exact address", Approval),
+        ("sample opens toggle preserves receipt requests", SampleOpens),
         ("draft close captures edits made during a tracking save", LeaveDuringChoice),
         ("slow tracking choice", Slow), ("tracking choice that cannot be saved", Refused), ("tracking settings that cannot be read", Unreadable),
         ("tracking choice under another draft ID", Moved), ("replaced image service", Replaced),
@@ -172,6 +173,32 @@ internal static class TrackingTests
         "https://sam@images.example.org", "https://sam:pw@images.example.org", "https://@images.example.org", "https://images", "https://127.0.0.1", "https://[::1]",
         "https:\\\\images.example.org", "https://images.example.org:99999", "https://bücher.example.org", "https://images.example.org, https://other.example.org", "ftp://images.example.org"
     ];
+
+    private static async Task SampleOpens()
+    {
+        var asked = new ConcurrentQueue<string>();
+        var sample = Work with { Sample = true };
+        var saved = Nothing with { Sample = true, Receipt = true };
+        await using var mail = new Mail(new Script().On("tracking", request =>
+        {
+            asked.Enqueue(request.GetRawText());
+            That(Text(request, "action") == "configure" && Text(request, "origin") == Service && Field<bool>(request, "confirmed"),
+                "Sample opens use the existing confirmed configuration with its example origin");
+            return saved = saved with { Origin = Service, Pixel = Field<bool>(request, "pixel"), Receipt = Field<bool>(request, "receipt") };
+        }));
+        var client = mail.Tracking(sample);
+        saved = await client.Configure(saved.SampleOpens(true), confirmed: true);
+        That(saved is { Sample: true, Pixel: true, Receipt: true } && saved.Origin == Service,
+            "Enabling sample opens preserves receipt requests");
+        saved = await client.Configure(saved.SampleOpens(false), confirmed: true);
+        That(saved is { Pixel: false, Receipt: true } && saved.Origin == Service, "Disabling clears only the pixel choice");
+        saved = await client.Configure((saved with { Receipt = false }).SampleOpens(true), confirmed: true);
+        That(saved is { Pixel: true, Receipt: false }, "Enabling does not turn on receipt requests");
+        That(asked.Count == 3 && asked.All(request => !request.Contains("refresh") && !request.Contains("revoke")),
+            "The toggle only configures local sample settings");
+        await Fails("denied", () => Task.FromResult(On.SampleOpens(true)));
+        That(asked.Count == 3 && On.Origin == Service && !On.Receipt, "Connected accounts cannot use the sample choice");
+    }
 
     private static async Task LeaveDuringChoice()
     {

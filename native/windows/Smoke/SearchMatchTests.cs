@@ -33,6 +33,11 @@ internal static class SearchMatchTests
             earlier.Spoken(culture).EndsWith(", Sent: " + text), "Keep the earlier message and folder in the accessible name");
         That(earlier.Source(row.Key, [message]) == message && earlier.InBody(row.Key, message) == null &&
             earlier.Pieces(1).SequenceEqual([text, "", ""]), "Locate the message without emphasizing provider text");
+        var done = hit with { Folder = "archive" };
+        That(done.Context(DateTime.Today, culture) == "Done" && done.Spoken(culture) ==
+            "Found in the latest message, Done: " + text, "canonical archive locations use Done in visual and accessible context");
+        That((hit with { Folder = "Archive projects" }).Context(DateTime.Today, culture) == "Other folder",
+            "a provider folder is not reclassified as canonical Done");
         return Task.CompletedTask;
     }
 }

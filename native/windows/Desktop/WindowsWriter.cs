@@ -163,8 +163,7 @@ internal sealed partial class Workspace
                 if (Active()) open.ModelProgress.IsOpen = false;
             }
             if (!Current()) { if (Active()) Stale(); return; }
-            var review = await ReviewWriting(original, proposal.Message, proposal.Text, proposal.Warnings,
-                SourceReview(request.Sources, request.Omitted, request.Withheld, request.Shortened), "Review local draft");
+            var review = await ReviewWriting(original, proposal, request, client, Current, ct);
             if (!review.Apply || !Active()) return;
             if (!Current() || !await session.ApplyDeviceModel(client, original, proposal, review.Edit, ct)) { if (Active()) Stale(); return; }
             OfferText(open, original.Body);

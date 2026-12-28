@@ -21,7 +21,7 @@ internal sealed partial class Workspace
     [
         [Inbox, new("Starred", View.Starred), new("Snoozed", View.Snoozed), new("Follow-ups", View.Reminders, Kind.Reminders)],
         [new("Drafts", View.All, Kind.Drafts), new("Outbox", View.All, Kind.Outbox), new("Sent", View.Sent)],
-        [new("All mail", View.All), new("Trash", View.Trash)]
+        [new("Done", View.Archive), new("All mail", View.All), new("Trash", View.Trash)]
     ];
     private static readonly Location[] Categories =
         [new("Important", View.Important), new("Needs reply", View.NeedsReply), new("Waiting", View.Waiting), new("Newsletters", View.Newsletters)];
@@ -247,7 +247,9 @@ internal sealed partial class Workspace
         openKey = KeyHint("Enter", "Open");
         listKeys.Children.Add(openKey);
         listKeys.Children.Add(KeyHint("R", "", replyHint));
-        listKeys.Children.Add(KeyHint("E", "Archive"));
+        var doneHint = KeyHint("E", "Done");
+        AutomationProperties.SetAutomationId(doneHint.Children[1], "ArchiveShortcut");
+        listKeys.Children.Add(doneHint);
         moreKeys.Children.Add(KeyHint("H", "Snooze"));
         moreKeys.Children.Add(KeyHint("Z", "Undo"));
         listKeys.Children.Add(moreKeys);
@@ -663,6 +665,7 @@ internal sealed partial class Workspace
     {
         if (!await Leave()) return;
         chosen = id;
+        RefreshOpenActivityScope();
         ForgetOtherAccountUndo(chosen);
         ShowDetail(false);
         if (searching) Enter(search);

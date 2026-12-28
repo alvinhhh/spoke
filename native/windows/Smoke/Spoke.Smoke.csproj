@@ -8,5 +8,6 @@
   <ItemGroup>
     <ProjectReference Include="../Binding/Spoke.Binding.csproj" />
     <Compile Include="../Desktop/ReaderMessages.cs" Link="ReaderMessages.cs" />
+    <Compile Include="../Desktop/MailShortcuts.cs" Link="MailShortcuts.cs" />
   </ItemGroup>
 </Project>

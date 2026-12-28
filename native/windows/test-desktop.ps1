@@ -268,12 +268,12 @@ function Assert-InboxHover([switch] $Dismissed) {
                 if ($Dismissed) {
                     $select = [System.Windows.Automation.PropertyCondition]::new(
                         [System.Windows.Automation.AutomationElement]::NameProperty, 'Select conversation')
-                    return $tools.Count -eq 0 -and $labels.Count -eq 0 -and -not $window.FindFirst($scope, $select)
+                    return $tools.Count -eq 1 -and $tools[0] -eq 'Done' -and $labels.Count -eq 0 -and -not $window.FindFirst($scope, $select)
                 }
                 if (-not ($script:ui.RowSelected($quote) -and $script:ui.FocusedQuote($false, $quote))) { return $false }
-                # Narrow rows omit Star and Trash. Archive and the read toggle are always available.
+                # Done stays visible without hover. Narrow rows omit Star and Trash.
                 if ($pointer.moves -gt 0 -and $labels.Count -eq 1 -and $labels[0] -eq $mailbox -and
-                    $tools -contains 'Select conversation' -and $tools -contains 'Archive' -and
+                    $tools -contains 'Select conversation' -and $tools -contains 'Done' -and
                     ($tools -contains 'Mark as read' -or $tools -contains 'Mark as unread')) { return $true }
 
                 # Scrolling to the selection can clear a first hover. Stay inside this row while the list settles.
@@ -356,6 +356,18 @@ function Test-InboxSidebars {
     if (-not $folded) { Assert-ContactHistory }
 }
 
+function Test-DoneShortcut([bool] $Visible) {
+    try {
+        $window = [System.Windows.Automation.AutomationElement]::FromHandle($script:app.MainWindowHandle)
+        if ($window.Current.ProcessId -ne $script:app.Id) { return $false }
+        $id = [System.Windows.Automation.PropertyCondition]::new(
+            [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'ArchiveShortcut')
+        $hint = $window.FindFirst([System.Windows.Automation.TreeScope]::Descendants, $id)
+        $shown = $hint -and -not $hint.Current.IsOffscreen -and $hint.Current.Name -eq 'Done'
+        return [bool]$shown -eq $Visible
+    } catch [System.Windows.Automation.ElementNotAvailableException] { return $false }
+}
+
 function Test-SearchAndReturn {
     Wait-Until 'the Search button' $StepSeconds { $script:ui.Press('Search') }
     Wait-Until 'keyboard focus in the empty search field' $StepSeconds { $script:ui.SearchQuote($false, $false) }
@@ -364,7 +376,7 @@ function Test-SearchAndReturn {
     }
     Wait-Until 'search-specific shortcuts' $StepSeconds {
         $script:ui.Shows($text, 'Results') -and $script:ui.Shows($text, 'Close search') -and
-            -not $script:ui.Shows($text, 'Archive')
+            (Test-DoneShortcut $false)
     }
     Save-Screenshot 'search'
     Wait-Until 'Enter in the search field' $StepSeconds { $script:ui.SearchQuote($true, $false) }
@@ -489,7 +501,9 @@ function Test-EarlierSearchResult {
     Wait-Until 'the estimate to reopen with its original price' $StepSeconds {
         $script:ui.ShowsParts($text, [string[]] ('Hi Alex,', 'The first estimate for 400 copies of Field Notes is USD 800.'))
     }
-    Wait-Until 'the reply button after opening the estimate' $StepSeconds { $script:ui.Press(('Reply to latest ' + [char]0xB7 + ' Work')) }
+    Wait-Until 'the inline reply button after opening the estimate' $StepSeconds {
+        $script:ui.ReaderAction(('Reply to latest ' + [char]0xB7 + ' Work'), 'ConversationReply', $true)
+    }
     Wait-Until 'a Work reply that answers the correction' $StepSeconds {
         $script:ui.Writes('alex@northwind.example', 'maya@paper.example', "Re: $subject") -and
             $script:ui.AreaHolds('Message being answered', [string[]] ('The new quote is USD 650'))
@@ -540,7 +554,14 @@ function Test-EarlierQuote {
 
 function Open-Reply([switch] $Keyboard, [switch] $SkipPicture) {
     if ($Keyboard) { Test-EarlierQuote }
-    else { Wait-Until 'the reply button' $StepSeconds { $script:ui.Press(('Reply ' + [char]0xB7 + ' Work')) } }
+    else {
+        Wait-Until 'the direct Reply and Forward buttons below the quote' $StepSeconds {
+            $script:ui.ReaderActions(('Reply ' + [char]0xB7 + ' Work'), $false)
+        }
+        Wait-Until 'the inline reply button' $StepSeconds {
+            $script:ui.ReaderAction(('Reply ' + [char]0xB7 + ' Work'), 'ConversationReply')
+        }
+    }
     Assert-WorkReply
     if (-not $Keyboard -and -not $SkipPicture) { Save-Screenshot 'reply' }
     Wait-Until 'the reply to stay addressed to Maya from the work address' $StepSeconds {
@@ -827,6 +848,55 @@ function Test-SnippetInsertion([string] $DraftSubject, [string] $DraftBody) {
     Write-Output 'Passed: Ctrl+Shift+K finds a snippet by partial query, Down and Enter insert its text, and undo preserves the Work draft.'
 }
 
+function Test-OneClickDone([switch] $Keyboard, [switch] $Reader) {
+    if ($Reader) {
+        Wait-Until 'Done in the reader' $StepSeconds { $script:ui.Press('Done', 'DoneConversation') }
+    } else {
+        Wait-Until 'the button to return to the inbox' $StepSeconds { $script:ui.Press('Back to the list') }
+        Assert-SampleInbox $StepSeconds
+        Wait-Until 'the row checkmark without hovering' $StepSeconds { $script:ui.RowDone([bool]$Keyboard, $quote) }
+    }
+    Wait-Until 'only the Work quote to leave the inbox with Undo available' $StepSeconds {
+        $script:ui.RowAbsent($quote) -and $script:ui.ShowsParts($row, $weekend) -and $script:ui.Shows($button, 'Undo')
+    }
+    Wait-Until 'Undo after one-click Done' $StepSeconds { $script:ui.Press('Undo') }
+    Wait-Until 'the Work quote restored and selected' $StepSeconds { $script:ui.RowSelected($quote) }
+    Open-Quote
+}
+
+function Test-DoneRestore([switch] $Keyboard, [switch] $Reader) {
+    Wait-Until 'Done on the Work conversation' $StepSeconds { $script:ui.Press('Done', 'DoneConversation') }
+    Wait-Until 'the Work conversation to leave Inbox' $StepSeconds { $script:ui.RowAbsent($quote) }
+    Send-SpokeKeys '^k'
+    Send-SpokeKeys 'go to done' -InPalette
+    Wait-Until 'Go to Done selected in the palette' $StepSeconds {
+        $script:ui.RowSelected([string[]] @('Go to Done'))
+    }
+    Send-SpokeKeys '{ENTER}' -InPalette
+    Wait-Until 'the Done row to offer Move to Inbox without Done' $StepSeconds {
+        $script:ui.RowCanMoveToInbox($quote)
+    }
+    if ($Reader) {
+        Open-Quote
+        Wait-Until 'Move to Inbox in the reader without Done' $StepSeconds {
+            $script:ui.Absent($button, 'Done') -and $script:ui.Press('Move to Inbox', 'MoveConversationToInbox')
+        }
+    } else {
+        Wait-Until 'Move to Inbox from the Done row' $StepSeconds {
+            $script:ui.RowMoveToInbox([bool]$Keyboard, $quote)
+        }
+    }
+    Wait-Until 'the restored conversation to leave Done' $StepSeconds { $script:ui.RowAbsent($quote) }
+    Send-SpokeKeys '^k'
+    Send-SpokeKeys 'go to inbox' -InPalette
+    Wait-Until 'Go to Inbox selected in the palette' $StepSeconds {
+        $script:ui.RowSelected([string[]] @('Go to Inbox'))
+    }
+    Send-SpokeKeys '{ENTER}' -InPalette
+    Wait-Until 'the restored Work conversation in Inbox' $StepSeconds { $script:ui.ShowsParts($row, $quote) }
+    Open-Quote
+}
+
 function Test-ArchiveAndUndo([switch] $Twice) {
     Wait-Until 'the button to return to the inbox' $StepSeconds { $script:ui.Press('Back to the list') }
     Assert-SampleInbox $StepSeconds
@@ -840,7 +910,7 @@ function Test-ArchiveAndUndo([switch] $Twice) {
         # must be offered again before another Z can claim it.
         Wait-Until 'the personal message restored with the work archive available to undo' $StepSeconds {
             $script:ui.RowSelected($weekend) -and $script:ui.RowAbsent($quote) -and $script:ui.FocusedQuote($false, $weekend) -and
-                $script:ui.Shows($text, 'Undone. Archive 1: Conversation archived.') -and $script:ui.Shows($button, 'Undo')
+                $script:ui.Shows($text, 'Undone. Done 1: Conversation marked done.') -and $script:ui.Shows($button, 'Undo')
         }
     } else {
         # The original list could look right even if no key was handled.
@@ -979,7 +1049,7 @@ try {
     Send-SpokeKeys '{ENTER}' -InPalette
     Wait-Until 'inbox keyboard shortcuts' $StepSeconds { $script:ui.Shows($button, 'Hide keyboard shortcuts') }
     Test-SearchAndReturn
-    Wait-Until 'the list shortcut guide after closing search' $StepSeconds { $script:ui.Shows($text, 'Archive') }
+    Wait-Until 'the list shortcut guide after closing search' $StepSeconds { Test-DoneShortcut $true }
     Wait-Until 'the control to hide the shortcuts' $StepSeconds { $script:ui.Press('Hide keyboard shortcuts') }
     Wait-Until 'the list to reclaim the shortcut row' $StepSeconds { $script:ui.Absent($button, 'Hide keyboard shortcuts') }
     Write-Output 'Passed: typing filters the inbox, Enter focuses the result and Esc returns focus to the inbox.'
@@ -1001,6 +1071,14 @@ try {
     Write-Output 'Passed: the conversation opens straight from the reply with both quotes, Ctrl+Shift+O opens the original and Esc returns to the work reply.'
     Close-Reply
     Write-Output 'Passed: the untouched reply closes and the quote is back.'
+    Test-OneClickDone
+    Test-OneClickDone -Keyboard
+    Test-OneClickDone -Reader
+    Write-Output 'Passed: the row checkmark, keyboard Enter and reader Done archive only the Work quote, and Undo restores it.'
+    Test-DoneRestore
+    Test-DoneRestore -Keyboard
+    Test-DoneRestore -Reader
+    Write-Output 'Passed: Done rows offer Move to Inbox through pointer and keyboard, and the Done reader restores through the same action.'
     Test-ArchiveAndUndo
     Write-Output 'Passed: E Z restores and selects the work quote.'
     Test-RapidArchiveAndUndo

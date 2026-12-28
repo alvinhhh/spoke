@@ -80,6 +80,7 @@ internal sealed partial class Workspace
     private void RefreshVisibleContext()
     {
         if (contextView.Pane == null) return;
+        RefreshOpenActivityScope();
         RefreshContextSidebar(contextView.IsPaneOpen && MailShown && stage.Children.Contains(desk) &&
             !closing && !work.IsCancellationRequested && mail != null && results.InMailbox(mail, accounts, AccountId));
     }
@@ -137,6 +138,7 @@ internal sealed partial class Workspace
         }
         Arrange();
         if (opening && !view.IsPaneOpen) view.IsPaneOpen = true;
+        if (opening && view == contextView && OpensSelected) _ = Run(recentOpens.Enter);
         if (!moveFocus) return;
         if (!opening) opener.Focus(FocusState.Keyboard);
         else if (FocusManager.FindFirstFocusableElement(view.Pane) is Control first) first.Focus(FocusState.Keyboard);

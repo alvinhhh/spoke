@@ -460,14 +460,14 @@ internal static class ChangeTests
         await using var desk = new Desk();
         await desk.Archive("synthetic-private-id");
         var first = (ConversationChange)desk.Changes.Last!;
-        That(first.ArchiveNumber == 1 && first.Describe(1, "archived") == "Conversation archived.", "A single archive keeps its existing notice");
+        That(first.ArchiveNumber == 1 && first.Describe(1, "archived") == "Conversation marked done.", "A single archive is presented as Done");
         await desk.Archive("another-private-id");
         var second = (ConversationChange)desk.Changes.Last!;
-        That(second.ArchiveNumber == 2 && second.Describe(1, "archived") == "Archive 2: Conversation archived.",
+        That(second.ArchiveNumber == 2 && second.Describe(1, "archived") == "Done 2: Conversation marked done.",
             "The latest archive is distinct without exposing keys or message data");
-        That(second.Describe(3, "archived") == "Archive 2: 3 conversations archived.", "Batch size and action ordinal are separate");
+        That(second.Describe(3, "archived") == "Done 2: 3 conversations marked done.", "Batch size and action ordinal are separate");
         await desk.Undo();
-        That(desk.Changes.Last == first && first.Notice == "Conversation archived.", "Restoring history preserves the preceding notice");
+        That(desk.Changes.Last == first && first.Notice == "Conversation marked done.", "Restoring history preserves the preceding notice");
         desk.Changes.Last = new Other();
         await desk.Archive("next-series");
         That(((ConversationChange)desk.Changes.Last!).ArchiveNumber == 1, "Another reversal starts a new archive series");

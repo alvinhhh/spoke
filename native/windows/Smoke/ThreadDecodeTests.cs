@@ -21,6 +21,12 @@ internal static class ThreadDecodeTests
         That(messages[1] is { Body: "Plain", BodyRuns.Length: 0, WebLinks.Count: 0 },
             "Unreadable optional metadata leaves the message readable");
         That(Wire.Decode<Message[]>("""{"ok":true,"data":[]}""").Length == 0, "Accept an empty thread");
+        var eligibility = Wire.Decode<Message[]>("""
+            {"ok":true,"data":[{"id":"group","canReplyAll":true},
+                {"id":"one","canReplyAll":false},{"id":"old"}]}
+            """);
+        That(eligibility.Select(message => message.CanReplyAll).SequenceEqual(new bool?[] { true, false, null }),
+            "The reader keeps authoritative reply-all eligibility and distinguishes older messages without the field");
 
         try
         {

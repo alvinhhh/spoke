@@ -50,6 +50,7 @@ internal sealed partial class Workspace
     private readonly StackPanel notes = new() { Spacing = 4 }, strip = new() { Orientation = Orientation.Horizontal };
     private readonly TextBlock coverage = Theme.Text("", Theme.Secondary), syncNote = Theme.Text("", Theme.Secondary);
     private readonly TextBlock providerNote = Theme.Text("", Theme.Secondary);
+    private (Location Place, MailPage? Page)? coverageResult;
     private readonly SearchSession results = new();
     private QuerySlot pages => results.Pages;
     private CollectionViewSource grouped = null!;
@@ -183,7 +184,7 @@ internal sealed partial class Workspace
         quickStar = Quick("\uE734", "Star", ToggleStar);
         quickRead = Quick("\uE8C3", "Mark as read", ToggleRead);
         quickTrash = Quick("\uE74D", "Move to trash", Trash);
-        foreach (var button in new[] { Quick("\uE7B8", "Archive", Archive), quickStar, quickRead, quickTrash })
+        foreach (var button in new[] { quickStar, quickRead, quickTrash })
             strip.Children.Add(button);
 
         list.ContainerContentChanging += (_, e) =>
@@ -234,6 +235,7 @@ internal sealed partial class Workspace
         Place(listPane, notes, 1);
         Place(listPane, list, 2);
         Place(listPane, BuildShortcutGuide(), 3);
+        WatchShortcuts();
     }
 
     private void UseLayout(InboxLayout next)
@@ -389,6 +391,7 @@ internal sealed partial class Workspace
         if (reset || mailboxChanged || days.Count > 0) Clear(reset || mailboxChanged);
         nextOffset = 0;
         more.Visibility = Visibility.Collapsed;
+        coverageResult = null;
         SetNote(coverage, "");
         providerSearch = null;
         findMore.Visibility = Visibility.Collapsed;
@@ -470,6 +473,7 @@ internal sealed partial class Workspace
 #endif
             if (older) more.Content = current.Kind == Kind.Reminders ? "More follow-ups" : "Older mail";
             more.Visibility = Shown(older);
+            coverageResult = (current, page);
             SetNote(coverage, Coverage(current.Kind, page));
             if (!append && query == "" && current == Inbox) _ = RecordInbox(mail, Scope.ToArray());
             bool visible = dialog == null && composer == null && MailShown && listPane.Visibility == Visibility.Visible;
@@ -508,12 +512,14 @@ internal sealed partial class Workspace
         {
             online.Cancel();
             results.CancelFocus();
+            coverageResult = null;
             SetNote(coverage, "Finish the filter. Dates look like after:2026-12-24.");
             return true;
         }
         catch
         {
             results.CancelFocus();
+            coverageResult = null;
             SetNote(coverage, "Couldn’t load mail. Press F5 to try again.");
             throw;
         }
@@ -614,8 +620,23 @@ internal sealed partial class Workspace
     private static string Soon(long at) => Timeline.Local(at, CultureInfo.CurrentCulture) is DateTime local
         ? local.ToString(local.Date == DateTime.Today ? "t" : "g") : "Unknown date";
 
+    private bool ShowingInboxCoverage => coverageResult is { Place: var location } && location == Inbox &&
+        place == Inbox && Query == "" && !closing && results.Matches(mail, accounts, AccountId, Query);
+
+    private void RefreshInboxCoverage()
+    {
+        if (ShowingInboxCoverage) SetNote(coverage, Coverage(Kind.Mail, coverageResult!.Value.Page));
+    }
+
     private string Coverage(Kind kind, MailPage? page)
     {
+        if (kind == Kind.Mail && place == Inbox && Query == "" && !Rows.Any())
+        {
+            var scope = Scope.ToArray();
+            bool unavailable = scope.Length == 0 || scope.Any(account =>
+                pump.Problem(account.Id) != null || pump.PausedUntil(account.Id) != null);
+            return InboxEmptyState.Describe(page, unavailable, pump.Running);
+        }
         var parts = new List<string>();
         if (page?.Offline == true) parts.Add("Offline.");
         bool partial = providerSearch?.IncompleteAfter(page?.Incomplete) ?? (page?.Incomplete == true);
@@ -758,6 +779,8 @@ internal sealed partial class Workspace
 
     private sealed class RowParts
     {
+        public Button Done { get; }
+        private readonly FrameworkElement trailing, actions;
         private readonly TextBlock from, subject, mailbox, time, marks, star;
         private readonly UIElement unreadMark;
         private readonly TextBlock? preview;
@@ -771,7 +794,7 @@ internal sealed partial class Workspace
         private double scale, inset;
         private bool? compact, bold, files, starred, showMailbox, showPreview;
 
-        public RowParts(Grid cell, SizeChangedEventHandler resized)
+        public RowParts(Grid cell, SizeChangedEventHandler resized, Func<Grid, Button> makeDone)
         {
             TextBlock Text(string name) => (TextBlock)cell.FindName(name);
             from = Text("From");
@@ -781,6 +804,11 @@ internal sealed partial class Workspace
             time = Text("Time");
             marks = Text("Marks");
             star = Text("Star");
+            trailing = (FrameworkElement)cell.FindName("End");
+            actions = (FrameworkElement)cell.FindName("Slot");
+            Done = cell.Children.OfType<Button>().FirstOrDefault(button =>
+                AutomationProperties.GetAutomationId(button) is "DoneConversation" or "MoveConversationToInbox") ?? makeDone(cell);
+            if (!cell.Children.Contains(Done)) cell.Children.Add(Done);
             // The native cell can outlive its managed cache entry. Reuse its
             // passage and padding even when it comes back for ordinary mail.
             inset = cell.Padding.Top;
@@ -823,6 +851,7 @@ internal sealed partial class Workspace
             Grid.SetRow(mailbox, header);
             Grid.SetRow(end, header);
             Grid.SetRow(slot, header);
+            Grid.SetRow(Done, header);
             mailbox.Width = separate ? double.NaN : Math.Min(accountWidth, (narrow ? 64 : 120) * scale);
             // Reserve the hover targets in the column, leaving the icons and time right-aligned.
             cell.ColumnDefinitions[3].MinWidth = narrow ? 72 : Math.Max(128, 100 * scale);
@@ -831,7 +860,7 @@ internal sealed partial class Workspace
             // Let a long local date wrap before it pushes the account out of view.
             time.TextWrapping = separate ? TextWrapping.Wrap : TextWrapping.NoWrap;
             double reserved = (showMailbox == true ? 44 : 0) + (starred == true ? 20 : 0) + (files == true ? 20 : 0);
-            time.MaxWidth = separate ? Math.Max(time.MinWidth, width - 20 - reserved * scale) : double.PositiveInfinity;
+            time.MaxWidth = separate ? Math.Max(time.MinWidth, width - 52 - reserved * scale) : double.PositiveInfinity;
 
             // Keep ordinary mail to two lines. Drafts need their excerpt even
             // when a long subject fills the second line.
@@ -931,9 +960,21 @@ internal sealed partial class Workspace
             return true;
         }
 
-        public void Bind(Grid cell, Entry entry, string label, double labelWidth, bool showAccount, bool dense, double textScale, DataTemplate template)
+        public void Bind(Grid cell, Entry entry, string label, double labelWidth, bool showAccount, bool dense, double textScale, DataTemplate template, bool canFinish)
         {
             bool matched = ShowMatch(cell, entry, template);
+            bool action = entry is { Source: Row, Thread: not null };
+            bool inbox = entry.Source is Row { InInbox: true };
+            Done.Visibility = Shown(action);
+            Done.IsEnabled = !inbox || canFinish;
+            Name(Done, inbox ? "Done" : "Move to Inbox", "");
+            AutomationProperties.SetAutomationId(Done, inbox ? "DoneConversation" : "MoveConversationToInbox");
+            AutomationProperties.SetHelpText(Done, inbox ? "Archive this conversation. Undo restores it." :
+                "Move this conversation to Inbox. Undo restores it.");
+            ((FontIcon)Done.Content).Glyph = inbox ? "\uE73E" : "\uE715";
+            double reserve = action ? 32 : 0;
+            trailing.Margin = new(trailing.Margin.Left, trailing.Margin.Top, reserve, trailing.Margin.Bottom);
+            actions.Margin = new(actions.Margin.Left, actions.Margin.Top, reserve, actions.Margin.Bottom);
             if (bold != entry.Unread)
             {
                 from.FontWeight = subject.FontWeight = entry.Unread ? FontWeights.SemiBold : FontWeights.Normal;
@@ -1006,11 +1047,11 @@ internal sealed partial class Workspace
 
         if (!rowParts.TryGetValue(cell, out var parts))
         {
-            parts = new RowParts(cell, StackResized);
+            parts = new RowParts(cell, StackResized, RowDone);
             rowParts.Add(cell, parts);
         }
         parts.Bind(cell, entry, compactLabels.GetValueOrDefault(entry.Key.Account, email ?? ""), labelWidth,
-            ShowRowMailbox(item, entry), look.Compact, display.TextScaleFactor, matchTemplate);
+            ShowRowMailbox(item, entry), look.Compact, display.TextScaleFactor, matchTemplate, CanFinish([entry]));
         if (Equals(hover?.Cell, cell)) SizeActions(cell);
     }
 
@@ -1018,6 +1059,60 @@ internal sealed partial class Workspace
     {
         foreach (var row in Rows)
             if (list.ContainerFromItem(row) is ListViewItem item) Fill(item, row);
+    }
+
+    private void RefreshDoneActions()
+    {
+        foreach (var (item, _) in realized)
+            if (item.ContentTemplateRoot is Grid cell && rowParts.TryGetValue(cell, out var parts) &&
+                list.ItemFromContainer(item) is Entry { Source: Row row } entry)
+                parts.Done.IsEnabled = !row.InInbox || CanFinish([entry]);
+    }
+
+    // The mailbox action is a separate target from the hover strip and never
+    // changes the selection. A press stays bound to its row across refreshes.
+    private Button RowDone(Grid cell)
+    {
+        var button = IconButton("\uE73E", "Done");
+        AutomationProperties.SetAutomationId(button, "DoneConversation");
+        AutomationProperties.SetHelpText(button, "Archive this conversation. Undo restores it.");
+        button.Width = button.Height = 28;
+        button.MinWidth = button.MinHeight = 0;
+        button.AllowFocusOnInteraction = false;
+        button.UseSystemFocusVisuals = true;
+        button.HorizontalAlignment = HorizontalAlignment.Right;
+        button.VerticalAlignment = VerticalAlignment.Center;
+        ((FontIcon)button.Content).FontSize = 14;
+        Grid.SetColumn(button, cell.ColumnDefinitions.Count - 1);
+        Func<Entry[]>? pressed = null;
+        button.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) => pressed = RowDoneRows(cell)), true);
+        button.AddHandler(UIElement.PointerCanceledEvent, new PointerEventHandler((_, _) => pressed = null), true);
+        button.Click += async (_, _) =>
+        {
+            var current = pressed ?? RowDoneRows(cell);
+            pressed = null;
+            if (current() is { Length: 1 } rows)
+            {
+                if (button.FocusState != FocusState.Unfocused && Rows.FirstOrDefault(row => row.Key == rows[0].Key) is Entry focused)
+                    FocusList(focused, tryRealized: true);
+                await Run(() => rows[0].Source is Row { InInbox: true } ? Archive(rows) : ToInbox(rows));
+            }
+        };
+        return button;
+    }
+
+    private Func<Entry[]> RowDoneRows(Grid cell)
+    {
+        DependencyObject? container = cell;
+        while (container is not (null or ListViewItem)) container = VisualTreeHelper.GetParent(container);
+        if (container is not ListViewItem item || list.ItemFromContainer(item) is not Entry { Source: Row, Thread: not null } row)
+            return () => [];
+        var origin = (mail, AccountId, place, Query);
+        return () => !closing && origin == (mail, AccountId, place, Query) && MailShown &&
+            listPane.Visibility == Visibility.Visible && results.Matches(mail, accounts, AccountId, Query) &&
+            ReferenceEquals(item.ContentTemplateRoot, cell) && ReferenceEquals(list.ItemFromContainer(item), row) &&
+            Scope.Any(account => account.Id == row.Key.Account) && Rows.Any(current => ReferenceEquals(current, row))
+                ? [CurrentFlags(row)] : [];
     }
 
     private Button Quick(string glyph, string name, Func<Entry[], Task> run)
@@ -1152,19 +1247,27 @@ internal sealed partial class Workspace
         var item = ForRows(rows);
         if (rows.Length == 1)
         {
-            var open = item("Open", () => OpenEntry(row), "Enter");
+            var open = item("Open", () => OpenEntry(row), ReadingConversation ? "" : "Enter");
             if (DraftCommand(rows) is { } draft) Add(open, item("Open draft", draft));
             else Add(open);
         }
         if (rows.All(r => r.Source is DraftRow)) Add(item(rows.Length == 1 ? "Discard draft" : "Discard drafts", Trash, "Delete"));
-        if (rows is [{ Source: Row { FollowUp: not null } }]) Add(item("Done", FinishFollowUp), Submenu("Later", LaterChoices(item)));
+        if (rows is [{ Source: Row { FollowUp: not null } }]) Add(item("Done with reminder", FinishFollowUp), Submenu("Later", LaterChoices(item)));
         if (rows.All(r => r.Thread == null)) return flyout;
-        if (rows.Length == 1) Add(item(ReplyLabel(rows, compact: false), () => Compose(ComposeMode.Reply), "R"), item(ReplyLabel(rows, all: true, compact: false), () => Compose(ComposeMode.ReplyAll), "A"),
-            item("Forward", () => Compose(ComposeMode.Forward), "F"));
-        Add(item("Archive", Archive, "E"), item(StarLabel(rows), ToggleStar, "S"), item(ReadLabel(rows), ToggleRead, "U"),
+        if (rows.Length == 1)
+        {
+            var reply = item(ReplyLabel(rows, compact: false), () => Compose(ComposeMode.Reply), ReadingConversation ? "R or Enter" : "R");
+            var forward = item("Forward", () => Compose(ComposeMode.Forward), "F");
+            if (!ReadingConversation || replyAllThread == rows[0].Thread)
+                Add(reply, item(ReplyLabel(rows, all: true, compact: false), () => ReplyToAll(), "A or Shift+R"), forward);
+            else Add(reply, forward);
+        }
+        if (CanFinish(rows)) Add(item("Done", Archive, "E"));
+        else if (rows.Any(row => row.Source is Row { InInbox: false })) Add(item("Move to Inbox", ToInbox));
+        Add(item(StarLabel(rows), ToggleStar, "S"), item(ReadLabel(rows), ToggleRead, "U"), item("Move or label…", MoveOrLabel, "V or L"),
             Submenu("Snooze", SnoozeChoices(item)), Submenu("Category", CategoryChoices(item)), Submenu("Label", LabelChoices(item)));
         if (rows.Length == 1) Add(item("Sender cleanup…", CleanupSender));
-        Add(item("Move to inbox", ToInbox), item("Move to trash", Trash, "Delete"));
+        Add(item("Move to trash", Trash, "Delete"));
         return flyout;
     }
 }

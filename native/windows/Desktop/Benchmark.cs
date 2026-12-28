@@ -353,7 +353,8 @@ internal sealed partial class Workspace
             app.Arrange();
             // Arrange refreshes the newly visible toolbar before the asynchronous
             // page reload can select a conversation and repair stale commands.
-            if (!app.panes || app.Targets.Length != 0 || app.replyButton.IsEnabled ||
+            if (!app.panes || app.Targets.Length != 0 || app.replyButton.IsEnabled || app.inlineReply.IsEnabled ||
+                app.inlineForward.IsEnabled ||
                 app.replyButton.Visibility != Visibility.Collapsed)
                 throw new BenchmarkStop("A reader with no selection retained the previous reply command.");
             await Settle(() => app.Selected?.Thread != null && app.shown?.Thread == app.Selected.Thread);
@@ -373,9 +374,35 @@ internal sealed partial class Workspace
             if (app.Targets is not [var target] || target.Thread != key || target.Starred == row.Starred ||
                 target.Unread == row.Unread || app.star.Label != StarLabel([target]) || app.unread.Label != ReadLabel([target]))
                 throw new BenchmarkStop("The reader commands used stale list flags.");
+            CheckInlineReplies();
             app.Return();
             await app.mail.Undo(read.ReceiptId);
             await app.mail.Undo(star.ReceiptId);
+        }
+
+        private void CheckInlineReplies()
+        {
+            if (app.replyActions.Parent is not Letter last || app.reader.Children[^1] != last ||
+                last.Children[^1] != app.replyActions ||
+                app.inlineReply.Content as string != ReplyAction(app.Targets) ||
+                AutomationProperties.GetName(app.inlineReply) != app.ReplyLabel(app.Targets, compact: false) ||
+                !app.inlineReply.IsEnabled || !app.inlineReply.IsTabStop || !app.inlineForward.IsTabStop ||
+                AutomationProperties.GetAutomationId(app.inlineForward) != "ConversationForward" ||
+                !app.inlineForward.IsEnabled ||
+                app.inlineReplyAll.Visibility != Shown(app.Conversation == app.replyAllThread))
+                throw new BenchmarkStop("The conversation lost its direct, keyboard-accessible reply actions.");
+            if (app.commands.PrimaryCommands.Contains(app.replyButton) || app.commands.PrimaryCommands.Contains(app.replyAll))
+                throw new BenchmarkStop("Inline replies left duplicate permanent toolbar controls.");
+            try
+            {
+                app.replyActions.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                var actions = app.replyActions.Children.OfType<Button>().Where(button => button.Visibility == Visibility.Visible).ToArray();
+                double width = actions.Max(button => button.DesiredSize.Width), height = actions.Max(button => button.DesiredSize.Height);
+                app.replyActions.Measure(new Size(width, double.PositiveInfinity));
+                if (app.replyActions.DesiredSize.Width > width + 1 || app.replyActions.DesiredSize.Height <= height)
+                    throw new BenchmarkStop("Reply actions did not wrap within a narrow conversation.");
+            }
+            finally { app.replyActions.InvalidateMeasure(); }
         }
 
         // A row button must keep its own account and flags even inside a
@@ -389,6 +416,10 @@ internal sealed partial class Workspace
                 app.list.ContainerFromItem(app.Rows.ElementAt(1)) is not ListViewItem neighbor)
                 throw new BenchmarkStop("Expected two visible inbox rows.");
             var previous = app.shown;
+            if (item.ContentTemplateRoot is not Grid cell || !app.rowParts.TryGetValue(cell, out var parts) ||
+                parts.Done.Visibility != Visibility.Visible || !parts.Done.IsTabStop || !parts.Done.UseSystemFocusVisuals ||
+                AutomationProperties.GetName(parts.Done) != "Done" || ToolTipService.GetToolTip(parts.Done) as string != "Done")
+                throw new BenchmarkStop("The inbox row lost its named, keyboard-accessible Done checkmark.");
             app.Quietly(() =>
             {
                 app.Choose(row);
@@ -399,6 +430,9 @@ internal sealed partial class Workspace
                 app.shown = row with { Starred = false, Unread = true };
                 app.Reveal(item);
                 var pressed = app.hover;
+                var done = app.RowDoneRows(cell);
+                if (done() is not [{ Starred: false, Unread: true }])
+                    throw new BenchmarkStop("Done missed its row's current conversation flags.");
                 if (app.QuickRows(pressed) is not [{ Starred: false, Unread: true }] ||
                     AutomationProperties.GetName(app.quickStar) != "Star" ||
                     AutomationProperties.GetName(app.quickRead) != "Mark as read")
@@ -411,6 +445,9 @@ internal sealed partial class Workspace
                     AutomationProperties.GetName(app.quickRead) != "Mark as unread" ||
                     app.Targets.Length != 2 || !app.Targets.Contains(other))
                     throw new BenchmarkStop("A row action changed direction or followed the selection.");
+                if (done() is not [var finished] || finished.Thread != row.Thread || !finished.Starred || finished.Unread ||
+                    app.Targets.Length != 2 || !app.Targets.Contains(other))
+                    throw new BenchmarkStop("Done followed a different selection or stale flags.");
 
                 pressed = app.hover;
                 var scope = app.chosen;
@@ -419,12 +456,16 @@ internal sealed partial class Workspace
                     app.chosen = other.Key.Account;
                     if (app.QuickRows(pressed).Length != 0)
                         throw new BenchmarkStop("A row action survived a mailbox switch.");
+                    if (done().Length != 0)
+                        throw new BenchmarkStop("A Done press survived a mailbox switch.");
                 }
                 finally { app.chosen = scope; }
 
                 app.Reveal(neighbor);
                 if (app.QuickRows(pressed).Length != 0 || app.QuickRows(app.hover).Length != 1)
                     throw new BenchmarkStop("A press followed the buttons to another conversation.");
+                if (done() is not [var own] || own.Key != row.Key)
+                    throw new BenchmarkStop("Done followed the hover strip to another conversation.");
             }
             finally
             {

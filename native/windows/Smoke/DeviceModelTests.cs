@@ -10,7 +10,8 @@ internal static class DeviceModelTests
     [
         ("device model review", Review), ("device model refusal and stale drafts", Refusals),
         ("device model incomplete sources", Sources), ("device model cancellation", Stopping),
-        ("device model editor changes", Editor)
+        ("device model editor changes", Editor), ("device model warning previews", Previews),
+        ("device model preview validation", PreviewValidation), ("device model preview cancellation", PreviewCancellation)
     ];
     public static readonly (string Name, string Op, Func<Task> Run) Newer = ("device model with sample mail", "deviceModel", Native);
 
@@ -104,6 +105,103 @@ internal static class DeviceModelTests
             checkedDraft = changed with { Body = Answer + Signed, Revision = changed.Revision + 1 };
             await Fails("conflict", () => client.Check(Reply, proposal));
         }
+    }
+
+    private static async Task Previews()
+    {
+        var snapshot = Reply with { Subject = "Updated subject", SendAt = Later, Revision = 3 };
+        var steps = new List<string>();
+        var messages = new List<string?>();
+        var script = new Script().On("deviceModel", r =>
+        {
+            var action = Action(r);
+            steps.Add(action);
+            if (action == "begin") return Request;
+            if (action == "finish") return Proposal;
+            That(action is "preview" or "check", "Preview makes no model, save, send or cancellation requests");
+            That(r.GetProperty("accountId").ValueEquals("w") && r.GetProperty("proposalId").ValueEquals("p"), "Bound review");
+            That(Wire.Encode(Current(r)) == Wire.Encode(snapshot), "Preview and check use the same complete draft, including file data");
+            // An unedited message is omitted from the request, not sent as null.
+            var message = r.TryGetProperty("message", out var edited) ? edited.GetString()! : null;
+            messages.Add(message);
+            if (action == "check") return snapshot with { Body = message + Signed, Revision = snapshot.Revision + 1 };
+            return new DeviceModelPreview(message == "I will deliver 5,000 units on Friday."
+                ? [new("amount", "5,000"), new("commitment", "I will deliver")] : []);
+        });
+        var engine = new Recorder(script);
+        await using var mail = new Mail(engine);
+        var client = mail.DeviceModel("w");
+        var proposal = await client.Finish(Reply, await client.Begin(Reply, ModelTask.Write), Answer);
+        That((await client.Preview(snapshot, proposal)).Warnings.Length == 0, "Original message can be previewed");
+        var preview = await client.Preview(snapshot, proposal, "I will deliver 5,000 units on Friday.");
+        That(preview.Warnings is [{ Kind: "amount", Text: "5,000" }, { Kind: "commitment" }] &&
+            preview.ToString() == nameof(DeviceModelPreview), "Edited warnings and content-free diagnostics");
+        That((await client.Preview(snapshot, proposal, Edited)).Warnings.Length == 0, "Removed details do not retain old warnings");
+        var checkedDraft = await client.Check(snapshot, proposal, Edited);
+        That(checkedDraft.Body == Edited + Signed && snapshot.Body == Reply.Body &&
+            steps.SequenceEqual(["begin", "finish", "preview", "preview", "preview", "check"]) &&
+            messages.SequenceEqual([null, "I will deliver 5,000 units on Friday.", Edited, Edited]) && engine.Calls.Length == 0,
+            "Repeated previews leave the proposal and draft available for the original bare-draft check");
+    }
+
+    private static async Task PreviewValidation()
+    {
+        object response = new DeviceModelPreview([]);
+        int previews = 0;
+        var script = new Script().On("deviceModel", r =>
+        {
+            if (Action(r) == "begin") return Request;
+            if (Action(r) == "finish") return Proposal;
+            That(Action(r) == "preview", "Only preview validation requests");
+            previews++;
+            return response;
+        });
+        await using var mail = new Mail(script);
+        var client = mail.DeviceModel("w");
+        var proposal = await client.Finish(Reply, await client.Begin(Reply, ModelTask.Write), Answer);
+        await Fails("wrongAccount", () => mail.DeviceModel("h").Preview(Reply with { AccountId = "h" }, proposal));
+        await Fails("wrongAccount", () => client.Preview(Reply with { AccountId = "h" }, proposal));
+        foreach (var stale in new[] { Reply with { Id = "other" }, Reply with { ThreadId = "other" },
+            Reply with { Revision = 1 }, Reply with { Revision = long.MaxValue } })
+            await Fails("conflict", () => client.Preview(stale, proposal));
+        await Fails("unavailable", () => client.Preview(Reply, proposal with { ExpiresAt = 1 }));
+        That(previews == 0, "Invalid review identity or revision is rejected before calling the engine");
+        foreach (var invalid in new ModelWarning[]?[]
+        {
+            null, [null!], [new("unknown", "Friday")], [new("detail", " ")],
+            Enumerable.Repeat(new ModelWarning("detail", "Friday"), 13).ToArray()
+        })
+        {
+            // Keep an explicit null. The app's own options would drop it, which is the missing field tested below.
+            response = JsonSerializer.SerializeToElement(new { warnings = invalid }, JsonSerializerOptions.Web);
+            await Fails("conflict", () => client.Preview(Reply, proposal, Edited));
+        }
+        response = new { };
+        await Fails("internal", () => client.Preview(Reply, proposal, Edited));
+        response = new DeviceModelPreview([]);
+        That((await client.Preview(Reply, proposal, Edited)).Warnings.Length == 0, "Failed previews do not consume the proposal");
+    }
+
+    private static async Task PreviewCancellation()
+    {
+        using var stop = new CancellationTokenSource();
+        int previews = 0;
+        await using var mail = new Mail(new Script().On("deviceModel", r =>
+        {
+            if (Action(r) == "begin") return Request;
+            if (Action(r) == "finish") return Proposal;
+            That(Action(r) == "preview", "Stopping a preview does not revoke the proposal");
+            previews++;
+            if (previews == 1) stop.Cancel();
+            return new DeviceModelPreview([new("detail", "Friday")]);
+        }));
+        var client = mail.DeviceModel("w");
+        var proposal = await client.Finish(Reply, await client.Begin(Reply, ModelTask.Write), Answer);
+        await Canceled(client.Preview(Reply, proposal, Edited, new CancellationToken(true)));
+        That(previews == 0, "Already canceled previews never call the engine");
+        await Canceled(client.Preview(Reply, proposal, Edited, stop.Token));
+        That((await client.Preview(Reply, proposal, Answer)).Warnings is [{ Kind: "detail" }] && previews == 2,
+            "Late canceled warnings are discarded and a newer preview can proceed");
     }
 
     private static async Task Sources()
@@ -205,10 +303,17 @@ internal static class DeviceModelTests
         That(request.SourceIds is ["q1", "q2"] && request.Sources.All(s => !s.Text.Contains('@')), "Filtered sample excerpts");
         var proposal = await client.Finish(draft, request, Answer);
         await Fails("unavailable", () => client.Finish(draft, request, Answer));
+        That((await client.Preview(draft, proposal, "")).Warnings.Length == 0,
+            "An empty preview has no claims and leaves acceptance validation to check");
+        var firstPreview = await client.Preview(draft, proposal);
+        var editedPreview = await client.Preview(draft, proposal, Edited);
+        That(firstPreview.Warnings.Length <= 12 && editedPreview.Warnings.Length <= 12 &&
+            draft.Revision == proposal.Revision, "Native previews return warnings without consuming or editing the proposal");
         await Fails("invalid", () => client.Check(draft, proposal, ""));
         var edit = await client.Check(draft, proposal, Edited);
         That(edit.Body.StartsWith(Edited, StringComparison.Ordinal) && edit.Revision == draft.Revision + 1, "User edit offered once");
         await Fails("unavailable", () => client.Check(draft, proposal));
+        await Fails("unavailable", () => client.Preview(draft, proposal));
         request = await client.Begin(draft, ModelTask.Write, "Ask for details");
         await Fails("conflict", () => client.Finish(draft with { Body = "Changed", Revision = draft.Revision + 1 }, request, Answer));
         request = await client.Begin(draft, ModelTask.Write, "Ask for details");

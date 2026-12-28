@@ -426,8 +426,10 @@ internal sealed partial class Workspace
             session.Edit(d => d with { SendAt = null, RemindAt = null });
             ShowDetails();
         }));
+        var sendDone = Command("Send & Done", "\uE8FB", "Ctrl+Shift+Enter", SendAndDone);
         Fill(bar, [Command("Attach files", "\uE723", "", Attach)],
         [
+            sendDone,
             Command("Schedule sending…", "\uE787", "", () => Schedule("Send at", (d, at) => d with { SendAt = at })),
             Command("Remind me if nobody replies…", "\uEA8F", "", () => Schedule("Remind me at", (d, at) => d with { RemindAt = at })), untimed,
             Command("Read receipt and tracked image", "\uE9D5", "", Do(showChoices)),
@@ -472,6 +474,8 @@ internal sealed partial class Workspace
         {
             HintClose();
             bool empty = session.Current.IsEmptyReply(account.Signature);
+            sendDone.Visibility = Shown(session.CanSendAndDone);
+            sendDone.IsEnabled = !empty && session.CanSendAndDone;
             if (!empty && state.Text == NothingToSend) state.Text = session.Dirty ? "Saving…" : SavedState(session);
             // During recovery the parent disables all controls, including Send.
             if (wasEmpty == empty) return;
@@ -911,9 +915,13 @@ internal sealed partial class Workspace
         return true;
     }
 
-    private async Task Send()
+    private Task Send() => Send(false);
+    private Task SendAndDone() => Send(true);
+
+    private async Task Send(bool sendAndDone)
     {
         if (finishing || composer is not Editing open) return;
+        if (sendAndDone && !open.Session.CanSendAndDone) return;
         if (open.Session.DiscardPending) { RetryDiscard(open); return; }
         if (open.Session.RecoveryChanged) { OfferSeparateCopy(open.Session); return; }
         // Ctrl+Enter and the command list get here without the button.
@@ -932,16 +940,19 @@ internal sealed partial class Workspace
         if (RefuseAttaching(open) || RefuseEmpty(open)) return;
         var draft = open.Session.Current;
         Attachments.Check(draft);
+        var sendLabel = open.Account.Sample ? "Simulate send" : "Send";
+        if (sendAndDone) sendLabel += " & Done";
         bool missing = issues.Draft(draft.Id) == "missing";
         bool checkSent = false;
         async Task<bool> ConfirmMissing(Draft refused)
         {
             if (closing || composer != open) return false;
-            var summary = SendSummary(open, refused, asks, issues);
+            var summary = SendSummary(open, refused, asks, issues, sendAndDone);
             summary.Children.Insert(0, Theme.Text(MissingDraft));
             var result = await Show(new()
             {
-                Title = "Send anyway?", Content = summary, PrimaryButtonText = "Send anyway",
+                Title = sendAndDone ? "Send & Done anyway?" : "Send anyway?", Content = summary,
+                PrimaryButtonText = sendAndDone ? sendLabel : "Send anyway",
                 SecondaryButtonText = "Check Sent", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close
             });
             checkSent = result == ContentDialogResult.Secondary;
@@ -951,14 +962,14 @@ internal sealed partial class Workspace
         {
             var title = open.Account.Sample ? "Simulate sending this message?" :
                 string.IsNullOrWhiteSpace(draft.Subject) ? "Send without a subject?" : "Send this message?";
-            if (!await Ask(title, SendSummary(open, draft, asks, issues), open.Account.Sample ? "Simulate send" : "Send")) return;
+            if (!await Ask(title, SendSummary(open, draft, asks, issues, sendAndDone), sendLabel)) return;
         }
         if (closing || finishing || composer != open || open.Session.DiscardPending) return;
         finishing = true;
         open.Pane.IsEnabled = false;
         var store = mail;
         Outgoing? item = null;
-        try { item = await open.Session.QueueWithMissingReview(draft, asks, missing, ConfirmMissing); }
+        try { item = await open.Session.QueueWithMissingReview(draft, asks, missing, ConfirmMissing, sendAndDone); }
         catch (MailException) when (open.Session.SendUncertain) { }
         catch (Exception e)
         {
@@ -999,13 +1010,58 @@ internal sealed partial class Workspace
             return;
         }
         var message = draft.SendAt != null ? $"Sends {When(item.Due)}." : "Sending in a few seconds.";
-        try { await Finish(open.Origin); }
-        catch (Exception e) { message += " Couldn’t refresh the list. " + Explain(e); }
+        var undo = new SendUndo(store, item, open.Session.Current, () => Now);
+        Task? refresh = null;
+        IUndoStep? step = null;
+        // Undo is on its key before the list reloads. Until then Z would take back whatever was done before this message.
+        if (undo.Offered && (chosen == null || chosen == item.AccountId))
+        {
+            Offer(message, () => TakeBackSend(undo, refresh!), undo.Until,
+                retryMessage: () => undo.CanRetry ? "Undo wasn’t confirmed. Check Drafts and Outbox." : null, send: undo);
+            step = last;
+        }
+        // Done leaves the conversation, so its reply returns to the list.
+        refresh = Finish(sendAndDone ? null : open.Origin);
+        string? issue = null;
+        try { await refresh; }
+        catch (Exception e) { issue = " Couldn’t refresh the list. " + Explain(e); }
         if (closing || store != mail) return;
-        if (item.Due > Now && (chosen == null || chosen == item.AccountId))
-            Offer(message, () => Reopen(item), item.Due, account: item.AccountId);
-        else Notify(item.Due > Now ? "Message queued in another account." : "Check Outbox and Sent for delivery status.",
+        if (step != null)
+        {
+            // Said again only while this Undo is still the next one and hasn't been used.
+            if (issue != null && ReferenceEquals(last, step)) NotifyUndo(message + issue, step, undo.Until);
+            return;
+        }
+        Notify(item.Due <= Now ? "Check Outbox and Sent for delivery status."
+            : undo.Offered ? "Message queued in another account." : message + issue,
             action: "Open Outbox", run: () => OpenSendingOutbox(store, item.AccountId));
+    }
+
+    private const string SendUndoUnknown = "Undo status unknown. Check Drafts, Outbox and Sent before sending again.";
+
+    // Withdraws first, because the message leaves when its time is up. The editor opens once the list has settled.
+    // Canceling keeps the generic confirmation away from a result that was already reported here.
+    private async Task TakeBackSend(SendUndo undo, Task refresh)
+    {
+        var store = undo.Store;
+        var editor = composer;
+        if (closing || store != mail) throw new OperationCanceledException();
+        Draft draft;
+        try { draft = await undo.Withdraw(); }
+        catch (Exception e) when (e is not (OperationCanceledException or ObjectDisposedException))
+        {
+            if (closing || store != mail) throw new OperationCanceledException();
+            // Retry names the same ticket, so it can't reach a later send of this draft.
+            if (undo.CanRetry) throw;
+            Notify(undo.Late ? "Too late to undo. Check Outbox and Sent." : SendUndoUnknown, InfoBarSeverity.Warning,
+                "Open Outbox", () => OpenSendingOutbox(store, undo.Item.AccountId));
+            throw new OperationCanceledException();
+        }
+        if (closing || store != mail) throw new OperationCanceledException();
+        // The send reports a failed refresh itself.
+        try { await refresh; }
+        catch (Exception e) when (e is not ObjectDisposedException) { }
+        await Rewrite(store, editor, draft);
     }
 
     private async Task OpenSendingOutbox(Mail store, string account)
@@ -1021,7 +1077,7 @@ internal sealed partial class Workspace
         await Load(reset: true, focus: true);
     }
 
-    private static StackPanel SendSummary(Editing open, Draft draft, TrackingSettings? asks, DeliveryIssues issues)
+    private static StackPanel SendSummary(Editing open, Draft draft, TrackingSettings? asks, DeliveryIssues issues, bool sendAndDone = false)
     {
         var summary = Column(4, Theme.Text("From " + open.Session.FromLine(open.Account)), Theme.Text("To " + draft.To));
         if (draft.Cc.Length > 0) summary.Children.Add(Theme.Text("Cc " + draft.Cc));
@@ -1030,6 +1086,7 @@ internal sealed partial class Workspace
         foreach (var file in draft.Attachments) summary.Children.Add(Theme.Text("Attached " + file.Name));
         foreach (var request in Requests(asks)) summary.Children.Add(Theme.Text(request));
         summary.Children.Add(Theme.Text(draft.SendAt is long at ? $"Sends {When(at)}." : "You can undo this for a few seconds.", Theme.Secondary));
+        if (sendAndDone) summary.Children.Add(Theme.Text("Original inbox messages will be archived after sending.", Theme.Secondary));
         if (open.Account.Sample) summary.Children.Add(Theme.Text("Sample mail won’t be delivered to recipients.", Theme.Secondary));
         if (AlreadySent(issues, draft.Id) is { Length: > 0 } earlier) summary.Children.Insert(0, Theme.Text(earlier));
         return summary;

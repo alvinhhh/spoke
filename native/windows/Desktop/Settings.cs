@@ -1,16 +1,24 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
 
 namespace Spoke.Desktop;
 
 internal sealed partial class Workspace
 {
-    private static UIElement HelpLinks()
+    // Mailboxes the user opened or closed on the page. It is rebuilt after every change and keeps them that way.
+    private readonly Dictionary<string, bool> mailboxFolds = [];
+
+    private static Flow HelpLinks(params UIElement[] more)
     {
         const string docs = "https://github.com/alvinhhh/spoke/blob/main/docs/";
-        return Line(new HyperlinkButton { Content = "Privacy", NavigateUri = new Uri(docs + "privacy.md") },
-            new HyperlinkButton { Content = "Support", NavigateUri = new Uri(docs + "support.md") });
+        var links = Line([new HyperlinkButton { Content = "Privacy", NavigateUri = new Uri(docs + "privacy.md") },
+            new HyperlinkButton { Content = "Support", NavigateUri = new Uri(docs + "support.md") }, .. more]);
+        links.Margin = QuietEdge;
+        return links;
     }
 
     // Also called after a change, to show what is now in effect.
@@ -22,10 +30,10 @@ internal sealed partial class Workspace
         close.Click += async (_, _) => await Run(CloseSettings);
         var name = Theme.Text("Settings", Theme.Heading);
         name.VerticalAlignment = VerticalAlignment.Center;
-        var page = Column(28, Line(close, name));
+        var page = Column(32, Line(close, name));
         page.Padding = new(16, 8, 16, 32);
         // The visible page can still accept a switch change while this one loads.
-        var sections = new List<StackPanel>();
+        var sections = new List<UIElement>();
         CancellationToken preferencesChanged;
         do
         {
@@ -38,15 +46,15 @@ internal sealed partial class Workspace
                 if (preferencesChanged.IsCancellationRequested) break;
             }
         } while (preferencesChanged.IsCancellationRequested);
-        foreach (var mailbox in sections) page.Children.Add(mailbox);
+        page.Children.Add(Column(8, [Theme.Text("Mailboxes", Theme.Strong), .. sections]));
         page.Children.Add(Connections());
-        page.Children.Add(Column(8, Theme.Text("View", Theme.Strong),
+        page.Children.Add(Column(12, Theme.Text("View", Theme.Strong),
             Toggle("Reading pane beside the list", look.ReadingPane, on => Restyle(look with { ReadingPane = on }), "Shown when the window is wide enough."),
             Toggle("Compact list", look.Compact, on => Restyle(look with { Compact = on })),
             Toggle("Keyboard shortcuts below the list", look.ShowShortcuts, on => Restyle(look with { ShowShortcuts = on }))));
         if (saved.Count > 0)
         {
-            var section = Column(8, Theme.Text("Saved searches", Theme.Strong));
+            var section = Column(12, Theme.Text("Saved searches", Theme.Strong));
             foreach (var (label, query) in saved.OrderBy(s => s.Key)) section.Children.Add(Setting(label, query, Action("Remove", "Remove search " + label, async () =>
             {
                 foreach (var account in Scope.ToArray()) await mail.SaveSearch(account.Id, label, null);
@@ -55,8 +63,9 @@ internal sealed partial class Workspace
             })));
             page.Children.Add(section);
         }
-        page.Children.Add(HelpLinks());
-        page.Children.Add(Action("Third-party notices", ShowNotices));
+        page.Children.Add(Column(4, Theme.Text("About", Theme.Strong),
+            HelpLinks(Action("Third-party notices", ShowNotices, quiet: true))));
+        var focused = MailShown ? null : FocusedSetting();
         double offset = MailShown ? 0 : settings.VerticalOffset;
         AutomationProperties.SetName(settings, "Settings");
         settings.Content = page;
@@ -67,6 +76,42 @@ internal sealed partial class Workspace
         // The page takes the focus as a whole, so rebuilding it after a change does not scroll it.
         Enter(settings);
         settings.ChangeView(null, offset, null, true);
+        // Once it is back in place, the control that was used gets the focus again, unless the user has moved on.
+        if (focused is var (mailbox, control)) DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        {
+            if (closing || MailShown || dialog != null || !ReferenceEquals(settings.Content, page) || root.XamlRoot == null ||
+                !Equals(FocusManager.GetFocusedElement(root.XamlRoot), settings)) return;
+            FindSetting(page, mailbox, control)?.Focus(FocusState.Programmatic);
+        });
+    }
+
+    // Some names repeat between mailboxes, so a control is known by its mailbox and its name.
+    private (string? Mailbox, string Control)? FocusedSetting()
+    {
+        if (root.XamlRoot == null || !HasFocus(settings) ||
+            FocusManager.GetFocusedElement(root.XamlRoot) is not Control control || control == settings) return null;
+        return SettingName(control) is { Length: > 0 } name ? (MailboxOf(control), name) : null;
+    }
+
+    private static string SettingName(Control control) =>
+        AutomationProperties.GetName(control) is { Length: > 0 } name ? name : (control as ContentControl)?.Content as string ?? "";
+
+    private static string? MailboxOf(DependencyObject element)
+    {
+        for (DependencyObject? e = element; e != null; e = VisualTreeHelper.GetParent(e))
+            if (e is Expander { Tag: string id }) return id;
+        return null;
+    }
+
+    private static Control? FindSetting(DependencyObject parent, string? mailbox, string name)
+    {
+        for (int i = 0; i < VisualTreeHelper.GetChildrenCount(parent); i++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, i);
+            if (child is Control { IsTabStop: true } control && SettingName(control) == name && MailboxOf(control) == mailbox) return control;
+            if (FindSetting(child, mailbox, name) is Control inside) return inside;
+        }
+        return null;
     }
 
     private async Task CloseSettings()
@@ -100,9 +145,11 @@ internal sealed partial class Workspace
 
     private static Grid Setting(string title, string detail, params UIElement[] actions)
     {
-        var row = new Grid { ColumnSpacing = 12 };
+        var row = new Grid { ColumnSpacing = 16 };
         row.ColumnDefinitions.Add(new());
         row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        row.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        row.RowDefinitions.Add(new() { Height = GridLength.Auto });
         var text = Column(0, Theme.Text(title));
         if (detail.Length > 0) text.Children.Add(Theme.Text(detail, Theme.Secondary));
         text.VerticalAlignment = VerticalAlignment.Center;
@@ -110,6 +157,17 @@ internal sealed partial class Workspace
         var buttons = Line(actions);
         buttons.VerticalAlignment = VerticalAlignment.Center;
         Place(row, buttons, 0, 1);
+        // Wide actions go below in a narrow window or with large text, so they do not squeeze the description.
+        row.SizeChanged += (_, e) =>
+        {
+            bool below = buttons.DesiredSize.Width > e.NewSize.Width * 0.45;
+            if (below == (Grid.GetRow(buttons) == 1)) return;
+            Grid.SetColumnSpan(text, below ? 2 : 1);
+            Grid.SetColumnSpan(buttons, below ? 2 : 1);
+            Grid.SetColumn(buttons, below ? 0 : 1);
+            Grid.SetRow(buttons, below ? 1 : 0);
+            row.RowSpacing = below ? 8 : 0;
+        };
         return row;
     }
 
@@ -158,10 +216,20 @@ internal sealed partial class Workspace
         return button;
     }
 
-    private async Task<StackPanel> MailboxSettings(Account account)
+    private static StackPanel SettingGroup(string title, params UIElement[] rows)
+    {
+        var name = Theme.Text(title, Theme.Secondary);
+        name.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+        AutomationProperties.SetHeadingLevel(name, AutomationHeadingLevel.Level4);
+        return Column(12, [name, .. rows]);
+    }
+
+    // One line for each mailbox, with its state. What needs a decision comes first inside, then the settings by task.
+    private async Task<Expander> MailboxSettings(Account account)
     {
         var state = await mail.Status(account.Id);
         var change = state.AddressChange?.Fits(account, Now) == true ? state.AddressChange : null;
+        var problem = account.Sample ? null : pump.Problem(account.Id);
         var notes = new List<string>
         {
             account.Sample ? "Sample mail" : account.Kind switch
@@ -171,71 +239,109 @@ internal sealed partial class Workspace
         };
         if (!account.Sample)
         {
-            notes.Add(change != null ? "New address to review" : pump.Problem(account.Id) is string code ? new MailException(code).Message : state.Offline ? "Offline" : "Connected");
+            notes.Add(change != null ? "New address to review" : problem != null ? new MailException(problem).Message : state.Offline ? "Offline" : "Connected");
             if (state.Incomplete) notes.Add("older mail is still loading");
             if (account.Standard) notes.Add(account.Kind == Provider.Pop3 ? "drafts and changes stay on this device" : "drafts stay on this device");
         }
         if (state.Pending > 0) notes.Add(state.Pending == 1 ? "1 change waiting" : $"{state.Pending} changes waiting");
         if (state.Failed > 0) notes.Add(state.Failed == 1 ? "1 change failed" : $"{state.Failed} changes failed");
-        var section = Column(8, Column(0, Theme.Text(account.Email, Theme.Strong), Theme.Text(string.Join(", ", notes), Theme.Secondary)));
-        section.Children.Add(Theme.Text("Spoke reads, organizes and sends mail, and keeps a copy on this device."));
-        if (change != null) section.Children.Add(AddressReview(account, change));
-        var actions = new List<UIElement>();
+
+        var access = new List<UIElement>();
+        Button? signIn = account.Sample || account.Kind == null ? null
+            : Action("Sign in again", "Sign in to " + account.Email + " again", () => FindAddress(() => SignInAgain(account)));
+        // A new address is reviewed first. Signing in again follows it.
+        bool signedOut = signIn != null && change == null && problem is "unauthorized" or "denied" or "smtpLogin" or "addressChanged";
+
+        var urgent = Column(12);
+        if (change != null) urgent.Children.Add(AddressReview(account, change));
+        // The line above says why.
+        if (signedOut) urgent.Children.Add(Setting("Sign-in needed", "", signIn!));
+        else if (signIn != null) access.Add(signIn);
         if (state.LostEdits > 0)
+            urgent.Children.Add(Setting(state.LostEdits == 1 ? "One change couldn’t be verified" : $"{state.LostEdits} changes couldn’t be verified",
+                state.LostEdits == 1 ? "The message moved or disappeared." : "Messages moved or disappeared.",
+                Action("Dismiss notice", "Dismiss notice for " + account.Email, async () =>
+                {
+                    await mail.DismissLostEdits(account.Id);
+                    await ShowSettings();
+                })));
+        if (state.Failed > state.LostEdits)
         {
-            section.Children.Add(Theme.Text(state.LostEdits == 1
-                ? "One change couldn’t be verified. The message moved or disappeared."
-                : $"{state.LostEdits} changes couldn’t be verified. Messages moved or disappeared.", Theme.Secondary));
-            actions.Add(Action("Dismiss notice", "Dismiss notice for " + account.Email, async () =>
-            {
-                await mail.DismissLostEdits(account.Id);
-                await ShowSettings();
-            }));
+            int failed = state.Failed - state.LostEdits;
+            urgent.Children.Add(Setting(failed == 1 ? "One change failed" : $"{failed} changes failed", "",
+                Action("Retry failed changes", "Retry failed changes in " + account.Email, async () =>
+                {
+                    await mail.Retry(account.Id);
+                    pump.Request();
+                    await Sync();
+                    await ShowSettings();
+                })));
         }
-        if (state.Failed > state.LostEdits) actions.Add(Action("Retry failed changes", "Retry failed changes in " + account.Email, async () =>
-        {
-            await mail.Retry(account.Id);
-            pump.Request();
-            await Sync();
-            await ShowSettings();
-        }));
-        if (!account.Sample && account.Kind != null) actions.Add(Action("Sign in again", "Sign in to " + account.Email + " again", () => FindAddress(() => SignInAgain(account))));
-        if (ProviderAccess.For(account) is { Length: > 0 } pages) actions.Add(AccessButton(account, pages));
-        if (!account.Sample) actions.Add(Action("Remove", "Remove " + account.Email, () => Remove(account)));
-        if (actions.Count > 0) section.Children.Add(Line([.. actions]));
+        if (ProviderAccess.For(account) is { Length: > 0 } pages) access.Add(AccessButton(account, pages));
+        if (!account.Sample) access.Add(Action("Remove", "Remove " + account.Email, () => Remove(account)));
 
-        section.Children.Add(Setting("Signature", account.Signature.Length > 0 ? account.Signature : "None", Action("Edit", "Edit signature", async () =>
-        {
-            var box = Input("Text", lines: true);
-            box.Text = account.Signature;
-            if (!await Ask("Signature for " + account.Email, box, "Save")) return;
-            await mail.SetSignature(account.Id, box.Text.ReplaceLineEndings("\n").Trim());
-            accounts = await mail.Accounts();
-            await ShowSettings();
-        })));
+        // The list shows how a longer signature begins. Editing shows all of it.
+        var signature = account.Signature.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var writing = SettingGroup("Writing and sending",
+            Setting("Signature", signature.Length == 0 ? "None" : signature.Length == 1 ? signature[0] : signature[0] + " …",
+                Action("Edit", "Edit signature", async () =>
+                {
+                    var box = Input("Text", lines: true);
+                    box.Text = account.Signature;
+                    if (!await Ask("Signature for " + account.Email, box, "Save")) return;
+                    await mail.SetSignature(account.Id, box.Text.ReplaceLineEndings("\n").Trim());
+                    accounts = await mail.Accounts();
+                    await ShowSettings();
+                })),
+            Setting("Snippets", "Texts you insert often. Only this mailbox uses them.",
+                Action("Edit", "Edit snippets for " + account.Email, () => ShowSnippets(account))),
+            await TrackingSetting(account),
+            await WritingSettings(account, state.LocalAI));
+        if (WindowsWriter.Packaged) writing.Children.Add(await OnDeviceSetting(account));
+        if (account.Sample) writing.Children.Add(await EndpointSetting(account));
+        if (account.Sample) writing.Children.Add(ChatGptSetting(account));
 
-        section.Children.Add(Setting("Snippets", "Texts you insert often. Only this mailbox uses them.",
-            Action("Edit", "Edit snippets for " + account.Email, () => ShowSnippets(account))));
-        section.Children.Add(await TrackingSetting(account));
-        if (alerts != null) section.Children.Add(await AlertSetting(alerts, account));
-
-        section.Children.Add(Setting("Auto-label rules", "Preview matches, label messages and undo changes.",
+        var inbox = SettingGroup("Inbox");
+        if (alerts != null) inbox.Children.Add(await AlertSetting(alerts, account));
+        inbox.Children.Add(Setting("Auto-label rules", "Preview matches, label messages and undo changes.",
             Action("Manage", "Manage auto-label rules for " + account.Email, () => OpenTool(ShowRules, account))));
-        section.Children.Add(Setting("Sender cleanup", "Review older inbox conversations before archiving.",
+        inbox.Children.Add(Setting("Sender cleanup", "Review older inbox conversations before archiving.",
             Action("Choose sender", "Choose a sender in " + account.Email, () => OpenTool(tool => Cleanup(tool), account))));
-        section.Children.Add(Setting("Inbox achievements", "Track days with an empty inbox.",
+        inbox.Children.Add(Setting("Inbox achievements", "Track days with an empty inbox.",
             Action("View", "View inbox achievements for " + account.Email, () => OpenTool(ShowAchievements, account))));
 
-        section.Children.Add(await WritingSettings(account, state.LocalAI));
-        if (WindowsWriter.Packaged) section.Children.Add(await OnDeviceSetting(account));
-        if (account.Sample) section.Children.Add(await EndpointSetting(account));
-        if (account.Sample) section.Children.Add(ChatGptSetting(account));
-        return section;
+        bool attention = urgent.Children.Count > 0;
+        var content = Column(24);
+        if (attention) content.Children.Add(urgent);
+        content.Children.Add(inbox);
+        content.Children.Add(writing);
+        if (access.Count > 0) content.Children.Add(SettingGroup("Account", Line([.. access])));
+
+        var address = Theme.Text(account.Email);
+        address.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+        var summary = Theme.Text(string.Join(", ", notes), Theme.Secondary);
+        if (attention) summary.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+        var header = Column(2, address, summary);
+        header.Margin = new(0, 12, 0, 12);
+        var row = new Expander
+        {
+            Header = header, Content = content, Tag = account.Id,
+            // A notice sends the user here to review a new address, so that is never folded away.
+            IsExpanded = change != null || (mailboxFolds.TryGetValue(account.Id, out bool open) ? open
+                : attention || accounts.Length == 1 || account.Id == AccountId),
+            HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch
+        };
+        // The whole row is the heading.
+        AutomationProperties.SetName(row, $"{account.Email}, {summary.Text}");
+        AutomationProperties.SetHeadingLevel(row, AutomationHeadingLevel.Level3);
+        row.Expanding += (_, _) => mailboxFolds[account.Id] = true;
+        row.Collapsed += (_, _) => mailboxFolds[account.Id] = false;
+        return row;
     }
 
     private StackPanel Connections()
     {
-        var section = Column(8, Theme.Text(sample ? "Sample inbox" : "Add a mailbox", Theme.Strong));
+        var section = Column(12, Theme.Text(sample ? "Sample inbox" : "Add a mailbox", Theme.Strong));
         if (sample)
         {
             section.Children.Add(Setting("Paired phones", "Review sample replies using the Windows language model.",
@@ -243,12 +349,12 @@ internal sealed partial class Workspace
             section.Children.Add(Setting("Leave the sample inbox", "Sample drafts are kept for next time.", Action("Leave", "Leave the sample inbox", () => Open(false))));
             return section;
         }
-        section.Children.Add(Theme.Text("Spoke reads, organizes and sends mail, and keeps a copy on this device."));
+        section.Children.Add(Theme.Text(MailAccess, Theme.Secondary));
         var actions = new List<UIElement>();
         if (Accounts.Configured(Provider.Gmail)) actions.Add(Action("Connect Google", () => FindAddress(() => SignIn(Provider.Gmail))));
         if (Accounts.Configured(Provider.Graph)) actions.Add(Action("Connect Microsoft", () => FindAddress(() => SignIn(Provider.Graph))));
         actions.Add(Action("Connect by email address", () => FindAddress(ConnectOther)));
-        actions.Add(Action("Try sample inbox", () => Open(true)));
+        actions.Add(Action("Try sample inbox", () => Open(true), quiet: true));
         section.Children.Add(Line([.. actions]));
         return section;
     }

@@ -1,0 +1,251 @@
+using static Spoke.Smoke.Expect;
+
+namespace Spoke.Smoke;
+
+internal static class SendUndoTests
+{
+    public static readonly (string Name, Func<Task> Run)[] All =
+    [
+        ("send undo withdraws one exact ticket once", ExactTicket),
+        ("send undo is short, also for a scheduled message", Window),
+        ("send undo is not offered without a ticket or after the send time", NotOffered),
+        ("a refused or expired send undo is final", Refused),
+        ("a lost send undo answer restores only a withdrawn draft as sent", LostAnswer),
+        ("an unanswered send undo retries the same ticket and never guesses", Unanswered),
+        ("a second send undo cannot join the first", Concurrent)
+    ];
+    // Needs the real engine and its sample mail, so it is left out of --contract-only.
+    public static readonly (string Name, string Op, Func<Task> Run) Newer = ("send undo across two accounts in sample mail", "sendState", TwoAccounts);
+
+    private const long Start = 2_000_000_000;
+    private static readonly Draft Letter = new("d1", "work", "thread", "kim@client.example", "lee@client.example",
+        "audit@work.example", "Quote", "First\nline", [new("quote.txt", "text/plain", "cXVvdGU=")], null, null, 4);
+    private static readonly Outgoing Queued = new("work", "d1", "Quote", Start + 10, "queued", "ticket-1");
+    private static string Request(string op) => $$"""{"op":"{{op}}","accountId":"work","draftId":"d1","ticket":"ticket-1"}""";
+
+    // Every withdrawal and state question names the one ticket, and nothing else writes or sends.
+    private static bool OnlyCancels(Recorder engine, int times) =>
+        engine.Calls.Where(c => c.Op == "cancelSend").Select(c => c.Request.GetRawText()).SequenceEqual(Enumerable.Repeat(Request("cancelSend"), times)) &&
+        engine.Calls.Where(c => c.Op == "sendState").All(c => c.Request.GetRawText() == Request("sendState")) &&
+        engine.Calls.All(c => c.Op is "cancelSend" or "sendState" or "openDraft");
+
+    private static async Task ExactTicket()
+    {
+        var engine = new Recorder(new Script().On("cancelSend", _ => Letter));
+        await using var mail = new Mail(engine);
+        var undo = new SendUndo(mail, Queued, Letter, () => Start);
+        That(undo.Offered && undo.Until == Queued.Due && undo.Store == mail && undo.Item == Queued, "Undo ends when the message leaves");
+        That(undo.Matches(Queued with { State = "failed" }) && !undo.Matches(Queued with { AccountId = "personal" }) &&
+            !undo.Matches(Queued with { DraftId = "d2" }) && !undo.Matches(Queued with { Ticket = "ticket-2" }),
+            "Editing a different Outbox item must leave this Undo available");
+        var draft = await undo.Withdraw();
+        That(draft.Matches(Letter) && draft.AccountId == "work" && draft.Cc == Letter.Cc && draft.Bcc == Letter.Bcc &&
+            draft.Attachments.SequenceEqual(Letter.Attachments) && !undo.Late && !undo.CanRetry,
+            "The editor gets the account, addresses and files of the message that was queued");
+        await Fails("changed", undo.Withdraw);
+        That(OnlyCancels(engine, 1) && engine.Calls.Length == 1, "One request names the account, draft and ticket, and nothing is repeated or sent");
+    }
+
+    private static async Task Window()
+    {
+        var engine = new Recorder(new Script().On("cancelSend", _ => Letter));
+        await using var mail = new Mail(engine);
+        long now = Start;
+        var later = Queued with { Due = Start + 86_400 };
+        var undo = new SendUndo(mail, later, Letter with { SendAt = later.Due }, () => now);
+        That(undo.Offered && undo.Until == Start + SendUndo.Seconds, "A scheduled message has the same short Undo");
+        now = undo.Until;
+        await Fails("conflict", undo.Withdraw);
+        That(undo.Late && !undo.CanRetry && engine.Calls.Length == 0, "After that the message stays queued for Outbox");
+    }
+
+    private static async Task NotOffered()
+    {
+        var engine = new Recorder(new Script().On("cancelSend", _ => Letter));
+        await using var mail = new Mail(engine);
+        foreach (var item in new[] { Queued with { Ticket = "" }, Queued with { Ticket = " " }, Queued with { Due = Start } })
+        {
+            var undo = new SendUndo(mail, item, Letter, () => Start);
+            That(!undo.Offered, "No Undo without a ticket or time");
+            await Fails("changed", undo.Withdraw);
+        }
+        That(engine.Calls.Length == 0, "The draft ID alone never withdraws a message");
+    }
+
+    private static async Task Refused()
+    {
+        foreach (var code in new[] { "conflict", "uncertain" })
+        {
+            var engine = new Recorder(new Script().On("cancelSend", _ => throw new MailException(code))
+                .On("sendState", _ => "withdrawn").On("openDraft", _ => Letter));
+            await using var mail = new Mail(engine);
+            var undo = new SendUndo(mail, Queued, Letter, () => Start);
+            await Fails(code, undo.Withdraw);
+            That(undo.Late && !undo.CanRetry, "The store's refusal is final");
+            await Fails("changed", undo.Withdraw);
+            That(OnlyCancels(engine, 1) && engine.Calls.Length == 1, "A refused Undo opens no draft and asks once");
+        }
+    }
+
+    private static async Task LostAnswer()
+    {
+        var engine = new Recorder(new Script().On("cancelSend", _ => throw new MailException("storage"))
+            .On("sendState", _ => "withdrawn").On("openDraft", _ => Letter));
+        await using (var mail = new Mail(engine))
+        {
+            var undo = new SendUndo(mail, Queued, Letter, () => Start);
+            var draft = await undo.Withdraw();
+            That(draft.Matches(Letter) && !undo.Late && !undo.CanRetry &&
+                engine.Calls.Select(c => c.Op).SequenceEqual(["cancelSend", "sendState", "openDraft"]) && OnlyCancels(engine, 1),
+                "The ticket was withdrawn and the draft is editable as sent");
+            await Fails("changed", undo.Withdraw);
+            That(engine.Calls.Length == 3, "Nothing follows a restored draft");
+        }
+
+        // Somebody else's version is never opened as the message that was sent.
+        engine = new Recorder(new Script().On("cancelSend", _ => throw new MailException("storage"))
+            .On("sendState", _ => "withdrawn").On("openDraft", _ => Letter with { Body = "Another version", Revision = 5 }));
+        await using (var mail = new Mail(engine))
+        {
+            var undo = new SendUndo(mail, Queued, Letter, () => Start);
+            await Fails("storage", undo.Withdraw);
+            That(!undo.Late && !undo.CanRetry, "Where the message is now can't be said");
+            await Fails("changed", undo.Withdraw);
+            That(OnlyCancels(engine, 1), "No second request for a ticket that is gone");
+        }
+
+        // An editable draft proves nothing without the state of its ticket.
+        engine = new Recorder(new Script().On("cancelSend", _ => throw new MailException("storage")).On("openDraft", _ => Letter));
+        await using (var mail = new Mail(engine))
+        {
+            var undo = new SendUndo(mail, Queued, Letter, () => Start);
+            await Fails("storage", undo.Withdraw);
+            That(undo.CanRetry && !undo.Late && engine.Count("openDraft") == 0, "The draft is not opened on a guess");
+        }
+    }
+
+    private static async Task Unanswered()
+    {
+        // Still queued: the same ticket may be tried again, and then succeeds.
+        int tries = 0;
+        var engine = new Recorder(new Script().On("cancelSend", _ => ++tries == 1 ? throw new MailException("storage") : Letter)
+            .On("sendState", _ => "queued"));
+        await using (var mail = new Mail(engine))
+        {
+            var undo = new SendUndo(mail, Queued, Letter, () => Start);
+            await Fails("storage", undo.Withdraw);
+            That(undo.CanRetry && !undo.Late, "A message that is still queued can be withdrawn again");
+            That((await undo.Withdraw()).Matches(Letter) && !undo.CanRetry && OnlyCancels(engine, 2), "The retry names the same ticket");
+        }
+
+        // Already on its way: no retry.
+        engine = new Recorder(new Script().On("cancelSend", _ => throw new MailException("storage")).On("sendState", _ => "sending"));
+        await using (var mail = new Mail(engine))
+        {
+            var undo = new SendUndo(mail, Queued, Letter, () => Start);
+            await Fails("storage", undo.Withdraw);
+            That(undo.Late && !undo.CanRetry, "A message being delivered is too late to take back");
+            await Fails("changed", undo.Withdraw);
+            That(OnlyCancels(engine, 1), "Nothing more is asked of a message under way");
+        }
+
+        // No state either. A refusal of the retry can't say whether the first try withdrew the message.
+        tries = 0;
+        engine = new Recorder(new Script().On("cancelSend", _ => throw new MailException(++tries == 1 ? "storage" : "conflict")));
+        await using (var mail = new Mail(engine))
+        {
+            var undo = new SendUndo(mail, Queued, Letter, () => Start);
+            await Fails("storage", undo.Withdraw);
+            That(undo.CanRetry && !undo.Late, "Unknown, with time to ask again");
+            await Fails("conflict", undo.Withdraw);
+            That(!undo.CanRetry && !undo.Late, "Unknown, and not called too late");
+            await Fails("changed", undo.Withdraw);
+            That(OnlyCancels(engine, 2) && engine.Count("openDraft") == 0, "No third request and no draft opened");
+        }
+
+        // The time can run out while the first try waits.
+        long now = Start;
+        engine = new Recorder(new Script().On("cancelSend", _ =>
+        {
+            now = Queued.Due;
+            throw new MailException("storage");
+        }));
+        await using (var mail = new Mail(engine))
+        {
+            var undo = new SendUndo(mail, Queued, Letter, () => now);
+            await Fails("storage", undo.Withdraw);
+            That(!undo.CanRetry && !undo.Late, "No retry after the send time");
+            await Fails("conflict", undo.Withdraw);
+            That(!undo.Late && OnlyCancels(engine, 1), "The expired retry withdraws nothing and still isn't called too late");
+        }
+    }
+
+    private static async Task Concurrent()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var engine = new Recorder(new Script().On("cancelSend", _ =>
+        {
+            entered.TrySetResult();
+            That(release.Wait(TimeSpan.FromSeconds(10)), "Released the engine call");
+            return Letter;
+        }));
+        await using var mail = new Mail(engine);
+        var undo = new SendUndo(mail, Queued, Letter, () => Start);
+        var first = undo.Withdraw();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await Fails("changed", undo.Withdraw);
+        release.Set();
+        That((await first).Matches(Letter) && OnlyCancels(engine, 1) && engine.Calls.Length == 1, "The button and the key together withdraw once");
+    }
+
+    // Two replies wait, Undo takes back the later one, and the other is reopened from Outbox after changing folders.
+    private static async Task TwoAccounts()
+    {
+        foreach (bool scheduled in new[] { true, false })
+        {
+            await using var store = await Store.Sample();
+            var mail = store.Mail;
+            // Sample mail leaves only on a tick, so a held clock keeps a slow runner inside the undo window.
+            long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+            async Task<(Outgoing Item, Draft Sent)> Send(string account, string thread)
+            {
+                var reply = await mail.Compose(account, ComposeMode.Reply, thread);
+                var session = await DraftSession.Open(mail, reply with
+                {
+                    To = "kim@client.example", Body = "Reply from " + account, SendAt = scheduled ? now + 3600 : null
+                }, false);
+                var item = await session.Queue(session.Current);
+                return (item, session.Current);
+            }
+            var (work, workSent) = await Send("work", "quote");
+            var (personal, personalSent) = await Send("personal", "weekend");
+            That(work.AccountId == "work" && personal.AccountId == "personal" && work.Ticket != personal.Ticket, "Each account has its own send");
+            var earlier = new SendUndo(mail, work, workSent, () => now);
+            var latest = new SendUndo(mail, personal, personalSent, () => now);
+            That(earlier.Offered && latest.Offered, "Both can be taken back");
+            store.Engine.Clear();
+
+            var draft = await latest.Withdraw();
+            That(draft.Matches(personalSent), "Undo returns the later reply as sent, in its own account");
+            That((await mail.Outbox()).Single() == work, "The other account's reply still waits under the same ticket");
+
+            var editor = await DraftSession.Open(mail, draft, true);
+            That(await editor.FlushForClose(() => true), "The restored reply closes when the folder changes");
+            await mail.List(null, View.Sent);
+            That((await mail.Outbox("personal")).Length == 0, "Nothing waits in the account that was undone");
+            var listed = (await mail.Outbox("work")).Single();
+            var restored = await mail.CancelSend(listed);
+            That(restored.Matches(workSent) && (await mail.Outbox()).Length == 0, "Outbox returns the other reply as sent");
+            That((await mail.OpenDraft("personal", personal.DraftId)).Matches(personalSent), "The first restored reply is still a draft");
+            That(store.Engine.Calls.Where(c => c.Op == "cancelSend").Select(c => c.Request.GetProperty("ticket").GetString())
+                .SequenceEqual([personal.Ticket, work.Ticket]), "Each withdrawal names its own ticket, once");
+            That(store.Engine.Calls.All(c => c.Op is not ("queue" or "queueAndDone" or "tick")), "Restoring sends nothing");
+
+            // The old Undo can't reach the same reply once it is queued again.
+            var again = await mail.Queue(restored);
+            await Fails("conflict", earlier.Withdraw);
+            That(earlier.Late && !earlier.CanRetry && (await mail.Outbox()).Single() == again, "The new send stays queued");
+        }
+    }
+}

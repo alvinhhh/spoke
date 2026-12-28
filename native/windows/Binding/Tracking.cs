@@ -9,6 +9,12 @@ public sealed record TrackingSettings(string AccountId, bool Sample,
     // Where the image choice starts in the form. The first service begins with images on. Receipts stay off until somebody asks for them.
     [JsonIgnore] public bool SuggestsPixel => Origin == null || Pixel;
 
+    public TrackingSettings SampleOpens(bool enabled)
+    {
+        if (!Sample) throw new MailException("denied");
+        return this with { Origin = "https://images.example.org", Pixel = enabled };
+    }
+
     // The settings as entered. Without a service there is no image, and the receipt does not depend on either.
     public TrackingSettings Change(string address, bool pixel, bool receipt)
     {

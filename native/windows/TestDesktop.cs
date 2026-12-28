@@ -130,6 +130,83 @@ public sealed class SpokeTestWindow
 
     public bool Press(string button, string id = null) { return Activate(Button, n => n == button, id); }
 
+    // These must be controls inside the conversation, not items in a toolbar menu.
+    // Focusing the last action also brings a long conversation's footer into view.
+    public bool ReaderActions(string replyName, bool group)
+    {
+        return Try(delegate
+        {
+            var page = First(automation.ElementFromHandle(window), AutomationId, "ConversationReader", Visible);
+            if (page == null) return false;
+            var reply = Find(page, Button, n => n == replyName, false, "ConversationReply");
+            var forward = Find(page, Button, n => n == "Forward", false, "ConversationForward");
+            if (reply == null || forward == null) return false;
+            if (!Visible(forward)) { forward.SetFocus(); return false; }
+            var all = Find(page, Button, n => n.StartsWith("Reply all", StringComparison.Ordinal), false, "ConversationReplyAll");
+            if (group != (all != null && Visible(all))) return false;
+            var view = (double[])page.GetCurrentPropertyValue(BoundingRectangle);
+            var buttons = group ? new[] { reply, all, forward } : new[] { reply, forward };
+            foreach (var action in buttons)
+            {
+                if (!Visible(action) || !Equals(action.GetCurrentPropertyValue(IsEnabled), true)) return false;
+                var bounds = (double[])action.GetCurrentPropertyValue(BoundingRectangle);
+                if (bounds[0] < view[0] - 1 || bounds[0] + bounds[2] > view[0] + view[2] + 1 ||
+                    bounds[1] < view[1] - 1 || bounds[1] + bounds[3] > view[1] + view[3] + 1) return false;
+            }
+            return true;
+        });
+    }
+
+    public bool ReaderAction(string name, string id, bool keyboard = false)
+    {
+        return Try(delegate
+        {
+            var page = First(automation.ElementFromHandle(window), AutomationId, "ConversationReader", Visible);
+            var action = page == null ? null : Find(page, Button, n => n == name, false, id);
+            if (action == null || !Equals(action.GetCurrentPropertyValue(IsEnabled), true)) return false;
+            if (!Visible(action) || keyboard && !Equals(action.GetCurrentPropertyValue(HasKeyboardFocus), true))
+            {
+                action.SetFocus();
+                return false;
+            }
+            return keyboard ? Key(action, 0x0D) : Invoke(action);
+        });
+    }
+
+    // Invoke the checkmark belonging to one row, without hovering or selecting it.
+    public bool RowDone(bool keyboard, params string[] parts)
+        => RowAction("Done", "DoneConversation", keyboard, parts);
+
+    public bool RowMoveToInbox(bool keyboard, params string[] parts)
+        => RowAction("Move to Inbox", "MoveConversationToInbox", keyboard, parts);
+
+    public bool RowCanMoveToInbox(params string[] parts)
+    {
+        return Try(delegate
+        {
+            var row = Find(ListItem, n => ContainsAll(n, parts), true);
+            var restore = row == null ? null : Find(row, Button, n => n == "Move to Inbox", true, "MoveConversationToInbox");
+            var done = row == null ? null : Find(row, Button, n => n == "Done", true, "DoneConversation");
+            return restore != null && Equals(restore.GetCurrentPropertyValue(IsEnabled), true) && done == null;
+        });
+    }
+
+    private bool RowAction(string name, string id, bool keyboard, string[] parts)
+    {
+        return Try(delegate
+        {
+            var row = Find(ListItem, n => ContainsAll(n, parts), true);
+            var action = row == null ? null : Find(row, Button, n => n == name, true, id);
+            if (action == null || !Equals(action.GetCurrentPropertyValue(IsEnabled), true)) return false;
+            if (keyboard && !Equals(action.GetCurrentPropertyValue(HasKeyboardFocus), true))
+            {
+                action.SetFocus();
+                return false;
+            }
+            return keyboard ? Key(action, 0x0D) : Invoke(action);
+        });
+    }
+
     public bool ReviewLink(string label) { return Activate(Hyperlink, n => n == label, null); }
 
     // A history button's accessible name includes a localized date and an optional unread prefix.

@@ -30,8 +30,13 @@ internal sealed partial class Workspace
     private readonly RowDefinition composeRow = new() { Height = new(0) }, readingRow = new();
     private readonly QuerySlot threads = new(), previews = new(), draftReads = new();
     private Button back = null!;
+    private Flow replyActions = null!;
+    private Button inlineReply = null!, inlineReplyAll = null!, inlineForward = null!;
     private AppBarButton replyButton = null!, replyAll = null!, openDraft = null!, star = null!, unread = null!, undo = null!;
     private AppBarButton doneFollowUp = null!, laterFollowUp = null!, readerReminders = null!;
+    private AppBarButton doneConversation = null!, moveToInbox = null!, showNewMessage = null!;
+    private Row? readerRow;
+    private bool readerHasNewMessage;
     private ThreadKey? replyAllThread;
     private AppBarButton[] conversation = [], single = [];
     private Entry? shown;
@@ -49,9 +54,11 @@ internal sealed partial class Workspace
         AutomationProperties.SetAutomationId(openDraft, "OpenConversationDraft");
         var forward = Command("Forward", "\uEE35", "F", () => Compose(ComposeMode.Forward));
         var replyFrom = Command("Reply from another address…", "\uE97A", "", () => Compose(ComposeMode.Reply, true));
-        var archive = Command("Archive", "\uE7B8", "E", Archive);
+        var archive = doneConversation = Command("Done", "\uE73E", "E", Archive);
+        AutomationProperties.SetAutomationId(archive, "DoneConversation");
+        AutomationProperties.SetHelpText(archive, "Archive this conversation. Undo restores it.");
         var trash = Command("Move to trash", "\uE74D", "Delete", Trash);
-        doneFollowUp = Command("Done", "\uE73E", "", FinishFollowUp);
+        doneFollowUp = Command("Done with reminder", "\uE73E", "", FinishFollowUp);
         laterFollowUp = Choices("Later", "\uEA8F", LaterChoices);
         readerReminders = ReminderMenu();
         star = Command("Star", "\uE734", "S", ToggleStar);
@@ -61,19 +68,37 @@ internal sealed partial class Workspace
         var category = Choices("Category", "\uE8FD", CategoryChoices);
         var label = Choices("Label", "\uE8EC", LabelChoices);
         var cleanup = Command("Sender cleanup…", "\uE8C6", "", CleanupSender);
-        var inbox = Command("Move to inbox", "\uE715", "", ToInbox);
+        var inbox = moveToInbox = Command("Move to Inbox", "\uE715", "", ToInbox);
+        AutomationProperties.SetAutomationId(inbox, "MoveConversationToInbox");
+        AutomationProperties.SetName(inbox, "Move to Inbox");
+        AutomationProperties.SetHelpText(inbox, "Move this conversation to Inbox. Undo restores it.");
         var summarize = Command("Summarize", "\uE8D2", "", Summarize);
         undo = Command("Undo", "\uE7A7", "Z", Undo);
-        // Keep Reply in reach even partway through a long conversation.
-        commands.IsDynamicOverflowEnabled = true;
-        replyAll.DynamicOverflowOrder = 1;
-        openDraft.DynamicOverflowOrder = 2;
-        foreach (var button in new[] { replyButton, replyAll, openDraft })
+        // Keep the applicable mailbox action in the same primary position.
+        ToolTipService.SetToolTip(archive, "Done");
+        commands.PrimaryCommands.Add(archive);
+        commands.PrimaryCommands.Add(inbox);
+        ToolTipService.SetToolTip(inbox, "Move to Inbox");
+        showNewMessage = Command("Show new message", "\uE70D", "", () =>
         {
-            ToolTipService.SetToolTip(button, Hint(button.Label, button.KeyboardAcceleratorTextOverride));
-            commands.PrimaryCommands.Add(button);
-        }
-        Fill(commands, [doneFollowUp, laterFollowUp, readerReminders, archive, snooze], [forward, replyFrom, star, unread, category, label, cleanup, inbox, summarize, trash, undo]);
+            ShowNewest();
+            readerHasNewMessage = false;
+            UpdateCommands();
+            return Task.CompletedTask;
+        });
+        AutomationProperties.SetAutomationId(showNewMessage, "ShowNewConversationMessage");
+        ToolTipService.SetToolTip(showNewMessage, "Show new message");
+        commands.PrimaryCommands.Add(showNewMessage);
+        Fill(commands, [openDraft], [replyButton, replyAll, forward, replyFrom, doneFollowUp, laterFollowUp,
+            readerReminders, snooze, star, unread, category, label, cleanup, summarize, trash, undo]);
+        inlineReply = InlineReply("Reply", ComposeMode.Reply, "R", "ConversationReply");
+        inlineReplyAll = InlineReply("Reply all", ComposeMode.ReplyAll, "A", "ConversationReplyAll");
+        inlineForward = InlineReply("Forward", ComposeMode.Forward, "F", "ConversationForward");
+        replyActions = Line(inlineReply, inlineReplyAll, inlineForward);
+        replyActions.Margin = new(0, 16, 0, 0);
+        AutomationProperties.SetName(replyActions, "Conversation actions");
+        AutomationProperties.SetAutomationId(replyActions, "ConversationActions");
+        AutomationProperties.SetAccessibilityView(replyActions, AccessibilityView.Control);
         conversation = [replyButton, replyFrom, forward, archive, trash, star, unread, snooze, category, label, cleanup, inbox, summarize];
         single = [replyButton, replyAll, replyFrom, forward, cleanup, summarize];
         back = IconButton("\uE72B", "Back to the list", "Esc");
@@ -83,6 +108,16 @@ internal sealed partial class Workspace
         // This is a keyboard stop even when the current message fits without scrolling.
         AutomationProperties.SetAccessibilityView(reading, AccessibilityView.Control);
         AutomationProperties.SetAutomationId(reading, "ConversationReader");
+        // A short, unfolded message must still hand Tab to its controls, even
+        // when the ScrollViewer has no scroll range of its own.
+        reading.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Handled || e.Key != VirtualKey.Tab || Down(VirtualKey.Control) || Down(VirtualKey.Shift) || Down(VirtualKey.Menu) ||
+                composer != null || replyActions.Parent is not Letter ||
+                !Equals(FocusManager.GetFocusedElement(root.XamlRoot), reading)) return;
+            var first = FocusManager.FindFirstFocusableElement(reader) as Control ?? inlineReply;
+            e.Handled = first.Focus(FocusState.Keyboard);
+        };
         reading.Content = reader;
         reading.RegisterPropertyChangedCallback(Control.PaddingProperty, (_, _) => FitPage());
         FitPage();
@@ -154,6 +189,49 @@ internal sealed partial class Workspace
         }
         Update(replyButton, all: false);
         Update(replyAll, all: true);
+        void Inline(Button button, string label, string name, string keys)
+        {
+            if (!Equals(button.Content, label)) button.Content = label;
+            Name(button, name, keys);
+            AutomationProperties.SetHelpText(button, help);
+            if (help.Length > 0) ToolTipService.SetToolTip(button, $"{Hint(name, keys)}\n{help}");
+        }
+        Inline(inlineReply, ReplyAction(rows), ReplyLabel(rows, compact: false), "R");
+        Inline(inlineReplyAll, ReplyAction(rows, all: true), ReplyLabel(rows, all: true, compact: false), "A");
+        Inline(inlineForward, "Forward", "Forward", "F");
+    }
+
+    private Button InlineReply(string label, ComposeMode mode, string keys, string id)
+    {
+        Func<bool>? pressed = null;
+        Func<bool> Current()
+        {
+            var store = mail;
+            var thread = shown?.Thread;
+            var selection = CheckSelection(Targets);
+            return () => thread != null && store == mail && composer == null && MailShown &&
+                readerPane.Visibility == Visibility.Visible && shown?.Thread == thread && Conversation == thread &&
+                replyActions.Parent is Letter && selection();
+        }
+        var button = Action(label, () =>
+        {
+            var check = pressed ?? Current();
+            pressed = null;
+            return check() ? Compose(mode) : Task.CompletedTask;
+        });
+        button.MinHeight = 34;
+        button.Padding = new(12, 6, 12, 6);
+        button.UseSystemFocusVisuals = true;
+        Name(button, label, keys);
+        AutomationProperties.SetAutomationId(button, id);
+        button.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) => pressed = Current()), true);
+        button.AddHandler(UIElement.PointerCanceledEvent, new PointerEventHandler((_, _) => pressed = null), true);
+        return button;
+    }
+
+    private void RemoveReplyActions()
+    {
+        if (replyActions.Parent is Panel parent) parent.Children.Remove(replyActions);
     }
 
     private (bool Any, bool One, bool Group, bool Reminder, bool Undo)? commandState;
@@ -167,6 +245,7 @@ internal sealed partial class Workspace
     private void UpdateCommands()
     {
         RefreshQuickActions();
+        RefreshDoneActions();
         RefreshVisibleContext();
         var targets = Targets;
         var rows = targets.Where(r => r.Thread != null).ToArray();
@@ -182,9 +261,24 @@ internal sealed partial class Workspace
         bool group = one && rows[0].Thread == replyAllThread;
         if (commandState?.Any != any)
             foreach (var button in conversation) button.Visibility = Shown(any);
+        bool restore = rows.Any(row => row.Source is Row { InInbox: false });
+        doneConversation.Visibility = Shown(any && !restore);
+        doneConversation.IsEnabled = CanFinish(rows);
+        moveToInbox.Visibility = Shown(restore);
+        showNewMessage.Visibility = Shown(readerHasNewMessage);
         if (commandState?.One != one)
             foreach (var button in single) button.IsEnabled = one;
         if (commandState?.Group != group) replyAll.Visibility = Shown(group);
+        inlineReply.IsEnabled = inlineForward.IsEnabled = one && shown?.Thread == rows[0].Thread;
+        inlineReplyAll.IsEnabled = inlineReply.IsEnabled;
+        if (group && !replyActions.Children.Contains(inlineReplyAll)) replyActions.Children.Insert(1, inlineReplyAll);
+        else if (!group && replyActions.Children.Contains(inlineReplyAll))
+        {
+            bool focused = HasFocus(inlineReplyAll);
+            replyActions.Children.Remove(inlineReplyAll);
+            if (focused) inlineReply.Focus(FocusState.Keyboard);
+        }
+        inlineReplyAll.Visibility = Shown(group);
         if (commandState?.Reminder != reminder) doneFollowUp.Visibility = laterFollowUp.Visibility = Shown(reminder);
         UpdateReminderMenu(targets);
         if (commandState?.Undo != canUndo) undo.IsEnabled = canUndo;
@@ -243,10 +337,13 @@ internal sealed partial class Workspace
     private void ClearReader()
     {
         shown = null;
+        readerRow = null;
+        readerHasNewMessage = false;
         replyAllThread = null;
         readerFollowUps = null;
         followUpReads.Cancel();
         draftReads.Cancel();
+        RemoveReplyActions();
         reader.Children.Clear();
         reading.ClearValue(AutomationProperties.NameProperty);
     }
@@ -284,6 +381,7 @@ internal sealed partial class Workspace
             if (same) followUpReads.Cancel();
             else ClearReader();
             shown = entry;
+            readerRow = null;
             if (panes || detail) UpdateCommands();
             if (entry == null)
             {
@@ -299,15 +397,30 @@ internal sealed partial class Workspace
                 var loaded = await fetching;
                 if (!threads.Active(source) || composer != null) return false;
                 var messages = loaded.Items;
+                readerRow = entry.Source is Row opened ? opened with
+                {
+                    At = Math.Max(opened.At, messages.Select(message => message.At).DefaultIfEmpty(opened.At).Max()),
+                    Count = Math.Max(opened.Count, messages.Length)
+                } : null;
+                if (same && loaded.Newest >= 0 && !reader.Children.OfType<Letter>().Any(letter =>
+                    letter.Message.Id == messages[loaded.Newest].Id && letter.Message.AccountId == key.AccountId))
+                    readerHasNewMessage = true;
 #if SPOKE_BENCHMARK
                 BenchmarkCall.ApplyingReader(messages);
 #endif
                 // The result page can finish before the conversation does.
                 if (shown != null && shown.Key == entry.Key && shown.Thread == key) entry = shown;
+                // Restore or Undo can leave the full-page reader open after the
+                // thread stops matching. Only then is there no current row to
+                // supply inbox membership. The latest message alone may be sent.
+                if (!panes && detail && (Query != "" || place.View == View.Archive) &&
+                    entry.Source is Row previous && messages.Length > 0 && !Rows.Any(row => row.Thread == key))
+                    entry = entry with { Source = previous with { InboxMembership = messages.Any(m => m.Folder == "inbox") } };
                 shown = entry with { Unread = messages.Any(m => m.Unread), Starred = messages.Any(m => m.Starred) };
                 // Even when search opens an earlier match, replies go to the latest non-draft.
                 int newest = loaded.Newest;
-                replyAllThread = newest >= 0 && messages[newest].To.Length + messages[newest].Cc.Length > 1 ? key : null;
+                replyAllThread = newest >= 0 && (messages[newest].CanReplyAll ??
+                    messages[newest].To.Length + messages[newest].Cc.Length > 1) ? key : null;
                 ShowThread(messages, newest, Note(entry), prepared: loaded);
                 if (messages.Length > 0) QueueReaderFollowUps(key);
                 else readerFollowUps = null;
@@ -651,6 +764,18 @@ internal sealed partial class Workspace
                 next.Add(letter);
             }
         }
+        // Keep the last letter as the reader's final child: scroll positioning,
+        // matching and attachment previews continue to use the same message panels.
+        if (!below && composer == null && newest >= 0 && messages[newest].Folder != "drafts" &&
+            shown?.Thread != null && next.LastOrDefault() is Letter lastLetter)
+        {
+            if (!ReferenceEquals(replyActions.Parent, lastLetter))
+            {
+                RemoveReplyActions();
+                lastLetter.Children.Add(replyActions);
+            }
+        }
+        else RemoveReplyActions();
         Put(reader, next);
         if (inside && (!HasFocus(reader) || !Equals(FocusManager.GetFocusedElement(root.XamlRoot), focus))) Enter(reading);
     }
@@ -1008,7 +1133,12 @@ internal sealed partial class Workspace
         var undo = last;
         var draft = await store.CancelSend(item);
         if (closing || store != mail) return;
-        if (ReferenceEquals(last, undo)) last = null;
+        if (ReferenceEquals(last, undo) && undo is Reversal { Send: { } send } && send.Matches(item))
+        {
+            last = null;
+            if (notice.ActionButton is Button action && ReferenceEquals(action.Tag, undo)) notice.IsOpen = false;
+            UpdateCommands();
+        }
         await Rewrite(store, editor, draft);
     }
 

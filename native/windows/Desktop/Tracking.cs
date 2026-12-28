@@ -20,10 +20,12 @@ internal sealed partial class Workspace
         try
         {
             var now = await mail.Tracking(account).Status();
-            summary = $"Receipt requests {OnOff(now.Receipt)} · " + (now.Origin == null ? "No image service" : $"Tracked images {OnOff(now.Pixel)}\n{now.Origin}");
+            summary = $"Receipt requests {OnOff(now.Receipt)} · " + (account.Sample ? $"Sample opens {OnOff(now.Pixel)}"
+                : now.Origin == null ? "No image service" : $"Tracked images {OnOff(now.Pixel)}\n{now.Origin}");
         }
         catch (MailException) { summary = "Unavailable"; }
-        return Setting("Image loads and read receipts", summary, Action("Manage", "Manage image loads and read receipts for " + account.Email, async () =>
+        var title = account.Sample ? "Sample opens and read receipts" : "Image loads and read receipts";
+        return Setting(title, summary, Action("Manage", "Manage " + title.ToLowerInvariant() + " for " + account.Email, async () =>
         {
             await OpenTool(ShowTracking, account);
             if (!closing && !MailShown && accounts.Contains(account)) await ShowSettings();
@@ -34,7 +36,15 @@ internal sealed partial class Workspace
     {
         var client = tool.Store.Tracking(tool.Account);
         var saved = await client.Status();
+        if (tool.Account.Sample)
+        {
+            await ShowSampleTracking(tool, client, saved);
+            return;
+        }
         bool history = saved.Origin != null || (await client.Events()).Items.Length > 0;
+        bool activityEnabled = false;
+        try { activityEnabled = (await tool.Store.OpenActivity(tool.Id, statusOnly: true)).Enabled; }
+        catch (MailException) { }
         if (!tool.Current()) return;
 
         var receipt = new CheckBox { Content = "Ask for a read receipt", IsChecked = saved.Receipt };
@@ -46,15 +56,19 @@ internal sealed partial class Workspace
         address.TextChanged += (_, _) => Fold();
         Fold();
         var note = DialogNote();
+        bool showRecent = false;
+        var options = Column(10, Theme.Text(tool.Email, Theme.Strong),
+            Theme.Text("For mail you send. A draft follows this until you choose differently in it. Remote images in mail you receive stay blocked."),
+            receipt, Theme.Text("Recipients or their mail app can decline. This needs no service.", Theme.Secondary),
+            address, Theme.Text("Spoke includes no image service. Enter one that you run or trust, or clear the address to remove it.", Theme.Secondary),
+            image, limits);
         var form = new ContentDialog
         {
             Title = "Image loads and read receipts", PrimaryButtonText = "Save", SecondaryButtonText = history ? "Tracked images…" : "", CloseButtonText = "Cancel",
-            Content = Column(8, ModelPage(Column(10, Theme.Text(tool.Email, Theme.Strong),
-                Theme.Text("For mail you send. A draft follows this until you choose differently in it. Remote images in mail you receive stay blocked."),
-                receipt, Theme.Text("Recipients or their mail app can decline. This needs no service.", Theme.Secondary),
-                address, Theme.Text("Spoke includes no image service. Enter one that you run or trust, or clear the address to remove it.", Theme.Secondary),
-                image, limits)), note)
+            Content = Column(8, ModelPage(options), note)
         };
+        if (activityEnabled)
+            options.Children.Add(Action("Recent opens", Do(() => { showRecent = true; form.Hide(); }), quiet: true));
         var next = saved;
         Accept(form, async () =>
         {
@@ -69,9 +83,12 @@ internal sealed partial class Workspace
         while (tool.Current())
         {
             var result = await Show(form);
+            if (showRecent && tool.Current()) { await ShowRecentOpens(tool.Account); return; }
             if (result == ContentDialogResult.None || !tool.Current()) return;
             if (result == ContentDialogResult.Secondary) { await ShowImages(tool); continue; }
             if (next.Origin != saved.Origin && !await ConfirmService(tool, client, saved, next)) continue;
+            ResetOpenActivity();
+            RefreshOpenActivityScope();
             // A draft that is open meanwhile shows its problems itself.
             if (composer is Editing open && open.Account.Id == tool.Id)
                 try { await open.Session.Tracking.Reload(); }
@@ -79,6 +96,36 @@ internal sealed partial class Workspace
             Notify("Receipt and image settings saved.");
             return;
         }
+    }
+
+    private async Task ShowSampleTracking(MailboxTool tool, Mail.MailboxTracking client, TrackingSettings saved)
+    {
+        if (!tool.Current()) return;
+        var opens = new CheckBox { Content = "Show sample opens", IsChecked = saved.Pixel };
+        var receipt = new CheckBox { Content = "Ask for a read receipt", IsChecked = saved.Receipt };
+        var note = DialogNote();
+        bool showRecent = false;
+        var options = Column(10, Theme.Text(tool.Email, Theme.Strong), opens,
+            Theme.Text("Sample activity stays on this device.", Theme.Secondary), receipt);
+        var form = new ContentDialog
+        {
+            Title = "Sample opens and read receipts", PrimaryButtonText = "Save", CloseButtonText = "Cancel",
+            Content = Column(8, ModelPage(options), note)
+        };
+        if (saved.Pixel)
+            options.Children.Add(Action("Recent opens", Do(() => { showRecent = true; form.Hide(); }), quiet: true));
+        Accept(form, () => client.Configure(saved.SampleOpens(opens.IsChecked == true) with { Receipt = receipt.IsChecked == true },
+            confirmed: true), problem => Say(note, Explain(problem), InfoBarSeverity.Error));
+        var result = await Show(form);
+        if (!tool.Current()) return;
+        if (showRecent) { await ShowRecentOpens(tool.Account); return; }
+        if (result != ContentDialogResult.Primary) return;
+        ResetOpenActivity();
+        RefreshOpenActivityScope();
+        if (composer is Editing open && open.Account.Id == tool.Id)
+            try { await open.Session.Tracking.Reload(); }
+            catch (MailException) { }
+        Notify("Sample settings saved.");
     }
 
     // The only place that accepts a service. It shows the address as it will be stored, and Enter does not agree to it.
@@ -268,6 +315,7 @@ internal sealed partial class Workspace
             row.Visibility = Shown(opened || tracking.Problem != null || now is { Origin: not null } or { Receipt: true });
             receipt.IsEnabled = image.IsEnabled = now != null;
             (receipt.IsChecked, image.IsChecked) = (now?.Receipt == true, now?.Pixel == true);
+            image.Content = now?.Sample == true ? "Show sample opens" : "Add a tracked image";
             image.Visibility = Shown(now?.Origin != null);
             again.Visibility = Shown(stuck);
             var text = string.Join(' ', new[]
@@ -275,8 +323,10 @@ internal sealed partial class Workspace
                 tracking.Problem?.Message,
                 tracking.Unsaved && stuck ? "The message can’t be sent before that." : null,
                 now is { Receipt: true } ? "Recipients can decline the receipt." : null,
-                now is { Pixel: true } ? $"The image comes from {now.Origin}. {LoadLimits}" : null,
-                opened && now is { Origin: null } ? "Tracked images need an image service. You can add one for this mailbox in Settings." : null
+                now is { Pixel: true, Sample: true } ? "Sample activity stays on this device."
+                    : now is { Pixel: true } ? $"The image comes from {now.Origin}. {LoadLimits}" : null,
+                opened && now is { Origin: null, Sample: true } ? "Turn on Show sample opens in Settings."
+                    : opened && now is { Origin: null } ? "Tracked images need an image service. You can add one for this mailbox in Settings." : null
             }.OfType<string>());
             if (note.Text != text || text.Length == 0) SetNote(note, text);
         }
@@ -309,6 +359,7 @@ internal sealed partial class Workspace
     {
         if (asks == null) yield return new MailException("trackingUnknown").Message;
         if (asks?.Receipt == true) yield return "Asks for a read receipt";
-        if (asks?.Pixel == true) yield return "Adds a tracked image from " + asks.Origin;
+        if (asks is { Pixel: true, Sample: true }) yield return "Shows sample opens";
+        else if (asks?.Pixel == true) yield return "Adds a tracked image from " + asks.Origin;
     }
 }

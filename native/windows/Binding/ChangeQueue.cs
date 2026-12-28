@@ -208,8 +208,9 @@ public sealed class ConversationChange : QueuedWrite, IUndoStep
 
     public string Describe(int count, string done)
     {
+        if (done == "archived") done = "marked done";
         var message = count == 1 ? $"Conversation {done}." : $"{count} conversations {done}.";
-        return Notice = ArchiveNumber > 1 ? $"Archive {ArchiveNumber}: {message}" : message;
+        return Notice = ArchiveNumber > 1 ? $"Done {ArchiveNumber}: {message}" : message;
     }
 
     public bool Matches(Mail store, string? account) =>

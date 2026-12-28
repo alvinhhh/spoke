@@ -33,8 +33,15 @@ public sealed record DeviceModelProposal(string ProposalId, string Message, stri
         !string.IsNullOrWhiteSpace(ProposalId) && !string.IsNullOrWhiteSpace(Message) &&
         Text != null && Text.StartsWith(Message, StringComparison.Ordinal) &&
         Revision == draft.Revision && ExpiresAt > DateTimeOffset.UtcNow.ToUnixTimeSeconds() &&
-        SourceIds != null && SourceIds.SequenceEqual(request.SourceIds) && Warnings is { Length: <= 12 } &&
-        Warnings.All(w => w != null && !string.IsNullOrWhiteSpace(w.Text) &&
+        SourceIds != null && SourceIds.SequenceEqual(request.SourceIds) && DeviceModelPreview.Valid(Warnings);
+}
+
+public sealed record DeviceModelPreview([property: JsonRequired] ModelWarning[] Warnings)
+{
+    public override string ToString() => nameof(DeviceModelPreview);
+
+    internal static bool Valid(ModelWarning[]? warnings) => warnings is { Length: <= 12 } &&
+        warnings.All(w => w != null && !string.IsNullOrWhiteSpace(w.Text) &&
             w.Kind is "amount" or "detail" or "attachment" or "commitment" or "link" or "placeholder");
 }
 
@@ -75,7 +82,7 @@ public sealed partial class Mail
                 throw new MailException("wrongAccount");
         }
 
-        // File entries are needed for warnings. Only check needs the data.
+        // Begin and finish use file entries without data. Preview and check share the full snapshot.
         private static Draft WithoutData(Draft draft) => draft with
         {
             Attachments = [.. draft.Attachments.Select(file => file with { Data = "" })]
@@ -120,14 +127,35 @@ public sealed partial class Mail
             return proposal with { AccountId = accountId, DraftId = draft.Id, ThreadId = draft.ThreadId };
         }
 
-        // Check only returns an edit. The editor still owns applying and saving it.
-        public async Task<Draft> Check(Draft draft, DeviceModelProposal proposal, string? message = null, CancellationToken ct = default)
+        private void RequireProposal(Draft draft, DeviceModelProposal proposal)
         {
             RequireDraft(draft);
             if (proposal.AccountId != accountId) throw new MailException("wrongAccount");
             if (proposal.DraftId != draft.Id || proposal.ThreadId != draft.ThreadId || draft.Revision < proposal.Revision ||
                 draft.Revision == long.MaxValue) throw new MailException("conflict");
             if (proposal.ExpiresAt <= DateTimeOffset.UtcNow.ToUnixTimeSeconds()) throw new MailException("unavailable");
+        }
+
+        // Preview does not consume the proposal or change the draft.
+        public async Task<DeviceModelPreview> Preview(Draft draft, DeviceModelProposal proposal, string? message = null,
+            CancellationToken ct = default)
+        {
+            ct.ThrowIfCancellationRequested();
+            RequireProposal(draft, proposal);
+            var preview = await Ask<DeviceModelPreview>(new
+            {
+                op = "deviceModel", accountId, action = "preview", proposal.ProposalId, draft, message
+            }, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            RequireProposal(draft, proposal);
+            if (preview == null || !DeviceModelPreview.Valid(preview.Warnings)) throw new MailException("conflict");
+            return preview;
+        }
+
+        // Check only returns an edit. The editor still owns applying and saving it.
+        public async Task<Draft> Check(Draft draft, DeviceModelProposal proposal, string? message = null, CancellationToken ct = default)
+        {
+            RequireProposal(draft, proposal);
             var edit = await Ask<Draft>(new
             {
                 op = "deviceModel", accountId, action = "check", proposal.ProposalId, draft, message

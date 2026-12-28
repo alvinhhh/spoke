@@ -38,6 +38,8 @@ public sealed record Message(string AccountId, string Id, string ThreadId, strin
     int RemoteImages = 0, int SuspectedTrackers = 0, bool ReceiptRequested = false,
     AttachmentVersion?[]? AttachmentInfo = null)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? CanReplyAll { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWriting)]
     public MessageLinks WebLinks { get; init; }
     public override string ToString() => "Message(<redacted>)";
@@ -67,9 +69,12 @@ public sealed record Draft(string Id, string AccountId, string? ThreadId, string
 }
 public sealed record Row(string AccountId, string ThreadId, string Sender, string Subject, string Preview,
     long At, bool Unread, bool Starred, int Count, bool HasAttachments, string Category, string Reason, string Folder, bool HasDraft = false,
-    [property: JsonConverter(typeof(SearchMatchConverter))] SearchMatch? SearchMatch = null, FollowUp? FollowUp = null)
+    [property: JsonConverter(typeof(SearchMatchConverter))] SearchMatch? SearchMatch = null, FollowUp? FollowUp = null,
+    [property: JsonPropertyName("inInbox")] bool? InboxMembership = null)
 {
     [JsonIgnore] public ThreadKey Key => new(AccountId, ThreadId);
+    [JsonIgnore] public bool InInbox => InboxMembership ?? Folder == "inbox";
+    public bool HasNewMessagesSince(Row previous) => At > previous.At || Count > previous.Count;
 }
 public sealed record MailPage(Row[] Rows, bool More, bool Incomplete, bool Offline, long Version);
 public sealed record Receipt([property: JsonPropertyName("receipt")] string ReceiptId, int Changed);
@@ -129,7 +134,7 @@ public sealed record AddressChange(string AccountId, string PreviousAddress, str
         AccountId == account.Id && PreviousAddress == account.Email && !string.IsNullOrWhiteSpace(NewAddress) &&
         NewAddress != PreviousAddress && !string.IsNullOrEmpty(Challenge) && ExpiresAt > now;
 }
-public enum View { Inbox, All, Starred, Sent, Trash, Snoozed, Important, NeedsReply, Waiting, Newsletters, Reminders, FollowUps }
+public enum View { Inbox, All, Starred, Sent, Trash, Snoozed, Important, NeedsReply, Waiting, Newsletters, Reminders, FollowUps, Archive }
 public enum ComposeMode { New, Reply, ReplyAll, Forward }
 public sealed record ReplyContext([property: JsonRequired] string Sender, [property: JsonRequired] bool ParentVerified,
     [property: JsonRequired] string Preview)

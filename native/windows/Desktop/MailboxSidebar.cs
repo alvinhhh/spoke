@@ -239,7 +239,7 @@ internal sealed partial class Workspace
     {
         (_, Kind.Drafts) => "\uE7C3", (_, Kind.Outbox) => "\uE898",
         (View.Inbox, _) => "\uE715", (View.Starred, _) => "\uE734", (View.Snoozed, _) => "\uE708",
-        (View.Reminders, _) => "\uEA8F", (View.Sent, _) => "\uE724", (View.Trash, _) => "\uE74D",
+        (View.Reminders, _) => "\uEA8F", (View.Archive, _) => "\uE73E", (View.Sent, _) => "\uE724", (View.Trash, _) => "\uE74D",
         (View.All, _) => "\uE8B7", (View.Important, _) => "\uE8C9", (View.NeedsReply, _) => "\uE97A",
         (View.Waiting, _) => "\uE823", _ => "\uE8FD"
     };

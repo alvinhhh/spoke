@@ -17,6 +17,8 @@ internal sealed partial class Workspace
         VerticalContentAlignment = VerticalAlignment.Top
     };
     private readonly QuerySlot contactReads = new(), contactOpens = new();
+    private readonly SelectorBar contextTabs = new();
+    private readonly SelectorBarItem contactTab = new() { Text = "Contact" }, opensTab = new() { Text = "Opens", Visibility = Visibility.Collapsed };
     private (ThreadKey Key, ContentDialog? Viewer)? contactPreview;
     private bool contactVisible;
     private ContactVisit? contactVisit;
@@ -54,13 +56,19 @@ internal sealed partial class Workspace
         var hide = IconButton("\uE76C", HideContext, "Ctrl+.");
         hide.Width = 32;
         hide.Click += (_, _) => collapse();
-        var title = Theme.Text("Contact", Theme.Strong);
-        title.VerticalAlignment = VerticalAlignment.Center;
+        contextTabs.Items.Add(contactTab);
+        contextTabs.Items.Add(opensTab);
+        contextTabs.SelectedItem = contactTab;
+        contextTabs.VerticalAlignment = VerticalAlignment.Center;
+        AutomationProperties.SetName(contextTabs, "Context sidebar tabs");
+        contextTabs.SelectionChanged += (_, _) => SelectContextTab();
+        recentOpens.Changed += DrawOpenActivity;
         Place(header, hide, 0);
-        Place(header, title, 0, 1);
+        Place(header, contextTabs, 0, 1);
         Place(panel, header, 0, 1);
         Place(panel, new Rectangle { Style = Theme.Get<Style>("LineStyle") }, 1, 1);
         Place(panel, contactScroll, 2, 1);
+        Place(panel, opensScroll, 2, 1);
 
         // Ctrl+arrow can move focus without changing selection. Keep that row
         // while the person tabs into the sidebar to act on it.
@@ -112,8 +120,19 @@ internal sealed partial class Workspace
 
     private void RefreshContextSidebar(bool visible)
     {
+        bool wasVisible = contactVisible;
         if (!visible && !contactVisible) return;
         contactVisible = visible;
+        if (OpensSelected)
+        {
+            contactReads.Cancel();
+            CloseContactPreview();
+            contactVisit = null;
+            contactScroll.Content = null;
+            if (!visible) recentOpens.Leave();
+            else if (!wasVisible) _ = Run(recentOpens.Cached);
+            return;
+        }
         var row = ContactRow();
         var speaker = row == null ? null : DisplayedSpeaker(row);
         string? presentedEmail = null;

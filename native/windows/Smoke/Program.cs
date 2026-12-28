@@ -4,7 +4,7 @@ using System.Text;
 using Spoke;
 using Spoke.Smoke;
 
-var tests = ContractTests.All.Concat(ServerTests.All).Concat(RuleTests.All).Concat(EndpointTests.All).Concat(TrackingTests.All)
+var tests = ContractTests.All.Concat(ServerTests.All).Concat(RuleTests.All).Concat(EndpointTests.All).Concat(TrackingTests.All).Concat(OpenActivityTests.All)
     .Concat(WritingTests.All).Concat(BodyTests.All).Concat(MessageLinksTests.All).Concat(ReaderPreparationTests.All).Concat(SearchMatchTests.All).Concat(AddressTests.All).Concat(HandoffTests.All)
     .Concat(ChatGptTests.All).Concat(DeviceModelTests.All).Concat(ReminderAlertTests.All).Concat(ChangeTests.All).Concat(DraftSessionTests.All)
     .Concat(PairingTests.All).Concat(PairingSessionTests.All).Concat(SenderTests.All).ToList();
@@ -20,11 +20,17 @@ tests.Add(("message load refusals", MessageLoadTests.Refused));
 tests.Add(("canceled message load while syncing", MessageLoadTests.CanceledWhileWaiting));
 tests.Add(("contact history", ContactTests.Run));
 tests.Add(("command palette aliases", PaletteTests.Run));
+tests.Add(("mail keyboard shortcuts", MailShortcutTests.Run));
+tests.Add(("go to folder shortcuts and cancellation", MailShortcutTests.Destinations));
+tests.Add(("Enter, reply all and navigation after Ctrl+Space", MailShortcutTests.Context));
+tests.Add(("Done folder and archive wire identity", DoneTests.Run));
+tests.Add(("empty Inbox coverage", InboxEmptyStateTests.Run));
 tests.Add(("sidebar preferences", SidebarLayoutTests.Run));
 tests.Add(("unread inbox counts", InboxCountsTests.Run));
 tests.Add(("follow-ups across mailboxes", FollowUpTests.Page));
 tests.Add(("follow-up edit and undo requests", FollowUpTests.Edits));
 tests.Add(("stale follow-up edits", FollowUpTests.Stale));
+tests.AddRange(SendUndoTests.All);
 int skipped = 0;
 if (args is [var path] && path != "--contract-only")
 {
@@ -32,7 +38,7 @@ if (args is [var path] && path != "--contract-only")
     NativeLibrary.SetDllImportResolver(typeof(Mail).Assembly, (name, _, _) => name == "spoke" ? NativeLibrary.Load(library) : 0);
     tests.AddRange(LibraryTests.All);
     var engine = File.ReadAllBytes(library);
-    foreach (var (name, op, run) in LibraryTests.Newer.Append(HandoffTests.Newer).Append(DeviceModelTests.Newer).Append(ReminderAlertTests.Newer))
+    foreach (var (name, op, run) in LibraryTests.Newer.Append(HandoffTests.Newer).Append(DeviceModelTests.Newer).Append(ReminderAlertTests.Newer).Append(SendUndoTests.Newer))
         if (engine.AsSpan().IndexOf(Encoding.ASCII.GetBytes(op)) >= 0) tests.Add((name, run));
         else
         {

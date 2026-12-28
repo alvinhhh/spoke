@@ -27,7 +27,7 @@ internal sealed partial class Workspace
             Title = cleanup ? "Sender cleanup" : $"Apply “{page.Rule!.Label}”",
             Content = ToolContent(intro, rows, Line(Action("Select all shown", Do(rows.SelectAll), quiet: true),
                 Action("Clear selection", Do(rows.SelectedItems.Clear), quiet: true))),
-            PrimaryButtonText = cleanup ? "Review archive" : "Apply label", CloseButtonText = "Back"
+            PrimaryButtonText = cleanup ? "Review selection" : "Apply label", CloseButtonText = "Back"
         };
         void UpdateCount()
         {
@@ -75,22 +75,22 @@ internal sealed partial class Workspace
             if (!tool.Current() || selected.Length == 0) continue;
             string amount = selected.Length == 1 ? "1 conversation" : $"{selected.Length} conversations";
             string effect = tool.Account.Sample || tool.Account.Kind == Provider.Pop3 ? "This affects only this device." :
-                "Spoke will sync the archive with the provider.";
-            if (!await Ask($"Archive {amount}?", $"Move the selected inbox mail from {page.Sender} to Archive in {tool.Email}? {effect}",
-                "Archive", safe: false)) continue;
+                "Spoke will archive these conversations with the provider.";
+            if (!await Ask($"Mark {amount} as done?", $"Remove the selected conversations from {page.Sender} from the Inbox in {tool.Email}? {effect}",
+                "Mark done", safe: false)) continue;
             if (!tool.Current() || acting) return;
             Receipt receipt;
             acting = true;
             try { receipt = await tool.Store.ArchiveCleanup(page, selected); }
             catch (MailException e) when (e.Code is "invalid" or "conflict" or "unavailable")
             {
-                Say(note, "These conversations changed. Preview again before archiving.", InfoBarSeverity.Error);
+                Say(note, "These conversations changed. Preview again before marking done.", InfoBarSeverity.Error);
                 continue;
             }
             finally { acting = false; }
             // A refresh can move the selection as soon as the archive commits. Keep its undo in the same store.
             if (closing || tool.Store != mail || !accounts.Contains(tool.Account)) return;
-            if (receipt.Changed == 0) { Say(note, "Nothing was archived. Preview again."); continue; }
+            if (receipt.Changed == 0) { Say(note, "No conversations were marked done. Preview again."); continue; }
             ThreadKey[] keys = [.. selected.Select(i => new ThreadKey(tool.Id, page.Matches[i].ThreadId))];
             OfferChange(receipt, keys, "archived");
             if (tool.Current() && !panes && detail && shown?.Thread is ThreadKey key && keys.Contains(key)) Return();

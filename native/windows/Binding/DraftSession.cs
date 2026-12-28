@@ -35,6 +35,8 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
     // Read once from the engine. A draft removed elsewhere no longer has a sender to ask for.
     public string Sender => sender;
     public Draft Current { get; private set; } = draft;
+    // New messages and forwards have no bound reply thread.
+    public bool CanSendAndDone => Current.ThreadId != null;
     // Whether the engine has this draft at all. A new one starts at revision 0, but a stored one can have that revision too.
     public bool Stored { get; private set; } = stored || draft.Revision != 0;
     // The last revision that the engine confirmed, or the one a new draft started with.
@@ -370,29 +372,35 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
 
     // The provider can lose the draft after the delivery report was read. A normal send
     // confirmation never authorizes that case. Ask once about the exact version refused.
+    // Done belongs only to this attempt and its reviewed retry, never to the draft.
     public async Task<Outgoing?> QueueWithMissingReview(Draft confirmed, TrackingSettings? asks, bool missing,
-        Func<Draft, Task<bool>> confirmMissing)
+        Func<Draft, Task<bool>> confirmMissing, bool sendAndDone = false)
     {
+        if (sendAndDone && !CanSendAndDone) throw new MailException("invalid");
         if (!missing)
         {
             Draft? refused = null;
-            try { return await QueueCore(confirmed, asks, false, d => refused = d); }
+            try { return await QueueCore(confirmed, asks, false, d => refused = d, sendAndDone); }
             catch (MailException e) when (e.Code == "draftMissing" && refused is Draft submitted) { confirmed = submitted; }
         }
         Capture();
         if (Current != confirmed || Tracking.Current != asks) throw new MailException("changed");
         if (!await confirmMissing(confirmed)) return null;
-        return await Queue(confirmed, asks, acknowledgeMissing: true);
+        return await QueueCore(confirmed, asks, true, null, sendAndDone);
     }
 
     // The confirmation named this exact draft, and what it asks for if that was known. Send nothing else.
     public Task<Outgoing> Queue(Draft confirmed, TrackingSettings? asks = null, bool acknowledgeMissing = false) =>
-        QueueCore(confirmed, asks, acknowledgeMissing, null);
+        QueueCore(confirmed, asks, acknowledgeMissing, null, false);
+
+    public Task<Outgoing> QueueAndDone(Draft confirmed, TrackingSettings? asks = null, bool acknowledgeMissing = false) =>
+        QueueCore(confirmed, asks, acknowledgeMissing, null, true);
 
     private Task<Outgoing> QueueCore(Draft confirmed, TrackingSettings? asks, bool acknowledgeMissing,
-        Action<Draft>? onMissing) => Finish(async () =>
+        Action<Draft>? onMissing, bool sendAndDone) => Finish(async () =>
     {
         if (Current != confirmed) throw new MailException("changed");
+        if (sendAndDone && !CanSendAndDone) throw new MailException("invalid");
         Attachments.Check(Current);
         if (!Stored && Current.Revision == 0) Current = Current with { Revision = 1 };
         // A missing-draft approval cannot follow even a first-save revision change.
@@ -404,7 +412,9 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
         if ((asks != null || acknowledgeMissing) && Tracking.Current != asks) throw new MailException("changed");
         try
         {
-            var outgoing = await mail.Queue(Current, Sender, Expected, acknowledgeMissing);
+            var outgoing = sendAndDone
+                ? await mail.QueueAndDone(Current, Sender, Expected, acknowledgeMissing)
+                : await mail.Queue(Current, Sender, Expected, acknowledgeMissing);
             if (outgoing.AccountId != Current.AccountId || outgoing.DraftId != Current.Id)
                 throw new MailException("internal");
             return outgoing;

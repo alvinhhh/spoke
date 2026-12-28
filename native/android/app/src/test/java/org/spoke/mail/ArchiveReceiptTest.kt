@@ -178,7 +178,7 @@ class ArchiveReceiptTest {
         val fixture = open()
         val vm = fixture.vm
         var canceled = false
-        val send = Notice("Sending", "Undo") { canceled = true }
+        val send = Notice("Sending", "Undo send") { canceled = true }
         fixture.main.holding = true
         try {
             vm.act(Target.One(quote), Mutation.archive)

@@ -790,6 +790,78 @@ class ScreenTest {
         unreadFilter.assertIsSelected()
     }
 
+    private fun chip(text: String) = rule.onNode(hasText(text) and hasClickAction() and !hasSetTextAction())
+    private val searchField get() = rule.onNode(hasSetTextAction() and !hasContentDescription("From"))
+
+    @Test fun aSenderIsAddedEditedAndRemovedBesideTheQuickFilters() {
+        start()
+        touch("Search")
+        searchField.performTextInput("quote is:unread")
+        idle(500)
+        val add = chip("From").assertIsDisplayed().assertIsNotSelected()
+        // Material's chip is drawn inside a larger target. Measure the tappable bounds.
+        val bounds = add.fetchSemanticsNode().touchBoundsInRoot
+        val minimum = with(rule.density) { 48.dp.toPx() } - 1
+        assertTrue("From chip target $bounds", bounds.width >= minimum && bounds.height >= minimum)
+        assertEquals("Add sender", add.fetchSemanticsNode().config[SemanticsActions.OnClick].label)
+        assertEquals(Role.Button, add.fetchSemanticsNode().config[SemanticsProperties.Role])
+        add.performClick()
+        field("From").assertIsDisplayed().assertIsFocused().assert(hasStateDescription("Name or email"))
+        rule.onNodeWithContentDescription("Apply sender filter").assertIsNotEnabled()
+        field("From").performTextInput("Maya Patel")
+        searchField.assertTextEquals("quote is:unread")
+        field("From").performImeAction()
+        idle(500)
+        field("From").assertDoesNotExist()
+        searchField.assertTextEquals("from:\"Maya Patel\" quote is:unread")
+        unreadFilter.assertIsSelected()
+
+        chip("From: Maya Patel").assertIsSelected().performClick()
+        field("From").assertTextContains("Maya Patel").performTextReplacement("lee")
+        touch("Cancel")
+        val sender = chip("From: Maya Patel").assertIsDisplayed()
+        assertEquals("Edit sender", sender.fetchSemanticsNode().config[SemanticsActions.OnClick].label)
+        sender.performClick()
+        field("From").performTextReplacement("maya@paper.example")
+        touch("Apply sender filter")
+        searchField.assertTextEquals("from:maya@paper.example quote is:unread")
+        chip("From: maya@paper.example").performClick()
+        touch("Remove sender filter")
+        searchField.assertTextEquals("quote is:unread")
+        chip("From").assertIsDisplayed().assertIsNotSelected()
+    }
+
+    @Test fun eachSenderCanBeRemovedWithAnAccessibilityAction() {
+        start()
+        touch("Search")
+        searchField.performTextInput("from:maya from:lee quote")
+        idle(500)
+        chip("From").assertDoesNotExist()
+        val actions = chip("From: maya").fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        rule.runOnUiThread { assertTrue(actions.single { it.label == "Remove filter" }.action()) }
+        rule.waitForIdle()
+        searchField.assertTextEquals("from:lee quote")
+        chip("From: lee").assertIsDisplayed()
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-420dpi")
+    @Test fun theSenderFieldFitsASmallPhoneWithLargeText() {
+        startSmallAndLarge()
+        touch("Search")
+        searchField.performTextInput("order")
+        idle(500)
+        chip("From").assertIsDisplayed().performClick()
+        val input = field("From").assertIsDisplayed().assertIsFocused().assertHeightIsAtLeast(48.dp).getBoundsInRoot()
+        assertTrue("Unexpected width ${input.right - input.left}", input.right - input.left >= 140.dp)
+        field("From").performTextInput("someone.with.a.long.address@paper.example")
+        for (name in listOf("Cancel", "Apply sender filter"))
+            assertTrue(rule.onNodeWithContentDescription(name).assertIsDisplayed().getBoundsInRoot().left >= input.right)
+        touch("Apply sender filter")
+        idle(500)
+        chip("From: someone.with.a.long.address@paper.example").assertIsDisplayed()
+            .assert(SemanticsMatcher("is at most 200 dp wide") { it.boundsInRoot.width <= 200 * it.layoutInfo.density.density + 1 })
+    }
+
     @Test fun searchOffersFiltersForPeopleWhoDoNotKnowTheWords() {
         start()
         touch("Search"); tap("Sender")

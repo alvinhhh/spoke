@@ -306,7 +306,8 @@ function Assert-InboxHover([switch] $Dismissed) {
 function Test-InboxSidebars {
     Wait-Until 'the mailbox sidebar beside the inbox' $StepSeconds {
         $script:ui.Shows($button, 'Hide mailbox sidebar') -and $script:ui.Absent($button, 'Show mailbox sidebar') -and
-            $script:ui.Shows($button, 'All accounts')
+            $script:ui.Shows($button, 'All accounts') -and $script:ui.Exists($button, 'More') -and
+            $script:ui.Exists($button, 'All mail')
     }
     # At the minimum width for the reading-pane test the right pane can
     # fold automatically. Hiding the left pane makes room for it there.
@@ -907,11 +908,11 @@ function Test-SendAndDone([string] $DraftSubject, [string] $DraftBody) {
         $script:ui.SendQuoteAndDone($DraftSubject, $typed)
     }
     # No confirmation key, screenshot or layout wait during the send window.
-    Wait-Until 'Send & Done queued with Undo and list focus for Z' $StepSeconds {
+    Wait-Until 'Send & Done queued with Undo send and list focus for Z' $StepSeconds {
         $script:ui.UndoQuoteSend()
     }
     Wait-Until 'Z to restore the focused Work reply with the typed text' $StepSeconds {
-        $script:ui.Shows($text, 'Undone.') -and $script:ui.Absent($button, 'Undo') -and
+        $script:ui.Shows($text, 'Undone.') -and $script:ui.Absent($button, 'Undo send') -and
             $script:ui.Writes('alex@northwind.example', 'maya@paper.example', $DraftSubject, $typed)
     }
 

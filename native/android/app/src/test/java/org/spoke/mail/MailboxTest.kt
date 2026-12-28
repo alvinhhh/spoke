@@ -1,5 +1,6 @@
 package org.spoke.mail
 
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 import kotlin.coroutines.CoroutineContext
@@ -557,6 +558,182 @@ class MailboxTest {
         assertEquals(query + "\"", vm.terms)
         vm.narrowSearch(labelQuery("Team mail"))
         assertEquals(query + "\" label:\"Team mail\"", vm.terms)
+    }
+
+    private fun Mailbox.typeSender(text: String, sender: SearchSender? = null): SenderEdit {
+        editSender(sender)
+        return senderEdit!!.also { it.text.setTextAndPlaceCursorAtEnd(text) }
+    }
+
+    @Test fun aSenderIsAddedEditedAndRemovedWithoutChangingTheRestOfTheSearch() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        vm.choose("work", Folder.sent)
+        vm.openSearch()
+        val words = """is:unread subject:"note from:lee"  label:"Team mail" quote to:"""
+        val caret = words.indexOf("quote") + 2
+        assertTrue(vm.editSearch("", TextFieldValue(words, TextRange(caret))))
+        assertTrue(vm.searchTokens.senders.isEmpty())
+        host.fake.calls.clear()
+        assertTrue(vm.applySender(vm.typeSender("  Maya \n Patel ")))
+        runCurrent()
+        assertEquals("from:\"Maya Patel\" $words", vm.query)
+        assertEquals(vm.query.indexOf("quote") + 2, vm.searchInput.selection.start)
+        assertEquals(vm.terms, host.fake.operations("list").single().getValue("query").jsonPrimitive.content)
+        assertNull(vm.senderEdit)
+
+        val sender = vm.searchTokens.senders.single()
+        assertEquals("Maya Patel", sender.value)
+        assertTrue(vm.applySender(vm.typeSender("maya@paper.example", sender)))
+        assertEquals("from:maya@paper.example $words", vm.query)
+        assertEquals(vm.query.indexOf("quote") + 2, vm.searchInput.selection.start)
+        assertTrue(vm.removeSender(vm.searchTokens.senders.single()))
+        assertEquals(words, vm.query)
+        assertEquals(TextRange(caret), vm.searchInput.selection)
+        assertEquals("work" to Folder.sent, vm.filter to vm.folder)
+        assertTrue(vm.searching)
+    }
+
+    @Test fun everySenderInTheStoreIsKeptAndEditedOnItsOwn() = runTest {
+        val vm = open(testHost())
+        vm.openSearch()
+        vm.search("""from:maya SENDER:"Lee Park" from:maya fr"om":ana report ſender:x cc:from:y""", 0)
+        val senders = vm.searchTokens.senders
+        assertEquals(listOf("maya", "Lee Park", "maya", "ana"), senders.map { it.value })
+        assertEquals(4, senders.toSet().size)
+        // A first sender is only offered while there is none.
+        vm.editSender()
+        assertNull(vm.senderEdit)
+        assertTrue(vm.applySender(vm.typeSender("sam", senders[2])))
+        assertEquals("""from:maya SENDER:"Lee Park" from:sam fr"om":ana report ſender:x cc:from:y""", vm.query)
+        assertFalse(vm.removeSender(senders[2]))
+        assertTrue(vm.removeSender(senders[1]))
+        assertEquals("""from:maya from:sam fr"om":ana report ſender:x cc:from:y""", vm.query)
+        // Closing an unchanged field leaves even another spelling of the filter alone.
+        vm.search("""report sender:"maya" """, 0)
+        val before = vm.searchInput
+        vm.editSender(vm.searchTokens.senders.single())
+        assertTrue(vm.applySender(vm.senderEdit!!))
+        assertEquals(before, vm.searchInput)
+    }
+
+    @Test fun aHalfTypedSenderIsFilledInsteadOfAddingASecondOne() = runTest {
+        val vm = open(testHost())
+        vm.openSearch()
+        vm.search("report from:", 0)
+        assertTrue(vm.applySender(vm.typeSender("Maya Patel", vm.searchTokens.senders.single())))
+        assertEquals("report from:\"Maya Patel\" ", vm.query)
+        assertEquals(TextRange(vm.query.length), vm.searchInput.selection)
+        assertEquals("report from:\"Maya Patel\"", vm.terms)
+    }
+
+    @Test fun senderNamesCannotEscapeTheirFilter() = runTest {
+        val vm = open(testHost())
+        vm.openSearch()
+        for ((typed, query) in listOf("Maya \"MJ\" Patel" to "from:\"Maya MJ Patel\"", "O\"Brien" to "from:\"O Brien\"",
+            "x\" is:starred" to "from:\"x is:starred\"", "is:unread" to "from:is:unread",
+            "Zoë\u00a0Lee\t\u0007" to "from:\"Zoë Lee\"")) {
+            vm.search("report", 0)
+            assertTrue(vm.applySender(vm.typeSender(typed)))
+            assertEquals("$query report", vm.query)
+            assertFalse(vm.searchTokens.hasFlags)
+            assertFalse(vm.searchTokens.openQuote)
+        }
+        vm.search("report", 0)
+        for (typed in listOf("", "  ", "\"\"", "--")) {
+            assertFalse(vm.applySender(vm.typeSender(typed)))
+            assertNotNull(vm.senderEdit)
+        }
+        assertEquals("report", vm.query)
+    }
+
+    @Test fun senderEditsRespectOpenQuotesAndTheEnginesByteLimit() = runTest {
+        val vm = open(testHost())
+        vm.openSearch()
+        val open = "from:maya subject:\"open"
+        vm.search(open, 0)
+        val sender = vm.searchTokens.senders.single()
+        vm.editSender(sender)
+        assertNull(vm.senderEdit)
+        assertFalse(vm.removeSender(sender))
+        assertEquals(open, vm.query)
+        assertNotNull(vm.notice)
+
+        // Quotation marks opened behind the field keep it, so nothing typed is lost.
+        vm.search("report", 0)
+        val waiting = vm.typeSender("maya")
+        vm.search("report \"open", 0)
+        assertFalse(vm.applySender(waiting))
+        assertSame(waiting, vm.senderEdit)
+        vm.search("report \"open\"", 0)
+        assertTrue(vm.applySender(waiting))
+        assertEquals("from:maya report \"open\"", vm.query)
+
+        val words = "x".repeat(2048 - "from:eeee ".length)
+        vm.search("from:eeee $words", 0)
+        // As many letters, but two bytes each.
+        val long = vm.typeSender("éééé", vm.searchTokens.senders.single())
+        assertFalse(vm.applySender(long))
+        assertSame(long, vm.senderEdit)
+        assertEquals("from:eeee $words", vm.query)
+        long.text.setTextAndPlaceCursorAtEnd("éé")
+        assertTrue(vm.applySender(long))
+        assertEquals("from:éé $words", vm.query)
+        vm.search("$words${"y".repeat(9)}", 0)
+        assertFalse(vm.applySender(vm.typeSender("a@b.example")))
+        vm.search("from:maya $words!!", 0)
+        assertTrue(vm.removeSender(vm.searchTokens.senders.single()))
+        assertEquals("$words!!", vm.query)
+    }
+
+    @Test fun cancelledOrStaleSenderEditsChangeNothing() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        fun unchanged(edit: SenderEdit) {
+            val before = vm.searchInput
+            assertFalse(vm.applySender(edit))
+            assertEquals(before, vm.searchInput)
+        }
+        vm.openSearch()
+        vm.editSender()
+        assertNull(vm.senderEdit) // There is no search to refine yet.
+        vm.search("from:maya report", 0)
+        val sender = vm.searchTokens.senders.single()
+        val cancelled = vm.typeSender("lee", sender)
+        vm.cancelSender(cancelled)
+        unchanged(cancelled)
+        // Back closes the field before the search.
+        val back = vm.typeSender("lee", sender)
+        vm.back()
+        assertNull(vm.senderEdit)
+        assertTrue(vm.searching)
+        unchanged(back)
+        // Another edit of the words keeps the field. A change to its own sender does not.
+        val kept = vm.typeSender("lee", sender)
+        vm.toggleSearch(SearchFlag.Unread)
+        assertSame(kept, vm.senderEdit)
+        vm.search("is:unread from:ana report", 0)
+        assertNull(vm.senderEdit)
+        unchanged(kept)
+        val account = vm.typeSender("lee", vm.searchTokens.senders.single())
+        vm.narrow("work")
+        assertNull(vm.senderEdit)
+        unchanged(account)
+        val closed = vm.typeSender("lee", vm.searchTokens.senders.single())
+        vm.closeSearch()
+        assertNull(vm.senderEdit)
+        unchanged(closed)
+        vm.openSearch(); vm.search("report", 0)
+        val first = vm.typeSender("lee")
+        vm.choose("personal")
+        assertNull(vm.senderEdit)
+        unchanged(first)
+        // A repeated keyboard action applies once.
+        vm.openSearch(); vm.search("report", 0)
+        val once = vm.typeSender("lee")
+        assertTrue(vm.applySender(once))
+        unchanged(once)
+        assertEquals("from:lee report", vm.query)
     }
 
     @Test fun halfTypedFiltersChangeNothingYet() = runTest {
@@ -1264,7 +1441,7 @@ class MailboxTest {
         vm.editor!!.edit { copy(body = "Yes, please." + body) }
         vm.send(); runCurrent()
         assertNull(vm.editor)
-        assertEquals("Sending" to "Undo", vm.notice!!.text to vm.notice!!.action)
+        assertEquals("Sending" to "Undo send", vm.notice!!.text to vm.notice!!.action)
         assertEquals(NOW + 10, host.scheduled.last())
         vm.notice!!.perform(); runCurrent()
         assertTrue(vm.editor!!.draft.body.startsWith("Yes, please."))

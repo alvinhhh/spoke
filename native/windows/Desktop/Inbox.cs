@@ -21,9 +21,11 @@ internal sealed partial class Workspace
     private static readonly Location UnreadInbox = new("Unread inbox", View.UnreadInbox);
     private static readonly Location[][] Folders =
     [
-        [Inbox, new("Starred", View.Starred), new("Snoozed", View.Snoozed), new("Follow-ups", View.Reminders, Kind.Reminders)],
-        [new("Drafts", View.All, Kind.Drafts), new("Outbox", View.All, Kind.Outbox), new("Sent", View.Sent)],
-        [new("Done", View.Archive), new("All mail", View.All), new("Trash", View.Trash)]
+        [Inbox, new("Starred", View.Starred), new("Snoozed", View.Snoozed),
+            new("Follow-ups", View.Reminders, Kind.Reminders), new("Done", View.Archive)],
+        [new("Drafts", View.All, Kind.Drafts), new("Outbox", View.All, Kind.Outbox),
+            new("Sent", View.Sent), new("All mail", View.All)],
+        [new("Trash", View.Trash)]
     ];
     private static readonly Location[] Categories =
         [new("Important", View.Important), new("Needs reply", View.NeedsReply), new("Waiting", View.Waiting), new("Newsletters", View.Newsletters)];

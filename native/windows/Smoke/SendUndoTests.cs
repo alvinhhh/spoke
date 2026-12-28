@@ -66,6 +66,7 @@ internal static class SendUndoTests
         long now = Start;
         var later = Queued with { Due = Start + 86_400 };
         var undo = new SendUndo(mail, later, Letter with { SendAt = later.Due }, () => now);
+        That(undo.ActionLabel == "Cancel send", "The scheduled message offers cancellation");
         That(undo.Offered && undo.Until == Start + SendUndo.ScheduledSeconds, "A scheduled message has its own short Undo");
         now = undo.Until;
         await Fails("conflict", undo.Withdraw);
@@ -105,7 +106,9 @@ internal static class SendUndoTests
                 done ? mail.QueueAndDone(draft, undoSeconds: seconds) : mail.Queue(draft, undoSeconds: seconds);
             foreach (int seconds in Appearance.UndoChoices)
             {
-                await Send(Letter, seconds);
+                var queued = await Send(Letter, seconds);
+                That(new SendUndo(mail, queued, Letter, () => Start, seconds).ActionLabel == "Undo send",
+                    "Send and Send & Done name the action even when the delay matches the scheduled window");
                 That(Delay(engine) == seconds, "A message sent now names the delay");
             }
             await Send(Letter, null);

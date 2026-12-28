@@ -238,7 +238,7 @@ internal sealed partial class Workspace
     }
 
     private static bool UnderMore(Location location) =>
-        location.Kind == Kind.Outbox || Folders[2].Contains(location) || Categories.Contains(location);
+        location.Kind == Kind.Outbox || location.View == View.Trash || Categories.Contains(location);
 
     private void FillMailboxChoices(MenuFlyout choices)
     {

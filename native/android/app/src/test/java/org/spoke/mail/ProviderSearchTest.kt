@@ -1,5 +1,6 @@
 package org.spoke.mail
 
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestScope
@@ -54,6 +55,27 @@ class ProviderSearchTest {
         assertEquals(3, fake.operations("remoteSearch").size)
         vm.search("another", 0)
         assertFalse(vm.providerLimited)
+        assertEquals(initial, vm.providerAction)
+    }
+
+    @Test fun refiningBySenderNeverContactsAProvider() = runTest {
+        val host = testHost()
+        val vm = open(host, work, home)
+        vm.searchProvider()
+        runCurrent()
+        val asked = host.fake.operations("remoteSearch")
+        assertEquals(2, asked.size)
+        vm.editSender()
+        val edit = vm.senderEdit!!
+        edit.text.setTextAndPlaceCursorAtEnd("Lee Park")
+        runCurrent()
+        assertTrue(vm.applySender(edit))
+        runCurrent()
+        assertEquals("from:\"Lee Park\"   review", vm.terms)
+        assertTrue(vm.removeSender(vm.searchTokens.senders.single()))
+        runCurrent()
+        assertEquals(asked, host.fake.operations("remoteSearch"))
+        // Results for the earlier words say nothing about these.
         assertEquals(initial, vm.providerAction)
     }
 

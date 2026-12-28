@@ -14,6 +14,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.*
@@ -744,8 +745,14 @@ private class Filters(vm: Mailbox) {
             Overflow(filters.items, "Add a filter", Symbols.Filter)
         }
     }
-    if (vm.terms.isNotEmpty()) {
+    val edit = vm.senderEdit
+    // The field takes the place of the filters, so it stays above the keyboard on a short screen.
+    if (edit != null) SenderField(vm, edit)
+    else if (vm.terms.isNotEmpty()) {
         HStack(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = ListEdge), Arrangement.spacedBy(8.dp)) {
+            val senders = vm.searchTokens.senders
+            if (senders.isEmpty()) SenderFilter(vm, null)
+            senders.forEach { SenderFilter(vm, it) }
             for (flag in SearchFlag.entries) {
                 val active = flag in vm.searchTokens
                 val action = if (active) "Remove filter" else "Apply filter"
@@ -754,6 +761,54 @@ private class Filters(vm: Mailbox) {
         }
     }
     Spacer(Modifier.height(8.dp))
+}
+
+/** Opens the From field. It is a button, because one tap neither applies nor removes the filter. */
+@Composable private fun SenderFilter(vm: Mailbox, sender: SearchSender?) {
+    val value = senderValue(sender?.value.orEmpty())
+    val action = if (value.isEmpty()) "Add sender" else "Edit sender"
+    FilterOption(if (value.isEmpty()) "From" else "From: $value", value.isNotEmpty(), Modifier.widthIn(max = 200.dp).semantics {
+        role = Role.Button
+        onClick(action, null)
+        if (sender != null && value.isNotEmpty())
+            customActions = listOf(CustomAccessibilityAction("Remove filter") { vm.removeSender(sender) })
+    }) { vm.editSender(sender) }
+}
+
+@Composable private fun SenderField(vm: Mailbox, edit: SenderEdit) {
+    val focus = remember { FocusRequester() }
+    val manager = LocalFocusManager.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    LaunchedEffect(edit, edit.focusing) {
+        if (edit.focusing) { focus.requestFocus(); keyboard?.show(); edit.focusing = false }
+    }
+    fun submit() { if (vm.applySender(edit)) manager.clearFocus() }
+    val colors = MaterialTheme.colorScheme
+    val style = MaterialTheme.typography.bodyLarge
+    val empty = edit.text.text.isEmpty()
+    MailSearchBar {
+        BasicTextField(edit.text, Modifier.weight(1f).padding(start = 12.dp, end = 4.dp).focusRequester(focus).semantics {
+            contentDescription = "From"
+            if (empty) stateDescription = "Name or email"
+        }, textStyle = style.copy(color = colors.onSurface), cursorBrush = SolidColor(colors.primary),
+            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, imeAction = ImeAction.Search),
+            onKeyboardAction = { submit() }, lineLimits = TextFieldLineLimits.SingleLine,
+            decorator = { text ->
+                Column(Modifier.heightIn(min = 52.dp).padding(vertical = 4.dp), Arrangement.Center) {
+                    Text("From", Modifier.clearAndSetSemantics {}, colors.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
+                    Box(Modifier.fillMaxWidth()) {
+                        if (empty) Text("Name or email", Modifier.clearAndSetSemantics {}, colors.onSurfaceVariant, style = style,
+                            maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        text()
+                    }
+                }
+            })
+        Action(Icons.Outlined.Close, "Cancel") { manager.clearFocus(); vm.cancelSender(edit) }
+        // An unchanged or cleared sender leaves nothing to apply, so its place offers removal.
+        val sender = edit.editing?.takeIf { senderValue(it.value).isNotEmpty() && (!edit.changed || edit.value.isEmpty()) }
+        if (sender != null) Action(Icons.Outlined.Delete, "Remove sender filter") { if (vm.removeSender(sender)) manager.clearFocus() }
+        else Action(Icons.Outlined.Check, "Apply sender filter", enabled = edit.ready, onClick = ::submit)
+    }
 }
 
 @Composable private fun SearchStart(vm: Mailbox, filters: Filters) {

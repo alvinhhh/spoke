@@ -100,6 +100,33 @@ class MailShortcutsTest {
         assertFalse(vm.press(KEYCODE_Z))
     }
 
+    @Test fun undoKeyTakesBackBothImmediateAndScheduledSends() = runTest {
+        for ((due, action) in listOf(null to "Undo send", NOW + 3600 to "Cancel send")) {
+            val host = testHost()
+            host.fake.install()
+            val vm = mail(host)
+            val sender = host.fake.accounts.first()
+            vm.compose(sender.id, Mode.new, sender.email)
+            runCurrent()
+            vm.editor!!.edit { copy(to = "maya@paper.example", subject = "Order", body = "Please go ahead.", sendAt = due) }
+            runCurrent()
+            vm.send()
+            runCurrent()
+            val shown = vm.notice!!
+            assertSame(shown, vm.sendUndo)
+            assertEquals(action, shown.action)
+            assertFalse(vm.press(KEYCODE_Z))
+            val result = async { snackbar.showSnackbar(NoticeVisuals(shown, SnackbarDuration.Indefinite)) }
+            runCurrent()
+            assertTrue(vm.press(KEYCODE_Z))
+            assertEquals(SnackbarResult.ActionPerformed, result.await())
+            assertTrue(vm.finishSendNotice(shown, true))
+            runCurrent()
+            assertEquals(1, host.fake.operations("cancelSend").size)
+            assertTrue(host.fake.outbox.isEmpty())
+        }
+    }
+
     @Test fun searchAndSelectionOwnInputAndNewMailAsksForAnAccount() = runTest {
         val host = testHost()
         host.fake.install()

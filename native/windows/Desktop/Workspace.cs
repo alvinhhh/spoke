@@ -268,13 +268,16 @@ internal sealed partial class Workspace : Window
     }
 
     private void Notify(string message, InfoBarSeverity severity = InfoBarSeverity.Informational,
-        string? action = null, Func<Task>? run = null, long? until = null)
+        string? action = null, Func<Task>? run = null, long? until = null) =>
+        ShowNotice(message, severity, action == null ? null : Action(action, run!, quiet: true), until);
+
+    private void ShowNotice(string message, InfoBarSeverity severity, Button? action, long? until)
     {
         if (notice.IsOpen && action == null && notice.ActionButton == null && notice.Message == message) return;
         if (notice.IsOpen && notice.Message == DueNow && message != DueNow) alerts?.NoticeReplaced();
         // Plain confirmations leave on their own. Problems and running work stay until they are dealt with.
         noticeEnds = until ?? (action == null && severity == InfoBarSeverity.Informational ? Now + 8 : null);
-        Say(notice, message, severity, action == null ? null : Action(action, run!, quiet: true));
+        Say(notice, message, severity, action);
 #if SPOKE_BENCHMARK
         benchmark.NoticeShown();
 #endif

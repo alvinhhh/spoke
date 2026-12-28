@@ -327,6 +327,8 @@ internal class Mailbox(
     val searchTokens by derivedStateOf { SearchTokens(query) }
     /** The part of [query] that is complete enough to search for. */
     val terms get() = searchTokens.terms
+    /** The From field, while it is open. It belongs to the account and the filter it was opened for. */
+    var senderEdit by mutableStateOf<SenderEdit?>(null); private set
     /** Only here does an empty list mean an empty inbox. */
     private val wholeInbox get() = folder == Folder.inbox && !unreadOnly && terms.isEmpty()
     var page by mutableStateOf<Page?>(null); private set
@@ -470,6 +472,7 @@ internal class Mailbox(
 
     private fun selectAccount(account: String?) {
         filter = account
+        checkSenderEdit()
         recentOpens.select(account, accounts)
         val current = followUpNotice ?: return
         if (account != null && account != current.key.accountId) {
@@ -480,7 +483,7 @@ internal class Mailbox(
 
     fun choose(account: String?, view: Folder = folder) {
         stopProvider()
-        place = Place.Mail; selectAccount(account); folder = view; unreadOnly = false; searchInput = TextFieldValue(); searching = false
+        place = Place.Mail; selectAccount(account); folder = view; unreadOnly = false; searchInput = TextFieldValue(); searching = false; senderEdit = null
         updateDraftView()
         closeThread(); restart()
     }
@@ -517,6 +520,7 @@ internal class Mailbox(
             contactPreview != null -> contactPreview = null
             selected != null -> stopSelecting()
             opened != null -> closeThread()
+            senderEdit != null -> senderEdit = null
             searching -> closeSearch()
             else -> choose(filter, Folder.inbox)
         }
@@ -535,6 +539,7 @@ internal class Mailbox(
     private fun search(input: TextFieldValue, wait: Long) {
         val before = terms
         searchInput = input
+        checkSenderEdit()
         // A space or half of a filter changes nothing yet.
         if (terms != before) { visit?.clearMatch(); stopProvider(); restart(wait) }
     }
@@ -544,12 +549,15 @@ internal class Mailbox(
         notice = Notice("Close the quotation mark before changing filters.")
         return false
     }
-    private fun applyFilter(input: TextFieldValue) {
-        if (input.text.length > query.length && input.text.toByteArray().size > 2048) {
+    private fun applyFilter(input: TextFieldValue): Boolean {
+        // A replacement can take more bytes without being longer.
+        val size = input.text.toByteArray().size
+        if (size > 2048 && size > query.toByteArray().size) {
             notice = Notice("Shorten the search to add a filter.")
-            return
+            return false
         }
         search(input, 0)
+        return true
     }
     fun toggleSearch(flag: SearchFlag) {
         if (canEditFilters()) applyFilter(searchTokens.toggle(flag, searchInput.selection))
@@ -557,6 +565,35 @@ internal class Mailbox(
     fun clearSearchFlags(previous: String) {
         if (query != previous || !searchTokens.hasFlags || !canEditFilters()) return
         search(searchTokens.clearFlags(searchInput.selection), 0)
+    }
+    private fun checkSenderEdit() {
+        val edit = senderEdit ?: return
+        val senders = searchTokens.senders
+        val current = searching && terms.isNotEmpty() && edit.account == filter &&
+            if (edit.editing == null) senders.isEmpty() else edit.editing in senders
+        if (!current) senderEdit = null
+    }
+    /** Opens the From field for one of the senders in the search, or for the first one. */
+    fun editSender(sender: SearchSender? = null) {
+        val open = senderEdit
+        if (open != null && open.editing == sender) { open.focusing = true; return }
+        if (terms.isEmpty() || !canEditFilters()) return
+        senderEdit = SenderEdit(filter, sender)
+        checkSenderEdit()
+    }
+    fun cancelSender(edit: SenderEdit) { if (senderEdit === edit) senderEdit = null }
+    /** Whether the field is finished. It stays open when the search cannot take the sender yet. */
+    fun applySender(edit: SenderEdit): Boolean {
+        if (senderEdit !== edit || !edit.ready) return false
+        if (edit.changed && (!canEditFilters() ||
+                !applyFilter(searchTokens.withSender(edit.editing, edit.value, searchInput.selection)))) return false
+        senderEdit = null
+        return true
+    }
+    fun removeSender(sender: SearchSender): Boolean {
+        if (sender !in searchTokens.senders || !canEditFilters()) return false
+        search(searchTokens.withoutSender(sender, searchInput.selection), 0)
+        return true
     }
     /** A second field would turn a pending prefix or partial date into an invalid search. */
     fun narrowSearch(filter: String) {
@@ -815,6 +852,7 @@ internal class Mailbox(
     fun run(search: SavedSearch) {
         stopProvider()
         if (filter != search.accounts.singleOrNull()) closeThread() else { visit?.clearMatch(); clearCompose() }
+        senderEdit = null
         selectAccount(search.accounts.singleOrNull()); searchInput = TextFieldValue(search.query, TextRange(search.query.length))
         updateDraftView()
         restart()
@@ -1641,7 +1679,7 @@ internal class Mailbox(
                     scheduled -> "Scheduled in Outbox"
                     andDone -> "Sending, then Done"
                     else -> "Sending"
-                }, undoSend)
+                }, undoSend, if (scheduled) "Cancel send" else "Undo send")
                 closed()
             }
             expectSend(item.accountId, item.due)

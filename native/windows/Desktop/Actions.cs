@@ -19,7 +19,7 @@ internal sealed partial class Workspace
         if (conversations || !MatchesMailbox(last))
         {
             last = null;
-            if (notice.ActionButton is Button { Content: "Undo" or "Retry" }) notice.IsOpen = false;
+            if (notice.ActionButton is Button { Tag: IUndoStep }) notice.IsOpen = false;
         }
         else if (notice.ActionButton is Button { Tag: IUndoStep shown } && !MatchesMailbox(shown))
             notice.IsOpen = false;
@@ -259,8 +259,15 @@ internal sealed partial class Workspace
     // The button takes back what its notice names, even while a later change waits.
     private void NotifyUndo(string message, IUndoStep step, long? until = null, int noticeSeconds = 20)
     {
-        Notify(message, action: "Undo", run: () => Undo(step), until: Math.Min(until ?? long.MaxValue, Now + noticeSeconds));
-        if (notice.ActionButton is Button button) button.Tag = step;
+        var send = (step as Reversal)?.Send;
+        var button = Action(send?.ActionLabel ?? "Undo", () => Undo(step), quiet: true);
+        button.Tag = step;
+        if (send != null)
+        {
+            button.Content = new TextBlock { Text = send.ActionLabel, TextWrapping = TextWrapping.Wrap };
+            Name(button, send.ActionLabel, "Z");
+        }
+        ShowNotice(message, InfoBarSeverity.Informational, button, Math.Min(until ?? long.MaxValue, Now + noticeSeconds));
     }
 
     // While the editor hands a send to the store, the previous ticket is still
@@ -301,7 +308,9 @@ internal sealed partial class Workspace
         {
             if (!MatchesMailbox(step)) return;
             last = step;
-            Notify(issue + " " + Explain(e), InfoBarSeverity.Error, "Retry", () => Undo(step), until);
+            var retry = Action("Retry", () => Undo(step), quiet: true);
+            retry.Tag = step;
+            ShowNotice(issue + " " + Explain(e), InfoBarSeverity.Error, retry, until);
         }
         finally
         {

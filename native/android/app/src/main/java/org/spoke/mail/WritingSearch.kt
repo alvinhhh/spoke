@@ -19,6 +19,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -104,4 +105,4 @@ internal class SearchDescription(private val engine: Engine, private val scope: 
 }
 
 @Composable internal fun FilterOption(name: String, on: Boolean, modifier: Modifier = Modifier, choose: () -> Unit) =
-    FilterChip(on, choose, { Text(name) }, modifier, leadingIcon = if (!on) null else { { Icon(Icons.Outlined.Check, null, Modifier.size(FilterChipDefaults.IconSize)) } })
+    FilterChip(on, choose, { Text(name, maxLines = 1, overflow = TextOverflow.Ellipsis) }, modifier, leadingIcon = if (!on) null else { { Icon(Icons.Outlined.Check, null, Modifier.size(FilterChipDefaults.IconSize)) } })

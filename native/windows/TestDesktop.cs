@@ -587,7 +587,7 @@ public sealed class SpokeTestWindow
     }
 
     // The send has a short deadline. Query by name and send Z in the same poll,
-    // only after the list has focus and the new notice has an enabled Undo.
+    // only after the list has focus and the new notice has an enabled Undo send.
     public bool UndoQuoteSend()
     {
         return Try(delegate
@@ -608,7 +608,7 @@ public sealed class SpokeTestWindow
                 Problem = "Expected exactly one pending message across both sample mailboxes.";
                 return false;
             }
-            if (First(root, Name, "Undo", e => button(e) && Visible(e) && Equals(e.GetCurrentPropertyValue(IsEnabled), true)) == null)
+            if (First(root, Name, "Undo send", e => button(e) && Visible(e) && Equals(e.GetCurrentPropertyValue(IsEnabled), true)) == null)
                 return false;
             var row = Focused();
             return row != null && Visible(row) && Equals(row.GetCurrentPropertyValue(ControlType), ListItem)

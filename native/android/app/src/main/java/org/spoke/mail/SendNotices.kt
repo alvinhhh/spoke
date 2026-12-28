@@ -29,7 +29,8 @@ internal class SendNotices(
     val current get() = active?.notice
     fun submit() = ++sequence
 
-    fun complete(number: Long, owner: Account, item: Outbox, label: String, undoSend: UndoSend = UndoSend.Ten) {
+    fun complete(number: Long, owner: Account, item: Outbox, label: String, undoSend: UndoSend = UndoSend.Ten,
+                 action: String = "Undo send") {
         if (item.accountId != owner.id || item.state != "queued" || item.ticket.isBlank()) return
         // Scheduling a message for tomorrow must not pin its snackbar until tomorrow.
         val seconds = minOf(undoSend.seconds.toLong(), item.due - host.now())
@@ -37,7 +38,7 @@ internal class SendNotices(
         fun sameDraft(offer: Offer) = offer.item.accountId == item.accountId && offer.item.draftId == item.draftId
         if (offers.any { sameDraft(it) && (it.number >= number || it.item.sameSend(item)) }) return
         lateinit var shown: Notice
-        shown = Notice(if (number == 1L) label else "$label · #$number", "Undo") { perform(shown) }
+        shown = Notice(if (number == 1L) label else "$label · #$number", action) { perform(shown) }
         val offer = Offer(number, owner, item, host.elapsed() + seconds, shown)
         offers = (offers.filterNot(::sameDraft) + offer).sortedByDescending { it.number }
         scope.launch {

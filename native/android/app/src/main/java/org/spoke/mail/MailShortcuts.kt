@@ -67,7 +67,7 @@ internal fun Mailbox.mailShortcut(code: Int, host: SnackbarHostState, chooseSend
         KeyEvent.KEYCODE_Z -> {
             val data = host.currentSnackbarData ?: return false
             val shown = (data.visuals as? NoticeVisuals)?.notice ?: return false
-            if (shown !== notice || shown.action != "Undo") return false
+            if (shown !== notice || (shown !== sendUndo && shown.action != "Undo")) return false
             data.performAction()
         }
         KeyEvent.KEYCODE_J -> return navigate(1)

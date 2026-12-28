@@ -43,6 +43,8 @@ class DeliveryTrackingScreenTest {
     private fun switch(text: String) = rule.onNode(hasText(text) and isToggleable())
     private fun input(description: String) = rule.onNode(hasContentDescription(description) and hasSetTextAction())
     private val address get() = rule.onNode(hasText("Service address") and hasSetTextAction())
+    /** Whether the service whose address is shown tracks image loads. */
+    private val choice get() = switch("Track image loads in new messages")
     private fun shown(text: String) = rule.onNodeWithText(text, substring = true).assertIsDisplayed()
     private fun gone(text: String) = rule.onNodeWithText(text, substring = true).assertDoesNotExist()
     private fun line(detail: String, account: String = if (host.settings.sample) "Work" else "Northwind") = rule.onNode(hasText(account) and hasText(detail) and hasClickAction()).performScrollTo()
@@ -75,27 +77,97 @@ class DeliveryTrackingScreenTest {
         assertTrue(asked("refresh").isEmpty() && asked("revoke").isEmpty())
     }
 
-    @Test fun realServiceStartsWithImagesSelectedAndReceiptsOff() {
+    @Test fun newServiceTracksNothingUntilThatIsChosen() {
         start(sample = false); open("Nothing tracked")
         shown("New messages from alex@northwind.example")
         gone("Track image loads")
         button("Image service").assert(hasText("Not set up")).performClick()
         // Who learns what is said before anything is stored.
         shown("The service can see when an image is requested")
-        switch("Track image loads in new messages").assertIsOn()
+        // There is no address to choose it for yet.
+        choice.assertIsOff().assertIsNotEnabled()
         button("Connect").assertIsNotEnabled()
         address.performTextInput("images.example.org")
+        // An address alone selects nothing.
+        choice.assertIsOff().assertIsEnabled()
         assertTrue(asked("configure").isEmpty())
         button("Connect").performScrollTo().performClick()
         assertEquals(Json.parseToJsonElement("""{"op":"tracking","accountId":"work","action":"configure",
-            "origin":"https://images.example.org","pixel":true,"receipt":false,"confirmed":true}"""), asked("configure").single())
+            "origin":"https://images.example.org","pixel":false,"receipt":false,"confirmed":true}"""), asked("configure").single())
         button("Image service").assert(hasText("images.example.org"))
-        switch("Track image loads").assertIsOn()
+        switch("Request read receipts").assertIsOff()
+        back()
+        line("Nothing tracked").assertIsDisplayed()
+        // It can still be turned on for the service that is shown.
+        line("Nothing tracked").performClick()
+        switch("Track image loads").assertIsOff().performClick().assertIsOn()
+        assertEquals(JsonPrimitive("https://images.example.org"), asked("configure").last()["origin"])
         switch("Request read receipts").assertIsOff().performClick().assertIsOn()
         reach("Results change only when you check them.")
         back()
         line("Image loads and read receipts").assertIsDisplayed()
+    }
 
+    @Test fun trackingChosenForAnAddressDoesNotCarryOverToAnother() {
+        start(sample = false); open("Nothing tracked"); tap("Image service")
+        address.performTextInput("images.example.org")
+        choice.performScrollTo().performClick().assertIsOn()
+        address.performTextReplacement("https://other.example.com")
+        choice.assertIsOff()
+        address.performTextReplacement("https://images.example.org")
+        choice.assertIsOn()
+        assertTrue(asked("configure").isEmpty())
+        button("Connect").performScrollTo().performClick()
+        assertEquals(Json.parseToJsonElement("""{"op":"tracking","accountId":"work","action":"configure",
+            "origin":"https://images.example.org","pixel":true,"receipt":false,"confirmed":true}"""), asked("configure").single())
+        switch("Track image loads").assertIsOn()
+        switch("Request read receipts").assertIsOff()
+        back()
+        line("Image loads").assertIsDisplayed()
+    }
+
+    @Test fun savedServiceKeepsItsChoiceWhileItsAddressStays() {
+        tracking.connect("work", receipt = true)
+        start(sample = false); open("Image loads and read receipts"); tap("Image service")
+        choice.assertIsOn()
+        rule.onNodeWithText("A changed address starts with tracking off", substring = true).assertExists()
+        address.performTextReplacement("https://other.example.com")
+        choice.assertIsOff()
+        // Nothing was lost by trying another address.
+        address.performTextReplacement("https://images.example.org")
+        choice.assertIsOn()
+        button("Save").performScrollTo().performClick()
+        assertEquals(Json.parseToJsonElement("""{"op":"tracking","accountId":"work","action":"configure",
+            "origin":"https://images.example.org","pixel":true,"receipt":true,"confirmed":true}"""), asked("configure").single())
+        switch("Track image loads").assertIsOn()
+    }
+
+    @Test fun changedAddressStartsWithTrackingOffAndKeepsReceipts() {
+        tracking.connect("work", receipt = true)
+        start(sample = false); open("Image loads and read receipts"); tap("Image service")
+        address.performTextReplacement("https://other.example.com")
+        button("Save").performScrollTo().performClick()
+        assertEquals(Json.parseToJsonElement("""{"op":"tracking","accountId":"work","action":"configure",
+            "origin":"https://other.example.com","pixel":false,"receipt":true,"confirmed":true}"""), asked("configure").single())
+        button("Image service").assert(hasText("other.example.com"))
+        switch("Request read receipts").assertIsOn()
+        switch("Track image loads").assertIsOff().performClick().assertIsOn()
+        assertEquals(FakeTracking.Saved("https://other.example.com", pixel = true, receipt = true), tracking.defaults["work"])
+    }
+
+    @Test fun cancelledChangeKeepsTheSettingsFromBefore() {
+        tracking.connect("work", pixel = false, receipt = true)
+        start(sample = false); open("Read receipts"); tap("Image service")
+        // A saved service that tracks nothing stays that way.
+        choice.assertIsOff()
+        address.performTextReplacement("https://other.example.com")
+        choice.performScrollTo().performClick().assertIsOn()
+        button("Cancel").performScrollTo().performClick()
+        assertTrue(asked("configure").isEmpty())
+        assertEquals(FakeTracking.Saved("https://images.example.org", receipt = true), tracking.defaults["work"])
+        button("Image service").assert(hasText("images.example.org"))
+        switch("Track image loads").assertIsOff()
+        switch("Request read receipts").assertIsOn()
     }
 
     @Test fun refusedAddressIsExplainedWhereItIsTyped() {
@@ -140,6 +212,18 @@ class DeliveryTrackingScreenTest {
         input("Message").assertTextContains("Are these final?", substring = true)
         touch("More"); tap("Simulate image loads")
         shown("Simulates image loads")
+    }
+
+    @Test fun messageCanAskForAnImageThatItsMailboxLeavesOut() {
+        tracking.connect("work", pixel = false)
+        start(); write()
+        gone("Simulates image loads")
+        touch("More"); tap("Simulate image loads")
+        shown("Simulates image loads")
+        tap("Send")
+        assertEquals(FakeTracking.Saved("https://images.example.org", pixel = true), tracking.queued.values.single())
+        // Only this message asked for it.
+        assertEquals(FakeTracking.Saved("https://images.example.org"), tracking.defaults["work"])
     }
 
     @Test fun choiceThatIsNotStoredKeepsTheMessageOpen() {

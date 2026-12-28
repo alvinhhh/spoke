@@ -2,7 +2,9 @@
 
 Incoming remote images remain blocked. Sending a read receipt is never automatic. An outgoing receipt request adds a standard Disposition-Notification-To header. The recipient or their mail software may decline. Requesting a receipt needs no service.
 
-Outgoing image tracking needs a separately configured [image service](open-service.md). Spoke includes no public service and requires none for mail. Adding a service requires explicit approval. A new setup starts with image tracking selected and receipt requests off. Both can be changed per mailbox and per draft. Changing the service never redirects a queued message to the replacement. Tests with fictional mail run offline and never contact the service.
+Both options start off. On Mac, open **Settings → Delivery** and choose a mailbox to set its defaults. For one message, use **More → Delivery options** in the composer.
+
+Image tracking requires a separate [image service](open-service.md). Adding or replacing its address leaves tracking off until you enable it. You can save the address for individual messages. Changing services removes tracked images from queued mail and clears saved image choices on drafts. It leaves their receipt requests alone.
 
 Only a random public image URL appears in the outgoing HTML. The service or its network operator can see a request's network address and time. It receives no account, message text or recipient address from Spoke. Image caching, blocking, scanners, forwarding and mail privacy proxies can all affect the result. A request does not prove delivery or tell you who read a message.
 

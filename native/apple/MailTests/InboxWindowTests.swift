@@ -2001,6 +2001,52 @@ final class InboxWindowTests: XCTestCase {
         await mail.engine?.shutdown()
     }
 
+    func testDeliverySettingsCancelAndSaveInPlace() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        let work = try XCTUnwrap(mail.accounts.first(where: { $0.id == "work" }))
+        let personal = try XCTUnwrap(mail.accounts.first(where: { $0.id == "personal" }))
+        let before = try await DeliveryTracking.status(engine, account: work)
+        let untouched = try await DeliveryTracking.status(engine, account: personal)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 520),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.isRestorable = false
+        mail.sheet = .options
+        window.contentView = NSHostingView(rootView: SettingsPane().environment(mail))
+        window.orderForLayout()
+        defer { window.close() }
+        try await Task.sleep(for: .milliseconds(150))
+        try window.clickSettings(65, 180) // Delivery
+        try await Task.sleep(for: .milliseconds(280))
+        try window.clickSettings(650, 130) // Request read receipts
+        try await Task.sleep(for: .milliseconds(100))
+        try window.clickSettings(65, 73) // The page cannot change mid-edit.
+        try window.clickSettings(579, 493) // Cancel
+        try await Task.sleep(for: .milliseconds(100))
+        let cancelled = try await DeliveryTracking.status(engine, account: work)
+        XCTAssertEqual(cancelled, before)
+        try window.clickSettings(650, 130)
+        try await Task.sleep(for: .milliseconds(100))
+        try window.clickSettings(645, 493) // Save
+        var after = before
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while !after.receipt && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(30))
+            after = try await DeliveryTracking.status(engine, account: work)
+        }
+        XCTAssertTrue(after.receipt)
+        XCTAssertFalse(after.pixel)
+        XCTAssertNil(after.origin)
+        let other = try await DeliveryTracking.status(engine, account: personal)
+        XCTAssertEqual(other, untouched)
+        XCTAssertEqual(mail.sheet, .options)
+        XCTAssertNil(window.attachedSheet)
+        await engine.shutdown()
+    }
+
     func testDeliveryPreferencesStayOnOneMailboxAndDraft() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -3347,6 +3393,11 @@ final class InboxWindowTests: XCTestCase {
             mail.sheet = screen
             try await capture(MailSheet(screen: screen).environment(mail).tint(ComposerStyle.accent)
                 .background(ComposerStyle.surface), window, screen == .options ? "settings" : "accounts", 700, 520)
+            if screen == .options {
+                try window.clickSettings(65, 180)
+                try await record(window, "settings-delivery")
+                XCTAssertNil(window.attachedSheet)
+            }
         }
         mail.sheet = nil
         try await capture(AutoLabels(account: work).environment(mail), window, "labels", 510, 550)
@@ -3357,7 +3408,8 @@ final class InboxWindowTests: XCTestCase {
         session.draft.body = MessageBody(session.draft.body).replacingMessage(with: "Hi Maya,\n\nCould you hold the USD 650 quote until Friday afternoon?")
         session.draft.revision += 1
         try await session.flush()
-        try await capture(DeliveryOptionsSheet(engine: session.engine, account: work).environment(mail), window, "delivery-options", 510, 550)
+        try await capture(DeliveryOptionsSheet(engine: session.engine, account: work, draft: session.id)
+            .environment(mail), window, "delivery-options", 480, 335)
         try await capture(ComposeHost(session: session).environment(mail), window, "composer", 860, 590)
         window.appearance = NSAppearance(named: .darkAqua)
         try await capture(ComposeHost(session: session).environment(mail), window, "composer-dark", 660, 550)
@@ -3429,6 +3481,18 @@ final class InboxWindowTests: XCTestCase {
 }
 
 private extension NSWindow {
+    func clickSettings(_ x: CGFloat, _ y: CGFloat) throws {
+        let content = try XCTUnwrap(contentView)
+        content.layoutSubtreeIfNeeded()
+        let point = content.convert(NSPoint(x: x, y: content.isFlipped ? y : content.bounds.height - y), to: nil)
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+            sendEvent(event)
+        }
+    }
+
     func orderForLayout() {
         alphaValue = 0
         setFrameOrigin(NSPoint(x: -frame.width - 10000, y: -frame.height - 10000))

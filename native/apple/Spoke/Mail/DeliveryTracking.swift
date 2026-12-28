@@ -29,6 +29,60 @@ enum DeliveryTracking {
         }
     }
 
+    /// A service can be configured for individual drafts without enabling a default.
+    struct Preferences {
+        private(set) var original: Selection?
+        var address = "" {
+            didSet {
+                if Self.trimmed(oldValue) != site { pixel = false }
+            }
+        }
+        var pixel = false
+        var receipt = false
+
+        init(_ choice: Selection? = nil) {
+            original = choice
+            address = choice?.origin ?? ""
+            pixel = choice?.pixel ?? false
+            receipt = choice?.receipt ?? false
+        }
+
+        private static func trimmed(_ address: String) -> String? {
+            let value = address.trimmingCharacters(in: .whitespacesAndNewlines)
+            return value.isEmpty ? nil : value
+        }
+
+        var site: String? { Self.trimmed(address) }
+
+        var changed: Bool {
+            guard let original else { return false }
+            return (!original.sample && original.origin != site)
+                || original.receipt != receipt || original.pixel != pixel
+        }
+
+        func confirmation(for email: String) -> String {
+            guard let original else { return "" }
+            var lines = [String]()
+            if receipt != original.receipt {
+                lines.append(receipt ? "Request read receipts for new messages from \(email)."
+                    : "Stop requesting read receipts by default for \(email).")
+            }
+            if original.origin != site, original.origin != nil {
+                lines.append("Drafts and queued mail will stop using the previous image service. Existing links can work for up to 14 days. Stop them in Image history.")
+            }
+            if let site, site != original.origin || pixel != original.pixel {
+                if pixel {
+                    lines.append("New messages from \(email) will include an image from \(site). The service can see request times and network addresses. Events expire after 14 days.")
+                } else if site != original.origin {
+                    lines.append("Save \(site) for \(email). Image tracking stays off by default.")
+                } else {
+                    lines.append("Stop tracking new messages from \(email) by default.")
+                }
+            }
+            return lines.joined(separator: "\n\n")
+        }
+    }
+
     struct Event: Decodable, Identifiable, Sendable {
         enum State: String, Decodable, Sendable { case active, unavailable, revoked, reserved, missing, removing }
         let eventId, subject, origin: String

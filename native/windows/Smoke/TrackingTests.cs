@@ -11,6 +11,7 @@ internal static class TrackingTests
     public static readonly (string Name, Func<Task> Run)[] All =
     [
         ("tracking requests of one mailbox", Requests), ("image service confirmed by its exact address", Approval),
+        ("tracked images require a choice for each service", ImageChoice),
         ("sample opens toggle preserves receipt requests", SampleOpens),
         ("draft close captures edits made during a tracking save", LeaveDuringChoice),
         ("slow tracking choice", Slow), ("tracking choice that cannot be saved", Refused), ("tracking settings that cannot be read", Unreadable),
@@ -137,11 +138,44 @@ internal static class TrackingTests
         }
     }
 
+    private static Task ImageChoice()
+    {
+        var first = new TrackingSelection(Nothing);
+        first.EditAddress("images.example.org");
+        var off = On with { Pixel = false };
+        That(!first.Pixel && first.Settings(Service, false) == off, "Entering the first service leaves both requests off");
+        var receipt = first.Settings(Service, true);
+        That(receipt == off with { Receipt = true } && receipt.DefaultSummary() ==
+            "By default, ask for a read receipt without adding a tracked image.", "A receipt alone adds no image");
+        That(!new TrackingSelection(receipt).Pixel, "Reopening the service keeps images off");
+        first.ChooseImage(true);
+        That(first.Settings(Service, false) == On, "An explicit choice enables the first service");
+        first.EditAddress(Other);
+        That(!first.Pixel, "A new address clears an unsaved choice too");
+
+        var edit = new TrackingSelection(On);
+        That(edit.Pixel && edit.Settings(" HTTPS://Images.Example.ORG:443/ ", true) == On with { Receipt = true },
+            "An equivalent address keeps the enabled service when only receipts change");
+        edit.EditAddress(Other);
+        That(!edit.Pixel && edit.Settings(Other, true) == receipt with { Origin = Other }, "Replacement keeps only the receipt");
+        edit.ChooseImage(true);
+        That(edit.Settings(Other, true) == On with { Origin = Other, Receipt = true }, "The replacement needs its own choice");
+        That(edit.Settings(Other + ":8443", true) == receipt with { Origin = Other + ":8443" },
+            "Saving a different port cannot reuse a checked box even before the edit event");
+        foreach (var address in new[] { "", "https://", Other })
+        {
+            var changed = new TrackingSelection(On);
+            changed.EditAddress(address);
+            changed.EditAddress(Service);
+            That(changed.Settings(Service, false) == off, "Typing the original address again never enables images");
+        }
+        var remove = new TrackingSelection(On);
+        That(remove.Settings(" ", true) == Nothing with { Receipt = true }, "Removing the service still allows receipt requests");
+        return Task.CompletedTask;
+    }
+
     private static async Task Approval()
     {
-        That(Nothing is { SuggestsPixel: true, Receipt: false } && Nothing.Change("images.example.org", Nothing.SuggestsPixel, Nothing.Receipt) == On,
-            "A first service starts with images on and receipts off");
-        That(!(On with { Pixel = false }).SuggestsPixel, "Later the form shows what was chosen");
         That(On.Change(" ", true, true) == Nothing with { Receipt = true }, "No address, no image, and the receipt stays as chosen");
         foreach (var typed in new[] { Service, " HTTPS://Images.Example.ORG:443/ ", "images.example.org", "https://images.example.org/" })
             That(TrackingSettings.Service(typed) == Service, typed);
@@ -682,8 +716,13 @@ internal static class TrackingTests
             await Fails("trackingAddress", () => client.Configure(nothing.Change(typed, true, false), confirmed: true));
         That((await client.Status()).Origin == Service + ":8443", "A refused address changes nothing");
 
-        var on = await client.Configure(nothing.Change(Service, nothing.SuggestsPixel, nothing.Receipt), confirmed: true);
-        That(on == nothing with { Origin = Service, Pixel = true }, "Images on, receipts off");
+        var selection = new TrackingSelection(await client.Status());
+        selection.EditAddress(Service);
+        var receipts = await client.Configure(selection.Settings(Service, true), confirmed: true);
+        That(receipts == nothing with { Origin = Service, Receipt = true }, "Replacing a service keeps only the receipt request");
+        selection.ChooseImage(true);
+        var on = await client.Configure(selection.Settings(Service, false), confirmed: true);
+        That(on == nothing with { Origin = Service, Pixel = true }, "Explicitly enabled images with receipts off");
         That(await store.Mail.Tracking(store.Accounts.Single(a => a.Id == "personal")).Status() is { Origin: null, Pixel: false }, "The other mailbox has none");
 
         var form = await Form.Open(store.Mail, await Reply(store.Mail));
@@ -698,7 +737,18 @@ internal static class TrackingTests
         var tracking = form.Session.Tracking;
         That(await tracking.Settle() == quiet && await client.Status() == on, "The choice survives a restart and stays with its draft");
 
-        var job = await form.Session.Queue(form.Session.Current, quiet);
+        await tracking.Choose(pixel: true);
+        var both = on with { Receipt = true };
+        var job = await form.Session.Queue(form.Session.Current, both);
+        That(await store.Mail.TrackingStatus("work", draft.Id) == both, "The queued message captured both choices");
+        var replacement = new TrackingSelection(on);
+        replacement.EditAddress(Other);
+        replacement.ChooseImage(true);
+        await client.Configure(replacement.Settings(Other, false), confirmed: true);
+        That(await store.Mail.TrackingStatus("work", draft.Id) == quiet with { Origin = Other },
+            "The Outbox keeps its receipt and never switches to the replacement image service");
+        await client.Configure(on, confirmed: true);
+        That(await store.Mail.TrackingStatus("work", draft.Id) == quiet, "Reconnecting the original service cannot restore a queued image");
         var queued = new DraftTracking(store.Mail, "work", draft.Id);
         await queued.Load();
         await Fails("trackingUnsaved", () => queued.Choose(pixel: true));

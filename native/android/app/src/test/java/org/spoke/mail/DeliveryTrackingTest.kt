@@ -154,6 +154,21 @@ class DeliveryTrackingTest {
         assertEquals(setOf("work"), it.tracking.defaults.keys)
     }
 
+    @Test fun serviceTracksOnlyWhatWasChosenForIt() = runTest {
+        val it = setup()
+        val page = it.window(); runCurrent()
+        page.requestReceipts(true); runCurrent()
+        page.connect(SERVICE, pixel = false) {}; runCurrent()
+        assertEquals(settings(receipt = true), page.settings)
+        page.trackImages(true); runCurrent()
+        assertEquals(settings(pixel = true, receipt = true), page.settings)
+        // The next service does not inherit that.
+        page.connect(OTHER, pixel = false) {}; runCurrent()
+        assertEquals(settings(OTHER, receipt = true), page.settings)
+        assertEquals(FakeTracking.Saved(OTHER, receipt = true), it.tracking.defaults["work"])
+        assertEquals(listOf(false, true, false), it.calls("configure").drop(1).map { call -> call.getValue("pixel").jsonPrimitive.boolean })
+    }
+
     @Test fun refusedAddressChangesNothing() = runTest {
         val it = setup()
         val page = it.window(); runCurrent()
@@ -201,6 +216,28 @@ class DeliveryTrackingTest {
         assertEquals(settings(receipt = true), again.tracking.shown)
         assertEquals(settings(pixel = true), compose(it).tracking.shown)
         assertEquals(FakeTracking.Saved(SERVICE, pixel = true), it.tracking.defaults["work"])
+    }
+
+    @Test fun messageCanAskForAnImageThatItsMailboxLeavesOut() = runTest {
+        val it = setup()
+        it.tracking.connect("work", pixel = false)
+        val editor = compose(it)
+        assertEquals(settings(), editor.tracking.shown)
+        editor.tracking.trackImages(true); runCurrent()
+        editor.send {}; runCurrent()
+        assertEquals(FakeTracking.Saved(SERVICE, pixel = true), it.captured(editor))
+        // Only this message asked for it.
+        assertEquals(FakeTracking.Saved(SERVICE), it.tracking.defaults["work"])
+        assertEquals(settings(), compose(it).tracking.shown)
+        // It does not follow the mailbox to another service either.
+        val waiting = compose(it)
+        waiting.tracking.trackImages(true); runCurrent()
+        it.window().also { page -> runCurrent(); page.connect(OTHER, pixel = false) {} }; runCurrent()
+        waiting.send {}; runCurrent()
+        assertNull(it.captured(waiting))
+        assertEquals(settings(OTHER), waiting.tracking.shown)
+        waiting.send {}; runCurrent()
+        assertEquals(FakeTracking.Saved(OTHER), it.captured(waiting))
     }
 
     @Test fun imagesCannotBeTrackedWithoutAService() = runTest {

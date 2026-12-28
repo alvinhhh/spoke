@@ -154,7 +154,7 @@ struct OpenActivityEntry: View {
         let scope = model.openActivityScope(accountId: accountId, revision: session.revision)
         Group {
             if session.visible(in: scope) {
-                Button { presented = true } label: { Label("Image loads…", systemImage: "eye") }
+                Button { presented = true } label: { Label("Recent opens…", systemImage: "eye") }
                     .accessibilityIdentifier("opens.settings")
             }
         }
@@ -172,7 +172,7 @@ private struct OpenActivitySheet: View {
 
     var body: some View {
         let scope = model.openActivityScope(accountId: accountId, revision: session.revision)
-        SheetFrame("Image loads", done: { dismiss() }) {
+        SheetFrame("Recent opens", done: { dismiss() }) {
             ScrollView {
                 OpenActivityPane(session: session, scope: scope, showsTitle: false,
                                  refresh: { refresh &+= 1 }, open: { row, scope in

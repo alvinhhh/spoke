@@ -30,7 +30,7 @@ enum ProviderAccess: String, Identifiable {
             text += account.provider.isStandard
                 ? " To revoke the app password, use your provider’s security settings."
                 : " Removing this account won’t revoke Spoke’s access at \(account.provider.title)."
-            text += " To stop image tracking, open Tracking and receipts → Image history before removal."
+            text += " To stop tracking previously sent images, open Image history before removal."
         }
         return text
     }

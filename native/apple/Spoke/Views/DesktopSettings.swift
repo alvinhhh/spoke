@@ -10,7 +10,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .general: "General"
         case .mail: "Mail"
         case .ai: "AI"
-        case .delivery: "Tracking"
+        case .delivery: "Delivery"
         case .accounts: "Accounts"
         }
     }
@@ -20,7 +20,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .general: "gearshape"
         case .mail: "envelope"
         case .ai: "sparkles"
-        case .delivery: "eye"
+        case .delivery: "checkmark.message"
         case .accounts: "person.crop.circle"
         }
     }
@@ -59,6 +59,7 @@ struct DesktopSettings: View {
     @Binding var progress: String?
     @State private var page = SettingsPage.general
     @State private var accountId: String?
+    @State private var editingDelivery = false
 
     private var account: MailAccount? { SettingsPage.account(accountId, in: model.accounts) }
     private var busy: Bool { progress != nil || model.working }
@@ -73,31 +74,41 @@ struct DesktopSettings: View {
     var body: some View {
         HStack(spacing: 0) {
             SettingsColumn(page: $page, needsAttention: needsAttention)
+                .disabled(editingDelivery)
             ComposerRule(axis: .vertical)
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Text(page.title).font(.title3.bold()).accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 8)
-                    Button("Done") { model.sheet = nil }
-                        .buttonStyle(ComposerToolStyle()).fontWeight(.medium)
-                        .foregroundStyle(MailColor.ink).keyboardShortcut(escape).touchTarget()
+                    if !editingDelivery {
+                        Button("Done") { model.sheet = nil }
+                            .buttonStyle(ComposerToolStyle()).fontWeight(.medium)
+                            .foregroundStyle(MailColor.ink).keyboardShortcut(escape).touchTarget()
+                    }
                 }.padding(.horizontal, 24).frame(height: 54)
                 ComposerRule()
                 if page.needsAccount, let account {
                     AccountScope(accounts: model.accounts, account: account) { accountId = $0 }
-                        .disabled(busy)
+                        .disabled(busy || editingDelivery)
                     ComposerRule()
                 }
-                ScrollView {
-                    content
-                        .frame(maxWidth: 480, alignment: .leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 24).padding(.vertical, 20)
+                if page == .delivery, let account, let engine = model.engine {
+                    DeliveryOptionsSheet(engine: engine, account: account, navigationLocked: $editingDelivery)
+                        .id(account.id).disabled(busy)
+                } else {
+                    ScrollView {
+                        content
+                            .frame(maxWidth: 480, alignment: .leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 24).padding(.vertical, 20)
+                    }.id(page)
                 }
-                .id(page)
             }
         }
         .background(MailColor.paper)
+        .interactiveDismissDisabled(editingDelivery)
+        .onChange(of: account?.id) { _, _ in editingDelivery = false }
+        .onChange(of: model.engine == nil) { _, missing in if missing { editingDelivery = false } }
         .onAppear {
             guard accountId == nil else { return }
             (page, accountId) = SettingsPage.opening(model.accounts, offers: model.addressChanges,
@@ -110,7 +121,7 @@ struct DesktopSettings: View {
         case .general: GeneralSettings(activity: activity, busy: busy)
         case .mail: if let account { MailSettings(account: account, busy: busy).id(account.id) }
         case .ai: if let account { AssistantPage(account: account, busy: busy).id(account.id) }
-        case .delivery: if let account { DeliverySettings(account: account, busy: busy).id(account.id) }
+        case .delivery: Text("Select a connected account to edit delivery options.").foregroundStyle(MailColor.secondary)
         case .accounts: accounts
         }
     }
@@ -232,10 +243,21 @@ private struct AccountScope: View {
         HStack(spacing: 10) {
             Text("Account").foregroundStyle(MailColor.secondary).accessibilityHidden(true)
             if accounts.count > 1 {
-                Picker("Account", selection: Binding(get: { account.id }, set: { choose($0) })) {
-                    ForEach(accounts) { item in Text(verbatim: item.settingsName).tag(item.id) }
+                Menu {
+                    Picker("Account", selection: Binding(get: { account.id }, set: choose)) {
+                        ForEach(accounts) { item in Text(verbatim: item.settingsName).tag(item.id) }
+                    }.pickerStyle(.inline).labelsHidden()
+                } label: {
+                    HStack(spacing: 7) {
+                        Text(verbatim: account.settingsName).mailAddressLayout()
+                            .foregroundStyle(MailColor.ink).lineLimit(1).truncationMode(.middle)
+                        Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(MailColor.secondary)
+                    }
+                    .padding(.horizontal, 7).frame(height: 30).contentShape(Rectangle())
                 }
-                .labelsHidden().pickerStyle(.menu).frame(maxWidth: 340, alignment: .leading)
+                .menuStyle(.button).menuIndicator(.hidden).buttonStyle(QuietButton())
+                .accessibilityLabel("Account").accessibilityValue(Text(verbatim: account.settingsName))
                 .help(Text(verbatim: account.email))
                 .accessibilityIdentifier("settings.account")
             } else {
@@ -292,7 +314,7 @@ private struct SettingsRow: View {
 }
 
 /// A full-width row. Its highlight is wider than the text, which keeps the left edge of the page.
-private struct SettingsRowStyle: ButtonStyle {
+struct SettingsRowStyle: ButtonStyle {
     @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
@@ -544,27 +566,6 @@ private struct AssistantPage: View {
             Text(on ? "On" : "Off").foregroundStyle(MailColor.secondary)
         }
         .frame(minHeight: 28).accessibilityElement(children: .combine)
-    }
-}
-
-private struct DeliverySettings: View {
-    @Environment(Workspace.self) private var model
-    let account: MailAccount
-    let busy: Bool
-    @State private var activity = OpenActivitySession()
-    @State private var presenting = false
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            SettingsRow("Tracking and receipts…", symbol: "checkmark.message") { presenting = true }
-                .names(account).disabled(model.engine == nil)
-            OpenActivityEntry(session: activity, accountId: account.id).buttonStyle(SettingsRowStyle())
-        }
-        .disabled(busy)
-        .modifier(OpenActivityLookup(session: activity, accountId: account.id, opened: false))
-        .sheet(isPresented: $presenting) {
-            if let engine = model.engine { DeliveryOptionsSheet(engine: engine, account: account) }
-        }
     }
 }
 

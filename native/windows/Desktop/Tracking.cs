@@ -50,17 +50,26 @@ internal sealed partial class Workspace
         var receipt = new CheckBox { Content = "Ask for a read receipt", IsChecked = saved.Receipt };
         var address = Input("Image service address (optional)");
         (address.Text, address.PlaceholderText, address.IsSpellCheckEnabled) = (saved.Origin ?? "", "https://", false);
-        var image = new CheckBox { Content = "Add a tracked image", IsChecked = saved.SuggestsPixel };
+        var selection = new TrackingSelection(saved);
+        var image = new CheckBox { Content = "Add a tracked image by default" };
         var limits = Theme.Text(LoadLimits, Theme.Secondary);
-        void Fold() => image.Visibility = limits.Visibility = Shown(!string.IsNullOrWhiteSpace(address.Text));
-        address.TextChanged += (_, _) => Fold();
-        Fold();
+        void UpdateImage()
+        {
+            selection.EditAddress(address.Text);
+            image.IsChecked = selection.Pixel;
+            image.IsEnabled = selection.Origin != null;
+            image.Visibility = limits.Visibility = Shown(!string.IsNullOrWhiteSpace(address.Text));
+        }
+        address.TextChanged += (_, _) => UpdateImage();
+        image.Checked += (_, _) => selection.ChooseImage(true);
+        image.Unchecked += (_, _) => selection.ChooseImage(false);
+        UpdateImage();
         var note = DialogNote();
         bool showRecent = false;
         var options = Column(10, Theme.Text(tool.Email, Theme.Strong),
-            Theme.Text("For mail you send. A draft follows this until you choose differently in it. Remote images in mail you receive stay blocked."),
-            receipt, Theme.Text("Recipients or their mail app can decline. This needs no service.", Theme.Secondary),
-            address, Theme.Text("Spoke includes no image service. Enter one that you run or trust, or clear the address to remove it.", Theme.Secondary),
+            Theme.Text("These defaults apply to drafts without their own choices."),
+            receipt, Theme.Text("Recipients can decline. Receipt requests don’t need an image service.", Theme.Secondary),
+            address, Theme.Text("Use a service you trust. Clear the address to remove it.", Theme.Secondary),
             image, limits);
         var form = new ContentDialog
         {
@@ -72,7 +81,7 @@ internal sealed partial class Workspace
         var next = saved;
         Accept(form, async () =>
         {
-            next = saved.Change(address.Text, image.IsChecked == true, receipt.IsChecked == true);
+            next = selection.Settings(address.Text, receipt.IsChecked == true);
             // Another service, or none, has a confirmation of its own.
             if (next.Origin == saved.Origin) await client.Configure(next, confirmed: true);
         }, problem =>
@@ -93,7 +102,7 @@ internal sealed partial class Workspace
             if (composer is Editing open && open.Account.Id == tool.Id)
                 try { await open.Session.Tracking.Reload(); }
                 catch (MailException) { }
-            Notify("Receipt and image settings saved.");
+            Notify(next.DefaultSummary());
             return;
         }
     }
@@ -135,21 +144,20 @@ internal sealed partial class Workspace
         named.Style = Theme.Get<Style>(Theme.Strong);
         var body = Column(10, Theme.Text(tool.Email), named);
         void Add(string text) => body.Children.Add(Theme.Text(text));
+        Add(next.DefaultSummary());
         if (next.Origin != null)
         {
-            Add("Spoke registers an image there each time you send a message with one. The service sees when it is contacted and from which network address, " +
-                "by this PC and by anyone who loads the image. Spoke sends it no account, message text or recipient address.");
+            Add("When you send a tracked image, Spoke registers it here. The service sees the time and IP address of registration and each load. " +
+                "Spoke sends no account details, message text or recipient address to the service.");
             Add(LoadLimits);
-            Add($"Tracked images start {OnOff(next.Pixel)} and receipt requests {OnOff(next.Receipt)}. You can change both in every draft.");
         }
-        if (saved.Origin != null)
+        if (saved.Origin == null)
+            Add("Messages in the Outbox and drafts with their own choices keep their settings.");
+        else
         {
-            Add(next.Origin == null ? "From now on mail goes out without a tracked image, including what waits in the Outbox."
-                : "Mail in the Outbox and drafts with a choice of their own go out without an image.");
-            Add($"Images already sent stay active at {saved.Origin} until you revoke them under Tracked images or they expire, after 14 days at most.");
+            Add("Messages in the Outbox and drafts with their own choices will send without a tracked image. Their receipt settings won’t change.");
+            Add($"Images already sent through {saved.Origin} stay active until you revoke them under Tracked images or they expire within 14 days.");
         }
-        if (next.Origin == null) Add($"Receipt requests stay {OnOff(next.Receipt)}.");
-        if (next.Sample) Add("Sample mail saves this setting and never contacts the service.");
         var note = DialogNote();
         var form = new ContentDialog
         {
@@ -358,7 +366,7 @@ internal sealed partial class Workspace
     private static IEnumerable<string> Requests(TrackingSettings? asks)
     {
         if (asks == null) yield return new MailException("trackingUnknown").Message;
-        if (asks?.Receipt == true) yield return "Asks for a read receipt";
+        if (asks?.Receipt == true) yield return asks.Pixel || asks.Sample ? "Asks for a read receipt" : "Asks for a read receipt without a tracked image";
         if (asks is { Pixel: true, Sample: true }) yield return "Shows sample opens";
         else if (asks?.Pixel == true) yield return "Adds a tracked image from " + asks.Origin;
     }

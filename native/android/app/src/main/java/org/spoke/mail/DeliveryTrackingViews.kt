@@ -131,11 +131,14 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
     val current = state.settings ?: return
     val known = current.origin
     val address = rememberTextFieldState(known ?: SCHEME)
-    // Selected for a new service. Another address keeps what was chosen before.
-    var pixel by rememberSaveable { mutableStateOf(known == null || current.pixel) }
+    // What the switch was set to, with the address that was shown then.
+    var choice by rememberSaveable { mutableStateOf<Pair<String, Boolean>?>(null) }
     var leaving by remember { mutableStateOf(false) }
     val typed = address.text.trim().toString()
     val ready = state.saving == null
+    val filled = typed.isNotEmpty() && typed != SCHEME
+    // Off unless it was chosen for exactly this address. Only the saved service starts with what it has.
+    val pixel = choice?.takeIf { it.first == typed }?.second ?: (typed == known && current.pixel)
     Sheet(close, "Image service") {
         Column(Modifier.widthIn(max = 420.dp).fillMaxWidth().padding(horizontal = Edge), Arrangement.spacedBy(12.dp)) {
             Heading(state.account.email)
@@ -143,14 +146,14 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
             OutlinedTextField(address, Modifier.fillMaxWidth(), enabled = ready, label = { Text("Service address") },
                 supportingText = { Text("HTTPS, without a path") }, lineLimits = TextFieldLineLimits.SingleLine,
                 keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Uri))
-            TrackingSwitch("Track image loads in new messages", pixel, ready, inset = 0.dp) { pixel = it }
+            TrackingSwitch("Track image loads in new messages", pixel, ready && filled, inset = 0.dp) { choice = typed to it }
             TrackingNote("The service can see when an image is requested and from which network address, including requests from this device. " +
                 "Spoke sends it no account, message text or recipient address.")
-            if (known != null) TrackingNote("If you change the address, messages waiting to be sent go out without an image.")
+            if (known != null) TrackingNote("A changed address starts with tracking off, and messages waiting to be sent go out without an image.")
             val live = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
             if (state.slow) TrackingNote("Saving…", live)
             state.unsaved?.let { Problem(settingsTrouble(it), live) }
-            MainButton(if (known == null) "Connect" else "Save", enabled = ready && typed.isNotEmpty() && typed != SCHEME) {
+            MainButton(if (known == null) "Connect" else "Save", enabled = ready && filled) {
                 state.connect(typed, pixel, close)
             }
             if (known != null) TextButton(onClick = { leaving = true }, Flush, ready) { Text("Disconnect") }

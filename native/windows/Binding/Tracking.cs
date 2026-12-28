@@ -6,8 +6,13 @@ namespace Spoke;
 public sealed record TrackingSettings(string AccountId, bool Sample,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.Never)] string? Origin, bool Pixel, bool Receipt)
 {
-    // Where the image choice starts in the form. The first service begins with images on. Receipts stay off until somebody asks for them.
-    [JsonIgnore] public bool SuggestsPixel => Origin == null || Pixel;
+    public string DefaultSummary() => (Pixel, Receipt) switch
+    {
+        (true, true) => "By default, add a tracked image and ask for a read receipt.",
+        (true, false) => "By default, add a tracked image without asking for a read receipt.",
+        (false, true) => "By default, ask for a read receipt without adding a tracked image.",
+        _ => "Tracked images and read receipt requests are off by default."
+    };
 
     public TrackingSettings SampleOpens(bool enabled)
     {
@@ -23,7 +28,9 @@ public sealed record TrackingSettings(string AccountId, bool Sample,
     }
 
     // The address in the form the engine stores. Only this form is shown for approval. The engine checks the name once more.
-    public static string Service(string text)
+    public static string Service(string text) => TryService(text) ?? throw new MailException("trackingAddress");
+
+    internal static string? TryService(string text)
     {
         var typed = text.Trim().ToLowerInvariant();
         if (!typed.Contains("://")) typed = "https://" + typed;
@@ -32,7 +39,29 @@ public sealed record TrackingSettings(string AccountId, bool Sample,
         return typed.All(char.IsAscii) && Uri.TryCreate(typed, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps &&
             uri.HostNameType == UriHostNameType.Dns && uri.Host.Contains('.') &&
             uri.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped) == typed
-            ? typed : throw new MailException("trackingAddress");
+            ? typed : null;
+    }
+}
+
+// An image choice belongs to one service. Editing the address can clear that choice, never make it.
+public sealed class TrackingSelection(TrackingSettings saved)
+{
+    public string? Origin { get; private set; } = saved.Origin;
+    public bool Pixel { get; private set; } = saved.Origin != null && saved.Pixel;
+
+    public void EditAddress(string address)
+    {
+        var origin = TrackingSettings.TryService(address);
+        if (origin != Origin) Pixel = false;
+        Origin = origin;
+    }
+
+    public void ChooseImage(bool enabled) => Pixel = enabled && Origin != null;
+
+    public TrackingSettings Settings(string address, bool receipt)
+    {
+        EditAddress(address);
+        return saved.Change(address, Pixel, receipt);
     }
 }
 

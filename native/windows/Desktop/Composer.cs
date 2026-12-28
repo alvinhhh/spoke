@@ -404,7 +404,7 @@ internal sealed partial class Workspace
         void ShowTimes()
         {
             var now = session.Current;
-            untimed.Visibility = Shown(now.SendAt != null || now.RemindAt != null);
+            untimed.Visibility = Shown(now.SendAt != null && now.RemindAt != null);
             // With room the button shows the send time itself. Its spoken name has the time at any width.
             var time = now.SendAt is long at ? When(at) : null;
             var action = time == null ? "Schedule sending…" : "Change send time…";
@@ -476,7 +476,7 @@ internal sealed partial class Workspace
         Place(status, close, 0);
         Place(status, state, 0, 1);
         bar.Content = status;
-        untimed = Command("Clear times", "\uE894", "", Do(() =>
+        untimed = Command("Clear both times", "\uE894", "", Do(() =>
         {
             session.Edit(d => d with { SendAt = null, RemindAt = null });
             ShowDetails();
@@ -1488,8 +1488,12 @@ internal sealed partial class Workspace
             _ => file.OpenStreamForReadAsync())).ToArray();
     }
 
-    // Starts at the time already chosen, if there is one, and accepts only a time at least `lead` seconds away.
-    private async Task<long?> ChooseTime(string title, long? current = null, int lead = 0, bool sending = false)
+    private async Task<long?> ChooseTime(string title, long? current = null, int lead = 0, bool sending = false) =>
+        (await PickTime(title, current, lead, sending, canRemove: false)).Time;
+
+    // Only a draft can drop its time here. A queued send requires a new time
+    // or a separate Cancel send, which first withdraws it from the outbox.
+    private async Task<(bool Accepted, long? Time)> PickTime(string title, long? current, int lead, bool sending, bool canRemove)
     {
         var now = DateTime.Now;
         var today = now.Date;
@@ -1523,10 +1527,17 @@ internal sealed partial class Workspace
             }
             fields.Children.Insert(0, choices);
         }
-        if (!await Ask(title, fields, "Set") || date.Date is not DateTimeOffset day) return null;
-        if (Timeline.FutureTime(day.Date, time.Time, Now + lead, TimeZoneInfo.Local) is long selected) return selected;
+        var answer = await Show(new()
+        {
+            Title = title, Content = fields, PrimaryButtonText = "Set", CloseButtonText = "Cancel",
+            SecondaryButtonText = canRemove && current != null ? "Remove time" : "",
+            DefaultButton = ContentDialogButton.Primary
+        });
+        if (answer == ContentDialogResult.Secondary && canRemove && current != null) return (true, null);
+        if (answer != ContentDialogResult.Primary || date.Date is not DateTimeOffset day) return default;
+        if (Timeline.FutureTime(day.Date, time.Time, Now + lead, TimeZoneInfo.Local) is long selected) return (true, selected);
         Notify("Choose a later time. A time that a clock change skips or repeats can’t be used.", InfoBarSeverity.Warning);
-        return null;
+        return default;
     }
 
     private Task ScheduleSending() =>
@@ -1535,16 +1546,16 @@ internal sealed partial class Workspace
     private Task ScheduleReminder() =>
         Schedule("Remind me at", d => d.RemindAt, (d, at) => d with { RemindAt = at });
 
-    private async Task Schedule(string title, Func<Draft, long?> get, Func<Draft, long, Draft> set, bool sending = false)
+    private async Task Schedule(string title, Func<Draft, long?> get, Func<Draft, long?, Draft> set, bool sending = false)
     {
         if (composer is not Editing open || open.Submitting || dialog != null) return;
         var draft = open.Session.Current;
-        var chosen = await ChooseTime(title, get(draft), sending: sending);
+        var (accepted, time) = await PickTime(title, get(draft), 0, sending, canRemove: true);
         if (closing || finishing || composer != open || open.Submitting || open.Session.DiscardPending ||
             open.Session.Current.Id != draft.Id) return;
-        if (chosen is long at)
+        if (accepted && get(open.Session.Current) == get(draft) && time != get(draft))
         {
-            open.Session.Edit(d => set(d, at));
+            open.Session.Edit(d => set(d, time));
             open.ShowDetails();
         }
         open.Body.Focus(FocusState.Programmatic);

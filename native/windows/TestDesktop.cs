@@ -134,6 +134,7 @@ public sealed class SpokeTestWindow
     }
 
     public bool Press(string button, string id = null) { return Activate(Button, n => n == button, id); }
+    public bool PressParts(params string[] parts) { return Activate(Button, n => ContainsAll(n, parts), null); }
 
     // Offscreen controls can be omitted from the automation tree. Scroll the
     // reader, then look up the live button again before sending it a key.

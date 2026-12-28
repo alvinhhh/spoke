@@ -872,8 +872,20 @@ function Test-QueuedReply([string] $DraftSubject, [string] $DraftBody) {
         $script:ui.Absent($button, 'Set') -and $script:ui.HiddenParts($text, $queued) -and
             $script:ui.ShowsParts($text, $nextWeek) -and $script:ui.Press('Cancel send')
     }
+    # Cancel send withdraws the ticket, keeping the chosen time as a draft setting.
+    $restoredTime = [string[]] @('Change send time, ', $tomorrow.AddDays(6).ToShortDateString(), '8:00')
+    Wait-Until 'the unsent draft to retain its new time' $StepSeconds {
+        $script:ui.Writes('alex@northwind.example', 'maya@paper.example', $DraftSubject, $DraftBody) -and
+            $script:ui.Shows($text, 'Draft saved') -and $script:ui.Shows($button, 'Schedule') -and
+            $script:ui.PressParts($restoredTime)
+    }
+    Wait-Until 'Remove time on the draft' $StepSeconds { $script:ui.Press('Remove time') }
+    Wait-Until 'a saved draft without a schedule' $StepSeconds {
+        $script:ui.HiddenParts($button, $restoredTime) -and $script:ui.Shows($button, 'Send') -and
+            $script:ui.Shows($text, 'Draft saved')
+    }
     Assert-WorkReply $DraftSubject $DraftBody
-    Write-Output 'Passed: Change time moved the queued Work reply to next week and Cancel send restored the saved reply to Maya.'
+    Write-Output 'Passed: Change time moved the reply to next week. Cancel send restored the draft to Maya. Remove time kept the edits.'
 }
 
 function Test-SendAndDone([string] $DraftSubject, [string] $DraftBody) {

@@ -19,6 +19,7 @@ internal static class ContractTests
         ("confirming saved draft recipients", ThreadDraftApproval), ("leaving a pending draft", ThreadDraftCanceled),
         ("mailbox overview and account boundaries", Overview), ("inbox preview by usable width", InboxWidths),
         ("queued replies by mailbox and conversation", QueuedReplies),
+        ("outbox recipients are only displayed", OutboxRecipients),
         ("grouped result pages", GroupedPages), ("list updates in place", InPlace), ("row place after Done and Undo", RowPlace),
         ("mailbox labels", Labels),
         ("sync progress without focus", SyncProgress), ("sync back-off", SyncBackOff), ("provider rate limit", RateLimit),
@@ -742,6 +743,50 @@ internal static class ContractTests
         That(inactive.All(item => item.FilingNote == "") && Outgoing.ReplyNotices(inactive, _ => "").Count == 0,
             "A new snapshot without a queued reply clears the notice and never promises filing");
         return Task.CompletedTask;
+    }
+
+    private static async Task OutboxRecipients()
+    {
+        static Outgoing Read(string extra = "") => Wire.Decode<Outgoing>(
+            """{"ok":true,"data":{"accountId":"w","draftId":"d1","subject":"Quote","due":2000000100,"state":"queued","ticket":"one","threadId":"t" """ +
+            extra + "}}");
+        var old = Read();
+        var oldDone = old with { DoneAfterSend = true };
+        That(old is { ToPreview: null, ToLine: "", RowDetail: "" } && oldDone.RowDetail == "Done after sending",
+            "An older engine gives the same row as before");
+        foreach (var blank in new[] { "null", "\"\"", "\" \"", "\"\\r\\n\"" })
+        {
+            var read = Read(",\"toPreview\":" + blank);
+            That(read is { ToLine: "", RowDetail: "" } && (read with { DoneAfterSend = true }).RowDetail == oldDone.RowDetail,
+                "A blank recipient adds nothing: " + blank);
+        }
+
+        var kim = Read(""","toPreview":"kim@client.example" """);
+        var lee = kim with { DraftId = "d2", Ticket = "two", ToPreview = "lee@client.example,\r\nana@client.example" };
+        That(kim.RowDetail == "To kim@client.example" && lee.RowDetail == "To lee@client.example, ana@client.example" &&
+            kim.Subject == lee.Subject && kim.Due == lee.Due, "Two messages with one subject and time are told apart, each on one line");
+        That((kim with { DoneAfterSend = true }).RowDetail == "Done after sending · To kim@client.example", "The filing note stays ahead of the address");
+        That(new[] { "sending", "uncertain", "failed", "submitted" }.All(state =>
+            (kim with { State = state, DoneAfterSend = true }).RowDetail == kim.ToLine), "Other states show the recipient without promising filing");
+        That(!kim.ToString().Contains("kim@") && Outgoing.ReplyNotices([kim, lee], _ => "soon")[new("w", "t")] == "2 replies queued · Next soon",
+            "The address stays out of logs and conversation notices");
+
+        // Each request names its own account, draft and ticket. The displayed address neither goes out nor picks the message.
+        var engine = new Recorder(new Script()
+            .On("cancelSend", r => NewDraft() with { Id = r.GetProperty("draftId").GetString()! })
+            .On("sendState", _ => "queued")
+            .On("rescheduleSend", r => kim with { Due = r.GetProperty("until").GetInt64(), Ticket = "three", ToPreview = null }));
+        await using var mail = new Mail(engine);
+        var undo = new SendUndo(mail, kim, NewDraft(), () => Start);
+        That(undo.Matches(kim with { ToPreview = null }) && undo.Matches(kim with { ToPreview = lee.ToPreview }) &&
+            !undo.Matches(lee with { ToPreview = kim.ToPreview }), "Undo recognizes its message by ticket, whatever address is shown");
+        await mail.CancelSend(lee);
+        await mail.SendState(kim);
+        That((await mail.RescheduleSend(kim, Start + 900)).Ticket == "three", "A new time does not depend on the displayed address");
+        That(engine.Calls.Select(call => call.Request.GetRawText()).ToArray() is
+            ["""{"op":"cancelSend","accountId":"w","draftId":"d2","ticket":"two"}""",
+             """{"op":"sendState","accountId":"w","draftId":"d1","ticket":"one"}""",
+             """{"op":"rescheduleSend","accountId":"w","draftId":"d1","ticket":"one","until":2000000900}"""], "No request carries the address");
     }
 
     private static Task GroupedPages()

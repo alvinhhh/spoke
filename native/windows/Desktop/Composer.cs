@@ -1140,6 +1140,7 @@ internal sealed partial class Workspace
         // Ctrl+Enter and the command list get here without the button.
         if (RefuseAttaching(open) || RefuseEmpty(open)) return;
         var requested = open.Session.Current;
+        int undoSeconds = look.UndoSeconds;
         bool fromEditor = HasFocus(open.Pane);
         var issues = await mail.DeliveryIssues(open.Account.Id);
         if (finishing || composer != open) return;
@@ -1155,6 +1156,13 @@ internal sealed partial class Workspace
         if (RefuseAttaching(open) || RefuseEmpty(open)) return;
         var draft = open.Session.Current;
         Attachments.Check(draft);
+        bool RefuseTimes()
+        {
+            if (DraftSession.SendTimeIssue(draft, Now, undoSeconds) is not string warning) return false;
+            Notify(warning, InfoBarSeverity.Warning);
+            return true;
+        }
+        if (RefuseTimes()) return;
         var sendLabel = open.Session.SendLabel(sendAndDone);
         var verb = open.Session.SendLabel();
         bool missing = issues.Draft(draft.Id) == "missing";
@@ -1185,11 +1193,12 @@ internal sealed partial class Workspace
         open.Pane.IsEnabled = false;
         var store = mail;
         Outgoing? item = null;
-        try { item = await open.Session.QueueWithMissingReview(draft, asks, missing, ConfirmMissing, sendAndDone); }
+        try { item = await open.Session.QueueWithMissingReview(draft, asks, missing, ConfirmMissing, sendAndDone, undoSeconds); }
         catch (MailException) when (open.Session.SendUncertain) { }
         catch (Exception e)
         {
             if (composer != open) return;
+            if (e is MailException { Code: "invalid" } && RefuseTimes()) return;
             if (e is MailException { Code: "draftMissing" })
             {
                 Notify("Not queued. " + MissingDraft, InfoBarSeverity.Warning, "Check Sent", () => CheckSent(open, draft.Id));
@@ -1227,7 +1236,7 @@ internal sealed partial class Workspace
         }
         var message = draft.SendAt != null ? (sendAndDone ? $"Sends {When(item.Due)} · Done after sending." : $"Sends {When(item.Due)}.")
             : sendAndDone ? "Sending, then Done." : "Sending…";
-        var undo = new SendUndo(store, item, open.Session.Current, () => Now);
+        var undo = new SendUndo(store, item, open.Session.Current, () => Now, undoSeconds);
         Task? refresh = null;
         IUndoStep? step = null;
         // Undo is on its key before the list reloads. Until then Z would take back whatever was done before this message.
@@ -1235,7 +1244,8 @@ internal sealed partial class Workspace
         {
             if (draft.SendAt != null) message += " Edit in Outbox.";
             Offer(message, () => TakeBackSend(undo, refresh!), undo.Until,
-                retryMessage: () => undo.CanRetry ? "Undo wasn’t confirmed. Check Drafts and Outbox." : null, send: undo);
+                retryMessage: () => undo.CanRetry ? "Undo wasn’t confirmed. Check Drafts and Outbox." : null,
+                noticeSeconds: undo.Seconds, send: undo);
             step = last;
         }
         // Done leaves the conversation, so its reply returns to the list.
@@ -1247,7 +1257,7 @@ internal sealed partial class Workspace
         if (step != null)
         {
             // Said again only while this Undo is still the next one and hasn't been used.
-            if (issue != null && ReferenceEquals(last, step)) NotifyUndo(message + issue, step, undo.Until);
+            if (issue != null && ReferenceEquals(last, step)) NotifyUndo(message + issue, step, undo.Until, undo.Seconds);
             return;
         }
         Notify(item.Due <= Now ? "Check Outbox and Sent for delivery status."

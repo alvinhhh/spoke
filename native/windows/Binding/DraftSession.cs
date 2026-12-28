@@ -43,6 +43,21 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
     public string SendLabel(bool andDone = false) =>
         (Current.SendAt == null ? "Send" : "Schedule") + (andDone ? " & Done" : "");
 
+    public static string? SendTimeIssue(Draft message, long now, int? undoSeconds)
+    {
+        if (message.SendAt <= now)
+            return "The send time has passed. Choose a future send time or use Clear times.";
+        if (message.RemindAt is not long reminder) return null;
+
+        // The store's minimum for scheduled mail is independent of the Outbox Undo window.
+        int delay = message.SendAt != null ? 10 : undoSeconds ?? Appearance.DefaultUndoSeconds;
+        long due = Math.Max(message.SendAt ?? now, now + delay);
+        if (reminder > due) return null;
+        return message.SendAt == due
+            ? "Choose a reminder after the scheduled send time."
+            : $"Choose a reminder more than {delay} seconds from now.";
+    }
+
     // A recovered copy has a new ID and may have lost its original delivery warnings.
     // Keep the confirmation for that copy, scheduled mail and any uncertain choice.
     public bool CanSendReplyDirectly(Draft requested, TrackingSettings? settings, DeliveryIssues issues) =>
@@ -394,19 +409,19 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
     // confirmation never authorizes that case. Ask once about the exact version refused.
     // Done belongs only to this attempt and its reviewed retry, never to the draft.
     public async Task<Outgoing?> QueueWithMissingReview(Draft confirmed, TrackingSettings? asks, bool missing,
-        Func<Draft, Task<bool>> confirmMissing, bool sendAndDone = false)
+        Func<Draft, Task<bool>> confirmMissing, bool sendAndDone = false, int? undoSeconds = null)
     {
         if (sendAndDone && !CanSendAndDone) throw new MailException("invalid");
         if (!missing)
         {
             Draft? refused = null;
-            try { return await QueueCore(confirmed, asks, false, d => refused = d, sendAndDone); }
+            try { return await QueueCore(confirmed, asks, false, d => refused = d, sendAndDone, undoSeconds); }
             catch (MailException e) when (e.Code == "draftMissing" && refused is Draft submitted) { confirmed = submitted; }
         }
         Capture();
         if (Current != confirmed || Tracking.Current != asks) throw new MailException("changed");
         if (!await confirmMissing(confirmed)) return null;
-        return await QueueCore(confirmed, asks, true, null, sendAndDone);
+        return await QueueCore(confirmed, asks, true, null, sendAndDone, undoSeconds);
     }
 
     // The confirmation named this exact draft, and what it asks for if that was known. Send nothing else.
@@ -417,7 +432,7 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
         QueueCore(confirmed, asks, acknowledgeMissing, null, true);
 
     private Task<Outgoing> QueueCore(Draft confirmed, TrackingSettings? asks, bool acknowledgeMissing,
-        Action<Draft>? onMissing, bool sendAndDone) => Finish(async () =>
+        Action<Draft>? onMissing, bool sendAndDone, int? undoSeconds = null) => Finish(async () =>
     {
         if (Current != confirmed) throw new MailException("changed");
         if (sendAndDone && !CanSendAndDone) throw new MailException("invalid");
@@ -430,11 +445,14 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
         // The engine takes the choices it has stored, so an unsaved one stops here.
         await Tracking.Flush();
         if ((asks != null || acknowledgeMissing) && Tracking.Current != asks) throw new MailException("changed");
+        // Saving or reviewing a missing draft can take us past the chosen time.
+        if (SendTimeIssue(Current, DateTimeOffset.UtcNow.ToUnixTimeSeconds(), undoSeconds) != null)
+            throw new MailException("invalid");
         try
         {
             var outgoing = sendAndDone
-                ? await mail.QueueAndDone(Current, Sender, Expected, acknowledgeMissing)
-                : await mail.Queue(Current, Sender, Expected, acknowledgeMissing);
+                ? await mail.QueueAndDone(Current, Sender, Expected, acknowledgeMissing, undoSeconds)
+                : await mail.Queue(Current, Sender, Expected, acknowledgeMissing, undoSeconds);
             if (outgoing.AccountId != Current.AccountId || outgoing.DraftId != Current.Id)
                 throw new MailException("internal");
             return outgoing;

@@ -1445,7 +1445,8 @@ internal class Mailbox(
         if (editor !== replacing || removing || this.account(account.id) != account || draft.accountId != account.id) return
         clearCompose(keepReminder = true)
         replacing?.finish()
-        editor = Editor(host, engine, scope, account, draft, alreadySaved, expectedSender, forwarding) { notice = it }
+        editor = Editor(host, engine, scope, account, draft, alreadySaved, expectedSender, forwarding,
+            undoPreference = { settings.undoSend }) { notice = it }
         updateDraftView()
     }
     private fun closed() {
@@ -1577,8 +1578,10 @@ internal class Mailbox(
         if (!current.check()) return
         val reminder = current.draft.remindAt
         val scheduled = current.draft.sendAt != null
+        val undoSend = current.undoSend
         val number = sendNotices.submit()
-        current.send(andDone = andDone, acknowledgeMissing = confirmed?.acknowledgesMissing(current, andDone) == true, onMissing = {
+        current.send(andDone = andDone, undoSend = undoSend,
+            acknowledgeMissing = confirmed?.acknowledgesMissing(current, andDone) == true, onMissing = {
             val rejected = current.draft
             refreshBoxes()
             boxes?.join()
@@ -1603,7 +1606,7 @@ internal class Mailbox(
                     scheduled -> "Scheduled in Outbox"
                     andDone -> "Sending, then Done"
                     else -> "Sending"
-                })
+                }, undoSend)
                 closed()
             }
             expectSend(item.accountId, item.due)

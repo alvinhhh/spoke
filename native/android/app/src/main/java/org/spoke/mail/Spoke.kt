@@ -26,9 +26,20 @@ internal enum class InboxPreview(val lines: Int, val title: String) {
     }
 }
 
+internal enum class UndoSend(val seconds: Int) {
+    Five(5), Ten(10), Twenty(20), Thirty(30);
+
+    val title get() = "$seconds seconds"
+
+    companion object {
+        fun restored(seconds: Int?) = entries.find { it.seconds == seconds } ?: Ten
+    }
+}
+
 internal data class Settings(
     val sample: Boolean = false, val preview: InboxPreview = InboxPreview.One,
     val left: Swipe = Swipe.Archive, val right: Swipe = Swipe.Read,
+    val undoSend: UndoSend = UndoSend.Ten,
 )
 
 /** What screens and background work need from the app. Tests supply their own. */
@@ -104,13 +115,15 @@ internal class Spoke : Application(), Host {
         val preview = InboxPreview.restored(prefs.getString("inboxPreview", null),
             if (prefs.contains("compact")) prefs.getBoolean("compact", false) else null)
         Settings(opening.withLock { benchmarkInstalled() }, preview,
-            swipe("left", standard.left), swipe("right", standard.right))
+            swipe("left", standard.left), swipe("right", standard.right),
+            UndoSend.restored(prefs.all["undoSeconds"] as? Int))
     }
     override fun save(settings: Settings) = prefs.edit {
         remove("sample")
         putString("inboxPreview", settings.preview.name)
         putBoolean("compact", settings.preview == InboxPreview.None)
         putString("left", settings.left.name); putString("right", settings.right.name)
+        putInt("undoSeconds", settings.undoSend.seconds)
     }
 
     private fun name(sample: Boolean) = "mail-$sample"

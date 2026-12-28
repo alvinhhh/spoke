@@ -120,20 +120,22 @@ private fun LazyListScope.problem(vm: Mailbox) {
     var choosing by remember(item.ticket, item.state) { mutableStateOf<Long?>(null) }
     val send = vm.uncertain(item)
     val subject = item.subject.ifBlank { "No subject" }
+    val recipient = item.toPreview?.trim()?.takeIf { it.isNotEmpty() }?.let { "To: $it" }
+    val actionLabel = if (recipient == null) subject else "$subject, $recipient"
     Column(modifier.fillMaxWidth().padding(horizontal = Edge)) {
         Entry(vm, item.accountId, subject, when (item.state) {
             "queued" -> item.queuedLabel(vm.minute, clock)
             "sending" -> "Sending now"
             "failed" -> "Not sent"
             else -> "Delivery not confirmed"
-        })
+        }, preview = recipient)
         when (item.state) {
             "queued" -> FlowRow(Flush) {
                 val ready = vm.canChangeSend(item)
-                TextButton(onClick = { choosing = vm.now() }, Modifier.semantics { contentDescription = "Change time, $subject" }, ready) {
+                TextButton(onClick = { choosing = vm.now() }, Modifier.semantics { contentDescription = "Change time, $actionLabel" }, ready) {
                     Text("Change time")
                 }
-                TextButton(onClick = { vm.recover(item) }, Modifier.semantics { contentDescription = "Cancel and edit, $subject" }, ready) {
+                TextButton(onClick = { vm.recover(item) }, Modifier.semantics { contentDescription = "Cancel and edit, $actionLabel" }, ready) {
                     Text("Cancel and edit")
                 }
             }
@@ -177,6 +179,7 @@ private fun LazyListScope.problem(vm: Mailbox) {
     val settings = vm.settings
     val scroll = rememberScrollState()
     var preview by rememberSaveable { mutableStateOf(false) }
+    var undoSend by rememberSaveable { mutableStateOf(false) }
     var left by remember { mutableStateOf(false) }
     var right by remember { mutableStateOf(false) }
     var licenses by rememberSaveable { mutableStateOf(false) }
@@ -211,6 +214,8 @@ private fun LazyListScope.problem(vm: Mailbox) {
             Line("Message preview", detail = settings.preview.title) { preview = true }
             Line("Swipe right", detail = settings.right.title) { right = true }
             Line("Swipe left", detail = settings.left.title) { left = true }
+            Section("Sending")
+            Line("Undo send", detail = settings.undoSend.title) { undoSend = true }
             Section("Suggestions")
             Text("Summaries and replies, written on this device", Modifier.padding(horizontal = Edge, vertical = 4.dp),
                 MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
@@ -234,6 +239,8 @@ private fun LazyListScope.problem(vm: Mailbox) {
         }
     }
     if (preview) PreviewChoice(vm) { preview = false }
+    if (undoSend) Choice("Undo send", UndoSend.entries.map { it to it.title }, settings.undoSend,
+        dismiss = { undoSend = false }) { vm.change(settings.copy(undoSend = it)) }
     val swipes = Swipe.entries.map { it to it.title }
     if (left) Choice("Swipe left", swipes, settings.left, dismiss = { left = false }) { vm.change(settings.copy(left = it)) }
     if (right) Choice("Swipe right", swipes, settings.right, dismiss = { right = false }) { vm.change(settings.copy(right = it)) }

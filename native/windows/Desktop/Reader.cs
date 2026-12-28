@@ -1169,6 +1169,13 @@ internal sealed partial class Workspace
         var status = Theme.Text(item.FilingNote.Length == 0 ? text : $"{text} · {item.FilingNote}");
         status.TextWrapping = TextWrapping.Wrap;
         reader.Children.Add(status);
+        if (item.ToLine.Length > 0)
+        {
+            // Below the delivery state, which matters more. Not selectable, so the address can't be copied from here.
+            var to = Theme.Text(item.ToLine, Theme.Secondary);
+            to.TextWrapping = TextWrapping.Wrap;
+            reader.Children.Add(to);
+        }
         if (actions.Length > 0) reader.Children.Add(Line(actions));
         if (inside) Enter(reading);
     }

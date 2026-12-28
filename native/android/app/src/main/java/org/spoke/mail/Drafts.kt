@@ -68,12 +68,13 @@ internal fun Draft.isEmptyReply(signature: String): Boolean {
 }
 
 /** Reasons a draft cannot be sent yet. */
-internal fun Draft.problems(account: Account, now: Long): List<String> = buildList {
+internal fun Draft.problems(account: Account, now: Long, undoSend: UndoSend = UndoSend.Ten): List<String> = buildList {
     if (recipients(to).isEmpty()) add("Add a recipient in To.")
     listOf(to, cc, bcc).flatMap(::recipients).filterNot(::validRecipient).forEach { add("“$it” is not a complete address.") }
     if (isEmptyReply(account.signature)) add(EMPTY_REPLY)
     if (sendAt != null && sendAt <= now) add("The send time has passed. Choose another time.")
-    if (remindAt != null && remindAt <= maxOf(sendAt ?: now, now + 10)) add("Set the reminder after the send time.")
+    val due = if (sendAt == null) now + undoSend.seconds else maxOf(sendAt, now + 10)
+    if (remindAt != null && remindAt <= due) add("Set the reminder after the send time.")
     if (!attachments.fits(account.fileBudget)) add(account.fileLimit.description)
 }
 private val MENTIONS_FILE = Regex("""\b(?:attached|attachments?|enclosed)\b""", RegexOption.IGNORE_CASE)

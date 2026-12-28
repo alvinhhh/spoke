@@ -78,12 +78,18 @@ public sealed record Row(string AccountId, string ThreadId, string Sender, strin
 }
 public sealed record MailPage(Row[] Rows, bool More, bool Incomplete, bool Offline, long Version);
 public sealed record Receipt([property: JsonPropertyName("receipt")] string ReceiptId, int Changed);
+// ToPreview is a bounded excerpt of the To field for the Outbox row and detail alone. It never says where a message goes or
+// which one is meant: the account, draft and ticket do. Notices must not repeat it.
 public sealed record Outgoing(string AccountId, string DraftId, string Subject, long Due, string State, string Ticket = "",
-    string? ThreadId = null, bool DoneAfterSend = false)
+    string? ThreadId = null, bool DoneAfterSend = false, string? ToPreview = null)
 {
     [JsonIgnore] public bool IsQueuedReply => State == "queued" && !string.IsNullOrWhiteSpace(AccountId) &&
         !string.IsNullOrWhiteSpace(ThreadId);
     [JsonIgnore] public string FilingNote => DoneAfterSend && IsQueuedReply ? "Done after sending" : "";
+    // Empty when an older engine leaves the address out.
+    [JsonIgnore] public string ToLine => string.IsNullOrWhiteSpace(ToPreview) ? "" : "To " + ToPreview.ReplaceLineEndings(" ").Trim();
+    // The note goes first, so a long address can't push it out of a narrow row.
+    [JsonIgnore] public string RowDetail => string.Join(" · ", new[] { FilingNote, ToLine }.Where(s => s.Length > 0));
 
     // Keep at most two lines per thread. A later Send and Done must not label an earlier ordinary reply.
     public static Dictionary<ThreadKey, string> ReplyNotices(IEnumerable<Outgoing> items, Func<long, string> when)

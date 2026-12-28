@@ -647,7 +647,7 @@ internal sealed partial class Workspace
                     entries.Add(new(item, (item.AccountId, item.DraftId), null, item.State switch
                     {
                         "uncertain" or "failed" => order[0], "submitted" => order[2], _ => order[1]
-                    }, State(item), Named(item.Subject), item.FilingNote, item.State == "queued" ? When(item.Due) : Soon(item.Due)));
+                    }, State(item), Named(item.Subject), item.RowDetail, item.State == "queued" ? When(item.Due) : Soon(item.Due)));
                 return ([.. entries.OrderBy(e => Array.IndexOf(order, e.Heading))], false, null);
         }
         var view = current.Kind == Kind.Reminders ? View.FollowUps : current.View;
@@ -1162,7 +1162,7 @@ internal sealed partial class Workspace
             {
                 subject.Text = entry.Subject + entry.CountSuffix;
                 preview.Text = entry.Preview;
-                // Keep draft details and the Outbox filing action visible even in a compact list.
+                // Keep draft details and the Outbox filing action and recipient visible even in a compact list.
                 keepDetail = entry.Source is DraftRow or Outgoing;
                 followUp = entry.Source is Row { FollowUp: not null };
                 showDetail = !matched && (!dense || keepDetail) && entry.Preview.Length > 0;

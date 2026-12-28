@@ -29,10 +29,10 @@ internal class SendNotices(
     val current get() = active?.notice
     fun submit() = ++sequence
 
-    fun complete(number: Long, owner: Account, item: Outbox, label: String) {
+    fun complete(number: Long, owner: Account, item: Outbox, label: String, undoSend: UndoSend = UndoSend.Ten) {
         if (item.accountId != owner.id || item.state != "queued" || item.ticket.isBlank()) return
         // Scheduling a message for tomorrow must not pin its snackbar until tomorrow.
-        val seconds = minOf(10L, item.due - host.now())
+        val seconds = minOf(undoSend.seconds.toLong(), item.due - host.now())
         if (seconds <= 0) return
         fun sameDraft(offer: Offer) = offer.item.accountId == item.accountId && offer.item.draftId == item.draftId
         if (offers.any { sameDraft(it) && (it.number >= number || it.item.sameSend(item)) }) return

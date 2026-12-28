@@ -8,6 +8,10 @@ internal static class SendUndoTests
     [
         ("send undo withdraws one exact ticket once", ExactTicket),
         ("send undo is short, also for a scheduled message", Window),
+        ("a message sent now keeps the undo delay it was sent with", ChosenDelay),
+        ("undo delay request, also after a missing draft review", DelayRequest),
+        ("reminders must follow the earliest send time", ReminderTimes),
+        ("an expired time keeps the reviewed draft editable", ExpiredTime),
         ("send undo is not offered without a ticket or after the send time", NotOffered),
         ("a refused or expired send undo is final", Refused),
         ("a lost send undo answer restores only a withdrawn draft as sent", LostAnswer),
@@ -59,10 +63,110 @@ internal static class SendUndoTests
         long now = Start;
         var later = Queued with { Due = Start + 86_400 };
         var undo = new SendUndo(mail, later, Letter with { SendAt = later.Due }, () => now);
-        That(undo.Offered && undo.Until == Start + SendUndo.Seconds, "A scheduled message has the same short Undo");
+        That(undo.Offered && undo.Until == Start + SendUndo.ScheduledSeconds, "A scheduled message has its own short Undo");
         now = undo.Until;
         await Fails("conflict", undo.Withdraw);
         That(undo.Late && !undo.CanRetry && engine.Calls.Length == 0, "After that the message stays queued for Outbox");
+    }
+
+    private static async Task ChosenDelay()
+    {
+        var engine = new Recorder(new Script().On("cancelSend", _ => Letter));
+        await using var mail = new Mail(engine);
+        foreach (int seconds in Appearance.UndoChoices)
+        {
+            var waiting = Queued with { Due = Start + seconds };
+            var undo = new SendUndo(mail, waiting, Letter, () => Start, seconds);
+            That(undo.Seconds == seconds && undo.Until == waiting.Due, $"Undo lasts all {seconds} seconds");
+            That(new SendUndo(mail, waiting, Letter, () => Start + 2, seconds).Until == waiting.Due, "A slow answer doesn't extend Undo past the send time");
+            That(new SendUndo(mail, waiting with { Due = Start + 86_400 }, Letter, () => Start, seconds).Until == Start + seconds,
+                "A later send time doesn't extend the delay that was chosen");
+            That(new SendUndo(mail, waiting with { Due = Start + 86_400 }, Letter with { SendAt = Start + 86_400 }, () => Start, seconds).Until ==
+                Start + SendUndo.ScheduledSeconds, "The choice doesn't change Undo for a scheduled message");
+        }
+        long now = Start + 29;
+        var last = new SendUndo(mail, Queued with { Due = Start + 30 }, Letter, () => now, 30);
+        That((await last.Withdraw()).Matches(Letter) && OnlyCancels(engine, 1), "The longest delay can be used to its end");
+    }
+
+    private static async Task DelayRequest()
+    {
+        static int? Delay(Recorder engine) =>
+            engine.Calls.Last().Request.TryGetProperty("undoSeconds", out var value) ? value.GetInt32() : null;
+        foreach (bool done in new[] { false, true })
+        {
+            var op = done ? "queueAndDone" : "queue";
+            var engine = new Recorder(new Script().On(op, _ => Queued));
+            await using var mail = new Mail(engine);
+            Task<Outgoing> Send(Draft draft, int? seconds) =>
+                done ? mail.QueueAndDone(draft, undoSeconds: seconds) : mail.Queue(draft, undoSeconds: seconds);
+            foreach (int seconds in Appearance.UndoChoices)
+            {
+                await Send(Letter, seconds);
+                That(Delay(engine) == seconds, "A message sent now names the delay");
+            }
+            await Send(Letter, null);
+            That(Delay(engine) == null, "Without a choice the field is left out");
+            await Send(Letter with { SendAt = Start + 3600 }, 30);
+            That(Delay(engine) == null, "A scheduled message never names a delay");
+
+            // The provider lost the draft, so it is reviewed and sent again as the same submission.
+            engine = new Recorder(new Script().On(op, r =>
+                r.GetProperty("acknowledgeMissing").GetBoolean() ? Queued : throw new MailException("draftMissing")));
+            await using var reviewed = new Mail(engine);
+            var session = new DraftSession(reviewed, Letter, "kim@work.example");
+            var item = await session.QueueWithMissingReview(Letter, null, false, _ => Task.FromResult(true), done, 20);
+            var sends = engine.Calls.Where(c => c.Op == op).ToArray();
+            That(item == Queued && sends.Length == 2 && sends.All(c => c.Request.GetProperty("undoSeconds").GetInt32() == 20),
+                "The reviewed send keeps the delay of the first try");
+        }
+    }
+
+    private static Task ReminderTimes()
+    {
+        foreach (int seconds in Appearance.UndoChoices)
+        {
+            void Check(long? sendAt, long due)
+            {
+                var draft = Letter with { SendAt = sendAt };
+                That(DraftSession.SendTimeIssue(draft, Start, seconds) == null, "A reminder is optional");
+                foreach (int offset in new[] { -1, 0, 1 })
+                {
+                    var timed = draft with { RemindAt = due + offset };
+                    var issue = DraftSession.SendTimeIssue(timed, Start, seconds);
+                    That(offset > 0 ? issue == null : issue?.Contains("reminder") == true,
+                        $"Reminder at due {offset:+0;-0;0} seconds, send time {sendAt}, Undo {seconds}");
+                }
+            }
+            Check(null, Start + seconds);
+            Check(Start + 1, Start + 10);
+            Check(Start + 3600, Start + 3600);
+        }
+        foreach (long at in new[] { Start - 1, Start })
+            That(DraftSession.SendTimeIssue(Letter with { SendAt = at }, Start, 5)?.Contains("future send time") == true,
+                "A stale schedule needs a new send time even without a reminder");
+        return Task.CompletedTask;
+    }
+
+    private static async Task ExpiredTime()
+    {
+        foreach (bool done in new[] { false, true })
+        {
+            var engine = new Recorder(new Script());
+            await using var mail = new Mail(engine);
+            var draft = Letter with { RemindAt = DateTimeOffset.UtcNow.ToUnixTimeSeconds() };
+            var session = new DraftSession(mail, draft, "kim@work.example");
+            bool reviewed = false;
+            await Fails("invalid", () => session.QueueWithMissingReview(draft, null, true, refused =>
+            {
+                reviewed = refused == draft;
+                return Task.FromResult(true);
+            }, done, 30));
+            That(reviewed && engine.Calls.Length == 0 && session.Current == draft && !session.SendUncertain,
+                "After review, an expired reminder cannot queue or change the draft");
+            session.Edit(d => d with { RemindAt = null });
+            That(session.Current.RemindAt == null, "The sender can correct the reminder");
+        }
     }
 
     private static async Task NotOffered()

@@ -203,6 +203,11 @@ public sealed record Appearance(bool ReadingPane = false, double ListShare = 0.3
     public bool ShowMailboxes { get; init; } = true;
     public bool ShowContext { get; init; } = true;
 
+    // How long a message sent now waits for Undo. Anything else in the file counts as the default.
+    public const int DefaultUndoSeconds = 10;
+    public static IReadOnlyList<int> UndoChoices { get; } = [5, DefaultUndoSeconds, 20, 30];
+    public int UndoSeconds { get; init => field = UndoChoices.Contains(value) ? value : DefaultUndoSeconds; } = DefaultUndoSeconds;
+
     public InboxLayout Layout(double width) => width switch
     {
         < 640 => InboxLayout.Stacked,

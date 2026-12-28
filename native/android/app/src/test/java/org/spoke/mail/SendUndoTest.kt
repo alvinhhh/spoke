@@ -235,6 +235,86 @@ class SendUndoTest {
         assertEquals(1, host.fake.operations("cancelSend").size)
     }
 
+    @Test fun eachSendKeepsTheWindowSelectedAtSubmissionEvenWhileWaitingForTheQueue() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        vm.change(vm.settings.copy(undoSend = UndoSend.Thirty))
+        val first = prepare(vm, "First")
+        vm.send()
+        vm.change(vm.settings.copy(undoSend = UndoSend.Five))
+        runCurrent()
+        val older = requireNotNull(vm.sendUndo)
+        assertEquals(NOW + 30, host.scheduled.last())
+        val second = prepare(vm, "Second")
+        vm.send(); runCurrent()
+        val newer = requireNotNull(vm.sendUndo)
+        assertNotSame(older, newer)
+        assertEquals(NOW + 5, host.scheduled.last())
+        assertEquals(listOf(JsonPrimitive(30), JsonPrimitive(5)), host.fake.operations("queue").map { it["undoSeconds"] })
+        vm.change(vm.settings.copy(undoSend = UndoSend.Twenty))
+        advanceTimeBy(5_000); runCurrent()
+        newer.perform()
+        assertSame(older, vm.sendUndo)
+        advanceTimeBy(24_000); runCurrent()
+        older.perform(); runCurrent()
+        assertEquals(first, vm.editor!!.draft)
+        assertEquals(second.id, vm.outbox.single().draftId)
+        assertEquals(JsonPrimitive(first.id), host.fake.operations("cancelSend").single()["draftId"])
+    }
+
+    @Test fun aReceiptNeverOutlivesItsCapturedWindowOrRemainingQueueTime() = runTest {
+        // Keep both clocks still so only the scheduled expiry can retire each offer.
+        val host = TestHost(backgroundScope, StandardTestDispatcher(testScheduler)) { 0L }
+        host.fake.install()
+        val owner = host.fake.accounts.first()
+        val offers = SendNotices(backgroundScope, host, { _, _ -> true }) { fail("Expired") }
+        val item = Outbox(owner.id, "one", "One", NOW + 30, "queued", "ticket")
+        offers.complete(offers.submit(), owner, item, "Sending", UndoSend.Five)
+        val short = requireNotNull(offers.current)
+        advanceTimeBy(5_000); runCurrent()
+        assertNull(offers.take(short))
+        offers.complete(offers.submit(), owner, item.copy(due = host.now() + 2, ticket = "new"), "Sending", UndoSend.Thirty)
+        val late = requireNotNull(offers.current)
+        advanceTimeBy(2_000); runCurrent()
+        assertNull(offers.take(late))
+        assertNull(offers.current)
+    }
+
+    @Test fun reminderMustFollowTheActualSendDelay() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        prepare(vm, "Reminder")
+        val editor = vm.editor!!
+        vm.change(vm.settings.copy(undoSend = UndoSend.Thirty))
+        editor.edit { copy(remindAt = NOW + 30) }
+        vm.send(); runCurrent()
+        assertEquals(listOf("Set the reminder after the send time."), editor.problems)
+        assertTrue(host.fake.operations("queue").isEmpty())
+        vm.change(vm.settings.copy(undoSend = UndoSend.Five))
+        editor.edit { copy(remindAt = NOW + 6) }
+        vm.send(); runCurrent()
+        assertEquals(NOW + 5, vm.outbox.single().due)
+    }
+
+    @Test fun nearTermSchedulesAndReschedulesKeepTheirTenSecondMinimum() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        vm.change(vm.settings.copy(undoSend = UndoSend.Thirty))
+        prepare(vm, "Soon", due = NOW + 6)
+        vm.send(); runCurrent()
+        assertFalse("undoSeconds" in host.fake.operations("queue").single())
+        val item = vm.outbox.single()
+        assertEquals(NOW + 10, item.due)
+        vm.change(vm.settings.copy(undoSend = UndoSend.Five))
+        vm.reschedule(item, NOW + 9); runCurrent()
+        assertTrue(host.fake.operations("rescheduleSend").isEmpty())
+        vm.change(vm.settings.copy(undoSend = UndoSend.Thirty))
+        vm.reschedule(item, NOW + 11); runCurrent()
+        assertFalse("undoSeconds" in host.fake.operations("rescheduleSend").single())
+        assertEquals(NOW + 11, vm.outbox.single().due)
+        assertNull(vm.sendUndo)
+    }
+
     @Test fun aHiddenOfferAndAScheduledOfferExpireIndependently() = runTest {
         val host = testHost()
         val vm = open(host)

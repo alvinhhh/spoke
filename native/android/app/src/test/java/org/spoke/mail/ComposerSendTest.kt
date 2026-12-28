@@ -62,10 +62,12 @@ class ComposerSendTest {
 
     @Test fun scheduledReplyKeepsItsVisibleTimeForEitherExplicitAction() = runTest {
         val (host, vm) = reply()
+        vm.change(vm.settings.copy(undoSend = UndoSend.Thirty))
         val due = NOW + 3600
         vm.editor!!.edit { copy(sendAt = due) }
         vm.send(); runCurrent()
         val normal = host.fake.operations("queue").single()
+        assertFalse("undoSeconds" in normal)
         assertEquals(due, Json.decodeFromJsonElement<Draft>(normal.getValue("draft")).sendAt)
         assertEquals(due, host.scheduled.last())
         assertEquals("Scheduled in Outbox", vm.notice?.text)
@@ -78,6 +80,22 @@ class ComposerSendTest {
         assertEquals(due, host.scheduled.last())
         assertEquals("Scheduled in Outbox · Done after sending · #2", vm.notice?.text)
         assertEquals("Undo", vm.notice?.action)
+        advanceTimeBy(10_000); runCurrent()
+        assertNull(vm.sendUndo)
+        assertEquals(due, vm.outbox.single().due)
+    }
+
+    @Test fun sendAndDoneCanStillBeUndoneAfterTenSecondsWithALongerPreference() = runTest {
+        val (host, vm) = reply()
+        val original = vm.editor!!.draft
+        vm.change(vm.settings.copy(undoSend = UndoSend.Twenty))
+        vm.send(andDone = true); runCurrent()
+        assertEquals(JsonPrimitive(20), host.fake.operations("queueAndDone").single()["undoSeconds"])
+        assertEquals(NOW + 20, host.scheduled.last())
+        advanceTimeBy(19_000); runCurrent()
+        vm.sendUndo!!.perform(); runCurrent()
+        assertEquals(original, vm.editor!!.draft)
+        assertTrue(vm.outbox.isEmpty())
     }
 
     @Test fun doneReviewCarriesMissingRetryIntentButNeverGrantsNormalSendConsent() = runTest {

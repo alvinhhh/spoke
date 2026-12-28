@@ -645,6 +645,20 @@ class ScreenTest {
         for (option in InboxPreview.entries) assertEquals(option, InboxPreview.restored(option.name, false))
     }
 
+    @Test fun undoSendPickerAnnouncesTheSelectedDurationAndUpdatesSettings() {
+        start()
+        touch("More"); tap("Settings")
+        fun option(seconds: Int) = rule.onNode(hasText("$seconds seconds") and
+            SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.RadioButton))
+        row("Undo send").performScrollTo().assert(hasText("10 seconds")).performClick()
+        option(10).assertIsSelected()
+        for (seconds in listOf(5, 20, 30)) option(seconds).assertIsNotSelected()
+        option(20).performClick()
+        row("Undo send").assert(hasText("20 seconds")).performClick()
+        option(20).assertIsSelected()
+        assertEquals(UndoSend.Twenty, host.settings.undoSend)
+    }
+
     @Test fun sharedSenderMailboxesAreNamedAtEachPreviewLength() {
         start()
         val preview = hasText("The new quote is USD 650", substring = true)
@@ -1184,18 +1198,41 @@ class ScreenTest {
         field("Subject").assertTextContains("planned")
     }
 
-    private fun openOutboxWith(due: Long) {
+    @Test fun outboxDistinguishesScheduledMessagesWithTheSameSubjectByRecipient() {
+        start {
+            fake.install()
+            for (id in listOf("maya", "lee")) {
+                val to = "$id@paper.example"
+                fake.drafts[id] = Draft(id, "work", to = to, subject = "Proofs", revision = 1)
+                fake.outbox[id] = Outbox("work", id, "Proofs", NOW + 7200, "queued", "send-$id", toPreview = to)
+            }
+        }
+        tap("Inbox"); tap("Outbox")
+        for (id in listOf("maya", "lee")) {
+            rule.onNodeWithText("To: $id@paper.example").assertIsDisplayed()
+            rule.onNodeWithContentDescription("Change time, Proofs, To: $id@paper.example").assertIsDisplayed()
+        }
+        touch("Cancel and edit, Proofs, To: lee@paper.example")
+        val request = fake.operations("cancelSend").single()
+        assertEquals("lee", request.getValue("draftId").jsonPrimitive.content)
+        assertEquals("send-lee", request.getValue("ticket").jsonPrimitive.content)
+        assertFalse("toPreview" in request)
+        assertEquals(setOf("maya"), fake.outbox.keys)
+    }
+
+    private fun openOutboxWith(due: Long, toPreview: String? = null) {
         start {
             fake.install()
             fake.drafts["planned"] = Draft("planned", "work", to = "maya@paper.example", subject = "Proofs", revision = 1)
-            fake.outbox["planned"] = Outbox("work", "planned", "Proofs", due, "queued", "send-1")
+            fake.outbox["planned"] = Outbox("work", "planned", "Proofs", due, "queued", "send-1", toPreview = toPreview)
         }
         activity.onActivity { ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!.show(Place.Outbox) }
         rule.waitForIdle()
     }
 
     @Test fun changingAQueuedTimeKeepsTheMessageInTheOutbox() {
-        openOutboxWith(NOW + 7200)
+        openOutboxWith(NOW + 7200, toPreview = "   ")
+        rule.onNodeWithText("To:", substring = true).assertDoesNotExist()
         touch("Change time, Proofs")
         rule.onNode(hasText("Change send time") and isHeading()).assertIsDisplayed()
         shown("Pick a date and time")
@@ -1242,7 +1279,8 @@ class ScreenTest {
         start {
             fake.install()
             fake.outbox["planned"] = Outbox("work", "planned", "Planned", NOW + 7200, "queued", "send-1", "quote", doneAfterSend = true)
-            fake.outbox["late"] = Outbox("work", "late", "Late", NOW - 3600, "queued", "send-2", "quote")
+            fake.outbox["late"] = Outbox("work", "late", "Late", NOW - 3600, "queued", "send-2", "quote",
+                toPreview = "review@paper.example")
             fake.outbox["other"] = Outbox("personal", "other", "Other", NOW + 7200, "queued", "send-3", "quote")
         }
         fun reads() = fake.operations("outbox").size + fake.operations("mailboxOverview").size
@@ -1253,7 +1291,9 @@ class ScreenTest {
             .assert(hasText("Waiting to send · Due ", substring = true))
             .assert(hasText("Sends ", substring = true) and hasText(" · Done after sending", substring = true))
         assertEquals(before, reads())
+        rule.onNodeWithText("review@paper.example", substring = true).assertDoesNotExist()
         tap("2 replies in Outbox")
+        rule.onNodeWithText("To: review@paper.example").assertIsDisplayed()
         rule.onNodeWithContentDescription("Cancel and edit, Planned").assertIsDisplayed()
         rule.onAllNodesWithText("Done after sending", substring = true).assertCountEquals(1)
         shown("Waiting to send · Due ")
@@ -1270,7 +1310,8 @@ class ScreenTest {
     }
 
     private fun checkScheduledTime() {
-        openOutboxWith(NOW + 20 * 86_400)
+        openOutboxWith(NOW + 20 * 86_400, toPreview = "maya@paper.example")
+        rule.onNodeWithText("To: maya@paper.example").assertIsDisplayed()
         val layouts = mutableListOf<TextLayoutResult>()
         rule.onNodeWithText("Sends ", substring = true).assertIsDisplayed()
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }

@@ -274,7 +274,9 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             }
             save(draft)
             tracking.capture(draft)
-            json(Outbox(draft.accountId, draft.id, draft.subject, maxOf(draft.sendAt ?: 0, now() + 10), "queued", "send-" + ++tickets).also { outbox[draft.id] = it })
+            val due = draft.sendAt?.let { maxOf(it, now() + 10) }
+                ?: (now() + (request["undoSeconds"]?.jsonPrimitive?.int ?: 10))
+            json(Outbox(draft.accountId, draft.id, draft.subject, due, "queued", "send-" + ++tickets).also { outbox[draft.id] = it })
         }
         "outbox" -> json(outbox.values.filter { request.maybe("accountId") in setOf(null, it.accountId) })
         "cancelSend" -> {

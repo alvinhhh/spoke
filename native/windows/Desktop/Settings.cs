@@ -54,6 +54,7 @@ internal sealed partial class Workspace
             Toggle("Keyboard shortcuts below the list", look.ShowShortcuts, on => Restyle(look with { ShowShortcuts = on })),
             Setting("Keyboard shortcuts", "Ctrl+K or ? in the message list",
                 Action("View commands", "View commands and keyboard shortcuts", Palette))));
+        page.Children.Add(Column(12, Theme.Text("Sending", Theme.Strong), Setting("Undo send", "", UndoDelay())));
         if (saved.Count > 0)
         {
             var section = Column(12, Theme.Text("Saved searches", Theme.Strong));
@@ -135,6 +136,25 @@ internal sealed partial class Workspace
         Arrange();
         Redraw();
         return SaveLook();
+    }
+
+    // The next message uses it. One already waiting keeps the delay it was sent with.
+    private ComboBox UndoDelay()
+    {
+        var choices = Appearance.UndoChoices;
+        var box = new ComboBox
+        {
+            ItemsSource = choices.Select(seconds => $"{seconds} seconds").ToArray(),
+            SelectedIndex = choices.TakeWhile(seconds => seconds != look.UndoSeconds).Count()
+        };
+        AutomationProperties.SetName(box, "Undo send");
+        box.SelectionChanged += async (_, _) =>
+        {
+            if (box.SelectedIndex < 0 || choices[box.SelectedIndex] == look.UndoSeconds) return;
+            look = look with { UndoSeconds = choices[box.SelectedIndex] };
+            await Run(SaveLook);
+        };
+        return box;
     }
 
     // For a label that is clear only next to its text on screen.

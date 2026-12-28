@@ -371,8 +371,10 @@ internal class Engine internal constructor(
     }
     suspend fun deliveryIssues(id: String) = request<DeliveryIssues>("deliveryIssues") { account(id) }
     suspend fun queue(draft: Draft, sender: String, expectedRevision: Long? = null,
-                      acknowledgeMissing: Boolean = false, andDone: Boolean = false) = request<Outbox>(if (andDone) "queueAndDone" else "queue", edits) {
+                      acknowledgeMissing: Boolean = false, andDone: Boolean = false,
+                      undoSend: UndoSend = UndoSend.Ten) = request<Outbox>(if (andDone) "queueAndDone" else "queue", edits) {
         expected(expectedRevision)
+        if (draft.sendAt == null && undoSend != UndoSend.Ten) put("undoSeconds", undoSend.seconds)
         if (acknowledgeMissing) put("acknowledgeMissing", true)
         put("sender", sender)
         put("draft", codec.encodeToJsonElement(draft))

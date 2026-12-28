@@ -12,6 +12,22 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(application = Spoke::class)
 class StoreUpgradeTest {
+    @Test fun undoSendRestoresOnlySupportedIntegerDurations() = runBlocking {
+        val app = RuntimeEnvironment.getApplication() as Spoke
+        val prefs = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
+        assertEquals(UndoSend.Ten, app.settings().undoSend)
+        prefs.edit().putInt("undoSeconds", 15).commit()
+        assertEquals(UndoSend.Ten, app.settings().undoSend)
+        prefs.edit().putString("undoSeconds", "30").commit()
+        assertEquals(UndoSend.Ten, app.settings().undoSend)
+        for (duration in UndoSend.entries) {
+            val settings = Settings(preview = InboxPreview.Two, left = Swipe.Star, undoSend = duration)
+            app.save(settings)
+            assertEquals(duration.seconds, prefs.getInt("undoSeconds", 0))
+            assertEquals(settings, app.settings())
+        }
+    }
+
     @Test fun legacySelectionCannotOpenAStoreOrSurviveASave() = runBlocking {
         val app = RuntimeEnvironment.getApplication() as Spoke
         val prefs = app.getSharedPreferences("settings", Context.MODE_PRIVATE)

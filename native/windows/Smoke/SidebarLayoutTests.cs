@@ -30,8 +30,19 @@ internal static class SidebarLayoutTests
         }
         catch (IOException) { }
         That(vault.LoadAppearance() == mailboxesOnly, "a failed save leaves the last sidebar choices intact");
+
+        That(legacy.UndoSeconds == 10 && new Appearance().UndoSeconds == 10, "existing and new profiles wait 10 seconds before sending");
+        foreach (int seconds in new[] { 5, 10, 20, 30 })
+        {
+            vault.SaveAppearance(mailboxesOnly with { UndoSeconds = seconds });
+            That(vault.LoadAppearance() == mailboxesOnly with { UndoSeconds = seconds }, "the undo delay is kept with the rest of the appearance");
+        }
+        foreach (int invalid in new[] { -1, 0, 7, 60, int.MaxValue })
+            That(JsonSerializer.Deserialize<Appearance>($$"""{"Compact":true,"UndoSeconds":{{invalid}}}""") is { UndoSeconds: 10, Compact: true },
+                "an invalid undo delay counts as 10 seconds and changes nothing else");
+        That((vault.LoadAppearance() with { ReadingPane = true }).UndoSeconds == 30, "changing the view keeps the undo delay");
         File.WriteAllBytes(Path.Combine(root, "appearance.dpapi"), []);
-        That(vault.LoadAppearance() is { ShowMailboxes: true, ShowContext: true }, "unreadable appearance restores defaults");
+        That(vault.LoadAppearance() is { ShowMailboxes: true, ShowContext: true, UndoSeconds: 10 }, "unreadable appearance restores defaults");
         return Task.CompletedTask;
     });
 }

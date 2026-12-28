@@ -2,10 +2,12 @@ namespace Spoke;
 
 // Takes back one queued message before it leaves. The ticket names this send alone: the same draft can be
 // withdrawn and queued again, so its ID never stands in for the ticket. Nothing here queues or sends.
-public sealed class SendUndo(Mail mail, Outgoing queued, Draft sent, Func<long> clock)
+public sealed class SendUndo(Mail mail, Outgoing queued, Draft sent, Func<long> clock, int undoSeconds = Appearance.DefaultUndoSeconds)
 {
     // A message scheduled for later can still be edited from Outbox when this is over.
-    public const int Seconds = 20;
+    public const int ScheduledSeconds = 20;
+    // A message sent now keeps the delay it was sent with, whatever Settings says later.
+    public int Seconds { get; } = sent.SendAt != null ? ScheduledSeconds : undoSeconds;
 
     private readonly long started = clock();
     private bool working, closed, unanswered;

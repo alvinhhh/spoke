@@ -497,19 +497,23 @@ class EngineTest {
         engine.close()
     }
 
-    @Test fun outboxReadsReplyDetailsAndAcceptsTheirAbsence() = runBlocking {
+    @Test fun outboxReadsOptionalRecipientAndReplyDetails() = runBlocking {
         val fake = FakeEngine().install()
         val engine = Engine(fake, 1)
         val item = """"accountId":"work","draftId":"d","subject":"Subject","due":$NOW,"state":"queued","ticket":"t""""
-        fake.answers["outbox"] = Json.parseToJsonElement("""[{$item},{$item,"threadId":"quote","doneAfterSend":true}]""")
+        fake.answers["outbox"] = Json.parseToJsonElement(
+            """[{$item},{$item,"threadId":"quote","doneAfterSend":true,"toPreview":"maya@paper.example"}]""")
         val plain = Outbox("work", "d", "Subject", NOW, "queued", "t")
-        assertEquals(listOf(plain, plain.copy(threadId = "quote", doneAfterSend = true)), engine.outbox())
+        val rows = engine.outbox()
+        assertEquals(listOf(plain, plain.copy(threadId = "quote", doneAfterSend = true, toPreview = "maya@paper.example")), rows)
+        assertFalse(rows.last().toString().contains("maya@paper.example"))
         engine.close()
     }
 
     @Test fun reschedulingSendsOneTicketedRequestAndChecksWhatComesBack() = runBlocking {
-        val item = Outbox("work", "d", "Subject", NOW + 60, "queued", "old", threadId = "quote", doneAfterSend = true)
-        val moved = item.copy(due = NOW + 3600, ticket = "new")
+        val item = Outbox("work", "d", "Subject", NOW + 60, "queued", "old", threadId = "quote", doneAfterSend = true,
+            toPreview = "maya@paper.example")
+        val moved = item.copy(due = NOW + 3600, ticket = "new", toPreview = null)
         var answer = moved
         val requests = mutableListOf<JsonObject>()
         val engine = Engine(Fake { requests += it; ok(Json.encodeToJsonElement(answer).toString()) }, 1)

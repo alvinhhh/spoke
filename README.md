@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@bd10ed650c171e57d7a33d1655d2bdd57b6c2b21/assets/icon.svg" width="80" height="80" alt="Spoke icon">
+  <img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/assets/icon.svg" width="80" height="80" alt="Spoke icon">
 </p>
 
 <h1 align="center">Spoke</h1>
@@ -16,8 +16,8 @@
 
 <p align="center">
   <a href="./docs/gallery.md#inbox"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@bd10ed650c171e57d7a33d1655d2bdd57b6c2b21/.github/readme/mac-split-dark.png">
-    <img width="100%" src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@bd10ed650c171e57d7a33d1655d2bdd57b6c2b21/.github/readme/mac-split.png" alt="The Mac inbox with mailboxes on the left, a revised quote open in the middle and Maya’s Work conversations on the right">
+    <source media="(prefers-color-scheme: dark)" srcset="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/mac-split-dark.png">
+    <img width="100%" src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/mac-split.png" alt="The Mac inbox with mailboxes on the left, a revised quote open in the middle and Maya’s Work conversations on the right">
   </picture></a>
 </p>
 
@@ -28,18 +28,18 @@ Spoke connects directly to your mail server. Search works offline. The mail cach
 ## Screenshots
 
 <p align="center">
-  <a href="./.github/readme/mac-reply-compact-dark.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@bd10ed650c171e57d7a33d1655d2bdd57b6c2b21/.github/readme/mac-reply-compact-dark.png" width="49%" alt="Replying from Work with the latest price above the editor on Mac"></a>
-  <a href="./.github/readme/windows-matched-price.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@bd10ed650c171e57d7a33d1655d2bdd57b6c2b21/.github/readme/windows-matched-price.png" width="49%" alt="A Windows search for 800 finds the estimate and shows the revised price"></a>
+  <a href="./.github/readme/mac-reply-compact-dark.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/mac-reply-compact-dark.png" width="49%" alt="Replying from Work with the latest price above the editor on Mac"></a>
+  <a href="./.github/readme/windows-matched-price.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/windows-matched-price.png" width="49%" alt="A Windows search for 800 finds the estimate and shows the revised price"></a>
 </p>
 
 <p align="center">
-  <a href="./.github/readme/android-inbox.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@bd10ed650c171e57d7a33d1655d2bdd57b6c2b21/.github/readme/android-inbox.png" width="23%" alt="Two accounts in one Android inbox"></a>
-  <a href="./.github/readme/iphone-earlier-match.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@bd10ed650c171e57d7a33d1655d2bdd57b6c2b21/.github/readme/iphone-earlier-match.png" width="23%" alt="An earlier search match and its correction on iPhone"></a>
-  <a href="./.github/readme/android-thread.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@bd10ed650c171e57d7a33d1655d2bdd57b6c2b21/.github/readme/android-thread.png" width="23%" alt="The corrected price and the updated attachment on Android"></a>
-  <a href="./.github/readme/android-composer.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@bd10ed650c171e57d7a33d1655d2bdd57b6c2b21/.github/readme/android-composer.png" width="23%" alt="An Android reply with the original message below the draft"></a>
+  <a href="./.github/readme/android-inbox.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/android-inbox.png" width="23%" alt="Two accounts in one Android inbox"></a>
+  <a href="./.github/readme/iphone-earlier-match.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/iphone-earlier-match.png" width="23%" alt="An earlier search match and its correction on iPhone"></a>
+  <a href="./.github/readme/android-thread.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/android-thread.png" width="23%" alt="The corrected price and the updated attachment on Android"></a>
+  <a href="./.github/readme/android-composer.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/android-composer.png" width="23%" alt="An Android reply with the original message below the draft"></a>
 </p>
 
-<p align="center"><a href="./docs/gallery.md#commands-and-search">Search</a> · <a href="./docs/gallery.md#saved-drafts">Drafts</a> · <a href="./docs/gallery.md#follow-ups">Follow-ups</a> · <a href="./docs/README.md#writing-tools">Writing tools</a></p>
+<p align="center"><a href="./docs/gallery.md#layouts">Layouts</a> · <a href="./docs/gallery.md#commands-and-search">Search</a> · <a href="./docs/gallery.md#saved-drafts">Drafts</a> · <a href="./docs/gallery.md#follow-ups">Follow-ups</a> · <a href="./docs/gallery.md#writing-tools">Writing tools</a> · <a href="./docs/gallery.md#account-setup">Account setup</a></p>
 
 ## Run Spoke
 

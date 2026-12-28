@@ -1,6 +1,6 @@
 # Inbox research, 24 December 2026
 
-We read individual reviews, issue discussions and a hands-on test. This is a small, purposive sample across versions and regions. Stores can repeat the same review in expanded and collapsed form. We counted those as one observation. Dissatisfied users, enthusiasts and launch communities self-select. These reports give us test cases, not estimates of how often a problem occurs.
+These reports informed Spoke’s design and regression tests. They come from different releases and regions, so the table groups repeated observations without ranking them by frequency.
 
 | Source | What people reported | Decision for Spoke |
 |---|---|---|
@@ -17,7 +17,7 @@ Store descriptions, promotional copy and automatically generated review summarie
 
 [Slashy’s inbox views](https://help.slashy.com/features/email/inbox-views) keep mailbox navigation on the left and give each sidebar its own shortcut. [Superhuman’s Contact Pane](https://help.superhuman.com/hc/en-us/articles/46005778939789-Contact-Pane) puts recent exchanges beside the message. [Split Inbox](https://help.superhuman.com/hc/en-us/articles/46005619081101-Default-Split-Inbox) groups mail so the list stays easy to scan.
 
-In Spoke, the left side switches accounts and folders. Inbox groups sit above the list. The right side reads the selected contact’s history from the receiving mailbox. Press J between the two messages from Maya Patel in the sample. Both the older conversations and the address for a new message change with the selection. The reader can replace the list or share the middle column. Either sidebar can be hidden while reading.
+The [inbox](gallery.md#inbox) puts mailboxes on the left and contact history on the right. Moving from a work conversation to a personal one changes both the history and the address used for a new message, even when the contact is the same. The reader can replace the list or sit beside it. Either sidebar can collapse.
 
 ## Reply and Done
 

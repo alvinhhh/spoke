@@ -1,5 +1,6 @@
-"""Source checks for the Windows setup page and Settings."""
+"""Source checks for the Windows sign-in page, Settings and the sample test program."""
 
+import hashlib
 import re
 import unittest
 from pathlib import Path
@@ -23,25 +24,151 @@ class WindowsSetupTests(unittest.TestCase):
             cls.settings, "private async Task<Expander> MailboxSettings(", "private StackPanel Connections()"
         )
         cls.connections = cls.settings.split("private StackPanel Connections()", 1)[1]
+        cls.app = (DESKTOP / "App.cs").read_text(encoding="utf-8")
+        cls.workspace = (DESKTOP / "Workspace.cs").read_text(encoding="utf-8")
+        cls.desktop_test = (DESKTOP.parent / "test-desktop.ps1").read_text(encoding="utf-8")
+        cls.run_script = (DESKTOP.parent / "run.ps1").read_text(encoding="utf-8")
+        cls.build_script = (DESKTOP.parent / "build.ps1").read_text(encoding="utf-8")
+        cls.project = (DESKTOP / "Spoke.Desktop.csproj").read_text(encoding="utf-8")
+        cls.theme = (DESKTOP / "Theme.cs").read_text(encoding="utf-8")
 
-    def test_configured_providers_are_primary_peers(self):
+    def test_configured_providers_are_outlined_peers(self):
         self.assertIn(
-            'if (google) connect.Children.Add(Option("Connect Google", () => SignIn(Provider.Gmail), primary: true));',
+            'if (google) connect.Children.Add(Option("Sign in with Google", "G", Art("GoogleSignIn.png", 20), '
+            "() => SignIn(Provider.Gmail)));",
             self.welcome,
         )
         self.assertIn(
-            'if (microsoft) connect.Children.Add(Option("Connect Microsoft", () => SignIn(Provider.Graph), primary: true));',
+            'if (microsoft) connect.Children.Add(Option("Sign in with Microsoft", "M", Art("Microsoft.svg", 20), '
+            "() => SignIn(Provider.Graph)));",
             self.welcome,
         )
-        self.assertIn('Option("Connect by email address", ConnectOther, primary: !google && !microsoft', self.welcome)
-        self.assertIn('Option("Try sample inbox", () => Open(true), quiet: true)', self.welcome)
+        self.assertIn(
+            'Option(google || microsoft ? "Other email account" : "IMAP or POP3", "I", envelope, ConnectOther, form: true)', self.welcome
+        )
+        self.assertEqual(self.welcome.count("Option("), 4)
+        option = between(self.welcome, "Button Option(", "bool google")
+        self.assertIn("button.Resources = Theme.Outline();", option)
+        self.assertIn("button.MinHeight = 46;", option)
+        self.assertIn("button.AccessKey = key;", option)
+        # Every theme has its own outline. High Contrast keeps the system button.
+        outline = between(self.theme, "private const string OutlineXaml", '""";')
+        for theme in ('x:Key="Light"', 'x:Key="Dark"', '<ResourceDictionary x:Key="HighContrast" />'):
+            self.assertIn(theme, outline)
+        for state in ("ButtonBorderBrush", "ButtonBorderBrushPointerOver", "ButtonBackgroundPointerOver"):
+            self.assertEqual(outline.count(f'x:Key="{state}"'), 2, state)
+
+    def test_the_page_is_the_mark_the_name_and_the_options(self):
+        page = self.welcome.split('StartPage("Sign in"', 1)[1]
+        self.assertIn('Column(30, Column(10, Art("icon.svg", 64), name), connect,', page)
+        self.assertIn("connect, waiting), SignInWidth);", page)
+        self.assertIn("SignInWidth = 316", self.setup)
+        self.assertNotIn("HelpLinks(", self.welcome)
+        # Nothing about builds, registration or what is missing.
+        for word in ("unavailable", "build", "registered for", "client", "Connect a mailbox"):
+            self.assertNotIn(word, re.sub(r"//.*", "", self.welcome), word)
+
+    def test_provider_marks_are_the_published_files(self):
+        marks = {
+            "GoogleSignIn.png": "d1ce9c2af0b10a7333abc99bc706f9a6a199e5b65bf3e3009624f076b8638e6a",
+            "Microsoft.svg": "929f48f88c8ca7f3f5d294be47ec4caf51acc28ac25340c19a903125d7ecd84a",
+        }
+        for name, digest in marks.items():
+            mark = DESKTOP.parent / "Resources" / name
+            self.assertEqual(hashlib.sha256(mark.read_bytes()).hexdigest(), digest, name)
+            # The name in the program is the one the page asks for.
+            self.assertIn(f'<EmbeddedResource Include="../Resources/{name}" LogicalName="Spoke.{name}" />', self.project)
+            self.assertIn(f'Art("{name}", 20)', self.welcome)
+        self.assertTrue((DESKTOP / "../../../assets/icon.svg").is_file())
+        self.assertIn('<EmbeddedResource Include="../../../assets/icon.svg" LogicalName="Spoke.icon.svg" />', self.project)
+        self.assertIn('GetManifestResourceStream("Spoke." + file)', self.setup)
+
+    def test_setup_and_recovery_offer_real_mailboxes_only(self):
+        self.assertNotIn("sample", self.setup.lower())
+        self.assertNotRegex(self.setup, r"\bOpen\(")
+        self.assertNotIn("sample inbox", self.connections.split("return section;", 1)[1].lower())
+        for source in (self.setup, self.settings, self.workspace):
+            self.assertNotIn("Try sample inbox", source)
+            self.assertNotIn("Leave the sample inbox", source)
+            self.assertNotRegex(source, r"\bOpen\((true|false)\)")
+
+    def test_only_a_test_program_opens_sample_mail(self):
+        # The app people install is built without the symbol and has no fictional mail.
+        self.assertIn(
+            "#if SPOKE_BENCHMARK || SPOKE_SAMPLE\n        const bool sample = true;\n#else\n"
+            "        const bool sample = false;\n#endif\n",
+            self.app,
+        )
+        self.assertIn("notifications, sample);", self.app)
+        # The window keeps what the program was built with.
+        self.assertIn("private readonly bool sample;", self.workspace)
+        self.assertEqual(len(re.findall(r"Session\.Open\(", self.workspace)), 1)
+        self.assertIn("await Session.Open(vault, sample);", self.workspace)
+        for source in DESKTOP.parent.glob("Binding/*.cs"):
+            self.assertNotIn("sample-mode", source.read_text(encoding="utf-8"), source.name)
+        self.assertEqual(self.project.count("SPOKE_SAMPLE"), 1)
+        sample = between(self.project, "<PropertyGroup Condition=\"'$(SpokeSample)' == 'true'\">", "</PropertyGroup>")
+        self.assertIn("<DefineConstants>$(DefineConstants);SPOKE_SAMPLE</DefineConstants>", sample)
+        # Another name, so the package checks and the installer refuse it.
+        self.assertIn("<AssemblyName>SpokeSample</AssemblyName>", sample)
+        self.assertIn("|Sample)", (DESKTOP.parent / "installer/package.ps1").read_text(encoding="utf-8"))
+        # Only the explicit switch of the build script asks for it, and nothing is packaged then.
+        self.assertEqual(self.build_script.count("SpokeSample=true"), 1)
+        self.assertIn("if ($SampleApp) { $properties += '-p:SpokeSample=true' }", self.build_script)
+        self.assertIn("if (-not $folderOnly) {\n        [IO.Compression.ZipFile]::CreateFromDirectory", self.build_script)
+        for script in DESKTOP.parent.glob("*.ps1"):
+            if script.name != "build.ps1":
+                self.assertNotIn("SpokeSample=", script.read_text(encoding="utf-8"), script.name)
+
+    def test_the_old_switch_opens_nothing(self):
+        main = between(self.app, "private static void Main()", "using var mutex")
+        self.assertIn(
+            "#if !SPOKE_BENCHMARK && !SPOKE_SAMPLE\n"
+            "        // Earlier versions opened fictional mail with this switch. "
+            "This program has none, and connected mail must not open in its place.\n"
+            '        if (Environment.GetCommandLineArgs().Contains("--sample"))\n'
+            "        {\n            Environment.ExitCode = 2;\n            return;\n        }\n#endif\n",
+            main,
+        )
+        self.assertEqual(self.app.count("--sample"), 1)
+        self.assertNotIn("sample", self.run_script.lower())
+        # The desktop test starts the package with it and expects that exit code and no storage.
+        refusal = between(self.desktop_test, "Start-Spoke -Arguments '--sample'", "Start-Spoke\n")
+        self.assertIn("$script:app.ExitCode -ne 2", refusal)
+        self.assertIn("Test-Path -LiteralPath $storage", refusal)
+
+    def test_sending_reads_the_same_everywhere(self):
+        composer = (DESKTOP / "Composer.cs").read_text(encoding="utf-8")
+        for source in (composer, self.desktop_test):
+            self.assertNotIn("simulat", source.lower())
+        self.assertNotIn("delivered to recipients", composer)
+        self.assertIn("$script:ui.Disabled('Send')", self.desktop_test)
 
     def test_names_used_by_the_desktop_test_remain(self):
-        script = (DESKTOP.parent / "test-desktop.ps1").read_text(encoding="utf-8")
-        for name in ("Connect a mailbox", "Connect by email address", "Try sample inbox"):
-            self.assertIn(f"'{name}'", script)
-            self.assertIn(f'"{name}"', self.welcome)
+        self.assertIn("$script:ui.Shows($text, 'Spoke') -and $script:ui.Shows($button, 'IMAP or POP3')", self.desktop_test)
+        self.assertIn("$script:ui.Press('IMAP or POP3')", self.desktop_test)
+        self.assertIn('Theme.Text("Spoke", Theme.Heading)', self.welcome)
+        self.assertIn('var other = Option(', self.welcome)
         self.assertIn("AutomationProperties.SetName(button, label);", self.welcome)
+
+    def test_the_desktop_test_starts_the_sample_program_itself(self):
+        script = self.desktop_test
+        self.assertIn(
+            "$program = if ($Sample) { Join-Path $SampleApp 'SpokeSample.exe' } else { Join-Path $work 'SpokeMail.exe' }", script
+        )
+        self.assertIn("[string] $SampleApp = (Join-Path $PSScriptRoot 'Desktop/bin/package/sample')", script)
+        self.assertIn("$app = Join-Path $output ($SampleApp ? 'sample' : 'local')", self.build_script)
+        self.assertNotIn("Press('Try sample inbox')", script)
+        self.assertNotIn("Shows($button, 'Try sample inbox')", script)
+        self.assertGreaterEqual(script.count("Absent($button, 'Try sample inbox')"), 2)
+        run = script.split("# ---- Run", 1)[1]
+        first, later = run.split("Test-ServerReview", 1)
+        self.assertIn("    Start-Spoke\n", first)
+        self.assertNotIn("-Sample", first)
+        self.assertLess(later.index("Stop-Spoke"), later.index("Start-Spoke -Sample"))
+        # Every other start continues in the fictional store.
+        self.assertEqual(script.count("Start-Spoke\n"), 1)
+        self.assertEqual(script.count("Start-Spoke -Sample\n"), 4)
 
     def test_work_can_be_seen_and_ends_after_an_error(self):
         option = between(self.welcome, "Button Option(", "bool google")
@@ -52,9 +179,16 @@ class WindowsSetupTests(unittest.TestCase):
         self.assertIn("if (button.IsLoaded && !HasFocus(stage)) Enter(button);", option)
         self.assertNotIn("IsEnabled", option)
 
-    def test_access_is_explained_once_on_each_page(self):
+    def test_access_is_explained_when_signing_in(self):
         self.assertEqual(self.setup.count(ACCESS), 1)
-        self.assertEqual(self.welcome.count("MailAccess"), 1)
+        # In view only while a provider's browser is open, and on those two buttons for a screen reader.
+        self.assertEqual(self.welcome.count("MailAccess"), 2)
+        self.assertIn("var access = Theme.Text(MailAccess, Theme.Secondary);", self.welcome)
+        self.assertIn("var waiting = Column(12, progress, access);", self.welcome)
+        self.assertIn("(waiting.Visibility, waiting.VerticalAlignment) = (Visibility.Collapsed, VerticalAlignment.Top);", self.welcome)
+        self.assertIn("waiting.Visibility = Shown(working > 0);", self.welcome)
+        providers = between(self.welcome, "if (google)", 'var other = Option(')
+        self.assertIn("foreach (var provider in connect.Children) AutomationProperties.SetHelpText(provider, MailAccess);", providers)
         self.assertNotIn(ACCESS, self.settings)
         self.assertEqual(self.settings.count("MailAccess"), 1)
         self.assertIn("MailAccess", self.connections)
@@ -80,7 +214,7 @@ class WindowsSetupTests(unittest.TestCase):
             "ChatGptSetting(account)",
         ):
             self.assertEqual(self.mailbox.count(route), 1, route)
-        for route in ("ShowPairing", "Open(false)", "SignIn(Provider.Gmail)", "SignIn(Provider.Graph)", "ConnectOther", "Open(true)"):
+        for route in ("ShowPairing", "SignIn(Provider.Gmail)", "SignIn(Provider.Graph)", "ConnectOther"):
             self.assertIn(route, self.connections)
 
     def test_automation_names_remain(self):
@@ -95,7 +229,6 @@ class WindowsSetupTests(unittest.TestCase):
             '"Choose a sender in " + account.Email',
             '"View inbox achievements for " + account.Email',
             '"Manage paired phones"',
-            '"Leave the sample inbox"',
             '"Remove search " + label',
             '"Third-party notices"',
             '"Reading pane beside the list"',

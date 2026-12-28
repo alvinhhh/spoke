@@ -8,7 +8,6 @@ namespace Spoke;
 public sealed class Vault(string root, Func<byte[], byte[], byte[]> protect, Func<byte[], byte[], byte[]> unprotect)
 {
     private readonly Lock credentials = new();
-    private string Marker => Path.Combine(root, "sample-mode");
     private static string AccountHash(string id) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(id)));
     private string Credential(string id) => Path.Combine(root, AccountHash(id) + ".dpapi");
     private static byte[] Purpose(string path) => Encoding.UTF8.GetBytes(Path.GetFileName(path));
@@ -35,13 +34,6 @@ public sealed class Vault(string root, Func<byte[], byte[], byte[]> protect, Fun
 
     private byte[] Read(string path) => unprotect(File.ReadAllBytes(path), Purpose(path));
 
-    public bool UsingSample => File.Exists(Marker);
-    public void UseSample(bool enabled)
-    {
-        if (enabled) File.WriteAllBytes(Marker, []);
-        else File.Delete(Marker);
-    }
-
     public async Task<Mail> Open(bool sample)
     {
         Directory.CreateDirectory(root);
@@ -56,7 +48,7 @@ public sealed class Vault(string root, Func<byte[], byte[], byte[]> protect, Fun
         }
         Directory.CreateDirectory(directory);
         var key = Read(keyFile);
-        try { return await Mail.Open(directory, key); }
+        try { return await Mail.Open(directory, key, sample); }
         finally { CryptographicOperations.ZeroMemory(key); }
     }
 
@@ -251,7 +243,6 @@ public sealed record Session(Mail Mail, Account[] Accounts, bool Sample)
                 try { await Task.Run(() => vault.ForgetOrphans(accounts)); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
             }
-            await Task.Run(() => vault.UseSample(sample));
             return new(mail, accounts, sample);
         }
         catch

@@ -10,13 +10,18 @@ param(
     [switch] $Distribution,
     [switch] $CompileOnly,
     # Publish a checked app folder for run.ps1 without running smoke tests or making a ZIP.
-    [switch] $LocalApp
+    [switch] $LocalApp,
+    # Publish SpokeSample.exe for test-desktop.ps1. It opens fictional mail and nothing else, and no package may hold it.
+    [switch] $SampleApp
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-if ($LocalApp -and ($CompileOnly -or $Distribution)) {
-    throw 'LocalApp cannot be combined with CompileOnly or Distribution.'
+# Both leave a folder to start from. Neither runs the smoke tests or makes a ZIP.
+$folderOnly = $LocalApp -or $SampleApp
+if ($folderOnly -and ($CompileOnly -or $Distribution -or ($LocalApp -and $SampleApp))) {
+    throw 'LocalApp and SampleApp cannot be combined with each other, CompileOnly or Distribution.'
 }
+if ($SampleApp -and ($GoogleClientId -or $MicrosoftClientId)) { throw 'The sample test program signs in nowhere. Leave out the client IDs.' }
 $desktop = Join-Path $PSScriptRoot 'Desktop/Spoke.Desktop.csproj'
 $smoke = Join-Path $PSScriptRoot 'Smoke/Spoke.Smoke.csproj'
 
@@ -31,7 +36,7 @@ $output = Join-Path $PSScriptRoot 'Desktop/bin/package'
 $name = Get-SpokeArchiveName $Distribution.IsPresent
 $archive = Join-Path $output "$name.zip"
 # Never leave an older ZIP at the requested output path when this build fails.
-if (-not $CompileOnly -and -not $LocalApp -and (Test-Path -LiteralPath $archive -PathType Leaf)) {
+if (-not $CompileOnly -and -not $folderOnly -and (Test-Path -LiteralPath $archive -PathType Leaf)) {
     Remove-Item -LiteralPath $archive -Force
 }
 if ($Distribution) {
@@ -62,8 +67,9 @@ if ($GoogleClientId) {
     $properties += "-p:GoogleClientId=$GoogleClientId"
 }
 if ($MicrosoftClientId) { $properties += "-p:MicrosoftClientId=$([guid]::Parse($MicrosoftClientId))" }
+if ($SampleApp) { $properties += '-p:SpokeSample=true' }
 
-if (-not $LocalApp) {
+if (-not $folderOnly) {
     Invoke-DotNet run --project $smoke -c Release '--' $HostLibrary
 }
 
@@ -78,16 +84,19 @@ try {
     $artifacts = Join-Path $workspace 'artifacts'
     Invoke-DotNet publish $desktop -c Release -r win-x64 --self-contained true --artifacts-path $artifacts -o $folder @properties
     Copy-Item -LiteralPath $connector -Destination (Join-Path $folder 'spoke-handoff.exe')
-    if (-not $LocalApp) {
+    if (-not $folderOnly) {
         [IO.Compression.ZipFile]::CreateFromDirectory($folder, $staged)
         Expand-SpokeArchive $staged $copy
         $folder = $copy
     }
-    & (Join-Path $PSScriptRoot 'check-package.ps1') -Folder $folder -Library $Library -Distribution:$Distribution `
-        -GoogleClientId $GoogleClientId -MicrosoftClientId $MicrosoftClientId
-    if ($LocalApp) {
+    # The package checks are for the program people install. They refuse the test program by its name.
+    if (-not $SampleApp) {
+        & (Join-Path $PSScriptRoot 'check-package.ps1') -Folder $folder -Library $Library -Distribution:$Distribution `
+            -GoogleClientId $GoogleClientId -MicrosoftClientId $MicrosoftClientId
+    }
+    if ($folderOnly) {
         # Replace the whole folder so stale dependencies cannot survive a rebuild.
-        $app = Join-Path $output 'local'
+        $app = Join-Path $output ($SampleApp ? 'sample' : 'local')
         $previous = Join-Path $workspace 'previous'
         if (Test-Path -LiteralPath $app -PathType Container) {
             [IO.Directory]::Move($app, $previous)
@@ -97,7 +106,7 @@ try {
             if ([IO.Directory]::Exists($previous)) { [IO.Directory]::Move($previous, $app) }
             throw
         }
-        Write-Output (Join-Path $app 'SpokeMail.exe')
+        Write-Output (Join-Path $app ($SampleApp ? 'SpokeSample.exe' : 'SpokeMail.exe'))
         return
     }
     if ($Distribution) {

@@ -346,15 +346,13 @@ internal sealed partial class Workspace
         {
             section.Children.Add(Setting("Paired phones", "Review sample replies using the Windows language model.",
                 Action("Manage", "Manage paired phones", ShowPairing)));
-            section.Children.Add(Setting("Leave the sample inbox", "Sample drafts are kept for next time.", Action("Leave", "Leave the sample inbox", () => Open(false))));
             return section;
         }
         section.Children.Add(Theme.Text(MailAccess, Theme.Secondary));
         var actions = new List<UIElement>();
-        if (Accounts.Configured(Provider.Gmail)) actions.Add(Action("Connect Google", () => FindAddress(() => SignIn(Provider.Gmail))));
-        if (Accounts.Configured(Provider.Graph)) actions.Add(Action("Connect Microsoft", () => FindAddress(() => SignIn(Provider.Graph))));
-        actions.Add(Action("Connect by email address", () => FindAddress(ConnectOther)));
-        actions.Add(Action("Try sample inbox", () => Open(true), quiet: true));
+        if (Accounts.Configured(Provider.Gmail)) actions.Add(Action("Sign in with Google", () => FindAddress(() => SignIn(Provider.Gmail))));
+        if (Accounts.Configured(Provider.Graph)) actions.Add(Action("Sign in with Microsoft", () => FindAddress(() => SignIn(Provider.Graph))));
+        actions.Add(Action("IMAP or POP3", () => FindAddress(ConnectOther)));
         section.Children.Add(Line([.. actions]));
         return section;
     }

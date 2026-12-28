@@ -66,7 +66,6 @@ internal sealed record BenchmarkRun(string Root, string Scenario, bool Smoke, bo
             if (seed.DebugAssertions || seed.Messages != 2 * perAccount)
                 throw new BenchmarkStop("Build the engine in release mode, from the same source.");
         }
-        vault.UseSample(true);
         // Written last. A mailbox without it is incomplete and never measured.
         File.WriteAllText(Path.Combine(root, Marker), JsonSerializer.Serialize(new { messages = 2 * perAccount, fixture = Fixture }, Json));
     }

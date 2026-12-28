@@ -287,6 +287,33 @@ internal static class Theme
         </ResourceDictionary>
         """;
 
+    // A standard button drawn as an outline on the canvas. The edge is the muted text color, stronger under the pointer.
+    // The button keeps its own text colors and focus mark. High Contrast keeps the whole system button.
+    private const string OutlineXaml = """
+        <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                            xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+          <ResourceDictionary.ThemeDictionaries>
+            <ResourceDictionary x:Key="Light">
+              <SolidColorBrush x:Key="ButtonBackground" Color="Transparent" />
+              <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#F2F5F7" />
+              <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#E7ECF0" />
+              <SolidColorBrush x:Key="ButtonBorderBrush" Color="#54626D79" />
+              <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="#99626D79" />
+              <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="#99626D79" />
+            </ResourceDictionary>
+            <ResourceDictionary x:Key="Dark">
+              <SolidColorBrush x:Key="ButtonBackground" Color="Transparent" />
+              <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#212830" />
+              <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#2A333D" />
+              <SolidColorBrush x:Key="ButtonBorderBrush" Color="#54AAB6C3" />
+              <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="#99AAB6C3" />
+              <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="#99AAB6C3" />
+            </ResourceDictionary>
+            <ResourceDictionary x:Key="HighContrast" />
+          </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>
+        """;
+
     public const string Body = "BodyTextBlockStyle", Strong = "BodyStrongTextBlockStyle", Heading = "SubtitleTextBlockStyle",
         Secondary = "SecondaryTextStyle", Subtle = "SubtleButtonStyle";
 
@@ -298,6 +325,9 @@ internal static class Theme
 
     // Refers to the styles above, so it loads after Apply.
     public static ResourceDictionary Rows() => (ResourceDictionary)XamlReader.Load(RowsXaml);
+
+    // Each button needs a dictionary of its own.
+    public static ResourceDictionary Outline() => (ResourceDictionary)XamlReader.Load(OutlineXaml);
 
     public static T Get<T>(string key) => (T)Application.Current.Resources[key];
 

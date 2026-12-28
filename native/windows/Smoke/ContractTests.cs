@@ -1200,14 +1200,14 @@ internal static class ContractTests
         var script = new Script().On("sample", _ => new[] { Sample })
             .On("accounts", _ => throw new MailException("storage"));
         await using (var sample = (await Session.Open(vault, true, new Mail(script))).Mail)
-            That(vault.UsingSample && vault.Load(Work.Id) is [1], "Sample mode leaves connected credentials alone");
+            That(vault.Load(Work.Id) is [1], "Sample mode leaves connected credentials alone");
         await Fails("storage", () => Session.Open(vault, false, new Mail(script)));
         foreach (var bad in new[] { new[] { Sample }, new[] { Home with { Id = "" } }, new[] { Home, Home } })
         {
             script.On("accounts", _ => bad);
             await Fails("wrongAccount", () => Session.Open(vault, false, new Mail(script)));
         }
-        That(vault.UsingSample && vault.Load(Work.Id) is [1] && vault.TracksInbox(Work), "No cleanup without a trusted list");
+        That(vault.Load(Work.Id) is [1] && vault.TracksInbox(Work), "No cleanup without a trusted list");
 
         script.On("accounts", _ => new[] { Home });
         await using (var connected = (await Session.Open(vault, false, new Mail(script))).Mail)

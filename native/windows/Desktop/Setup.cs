@@ -4,7 +4,6 @@ using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media.Imaging;
-using Microsoft.UI.Xaml.Shapes;
 
 namespace Spoke.Desktop;
 
@@ -12,14 +11,14 @@ namespace Spoke.Desktop;
 internal sealed partial class Workspace
 {
     private const string MailAccess = "Spoke reads, organizes and sends mail, and keeps a copy on this device.";
-    private const double SetupWidth = 400;
+    private const double SetupWidth = 400, SignInWidth = 316;
     // Lines up the label of a button without a visible edge with the text above it.
     private static readonly Thickness QuietEdge = new(-12, 0, 0, 0);
 
-    private void StartPage(string name, StackPanel page)
+    private void StartPage(string name, StackPanel page, double width = SetupWidth)
     {
         timer.Stop();
-        page.MaxWidth = SetupWidth * display.TextScaleFactor;
+        page.MaxWidth = width * display.TextScaleFactor;
         page.Margin = new(24);
         page.VerticalAlignment = VerticalAlignment.Center;
         AutomationProperties.SetLandmarkType(page, AutomationLandmarkType.Main);
@@ -41,41 +40,59 @@ internal sealed partial class Workspace
         var again = Action("Try again", Start);
         again.Style = Theme.Get<Style>("AccentButtonStyle");
         StartPage(title, Column(16, Theme.Text(title, Theme.Heading), Theme.Text(Explain(problem)),
-            Line(again, vault.UsingSample ? Action("Open connected mail", () => Open(false), quiet: true)
-                : Action("Try sample inbox", () => Open(true), quiet: true))));
+            Line(again)));
     }
 
-    private static async Task ShowMark(Image image)
+    // Artwork is part of the executable. First launch never downloads any.
+    private static Image Art(string file, double size)
     {
-        // The mark is part of the executable. First launch never downloads artwork.
-        try
+        var image = new Image { Width = size, Height = size };
+        AutomationProperties.SetAccessibilityView(image, AccessibilityView.Raw);
+        _ = Fill();
+        return image;
+
+        async Task Fill()
         {
-            using var icon = typeof(Workspace).Assembly.GetManifestResourceStream("Spoke.icon.svg");
-            if (icon == null) return;
-            using var stream = icon.AsRandomAccessStream();
-            var source = new SvgImageSource();
-            if (await source.SetSourceAsync(stream) == SvgImageSourceLoadStatus.Success)
-                image.Source = source;
+            try
+            {
+                using var art = typeof(Workspace).Assembly.GetManifestResourceStream("Spoke." + file);
+                if (art == null) return;
+                using var stream = art.AsRandomAccessStream();
+                if (file.EndsWith(".svg", StringComparison.Ordinal))
+                {
+                    // Drawn once, large enough to stay sharp at every display scale.
+                    var drawing = new SvgImageSource { RasterizePixelWidth = 4 * size, RasterizePixelHeight = 4 * size };
+                    if (await drawing.SetSourceAsync(stream) == SvgImageSourceLoadStatus.Success) image.Source = drawing;
+                }
+                else
+                {
+                    var picture = new BitmapImage { DecodePixelHeight = (int)size, DecodePixelType = DecodePixelType.Logical };
+                    await picture.SetSourceAsync(stream);
+                    image.Source = picture;
+                }
+            }
+            // Its place stays empty. The label beside it says the same.
+            catch (Exception) { }
         }
-        catch (Exception) { image.Visibility = Visibility.Collapsed; }
     }
 
     private void Welcome()
     {
-        // Takes the place of the dividing line, so nothing moves when work starts or ends.
-        var divider = new Rectangle { Style = Theme.Get<Style>("LineStyle"), VerticalAlignment = VerticalAlignment.Center };
-        var progress = new ProgressBar { Visibility = Visibility.Collapsed, VerticalAlignment = VerticalAlignment.Center };
+        var progress = new ProgressBar();
         AutomationProperties.SetName(progress, "In progress");
+        var access = Theme.Text(MailAccess, Theme.Secondary);
+        access.TextAlignment = TextAlignment.Center;
+        var waiting = Column(12, progress, access);
+        (waiting.Visibility, waiting.VerticalAlignment) = (Visibility.Collapsed, VerticalAlignment.Top);
         int working = 0;
         void Busy(int change)
         {
             working += change;
             progress.IsIndeterminate = working > 0;
-            progress.Visibility = Shown(working > 0);
-            divider.Visibility = Shown(working == 0);
+            waiting.Visibility = Shown(working > 0);
         }
 
-        Button Option(string label, Func<Task> run, bool primary = false, bool quiet = false, bool form = false)
+        Button Option(string label, string key, FrameworkElement mark, Func<Task> run, bool form = false)
         {
             Button button = null!;
             button = Action(label, async () =>
@@ -89,51 +106,45 @@ internal sealed partial class Workspace
                     // Canceling from the notice removes the button that had the focus. Continue where this started.
                     if (button.IsLoaded && !HasFocus(stage)) Enter(button);
                 }
-            }, quiet);
-            if (primary) button.Style = Theme.Get<Style>("AccentButtonStyle");
-            if (quiet) return button;
+            });
+            button.Resources = Theme.Outline();
             // Without a style of its own, the text keeps the button's color in every state and contrast theme.
-            button.Content = new TextBlock { Text = label, TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Center };
+            var text = new TextBlock
+            {
+                Text = label, FontSize = 15, TextWrapping = TextWrapping.Wrap, TextAlignment = TextAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var content = new Grid { ColumnSpacing = 10 };
+            content.ColumnDefinitions.Add(new() { Width = GridLength.Auto, MinWidth = 20 });
+            content.ColumnDefinitions.Add(new());
+            content.ColumnDefinitions.Add(new() { Width = new(20) });
+            Place(content, mark, 0);
+            Place(content, text, 0, 1);
+            button.Content = content;
             AutomationProperties.SetName(button, label);
-            button.HorizontalAlignment = HorizontalAlignment.Stretch;
-            button.MinHeight = 44;
+            button.AccessKey = key;
+            (button.HorizontalAlignment, button.HorizontalContentAlignment) = (HorizontalAlignment.Stretch, HorizontalAlignment.Stretch);
+            button.MinHeight = 46;
+            button.Padding = new(14, 10, 14, 10);
+            button.CornerRadius = new(8);
             return button;
         }
 
+        // Only the sign-ins this copy of Spoke is registered for. A mailbox with its own servers always works.
         bool google = Accounts.Configured(Provider.Gmail), microsoft = Accounts.Configured(Provider.Graph);
-        // Google and Microsoft look the same. Neither is the suggested one.
-        var connect = Column(8);
-        if (google) connect.Children.Add(Option("Connect Google", () => SignIn(Provider.Gmail), primary: true));
-        if (microsoft) connect.Children.Add(Option("Connect Microsoft", () => SignIn(Provider.Graph), primary: true));
-        connect.Children.Add(Option("Connect by email address", ConnectOther, primary: !google && !microsoft, form: true));
-        connect.Children.Add(Theme.Text("For IMAP and POP mailboxes." + (google, microsoft) switch
-        {
-            (true, true) => "",
-            (true, false) => " Microsoft sign-in is unavailable in this build.",
-            (false, true) => " Google sign-in is unavailable in this build.",
-            _ => " Google and Microsoft sign-in are unavailable in this build."
-        }, Theme.Secondary));
+        var connect = Column(12);
+        if (google) connect.Children.Add(Option("Sign in with Google", "G", Art("GoogleSignIn.png", 20), () => SignIn(Provider.Gmail)));
+        if (microsoft) connect.Children.Add(Option("Sign in with Microsoft", "M", Art("Microsoft.svg", 20), () => SignIn(Provider.Graph)));
+        // The browser opens at once, so a screen reader hears this on the button too.
+        foreach (var provider in connect.Children) AutomationProperties.SetHelpText(provider, MailAccess);
+        var envelope = Theme.Icon("\uE715");
+        AutomationProperties.SetAccessibilityView(envelope, AccessibilityView.Raw);
+        var other = Option(google || microsoft ? "Other email account" : "IMAP or POP3", "I", envelope, ConnectOther, form: true);
+        AutomationProperties.SetHelpText(other, "IMAP or POP3 with SMTP");
+        connect.Children.Add(other);
 
-        const string about = "Fictional mail. Sending is disabled.";
-        var trial = Option("Try sample inbox", () => Open(true), quiet: true);
-        trial.Margin = QuietEdge;
-        AutomationProperties.SetHelpText(trial, about);
-
-        var icon = new Image { Width = 32, Height = 32 };
-        AutomationProperties.SetAccessibilityView(icon, AccessibilityView.Raw);
-        var name = Theme.Text("Spoke");
-        (name.FontSize, name.FontWeight, name.VerticalAlignment) = (20, FontWeights.SemiBold, VerticalAlignment.Center);
-        var brand = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Children = { icon, name } };
-
-        const string title = "Connect a mailbox";
-        var heading = Theme.Text(title, Theme.Heading);
-        heading.FontSize = 28;
-        var access = Theme.Text(MailAccess, Theme.Secondary);
-        access.FontSize = 14;
-
-        StartPage(title, Column(24, brand, Column(8, heading, access), connect,
-            new Grid { MinHeight = 4, Children = { divider, progress } },
-            Column(2, trial, Theme.Text(about, Theme.Secondary)), HelpLinks()));
-        _ = ShowMark(icon);
+        var name = Theme.Text("Spoke", Theme.Heading);
+        (name.FontSize, name.FontWeight, name.TextAlignment) = (28, FontWeights.SemiBold, TextAlignment.Center);
+        StartPage("Sign in", Column(30, Column(10, Art("icon.svg", 64), name), connect, waiting), SignInWidth);
     }
 }

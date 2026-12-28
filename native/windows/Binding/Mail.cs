@@ -14,6 +14,9 @@ internal static class Native
     internal static extern ulong spoke_open([MarshalAs(UnmanagedType.LPUTF8Str)] string path,
         [MarshalAs(UnmanagedType.LPUTF8Str)] string key);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern ulong spoke_open_connected([MarshalAs(UnmanagedType.LPUTF8Str)] string path,
+        [MarshalAs(UnmanagedType.LPUTF8Str)] string key);
+    [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     internal static extern nint spoke_call(ulong handle, ulong id, [MarshalAs(UnmanagedType.LPUTF8Str)] string json);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl, EntryPoint = "spoke_call")]
     internal static extern nint CallBytes(ulong handle, ulong id, [In] byte[] json);
@@ -61,7 +64,7 @@ public sealed partial class Mail : IAsyncDisposable
 
     internal Mail(IEngine engine) => this.engine = engine;
 
-    public static Task<Mail> Open(string path, byte[] key)
+    public static Task<Mail> Open(string path, byte[] key, bool sample = false)
     {
         if (!Path.IsPathFullyQualified(path) || path.Contains('\0') || key.Length != 32)
             throw new ArgumentException("Expected absolute path and 32-byte key.");
@@ -76,7 +79,8 @@ public sealed partial class Mail : IAsyncDisposable
                 const string expected = "spoke.v1.mail";
 #endif
                 if (Marshal.PtrToStringUTF8(Native.spoke_build()) != expected) throw new MailException("native");
-                var h = Native.spoke_open(path, Convert.ToBase64String(copy));
+                var secret = Convert.ToBase64String(copy);
+                var h = sample ? Native.spoke_open(path, secret) : Native.spoke_open_connected(path, secret);
                 return h == 0 ? throw new MailException("storage") : new Mail(new NativeEngine(h));
             }
             finally { CryptographicOperations.ZeroMemory(copy); }

@@ -27,6 +27,12 @@
     <DefineConstants>$(DefineConstants);SPOKE_BENCHMARK</DefineConstants>
     <AssemblyName>SpokeBenchmark</AssemblyName>
   </PropertyGroup>
+  <!-- Only build.ps1 -SampleApp sets this, for test-desktop.ps1. That program opens fictional mail and nothing else.
+       The app people install has no such mail. The other name keeps the two apart, and the test program out of a package. -->
+  <PropertyGroup Condition="'$(SpokeSample)' == 'true'">
+    <DefineConstants>$(DefineConstants);SPOKE_SAMPLE</DefineConstants>
+    <AssemblyName>SpokeSample</AssemblyName>
+  </PropertyGroup>
   <ItemGroup>
     <AssemblyMetadata Include="GoogleClientId" Value="$(GoogleClientId)" />
     <AssemblyMetadata Include="MicrosoftClientId" Value="$(MicrosoftClientId)" />
@@ -36,6 +42,9 @@
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="11.0.1" />
     <ProjectReference Include="../Binding/Spoke.Binding.csproj" />
     <EmbeddedResource Include="../../../assets/icon.svg" LogicalName="Spoke.icon.svg" />
+    <!-- The providers' own marks, as published. See Art in Setup.cs. -->
+    <EmbeddedResource Include="../Resources/GoogleSignIn.png" LogicalName="Spoke.GoogleSignIn.png" />
+    <EmbeddedResource Include="../Resources/Microsoft.svg" LogicalName="Spoke.Microsoft.svg" />
     <Content Include="Spoke.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <!-- The licenses of everything in the package. scripts/notices.py writes the file and compares it. See docs/notices.md. -->
     <Content Include="../../../notices/windows/ThirdPartyNotices.txt" Link="ThirdPartyNotices.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
@@ -45,6 +54,9 @@
   <!-- A benchmark must not leave its files where the ordinary build looks for its own. -->
   <Target Name="KeepBenchmarkApart" BeforeTargets="PrepareForBuild;CoreCompile" Condition="'$(SpokeBenchmark)' == 'true' and '$(UseArtifactsOutput)' != 'true'">
     <Error Text="Build the benchmark with benchmark.ps1." />
+  </Target>
+  <Target Name="KeepSampleApart" BeforeTargets="PrepareForBuild;CoreCompile" Condition="'$(SpokeSample)' == 'true' and ('$(UseArtifactsOutput)' != 'true' or '$(SpokeBenchmark)' == 'true')">
+    <Error Text="Build the sample test program with build.ps1 -SampleApp." />
   </Target>
 
   <!-- WinUI finds its control styles through resources.pri beside the program. An app that uses the shared runtime gets that

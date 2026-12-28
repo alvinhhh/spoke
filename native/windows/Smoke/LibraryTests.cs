@@ -583,7 +583,7 @@ internal static class LibraryTests
     private static Task Switching() => WithVault(async (root, vault) =>
     {
         var sample = await Session.Open(vault, true);
-        That(sample.Accounts.Length == 2 && vault.UsingSample, "Sample opens");
+        That(sample.Accounts.Length == 2 && sample.Sample, "Sample opens");
 
         // Mail left on the disk whose key is gone, then a damaged key, then a key for other data.
         var folder = Directory.CreateDirectory(Path.Combine(root, "mail")).FullName;
@@ -594,7 +594,7 @@ internal static class LibraryTests
             try { await (await Session.Open(vault, false)).Mail.DisposeAsync(); }
             catch (Exception e) when (e.GetType() == error)
             {
-                That((await sample.Mail.List()).Rows.Length > 0 && vault.UsingSample, scenario + " leaves the open mailbox working");
+                That((await sample.Mail.List()).Rows.Length > 0, scenario + " leaves the open mailbox working");
                 return;
             }
             throw new InvalidOperationException(scenario + " was accepted");
@@ -607,7 +607,7 @@ internal static class LibraryTests
         Directory.Delete(folder, true);
 
         var real = await Session.Open(vault, false);
-        That(real.Accounts.Length == 0 && !vault.UsingSample, "Leaving the sample shows sign-in");
+        That(real.Accounts.Length == 0 && !real.Sample, "Connected mail starts at sign-in beside the sample store");
         That((await sample.Mail.List()).Rows.Length > 0, "The caller decides when the previous store closes");
         await sample.Mail.DisposeAsync();
         await real.Mail.DisposeAsync();

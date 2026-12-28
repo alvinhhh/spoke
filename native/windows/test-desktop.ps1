@@ -1,11 +1,14 @@
 #Requires -Version 5.1
 #Requires -PSEdition Desktop
-# Starts the packaged app on a fresh GitHub-hosted Windows x64 runner, opens the sample inbox, reads one conversation
-# and tests sidebars, reply, archive, undo, draft reopening and follow-ups without sending anything.
+# Starts the packaged app on a fresh GitHub-hosted Windows x64 runner. It must offer only real mailboxes and end at once
+# when given the --sample switch of earlier versions. The test program from build.ps1 -SampleApp then opens the fictional
+# inbox, reads one conversation and tests sidebars, reply, archive, undo, draft reopening and follow-ups. It delivers nothing.
 # The app has one fixed storage folder per Windows user, so this never runs where that folder exists. Keep this file ASCII.
 [CmdletBinding()]
 param(
     [string] $Archive = (Join-Path $PSScriptRoot 'Desktop/bin/package/Spoke-win-x64-development.zip'),
+    # The folder of SpokeSample.exe, the same app built to open fictional mail only.
+    [string] $SampleApp = (Join-Path $PSScriptRoot 'Desktop/bin/package/sample'),
     # A folder to create for pictures of the Spoke window. Without it none are taken.
     [string] $ScreenshotFolder,
     # For each start of the app. The first one on a new runner is slow.
@@ -26,11 +29,15 @@ if ($env:SPOKE_DESKTOP_TEST -ne '1' -or $env:GITHUB_ACTIONS -ne 'true' -or $env:
 }
 if (-not $env:RUNNER_TEMP -or -not (Test-Path -LiteralPath $env:RUNNER_TEMP -PathType Container)) { throw 'RUNNER_TEMP is not a folder.' }
 if (-not [Environment]::UserInteractive) { throw 'This test needs an interactive desktop.' }
-if (Get-Process -Name SpokeMail, SpokeBenchmark, spoke-handoff -ErrorAction SilentlyContinue) { throw 'Spoke is already running.' }
+if (Get-Process -Name SpokeMail, SpokeSample, SpokeBenchmark, spoke-handoff -ErrorAction SilentlyContinue) { throw 'Spoke is already running.' }
 $storage = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'SpokeMail'
 if (Test-Path -LiteralPath $storage) { throw 'Spoke already has storage for this Windows user. Use a fresh runner.' }
 if (-not (Test-Path -LiteralPath $Archive -PathType Leaf)) { throw 'The app package is missing. Run build.ps1 first.' }
 $Archive = (Resolve-Path -LiteralPath $Archive).ProviderPath
+if (-not (Test-Path -LiteralPath (Join-Path $SampleApp 'SpokeSample.exe') -PathType Leaf)) {
+    throw 'The sample test program is missing. Run build.ps1 -SampleApp first.'
+}
+$SampleApp = (Resolve-Path -LiteralPath $SampleApp).ProviderPath
 if ($ScreenshotFolder) {
     $ScreenshotFolder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ScreenshotFolder)
     if (Test-Path -LiteralPath $ScreenshotFolder) { throw 'The screenshot folder already exists.' }
@@ -42,6 +49,7 @@ Add-Type -LiteralPath (Join-Path $PSScriptRoot 'TestDesktop.cs') -ReferencedAsse
 # ---- Steps
 
 $button = [SpokeTestWindow]::Button
+$link = [SpokeTestWindow]::Hyperlink
 $text = [SpokeTestWindow]::Text
 $edit = [SpokeTestWindow]::Edit
 $row = [SpokeTestWindow]::ListItem
@@ -109,12 +117,15 @@ function Save-Screenshot([string] $Name) {
     }
 }
 
-function Start-Spoke([string] $Folder) {
-    $start = New-Object Diagnostics.ProcessStartInfo (Join-Path $Folder 'SpokeMail.exe')
-    $start.WorkingDirectory = $Folder
+# The packaged app has no fictional mail and no way to it. -Sample starts the test program built for it instead.
+function Start-Spoke([switch] $Sample, [string] $Arguments) {
+    $program = if ($Sample) { Join-Path $SampleApp 'SpokeSample.exe' } else { Join-Path $work 'SpokeMail.exe' }
+    $start = New-Object Diagnostics.ProcessStartInfo $program, $Arguments
+    $start.WorkingDirectory = Split-Path -Parent $program
     $start.UseShellExecute = $false
     $script:ui = $null
     $script:app = [Diagnostics.Process]::Start($start)
+    if ($Arguments) { return }
     Wait-Until 'the Spoke window' $StartSeconds {
         $script:app.Refresh()
         [SpokeTestWindow]::IsAppWindow($script:app.MainWindowHandle)
@@ -138,7 +149,7 @@ function Test-CombinedScope {
 function Assert-SampleInbox([int] $Seconds) {
     Wait-Until 'the work quote in the sample inbox' $Seconds { $script:ui.ShowsParts($row, $quote) }
     Wait-Until 'the personal sample message' $StepSeconds { $script:ui.ShowsParts($row, $weekend) }
-    Wait-Until 'the first-connect page to leave' $StepSeconds { $script:ui.Absent($text, 'Connect a mailbox') }
+    Wait-Until 'no sign-in page in the test program' $StepSeconds { $script:ui.Absent($button, 'IMAP or POP3') }
 }
 
 function Send-SpokeKeys([string] $Keys, [switch] $InPalette, [string[]] $OnRow) {
@@ -601,7 +612,7 @@ function Assert-WorkReply([string] $DraftSubject, [string] $DraftBody) {
     Wait-Until 'the name beside the sending address' $StepSeconds { $script:ui.Shows($text, 'Alex Chen') }
     Wait-Until 'the work mailbox beside the sending address' $StepSeconds { $script:ui.Shows($text, 'Mailbox Work') }
     if (-not $DraftSubject) {
-        Wait-Until 'Send disabled for a signature alone' $StepSeconds { $script:ui.Disabled('Simulate send') }
+        Wait-Until 'Send disabled for a signature alone' $StepSeconds { $script:ui.Disabled('Send') }
     }
 
     # The editor loads more after it opens, which can move its fields. The picture waits until they stay in place.
@@ -727,7 +738,7 @@ function Open-ArchivedQuote {
 function Test-InboxDraft([string] $DraftSubject, [string] $DraftBody) {
     # No conversation has been loaded on this visit. Back must return to the list.
     Stop-Spoke
-    Start-Spoke $work
+    Start-Spoke -Sample
     Assert-SampleInbox $StartSeconds
     $script:ui.Maximize()
     $saved = [string[]] ($quote + ('Draft ' + [char]0xB7 + ' ' + $subject))
@@ -787,7 +798,7 @@ function Test-OpenConversationDraft {
 
     # A cached view is not evidence that the draft survived on disk.
     Stop-Spoke
-    Start-Spoke $work
+    Start-Spoke -Sample
     Wait-Until 'the personal thread without the archived work quote after restart' $StartSeconds {
         $script:ui.ShowsParts($row, $weekend) -and $script:ui.RowAbsent($quote)
     }
@@ -975,7 +986,7 @@ function Test-FollowUps {
 }
 
 function Test-ServerReview {
-    Wait-Until 'the email option' $StepSeconds { $script:ui.Press('Connect by email address') }
+    Wait-Until 'the email option' $StepSeconds { $script:ui.Press('IMAP or POP3') }
     Wait-Until 'the email address form' $StepSeconds { $script:ui.EnterSetupAddress() }
     Wait-Until 'the example address' $StepSeconds {
         $script:ui.PreviewHolds('Email address', 'sample@web.de') -and $script:ui.Press('Continue')
@@ -1006,7 +1017,8 @@ function Test-ServerReview {
         $script:ui.Disabled('Connect') -and $script:ui.Shows($button, 'Edit servers') -and $script:ui.Press('Cancel')
     }
     Wait-Until 'a return to the empty mailbox' $StepSeconds {
-        $script:ui.Absent($button, 'Edit servers') -and $script:ui.Shows($button, 'Try sample inbox')
+        $script:ui.Absent($button, 'Edit servers') -and $script:ui.Shows($button, 'IMAP or POP3') -and
+            $script:ui.Absent($button, 'Try sample inbox')
     }
     Write-Output 'Passed: email setup showed both destinations and allowed review without connecting.'
 }
@@ -1017,18 +1029,28 @@ $work = Join-Path $env:RUNNER_TEMP ('spoke-ui-' + [guid]::NewGuid().ToString('N'
 try {
     [IO.Compression.ZipFile]::ExtractToDirectory($Archive, $work)
 
-    Start-Spoke $work
-    Wait-Until 'the first-connect page' $StartSeconds {
-        $script:ui.Shows($text, 'Connect a mailbox') -and $script:ui.Shows($button, 'Connect by email address') -and
-            $script:ui.Shows($button, 'Try sample inbox')
+    # Earlier versions opened fictional mail this way. The package must not open connected mail in its place.
+    Start-Spoke -Arguments '--sample'
+    if (-not $script:app.WaitForExit($StartSeconds * 1000)) { throw 'The packaged app stayed open when started with --sample.' }
+    if ($script:app.ExitCode -ne 2) { throw "The packaged app ended with exit code $($script:app.ExitCode) when started with --sample." }
+    if (Test-Path -LiteralPath $storage) { throw 'The packaged app wrote to its storage when started with --sample.' }
+    Write-Output 'Passed: the packaged app refuses --sample and opens nothing.'
+
+    Start-Spoke
+    Wait-Until 'the sign-in page' $StartSeconds {
+        $script:ui.Shows($text, 'Spoke') -and $script:ui.Shows($button, 'IMAP or POP3') -and
+            $script:ui.Absent($button, 'Try sample inbox') -and
+            $script:ui.Absent($link, 'Privacy') -and $script:ui.Absent($link, 'Support')
     }
     Save-Screenshot 'first-connect'
-    Write-Output 'Passed: the first-connect page is on screen.'
+    Write-Output 'Passed: the sign-in page is on screen and offers no sample mail.'
     Test-ServerReview
+    Stop-Spoke
+    Write-Output 'Passed: Spoke closes from the first-connect page with exit code 0.'
 
+    Start-Spoke -Sample
+    Assert-SampleInbox $StartSeconds
     $script:ui.Maximize()
-    Wait-Until 'the sample inbox button' $StepSeconds { $script:ui.Press('Try sample inbox') }
-    Assert-SampleInbox $StepSeconds
     Wait-Until 'the uncluttered inbox with the shortcut bar off' $StepSeconds { $script:ui.Absent($button, 'Hide keyboard shortcuts') }
     Wait-Until 'the command palette outside the overflow menu' $StepSeconds {
         $script:ui.Shows($button, 'Commands and shortcuts')
@@ -1075,10 +1097,7 @@ try {
     Test-OneClickDone -Keyboard
     Test-OneClickDone -Reader
     Write-Output 'Passed: the row checkmark, keyboard Enter and reader Done archive only the Work quote, and Undo restores it.'
-    Test-DoneRestore
-    Test-DoneRestore -Keyboard
-    Test-DoneRestore -Reader
-    Write-Output 'Passed: Done rows offer Move to Inbox through pointer and keyboard, and the Done reader restores through the same action.'
+    # Test the empty undo stack before Move to Inbox adds its own reversible steps.
     Test-ArchiveAndUndo
     Write-Output 'Passed: E Z restores and selects the work quote.'
     Test-RapidArchiveAndUndo
@@ -1093,12 +1112,16 @@ try {
     Stop-Spoke
     Write-Output 'Passed: Spoke closes by itself with exit code 0.'
 
-    Start-Spoke $work
+    Start-Spoke -Sample
     Assert-SampleInbox $StartSeconds
     Wait-Until 'the shortcut preference to survive restart' $StepSeconds { $script:ui.Absent($button, 'Hide keyboard shortcuts') }
     Open-Quote
     Save-Screenshot 'reopened'
     Write-Output 'Passed: after a restart, Spoke returns to the sample inbox and opens the quote again.'
+    Test-DoneRestore
+    Test-DoneRestore -Keyboard
+    Test-DoneRestore -Reader
+    Write-Output 'Passed: Done rows offer Move to Inbox through pointer and keyboard, and the Done reader restores through the same action.'
     Open-Reply -Keyboard
     Write-Output 'Passed: Tab reaches the first estimate, Space opens and closes it, and R focuses a work reply to Maya.'
     Wait-Until 'the copy fields button' $StepSeconds { $script:ui.Press('Add Cc and Bcc') }

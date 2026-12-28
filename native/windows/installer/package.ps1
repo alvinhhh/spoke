@@ -40,7 +40,7 @@ function Expand-SpokeArchive([string] $Archive, [string] $Folder) {
             if ($path -match '[\\:\p{Cc}]|(^|/)(\.|/)|[. ](/|$)|^SpokeAssets/' -or -not $seen.Add($path)) {
                 throw "Unsafe or duplicate ZIP path: $path"
             }
-            if ($path -match 'benchmark|synthetic-probe|Spoke[.-]?(Probe|Smoke|Fixture)|(^|/)Debug/' -or
+            if ($path -match 'benchmark|synthetic-probe|Spoke[.-]?(Probe|Smoke|Fixture|Sample)|(^|/)Debug/' -or
                 ($path -notin 'Spoke.ico', 'SpokeMail.deps.json', 'SpokeMail.runtimeconfig.json', 'ThirdPartyNotices.txt',
                                'SpokeMail.exe', 'spoke-handoff.exe', 'createdump.exe', 'RestartAgent.exe',
                                'Microsoft.UI.Xaml/Assets/map.html' -and

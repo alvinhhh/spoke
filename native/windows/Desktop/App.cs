@@ -24,6 +24,14 @@ internal sealed partial class App : Application, IXamlMetadataProvider
     [STAThread]
     private static void Main()
     {
+#if !SPOKE_BENCHMARK && !SPOKE_SAMPLE
+        // Earlier versions opened fictional mail with this switch. This program has none, and connected mail must not open in its place.
+        if (Environment.GetCommandLineArgs().Contains("--sample"))
+        {
+            Environment.ExitCode = 2;
+            return;
+        }
+#endif
 #if SPOKE_BENCHMARK
         BenchmarkRun.Entered = BenchmarkClock.Now;
         using var mutex = new Mutex(true, @"Local\SpokeMail.Benchmark", out bool first);
@@ -61,10 +69,16 @@ internal sealed partial class App : Application, IXamlMetadataProvider
         var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SpokeMail");
         var notifications = new WindowsAlerts(root);
 #endif
+        // Fictional mail belongs to the two test programs, which open nothing else. No switch or control leads there.
+#if SPOKE_BENCHMARK || SPOKE_SAMPLE
+        const bool sample = true;
+#else
+        const bool sample = false;
+#endif
         window = new Workspace(new Vault(root,
             (data, purpose) => ProtectedData.Protect(data, purpose, DataProtectionScope.CurrentUser),
             (data, purpose) => ProtectedData.Unprotect(data, purpose, DataProtectionScope.CurrentUser)),
-            notifications);
+            notifications, sample);
 #if !SPOKE_BENCHMARK
         // The COM launch switch is only a signal to ask the SDK for activation data.
         if (Environment.GetCommandLineArgs() is [_, "----AppNotificationActivated:"]) _ = notifications.ReadLaunch();

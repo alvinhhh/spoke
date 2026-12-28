@@ -31,16 +31,19 @@ internal sealed partial class Workspace : Window
     private Task signing = Task.CompletedTask, removing = Task.CompletedTask;
     private ContentDialog? dialog;
     private DateTimeOffset left = DateTimeOffset.MaxValue;
-    private bool sample, closing, closed, polling;
+    // Fictional mail, only in the test programs and fixed when they are built. Nothing in the window leads there or back.
+    private readonly bool sample;
+    private bool closing, closed, polling;
     private long? noticeEnds;
     private long version;
 
     private static long Now => DateTimeOffset.UtcNow.ToUnixTimeSeconds();
     private Account Owner(string id) => accounts.Single(a => a.Id == id);
 
-    public Workspace(Vault vault, IAlertPort? alertPort)
+    public Workspace(Vault vault, IAlertPort? alertPort, bool sample)
     {
         this.vault = vault;
+        this.sample = sample;
         this.alertPort = alertPort;
         if (alertPort != null)
         {
@@ -340,32 +343,31 @@ internal sealed partial class Workspace : Window
         try
         {
             look = await Task.Run(vault.LoadAppearance);
-            await Open(vault.UsingSample);
+            await Open();
         }
         catch (Exception e) when (e is OperationCanceledException or ObjectDisposedException) { }
         catch (Exception e) { if (!closing) Recover(e); }
     }
 
-    private Task Open(bool useSample) => Removing() ? Task.CompletedTask : opening.IsCompleted ? opening = Switch(useSample) : opening;
+    private Task Open() => Removing() ? Task.CompletedTask : opening.IsCompleted ? opening = Switch() : opening;
 
     // The next store opens completely first. If that fails, the current one keeps working.
-    private async Task Switch(bool useSample)
+    private async Task Switch()
     {
-        var next = await Session.Open(vault, useSample);
+        var next = await Session.Open(vault, sample);
         // A draft can have been opened while that took its time. It is saved to its own store before that one closes, or everything stays.
         while (composer != null || changes.Busy)
         {
             if (changes.Busy) { await changes.WhenIdle; continue; }
             if (await Leave()) continue;
             await next.Mail.DisposeAsync();
-            await Task.Run(() => vault.UseSample(sample));
             return;
         }
         var previous = mail;
         var previousAlerts = alerts;
         Stop();
         work = new();
-        (mail, accounts, sample) = (next.Mail, next.Accounts, next.Sample);
+        (mail, accounts) = (next.Mail, next.Accounts);
         if (sample) sampleSidebars = new();
         auth = new(mail, vault);
         pump = new(mail, auth.Secret);

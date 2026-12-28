@@ -457,7 +457,7 @@ internal sealed partial class Workspace
             Notify(detached ? "Saved as a new message. Check Sent before sending."
                 : "Draft changed elsewhere. You’re editing a separate copy.", InfoBarSeverity.Warning);
         };
-        var sendLabel = account.Sample ? "Simulate send" : "Send";
+        const string sendLabel = "Send";
         // The one accented button here. A command bar has none of its own, so it carries a standard one.
         var send = Action(sendLabel, Send);
         send.Style = Theme.Get<Style>("AccentButtonStyle");
@@ -940,8 +940,7 @@ internal sealed partial class Workspace
         if (RefuseAttaching(open) || RefuseEmpty(open)) return;
         var draft = open.Session.Current;
         Attachments.Check(draft);
-        var sendLabel = open.Account.Sample ? "Simulate send" : "Send";
-        if (sendAndDone) sendLabel += " & Done";
+        var sendLabel = sendAndDone ? "Send & Done" : "Send";
         bool missing = issues.Draft(draft.Id) == "missing";
         bool checkSent = false;
         async Task<bool> ConfirmMissing(Draft refused)
@@ -960,8 +959,7 @@ internal sealed partial class Workspace
         }
         if (!missing)
         {
-            var title = open.Account.Sample ? "Simulate sending this message?" :
-                string.IsNullOrWhiteSpace(draft.Subject) ? "Send without a subject?" : "Send this message?";
+            var title = string.IsNullOrWhiteSpace(draft.Subject) ? "Send without a subject?" : "Send this message?";
             if (!await Ask(title, SendSummary(open, draft, asks, issues, sendAndDone), sendLabel)) return;
         }
         if (closing || finishing || composer != open || open.Session.DiscardPending) return;
@@ -1087,7 +1085,6 @@ internal sealed partial class Workspace
         foreach (var request in Requests(asks)) summary.Children.Add(Theme.Text(request));
         summary.Children.Add(Theme.Text(draft.SendAt is long at ? $"Sends {When(at)}." : "You can undo this for a few seconds.", Theme.Secondary));
         if (sendAndDone) summary.Children.Add(Theme.Text("Original inbox messages will be archived after sending.", Theme.Secondary));
-        if (open.Account.Sample) summary.Children.Add(Theme.Text("Sample mail won’t be delivered to recipients.", Theme.Secondary));
         if (AlreadySent(issues, draft.Id) is { Length: > 0 } earlier) summary.Children.Insert(0, Theme.Text(earlier));
         return summary;
     }

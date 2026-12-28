@@ -52,7 +52,7 @@ try {
     $stage = Join-Path $temp 'stage'
     $archive = Join-Path $temp 'test.zip'
     foreach ($path in '../escape.dll', '/root.dll', 'spoke.dll:stream.dll', 'SPOKE.DLL', 'Debug/app.dll',
-                      'SpokeBenchmark.dll', 'Spoke.Probe.dll', 'test.pdb', 'secret.pfx', 'trace.log', 'other.exe',
+                      'SpokeBenchmark.dll', 'SpokeSample.dll', 'Spoke.Probe.dll', 'test.pdb', 'secret.pfx', 'trace.log', 'other.exe',
                       'AppxManifest.xml', 'SpokeAssets/Tile.png', 'fr/Spoke.resources.dll') {
         $zip = [IO.Compression.ZipFile]::Open($archive, 'Create')
         try {

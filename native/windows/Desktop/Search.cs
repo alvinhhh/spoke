@@ -145,7 +145,7 @@ internal sealed partial class Workspace
         await Load(reset: true, focus: true);
     }
 
-    private async Task Find(string query)
+    private async Task Find(string query, bool edit = false)
     {
         var scope = SearchMailbox;
         if (!await ShowSearch() || scope != SearchMailbox) return;
@@ -155,7 +155,12 @@ internal sealed partial class Workspace
         settingQuery = true;
         try { search.Text = query; }
         finally { settingQuery = false; }
-        await Load(focus: true);
+        if (edit)
+        {
+            results.CancelFocus();
+            Enter(search);
+        }
+        await Load(focus: !edit);
     }
 
     private void SuggestSearches()
@@ -223,15 +228,19 @@ internal sealed partial class Workspace
     {
         var scope = SearchMailbox;
         TextBox from = Input("From"), to = Input("To"), subject = Input("Subject"), words = Input("Contains");
-        var after = new CalendarDatePicker { Header = "On or after" };
-        var before = new CalendarDatePicker { Header = "Before" };
+        var today = DateOnly.FromDateTime(DateTime.Today);
+        DateOnly first = today.AddYears(-100), last = today.AddYears(100);
+        CalendarDatePicker Picker(string name) => new() { Header = name, MinDate = Noon(first), MaxDate = Noon(last) };
+        CalendarDatePicker after = Picker("On or after"), before = Picker("Before");
         CheckBox files = new() { Content = "Has attachments" }, unread = new() { Content = "Unread" }, starred = new() { Content = "Starred" };
+        static DateTimeOffset Noon(DateOnly day) => new(day.ToDateTime(new(12, 0)));
         void Set(SearchFilters filters)
         {
+            filters = filters.WithDatesIn(first, last);
             (from.Text, to.Text, subject.Text, words.Text) = (filters.From, filters.To, filters.Subject, filters.Words);
             (files.IsChecked, unread.IsChecked, starred.IsChecked) = (filters.Attachment, filters.Unread, filters.Starred);
-            static DateTimeOffset? Noon(DateOnly? day) => day is DateOnly value ? new DateTimeOffset(value.ToDateTime(new(12, 0))) : null;
-            (after.Date, before.Date) = (Noon(filters.After), Noon(filters.Before));
+            after.Date = filters.After is DateOnly start ? Noon(start) : null;
+            before.Date = filters.Before is DateOnly end ? Noon(end) : null;
         }
         static DateOnly? Chosen(CalendarDatePicker picker) => picker.Date is DateTimeOffset day ? DateOnly.FromDateTime(day.Date) : null;
         Set(SearchFilters.Parse(Query));

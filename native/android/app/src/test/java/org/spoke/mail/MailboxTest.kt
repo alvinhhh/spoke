@@ -1,5 +1,7 @@
 package org.spoke.mail
 
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -417,6 +419,144 @@ class MailboxTest {
         vm.back(); runCurrent()
         assertFalse(vm.unreadOnly || vm.inside)
         assertEquals(all, vm.keys())
+    }
+
+    @Test fun searchFlagsFollowStoreTokensAndRemoveEveryAliasWithoutChangingOtherText() = runTest {
+        val vm = open(testHost())
+        vm.choose("work", Folder.sent)
+        vm.openSearch()
+        val words = """subject:"a is:unread b"  label:"has:attachment is:starred" is:Unread HAS:Attachments İS:unread"""
+        val input = """IS:"unread" "is:unread" $words HA"S":attachments has:attachment iS:starred"""
+        val start = input.indexOf("label:")
+        assertTrue(vm.editSearch("", TextFieldValue(input, TextRange(start + 5, start))))
+        for (flag in SearchFlag.entries) {
+            assertTrue(flag in vm.searchTokens)
+            vm.toggleSearch(flag)
+            assertFalse(flag in vm.searchTokens)
+        }
+        val label = words.indexOf("label:")
+        assertEquals(words, vm.query)
+        assertEquals(TextRange(label + 5, label), vm.searchInput.selection)
+        assertEquals("work", vm.filter)
+        assertEquals(Folder.sent, vm.folder)
+        assertTrue(vm.searching)
+        assertFalse(vm.editSearch(input, input))
+    }
+
+    @Test fun clearingQuickFlagsKeepsOtherFieldsSelectionAndPendingDateInOneEdit() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        vm.choose("work", Folder.sent)
+        vm.openSearch()
+        val words = """Cc:"Lee Park"  subject:"a is:unread b" label:"Team is:starred" before:2026-12-25"""
+        val tail = "after:2026-12-"
+        val input = """IS:"unread" $words HAS:attachments has:attachment is:starred "is:unread" $tail"""
+        val start = input.indexOf("Lee")
+        assertTrue(vm.editSearch("", TextFieldValue(input, TextRange(input.length, start))))
+        host.fake.calls.clear()
+        vm.clearSearchFlags(input)
+        runCurrent()
+        val expected = "$words $tail"
+        assertEquals(expected, vm.query)
+        assertEquals(TextRange(expected.length, expected.indexOf("Lee")), vm.searchInput.selection)
+        assertEquals(words, vm.terms)
+        assertEquals(words, host.fake.operations("list").single().getValue("query").jsonPrimitive.content)
+        assertFalse(vm.searchTokens.hasFlags)
+        assertTrue(vm.searching)
+        assertEquals("work", vm.filter)
+        assertEquals(Folder.sent, vm.folder)
+        assertFalse(vm.editSearch(input, input))
+    }
+
+    @Test fun clearingQuickFlagsIgnoresStaleQueriesOpenQuotesAndNonFlags() = runTest {
+        val vm = open(testHost())
+        vm.openSearch()
+        val old = "is:unread renewal"
+        vm.search(old, 0)
+        vm.search("is:starred renewal", 0)
+        vm.clearSearchFlags(old)
+        assertEquals("is:starred renewal", vm.query)
+        for (query in listOf("is:starred subject:\"open", "subject:\"is:unread report\" is:Unread has:image")) {
+            vm.search(query, 0)
+            val before = vm.searchInput
+            vm.clearSearchFlags(query)
+            assertEquals(before, vm.searchInput)
+        }
+        vm.search("is:starred from:", 0)
+        vm.clearSearchFlags(vm.query)
+        assertEquals("from:", vm.query)
+        assertEquals("", vm.terms)
+        vm.search(" is:unread  has:attachments ", 0)
+        vm.clearSearchFlags(vm.query)
+        assertEquals(TextFieldValue(), vm.searchInput)
+        assertTrue(vm.searching)
+    }
+
+    @Test fun clearingFlagsDoesNotTurnAQuotedSearchIntoAnInbox() = runTest {
+        val vm = open(testHost())
+        vm.openSearch()
+        for (quoted in listOf("\"has:\"", "\"is:\"", "award \"has:\"")) {
+            vm.search("$quoted is:unread", 0)
+            vm.clearSearchFlags(vm.query)
+            assertEquals(quoted, vm.terms)
+            assertFalse(vm.searchTokens.pending)
+        }
+        vm.search("from:\"", 0)
+        assertTrue(vm.searchTokens.pending)
+    }
+
+    @Test fun addingFiltersChecksTheEnginesByteLimitButRemovingThemAlwaysWorks() = runTest {
+        val vm = open(testHost())
+        vm.openSearch()
+        val fits = "é".repeat(1019)
+        vm.search(fits, 0)
+        vm.toggleSearch(SearchFlag.Unread)
+        assertEquals("is:unread $fits", vm.query)
+        val entered = vm.searchInput
+        vm.toggleSearch(SearchFlag.Starred)
+        vm.narrowSearch("to:")
+        assertEquals(entered, vm.searchInput)
+        assertNotNull(vm.notice)
+        vm.search("is:unread $fits!", 0)
+        vm.toggleSearch(SearchFlag.Unread)
+        assertEquals("$fits!", vm.query)
+    }
+
+    @Test fun togglesKeepTheCaretAndThePendingFieldAtTheEnd() = runTest {
+        val vm = open(testHost())
+        vm.openSearch()
+        for (tail in listOf("from:", "after:2026-12-", "label:")) {
+            val original = "renewal  $tail"
+            vm.search(original, 0)
+            vm.toggleSearch(SearchFlag.Unread)
+            assertEquals("is:unread $original", vm.query)
+            assertEquals("is:unread renewal", vm.terms)
+            assertEquals(TextRange(vm.query.length), vm.searchInput.selection)
+            vm.narrowSearch("to:")
+            assertEquals("is:unread $original", vm.query)
+            vm.toggleSearch(SearchFlag.Unread)
+            assertEquals(original, vm.query)
+            assertEquals(TextRange(original.length), vm.searchInput.selection)
+        }
+    }
+
+    @Test fun filterEditsLeaveOpenQuotesAloneAndKeepQuotedFieldNamesInTheQuery() = runTest {
+        val vm = open(testHost())
+        vm.openSearch()
+        val query = "is:starred subject:\"report is:unread from:"
+        vm.search(query, 0)
+        val original = vm.searchInput
+        assertEquals(query, vm.terms)
+        assertFalse(SearchFlag.Unread in vm.searchTokens)
+        vm.toggleSearch(SearchFlag.Unread)
+        vm.toggleSearch(SearchFlag.Starred)
+        for (field in listOf("to:", "before:2026-12-20", labelQuery("Team mail"))) vm.narrowSearch(field)
+        assertEquals(original, vm.searchInput)
+        assertNotNull(vm.notice)
+        vm.search(query + "\"", 0)
+        assertEquals(query + "\"", vm.terms)
+        vm.narrowSearch(labelQuery("Team mail"))
+        assertEquals(query + "\" label:\"Team mail\"", vm.terms)
     }
 
     @Test fun halfTypedFiltersChangeNothingYet() = runTest {

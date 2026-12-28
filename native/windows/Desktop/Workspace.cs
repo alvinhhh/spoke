@@ -411,6 +411,7 @@ internal sealed partial class Workspace : Window
         if (sample) sampleSidebars = new();
         auth = new(mail, vault);
         pump = new(mail, auth.Secret);
+        pump.Started += RefreshInboxCoverage;
         StartAlerts();
         (last, version) = (null, 0);
         notice.IsOpen = false;
@@ -508,7 +509,6 @@ internal sealed partial class Workspace : Window
         if (mail == null || sample || accounts.Length == 0 || pump.Running) return;
         var current = pump;
         var running = current.Run(accounts, () => Run(async () => { CheckAlerts(); await ReloadAfterSync(); }), work.Token);
-        RefreshInboxCoverage();
         await running;
         if (current == pump && !current.Running)
         {

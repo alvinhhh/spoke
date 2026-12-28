@@ -8,21 +8,45 @@ internal sealed partial class Workspace
 {
     // Only the engine counts the mailbox. A filter, partial page or unified inbox cannot earn a day.
     private int trackingRevision;
+    private ((Mail, Account[], string?, long, long) Key, long Started, InboxConfirmation Answers)? inboxCheck;
 
-    private async Task RecordInbox(Mail store, Account[] scope)
+    // An answer holds for this mailbox view, page and sync only. A later one never uses it.
+    private (Mail, Account[], string?, long, long) InboxKey(MailPage page) => (mail, accounts, AccountId, page.Version, pump.Revision);
+
+    private bool InboxUnavailable()
+    {
+        var scope = Scope.ToArray();
+        return scope.Length == 0 || scope.Any(account => pump.Problem(account.Id) != null || pump.PausedUntil(account.Id) != null);
+    }
+
+    // The timer reloads an empty Inbox every few seconds. Ask again only after a change or a sync,
+    // or after a minute because the engine's answer also depends on how recent the last full refresh is.
+    private void CheckInbox(MailPage page)
+    {
+        InboxConfirmation? check = null;
+        var scope = Scope.ToArray();
+        if (!Rows.Any() && InboxEmptyState.NeedsConfirmation(page, InboxUnavailable(), pump.Syncing))
+        {
+            var key = InboxKey(page);
+            if (inboxCheck is { } known && known.Key == key && !known.Answers.Abandoned &&
+                (!known.Answers.Finished || Environment.TickCount64 - known.Started < 60_000)) return;
+            check = new(scope.Length);
+            inboxCheck = (key, Environment.TickCount64, check);
+        }
+        _ = RecordInbox(mail, scope, check);
+    }
+
+    private InboxConfirmation? ConfirmedInbox(MailPage? page) =>
+        page != null && !changes.Busy && inboxCheck is { } check && check.Key == InboxKey(page) ? check.Answers : null;
+
+    private async Task RecordInbox(Mail store, Account[] scope, InboxConfirmation? check)
     {
         int revision = trackingRevision;
-        foreach (var account in scope)
-        {
-            try
-            {
-                if (!await Task.Run(() => vault.TracksInbox(account))) continue;
-                if (closing || store != mail || revision != trackingRevision || !accounts.Contains(account)) return;
-                await store.Achievements(account.Id, AchievementAction.Status, DateTimeOffset.Now);
-            }
-            // This optional check must not interrupt reading mail or replace an Undo notice.
-            catch (Exception e) when (e is MailException or ObjectDisposedException or OperationCanceledException) { }
-        }
+        await InboxConfirmation.Ask(store, scope, check,
+            () => ShowingInboxCoverage && inboxCheck is { } active && active.Answers == check && active.Key == InboxKey(coverageResult!.Value.Page!),
+            async account => await Task.Run(() => vault.TracksInbox(account)) && revision == trackingRevision,
+            account => !closing && store == mail && accounts.Contains(account));
+        if (check?.Finished == true) RefreshInboxCoverage();
     }
 
     private async Task ShowAchievements(MailboxTool tool)

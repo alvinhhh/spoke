@@ -7,24 +7,49 @@ namespace Spoke;
 public sealed partial record SearchFilters(string From = "", string To = "", string Subject = "", string Words = "",
     DateOnly? After = null, DateOnly? Before = null, bool Attachment = false, bool Unread = false, bool Starred = false)
 {
-    [GeneratedRegex("""(?:(?<name>[A-Za-z]+):)?(?<value>"[^"]*"?|\S+)""")]
+    // Terms split as in the engine: a quote may open anywhere in a term, and an unclosed one runs to the end.
+    [GeneratedRegex("""(?:"[^"]*(?:"|\z)|[^\s"])+""")]
     private static partial Regex Token();
 
+    // Clear only the three checkboxes. Keep other search text, including quotes and unfinished fields.
+    public static string? WithoutFlags(string query)
+    {
+        int start = 0;
+        var result = new System.Text.StringBuilder();
+        foreach (Match token in Token().Matches(query))
+        {
+            string term = token.Value.Replace("\"", "");
+            int colon = term.IndexOf(':');
+            if (colon < 0 || term[..colon].ToLowerInvariant() + term[colon..] is not
+                ("is:unread" or "is:starred" or "has:attachment" or "has:attachments")) continue;
+            result.Append(query, start, token.Index - start);
+            start = token.Index + token.Length;
+            if (start < query.Length) start++;
+        }
+        if (start == 0) return null;
+        return result.Append(query.AsSpan(start)).ToString().Trim();
+    }
+
+    // A term moves into the form only if ToQuery writes back the same meaning. Everything else stays in Words exactly as typed.
     public static SearchFilters Parse(string query)
     {
         var filters = new SearchFilters();
         var words = new List<string>();
         foreach (Match token in Token().Matches(query))
         {
-            var value = token.Groups["value"].Value.Trim('"');
-            var next = token.Groups["name"].Value.ToLowerInvariant() switch
+            var term = token.Value.Replace("\"", "");
+            int colon = term.IndexOf(':');
+            var value = term[(colon + 1)..];
+            bool text = value.Length > 0 && value == value.Trim();
+            var next = (colon < 0 ? "" : term[..colon].ToLowerInvariant()) switch
             {
-                "from" when filters.From == "" => filters with { From = value },
-                "to" when filters.To == "" => filters with { To = value },
-                "subject" when filters.Subject == "" => filters with { Subject = value },
-                "after" when Day(value) is DateOnly day => filters with { After = day },
-                "before" when Day(value) is DateOnly day => filters with { Before = day },
-                "has" when value == "attachment" => filters with { Attachment = true },
+                "from" or "sender" when text && filters.From == "" => filters with { From = value },
+                "to" or "recipient" when text && filters.To == "" => filters with { To = value },
+                "subject" when text && filters.Subject == "" => filters with { Subject = value },
+                "after" or "since" when Day(value) is DateOnly day => filters.Between(day, null),
+                "before" when Day(value) is DateOnly day => filters.Between(null, day),
+                "date" when Day(value) is DateOnly day && day < DateOnly.MaxValue => filters.Between(day, day.AddDays(1)),
+                "has" when value is "attachment" or "attachments" => filters with { Attachment = true },
                 "is" when value == "unread" => filters with { Unread = true },
                 "is" when value == "starred" => filters with { Starred = true },
                 _ => null
@@ -34,6 +59,22 @@ public sealed partial record SearchFilters(string From = "", string To = "", str
         }
         return filters with { Words = string.Join(' ', words) };
     }
+
+    // Date pickers cover a limited range. Dates outside it move to Words instead of changing to the nearest available day.
+    // They go first because Words may end in an unclosed quote.
+    public SearchFilters WithDatesIn(DateOnly first, DateOnly last)
+    {
+        bool Outside(DateOnly? day) => day < first || day > last;
+        var moved = new SearchFilters(After: Outside(After) ? After : null, Before: Outside(Before) ? Before : null, Words: Words);
+        return this with { After = Outside(After) ? null : After, Before = Outside(Before) ? null : Before, Words = moved.ToQuery() };
+    }
+
+    // The engine requires every date in a query, so repeated dates only narrow the range.
+    private SearchFilters Between(DateOnly? after, DateOnly? before) => this with
+    {
+        After = After > after ? After : after ?? After,
+        Before = Before < before ? Before : before ?? Before
+    };
 
     private static DateOnly? Day(string value) =>
         DateOnly.TryParseExact(value, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day) ? day : null;

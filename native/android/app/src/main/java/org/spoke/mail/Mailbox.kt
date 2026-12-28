@@ -11,6 +11,8 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.viewModelScope
@@ -320,9 +322,11 @@ internal class Mailbox(
     /** Leaves read mail out of the inbox. A search still covers all mail. */
     var unreadOnly by mutableStateOf(false); private set
     var searching by mutableStateOf(false); private set
-    var query by mutableStateOf(""); private set
+    var searchInput by mutableStateOf(TextFieldValue()); private set
+    val query get() = searchInput.text
+    val searchTokens by derivedStateOf { SearchTokens(query) }
     /** The part of [query] that is complete enough to search for. */
-    val terms get() = searchable(query)
+    val terms get() = searchTokens.terms
     /** Only here does an empty list mean an empty inbox. */
     private val wholeInbox get() = folder == Folder.inbox && !unreadOnly && terms.isEmpty()
     var page by mutableStateOf<Page?>(null); private set
@@ -476,7 +480,7 @@ internal class Mailbox(
 
     fun choose(account: String?, view: Folder = folder) {
         stopProvider()
-        place = Place.Mail; selectAccount(account); folder = view; unreadOnly = false; query = ""; searching = false
+        place = Place.Mail; selectAccount(account); folder = view; unreadOnly = false; searchInput = TextFieldValue(); searching = false
         updateDraftView()
         closeThread(); restart()
     }
@@ -521,19 +525,50 @@ internal class Mailbox(
     fun openSearch() { searching = true; selected = null }
     fun closeSearch() { searching = false; if (query.isNotEmpty()) search("", 0) }
     // Losing focus can deliver a final selection or composition event for the old field.
-    fun editSearch(previous: String, next: String): Boolean {
+    fun editSearch(previous: String, next: String) = editSearch(previous, TextFieldValue(next, TextRange(next.length)))
+    fun editSearch(previous: String, next: TextFieldValue): Boolean {
         if (!searching || query != previous) return false
-        if (next != previous) search(next)
+        if (next.text == previous) searchInput = next else search(next, 80)
         return true
     }
-    fun search(text: String, wait: Long = 80) {
+    fun search(text: String, wait: Long = 80) = search(TextFieldValue(text, TextRange(text.length)), wait)
+    private fun search(input: TextFieldValue, wait: Long) {
         val before = terms
-        query = text
+        searchInput = input
         // A space or half of a filter changes nothing yet.
         if (terms != before) { visit?.clearMatch(); stopProvider(); restart(wait) }
     }
-    /** Adds a filter to what has been typed. One that ends in a colon still needs its value. */
-    fun narrowSearch(filter: String) = search("${query.trimEnd()} $filter".trimStart() + if (filter.endsWith(':')) "" else " ", 0)
+    private fun canEditFilters(): Boolean {
+        if (!searching) return false
+        if (!searchTokens.openQuote) return true
+        notice = Notice("Close the quotation mark before changing filters.")
+        return false
+    }
+    private fun applyFilter(input: TextFieldValue) {
+        if (input.text.length > query.length && input.text.toByteArray().size > 2048) {
+            notice = Notice("Shorten the search to add a filter.")
+            return
+        }
+        search(input, 0)
+    }
+    fun toggleSearch(flag: SearchFlag) {
+        if (canEditFilters()) applyFilter(searchTokens.toggle(flag, searchInput.selection))
+    }
+    fun clearSearchFlags(previous: String) {
+        if (query != previous || !searchTokens.hasFlags || !canEditFilters()) return
+        search(searchTokens.clearFlags(searchInput.selection), 0)
+    }
+    /** A second field would turn a pending prefix or partial date into an invalid search. */
+    fun narrowSearch(filter: String) {
+        if (!canEditFilters()) return
+        if (searchTokens.pending) {
+            notice = Notice("Finish the current filter first.")
+            return
+        }
+        val space = if (query.isEmpty() || query.last().isWhitespace()) "" else " "
+        val value = query + space + filter + if (filter.endsWith(':')) "" else " "
+        applyFilter(TextFieldValue(value, TextRange(value.length)))
+    }
 
     private var remote by mutableStateOf<Job?>(null)
     val searchingProvider get() = remote != null
@@ -780,7 +815,7 @@ internal class Mailbox(
     fun run(search: SavedSearch) {
         stopProvider()
         if (filter != search.accounts.singleOrNull()) closeThread() else { visit?.clearMatch(); clearCompose() }
-        selectAccount(search.accounts.singleOrNull()); query = search.query
+        selectAccount(search.accounts.singleOrNull()); searchInput = TextFieldValue(search.query, TextRange(search.query.length))
         updateDraftView()
         restart()
     }

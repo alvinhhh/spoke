@@ -953,6 +953,49 @@ internal static class ContractTests
             new SearchFilters(From: "a", Words: """filename:plan "exact words" after:soon from:b"""), "Unknown terms are kept");
         That(new SearchFilters(From: " \" ").ToQuery() == "" && new SearchFilters(From: "a\"b").ToQuery() == "from:\"a b\"",
             "Quotes cannot escape a filter");
+
+        // Opening the form and changing one box must not change the rest of the search.
+        void Reads(string typed, SearchFilters expected, string rewritten)
+        {
+            var parsed = SearchFilters.Parse(typed);
+            That(parsed == expected, $"Form for {typed}: {parsed}");
+            That(parsed.ToQuery() == rewritten, $"Query for {typed}: {parsed.ToQuery()}");
+            That(SearchFilters.Parse(rewritten) == expected, $"Reopened {rewritten}");
+        }
+        DateOnly june = new(2026, 6, 1), july = new(2026, 7, 1);
+        foreach (var dates in new[]
+        {
+            "after:2026-06-01 after:2026-01-01 before:2026-07-01 before:2026-12-01",
+            "before:2026-12-01 after:2026-01-01 before:2026-07-01 since:2026-06-01"
+        }) Reads(dates, new(After: june, Before: july), "after:2026-06-01 before:2026-07-01");
+        Reads("date:2026-06-01", new(After: june, Before: june.AddDays(1)), "after:2026-06-01 before:2026-06-02");
+        Reads("date:2026-06-01 date:2026-07-01", new(After: july, Before: june.AddDays(1)), "after:2026-07-01 before:2026-06-02");
+        Reads("date:9999-12-31 after:2026-6-1", new(Words: "date:9999-12-31 after:2026-6-1"), "date:9999-12-31 after:2026-6-1");
+        Reads("Sender:kim recipient:sam HAS:attachments", new(From: "kim", To: "sam", Attachment: true),
+            "from:\"kim\" to:\"sam\" has:attachment");
+        Reads("sender:kim from:lee has:Attachment", new(From: "kim", Words: "from:lee has:Attachment"),
+            "from:\"kim\" from:lee has:Attachment");
+        foreach (var kept in new[]
+        {
+            "in:archive folder:sent label:\"Big  Clients\" label:b file:plan project:x", "\"two  spaces\" re:\"a  b\"",
+            "from: from:\"\" from:\" kim\" subject:\"  \"", "\"\"", "a\"b from:c", "\"never closed is:unread"
+        }) Reads(kept, new(Words: kept), kept);
+        Reads("subject:\"re:  plan\" from:Kim\" Lee\"", new(From: "Kim Lee", Subject: "re:  plan"), "from:\"Kim Lee\" subject:\"re:  plan\"");
+        Reads("\"is:unread\" \"from:kim lee\"", new(From: "kim lee", Unread: true), "from:\"kim lee\" is:unread");
+        That((SearchFilters.Parse("label:\"Big  Clients\" after:2026-06-01 after:2026-01-01 \"never closed") with { Unread = true }).ToQuery() ==
+            "after:2026-06-01 is:unread label:\"Big  Clients\" \"never closed", "Unread is added to the whole search");
+
+        That(SearchFilters.WithoutFlags("has:attachments IS:starred is:unread is:unread") == "", "Only flags");
+        That(SearchFilters.WithoutFlags("subject:\"is:unread\" is:STARRED") == null, "No matching flags");
+        That(SearchFilters.WithoutFlags("is:unread from:Kim  subject:\"two  words\" has:attachment before:") ==
+            "from:Kim  subject:\"two  words\" before:", "Clearing flags keeps other terms");
+        That(SearchFilters.WithoutFlags("has:attachments \"unfinished is:unread") ==
+            "\"unfinished is:unread", "Open quote keeps apparent flag");
+        var distant = SearchFilters.Parse("after:1800-01-01 before:2026-07-01 \"never closed").WithDatesIn(june, july);
+        That(distant == new SearchFilters(Before: july, Words: "after:1800-01-01 \"never closed"), "A date outside the calendar stays as text");
+        That(new SearchFilters(After: june, Before: july).WithDatesIn(june, july) == new SearchFilters(After: june, Before: july),
+            "Both ends of the calendar are available");
+        That(new SearchFilters(Before: june.AddDays(-1)).WithDatesIn(june, july).ToQuery() == "before:2026-05-31", "An early end is not moved later");
         return Task.CompletedTask;
     }
 

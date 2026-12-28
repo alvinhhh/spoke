@@ -1,14 +1,87 @@
 namespace Spoke;
 
+public enum InboxEmptyAction { None, Done, Snoozed, ShowInbox, ClearFilters }
+
+// One full-inbox status from every account in view. Inbox pages leave out snoozed mail, so an empty page
+// can't stand in for these counts. Access from the window dispatcher only.
+public sealed class InboxConfirmation(int accounts)
+{
+    private int answers;
+    private bool failed, partial;
+
+    // Without an account there is nothing to confirm.
+    public bool Finished => accounts > 0 && answers == accounts;
+    // The person left before every account answered. Another visit has to ask again.
+    public bool Abandoned { get; private set; }
+    public bool Failed => failed;
+    public bool Partial => partial;
+    public bool Snoozed { get; private set; }
+
+    private void Add(InboxAchievements state)
+    {
+        answers++;
+        partial |= !state.Complete;
+        Snoozed |= state.InboxCount > 0;
+    }
+
+    private void Fail()
+    {
+        answers++;
+        failed = true;
+    }
+
+    // Status also records an earned day, so an empty Inbox needs just one request per account for both.
+    // Without a check, or once it no longer applies, only accounts that track their inbox are asked.
+    public static async Task Ask(Mail store, Account[] scope, InboxConfirmation? check, Func<bool> confirming,
+        Func<Account, Task<bool>> tracks, Func<Account, bool> open)
+    {
+        var answers = check;
+        try
+        {
+            foreach (var account in scope)
+            {
+                if (answers != null && !confirming())
+                {
+                    answers.Abandoned = true;
+                    answers = null;
+                }
+                try
+                {
+                    if (answers == null && !await tracks(account)) continue;
+                    if (!open(account)) return;
+                    var state = await store.Achievements(account.Id, AchievementAction.Status, DateTimeOffset.Now);
+                    answers?.Add(state);
+                }
+                // This optional check must not interrupt reading mail or replace an Undo notice.
+                catch (Exception e) when (e is MailException or ObjectDisposedException or OperationCanceledException) { answers?.Fail(); }
+            }
+        }
+        finally { if (check is { Finished: false }) check.Abandoned = true; }
+    }
+}
+
+// Call only for an unfiltered, empty Inbox.
 public static class InboxEmptyState
 {
-    // Call only for an unfiltered, empty Inbox. A cached empty page cannot prove the mailbox is clear.
-    public static string Describe(MailPage? page, bool unavailable = false, bool syncing = false)
+    private const string Cached = "No inbox conversations on this device.";
+
+    // The page already rules out a clear inbox in every other case, so nothing more is asked.
+    public static bool NeedsConfirmation(MailPage? page, bool unavailable, bool syncing) =>
+        !unavailable && !syncing && page is { Rows.Length: 0, Offline: false, Incomplete: false, More: false };
+
+    // No action means that the answer is still on its way. One already on screen can stay.
+    public static (string Text, InboxEmptyAction? Action) Describe(MailPage? page, bool unavailable = false, bool syncing = false,
+        InboxConfirmation? check = null)
     {
-        if (unavailable || page == null) return "Inbox status unavailable.";
-        if (page.Offline) return "No inbox conversations on this device. Offline.";
-        if (syncing) return "No inbox conversations on this device. Inbox is syncing.";
-        if (page.Incomplete || page.More) return "No inbox conversations on this device. Inbox sync is incomplete.";
-        return "Inbox clear.";
+        if (unavailable || page == null) return ("Inbox status unavailable.", InboxEmptyAction.None);
+        if (page.Offline) return (Cached + " Offline.", InboxEmptyAction.None);
+        if (syncing) return (Cached + " Inbox is syncing.", null);
+        if (!NeedsConfirmation(page, unavailable, syncing)) return (Cached + " Inbox sync is incomplete.", InboxEmptyAction.None);
+        if (check is not { Finished: true }) return (Cached, null);
+        // Local mail that an empty Inbox leaves out is snoozed, even if another account can't be confirmed.
+        var hidden = check.Snoozed ? InboxEmptyAction.Snoozed : InboxEmptyAction.None;
+        if (check.Failed) return ("Inbox status unavailable.", hidden);
+        if (check.Partial) return (Cached + " Inbox sync is incomplete.", hidden);
+        return check.Snoozed ? ("Only snoozed mail is left in Inbox.", hidden) : ("Inbox clear.", InboxEmptyAction.Done);
     }
 }

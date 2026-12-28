@@ -50,6 +50,8 @@ internal sealed partial class Workspace
     private readonly TextBlock coverage = Theme.Text("", Theme.Secondary), syncNote = Theme.Text("", Theme.Secondary);
     private readonly TextBlock providerNote = Theme.Text("", Theme.Secondary);
     private (Location Place, MailPage? Page)? coverageResult;
+    private Button inboxLink = null!;
+    private InboxEmptyAction inboxAction;
     private readonly SearchSession results = new();
     private QuerySlot pages => results.Pages;
     private CollectionViewSource grouped = null!;
@@ -139,6 +141,9 @@ internal sealed partial class Workspace
             AutomationProperties.SetLiveSetting(note, AutomationLiveSetting.Polite);
             notes.Children.Add(note);
         }
+        inboxLink = Action("", FollowEmptyLink, quiet: true);
+        inboxLink.Visibility = Visibility.Collapsed;
+        notes.Children.Insert(1, inboxLink);
 
         findMore = Action("Find more online", () => SearchProvider(moreOnly: true), quiet: true);
         findMore.Visibility = Visibility.Collapsed;
@@ -470,7 +475,7 @@ internal sealed partial class Workspace
         nextOffset = 0;
         more.Visibility = Visibility.Collapsed;
         coverageResult = null;
-        SetNote(coverage, "");
+        ShowCoverage("");
         providerSearch = null;
         findMore.Visibility = Visibility.Collapsed;
         SetNote(providerNote, "");
@@ -556,8 +561,8 @@ internal sealed partial class Workspace
             if (older) more.Content = current.Kind == Kind.Reminders ? "More follow-ups" : "Older mail";
             more.Visibility = Shown(older);
             coverageResult = (current, page);
-            SetNote(coverage, Coverage(current.Kind, page));
-            if (!append && query == "" && current == Inbox) _ = RecordInbox(mail, Scope.ToArray());
+            if (!append && query == "" && current == Inbox && page != null) CheckInbox(page);
+            ShowCoverage(current.Kind, page);
             bool visible = dialog == null && composer == null && MailShown && listPane.Visibility == Visibility.Visible;
             bool waiting = results.WaitingForRows;
             if (waiting && (!visible || !(searching ? HasFocus(search) : HasFocus(menu))))
@@ -596,14 +601,14 @@ internal sealed partial class Workspace
             online.Cancel();
             results.CancelFocus();
             coverageResult = null;
-            SetNote(coverage, "Finish the filter. Dates look like after:2026-12-24.");
+            ShowCoverage("Finish the filter. Dates look like after:2026-12-24.");
             return true;
         }
         catch
         {
             results.CancelFocus();
             coverageResult = null;
-            SetNote(coverage, "Couldn’t load mail. Press F5 to try again.");
+            ShowCoverage("Couldn’t load mail. Press F5 to try again.");
             throw;
         }
         finally { pages.Finish(source); }
@@ -711,18 +716,68 @@ internal sealed partial class Workspace
 
     private void RefreshInboxCoverage()
     {
-        if (ShowingInboxCoverage) SetNote(coverage, Coverage(Kind.Mail, coverageResult!.Value.Page));
+        if (ShowingInboxCoverage) ShowCoverage(Kind.Mail, coverageResult!.Value.Page);
+    }
+
+    private Task FollowEmptyLink()
+    {
+        if (closing || Rows.Any() || !results.Matches(mail, accounts, AccountId, Query)) return Task.CompletedTask;
+        return inboxAction switch
+        {
+            InboxEmptyAction.Done when ShowingInboxCoverage => Go(View.Archive),
+            InboxEmptyAction.Snoozed when ShowingInboxCoverage => Go(View.Snoozed),
+            InboxEmptyAction.ShowInbox when place == UnreadInbox && Query == "" => Go(Inbox),
+            InboxEmptyAction.ClearFilters when !composing && SearchFilters.WithoutFlags(Query) is { } rest => Find(rest, edit: true),
+            _ => Task.CompletedTask
+        };
+    }
+
+    private void ShowCoverage(Kind kind, MailPage? page)
+    {
+        if (kind == Kind.Mail && place == Inbox && Query == "" && !Rows.Any())
+        {
+            var (text, action) = InboxEmptyState.Describe(page, InboxUnavailable(), pump.Syncing, ConfirmedInbox(page));
+            // A refresh keeps the button and its focus in place until the new answer is known.
+            ShowCoverage(text, action ?? inboxAction);
+        }
+        else
+        {
+            var action = InboxEmptyAction.None;
+            if (kind == Kind.Mail && !Rows.Any())
+            {
+                if (Query == "" && place == UnreadInbox) action = InboxEmptyAction.ShowInbox;
+                else if (Query != "" && SearchFilters.WithoutFlags(Query) != null) action = InboxEmptyAction.ClearFilters;
+            }
+            ShowCoverage(Coverage(kind, page), action);
+        }
+    }
+
+    private void ShowCoverage(string text, InboxEmptyAction action = InboxEmptyAction.None)
+    {
+        SetNote(coverage, text);
+        if (inboxAction == action) return;
+        inboxAction = action;
+        if (action == InboxEmptyAction.None)
+        {
+            if (HasFocus(inboxLink))
+            {
+                if (searching) Enter(search);
+                else menu.Focus(FocusState.Programmatic);
+            }
+        }
+        else inboxLink.Content = action switch
+        {
+            InboxEmptyAction.Done => "Go to Done",
+            InboxEmptyAction.Snoozed => "View Snoozed",
+            InboxEmptyAction.ShowInbox => "Show Inbox",
+            InboxEmptyAction.ClearFilters => "Clear filters",
+            _ => throw new ArgumentOutOfRangeException(nameof(action))
+        };
+        inboxLink.Visibility = Shown(action != InboxEmptyAction.None);
     }
 
     private string Coverage(Kind kind, MailPage? page)
     {
-        if (kind == Kind.Mail && place == Inbox && Query == "" && !Rows.Any())
-        {
-            var scope = Scope.ToArray();
-            bool unavailable = scope.Length == 0 || scope.Any(account =>
-                pump.Problem(account.Id) != null || pump.PausedUntil(account.Id) != null);
-            return InboxEmptyState.Describe(page, unavailable, pump.Running);
-        }
         var parts = new List<string>();
         if (page?.Offline == true) parts.Add("Offline.");
         bool partial = providerSearch?.IncompleteAfter(page?.Incomplete) ?? (page?.Incomplete == true);

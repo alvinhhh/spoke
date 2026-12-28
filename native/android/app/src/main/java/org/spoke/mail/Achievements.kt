@@ -67,7 +67,7 @@ internal enum class InboxEmptyState(val title: String, val detail: String? = nul
     Checking("Checking Inbox"),
     Partial("No downloaded mail in Inbox"),
     Unconfirmed("No downloaded mail in Inbox", "Waiting for a complete sync."),
-    Unavailable("Inbox status unavailable", "Refresh Inbox or check account settings."),
+    Unavailable("Inbox status unavailable"),
     HiddenMail("No visible mail in Inbox", "Snoozed mail stays in the inbox count."),
 }
 

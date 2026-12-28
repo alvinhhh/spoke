@@ -782,6 +782,20 @@ internal static class LibraryTests
         await Same(new(After: day, Before: day.AddDays(1)),
             r => DateOnly.FromDateTime(DateTimeOffset.FromUnixTimeSeconds(r.At).UtcDateTime) == day);
         await Fails("invalid", () => mail.List(query: "after:soon"));
+        static string Date(DateOnly value) => value.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture);
+        foreach (var typed in new[]
+        {
+            $"after:{Date(day)} after:{Date(day.AddDays(-30))}", $"before:{Date(day.AddDays(1))} before:{Date(day.AddDays(30))}",
+            $"since:{Date(day.AddDays(-30))} date:{Date(day)}", $"sender:\"{rows[0].Sender}\"", "in:inbox has:attachments"
+        })
+        {
+            var filters = SearchFilters.Parse(typed);
+            var found = await Find(mail, query: typed);
+            That(found.Length > 0 && found.ToHashSet().SetEquals(await Find(mail, query: filters.ToQuery())), $"Filter form keeps {typed}");
+            That((await Find(mail, query: typed + " is:unread")).ToHashSet().SetEquals(
+                await Find(mail, query: (filters with { Unread = true }).ToQuery())), $"Filter form adds Unread to {typed}");
+        }
+        await Fails("invalid", () => mail.List(query: SearchFilters.Parse("from:\"\"").ToQuery()));
 
         await mail.SaveSearch("work", "Files", new SearchFilters(Attachment: true).ToQuery());
         await mail.SaveSearch("work", "Unread", "is:unread");

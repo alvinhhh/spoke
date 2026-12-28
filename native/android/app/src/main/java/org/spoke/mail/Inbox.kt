@@ -39,11 +39,10 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
@@ -236,14 +235,29 @@ private fun LazyListScope.end(vm: Mailbox) {
             if (problem == "search") null else "Try again") { vm.reload() }
     } else if (page == null) item("loading") { Waiting() }
     else if (page.rows.isEmpty()) item("empty") {
-        if (vm.folder == Folder.inbox && vm.terms.isEmpty() && !vm.unreadOnly) EmptyInbox(vm)
-        else Empty(when {
-            vm.incompleteSearch -> "No matches on this device"
-            vm.terms.isNotEmpty() -> "No matches for “${vm.terms}”"
-            vm.unreadOnly -> if (page.incomplete || page.offline) "No downloaded unread mail in Inbox" else "No unread mail in Inbox"
-            vm.folder == Folder.all -> "No mail"
-            else -> "Nothing in ${vm.folder.title}"
-        })
+        when {
+            vm.terms.isNotEmpty() -> {
+                val query = vm.query
+                val filtered = vm.searchTokens.hasFlags
+                val title = when {
+                    vm.incompleteSearch -> "No matches on this device"
+                    filtered -> "No matches"
+                    else -> "No matches for “${vm.terms}”"
+                }
+                EmptyResult(title) {
+                    if (filtered) EmptyAction("Clear filters") { vm.clearSearchFlags(query) }
+                }
+            }
+            vm.unreadOnly -> {
+                val title = if (page.incomplete || page.offline) "No downloaded unread mail in Inbox" else "No unread mail in Inbox"
+                EmptyResult(title) {
+                    EmptyAction("Show Inbox") { if (vm.unreadOnly) vm.toggleUnread() }
+                }
+            }
+            vm.folder == Folder.inbox -> EmptyInbox(vm)
+            vm.folder == Folder.all -> Empty("No mail")
+            else -> Empty("Nothing in ${vm.folder.title}")
+        }
     } else if (page.more) item("more") {
         LaunchedEffect(page.rows.size) { vm.more() }
         Waiting()
@@ -264,16 +278,38 @@ private fun LazyListScope.end(vm: Mailbox) {
 
 @Composable private fun EmptyInbox(vm: Mailbox) {
     val state = vm.emptyInboxState()
+    EmptyResult(state.title, state.detail, confirmed = state == InboxEmptyState.Clear) {
+        when (state) {
+            InboxEmptyState.Clear -> {
+                EmptyAction("Go to Done") { vm.choose(vm.filter, Folder.archive) }
+                vm.clearedInboxes().forEach {
+                    Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+                }
+            }
+            InboxEmptyState.HiddenMail -> EmptyAction("View Snoozed") { vm.choose(vm.filter, Folder.snoozed) }
+            InboxEmptyState.Unavailable -> EmptyAction("Refresh", vm::refresh)
+            else -> Unit
+        }
+    }
+}
+
+@Composable private fun EmptyResult(title: String, detail: String? = null, confirmed: Boolean = false, content: @Composable () -> Unit) {
     val colors = MaterialTheme.colorScheme
-    Column(Modifier.fillMaxWidth().padding(Edge).semantics { liveRegion = LiveRegionMode.Polite },
+    val type = MaterialTheme.typography
+    Column(Modifier.fillMaxWidth().padding(horizontal = ListEdge, vertical = Edge).semantics { liveRegion = LiveRegionMode.Polite },
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (state == InboxEmptyState.Clear) Icon(Icons.Outlined.CheckCircle, null, Modifier.size(32.dp), colors.primary)
-        Text(state.title, Modifier.semantics { heading() }, color = colors.onSurface,
-            style = MaterialTheme.typography.titleLarge)
-        state.detail?.let { Text(it, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium) }
-        vm.clearedInboxes().forEach { Text(it, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium) }
-        if (state == InboxEmptyState.Clear) TextButton(onClick = { vm.choose(vm.filter, Folder.archive) }) { Text("Go to Done") }
-        else if (state == InboxEmptyState.Unavailable) TextButton(onClick = vm::refresh) { Text("Refresh") }
+        if (confirmed) Icon(Icons.Outlined.CheckCircle, null, Modifier.size(32.dp), colors.primary)
+        Text(title, Modifier.semantics { heading() }, color = colors.onSurface,
+            style = if (LocalDensity.current.fontScale >= 1.3f) type.titleMedium else type.titleLarge)
+        detail?.let { Text(it, color = colors.onSurfaceVariant, style = type.bodyMedium) }
+        content()
+    }
+}
+
+@Composable private fun EmptyAction(label: String, onClick: () -> Unit) {
+    val width = if (LocalDensity.current.fontScale >= 1.3f) Modifier.fillMaxWidth() else Modifier
+    FilledTonalButton(onClick, width.heightIn(min = 48.dp)) {
+        Text(label, width, textAlign = TextAlign.Center)
     }
 }
 
@@ -472,12 +508,14 @@ private fun Mailbox.notes(): List<Note> = buildList {
     problem?.let { add(Note(MailError(it).description)) }
     if (stuck > 0) add(Note(if (stuck == 1) "1 message in the outbox needs attention." else "$stuck messages in the outbox need attention.",
         action = "Open outbox", perform = ::showStuck))
+    var offline = page?.offline == true
     accounts.filter { filter == null || it.id == filter }.forEach { account ->
         val health = sync.health[account.id] ?: return@forEach
         val name = labels[account.id]
         when (val code = health.problem) {
             // The note about the outbox covers a delivery that is not confirmed.
-            null, "offline", "uncertain" -> {}
+            null, "uncertain" -> {}
+            "offline" -> offline = true
             "unauthorized", "denied", "otherAccount", "addressChanged" -> add(Note("$name: ${MailError(code).description}", account.id, action = "Open settings") { show(Place.Settings) })
             "smtpLogin", "appPassword", "serverDenied", "certificate" -> add(Note("$name: ${MailError(code).description}", account.id, action = "Sign in again") { connectServers(account) })
             else -> add(Note("$name: ${MailError(code).description}", account.id))
@@ -490,7 +528,7 @@ private fun Mailbox.notes(): List<Note> = buildList {
         if (failed > 0) add(Note("$name: ${if (failed == 1) "1 change was" else "$failed changes were"} not accepted by the provider.",
             account.id, action = "Try again") { retry(account.id) })
     }
-    if (page?.offline == true || sync.health.values.any { it.problem == "offline" }) add(Note("Offline. Showing mail saved on this device.", problem = false))
+    if (offline) add(Note("Offline. Showing mail saved on this device.", problem = false))
 }
 @Composable private fun Notes(notes: List<Note>) = Column(Modifier.padding(horizontal = Edge)) {
     notes.forEach { note ->
@@ -673,25 +711,27 @@ private class Filters(vm: Mailbox) {
     var date by mutableStateOf<String?>(null)
     /** Whether the label filter is waiting for a name. */
     var label by mutableStateOf(false)
-    val items = listOf("Sender" to "from:", "Recipient" to "to:", "Subject" to "subject:", "Has files" to "has:attachment",
-        "Unread" to "is:unread", "Starred" to "is:starred").map { (name, text) -> Item(name) { vm.narrowSearch(text) } } +
-        Item("Label") { label = true } + Item("After a date") { date = "after:" } + Item("Before a date") { date = "before:" }
+    private val fields = listOf("Sender" to "from:", "Recipient" to "to:", "Subject" to "subject:")
+        .map { (name, text) -> Item(name) { vm.narrowSearch(text) } }
+    private val choices = listOf(Item("Label") { label = true }, Item("After a date") { date = "after:" },
+        Item("Before a date") { date = "before:" })
+    val items = fields + choices
+    val initial = fields + SearchFlag.entries.map { flag -> Item(flag.title) { vm.toggleSearch(flag) } } + choices
 }
 
 @Composable private fun SearchField(vm: Mailbox, filters: Filters) {
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
-    // Text can also come from a saved search or a filter. The cursor then belongs at its end.
-    var typed by remember(vm) { mutableStateOf(TextFieldValue(vm.query, TextRange(vm.query.length))) }
-    val value = if (typed.text == vm.query) typed else TextFieldValue(vm.query, TextRange(vm.query.length))
-    // A saved search or a filter can replace the value independently of the keyboard.
-    SideEffect { if (vm.query == value.text && typed.text != value.text) typed = value }
+    val value = vm.searchInput
     LaunchedEffect(vm.query) { if (vm.query.isEmpty() || vm.query.endsWith(':')) focus.requestFocus() }
     MailSearchBar {
         Action(Icons.AutoMirrored.Outlined.ArrowBack, "Close search", onClick = vm::closeSearch)
         val colors = MaterialTheme.colorScheme
         val style = MaterialTheme.typography.bodyLarge
-        BasicTextField(value, { if (vm.editSearch(typed.text, it.text)) typed = it }, Modifier.weight(1f).padding(horizontal = 4.dp).focusRequester(focus),
+        // The keyboard can send several edits before the next frame.
+        var previous = value.text
+        BasicTextField(value, { if (vm.editSearch(previous, it)) previous = it.text },
+            Modifier.weight(1f).padding(horizontal = 4.dp).focusRequester(focus),
             textStyle = style.copy(color = colors.onSurface), singleLine = true, cursorBrush = SolidColor(colors.primary),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search), keyboardActions = KeyboardActions { keyboard?.hide() }) { text ->
             Box(Modifier.heightIn(min = 48.dp), contentAlignment = Alignment.CenterStart) {
@@ -702,6 +742,15 @@ private class Filters(vm: Mailbox) {
         if (vm.query.isNotEmpty()) {
             Action(Icons.Outlined.Close, "Clear search") { vm.search("", 0) }
             Overflow(filters.items, "Add a filter", Symbols.Filter)
+        }
+    }
+    if (vm.terms.isNotEmpty()) {
+        HStack(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = ListEdge), Arrangement.spacedBy(8.dp)) {
+            for (flag in SearchFlag.entries) {
+                val active = flag in vm.searchTokens
+                val action = if (active) "Remove filter" else "Apply filter"
+                FilterOption(flag.title, active, Modifier.semantics { onClick(action, null) }) { vm.toggleSearch(flag) }
+            }
         }
     }
     Spacer(Modifier.height(8.dp))
@@ -718,7 +767,7 @@ private class Filters(vm: Mailbox) {
             }) { vm.run(search) }
         }
         Heading("Filters", label)
-        val (left, right) = filters.items.chunked((filters.items.size + 1) / 2)
+        val (left, right) = filters.initial.chunked((filters.initial.size + 1) / 2)
         Columns({ left.forEach { Cell(it.text, onClick = it.action) } }, { right.forEach { Cell(it.text, onClick = it.action) } })
     }
 }

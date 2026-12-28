@@ -122,11 +122,14 @@ class ScreenTest {
 
     @Test fun noUnreadMailIsNotAnEmptyInbox() {
         start { fake.install().messages.replaceAll { it.copy(unread = false) } }
+        tap("Inbox"); tap("alex@northwind.example")
         unreadFilter.performClick()
         shown("No unread mail in Inbox")
         rule.onNodeWithText("Inbox clear").assertDoesNotExist()
-        unreadFilter.performClick()
+        tap("Show Inbox")
+        unreadFilter.assertIsNotSelected()
         quote.assertIsDisplayed()
+        weekend.assertDoesNotExist()
     }
 
     @Test fun unreadFilterSaysWhenMailIsMissing() {
@@ -745,6 +748,46 @@ class ScreenTest {
         row("Annual filing renewal").assertIsDisplayed()
         back()
         quote.assertIsDisplayed()
+    }
+
+    @Test fun searchFilterChipsReflectTypedFlagsAndLetTypingContinueAtTheCaret() {
+        start()
+        touch("Search")
+        tap("Unread")
+        unreadFilter.assertIsSelected().performClick()
+        val field = rule.onNode(hasSetTextAction())
+        field.performTextInput("report")
+        field.performTextInputSelection(androidx.compose.ui.text.TextRange(3))
+        for (title in listOf("Unread", "Starred", "Has files")) {
+            val chip = rule.onNode(hasText(title) and hasClickAction() and
+                SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Checkbox))
+            chip.assertIsNotSelected().performClick().assertIsSelected()
+            assertEquals("Remove filter", chip.fetchSemanticsNode().config[SemanticsActions.OnClick].label)
+            chip.performClick().assertIsNotSelected()
+        }
+        field.performTextInput("X")
+        field.assertTextContains("repXort")
+        field.performTextReplacement("""label:"Team is:unread" HAS:attachments""")
+        unreadFilter.assertIsNotSelected()
+        rule.onNodeWithText("Has files").assertIsSelected().performClick()
+        field.assertTextContains("label:\"Team is:unread\"")
+    }
+
+    @Test fun emptySearchClearsOnlyQuickFiltersAndKeepsTheSearchOpen() {
+        start()
+        unreadFilter.performClick()
+        touch("Search")
+        val field = rule.onNode(hasSetTextAction())
+        val words = """Cc:"Lee Park" subject:"Team is:unread" before:2026-12-25"""
+        field.performTextInput("is:unread $words is:starred has:attachments")
+        idle(500)
+        rule.onNodeWithText("Show Inbox").assertDoesNotExist()
+        tap("Clear filters")
+        field.assertTextEquals(words)
+        unreadFilter.assertIsNotSelected()
+        rule.onNodeWithText("Clear filters").assertDoesNotExist()
+        touch("Close search")
+        unreadFilter.assertIsSelected()
     }
 
     @Test fun searchOffersFiltersForPeopleWhoDoNotKnowTheWords() {

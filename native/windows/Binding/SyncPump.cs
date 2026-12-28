@@ -28,6 +28,11 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
 
     public TimeSpan Interval { get; set; } = TimeSpan.FromMinutes(1);
     public bool Running { get; private set; }
+    // Run also looks for due mail without a sync. Only an exchange with a provider leaves the inbox in doubt.
+    public bool Syncing => lanes.Values.Any(lane => lane.Pulling);
+    public event Action? Started;
+    // Moves on after every attempt, whether or not it changed any mail.
+    public long Revision => revision;
     public string? Problem(string accountId) => lanes.GetValueOrDefault(accountId)?.Problem;
     public DateTimeOffset? PausedUntil(string accountId) =>
         lanes.TryGetValue(accountId, out var lane) && lane.Blocked > clock.GetUtcNow() ? lane.Blocked : null;
@@ -83,6 +88,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                 lane.Completed = 0;
                 try
                 {
+                    Started?.Invoke();
                     await Pull(account, lane, changed, ct);
                     lane.LastAttempt = clock.GetUtcNow();
                     lane.Completed = ++revision;
@@ -123,6 +129,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                 limit.CancelAfter(CheckLimit);
                 try
                 {
+                    Started?.Invoke();
                     var access = await secret(account, limit.Token);
                     limit.Token.ThrowIfCancellationRequested();
                     // Token refresh can outlive the reminder or the mailbox it belongs to.

@@ -3,6 +3,7 @@ package org.spoke.mail
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
@@ -76,6 +77,52 @@ class ArchiveNoticeTest {
             assertEquals(Folder.archive, vm.folder)
         }
         rule.onNode(hasText("Done") and isHeading()).assertIsDisplayed()
+    }
+
+    @Test fun hiddenMailOpensSnoozedForTheSameAccountAtLargeText() {
+        RuntimeEnvironment.setFontScale(2f)
+        start {
+            for (mail in fake.messages.filter { it.folder == "inbox" }) {
+                fake.snoozed[ThreadKey(mail.accountId, mail.threadId)] = fake.now() + 3600
+            }
+        }
+        rule.runOnIdle { vm.narrow("personal") }
+        rule.waitForIdle()
+        rule.onNodeWithText("Inbox clear").assertDoesNotExist()
+        rule.onNodeWithText("Go to Done").assertDoesNotExist()
+        for (text in listOf("No visible mail in Inbox", "View Snoozed")) {
+            val layouts = mutableListOf<TextLayoutResult>()
+            rule.onNodeWithText(text, useUnmergedTree = true)
+                .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+            val layout = layouts.single()
+            assertFalse("$text overflowed ${layout.size} (${layout.lineCount} lines, width=${layout.didOverflowWidth}, height=${layout.didOverflowHeight})",
+                layout.hasVisualOverflow)
+        }
+        val action = rule.onNodeWithText("View Snoozed").performScrollTo().assertIsDisplayed()
+        val bounds = action.getBoundsInRoot()
+        val root = rule.onRoot().getBoundsInRoot()
+        assertTrue(bounds.left >= root.left && bounds.right <= root.right && bounds.bottom - bounds.top >= 48.dp)
+        action.performClick()
+        rule.waitForIdle()
+        rule.runOnIdle {
+            assertEquals("personal", vm.filter)
+            assertEquals(Folder.snoozed, vm.folder)
+            assertTrue(vm.page!!.rows.any { it.key == weekend })
+        }
+    }
+
+    @Test fun unavailableInboxCanRefreshWithoutOfferingDoneOrSnoozed() {
+        start {
+            fake.messages.removeAll { it.folder == "inbox" }
+            fake.failures["achievements"] = "unavailable"
+        }
+        rule.onNodeWithText("Inbox status unavailable").assertIsDisplayed()
+        rule.onNodeWithText("Go to Done").assertDoesNotExist()
+        rule.onNodeWithText("View Snoozed").assertDoesNotExist()
+        fake.failures.remove("achievements")
+        rule.onNodeWithText("Refresh").performClick()
+        rule.onNodeWithText("Inbox clear").assertIsDisplayed()
+        rule.onNodeWithText("Refresh").assertDoesNotExist()
     }
 
     @Test fun incompleteInboxShowsDownloadedScopeWithoutClearOrDoneNavigation() {

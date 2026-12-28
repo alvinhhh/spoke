@@ -141,7 +141,7 @@ Choose **Send later** and pick a time. **Schedule** keeps the thread in your inb
   <a href="../.github/readme/mac-change-time.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a97c808c614fc5f35258a4ea2c15c3d31613a64c/.github/readme/mac-change-time.png" width="49%" alt="The current delivery time and the proposed time one hour later"></a>
 </p>
 
-Check the sending address in the conversation or in **Outbox**. Choose **Change time** to reschedule. On Mac, **+1 hour** and **+1 day** start from the scheduled time. Choose **Cancel and edit** to stop delivery and reopen the draft.
+Check the sending address in the conversation or in **Outbox**. Choose **Change time** to reschedule. For an upcoming send, **+1 hour** and **+1 day** count from the scheduled time. Choose **Cancel and edit** to stop delivery and reopen the draft.
 
 ## Saved drafts
 
@@ -166,13 +166,13 @@ Open the source of a suggestion to check the price and attachment. [Writing tool
 
 ## Organization
 
-Click **Done** or press **E** to archive a conversation. Press **Z** to undo. Later, open **Done** and choose **Inbox** to bring it back.
+Click **Done** or press **E** to archive a conversation. Press **Z** to undo. Later, open **Done** and choose **Move to Inbox** to bring it back.
 
 On Mac, **Select all** selects the conversations loaded in the list. Choose **Clear selection** to start over.
 
 <p align="center">
-  <a href="../.github/readme/mac-done.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-done.png" width="49%" alt="The next conversation is selected and Undo appears below the list"></a>
-  <a href="../.github/readme/mac-selection.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@8bb5eb2aa34d66938f9dd770cb6fea54070f59d8/.github/readme/mac-selection.png" width="49%" alt="24 conversations selected on Mac with Done, Snooze and Move or label in the sidebar"></a>
+  <a href="../.github/readme/mac-done.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4d3e0c171caadae3e6bc2e5782bd84af572cc2c3/.github/readme/mac-done.png" width="49%" alt="The next conversation is selected and Undo appears below the list"></a>
+  <a href="../.github/readme/mac-selection.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4d3e0c171caadae3e6bc2e5782bd84af572cc2c3/.github/readme/mac-selection.png" width="49%" alt="24 conversations selected on Mac with Done, Snooze and Move or label in the sidebar"></a>
 </p>
 
 <p align="center">

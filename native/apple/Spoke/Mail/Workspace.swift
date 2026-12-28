@@ -10,7 +10,7 @@ struct Notice: Identifiable {
 @MainActor @Observable
 final class Workspace {
     enum Screen: String, Identifiable {
-        case folders, commands, options, accounts, autoLabels, related, drafts, threadDrafts, outbox, chooseFrom, snooze, followUp, label, saved, ai, connect, servers
+        case folders, commands, options, accounts, autoLabels, related, drafts, threadDrafts, outbox, chooseFrom, snooze, followUp, label, saved, ai, connect, firstServer, servers
         var id: String { rawValue }
         var isSettings: Bool { self == .options || self == .accounts }
     }
@@ -332,8 +332,10 @@ final class Workspace {
         }
     }
 
-    // Commands use an overlay on the Mac. It never fires a sheet dismissal.
+    // First sign-in stays in the window, including while loadAccounts publishes
+    // the new account and is still loading its status and folders.
     var presentedSheet: Screen? {
+        if sheet == .firstServer { return nil }
         #if os(macOS)
         if sheet == .commands { return nil }
         #endif
@@ -652,11 +654,11 @@ final class Workspace {
 
     #endif
 
-    func signIn(_ provider: MailProvider, existing: MailAccount? = nil) {
+    func signIn(_ provider: MailProvider, existing: MailAccount? = nil, loginHint: String? = nil) {
         guard let engine, !working else { return }
         if provider.isStandard {
             serverAccount = existing
-            sheet = .servers
+            sheet = existing == nil && accounts.isEmpty ? .firstServer : .servers
             return
         }
         working = true
@@ -664,7 +666,7 @@ final class Workspace {
         Task {
             defer { working = false; signingIn = false }
             do {
-                let account = try await access.connect(provider, engine: engine, existing: existing)
+                let account = try await access.connect(provider, engine: engine, existing: existing, loginHint: loginHint)
                 try await loadAccounts()
                 sheet = nil
                 navigate(.inbox, account: account.id)

@@ -9,6 +9,7 @@ struct RootView: View {
         Binding(get: {
             model.presentedSheet
         }, set: { value in
+            if value == nil && model.sheet == .firstServer { return }
             #if os(macOS)
             if value == nil && model.sheet == .commands { return }
             #endif
@@ -33,6 +34,8 @@ struct RootView: View {
         Group {
             if model.loading {
                 ProgressView("Opening mail…").frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if model.sheet == .firstServer {
+                ServerSetup(existing: nil)
             } else if model.accounts.isEmpty {
                 ConnectionPane()
             } else {
@@ -163,10 +166,7 @@ struct ConnectionPane: View {
             ScrollView {
                 VStack(spacing: 30) {
                     if model.accounts.isEmpty {
-                        VStack(spacing: 10) {
-                            Emblem().frame(width: 64, height: 64).accessibilityHidden(true)
-                            Text("Spoke").font(.largeTitle.weight(.semibold)).accessibilityAddTraits(.isHeader)
-                        }
+                        SignInHeading()
                     }
                     if model.engine == nil && !MailRun.needsChoice {
                         recovery
@@ -262,7 +262,17 @@ struct ConnectionPane: View {
     }
 }
 
-private struct SignInStyle: ButtonStyle {
+struct SignInHeading: View {
+    var body: some View {
+        VStack(spacing: 10) {
+            Emblem().frame(width: 64, height: 64).accessibilityHidden(true)
+            Text("Spoke").font(.largeTitle.weight(.semibold)).accessibilityAddTraits(.isHeader)
+        }
+    }
+}
+
+struct SignInStyle: ButtonStyle {
+    var primary = false
     @Environment(\.isEnabled) private var enabled
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var hovering = false
@@ -270,11 +280,18 @@ private struct SignInStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
         let active = hovering && enabled
+        let surface = primary ? (enabled ? MailColor.accent : MailColor.field)
+            : configuration.isPressed ? MailColor.line : active ? MailColor.field : Color.clear
         configuration.label
-            .foregroundStyle(MailColor.ink)
-            .background(configuration.isPressed ? MailColor.line : active ? MailColor.field : Color.clear, in: shape)
+            .foregroundStyle(!enabled ? MailColor.secondary : primary ? MailColor.accentInk : MailColor.ink)
+            .background(surface, in: shape)
             .overlay {
-                shape.strokeBorder(MailColor.secondary.opacity(contrast == .increased ? 0.85 : active ? 0.6 : 0.33))
+                if !primary || contrast == .increased {
+                    shape.strokeBorder(MailColor.secondary.opacity(contrast == .increased ? 0.85 : active ? 0.6 : 0.33))
+                }
+                if primary && enabled {
+                    shape.fill(MailColor.accentInk.opacity(configuration.isPressed ? 0.18 : active ? 0.09 : 0))
+                }
             }
             .onHover { hovering = $0 }
     }

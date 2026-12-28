@@ -1,7 +1,10 @@
 package org.spoke.mail
 
 import androidx.activity.compose.LocalActivity
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
@@ -22,6 +25,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -127,9 +131,19 @@ internal class Setup(
     val route get() = found?.takeIf { it.first == typed }?.second
     private val typed get() = address.text.trim().toString()
     var connecting by mutableStateOf(false); private set
-    /** An error code. */
-    var problem by mutableStateOf<String?>(null); private set
+    private var failure by mutableStateOf<String?>(null)
+    private var failedLookup by mutableStateOf<String?>(null)
+    val problem get() = failure.takeIf { failedLookup == null || failedLookup == typed }
     private var job: Job? = null
+
+    fun clearObsoleteLookup() {
+        if (step != Step.Address) return
+        if (failedLookup != null && failedLookup != typed) {
+            failedLookup = null
+            failure = null
+        }
+        if (found?.first != typed) found = null
+    }
 
     init { if (expected != null) loadServers(expected) }
 
@@ -154,14 +168,17 @@ internal class Setup(
 
     private fun work(lookup: String? = null, action: suspend CoroutineScope.() -> Unit) {
         job?.cancel()
-        problem = null
+        failure = null
         val next = scope.launch(start = CoroutineStart.LAZY) {
             try { action() }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (!current()) return@launch
                 if (load == Load.Loading) load = Load.Failed
-                else if (lookup == null || (step == Step.Address && lookup == typed)) problem = e.connecting().code
+                else if (lookup == null || (step == Step.Address && lookup == typed)) {
+                    failedLookup = lookup
+                    failure = e.connecting().code
+                }
             }
         }
         job = next
@@ -182,13 +199,16 @@ internal class Setup(
         val email = typed
         found = null
         if (visitedServers && formAddress == email) {
-            problem = null
+            failure = null
             step = Step.Servers
             return
         }
         discardForm()
         work(lookup = email) {
-            val answer = try { engine.mailSettings(email) } catch (e: MailError) { throw if (e.code == "invalid") MailError("email") else e }
+            if (email.isEmpty()) throw MailError(INCOMPLETE_ADDRESS)
+            val answer = try { engine.mailSettings(email) } catch (e: MailError) {
+                throw if (e.code == "invalid") MailError(INCOMPLETE_ADDRESS) else e
+            }
             if (!current() || step != Step.Address || email != typed) return@work
             val settings = answer.settings
             if (settings == null) { found = email to answer; return@work }
@@ -219,7 +239,7 @@ internal class Setup(
         if (step != Step.Connect || connecting || different == differentSmtpPassword) return
         clearPasswords()
         differentSmtpPassword = different
-        problem = null
+        failure = null
     }
 
     private fun confirm(savedMode: Boolean? = null) {
@@ -229,14 +249,14 @@ internal class Setup(
         savedSeparate = savedMode
         differentSmtpPassword = expected != null && savedMode != false
         confirmation = servers
-        problem = null
+        failure = null
         step = Step.Connect
     }
 
     fun edit() {
         if (step != Step.Connect || connecting || expected != null) return
         clearConfirmation()
-        problem = null
+        failure = null
         visitedServers = true
         step = Step.Servers
     }
@@ -290,9 +310,11 @@ internal class Setup(
         clearPasswords()
     }
 
+    val incompleteAddress get() = step == Step.Address && problem == INCOMPLETE_ADDRESS
+
     /** Returns false when there is no step before this one. */
     fun back(): Boolean {
-        problem = null
+        failure = null
         val cancelling = connecting
         stop()
         if (cancelling) return true
@@ -321,6 +343,14 @@ internal fun Throwable.connecting() = MailError(when (code) {
     else -> code
 })
 
+/** Waits for what was just added to be laid out, because it moves the end. */
+private suspend fun ScrollState.toEnd() {
+    withFrameNanos {}
+    animateScrollTo(maxValue)
+}
+
+private val SetupWidth = 460.dp
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable internal fun SetupPage(vm: Mailbox, setup: Setup, messages: SnackbarHostState, modifier: Modifier = Modifier) {
     val scroll = key(setup.step) { rememberScrollState() }
@@ -329,21 +359,24 @@ internal fun Throwable.connecting() = MailError(when (code) {
         Setup.Step.Servers -> "Mail servers"
         Setup.Step.Connect -> "Confirm mail servers"
     }
-    // A problem appears next to the button that led to it.
-    LaunchedEffect(setup.problem) { if (setup.problem != null) scroll.animateScrollTo(scroll.maxValue) }
-    BoxWithConstraints(modifier.imePadding().semantics { paneTitle = pane }) {
+    // A problem appears next to the button that led to it. The address step shows its own field instead.
+    LaunchedEffect(setup.problem) { if (setup.problem != null && !setup.incompleteAddress) scroll.toEnd() }
+    // Another sign-in comes with an explanation and its own button, which a keyboard would hide.
+    LaunchedEffect(setup.route) { if (setup.route != null) scroll.toEnd() }
+    BoxWithConstraints(modifier.widthIn(max = SetupWidth).imePadding().semantics { paneTitle = pane }) {
         // A wrapped action bar and the keyboard can otherwise leave no room for the focused field.
         val scrollActions = maxHeight < 320.dp
+        val barHeight = if (scrollActions && LocalDensity.current.fontScale < 1.3f) 48.dp else TopAppBarDefaults.TopAppBarExpandedHeight
         Scaffold(topBar = {
             Bar(scroll.canScrollBackward) {
                 TopAppBar(title = { Text(if (setup.expected == null) "Add account" else "Sign in again", Modifier.semantics { heading() }) }, navigationIcon = {
                     Action(Icons.AutoMirrored.Outlined.ArrowBack, "Back", Modifier.padding(start = 4.dp), onClick = vm::back)
-                })
+                }, expandedHeight = barHeight)
             }
-        }, bottomBar = { if (!scrollActions) SetupActions(vm, setup) }, snackbarHost = { SnackbarHost(messages) }) { padding ->
+        }, bottomBar = { if (!scrollActions && setup.step != Setup.Step.Address) SetupActions(setup) }, snackbarHost = { SnackbarHost(messages) }) { padding ->
             Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).verticalScroll(scroll)) {
                 SetupFields(vm, setup)
-                if (scrollActions) SetupActions(vm, setup)
+                if (scrollActions && setup.step != Setup.Step.Address) SetupActions(setup)
             }
         }
     }
@@ -361,14 +394,13 @@ internal fun Throwable.connecting() = MailError(when (code) {
                 Setup.Load.Idle -> setup.confirmation?.let { ConnectStep(setup, it) }
             }
         }
-        // An address that is not one is marked on its own field.
-        setup.problem?.takeUnless { setup.step == Setup.Step.Address && it == INCOMPLETE_ADDRESS }?.let {
+        setup.problem?.takeUnless { setup.incompleteAddress }?.let {
             Problem(MailError(it).description, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         }
+        if (setup.step == Setup.Step.Address) AddressAction(vm, setup)
     }
 }
 
-/** The engine's code for an address it cannot look up. */
 private const val INCOMPLETE_ADDRESS = "email"
 
 /** Something that is under way, beside the words that say what. */
@@ -378,10 +410,18 @@ private const val INCOMPLETE_ADDRESS = "email"
         Text(text, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color, style = MaterialTheme.typography.bodyMedium)
     }
 
-/** One filled button: the next step. */
-@Composable private fun SetupActions(vm: Mailbox, setup: Setup) {
-    if (setup.load == Setup.Load.Loading) return
+@Composable private fun ColumnScope.AddressAction(vm: Mailbox, setup: Setup) {
     val activity = LocalActivity.current
+    val provider = setup.route?.provider?.takeIf(vm::available)
+    val below = Modifier.padding(top = 16.dp)
+    if (provider != null) ProviderButton(provider, activity != null, below) {
+        vm.signIn(activity!!, provider, address = setup.address.text.trim().toString())
+    } else MainButton("Continue", below.align(Alignment.End), setup.route == null, setup::find)
+}
+
+/** One filled button: the next step. */
+@Composable private fun SetupActions(setup: Setup) {
+    if (setup.load == Setup.Load.Loading) return
     val edge = Modifier.padding(horizontal = Edge - 12.dp)
     val editable = setup.step == Setup.Step.Connect && setup.expected == null
     ActionBar(if (editable || setup.connecting) Arrangement.SpaceBetween else Arrangement.End) {
@@ -392,11 +432,8 @@ private const val INCOMPLETE_ADDRESS = "email"
             TextButton(onClick = setup::stop) { Text("Cancel") }
         } else {
             if (editable) TextButton(onClick = setup::edit) { Text("Edit servers") }
-            val provider = setup.route?.provider?.takeIf(vm::available)
             when (setup.step) {
-                Setup.Step.Address -> if (provider != null) ProviderButton(provider, activity != null, edge) {
-                    vm.signIn(activity!!, provider, address = setup.address.text.trim().toString())
-                } else MainButton("Continue", edge, setup.address.text.isNotBlank() && setup.route == null, setup::find)
+                Setup.Step.Address -> Unit
                 Setup.Step.Servers -> MainButton("Continue", edge, setup.form?.settings != null, setup::review)
                 Setup.Step.Connect -> {
                     val field = setup.password
@@ -410,12 +447,11 @@ private const val INCOMPLETE_ADDRESS = "email"
 
 internal val Provider.company get() = if (this == Provider.gmail) "Google" else "Microsoft"
 
-private fun MailSettings.explanation(available: Boolean) = when {
-    provider != null -> if (available) "This address uses ${provider.company}’s own sign-in."
-        else "This address requires ${provider.company} sign-in, which is unavailable."
-    restriction == "bridge" -> "This provider’s mail opens only through its own bridge app. Spoke cannot connect to it."
-    restriction == "closed" -> "This provider’s mail opens only in its own apps. Spoke cannot connect to it."
-    else -> "This provider needs a sign-in that Spoke does not have."
+private fun MailSettings.unavailableReason() = when {
+    provider != null -> "This address requires ${provider.company} sign-in, which is unavailable."
+    restriction == "bridge" -> "This provider requires a desktop bridge."
+    restriction == "closed" -> "This provider only supports its own apps."
+    else -> "Spoke doesn’t support this sign-in method."
 }
 
 @Composable private fun Note(text: String, modifier: Modifier = Modifier) =
@@ -423,15 +459,28 @@ private fun MailSettings.explanation(available: Boolean) = when {
 
 @Composable private fun AddressStep(vm: Mailbox, setup: Setup) {
     val focus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { focus.requestFocus() }
+    LaunchedEffect(setup) {
+        focus.requestFocus()
+        snapshotFlow { setup.address.text.toString() }.collect { setup.clearObsoleteLookup() }
+    }
+    val view = remember { BringIntoViewRequester() }
+    val refused = setup.incompleteAddress
+    LaunchedEffect(refused) {
+        if (!refused) return@LaunchedEffect
+        focus.requestFocus()
+        // Let the field grow by its message first, so that both come into view.
+        withFrameNanos {}
+        view.bringIntoView()
+    }
     val route = setup.route
-    Input(setup.address, "Email address", KeyboardType.Email, Modifier.fillMaxWidth().focusRequester(focus), ImeAction.Go,
-        refused = setup.problem?.takeIf { it == INCOMPLETE_ADDRESS }?.let { MailError(it).description }) { setup.find() }
+    Input(setup.address, "Email address", KeyboardType.Email,
+        Modifier.fillMaxWidth().bringIntoViewRequester(view).focusRequester(focus), ImeAction.Go,
+        refused = if (refused) MailError(INCOMPLETE_ADDRESS).description else null) { setup.find() }
     route?.let {
         val available = route.provider?.let(vm::available) == true
-        Text(route.explanation(available),
-            Modifier.padding(top = 16.dp).semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyLarge)
-        if (available) Note(MAIL_ACCESS, Modifier.padding(top = 8.dp))
+        val explanation = Modifier.padding(top = 16.dp).semantics { liveRegion = LiveRegionMode.Polite }
+        if (available) Note(MAIL_ACCESS, explanation)
+        else Text(route.unavailableReason(), explanation, style = MaterialTheme.typography.bodyLarge)
     }
 }
 
@@ -453,7 +502,7 @@ private fun MailSettings.explanation(available: Boolean) = when {
 @Composable private fun ServersStep(form: ServerForm, known: Boolean) {
     var typing by remember { mutableStateOf(false) }
     val smtpFocus = remember { FocusRequester() }
-    if (!known) Note("Spoke does not know the servers for this address. Your provider lists them in its help pages.", Modifier.padding(bottom = 16.dp))
+    if (!known) Note("Enter the server names from your mail provider.", Modifier.padding(bottom = 16.dp))
     Heading("Incoming mail")
     Line("Incoming protocol", detail = form.provider.protocol, inset = 0.dp) { typing = true }
     val showHints = known || form.provider == Provider.pop3 || form.host.text.isNotBlank() || form.smtpHost.text.isNotBlank()
@@ -490,7 +539,8 @@ private fun encryption(startTls: Boolean, incoming: Provider? = null) = when {
     Input(host, "$direction server", KeyboardType.Uri, hostModifier.fillMaxWidth(), hint = hint)
     Input(port, "$direction port", KeyboardType.Number, Modifier.fillMaxWidth().padding(top = 8.dp), digits = true)
     Input(user, "$direction user name", KeyboardType.Email, Modifier.fillMaxWidth().padding(top = 8.dp),
-        if (next == null) ImeAction.Done else ImeAction.Next, perform = next)
+        if (next == null) ImeAction.Done else ImeAction.Next,
+        hint = if (user.text.isBlank()) "Enter your user name." else null, perform = next)
 }
 
 /** Both servers in full, then their credentials. Nothing has been sent to them yet. */
@@ -509,13 +559,11 @@ private fun encryption(startTls: Boolean, incoming: Provider? = null) = when {
     }
     Text(servers.email, style = MaterialTheme.typography.titleMedium)
     if (setup.expected == null) Note(MAIL_ACCESS, Modifier.padding(vertical = 8.dp))
-    Note((if (separate) "Each server receives only its own app password."
-        else "Both servers receive the same app password.") +
-        if (setup.expected == null) "" else " To change servers, remove this account and add it again.")
     val incoming = encryption(servers.incomingStartTls, servers.provider)
     Destination("Incoming mail", servers.incomingHost, "${servers.provider.protocol}, port ${servers.incomingPort}, $incoming", servers.username)
     Destination("Outgoing mail", servers.smtpHost, "SMTP, port ${servers.smtpPort}, ${encryption(servers.startTls)}", servers.smtpUsername)
-    if (setup.expected == null) Note(if (servers.provider == Provider.pop3) "Drafts, moving mail to Done, labels and other changes stay on this device." else "Drafts stay on this device.",
+    if (setup.expected != null) Note("To change servers, remove this account and add it again.", Modifier.padding(top = 8.dp))
+    else Note(if (servers.provider == Provider.pop3) "Drafts, moving mail to Done, labels and other changes stay on this device." else "Drafts stay on this device.",
         Modifier.padding(top = 8.dp))
     Row(Modifier.fillMaxWidth().padding(top = 8.dp).toggleable(separate, enabled = !setup.connecting, role = Role.Checkbox,
         onValueChange = setup::useDifferentSmtpPassword).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -523,19 +571,20 @@ private fun encryption(startTls: Boolean, incoming: Provider? = null) = when {
         Text("Use a different password for SMTP", Modifier.weight(1f).padding(start = 8.dp, top = 12.dp, bottom = 12.dp),
             style = MaterialTheme.typography.bodyMedium)
     }
+    // Says where the passwords go before there is a field to type one in.
+    Note((if (separate) "Each server receives only its own app password." else "Both servers receive this app password.") +
+        " Create app passwords in your provider’s security settings. Do not use your normal password." +
+        when {
+            !setup.canRetrySaved -> ""
+            separate -> " Leave both fields empty to retry the saved passwords."
+            else -> " Leave this field empty to retry the saved password."
+        }, Modifier.padding(top = 8.dp))
     key(field, outgoingField) {
         PasswordInput(field, if (separate) "Incoming app password" else "App password", !setup.connecting,
             if (separate) ImeAction.Next else ImeAction.Done, next = if (separate) { { outgoingFocus.requestFocus() } } else null)
         if (separate) PasswordInput(outgoingField, "SMTP app password", !setup.connecting, ImeAction.Done,
             Modifier.focusRequester(outgoingFocus))
     }
-    val support = "Create app passwords in your provider’s security settings. Do not use your normal password." +
-        when {
-            !setup.canRetrySaved -> ""
-            separate -> " Leave both fields empty to retry the saved passwords."
-            else -> " Leave this field empty to retry the saved password."
-        }
-    Note(support, Modifier.padding(top = 8.dp))
 }
 
 @Composable private fun PasswordInput(state: TextFieldState, label: String, enabled: Boolean,

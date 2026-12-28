@@ -2,8 +2,11 @@ package org.spoke.mail
 
 import android.os.Bundle
 import android.os.Parcel
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.height
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.*
@@ -34,6 +37,103 @@ class SetupScreenTest {
         tap("Other email account")
         input("Email address").performTextInput(FASTMAIL.email)
         tap("Continue")
+    }
+
+    private val refusal = "Enter a complete email address."
+    private fun shownRefusal() = rule.onNodeWithText(refusal, useUnmergedTree = true).assertWhole()
+    private fun SemanticsNodeInteraction.assertWhole() = assertIsDisplayed().also {
+        assertEquals(getUnclippedBoundsInRoot().height.value, getBoundsInRoot().height.value, 1f)
+    }
+
+    private fun openAddress() =
+        rule.onNode(hasText("Other email account") and hasClickAction()).performScrollTo().performClick()
+
+    private fun blankAddressIsRefusedInView() {
+        host.settings = Settings(sample = false)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openAddress()
+            input("Email address").assertIsFocused()
+            rule.onNode(hasText("Continue") and hasClickAction()).performScrollTo().performClick()
+            shownRefusal()
+            input("Email address").assertIsFocused().assertIsDisplayed()
+                .assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Error))
+            rule.onNodeWithContentDescription("Back").assertIsDisplayed()
+            input("Email address").performTextInput("s")
+            rule.onNodeWithText(refusal, useUnmergedTree = true).assertDoesNotExist()
+            input("Email address").performTextReplacement("")
+            rule.onNodeWithText(refusal, useUnmergedTree = true).assertDoesNotExist()
+            input("Email address").performTextInput("s")
+            input("Email address").performImeAction()
+            shownRefusal()
+            input("Email address").performTextReplacement(FASTMAIL.email)
+            rule.onNode(hasText("Continue") and hasClickAction()).performScrollTo().performClick()
+            input("App password").assertExists()
+            assertTrue(host.fake.operations("connectStandard").isEmpty())
+        }
+    }
+
+    @Test fun blankAddressIsRefusedOnItsFocusedFieldUntilItChanges() = blankAddressIsRefusedInView()
+
+    // About what a phone on its side has left above its keyboard.
+    @Config(qualifiers = "w800dp-h180dp-land-420dpi")
+    @Test fun blankAddressStaysInViewInAShortWindow() = blankAddressIsRefusedInView()
+
+    @Config(qualifiers = "w320dp-h400dp-420dpi")
+    @Test fun blankAddressStaysInViewWithTheLargestText() {
+        val original = RuntimeEnvironment.getFontScale()
+        RuntimeEnvironment.setFontScale(2f)
+        try { blankAddressIsRefusedInView() } finally { RuntimeEnvironment.setFontScale(original) }
+    }
+
+    @Config(qualifiers = "w800dp-h180dp-land-420dpi")
+    @Test fun anotherSignInComesIntoViewInAShortWindow() {
+        host.settings = Settings(sample = false)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openAddress()
+            input("Email address").performTextInput("sam@gmail.com")
+            input("Email address").performImeAction()
+            rule.onNode(hasText("Sign in with Google") and hasClickAction()).assertWhole()
+            assertNull(host.google.asked)
+        }
+    }
+
+    @Config(qualifiers = "w1280dp-h800dp-land-mdpi")
+    @Test fun tabletKeepsFieldsNarrowAndTheirActionsClose() {
+        host.settings = Settings(sample = false)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openAddress()
+            fun column(label: String) = input(label).getUnclippedBoundsInRoot().also {
+                assertTrue("$label is ${it.right - it.left} wide", it.right - it.left <= 412.dp)
+            }
+            val address = column("Email address")
+            val next = rule.onNode(hasText("Continue") and hasClickAction()).getUnclippedBoundsInRoot()
+            assertTrue("Continue starts ${next.top - address.bottom} below", next.top - address.bottom in 0.dp..32.dp)
+            assertEquals(address.right.value, next.right.value, 1f)
+            input("Email address").performTextInput(FASTMAIL.email)
+            tap("Continue")
+            val password = column("App password")
+            assertEquals(address.left.value, password.left.value, 1f)
+            connect().assertIsDisplayed()
+            tap("Edit servers")
+            for (label in listOf("Incoming server", "Incoming port", "Outgoing user name")) column(label)
+            input("Incoming user name").performScrollTo().performTextClearance()
+            rule.onNodeWithText("Enter your user name.", useUnmergedTree = true).assertIsDisplayed()
+            rule.onNode(hasText("Continue") and hasClickAction()).assertIsNotEnabled()
+        }
+    }
+
+    @Test fun destinationsEncryptionAndPasswordUseComeBeforeThePasswordField() {
+        host.settings = Settings(sample = false)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            review()
+            fun bottom(text: String) = rule.onNodeWithText(text, substring = true, useUnmergedTree = true).getUnclippedBoundsInRoot().bottom
+            fun before(label: String, text: String) = assertTrue("$text is not above $label",
+                bottom(text) <= input(label).getUnclippedBoundsInRoot().top)
+            for (text in listOf(FASTMAIL.incomingHost, "IMAP, port 993, TLS", FASTMAIL.smtpHost, "SMTP, port 465, TLS",
+                "Both servers receive this app password.", "Do not use your normal password.")) before("App password", text)
+            tap(separate)
+            before("Incoming app password", "Each server receives only its own app password.")
+        }
     }
 
     @Test fun reviewStartsWithOnePasswordAndSeparateModeRequiresBothWithNextAndDoneActions() {

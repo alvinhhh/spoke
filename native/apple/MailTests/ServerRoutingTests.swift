@@ -17,6 +17,47 @@ final class ServerRoutingTests: XCTestCase {
         try? FileManager.default.removeItem(at: folder)
     }
 
+    func testFirstConnectionStaysInPlaceWhileTheNewAccountLoads() {
+        let workspace = Workspace()
+        workspace.engine = engine
+        workspace.signIn(.imap)
+        XCTAssertEqual(workspace.sheet, .firstServer)
+        XCTAssertNil(workspace.presentedSheet)
+        let account = MailAccount(id: "desk", provider: .imap, email: "desk@example.test",
+                                  name: "", aliases: [], signature: "", sample: false)
+        workspace.accounts = [account]
+        XCTAssertNil(workspace.presentedSheet)
+        workspace.sheet = nil
+        workspace.signIn(.pop3)
+        XCTAssertEqual(workspace.presentedSheet, .servers)
+        XCTAssertNil(workspace.serverAccount)
+        workspace.sheet = nil
+        workspace.signIn(.imap, existing: account)
+        XCTAssertEqual(workspace.presentedSheet, .servers)
+        XCTAssertEqual(workspace.serverAccount, account)
+    }
+
+    func testSetupPointsToTheFieldToCorrect() {
+        var form = MailServerSettings(provider: .imap, email: "ada@example.test", username: "",
+                                      incomingHost: "", incomingPort: 0, smtpUsername: "",
+                                      smtpHost: "smtp.example.test:587", smtpPort: 65536, startTls: true)
+        XCTAssertEqual(form.firstProblem?.field, .host(incoming: true))
+        form.incomingHost = "imap.example.test"
+        XCTAssertEqual(form.firstProblem?.field, .port(incoming: true))
+        form.incomingPort = 993
+        XCTAssertEqual(form.firstProblem?.field, .user(incoming: true))
+        form.username = "ada"
+        XCTAssertEqual(form.firstProblem?.field, .host(incoming: false))
+        form.smtpHost = "smtp.example.test"
+        XCTAssertEqual(form.firstProblem?.field, .port(incoming: false))
+        form.smtpPort = 465
+        XCTAssertEqual(form.firstProblem?.field, .user(incoming: false))
+        form.smtpUsername = form.email
+        XCTAssertEqual(form.firstProblem?.field, .port(incoming: false))
+        form.smtpPort = 587
+        XCTAssertNil(form.firstProblem)
+    }
+
     func testProtocolSwitchUsesTheProviderHostAndKeepsSMTP() async throws {
         let offer: MailSettingsResult = try await engine.call(.init(op: "mailSettings", email: "ada@web.de"))
         var value = try XCTUnwrap(offer.settings)
@@ -45,6 +86,15 @@ final class ServerRoutingTests: XCTestCase {
         let cloud: MailSettingsResult = try await engine.call(.init(op: "mailSettings", email: "ada@icloud.com"))
         XCTAssertEqual(cloud.settings?.username, "ada")
         XCTAssertEqual(cloud.settings?.smtpUsername, "ada@icloud.com")
+        var pasted = try XCTUnwrap(cloud.settings)
+        XCTAssertTrue(pasted.usesICloudServers)
+        pasted.incomingHost = "  imap.mail.me.com "
+        pasted.smtpHost = "smtp.mail.me.com\n"
+        XCTAssertEqual(pasted.trimmingServerNames, cloud.settings)
+        pasted.smtpHost = "smtp.mail.me.com.example"
+        XCTAssertFalse(pasted.trimmingServerNames.usesICloudServers)
+        pasted.incomingHost = "imap. mail.me.com"
+        XCTAssertEqual(pasted.trimmingServerNames.firstProblem?.field, .host(incoming: true))
         XCTAssertNil(cloud.pop3Settings)
     }
 }

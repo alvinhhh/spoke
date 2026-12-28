@@ -72,7 +72,7 @@ struct MailSheet: View {
         case .commands: Palette()
         case .folders: SheetFrame("Mailboxes", done: close) { Sidebar(isModal: true).modifier(InboxCountSource()) }
         case .options, .accounts: SettingsPane()
-        case .servers: ServerSetup(existing: model.serverAccount)
+        case .firstServer, .servers: ServerSetup(existing: model.serverAccount)
         case .connect: SheetFrame("Add account", done: close) { ConnectionPane() }
         case .drafts: SheetFrame("Drafts", done: close) { DraftList() }
         case .threadDrafts: ThreadDraftSheet()

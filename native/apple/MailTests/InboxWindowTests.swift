@@ -3033,6 +3033,62 @@ final class InboxWindowTests: XCTestCase {
         }
     }
 
+    func testOtherAccountOpensAtTheEmailField() async throws {
+        guard MailRun.testHost, !MailRun.usesCredentials else { throw MailFailure(code: "denied") }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = Workspace()
+        let engine = try await MailEngine.open(directory: directory, key: secret)
+        mail.engine = engine
+        mail.loading = false
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 494, height: 582),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        mail.signIn(.imap)
+        XCTAssertEqual(mail.sheet, .firstServer)
+        XCTAssertNil(mail.presentedSheet)
+        window.contentViewController = NSHostingController(rootView: RootView().environment(mail))
+        window.setContentSize(NSSize(width: 580, height: 580))
+        window.orderForLayout()
+        defer { window.close() }
+        func typeAndContinue(_ value: String) throws {
+            let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+            XCTAssertFalse(editor.delegate is NSSecureTextField)
+            editor.insertText(value, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
+            editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
+        }
+
+        window.appearance = NSAppearance(named: .aqua)
+        try await ready { window.firstResponder is NSTextView }
+        try await record(window, "server-email")
+        try typeAndContinue("incomplete")
+        try await ready { (window.firstResponder as? NSTextView)?.string == "incomplete" }
+        try await record(window, "server-incomplete")
+        XCTAssertEqual((window.firstResponder as? NSTextView)?.string, "incomplete")
+        try typeAndContinue("ada@icloud.com")
+        try await ready { (window.firstResponder as? NSTextView)?.delegate is NSSecureTextField }
+        try await record(window, "server-credentials")
+        XCTAssertNil(window.attachedSheet)
+        XCTAssertTrue((window.firstResponder as? NSTextView)?.delegate is NSSecureTextField)
+        XCTAssertTrue(mail.accounts.isEmpty)
+        mail.sheet = nil
+        try await ready { !(window.firstResponder is NSTextView) }
+
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.setContentSize(NSSize(width: 396, height: 608))
+        mail.signIn(.imap)
+        try await ready { window.firstResponder is NSTextView }
+        try typeAndContinue("ada@custom.example")
+        try await ready { (window.firstResponder as? NSTextView)?.string == "" }
+        try await record(window, "server-fields")
+        XCTAssertEqual((window.firstResponder as? NSTextView)?.string, "")
+        XCTAssertFalse((window.firstResponder as? NSTextView)?.delegate is NSSecureTextField)
+        XCTAssertNil(window.attachedSheet)
+        XCTAssertTrue(mail.accounts.isEmpty)
+        await engine.shutdown()
+    }
+
     func testNativeInboxAndReader() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

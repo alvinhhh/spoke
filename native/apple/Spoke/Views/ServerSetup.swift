@@ -1,11 +1,18 @@
 import SwiftUI
 
+enum ServerEntryField: Hashable {
+    case email, password, smtpPassword
+    case host(incoming: Bool), port(incoming: Bool), user(incoming: Bool)
+}
+
 /// Show both credential destinations before unlocking the password field.
 /// Going back to edit either one clears both credentials.
 struct ServerSetup: View {
     @Environment(Workspace.self) private var model
+    @Environment(\.dynamicTypeSize) private var typeSize
     let existing: MailAccount?
     @State private var email = ""
+    @State private var routedProvider: MailProvider?
     @State private var settings: MailServerSettings?
     @State private var otherIncoming: MailServerSettings.IncomingDraft?
     @State private var connected: MailAccount?
@@ -16,160 +23,255 @@ struct ServerSetup: View {
     @State private var task: Task<Void, Never>?
     @State private var operationID = UUID()
     @State private var connectionInProgress = false
-    @FocusState private var focus: Field?
-    private enum Field { case email, password, smtpPassword }
+    @FocusState private var focus: ServerEntryField?
 
     private var busy: Bool { loading || model.working }
     private var retrying: Bool { connected != nil || (existing != nil && settings == nil) }
-    private var title: String {
-        if connected != nil { return "Account connected" }
-        if existing != nil { return "Sign in again" }
-        if settings == nil { return "IMAP or POP3" }
-        return reviewing ? "Connect account" : "Mail servers"
+    @State private var editingAddress = false
+    private var addressStep: Bool { existing == nil && connected == nil && (settings == nil || editingAddress) }
+    private var firstAccount: Bool { model.sheet == .firstServer }
+    private var canGoBack: Bool {
+        !busy && existing == nil && connected == nil && (firstAccount || !addressStep)
     }
 
     private var actionTitle: String {
         if retrying { return "Try again" }
-        if !reviewing { return "Continue" }
+        if addressStep || !reviewing { return "Continue" }
         return existing == nil ? "Connect" : "Sign in"
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                if existing == nil && settings != nil && !reviewing {
-                    Button(action: back) { Label("Back", systemImage: "chevron.left").labelStyle(.iconOnly) }
-                        .buttonStyle(.borderless).frame(minWidth: 32, minHeight: 36).disabled(busy)
-                }
-                Text(title).font(.title3.bold()).accessibilityAddTraits(.isHeader)
-                Spacer()
-                Button(connected == nil ? "Cancel" : "Close", action: close).buttonStyle(.borderless).keyboardShortcut(.cancelAction)
-            }.padding(.horizontal, 20).frame(minHeight: 54)
-            Divider()
-            Form {
-                if let connected {
-                    Section { Text(verbatim: connected.email).mailAddressLayout().textSelection(.enabled) }
-                } else if let value = settings, reviewing {
-                    Section {
-                        Text(value.email).mailAddressLayout().fontWeight(.medium).textSelection(.enabled)
-                        destination(value.incomingDestination)
-                        destination(value.smtpDestination)
-                    } footer: {
-                        Text(value.provider == .pop3
-                             ? "POP3 leaves mail on the server. Folders, read status, stars and drafts stay on this device."
-                             : "Drafts stay on this device.")
-                    }
-                    Section {
-                        Toggle("Separate SMTP password", isOn: Binding(
-                            get: { credentials.separateSMTP },
-                            set: {
-                                credentials.selectSeparateSMTP($0)
-                                issue = nil
+        GeometryReader { bounds in
+            ScrollView {
+                VStack(spacing: 18) {
+                    Group {
+                        if let connected {
+                            accountTitle("Account connected", connected.email)
+                        } else if addressStep {
+                            addressEntry
+                        } else if let bound = Binding($settings) {
+                            if reviewing {
+                                confirmation(bound.wrappedValue)
+                            } else {
+                                ServerFields(server: bound, otherIncoming: $otherIncoming, focus: $focus)
+                                    .onChange(of: settings) { issue = nil }
                             }
-                        ))
-                        .accessibilityIdentifier("server-separate-smtp-password")
-                        .accessibilityHint("Changing this clears the password fields.")
-                        SecureField(credentials.separateSMTP ? "\(value.provider.title) app password" : "App password",
-                                    text: passwordBinding($credentials.password))
-                            .focused($focus, equals: .password)
-                            .accessibilityIdentifier("server-password")
-                            .submitLabel(credentials.separateSMTP ? .next : .go)
-                            .onSubmit { submitPassword(.password, for: value) }
-                        if credentials.separateSMTP {
-                            SecureField("SMTP app password", text: passwordBinding($credentials.outgoingPassword))
-                                .focused($focus, equals: .smtpPassword)
-                                .accessibilityIdentifier("server-smtp-password")
-                                .submitLabel(.go)
-                                .onSubmit { submitPassword(.smtpPassword, for: value) }
+                        } else if let existing {
+                            accountTitle("Sign in again", existing.email)
                         }
-                    } footer: {
-                        Text(verbatim: value.passwordDestinations(separateSMTP: credentials.separateSMTP))
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .onChange(of: loading ? nil : credentials.entryID, initial: true) { _, entry in
-                        if entry != nil { focus = .password }
-                    }
-                } else if let bound = Binding($settings) {
-                    ServerFields(server: bound, otherIncoming: $otherIncoming)
-                        .onChange(of: settings) { issue = nil }
-                } else if existing == nil {
-                    Section {
-                        TextField("Email address", text: $email)
-                            .autocorrectionDisabled().focused($focus, equals: .email)
-                            .accessibilityIdentifier("server-email")
-                            #if os(iOS)
-                            .textInputAutocapitalization(.never).keyboardType(.emailAddress)
-                            #endif
-                            .onSubmit { if ready { lookup() } }
-                    } footer: {
-                        Text("For iCloud, Yahoo, Fastmail and other IMAP or POP3 accounts.")
-                    }
-                } else if let existing {
-                    Section { Text(verbatim: existing.email).mailAddressLayout().textSelection(.enabled) }
+                    }.disabled(busy)
+                    actions
                 }
+                .frame(maxWidth: addressStep ? 316 : 398)
+                .padding(24)
+                .frame(maxWidth: .infinity, minHeight: bounds.size.height)
             }
-            .formStyle(.grouped).disabled(busy)
-            Divider()
-            if let issue {
-                Text(issue).foregroundStyle(.red).accessibilityIdentifier("server-error")
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.top, 12)
-            }
-            HStack {
-                if busy {
-                    ProgressView().controlSize(.small)
-                } else if reviewing && existing == nil && connected == nil {
-                    Button("Edit servers", action: back).accessibilityIdentifier("server-edit")
-                }
-                Spacer()
-                Button(actionTitle, action: advance)
-                    .keyboardShortcut(.defaultAction).buttonStyle(.borderedProminent)
-                    .disabled(!ready).accessibilityIdentifier("server-continue")
-            }.padding(16)
+            .scrollBounceBehavior(.basedOnSize)
+            #if os(iOS)
+            .scrollDismissesKeyboard(.interactively)
+            #endif
         }
+        .foregroundStyle(MailColor.ink)
+        .background(MailColor.paper)
         #if os(macOS)
-        .frame(minWidth: 455, idealWidth: 494, minHeight: 445, idealHeight: 582)
+        .frame(minWidth: firstAccount ? nil : 455, idealWidth: 494,
+               minHeight: firstAccount ? nil : 370, idealHeight: 565)
         #endif
         .interactiveDismissDisabled(busy)
         .onAppear {
             if let existing, settings == nil { loadSettings(existing) }
-            else if settings == nil { focus = .email }
+            else if addressStep { focus = .email }
         }
         .onDisappear {
             cancelOperation()
             credentials.clear()
         }
         .onChange(of: settings) { credentials.clear() }
-        .onChange(of: email) {
-            credentials = ServerSetupCredentials()
-            issue = nil
-        }
         .onChange(of: existing) {
             cancelOperation()
             credentials = ServerSetupCredentials()
+            routedProvider = nil
             settings = nil
             otherIncoming = nil
             connected = nil
             reviewing = false
+            editingAddress = false
             issue = nil
             if let existing { loadSettings(existing) }
             else { email = ""; focus = .email }
         }
     }
 
+    // Changing the address must invalidate the previous server pair before
+    // Return can use it, even when paste and submit arrive in the same frame.
+    private var address: Binding<String> {
+        Binding(get: { email }, set: { next in
+            guard addressStep, !busy, next != email else { return }
+            email = next
+            routedProvider = nil
+            credentials = ServerSetupCredentials()
+            otherIncoming = nil
+            settings = nil
+            reviewing = false
+            issue = nil
+        })
+    }
+
+    private var addressEntry: some View {
+        VStack(spacing: 30) {
+            if firstAccount {
+                SignInHeading()
+            } else {
+                Text("Add account").font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            }
+            HStack(spacing: 12) {
+                Image(systemName: "envelope").foregroundStyle(MailColor.secondary).accessibilityHidden(true)
+                TextField("Email address", text: address)
+                    .autocorrectionDisabled().focused($focus, equals: .email)
+                    .accessibilityIdentifier("server-email")
+                    #if os(iOS)
+                    .textInputAutocapitalization(.never).keyboardType(.emailAddress)
+                    #endif
+                    .submitLabel(.continue)
+                    .onSubmit(advance)
+            }
+            .serverField(.email, $focus)
+        }
+    }
+
+    private func accountTitle(_ title: String, _ address: String) -> some View {
+        VStack(spacing: 6) {
+            Text(title).font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            Text(verbatim: address).mailAddressLayout().foregroundStyle(MailColor.secondary)
+                .multilineTextAlignment(.center).textSelection(.enabled)
+        }
+    }
+
+    @ViewBuilder
+    private func confirmation(_ value: MailServerSettings) -> some View {
+        accountTitle(existing == nil ? "Connect account" : "Sign in again", value.email)
+        VStack(alignment: .leading, spacing: 12) {
+            destination(value.incomingDestination)
+            Divider()
+            destination(value.smtpDestination)
+        }
+        VStack(alignment: .leading, spacing: 10) {
+            SecureField(value.usesICloudServers ? "App-specific password" : "App password",
+                        text: passwordBinding($credentials.password))
+                .focused($focus, equals: .password)
+                .accessibilityIdentifier("server-password")
+                .accessibilityHint(Text(verbatim: value.passwordDestinations(separateSMTP: credentials.separateSMTP)))
+                .submitLabel(credentials.separateSMTP ? .next : .go)
+                .onSubmit { submitPassword(.password, for: value) }
+                .serverField(.password, $focus, caption: credentials.separateSMTP ? value.provider.title : nil)
+                .accessibilityLabel(credentials.separateSMTP ? "\(value.provider.title) app password" : "App password")
+            if credentials.separateSMTP {
+                SecureField("SMTP app password", text: passwordBinding($credentials.outgoingPassword))
+                    .focused($focus, equals: .smtpPassword)
+                    .accessibilityIdentifier("server-smtp-password")
+                    .submitLabel(.go)
+                    .onSubmit { submitPassword(.smtpPassword, for: value) }
+                    .serverField(.smtpPassword, $focus, caption: "SMTP")
+            }
+            if value.usesICloudServers, let help = URL(string: "https://support.apple.com/en-us/102654") {
+                Link("Create an app-specific password for iCloud", destination: help)
+                    .font(.callout)
+                    .foregroundStyle(MailColor.accent)
+                    .touchTarget()
+            }
+            Toggle("Separate SMTP password", isOn: Binding(
+                get: { credentials.separateSMTP },
+                set: { credentials.selectSeparateSMTP($0); issue = nil }
+            ))
+            .touchTarget()
+            .accessibilityIdentifier("server-separate-smtp-password")
+            .accessibilityHint("Changing this clears the password fields.")
+            if value.provider == .pop3 {
+                Text("POP3 leaves mail on the server. Folders, read status, stars and drafts stay on this device.")
+                    .font(.callout).foregroundStyle(MailColor.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .onChange(of: loading ? nil : credentials.entryID, initial: true) { _, entry in
+            if entry != nil { focus = .password }
+        }
+    }
+
     private func destination(_ server: MailServerSettings.Destination) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(verbatim: server.title).font(.caption).foregroundStyle(.secondary)
-            Text(verbatim: server.address).mailAddressLayout().font(.body.monospaced()).textSelection(.enabled)
-            Text(verbatim: server.user).font(.callout).foregroundStyle(.secondary)
-        }.fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 4) {
+            Text(verbatim: server.title).font(.callout.weight(.medium)).foregroundStyle(MailColor.secondary)
+            Text(verbatim: server.address).mailAddressLayout().textSelection(.enabled)
+            Text(verbatim: "Username · \(server.user)").mailAddressLayout().font(.callout).foregroundStyle(MailColor.secondary)
+                .textSelection(.enabled)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var actions: some View {
+        VStack(spacing: 12) {
+            if let issue {
+                Text(verbatim: issue).foregroundStyle(.red).accessibilityIdentifier("server-error")
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            Button(action: advance) {
+                HStack {
+                    if busy {
+                        ProgressView().controlSize(.small)
+                    } else if let provider = routedProvider {
+                        Image(provider == .gmail ? "GoogleSignIn" : "MicrosoftSignIn")
+                            .renderingMode(.original).resizable().scaledToFit().frame(width: 20, height: 20)
+                            .accessibilityHidden(true)
+                    }
+                    if model.signingIn {
+                        Text("Signing in…")
+                    } else if let provider = routedProvider {
+                        Text("Sign in with \(provider.title)")
+                    } else {
+                        Text(actionTitle).fontWeight(.medium)
+                    }
+                }
+                #if os(macOS)
+                .font(.system(size: 15))
+                #else
+                .font(.body)
+                #endif
+                .padding(.vertical, 10)
+                .frame(maxWidth: .infinity, minHeight: 46)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(SignInStyle(primary: routedProvider == nil))
+            .keyboardShortcut(.defaultAction).disabled(!ready).accessibilityIdentifier("server-continue")
+            let controls = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 8)) : AnyLayout(HStackLayout())
+            controls {
+                Button(action: { canGoBack && !addressStep ? backToAddress() : close() }) {
+                    if canGoBack {
+                        Label("Back", systemImage: "chevron.left").touchTarget()
+                    } else {
+                        Text(connected == nil ? "Cancel" : "Close").touchTarget()
+                    }
+                }.keyboardShortcut(.cancelAction)
+                if !addressStep && reviewing && existing == nil && connected == nil && !busy {
+                    if !typeSize.isAccessibilitySize { Spacer(minLength: 8) }
+                    Button(action: editServers) { Text("Edit servers").touchTarget() }
+                        .accessibilityIdentifier("server-edit")
+                }
+            }
+            .foregroundStyle(MailColor.accent)
+            #if os(macOS)
+            .buttonStyle(QuietButton())
+            #else
+            .buttonStyle(.plain)
+            #endif
+        }
     }
 
     private var ready: Bool {
         if busy { return false }
         if retrying { return issue != nil }
+        if addressStep { return !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if reviewing { return credentials.ready }
-        return settings != nil || !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return settings != nil
     }
 
     private func advance() {
@@ -182,16 +284,29 @@ struct ServerSetup: View {
                 defer { if operationID == operation { loading = false } }
                 await finish(connected)
             }
+        } else if addressStep {
+            focus = nil
+            if let provider = routedProvider {
+                model.signIn(provider, loginHint: email.trimmingCharacters(in: .whitespacesAndNewlines))
+            } else if settings == nil {
+                lookup()
+            } else {
+                editingAddress = false
+            }
         } else if let settings {
             if reviewing { connect(settings); return }
-            issue = settings.setupIssue
-            guard issue == nil else { return }
+            let review = settings.trimmingServerNames
+            if let problem = review.firstProblem {
+                issue = problem.message
+                focus = problem.field
+                return
+            }
+            issue = nil
+            self.settings = review
             credentials.clear()
             reviewing = true
         } else if let existing {
             loadSettings(existing)
-        } else {
-            lookup()
         }
     }
 
@@ -233,6 +348,7 @@ struct ServerSetup: View {
     }
 
     private func close() {
+        if addressStep && model.signingIn { model.access.cancelSignIn() }
         credentials.clear()
         cancelOperation()
         model.sheet = nil
@@ -254,12 +370,18 @@ struct ServerSetup: View {
         }
     }
 
-    private func back() {
+    private func editServers() {
         issue = nil
         credentials.clear()
-        focus = nil
-        if reviewing { reviewing = false }
-        else { settings = nil; otherIncoming = nil; focus = .email }
+        focus = .host(incoming: true)
+        reviewing = false
+    }
+
+    private func backToAddress() {
+        issue = nil
+        credentials.clear()
+        editingAddress = true
+        focus = .email
     }
 
     private func lookup() {
@@ -269,22 +391,31 @@ struct ServerSetup: View {
         issue = nil
         loading = true
         let operation = beginOperation()
+        let entered = email
         task = Task {
-            defer { if operationID == operation { loading = false } }
+            defer {
+                if operationID == operation {
+                    loading = false
+                    if issue != nil { focus = .email }
+                }
+            }
             do {
-                let route: MailSettingsResult = try await engine.call(.init(op: "mailSettings", email: email))
+                let route: MailSettingsResult = try await engine.call(.init(op: "mailSettings", email: entered))
                 try Task.checkCancellation()
+                guard operationID == operation, addressStep, email == entered else { return }
                 if let provider = route.provider, !provider.isStandard {
                     guard model.access.offersSignIn(provider) else {
                         issue = "This address requires \(provider.title) sign-in, which is unavailable in this build."
                         return
                     }
-                    model.signIn(provider)
+                    // The address lookup is local. Only the provider button starts sign-in.
+                    routedProvider = provider
                 } else if route.restriction == nil, let value = route.settings, value.provider.isStandard {
+                    editingAddress = false
                     settings = value
                     otherIncoming = value.pop3Draft(route.pop3Settings)
                     reviewing = route.provider != nil && value.setupIssue == nil
-                    focus = nil
+                    focus = reviewing ? nil : .host(incoming: true)
                 } else if route.restriction == "bridge" {
                     issue = "Proton Mail requires Bridge. Spoke can’t connect through Bridge yet."
                 } else {
@@ -309,7 +440,7 @@ struct ServerSetup: View {
         })
     }
 
-    private func submitPassword(_ field: Field, for value: MailServerSettings) {
+    private func submitPassword(_ field: ServerEntryField, for value: MailServerSettings) {
         guard !busy, reviewing, connected == nil, settings == value else { return }
         if credentials.needsIncomingPassword {
             issue = credentials.separateSMTP ? "Enter the \(value.provider.title) app password." : "Enter the app password."
@@ -353,6 +484,8 @@ struct ServerSetup: View {
                 guard !Task.isCancelled else { return }
                 credentials.clear()
                 switch (error as? MailFailure)?.code {
+                case "unauthorized" where value.usesICloudServers:
+                    issue = "iCloud rejected the sign-in. Check the usernames and use an app-specific password."
                 case "unauthorized": issue = credentials.separateSMTP
                     ? "Sign-in failed. Check both usernames and app passwords."
                     : "Sign-in failed. Check the usernames and app password."
@@ -431,6 +564,18 @@ struct ServerSetupCredentials {
 }
 
 extension MailServerSettings {
+    var trimmingServerNames: Self {
+        var copy = self
+        copy.incomingHost = incomingHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        copy.smtpHost = smtpHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        return copy
+    }
+
+    var usesICloudServers: Bool {
+        provider == .imap && incomingHost.lowercased() == "imap.mail.me.com"
+            && smtpHost.lowercased() == "smtp.mail.me.com"
+    }
+
     struct Destination: Equatable {
         let title, address, user: String
     }
@@ -516,32 +661,74 @@ extension MailServerSettings {
     }
 
     // Catch entry mistakes before asking for a password. The engine enforces provider restrictions.
-    var setupIssue: String? {
-        for (name, host, port, user) in [(provider.title, incomingHost, incomingPort, username),
-                                         ("SMTP", smtpHost, smtpPort, smtpUsername)] {
-            guard !host.isEmpty else { return "Enter the \(name) server name." }
+    var setupIssue: String? { firstProblem?.message }
+
+    var firstProblem: (field: ServerEntryField, message: String)? {
+        for incoming in [true, false] {
+            let (name, host, port, user) = incoming
+                ? (provider.title, incomingHost, incomingPort, username)
+                : ("SMTP", smtpHost, smtpPort, smtpUsername)
+            guard !host.isEmpty else { return (.host(incoming: incoming), "Enter the \(name) server name.") }
             let labels = host.split(separator: ".", omittingEmptySubsequences: false)
             guard host.utf8.count <= 253, labels.count > 1, labels.last?.contains(where: { $0.isLetter }) == true,
                   labels.allSatisfy({ label in
                       (1...63).contains(label.utf8.count) && label.first != "-" && label.last != "-"
                           && label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
                   })
-            else { return "Use a host name like mail.example.com for \(name), without a URL or port." }
-            guard (1...65535).contains(port) else { return "The \(name) port must be between 1 and 65535." }
+            else { return (.host(incoming: incoming), "Use a host name like mail.example.com for \(name), without a URL or port.") }
+            guard (1...65535).contains(port) else {
+                return (.port(incoming: incoming), "The \(name) port must be between 1 and 65535.")
+            }
             guard !user.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   user.utf8.count <= 512, !user.unicodeScalars.contains(where: { $0.properties.generalCategory == .control })
-            else { return "Check the \(name) username." }
+            else { return (.user(incoming: incoming), "Check the \(name) username.") }
         }
-        if let incomingEncryptionIssue { return incomingEncryptionIssue }
-        if smtpPort == 465 && startTls { return "Use TLS for SMTP port 465." }
-        if smtpPort == 587 && !startTls { return "Use STARTTLS for SMTP port 587." }
+        if let incomingEncryptionIssue { return (.port(incoming: true), incomingEncryptionIssue) }
+        if smtpPort == 465 && startTls { return (.port(incoming: false), "Use TLS for SMTP port 465.") }
+        if smtpPort == 587 && !startTls { return (.port(incoming: false), "Use STARTTLS for SMTP port 587.") }
         return nil
     }
 }
 
+private extension View {
+    func serverField(_ field: ServerEntryField, _ focus: FocusState<ServerEntryField?>.Binding,
+                     caption: String? = nil) -> some View {
+        let focused = focus.wrappedValue == field
+        return VStack(alignment: .leading, spacing: 3) {
+            if let caption {
+                Text(verbatim: caption).font(.caption.weight(.medium)).foregroundStyle(MailColor.secondary)
+                    .accessibilityHidden(true).allowsHitTesting(false)
+            }
+            self.textFieldStyle(.plain)
+            #if os(macOS)
+                .font(.system(size: 15))
+            #endif
+        }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, minHeight: 46)
+            .background {
+                Color.clear.contentShape(Rectangle()).onTapGesture { focus.wrappedValue = field }
+                    .accessibilityHidden(true)
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(focused ? MailColor.focus : MailColor.secondary.opacity(0.48), lineWidth: focused ? 1.5 : 1)
+                    .allowsHitTesting(false)
+            }
+    }
+}
+
 private struct ServerFields: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     @Binding var server: MailServerSettings
     @Binding var otherIncoming: MailServerSettings.IncomingDraft?
+    @FocusState.Binding var focus: ServerEntryField?
+
+    private var stackFields: Bool { typeSize >= .xxLarge }
+    private var pair: AnyLayout {
+        stackFields ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8)) : AnyLayout(HStackLayout(spacing: 10))
+    }
 
     private var incomingProtocol: Binding<MailProvider> {
         Binding(get: { server.provider }, set: { next in
@@ -551,60 +738,65 @@ private struct ServerFields: View {
     }
 
     var body: some View {
-        Section {
-            Text(server.email).mailAddressLayout().textSelection(.enabled)
-            Picker("Incoming", selection: incomingProtocol) {
+        VStack(spacing: 12) {
+            Text(verbatim: server.email).mailAddressLayout().font(.headline).textSelection(.enabled)
+            Picker("Incoming protocol", selection: incomingProtocol) {
                 Text("IMAP").tag(MailProvider.imap)
                 Text("POP3").tag(MailProvider.pop3)
-            }.pickerStyle(.segmented)
-                .accessibilityLabel("Incoming protocol")
+            }.pickerStyle(.segmented).labelsHidden()
         }
-        Section("Incoming") {
-            field("Server", $server.incomingHost).accessibilityLabel("Incoming server")
-            Picker("Encryption", selection: Binding(
-                get: { server.incomingStartTls }, set: { server.selectIncomingStartTls($0) }
-            )) {
-                Text("TLS").tag(false)
-                Text(verbatim: server.incomingUpgradeTitle).tag(true)
-            }.accessibilityLabel("Incoming encryption")
-            port($server.incomingPort).accessibilityLabel("Incoming port")
-            field("Username", $server.username).accessibilityLabel("Incoming username")
-        }
-        Section("Outgoing · SMTP") {
-            field("Server", $server.smtpHost).accessibilityLabel("SMTP server")
-            Picker("Encryption", selection: $server.startTls) {
-                Text("TLS").tag(false)
-                Text("STARTTLS").tag(true)
-            }
-            .accessibilityLabel("SMTP encryption")
+        fields(incoming: true, host: $server.incomingHost, port: $server.incomingPort, user: $server.username,
+               startTls: Binding(get: { server.incomingStartTls }, set: { server.selectIncomingStartTls($0) }))
+        Divider()
+        fields(incoming: false, host: $server.smtpHost, port: $server.smtpPort, user: $server.smtpUsername,
+               startTls: $server.startTls)
             .onChange(of: server.startTls) { _, start in
                 if [465, 587].contains(server.smtpPort) { server.smtpPort = start ? 587 : 465 }
             }
-            port($server.smtpPort).accessibilityLabel("SMTP port")
-            field("Username", $server.smtpUsername).accessibilityLabel("SMTP username")
-        }
     }
-    private func field(_ label: String, _ value: Binding<String>) -> some View {
-        #if os(iOS)
-        LabeledContent(label) {
-            TextField(label, text: value, prompt: Text("")).labelsHidden().multilineTextAlignment(.trailing)
-                .autocorrectionDisabled().textInputAutocapitalization(.never).keyboardType(.asciiCapable)
-        }
-        #else
-        TextField(label, text: value).autocorrectionDisabled()
-        #endif
-    }
-    private func port(_ value: Binding<Int>) -> some View {
-        let text = Binding(
-            get: { value.wrappedValue == 0 ? "" : String(value.wrappedValue) },
-            set: { input in value.wrappedValue = input.isEmpty ? 0 : (Int(input) ?? 0) }
+
+    private func fields(incoming: Bool, host: Binding<String>, port: Binding<Int>,
+                        user: Binding<String>, startTls: Binding<Bool>) -> some View {
+        let name = incoming ? "Incoming" : "SMTP"
+        let portText = Binding(
+            get: { port.wrappedValue == 0 ? "" : String(port.wrappedValue) },
+            set: { input in
+                port.wrappedValue = input.utf8.allSatisfy { (48...57).contains($0) } ? Int(input) ?? 0 : 0
+            }
         )
-        #if os(iOS)
-        return LabeledContent("Port") {
-            TextField("Port", text: text, prompt: Text("")).labelsHidden().multilineTextAlignment(.trailing).keyboardType(.numberPad)
+        return VStack(alignment: .leading, spacing: 10) {
+            pair {
+                Text(incoming ? "Incoming" : "Outgoing · SMTP").font(.headline).accessibilityAddTraits(.isHeader)
+                if !stackFields { Spacer(minLength: 0) }
+                Picker("\(name) encryption", selection: startTls) {
+                    Text("TLS").tag(false)
+                    Text(verbatim: incoming ? server.incomingUpgradeTitle : "STARTTLS").tag(true)
+                }.labelsHidden().touchTarget()
+            }
+            pair {
+                TextField("", text: host, prompt: Text(verbatim: incoming
+                    ? (server.provider == .pop3 ? "pop.example.com" : "imap.example.com") : "smtp.example.com"))
+                    .accessibilityLabel("\(name) server")
+                    .focused($focus, equals: .host(incoming: incoming))
+                    #if os(iOS)
+                    .keyboardType(.URL)
+                    #endif
+                    .serverField(.host(incoming: incoming), $focus, caption: "Server")
+                TextField("", text: portText).accessibilityLabel("\(name) port")
+                    .focused($focus, equals: .port(incoming: incoming))
+                    #if os(iOS)
+                    .keyboardType(.numberPad)
+                    #endif
+                    .serverField(.port(incoming: incoming), $focus, caption: "Port")
+                    .frame(width: stackFields ? nil : 94)
+            }
+            TextField("", text: user).accessibilityLabel("\(name) username")
+                .focused($focus, equals: .user(incoming: incoming))
+                .serverField(.user(incoming: incoming), $focus, caption: "Username")
         }
-        #else
-        return TextField("Port", text: text)
+        .autocorrectionDisabled()
+        #if os(iOS)
+        .textInputAutocapitalization(.never)
         #endif
     }
 }

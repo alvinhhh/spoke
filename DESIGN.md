@@ -2,17 +2,23 @@
 
 The inbox supports fast triage across work and personal mail. Sender, subject and receiving account remain identifiable before opening a conversation. Reading and replying use the same account context.
 
+## Sign-in
+
+Show the app icon, Spoke and the sign-in methods available in the build. Google and Microsoft each get a button with the provider’s mark. Other email account leads to IMAP or POP3 and SMTP. When it is the only option, label it IMAP or POP3.
+
+Keep the first account in the main window. Focus the email field, look up settings locally and show the destination servers, usernames and encryption before requesting a password. Keep errors beside the controls that need attention. When a destination changes, clear the passwords.
+
 ## Inbox
 
 - On Mac, the default inbox is a single-line list grouped by day, with sender, account, subject and preview followed by attachments, star and time. Opening a conversation replaces the center list; Escape returns to the preserved scroll position and selection. The optional reading pane is resizable: list and reader sit side by side at a center width of 728 pt or more and stack below that.
 - Show mailbox and account navigation on the left and account-scoped contact history on the right. Both sidebars can be hidden. On Mac, mailbox labels occupy 184–220 pt and the contact sidebar 230–292 pt. In split view, the mailbox sidebar can become a 52 pt rail; narrow windows keep a separate contact visibility setting. The Inbox menu selects inbox views; the Mailboxes menu remains available when the sidebar is hidden.
 - Mac single-line rows are 40 pt high, or 27 pt with Compact rows enabled. Sender and subject use 13.5 pt system type, preview 12.5 pt, and time 12 pt with tabular digits. Unread senders are semibold and subjects medium; read mail uses regular weight and a quieter text color. Account names remain visible without relying on color. Draft labels do not expose saved reply text.
-- Mac single-line selection uses a pale teal fill with an 8 pt corner radius and a 3 × 16 pt teal mark when the selected row has keyboard focus. Hover uses system label color at 5.5% opacity. Hover reveals a leading checkbox and trailing read, star, snooze and archive actions when they fit, replacing the time and accessory icons without moving the sender or subject. Split-list rows use a 9 pt radius and distinct hover, press, selection, selected-hover and selected-press colors.
+- Mac single-line selection uses a pale teal fill with an 8 pt corner radius and a 3 × 16 pt teal mark when the selected row has keyboard focus. Hover uses system label color at 5.5% opacity. Hover reveals a leading checkbox and trailing read, star, snooze and Done actions when they fit, replacing the time and accessory icons without moving the sender or subject. Split-list rows use a 9 pt radius and distinct hover, press, selection, selected-hover and selected-press colors.
 - On a phone open the latest message with earlier mail collapsed. Keep Compose and Reply within thumb reach and name the receiving account beside Reply in a unified inbox. On wider screens keep the list beside the reader. Reflow at large text sizes and preserve the system back gesture.
 - Phone rows show an unread dot, stronger sender text, account name, subject and preview. Stars, attachments and Draft stay separate from the sender. Windows uses native list selection and a separate 2 effective-pixel keyboard focus outline, with 14 effective-pixel row text, 13 for previews and 12 for metadata.
 - Use native controls and system type. Text, field hints and small metadata need at least 4.5 to 1 contrast. Target 44 pt for touch on Apple devices and 48 dp on Android. Retain keyboard focus indicators and assistive labels.
 
-On Mac, J/K move through conversations, Return opens, C composes, R replies, Shift-R replies to all, F forwards, E archives, H snoozes, Z undoes and / searches. Command-K opens Commands, Command-B toggles the mailbox sidebar, Command-period toggles the contact sidebar and Shift-Command-M opens Mailboxes. View options controls Compact rows, Reading pane and Shortcut bar; all default off.
+On Mac, J/K move through conversations. Return opens a conversation from the list and replies to the sender in the reader. R also replies. The keyboard, Reply button and Commands open the same inline editor. A or Shift-R replies to all, F forwards and C composes. E marks a conversation Done, G then E opens Done, H snoozes, Z undoes and / searches. Command-K opens Commands, Command-B toggles the mailbox sidebar, Command-period toggles the contact sidebar and Shift-Command-M opens Mailboxes. View options controls Compact rows, Reading pane and Shortcut bar. All default off.
 
 ## Identity and color
 

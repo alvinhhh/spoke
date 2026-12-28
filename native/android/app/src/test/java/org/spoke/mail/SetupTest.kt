@@ -466,6 +466,13 @@ class SetupTest {
         assertNull(setup.route)
         find(setup, "sam")
         assertEquals("email", setup.problem)
+        assertTrue(setup.incompleteAddress)
+        // So does a refusal. Going on typing takes it back.
+        setup.address.type("sam@")
+        assertNull(setup.problem)
+        assertFalse(setup.incompleteAddress)
+        find(setup, " ")
+        assertEquals("email", setup.problem)
     }
 
     @Test fun failedConnectionSaysWhyAndKeepsWhatWasTyped() = runTest {

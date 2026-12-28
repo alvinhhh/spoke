@@ -148,14 +148,16 @@ final class AccountAccess {
         }
     }
 
-    func connect(_ provider: MailProvider, engine: any AccountEngine, existing: MailAccount? = nil) async throws -> MailAccount {
-        try await exclusively {
+    func connect(_ provider: MailProvider, engine: any AccountEngine, existing: MailAccount? = nil,
+                 loginHint: String? = nil) async throws -> MailAccount {
+        let hint = existing?.email ?? loginHint
+        return try await exclusively {
             switch provider {
             case .graph:
-                return try await self.connectMicrosoft(self.host.client(provider), existing, engine)
+                return try await self.connectMicrosoft(self.host.client(provider), existing, engine, hint: hint)
             case .gmail:
                 let client = try self.host.client(provider)
-                let token = try await self.signInGoogle(client, hint: existing?.email, engine)
+                let token = try await self.signInGoogle(client, hint: hint, engine)
                 return try await self.bind(token, provider, client, existing, engine)
             case .imap, .pop3:
                 throw MailFailure(code: "unavailable")
@@ -302,12 +304,13 @@ final class AccountAccess {
         } catch { throw Self.failure(for: error) ?? error }
     }
 
-    private func connectMicrosoft(_ client: String, _ existing: MailAccount?, _ engine: any AccountEngine) async throws -> MailAccount {
+    private func connectMicrosoft(_ client: String, _ existing: MailAccount?, _ engine: any AccountEngine,
+                                  hint: String?) async throws -> MailAccount {
         let presenter = try host.presenter()
         let attempt = Attempt(client: client, before: try host.identity.microsoftSubjects(clientId: client), started: host.now())
         let entry = try await vault { try $0.add(attempt: JSONEncoder().encode(attempt)) }
         do {
-            let token = try await host.identity.signInMicrosoft(clientId: client, hint: existing?.email, presenting: presenter)
+            let token = try await host.identity.signInMicrosoft(clientId: client, hint: hint, presenting: presenter)
             let account = try await bind(token, .graph, client, existing, engine)
             try? await vault { try $0.delete(entry) }
             return account

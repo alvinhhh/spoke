@@ -17,30 +17,56 @@ internal sealed partial class Workspace
         if (sample) throw new MailException("unavailable");
         var owner = mail;
         if (!CanConnect(owner) || Removing()) return;
-        var address = Input("Email address");
-        address.IsSpellCheckEnabled = false;
-        AutomationProperties.SetName(address, "Email address");
+        const string label = "Email address";
+        var address = new TextBox { IsSpellCheckEnabled = false };
+        AutomationProperties.SetName(address, label);
         address.InputScope = new() { Names = { new InputScopeName(InputScopeNameValue.EmailSmtpAddress) } };
         var note = DialogNote();
         var content = Column(12, address, note);
-        content.MinWidth = DialogWidth;
+        content.MinWidth = Math.Min(DialogWidth, 360);
         var form = new ContentDialog
         {
-            Title = "Connect by email address", Content = content, PrimaryButtonText = "Continue", CloseButtonText = "Cancel",
-            DefaultButton = ContentDialogButton.Primary
+            Title = label, Content = content, PrimaryButtonText = "Continue", CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary, IsPrimaryButtonEnabled = false
+        };
+        form.Opened += (_, _) => address.Focus(FocusState.Programmatic);
+        address.TextChanged += (_, _) =>
+        {
+            note.IsOpen = false;
+            form.IsPrimaryButtonEnabled = !string.IsNullOrWhiteSpace(address.Text);
         };
         (string Email, MailSettings Found)? known = null;
         Accept(form, async () =>
         {
             var email = address.Text.Trim();
+            if (email.Length == 0) throw new MailException("address");
+            // Keep the visible address in sync with the lookup until the dialog closes or the user can retry.
+            address.IsReadOnly = true;
             var found = await MailSettings.Find(owner, email);
             if (!CanConnect(owner)) return;
             if (found.Browser && !Accounts.Configured(found.Provider!.Value)) throw new MailException("unregistered");
             known = (email, found);
-        }, problem => Say(note, Explain(problem), InfoBarSeverity.Error));
+        }, problem =>
+        {
+            address.IsReadOnly = false;
+            ServerError(form, note, address, Explain(problem));
+        });
         if (await Show(form) != ContentDialogResult.Primary || !CanConnect(owner) || known is not var (typed, provider)) return;
         if (provider.Browser) await SignIn(provider.Provider!.Value, email: typed);
         else await ConnectServers(owner, provider.Settings ?? MailServerSettings.Blank(typed), pop3: provider.Pop3Settings);
+    }
+
+    private void ServerError(ContentDialog form, InfoBar note, TextBox field, string message)
+    {
+        if (closing || dialog != form) return;
+        Say(note, message, InfoBarSeverity.Error);
+        // Wait for the primary button's deferral before returning focus to the field.
+        form.DispatcherQueue.TryEnqueue(() =>
+        {
+            if (closing || dialog != form || !note.IsOpen) return;
+            note.UpdateLayout();
+            field.Focus(FocusState.Programmatic);
+        });
     }
 
     // Google and Microsoft open the browser. The servers of any other mailbox are shown again first.
@@ -167,6 +193,14 @@ internal sealed partial class Workspace
             user = Field("User name for incoming mail", "User name", receive.Username),
             sendHost = Field("Outgoing server", "Server", send.Host), sendPort = Port("Outgoing port", send.Port),
             sendUser = Field("User name for outgoing mail", "User name", send.Username);
+        var note = DialogNote();
+        TextBox? invalid = null;
+        void Changed(TextBox field)
+        {
+            if (field == invalid) note.IsOpen = false;
+        }
+        foreach (var field in new[] { host, port, user, sendHost, sendPort, sendUser })
+            field.TextChanged += (_, _) => Changed(field);
         // Encryption changes on its own, together with a usual port. Everything else is taken over from the fields here.
         void Keep()
         {
@@ -182,6 +216,8 @@ internal sealed partial class Workspace
             var entry = servers.Incoming;
             (host.Text, user.Text, port.Text) = (entry.Host, entry.Username, entry.Port);
             security.SelectedIndex = entry.StartTls ? 1 : 0;
+            // A protocol change can fix the encryption even if both ports read 995.
+            Changed(port);
         };
         security.SelectionChanged += (_, _) =>
         {
@@ -189,6 +225,7 @@ internal sealed partial class Workspace
             Keep();
             servers.EncryptIncoming(security.SelectedIndex == 1);
             port.Text = servers.Incoming.Port;
+            Changed(port);
         };
         sendSecurity.SelectionChanged += (_, _) =>
         {
@@ -196,6 +233,7 @@ internal sealed partial class Workspace
             Keep();
             servers.EncryptOutgoing(sendSecurity.SelectedIndex == 1);
             sendPort.Text = servers.Outgoing.Port;
+            Changed(sendPort);
         };
         StackPanel Section(string name, FrameworkElement protocol, TextBox server, ComboBox encryption, TextBox number, TextBox username)
         {
@@ -208,12 +246,12 @@ internal sealed partial class Workspace
         }
         var incoming = Section("Incoming mail", type, host, security, port, user);
         var outgoing = Section("Outgoing mail", Theme.Text("SMTP", Theme.Secondary), sendHost, sendSecurity, sendPort, sendUser);
-        var note = DialogNote();
         var content = ServerPair(incoming, outgoing, 24, 472);
         var form = new ContentDialog
         {
             PrimaryButtonText = "Continue", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary
         };
+        form.Opened += (_, _) => host.Focus(FocusState.Programmatic);
         MailServerSettings? edited = null;
         Accept(form, () =>
         {
@@ -224,7 +262,18 @@ internal sealed partial class Workspace
             return Task.CompletedTask;
         }, problem =>
         {
-            Say(note, servers.Settings.PortProblem ?? Explain(problem), InfoBarSeverity.Error);
+            var next = servers.Settings;
+            // ServerEntry maps invalid numbers to zero. PortProblem reports these before encryption mismatches.
+            invalid = (problem as MailException)?.Code switch
+            {
+                "serverInvalid" when next.IncomingPort == 0 => port,
+                "serverInvalid" when next.SmtpPort == 0 => sendPort,
+                "serverInvalid" => next.IncomingStartTls && next.IncomingPort is 993 or 995 ? port : sendPort,
+                "serverUsers" => string.IsNullOrWhiteSpace(next.Username) ? user : sendUser,
+                "serverNames" => Uri.CheckHostName(next.IncomingHost) == UriHostNameType.Unknown ? host : sendHost,
+                _ => host
+            };
+            ServerError(form, note, invalid, next.PortProblem ?? Explain(problem));
         });
         var result = await ShowServerDialog(form, "Servers for " + servers.Settings.Email, content, note);
         return result == ContentDialogResult.Primary ? edited : null;

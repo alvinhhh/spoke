@@ -723,6 +723,18 @@ final class AccountAccessTests: XCTestCase {
         XCTAssertEqual(desk.calls("googleFinish"), [])
     }
 
+    func testServerSetupHintsTheAddressButOnlyBindsTheAuthorizedMailbox() async throws {
+        let access = try launch()
+        for (subject, provider, operation) in [("ana", MailProvider.graph, "signIn"), ("gus", .gmail, "googleStart")] {
+            desk.pick = subject
+            let account = try await access.connect(provider, engine: desk, loginHint: "alias@example.test")
+            XCTAssertEqual(account, Desk.people[subject])
+            XCTAssertEqual(desk.calls(operation), ["alias@example.test"])
+            _ = try await access.connect(provider, engine: desk, existing: account, loginHint: "ignored@example.test")
+            XCTAssertEqual(desk.calls(operation), ["alias@example.test", account.email])
+        }
+    }
+
     func testReconnectingStaysWithTheSameGoogleAccount() async throws {
         let access = try launch()
         let gus = try await signIn(access, "gus")

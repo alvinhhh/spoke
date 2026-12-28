@@ -987,6 +987,24 @@ function Test-FollowUps {
 
 function Test-ServerReview {
     Wait-Until 'the email option' $StepSeconds { $script:ui.Press('IMAP or POP3') }
+    Wait-Until 'focus in the empty email field' $StepSeconds {
+        $script:ui.FocusedEdit('Email address', '') -and $script:ui.Disabled('Continue')
+    }
+    Send-SpokeKeys ' '
+    Wait-Until 'Continue disabled for whitespace' $StepSeconds {
+        $script:ui.FocusedEdit('Email address', ' ') -and $script:ui.Disabled('Continue')
+    }
+    Send-SpokeKeys '^ainvalid'
+    Wait-Until 'an incomplete address' $StepSeconds {
+        $script:ui.FocusedEdit('Email address', 'invalid') -and $script:ui.Press('Continue')
+    }
+    Wait-Until 'the address error with the entry still focused' $StepSeconds {
+        $script:ui.ShowsParts($text, 'Enter a complete email address.') -and $script:ui.FocusedEdit('Email address', 'invalid')
+    }
+    Send-SpokeKeys '^a{BACKSPACE}'
+    Wait-Until 'the cleared address' $StepSeconds {
+        $script:ui.FocusedEdit('Email address', '') -and $script:ui.Disabled('Continue')
+    }
     Wait-Until 'the email address form' $StepSeconds { $script:ui.EnterSetupAddress() }
     Wait-Until 'the example address' $StepSeconds {
         $script:ui.PreviewHolds('Email address', 'sample@web.de') -and $script:ui.Press('Continue')
@@ -1005,7 +1023,8 @@ function Test-ServerReview {
     Wait-Until 'a port that does not match STARTTLS' $StepSeconds { $script:ui.MismatchSetupPort() }
     Wait-Until 'validation before any password prompt' $StepSeconds { $script:ui.Press('Continue') }
     Wait-Until 'the port error in view with the server editor still open' $StepSeconds {
-        $script:ui.ShowsParts($text, 'Outgoing port 465 needs TLS') -and $script:ui.Shows($button, 'Continue')
+        $script:ui.ShowsParts($text, 'Outgoing port 465 needs TLS') -and $script:ui.FocusedEdit('Outgoing port', '465') -and
+        $script:ui.Shows($button, 'Continue')
     }
     Save-Screenshot 'server-port-error'
     Wait-Until 'separate user names and a custom SMTP port' $StepSeconds { $script:ui.EditSetupServers() }

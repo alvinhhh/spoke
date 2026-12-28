@@ -1,0 +1,56 @@
+name: Mac mailbox timing
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/macos-timing.yml
+      - native/apple/Spoke/Benchmarks/**
+      - tools/benchmark-report.py
+permissions:
+  contents: read
+concurrency:
+  group: macos-timing-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  profile:
+    if: github.event.repository.private == false
+    runs-on: macos-26
+    timeout-minutes: 75
+    env:
+      SPOKE_BENCHMARK: '1'
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: brew install xcodegen
+      - run: rustup update stable && rustup default stable
+      - run: scripts/build-rust.sh macos
+      - run: scripts/build-apple.sh macos Release
+      - name: Measure the native window before and during sync
+        run: |
+          set -euo pipefail
+          app=target/apple-benchmark-Release/Build/Products/Release/Spoke.app/Contents/MacOS/Spoke
+          "$app" | tee seed.log
+          grep -q '^SPOKE_SEEDED ' seed.log
+          measure() {
+            local scenario="$1"
+            shift
+            "$app" "$@" | tee "$scenario.log"
+            local receipt
+            receipt=$(sed -n 's/^SPOKE_RUN //p' "$scenario.log")
+            cp "$receipt" "$scenario.json"
+          }
+          measure idle
+          measure sync --benchmark-sync
+          python3 tools/benchmark-report.py --trials samples.csv idle.json sync.json
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-mailbox-timing
+          path: |
+            idle.json
+            sync.json
+            samples.csv
+          if-no-files-found: error
+          retention-days: 7

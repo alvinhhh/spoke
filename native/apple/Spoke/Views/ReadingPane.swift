@@ -1,10 +1,13 @@
+import Observation
 import SwiftUI
 import UniformTypeIdentifiers
 
 // The split view can keep its reader when two searches open the same
 // conversation. Track the actual hit and each visit, including a return to
 // the same result after a different selection.
-struct ReaderHistory {
+@MainActor
+@Observable
+final class ReaderHistory {
     struct Arrival: Hashable {
         let key: MailKey
         let visit: UInt64
@@ -20,13 +23,15 @@ struct ReaderHistory {
 
     var earlierOpen = false
     var expanded = Set<String>()
-    private(set) var current: Arrival?
+    // A visit token guards deferred scrolls. Updating it on a normal open
+    // should not redraw a thread whose messages are already folded.
+    @ObservationIgnored private(set) var current: Arrival?
     private var requested: Arrival?
     private(set) var comparingLatest = false
 
     // A search jump only changes the reading position. Replies still address
     // the latest message, even after the reader returns to a folded hit.
-    mutating func compare(_ arrival: Arrival, latest: Bool) -> Bool {
+    func compare(_ arrival: Arrival, latest: Bool) -> Bool {
         guard arrival == current, let match = arrival.match else { return false }
         comparingLatest = latest
         if !latest {
@@ -43,7 +48,7 @@ struct ReaderHistory {
 
     // An explicit request to read new mail wins over a search hit that
     // became an earlier message. The row can refresh in either order.
-    @MainActor mutating func readLatest(in model: Workspace) {
+    func readLatest(in model: Workspace) {
         guard model.hasNewMessage, let key = model.selection else { return }
         model.revealLatest()
         guard let last = model.messages.last(where: { $0.folder != "drafts" }),
@@ -51,14 +56,15 @@ struct ReaderHistory {
         requested = Arrival(key: key, visit: model.selectionVersion, latest: last.id)
     }
 
-    mutating func arrive(_ next: Arrival) -> Bool {
+    func arrive(_ next: Arrival) -> Bool {
         guard current != next else { return false }
         current = next
-        comparingLatest = false
-        if requested != next { requested = nil }
-        earlierOpen = next.match != nil
-        expanded.removeAll()
-        if let match = next.match { expanded.insert(match) }
+        if comparingLatest { comparingLatest = false }
+        if let requested, requested != next { self.requested = nil }
+        let showEarlier = next.match != nil
+        if earlierOpen != showEarlier { earlierOpen = showEarlier }
+        let opened: Set<String> = next.match.map { [$0] } ?? []
+        if expanded != opened { expanded = opened }
         return true
     }
 }
@@ -341,7 +347,7 @@ struct ReadingPane: View {
             .id(arrival)
                 .onChange(of: arrival, initial: true) { _, next in
                     guard history.arrive(next) else { return }
-                    jumpFocus = nil
+                    if jumpFocus != nil { jumpFocus = nil }
                     guard let target = next.latest ?? next.match else { return }
                     // Leave the subject visible for a short, two-message exchange.
                     guard next.latest != nil || model.messages.first(where: { $0.folder != "drafts" })?.id != target else { return }

@@ -78,6 +78,10 @@ The macOS and iOS benchmark builds run the native views against two synthetic ac
 
 ### Build and run
 
+On GitHub, run [Mac mailbox timing](https://github.com/alvinhhh/spoke/actions/workflows/macos-timing.yml) to use a hosted Mac. The job seeds 50,000 messages, runs the native window once at rest and once during sync, then saves both JSON reports and the per-trial CSV for seven days. Compare the two runs on the same host. One pair is too small for the release thresholds below.
+
+To measure on your own Mac, keep the benchmark window in front for each run.
+
 ```sh
 SPOKE_BENCHMARK=1 scripts/build-rust.sh macos
 SPOKE_BENCHMARK=1 scripts/build-apple.sh macos Release

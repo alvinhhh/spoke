@@ -768,7 +768,7 @@ final class InboxFlowTests: XCTestCase {
             let conversation = mail.messages
             XCTAssertEqual(conversation.map(\.id), ["q1", "q2"])
             mail.messages = Array(conversation.prefix(1))
-            var history = ReaderHistory()
+            let history = ReaderHistory()
             @MainActor func destination() -> ReaderHistory.Arrival {
                 history.destination(quote, visit: mail.selectionVersion,
                                     match: hit.earlierMessage(in: mail.messages, for: quote))

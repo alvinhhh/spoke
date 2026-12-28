@@ -490,12 +490,30 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertEqual(mail.emptyListTitle, "No matches")
     }
 
+    func testOrdinaryReaderVisitsDoNotInvalidateFoldedHistory() {
+        let history = ReaderHistory()
+        let key = MailKey(accountId: "work", threadId: "quote")
+        let first = withObservationTracking {
+            XCTAssertFalse(history.earlierOpen)
+            XCTAssertFalse(history.comparingLatest)
+            XCTAssertTrue(history.expanded.isEmpty)
+            return history.destination(key, visit: 1, match: nil)
+        } onChange: {
+            XCTFail("A visit alone should not redraw the folded thread")
+        }
+        XCTAssertTrue(history.arrive(first))
+        let next = history.destination(key, visit: 2, match: nil)
+        XCTAssertTrue(history.arrive(next))
+        XCTAssertEqual(history.current, next)
+        XCTAssertFalse(history.arrive(next))
+    }
+
     func testSplitReaderFollowsHitsBetweenSearchesWithoutReopeningACollapsedMessage() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let mail = try await sample(directory)
         mail.showsSplitReader = true
-        var history = ReaderHistory()
+        let history = ReaderHistory()
         @MainActor func destination() throws -> ReaderHistory.Arrival {
             let row = try XCTUnwrap(mail.selectedRow)
             let match = row.searchMatch?.earlierMessage(in: mail.messages, for: row.id)

@@ -3206,6 +3206,63 @@ final class InboxWindowTests: XCTestCase {
         await mail.engine?.shutdown()
     }
 
+    func testNewMessageKeepsItsDeliveryTimeAndBodyWhenNarrowed() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        let work = try XCTUnwrap(mail.accounts.first { $0.id == "work" })
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 540),
+                              styleMask: [.borderless, .resizable], backing: .buffered, defer: false)
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .aqua)
+        window.orderForLayout()
+        defer { window.close() }
+        mail.compose()
+        try await ready { mail.sheet == .chooseFrom && !mail.working }
+        XCTAssertNil(mail.editor)
+        XCTAssertEqual(mail.senderChoices.count, 2)
+        XCTAssertEqual(mail.senderChoices[work], [work.email] + work.aliases)
+        try await capture(MailSheet(screen: .chooseFrom).environment(mail), window, "new-message-sender", 392, 252)
+        XCTAssertEqual(mail.accounts.first?.id, work.id)
+        try window.clickContent(120, 81)
+        try await ready(waitingFor: "sender selection") { mail.sheet == nil && !mail.working }
+        // The test window hosts the sheet directly. RootView supplies this callback in the app.
+        mail.sheetDismissed()
+        let session = try XCTUnwrap(mail.editor)
+        XCTAssertEqual(session.sender, work.email)
+        XCTAssertNil(session.draft.threadId)
+        XCTAssertTrue(session.draft.to.isEmpty)
+        XCTAssertEqual(session.draft.accountId, work.id)
+        let message = "Hi Maya,\n\nCould you send me the cover proof before our call on Friday?"
+        session.draft.to = "maya@paper.example"
+        session.draft.subject = "Field Notes cover proof"
+        session.draft.body = MessageBody(session.draft.body).replacingMessage(with: message)
+        session.draft.revision += 1
+        try await session.flush()
+        try await capture(ComposeHost(session: session).environment(mail), window, "new-message", 760, 540)
+        let sendAt = try XCTUnwrap(TimeOption.sending(now: Date()).first { $0.title == "Tomorrow morning" })
+            .date.unixSeconds
+        session.draft.sendAt = sendAt
+        session.draft.revision += 1
+        try await session.flush()
+        window.appearance = NSAppearance(named: .darkAqua)
+        try await capture(ComposeHost(session: session).environment(mail), window, "new-message-timed", 760, 540)
+        window.setContentSize(NSSize(width: 460, height: 430))
+        try await record(window, "new-message-timed-compact")
+        XCTAssertEqual(session.draft.sendAt, sendAt)
+        XCTAssertTrue(session.draft.body.hasPrefix(message))
+        let saved: ComposeDraft = try await engine.call(.init(op: "openDraft", accountId: work.id, draftId: session.id))
+        XCTAssertEqual(saved.body, session.draft.body)
+        XCTAssertEqual(saved.sendAt, sendAt)
+        let queue: [MailQueue] = try await engine.call(.init(op: "outbox"))
+        XCTAssertFalse(queue.contains { $0.draftId == session.id })
+        session.finish(discard: false, in: mail)
+        try await ready { mail.editor == nil }
+        await engine.shutdown()
+    }
+
     func testInlineReplyCopyShortcutsRevealAndFocusTheirOwnFields() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

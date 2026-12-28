@@ -175,6 +175,25 @@ final class ComposeDraftTests: XCTestCase {
         XCTAssertTrue(ComposerOutboxState.failed("").allowsEditing)
     }
 
+    func testDeliveryTimeUsesLocalDaysAcrossMidnightAndClockChanges() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))
+        let locale = Locale(identifier: "en_US")
+        for day in [DateComponents(year: 2026, month: 3, day: 8),
+                    DateComponents(year: 2026, month: 11, day: 1),
+                    DateComponents(year: 2027, month: 1, day: 1)] {
+            let midnight = try XCTUnwrap(calendar.date(from: day))
+            let eight = try XCTUnwrap(calendar.date(bySettingHour: 8, minute: 0, second: 0, of: midnight))
+            func description(_ reference: Date) -> String {
+                eight.deliveryTime(relativeTo: reference, calendar: calendar, locale: locale)
+            }
+            XCTAssertTrue(description(midnight - 1).hasPrefix("Tomorrow at 8:00"))
+            XCTAssertTrue(description(midnight).hasPrefix("Today at 8:00"))
+            XCTAssertTrue(description(midnight - 90_000).contains(String(try XCTUnwrap(day.year))))
+            XCTAssertFalse(description(eight + 90_000).hasPrefix("Today"))
+        }
+    }
+
     func testTimeOptionsAreInTheFuture() throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(identifier: "America/New_York"))

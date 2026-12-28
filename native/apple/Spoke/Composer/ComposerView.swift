@@ -56,7 +56,6 @@ struct ComposerView: View {
     let signatures: [ComposerSignature]
     let status: ComposerStatus
     let assistance: ComposerAssistance
-    let sample: Bool
     let isForward: Bool
     let configureAssistance: (() -> Void)?
     let handoff: (() -> Void)?
@@ -83,7 +82,6 @@ struct ComposerView: View {
         signatures: [ComposerSignature] = [],
         status: ComposerStatus = ComposerStatus(),
         assistance: ComposerAssistance = .off,
-        sample: Bool = false,
         isForward: Bool = false,
         configureAssistance: (() -> Void)? = nil,
         handoff: (() -> Void)? = nil,
@@ -105,7 +103,6 @@ struct ComposerView: View {
         self.signatures = signatures
         self.status = status
         self.assistance = assistance
-        self.sample = sample
         self.isForward = isForward
         self.configureAssistance = configureAssistance
         self.handoff = handoff
@@ -132,8 +129,6 @@ struct ComposeDelivery: Sendable {
     let summary: String
     let enabled: Bool
     let compactRequest: String?
-    /// Whether `enabled` was read from the draft. Until then the composer does not claim it is off.
-    var isKnown = false
     let show: @MainActor @Sendable () -> Void
 }
 
@@ -1361,24 +1356,45 @@ private struct ComposerContent: View {
         var hasSaveProblem = false
         if case .failed = host.status.save { hasSaveProblem = true }
         return outbox != .editing || hasSaveProblem || problem != nil || !issues.isEmpty || hasUnclearSignature
-            || suggestion.canUndoAcceptance(in: draft) || draft.sendAt != nil || draft.remindAt != nil
+            || suggestion.canUndoAcceptance(in: draft) || hasPlannedTimes
+    }
+
+    private var hasPlannedTimes: Bool {
+        #if os(macOS)
+        // The send time stays beside Schedule, even with a long message.
+        draft.remindAt != nil
+        #else
+        draft.sendAt != nil || draft.remindAt != nil
+        #endif
+    }
+
+    private func plannedSendTime(_ sendAt: Int64) -> some View {
+        HStack(spacing: 0) {
+            let date = Date(unixSeconds: sendAt)
+            TimelineView(.everyMinute) { clock in
+                plannedTime(
+                    date.deliveryTime(relativeTo: clock.date, locale: locale), symbol: "clock", picker: .sendLater,
+                    help: "Change send time · \(date.composerText)"
+                ) { $0 }
+                .accessibilityLabel("Change send time")
+                .accessibilityValue(date.composerText)
+                .accessibilityHint("Opens the time picker. Choose Schedule to confirm.")
+            }
+            iconButton("Remove send time", "xmark") { edit { $0.sendAt = nil } }
+        }
+        .font(.callout)
     }
 
     @ViewBuilder private var plannedTimes: some View {
-        if draft.sendAt != nil || draft.remindAt != nil {
+        if hasPlannedTimes {
             WrappingLayout(spacing: 8) {
-                if let sendAt = draft.sendAt {
-                    HStack(spacing: 0) {
-                        plannedTime(sendAt, symbol: "clock", picker: .sendLater, help: "Change send time") { date in
-                            Text("Schedule for \(date)")
-                        }
-                        .accessibilityHint("Opens the time picker. Choose Schedule to confirm.")
-                        iconButton("Remove send time", "xmark") { edit { $0.sendAt = nil } }
-                    }
-                }
+                #if os(iOS)
+                if let sendAt = draft.sendAt { plannedSendTime(sendAt) }
+                #endif
                 if let remindAt = draft.remindAt {
                     HStack(spacing: 0) {
-                        plannedTime(remindAt, symbol: "bell", picker: .remind, help: "Change reminder") { date in
+                        plannedTime(Date(unixSeconds: remindAt).composerText, symbol: "bell", picker: .remind,
+                                    help: "Change reminder") { date in
                             Text("Remind me \(date) if no reply")
                         }
                         .accessibilityHint("Opens the reminder time picker.")
@@ -1391,10 +1407,9 @@ private struct ComposerContent: View {
     }
 
     private func plannedTime(
-        _ seconds: Int64, symbol: String, picker: ComposerSheet, help: String, label: (Text) -> Text
+        _ time: String, symbol: String, picker: ComposerSheet, help: String, label: (Text) -> Text
     ) -> some View {
-        let date = Text(verbatim: Date(unixSeconds: seconds).composerText)
-            .fontWeight(.medium).foregroundColor(accountColor)
+        let date = Text(verbatim: time).fontWeight(.medium).foregroundColor(accountColor)
         return Button { sheet = picker } label: {
             HStack(spacing: 6) {
                 Image(systemName: symbol).accessibilityHidden(true)
@@ -1680,93 +1695,64 @@ private struct ComposerContent: View {
             line += fact
         }
         if let problem = audience.problem { add(strong(problem)) }
-        if let delivery {
-            if delivery.enabled {
-                // The image service can still refuse, so this is not yet a fact about the message.
-                add(strong("\(delivery.summary) requested"))
-            } else if delivery.isKnown && !host.sample {
-                add(AttributedString("No tracking or read receipt"))
-            }
+        if let delivery, delivery.enabled {
+            // The image service can still refuse, so this is not yet a fact about the message.
+            add(strong("\(delivery.summary) requested"))
         }
         return line
     }
 
     #if os(macOS)
-    private func timingAction(_ command: ComposerCommand, icon: String, date: Int64?,
-                              labeled: Bool, textOnly: Bool = false, action: @escaping () -> Void) -> some View {
-        let title = date == nil ? command.title : (command == .remind ? "Change reminder" : "Change time")
-        return Button(action: action) {
-            HStack(spacing: 5) {
-                if textOnly {
-                    Text(title)
-                } else if labeled, inline != nil {
-                    Image(systemName: icon)
-                    Text(title)
-                } else if labeled {
-                    Text(title)
-                    Text(command.shortcutText).font(.system(size: 11)).foregroundStyle(MailColor.secondary)
-                } else {
-                    Image(systemName: icon)
-                }
+    private func desktopSendActions(compact: Bool, showTimeAbove: Bool = false) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if showTimeAbove, let time = draft.sendAt {
+                plannedSendTime(time)
             }
-            .padding(.horizontal, labeled ? 6 : 0)
-            .frame(minWidth: ComposerStyle.target, minHeight: ComposerStyle.target)
-            .contentShape(Rectangle())
-        }
-        .fixedSize()
-        .foregroundStyle(date == nil ? MailColor.read : accountColor)
-        .buttonStyle(ComposerToolStyle())
-        .accessibilityLabel(title)
-        .accessibilityValue(date.map { Date(unixSeconds: $0).composerText } ?? "")
-        .help("\(title) (\(command.shortcutText))")
-    }
-
-    private func desktopSendActions(labeled: Bool, fullTools: Bool, showDone: Bool = false,
-                                    labelSchedule: Bool = false) -> some View {
-        HStack(spacing: labeled ? 8 : 4) {
-            sendButton
-            if showDone {
-                Button { send(.button, intent: .sendAndDone) } label: {
-                    HStack(spacing: 5) {
-                        if labeled { Image(systemName: "checkmark").accessibilityHidden(true) }
-                        Text(ComposerSendIntent.sendAndDone.title(for: draft))
-                    }.fixedSize()
-                        .padding(.horizontal, 6).frame(minHeight: ComposerStyle.target)
+            HStack(spacing: compact ? 4 : 8) {
+                sendButton
+                if let time = draft.sendAt {
+                    if !showTimeAbove { plannedSendTime(time).fixedSize() }
+                } else {
+                    Button { sheet = .sendLater } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "clock")
+                            if !compact { Text("Send later") }
+                        }
+                        .padding(.horizontal, compact ? 0 : 6)
+                        .frame(minWidth: ComposerStyle.target, minHeight: ComposerStyle.target)
                         .contentShape(Rectangle())
+                    }
+                    .buttonStyle(ComposerToolStyle())
+                    .foregroundStyle(MailColor.read)
+                    .accessibilityLabel("Send later")
+                    .fixedSize()
+                    .help(ComposerCommand.sendLater.help)
                 }
-                .buttonStyle(ComposerToolStyle())
-                .disabled(imports.isLoading || hold != nil || emptyReply)
-                .help(sendDoneHelp)
-                .accessibilityIdentifier("compose.sendAndDone")
-            }
-            timingAction(.sendLater, icon: "clock", date: draft.sendAt, labeled: labeled, textOnly: labelSchedule) {
-                sheet = .sendLater
-            }
-            timingAction(.remind, icon: "bell", date: draft.remindAt, labeled: labeled) { sheet = .remind }
-            Spacer(minLength: 6)
-            if inline != nil {
-                saveStatus.font(ComposerStyle.detail).foregroundStyle(MailColor.secondary)
-            }
-            Group {
-                if fullTools {
-                    titledButton("Attach", "paperclip", help: ComposerCommand.attach.help) { isPickingFiles = true }
-                        .accessibilityLabel("Attach files")
-                    suggestButton
-                    Menu { options(offerSendAndDone: !showDone) } label: { menuLabel("More", "ellipsis.circle") }
-                        .fixedSize()
-                        .pointerHighlight(outset: ComposerStyle.menuOutset)
-                        .help("Delivery options, snippets and signature")
-                } else {
+                Divider().frame(height: 15).padding(.horizontal, compact ? 0 : 3)
+                Group {
                     iconButton("Attach files", "paperclip", help: ComposerCommand.attach.help) { isPickingFiles = true }
-                    suggestButton.labelStyle(.iconOnly)
-                    iconMenu("More actions", "ellipsis") { options(offerSendAndDone: !showDone) }
-                    if inline != nil {
-                        Divider().frame(height: 14).padding(.horizontal, labeled ? 4 : 0)
-                        iconButton("Discard draft", "trash") { asksToDiscard = true }.disabled(!canEdit)
+                    if draft.remindAt == nil {
+                        iconButton("Remind me", "bell", help: ComposerCommand.remind.help) { sheet = .remind }
+                    }
+                    if inline == nil && !compact {
+                        suggestButton
+                    } else {
+                        suggestButton.labelStyle(.iconOnly)
                     }
                 }
+                .modifier(QuietTool())
+                Spacer(minLength: 4)
+                if inline != nil {
+                    saveStatus.font(ComposerStyle.detail).foregroundStyle(MailColor.secondary)
+                }
+                iconMenu("More actions", "ellipsis") { moreItems }
+                    .modifier(QuietTool())
+                if inline != nil {
+                    Divider().frame(height: 15)
+                    iconButton("Discard draft", "trash") { asksToDiscard = true }.disabled(!canEdit)
+                        .modifier(QuietTool())
+                }
             }
-            .modifier(QuietTool(isTitled: fullTools))
         }
     }
     #endif
@@ -1774,16 +1760,9 @@ private struct ComposerContent: View {
     private var sendActions: some View {
         ViewThatFits(in: .horizontal) {
             #if os(macOS)
-            if inline == nil {
-                desktopSendActions(labeled: true, fullTools: true, showDone: canSendAndDone)
-            }
-            if canSendAndDone {
-                desktopSendActions(labeled: true, fullTools: false, showDone: true)
-                desktopSendActions(labeled: false, fullTools: false, showDone: true, labelSchedule: true)
-                desktopSendActions(labeled: false, fullTools: false, showDone: true)
-            }
-            desktopSendActions(labeled: true, fullTools: false)
-            desktopSendActions(labeled: false, fullTools: false)
+            desktopSendActions(compact: false)
+            desktopSendActions(compact: true)
+            if draft.sendAt != nil { desktopSendActions(compact: true, showTimeAbove: true) }
             #else
             HStack(spacing: 8) {
                 sendButton
@@ -1801,13 +1780,11 @@ private struct ComposerContent: View {
                 }
                 .modifier(QuietTool(isTitled: true))
             }
-            #endif
             HStack(spacing: 8) {
                 sendButton
                 Spacer(minLength: 8)
                 Group { compactTools }.modifier(QuietTool())
             }
-            #if os(iOS)
             // Keep a writing area when the keyboard and large text compete for height.
             HStack(spacing: 8) {
                 sendButton
@@ -1821,6 +1798,9 @@ private struct ComposerContent: View {
             }
             #endif
             VStack(alignment: .leading, spacing: 4) {
+                #if os(macOS)
+                if let sendAt = draft.sendAt { plannedSendTime(sendAt) }
+                #endif
                 sendButton
                 HStack(spacing: 8) { compactTools }.modifier(QuietTool())
             }
@@ -1837,18 +1817,22 @@ private struct ComposerContent: View {
         }
     }
 
-    @ViewBuilder private var moreItems: some View {
-        Button(draft.remindAt == nil ? "Remind me" : "Change reminder", systemImage: "bell") { sheet = .remind }
-        options(offerSendAndDone: true)
+    @ViewBuilder private var sendAndDoneItem: some View {
+        if canSendAndDone {
+            Button(ComposerSendIntent.sendAndDone.title(for: draft), systemImage: "checkmark.circle") {
+                send(.button, intent: .sendAndDone)
+            }
+            .disabled(imports.isLoading || hold != nil || emptyReply)
+            .accessibilityIdentifier("compose.sendAndDone")
+            .help(sendDoneHelp)
+        }
     }
 
-    @ViewBuilder private func options(offerSendAndDone: Bool) -> some View {
-        if offerSendAndDone && canSendAndDone {
-            Button(ComposerSendIntent.sendAndDone.title(for: draft), systemImage: "paperplane") { send(.button, intent: .sendAndDone) }
-                .disabled(imports.isLoading || hold != nil || emptyReply)
-                .accessibilityIdentifier("compose.sendAndDone")
-                .help(sendDoneHelp)
-        }
+    @ViewBuilder private var moreItems: some View {
+        #if os(iOS)
+        sendAndDoneItem
+        #endif
+        Button(draft.remindAt == nil ? "Remind me" : "Change reminder", systemImage: "bell") { sheet = .remind }
         if let review = host.reviewConversation {
             Button("Review conversation", systemImage: "bubble.left.and.text.bubble.right", action: review)
                 .accessibilityIdentifier("compose.conversation")
@@ -1878,14 +1862,38 @@ private struct ComposerContent: View {
     private var sendButton: some View {
         let title = ComposerSendIntent.send.title(for: draft)
         #if os(macOS)
-        let button = Button { send(.button) } label: {
-            HStack(spacing: 10) {
-                Text(title)
-                Text(ComposerCommand.send.shortcutText)
-                    .font(.system(size: 12)).accessibilityHidden(true)
+        let button = HStack(spacing: 0) {
+            Button { send(.button) } label: {
+                HStack(spacing: 10) {
+                    Text(title)
+                    Text(ComposerCommand.send.shortcutText)
+                        .font(.system(size: 12)).accessibilityHidden(true)
+                }
+            }
+            .buttonStyle(DesktopSendButtonStyle())
+            if canSendAndDone {
+                Rectangle().fill(MailColor.paper.opacity(0.26)).frame(width: 1, height: 15)
+                Menu {
+                    sendAndDoneItem
+                    Button(draft.sendAt == nil ? "Send later…" : "Change time…", systemImage: "clock") {
+                        sheet = .sendLater
+                    }
+                } label: {
+                    Color.clear.frame(width: 28, height: 31).contentShape(Rectangle())
+                }
+                .menuStyle(.borderlessButton).menuIndicator(.hidden)
+                .frame(width: 28, height: 31)
+                .overlay {
+                    Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
+                        .accessibilityHidden(true).allowsHitTesting(false)
+                }
+                .pointerHighlight()
+                .accessibilityLabel("More send options")
+                .accessibilityIdentifier("compose.sendOptions")
+                .help(sendDoneHelp)
             }
         }
-        .buttonStyle(DesktopSendButtonStyle())
+        .modifier(DesktopSendGroup())
         #else
         let button = Button { send(.button) } label: { Label(title, systemImage: "paperplane") }
             .buttonStyle(DeliveryButtonStyle())
@@ -1898,9 +1906,10 @@ private struct ComposerContent: View {
 
     private var sendExplanation: String {
         if emptyReply { return "Write a reply or attach a file." }
-        return draft.sendAt == nil
-            ? "Goes to the outbox first. You can cancel for \(host.undoSendSeconds) seconds."
-            : "Waits in the outbox on this device. You can cancel until it is sent."
+        if let time = draft.sendAt {
+            return "Schedule for \(Date(unixSeconds: time).composerText). This device must be online to send."
+        }
+        return "Goes to the outbox first. You can cancel for \(host.undoSendSeconds) seconds."
     }
 
     @ViewBuilder private var suggestButton: some View {
@@ -2346,25 +2355,32 @@ private struct ComposerKeys: NSViewRepresentable {
     static func dismantleNSView(_ view: Keys, coordinator: ()) { view.handle = nil }
 }
 
+private struct DesktopSendGroup: ViewModifier {
+    @Environment(\.isEnabled) private var enabled
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        content
+            .foregroundStyle(enabled ? MailColor.paper : MailColor.fieldHint)
+            .background(enabled ? MailColor.ink : MailColor.field, in: shape)
+            .clipShape(shape)
+            .fixedSize()
+    }
+}
+
 private struct DesktopSendButtonStyle: ButtonStyle {
     @Environment(\.isEnabled) private var enabled
     @State private var hovered = false
 
     func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
-        let feedback = configuration.isPressed ? Color.black.opacity(0.16) : Color.white.opacity(hovered ? 0.09 : 0)
+        let feedback = configuration.isPressed ? 0.18 : (hovered && enabled ? 0.10 : 0)
         configuration.label
             .font(.system(size: 13, weight: .semibold))
             .padding(.horizontal, 13)
             .frame(minHeight: 31)
-            .foregroundStyle(enabled ? MailColor.paper : MailColor.fieldHint)
-            .background {
-                shape.fill(enabled ? MailColor.ink : MailColor.field)
-                    .overlay { if enabled { shape.fill(feedback) } }
-            }
-            .contentShape(shape)
+            .background(MailColor.paper.opacity(feedback))
+            .contentShape(Rectangle())
             .onHover { hovered = $0 }
-            .fixedSize()
     }
 }
 #endif

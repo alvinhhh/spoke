@@ -47,6 +47,8 @@ Keep controls for reading the original with that message, above the reply. A fil
 
 Show Cc and Bcc next to the recipient. Selecting either one opens the address fields and puts the cursor in the chosen field. Keep the original in view when the reply grows. On a keyboard, use Command-Shift-C or Command-Shift-B on Mac and Ctrl-Shift-C or Ctrl-Shift-B on Windows and Android.
 
+For new messages in All accounts, choose the sender before writing. Keep replies on the receiving account. On Mac, the arrow next to Send offers Send & Done. Keep the delivery time beside Schedule, or just above it in a narrow reply. A clock changes the send time and a bell sets a follow-up.
+
 ### Delivery
 
 Keep read receipt requests separate from image tracking. Set both per mailbox. Entering or replacing a tracking service address leaves image tracking off until the user chooses it for that service.

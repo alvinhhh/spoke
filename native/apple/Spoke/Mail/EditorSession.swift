@@ -1028,7 +1028,7 @@ struct ComposeHost: View {
             }
             ComposerView(draft: $session.draft, input: session.input, identities: [identity], snippets: snippets, signatures: signatures,
                          status: session.status, assistance: tools.isEmpty ? .off : assistance,
-                         sample: account.sample, isForward: session.isForward, configureAssistance: { setup = true }, handoff: offerHandoff,
+                         isForward: session.isForward, configureAssistance: { setup = true }, handoff: offerHandoff,
                          showOriginal: showOriginal, replyTarget: session.replyTarget, reviewConversation: reviewConversation,
                          endpoint: session.endpointWriter, paired: session.pairedWriter,
                          sendMissing: { try await queue($0, acknowledgeMissing: true) },
@@ -1054,7 +1054,6 @@ struct ComposeHost: View {
             summary: selection?.description ?? "Delivery options",
             enabled: selection?.pixel == true || selection?.receipt == true,
             compactRequest: selection?.compactRequest,
-            isKnown: selection != nil,
             show: { deliveryOptions = true }
         ))
         .sheet(item: $session.reading) { mode in

@@ -353,8 +353,8 @@ internal sealed partial class Workspace
             app.Arrange();
             // Arrange refreshes the newly visible toolbar before the asynchronous
             // page reload can select a conversation and repair stale commands.
-            if (!app.panes || app.Targets.Length != 0 || app.replyButton.IsEnabled || app.inlineReply.IsEnabled ||
-                app.inlineForward.IsEnabled ||
+            if (!app.panes || app.Targets.Length != 0 || app.replyButton.IsEnabled || bar.Reply.IsEnabled ||
+                bar.Forward.IsEnabled ||
                 app.replyButton.Visibility != Visibility.Collapsed)
                 throw new BenchmarkStop("A reader with no selection retained the previous reply command.");
             await Settle(() => app.Selected?.Thread != null && app.shown?.Thread == app.Selected.Thread);
@@ -382,27 +382,28 @@ internal sealed partial class Workspace
 
         private void CheckInlineReplies()
         {
-            if (app.replyActions.Parent is not Letter last || app.reader.Children[^1] != last ||
-                last.Children[^1] != app.replyActions ||
-                app.inlineReply.Content as string != ReplyAction(app.Targets) ||
-                AutomationProperties.GetName(app.inlineReply) != app.ReplyLabel(app.Targets, compact: false) ||
-                !app.inlineReply.IsEnabled || !app.inlineReply.IsTabStop || !app.inlineForward.IsTabStop ||
-                AutomationProperties.GetAutomationId(app.inlineForward) != "ConversationForward" ||
-                !app.inlineForward.IsEnabled ||
-                app.inlineReplyAll.Visibility != Shown(app.Conversation == app.replyAllThread))
+            if (app.ActiveReplies is not { } bar || bar.Panel.Parent is not Letter last || app.reader.Children[^1] != last ||
+                app.reader.Children.OfType<Letter>().Count(l => l.Actions != null) != 1 ||
+                last.Children[^1] != bar.Panel ||
+                bar.Reply.Content as string != ReplyAction(app.Targets) ||
+                AutomationProperties.GetName(bar.Reply) != app.ReplyLabel(app.Targets, compact: false) ||
+                !bar.Reply.IsEnabled || !bar.Reply.IsTabStop || !bar.Forward.IsTabStop ||
+                AutomationProperties.GetAutomationId(bar.Forward) != "ConversationForward" ||
+                !bar.Forward.IsEnabled ||
+                bar.ReplyAll.Visibility != Shown(app.Conversation == app.replyAllThread))
                 throw new BenchmarkStop("The conversation lost its direct, keyboard-accessible reply actions.");
             if (app.commands.PrimaryCommands.Contains(app.replyButton) || app.commands.PrimaryCommands.Contains(app.replyAll))
                 throw new BenchmarkStop("Inline replies left duplicate permanent toolbar controls.");
             try
             {
-                app.replyActions.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-                var actions = app.replyActions.Children.OfType<Button>().Where(button => button.Visibility == Visibility.Visible).ToArray();
+                bar.Panel.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+                var actions = bar.Panel.Children.OfType<Button>().Where(button => button.Visibility == Visibility.Visible).ToArray();
                 double width = actions.Max(button => button.DesiredSize.Width), height = actions.Max(button => button.DesiredSize.Height);
-                app.replyActions.Measure(new Size(width, double.PositiveInfinity));
-                if (app.replyActions.DesiredSize.Width > width + 1 || app.replyActions.DesiredSize.Height <= height)
+                bar.Panel.Measure(new Size(width, double.PositiveInfinity));
+                if (bar.Panel.DesiredSize.Width > width + 1 || bar.Panel.DesiredSize.Height <= height)
                     throw new BenchmarkStop("Reply actions did not wrap within a narrow conversation.");
             }
-            finally { app.replyActions.InvalidateMeasure(); }
+            finally { bar.Panel.InvalidateMeasure(); }
         }
 
         // A row button must keep its own account and flags even inside a

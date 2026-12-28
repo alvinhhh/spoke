@@ -17,6 +17,7 @@ internal sealed partial class Workspace
     {
         public Message Message { get; set; } = message;
         public Disclosure? Fold { get; } = fold;
+        public ReplyControls? Actions { get; set; }
         public TextBlock? Body { get; set; }
         public MatchRange? Highlight { get; set; }
         // A search links the matching disclosure and the latest message in both directions.

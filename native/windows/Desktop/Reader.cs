@@ -30,8 +30,8 @@ internal sealed partial class Workspace
     private readonly RowDefinition composeRow = new() { Height = new(0) }, readingRow = new();
     private readonly QuerySlot threads = new(), previews = new(), draftReads = new();
     private Button back = null!;
-    private Flow replyActions = null!;
-    private Button inlineReply = null!, inlineReplyAll = null!, inlineForward = null!;
+    private sealed record ReplyControls(Flow Panel, Button Reply, Button ReplyAll, Button Forward);
+    private ReplyControls? ActiveReplies => reader.Children.Count > 0 && reader.Children[^1] is Letter last ? last.Actions : null;
     private AppBarButton replyButton = null!, replyAll = null!, openDraft = null!, star = null!, unread = null!, undo = null!;
     private AppBarButton doneFollowUp = null!, laterFollowUp = null!, readerReminders = null!;
     private AppBarButton doneConversation = null!, moveToInbox = null!, showNewMessage = null!;
@@ -91,14 +91,6 @@ internal sealed partial class Workspace
         commands.PrimaryCommands.Add(showNewMessage);
         Fill(commands, [openDraft], [replyButton, replyAll, forward, replyFrom, doneFollowUp, laterFollowUp,
             readerReminders, snooze, star, unread, category, label, cleanup, summarize, trash, undo]);
-        inlineReply = InlineReply("Reply", ComposeMode.Reply, "R", "ConversationReply");
-        inlineReplyAll = InlineReply("Reply all", ComposeMode.ReplyAll, "A", "ConversationReplyAll");
-        inlineForward = InlineReply("Forward", ComposeMode.Forward, "F", "ConversationForward");
-        replyActions = Line(inlineReply, inlineReplyAll, inlineForward);
-        replyActions.Margin = new(0, 16, 0, 0);
-        AutomationProperties.SetName(replyActions, "Conversation actions");
-        AutomationProperties.SetAutomationId(replyActions, "ConversationActions");
-        AutomationProperties.SetAccessibilityView(replyActions, AccessibilityView.Control);
         conversation = [replyButton, replyFrom, forward, archive, trash, star, unread, snooze, category, label, cleanup, inbox, summarize];
         single = [replyButton, replyAll, replyFrom, forward, cleanup, summarize];
         back = IconButton("\uE72B", "Back to the list", "Esc");
@@ -113,9 +105,9 @@ internal sealed partial class Workspace
         reading.PreviewKeyDown += (_, e) =>
         {
             if (e.Handled || e.Key != VirtualKey.Tab || Down(VirtualKey.Control) || Down(VirtualKey.Shift) || Down(VirtualKey.Menu) ||
-                composer != null || replyActions.Parent is not Letter ||
+                composer != null || ActiveReplies is not { } bar ||
                 !Equals(FocusManager.GetFocusedElement(root.XamlRoot), reading)) return;
-            var first = FocusManager.FindFirstFocusableElement(reader) as Control ?? inlineReply;
+            var first = FocusManager.FindFirstFocusableElement(reader) as Control ?? bar.Reply;
             e.Handled = first.Focus(FocusState.Keyboard);
         };
         reading.Content = reader;
@@ -196,12 +188,13 @@ internal sealed partial class Workspace
             AutomationProperties.SetHelpText(button, help);
             if (help.Length > 0) ToolTipService.SetToolTip(button, $"{Hint(name, keys)}\n{help}");
         }
-        Inline(inlineReply, ReplyAction(rows), ReplyLabel(rows, compact: false), "R");
-        Inline(inlineReplyAll, ReplyAction(rows, all: true), ReplyLabel(rows, all: true, compact: false), "A");
-        Inline(inlineForward, "Forward", "Forward", "F");
+        if (ActiveReplies is not { } bar) return;
+        Inline(bar.Reply, ReplyAction(rows), ReplyLabel(rows, compact: false), "R");
+        Inline(bar.ReplyAll, ReplyAction(rows, all: true), ReplyLabel(rows, all: true, compact: false), "A");
+        Inline(bar.Forward, "Forward", "Forward", "F");
     }
 
-    private Button InlineReply(string label, ComposeMode mode, string keys, string id)
+    private Button InlineReply(Flow panel, string label, ComposeMode mode, string keys, string id)
     {
         Func<bool>? pressed = null;
         Func<bool> Current()
@@ -211,7 +204,7 @@ internal sealed partial class Workspace
             var selection = CheckSelection(Targets);
             return () => thread != null && store == mail && composer == null && MailShown &&
                 readerPane.Visibility == Visibility.Visible && shown?.Thread == thread && Conversation == thread &&
-                replyActions.Parent is Letter && selection();
+                ActiveReplies?.Panel == panel && selection();
         }
         var button = Action(label, () =>
         {
@@ -229,9 +222,21 @@ internal sealed partial class Workspace
         return button;
     }
 
-    private void RemoveReplyActions()
+    // Keep a panel with the letter that owns it. A disconnected WinUI element
+    // can report a null Parent while it still belongs to its old collection.
+    private ReplyControls NewReplyActions()
     {
-        if (replyActions.Parent is Panel parent) parent.Children.Remove(replyActions);
+        var panel = new Flow { Margin = new(0, 16, 0, 0) };
+        var reply = InlineReply(panel, "Reply", ComposeMode.Reply, "R", "ConversationReply");
+        var all = InlineReply(panel, "Reply all", ComposeMode.ReplyAll, "A", "ConversationReplyAll");
+        var forward = InlineReply(panel, "Forward", ComposeMode.Forward, "F", "ConversationForward");
+        panel.Children.Add(reply);
+        panel.Children.Add(all);
+        panel.Children.Add(forward);
+        AutomationProperties.SetName(panel, "Conversation actions");
+        AutomationProperties.SetAutomationId(panel, "ConversationActions");
+        AutomationProperties.SetAccessibilityView(panel, AccessibilityView.Control);
+        return new(panel, reply, all, forward);
     }
 
     private (bool Any, bool One, bool Group, bool Reminder, bool Undo)? commandState;
@@ -269,16 +274,18 @@ internal sealed partial class Workspace
         if (commandState?.One != one)
             foreach (var button in single) button.IsEnabled = one;
         if (commandState?.Group != group) replyAll.Visibility = Shown(group);
-        inlineReply.IsEnabled = inlineForward.IsEnabled = one && shown?.Thread == rows[0].Thread;
-        inlineReplyAll.IsEnabled = inlineReply.IsEnabled;
-        if (group && !replyActions.Children.Contains(inlineReplyAll)) replyActions.Children.Insert(1, inlineReplyAll);
-        else if (!group && replyActions.Children.Contains(inlineReplyAll))
+        if (ActiveReplies is { } bar)
         {
-            bool focused = HasFocus(inlineReplyAll);
-            replyActions.Children.Remove(inlineReplyAll);
-            if (focused) inlineReply.Focus(FocusState.Keyboard);
+            bar.Reply.IsEnabled = bar.Forward.IsEnabled = bar.ReplyAll.IsEnabled = one && shown?.Thread == rows[0].Thread;
+            if (group && !bar.Panel.Children.Contains(bar.ReplyAll)) bar.Panel.Children.Insert(1, bar.ReplyAll);
+            else if (!group && bar.Panel.Children.Contains(bar.ReplyAll))
+            {
+                bool focused = HasFocus(bar.ReplyAll);
+                bar.Panel.Children.Remove(bar.ReplyAll);
+                if (focused) bar.Reply.Focus(FocusState.Keyboard);
+            }
+            bar.ReplyAll.Visibility = Shown(group);
         }
-        inlineReplyAll.Visibility = Shown(group);
         if (commandState?.Reminder != reminder) doneFollowUp.Visibility = laterFollowUp.Visibility = Shown(reminder);
         UpdateReminderMenu(targets);
         if (commandState?.Undo != canUndo) undo.IsEnabled = canUndo;
@@ -343,7 +350,6 @@ internal sealed partial class Workspace
         readerFollowUps = null;
         followUpReads.Cancel();
         draftReads.Cancel();
-        RemoveReplyActions();
         reader.Children.Clear();
         reading.ClearValue(AutomationProperties.NameProperty);
     }
@@ -764,18 +770,20 @@ internal sealed partial class Workspace
                 next.Add(letter);
             }
         }
-        // Keep the last letter as the reader's final child: scroll positioning,
-        // matching and attachment previews continue to use the same message panels.
-        if (!below && composer == null && newest >= 0 && messages[newest].Folder != "drafts" &&
-            shown?.Thread != null && next.LastOrDefault() is Letter lastLetter)
+        // A sync may leave the old last letter on screen above the new reply target.
+        var target = !below && composer == null && newest >= 0 && messages[newest].Folder != "drafts" &&
+            shown?.Thread != null ? next.LastOrDefault() as Letter : null;
+        if (!fresh && reader.Children[^1] is Letter { Actions: { } bar } previousLetter && previousLetter != target)
         {
-            if (!ReferenceEquals(replyActions.Parent, lastLetter))
-            {
-                RemoveReplyActions();
-                lastLetter.Children.Add(replyActions);
-            }
+            previousLetter.Children.Remove(bar.Panel);
+            previousLetter.Actions = null;
         }
-        else RemoveReplyActions();
+        if (target is { Actions: null })
+        {
+            var actions = NewReplyActions();
+            target.Children.Add(actions.Panel);
+            target.Actions = actions;
+        }
         Put(reader, next);
         if (inside && (!HasFocus(reader) || !Equals(FocusManager.GetFocusedElement(root.XamlRoot), focus))) Enter(reading);
     }

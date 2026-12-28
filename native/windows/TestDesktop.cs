@@ -175,10 +175,14 @@ public sealed class SpokeTestWindow
 
     // Invoke the checkmark belonging to one row, without hovering or selecting it.
     public bool RowDone(bool keyboard, params string[] parts)
-        => RowAction("Done", "DoneConversation", keyboard, parts);
+    {
+        return RowAction("Done", "DoneConversation", keyboard, parts);
+    }
 
     public bool RowMoveToInbox(bool keyboard, params string[] parts)
-        => RowAction("Move to Inbox", "MoveConversationToInbox", keyboard, parts);
+    {
+        return RowAction("Move to Inbox", "MoveConversationToInbox", keyboard, parts);
+    }
 
     public bool RowCanMoveToInbox(params string[] parts)
     {
@@ -973,7 +977,7 @@ public sealed class SpokeTestWindow
     [ComImport, Guid("d22108aa-8ac5-49a5-837b-37bbb3d7591e"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IUIAutomationElement
     {
-        void Skip1(); void Skip2();
+        void SetFocus(); void Skip2();
         IUIAutomationElement FindFirst(int scope, IUIAutomationCondition condition);
         IUIAutomationElementArray FindAll(int scope, IUIAutomationCondition condition);
         void Skip5(); void Skip6(); void Skip7();

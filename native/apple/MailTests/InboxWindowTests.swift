@@ -2125,8 +2125,8 @@ final class InboxWindowTests: XCTestCase {
             controls = [:]
             window.contentView = NSHostingView(rootView: SettingsPane().environment(mail)
                 .defaultAppStorage(settings)
-                .coordinateSpace(name: "settingsWindow")
-                .onPreferenceChange(SettingBounds.self) { frames in
+                .coordinateSpace(name: "contentWindow")
+                .onPreferenceChange(DesktopControlBounds.self) { frames in
                     MainActor.assumeIsolated { controls = frames }
                 })
             window.orderForLayout()
@@ -3751,7 +3751,19 @@ final class InboxWindowTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let mail = try await sample(directory)
-        let controller = NSHostingController(rootView: RootView().environment(mail))
+        // Keep the window preferences for this check separate from the app.
+        let storeName = "Spoke.ReaderTests." + UUID().uuidString
+        let settings = try XCTUnwrap(UserDefaults(suiteName: storeName))
+        defer { settings.removePersistentDomain(forName: storeName) }
+        settings.set(false, forKey: "readerBesideList")
+        var controls: [String: CGRect] = [:]
+        let controller = NSHostingController(rootView: RootView().environment(mail)
+            .defaultAppStorage(settings)
+            .coordinateSpace(name: "contentWindow")
+            .ignoresSafeArea(.container, edges: .top)
+            .onPreferenceChange(DesktopControlBounds.self) { frames in
+                MainActor.assumeIsolated { controls = frames }
+            })
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1216, height: 772),
                               styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
@@ -3760,27 +3772,41 @@ final class InboxWindowTests: XCTestCase {
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.contentViewController = controller
-        window.setContentSize(NSSize(width: 1216, height: 772))
-        window.center()
+        let inboxSize = NSSize(width: 1216, height: 772)
+        window.contentMinSize = inboxSize
+        window.setContentSize(inboxSize)
         window.orderForLayout()
         defer { window.close() }
+        func clickSelection() throws {
+            let frame = try XCTUnwrap(controls["inbox.selectAll"])
+            let bounds = controller.view.bounds
+            XCTAssertTrue(bounds.contains(frame) && !frame.isEmpty, "Select all frame \(frame) outside \(bounds)")
+            try window.clickContent(frame.midX, frame.midY)
+        }
         for (name, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
             window.appearance = NSAppearance(named: appearance)
             mail.readerPresented = false
             try await record(window, "inbox-\(name)")
             if name == "light" {
                 let key = try XCTUnwrap(mail.selection)
+                try await ready(waitingFor: "Selected conversation and Select all button") {
+                    controller.view.layoutSubtreeIfNeeded()
+                    return self.line(for: key, in: controller.view)?.content?.showFiling == true &&
+                        controls["inbox.selectAll"]?.isEmpty == false
+                }
                 let line = try XCTUnwrap(self.line(for: key, in: controller.view))
-                let row = try XCTUnwrap(line.superview?.superview)
-                let done = try XCTUnwrap(row.subviews.compactMap { $0 as? NSButton }.first { $0.title == "Done" })
-                XCTAssertEqual(done.accessibilityLabel(), "Done")
-                XCTAssertGreaterThan(done.frame.width, InboxListColumns.toolWidth)
-                try window.clickContent(677, 28) // Select all
+                let button = try XCTUnwrap(line.superview as? ConversationLine.RowButton)
+                let row = try XCTUnwrap(button.superview)
+                let done = try XCTUnwrap(row.subviews.compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == "Done" })
+                XCTAssertTrue(done.isEnabled)
+                XCTAssertEqual(done.frame.width, InboxListColumns.filingWidth(in: button.frame.width))
+                XCTAssertEqual(done.title, "Done", "Expected a labeled action on the wide layout (row width \(button.frame.width))")
+                try clickSelection()
                 try await ready(waitingFor: "Select all visible conversations") {
                     mail.selecting && mail.marked == Set(mail.rows.map(\.id))
                 }
                 try await record(window, "selection")
-                try window.clickContent(677, 28) // Clear selection
+                try clickSelection()
                 try await ready { mail.marked.isEmpty && !mail.selecting }
                 XCTAssertEqual(mail.selection, key)
             }
@@ -3809,10 +3835,7 @@ final class InboxWindowTests: XCTestCase {
         mail.readerPresented = false
         try await ready { mail.messages.last?.threadId == doneKey.threadId }
 
-        // Keep the window preferences for this check separate from the app.
-        let storeName = "Spoke.ReaderTests." + UUID().uuidString
-        let settings = try XCTUnwrap(UserDefaults(suiteName: storeName))
-        defer { settings.removePersistentDomain(forName: storeName) }
+        window.contentMinSize = .zero
         settings.set(true, forKey: "readerBesideList")
         window.contentViewController = NSHostingController(rootView:
             RootView().environment(mail).defaultAppStorage(settings))

@@ -525,9 +525,7 @@ struct LinkedText {
     private static func native(_ color: Color) -> UIColor { UIColor(color) }
     #endif
 
-    static func render(_ content: Content, review: LinkReview, regular: PlatformFont,
-                       heading: PlatformFont) -> NSAttributedString {
-        let text = content.source.body
+    static func baseText(_ text: String, regular: PlatformFont) -> NSMutableAttributedString {
         let paragraph = NSMutableParagraphStyle()
         #if os(macOS)
         // Text rounds each line up, so this matches its spacing of 3 in other messages.
@@ -535,9 +533,15 @@ struct LinkedText {
         #else
         paragraph.lineSpacing = 3
         #endif
-        let result = NSMutableAttributedString(string: text, attributes: [
+        return NSMutableAttributedString(string: text, attributes: [
             .font: regular, .paragraphStyle: paragraph, .foregroundColor: native(MailColor.ink),
         ])
+    }
+
+    static func render(_ content: Content, review: LinkReview, regular: PlatformFont,
+                       heading: PlatformFont) -> NSAttributedString {
+        let text = content.source.body
+        let result = baseText(text, regular: regular)
         // The same check as other messages. Styles that fail it leave plain text.
         if MessageText.formatted(text, content.runs) != nil {
             for run in content.runs {
@@ -580,6 +584,34 @@ struct LinkedText {
 }
 
 #if os(macOS)
+/// Layout long, selectable plain text once per reader width. It has no link actions.
+struct PlainMessageText: NSViewRepresentable {
+    let source: LinkReview.Source
+
+    @MainActor final class Coordinator {
+        private var displayed: LinkReview.Source?
+
+        func show(_ source: LinkReview.Source, in view: LinkedTextView) {
+            // Sync often returns the same message. Leave the selection in place on refresh,
+            // but never carry it into a different message with identical text.
+            guard source != displayed else { return }
+            displayed = source
+            view.replaceMessage(LinkedText.baseText(source.body, regular: .systemFont(ofSize: 15)))
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeNSView(context: Context) -> LinkedTextView { LinkedTextView.reader() }
+
+    func updateNSView(_ view: LinkedTextView, context: Context) {
+        context.coordinator.show(source, in: view)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView view: LinkedTextView, context: Context) -> CGSize? {
+        view.measureMessage(width: proposal.width)
+    }
+}
+
 extension LinkedText: NSViewRepresentable {
     func makeNSView(context: Context) -> LinkedTextView {
         let view = LinkedTextView.reader()

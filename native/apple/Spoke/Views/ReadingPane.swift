@@ -1153,6 +1153,23 @@ struct MessageCard: View {
         #endif
     }
 
+    private var formattedBody: some View {
+        MessageText(bodyText: record.body, runs: record.bodyRuns ?? [], searchHit: searchHit)
+            .foregroundStyle(MailColor.ink).textSelection(.enabled).lineSpacing(3)
+    }
+
+    @ViewBuilder private var unlinkedBody: some View {
+        #if os(macOS)
+        if latestInReader && !record.body.isEmpty && (record.bodyRuns?.isEmpty ?? true) && searchHit == nil {
+            PlainMessageText(source: .init(record))
+        } else {
+            formattedBody
+        }
+        #else
+        formattedBody
+        #endif
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 15) {
             #if os(macOS)
@@ -1202,8 +1219,7 @@ struct MessageCard: View {
             let destinations = reviewsLinks ? LinkDestination.all(in: record) : []
             Group {
                 if destinations.isEmpty {
-                    MessageText(bodyText: record.body, runs: record.bodyRuns ?? [], searchHit: searchHit)
-                        .foregroundStyle(MailColor.ink).textSelection(.enabled).lineSpacing(3)
+                    unlinkedBody
                 } else {
                     LinkedMessageText(record: record, destinations: destinations, searchHit: searchHit)
                 }

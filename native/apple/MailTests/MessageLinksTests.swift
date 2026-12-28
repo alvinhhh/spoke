@@ -420,6 +420,50 @@ final class MessageLinksTests: XCTestCase {
         }
     }
 
+    @MainActor func testPlainTextKeepsSelectionOnlyForTheSameMessage() throws {
+        let body = "Re: 📬 See " + brief
+        let view = LinkedTextView.reader()
+        let coordinator = PlainMessageText.Coordinator()
+        let source = LinkReview.Source(message(body, links: nil))
+        coordinator.show(source, in: view)
+        XCTAssertEqual(view.string, body)
+        XCTAssertFalse(view.isEditable)
+        XCTAssertTrue(view.isSelectable)
+        XCTAssertFalse(view.isAutomaticLinkDetectionEnabled)
+        XCTAssertFalse(view.isAutomaticDataDetectionEnabled)
+        let address = (body as NSString).range(of: brief)
+        let storage = try XCTUnwrap(view.textStorage)
+        XCTAssertNil(storage.attribute(.link, at: address.location, effectiveRange: nil))
+        XCTAssertNil(view.activate)
+        view.setSelectedRange(address)
+        coordinator.show(source, in: view)
+        XCTAssertEqual(view.selectedRange(), address)
+        for other in [message(body, links: nil, account: "home"),
+                      message(body, links: nil, thread: "another"),
+                      message(body, links: nil, id: "other"),
+                      message(body, links: nil, revision: "2")] {
+            coordinator.show(source, in: view)
+            view.setSelectedRange(address)
+            coordinator.show(.init(other), in: view)
+            XCTAssertEqual(view.selectedRange(), NSRange(location: 0, length: 0))
+            XCTAssertEqual(view.string, body)
+        }
+    }
+
+    @MainActor func testPlainReaderRemeasuresAfterChangingBodyOrWidth() throws {
+        let view = LinkedTextView.reader()
+        let coordinator = PlainMessageText.Coordinator()
+        let body = String(repeating: "Please check the revised print quote. ", count: 60)
+        coordinator.show(.init(message(body, links: nil)), in: view)
+        let narrow = try XCTUnwrap(view.measureMessage(width: 320))
+        let wide = try XCTUnwrap(view.measureMessage(width: 610))
+        XCTAssertGreaterThan(narrow.height, wide.height)
+        XCTAssertEqual(view.measureMessage(width: 320), narrow)
+        coordinator.show(.init(message("Approved.", links: nil)), in: view)
+        XCTAssertLessThan(try XCTUnwrap(view.measureMessage(width: 320)).height, wide.height)
+        XCTAssertEqual(view.string, "Approved.")
+    }
+
     @MainActor func testLinkLayoutProbesKeepSelectionAndHitTestingAtActualWidth() throws {
         let record = twoLinks()
         let review = try XCTUnwrap(LinkReview(record))

@@ -1,29 +1,6 @@
 #if os(macOS)
 import SwiftUI
 
-#if SPOKE_TEST_HOST
-// Offscreen windows have no accessibility tree. Report the rendered hit areas to the mouse tests.
-struct SettingBounds: PreferenceKey {
-    static let defaultValue: [String: CGRect] = [:]
-    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
-        value.merge(nextValue()) { _, new in new }
-    }
-}
-#endif
-
-extension View {
-    func settingIdentifier(_ id: String) -> some View {
-        accessibilityIdentifier(id)
-            #if SPOKE_TEST_HOST
-            .background {
-                GeometryReader { proxy in
-                    Color.clear.preference(key: SettingBounds.self, value: [id: proxy.frame(in: .named("settingsWindow"))])
-                }
-            }
-            #endif
-    }
-}
-
 enum SettingsPage: String, CaseIterable, Identifiable {
     case general, mail, ai, delivery, accounts, shortcuts
     var id: Self { self }
@@ -444,7 +421,7 @@ private struct GeneralSettings: View {
                 Toggle(isOn: contacts.binding(for: model.contactLayout)) {
                     Text("Contact sidebar").frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .settingIdentifier("settings.contact")
+                .desktopIdentifier("settings.contact")
                 Toggle(isOn: $showShortcuts) { Text("Show shortcuts below mail").frame(maxWidth: .infinity, alignment: .leading) }
             }
             .toggleStyle(LayoutSwitch()).padding(.vertical, -4)

@@ -1,6 +1,29 @@
 #if os(macOS)
 import SwiftUI
 
+#if SPOKE_TEST_HOST
+// Offscreen windows have no accessibility tree. Report the rendered hit areas to the mouse tests.
+struct DesktopControlBounds: PreferenceKey {
+    static let defaultValue: [String: CGRect] = [:]
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+#endif
+
+extension View {
+    func desktopIdentifier(_ id: String) -> some View {
+        accessibilityIdentifier(id)
+            #if SPOKE_TEST_HOST
+            .background {
+                GeometryReader { proxy in
+                    Color.clear.preference(key: DesktopControlBounds.self, value: [id: proxy.frame(in: .named("contentWindow"))])
+                }
+            }
+            #endif
+    }
+}
+
 /// Both menus use the visible account order. Install the key equivalents
 /// only in the menu bar so a keystroke cannot reach two SwiftUI controls.
 struct AccountChoices: View {
@@ -181,7 +204,7 @@ private struct InboxSelectionButton: View {
         .buttonStyle(QuietButton())
         .disabled(!active && !model.canSelectLoaded)
         .accessibilityLabel(label)
-        .accessibilityIdentifier("inbox.selectAll")
+        .desktopIdentifier("inbox.selectAll")
         .help(active ? "Clear selection  Esc" : label + "  ⌘A")
     }
 }

@@ -140,12 +140,29 @@ internal sealed partial class Workspace
         };
         foreach (var next in Places)
         {
-            var suffix = next.Kind == Kind.Outbox ? outboxCount :
-                next == Inbox || Categories.Contains(next) ? UnreadBadge() : null;
+            var suffix = next.Kind == Kind.Outbox ? outboxCount : Categories.Contains(next) ? UnreadBadge() : null;
             var link = Link(next.Name, FolderGlyph(next.View, next.Kind), () => Go(next), suffix);
             folderLinks.Add(next, link);
             var group = UnderMore(next) ? secondary : Folders[0].Contains(next) ? primary : sending;
-            group.Children.Add(link.Button);
+            if (next != Inbox)
+            {
+                group.Children.Add(link.Button);
+                continue;
+            }
+            // Give the count its own keyboard stop without nesting buttons.
+            var row = new Grid();
+            row.ColumnDefinitions.Add(new());
+            row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+            inboxFilter = Action("", () =>
+            {
+                CloseSidebarOverlays();
+                return Go(UnreadOnly ? Inbox : UnreadInbox);
+            }, quiet: true);
+            inboxFilter.MinWidth = inboxFilter.MinHeight = 32;
+            inboxFilter.Padding = new(8, 0, 8, 0);
+            Place(row, link.Button, 0);
+            Place(row, inboxFilter, 0, 1);
+            group.Children.Add(row);
         }
         sending.Children.Add(moreLink.Button);
         sending.Children.Add(secondary);
@@ -254,13 +271,14 @@ internal sealed partial class Workspace
 
     private void RefreshFolderLinks()
     {
+        RefreshInboxFilter();
         moreLink.Label.Text = moreExpanded ? "Less" : "More";
         moreLink.Icon.Glyph = moreExpanded ? "\uE70E" : "\uE70D";
         AutomationProperties.SetName(moreLink.Button, moreLink.Label.Text);
         AutomationProperties.SetItemStatus(moreLink.Button, moreExpanded ? "Expanded" : "Collapsed");
         foreach (var (location, link) in folderLinks)
         {
-            bool current = location == place && Query.Length == 0;
+            bool current = (location == place && Query.Length == 0) || (location == Inbox && UnreadOnly);
             link.Mark(current);
             if (!UnderMore(location)) continue;
             bool showOutbox = location.Kind == Kind.Outbox && (place.Kind == Kind.Outbox || unsent > 0);

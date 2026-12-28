@@ -535,7 +535,7 @@ internal sealed partial class Workspace
             bool waiting = results.WaitingForRows;
             if (waiting && (!visible || !(searching ? HasFocus(search) : HasFocus(menu))))
                 results.CancelFocus();
-            bool waitForRows = visible && days.Count == 0 && (current == Inbox || query != "");
+            bool waitForRows = visible && days.Count == 0 && (current == Inbox || current == UnreadInbox || query != "");
             bool requested = results.TakeFocus(searching, waitForRows, windowInput);
             // Leave an empty search editable. An empty inbox uses the folder
             // menu as its keyboard stop until the first sync supplies rows.
@@ -703,6 +703,7 @@ internal sealed partial class Workspace
         if (!Rows.Any()) parts.Add(kind switch
         {
             Kind.Drafts => "No drafts.", Kind.Outbox => "Nothing is waiting to send.", Kind.Reminders => "No follow-ups.",
+            _ when place == UnreadInbox && Query == "" => "No unread inbox conversations on this device.",
             _ when Query == "" => "Nothing here.",
             _ when providerSearch == null && Scope.Any(a => a.SearchesOnline) => "No matches on this device. Press Enter to search the server.",
             _ when providerSearch != null && !partial && page?.Offline != true => "No matches.",

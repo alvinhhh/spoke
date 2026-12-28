@@ -152,8 +152,10 @@ internal class Engine internal constructor(
     suspend fun sample() = request<List<Account>>("sample", edits)
     suspend fun inboxCounts(accountId: String? = null) = request<InboxCounts>("inboxCounts") { account(accountId) }
     suspend fun list(accountId: String? = null, view: Folder = Folder.inbox, query: String = "",
-                     limit: Int = 50, offset: Int = 0) = request<Page>("list") {
-        account(accountId); put("view", if (view == Folder.reminders) "followUps" else view.name); put("query", query)
+                     limit: Int = 50, offset: Int = 0, unreadInbox: Boolean = false) = request<Page>("list") {
+        account(accountId)
+        put("view", if (unreadInbox) "unreadInbox" else if (view == Folder.reminders) "followUps" else view.name)
+        put("query", query)
         put("limit", limit); put("offset", offset)
     }.also { page ->
         if (accountId != null && page.rows.any { it.accountId != accountId }) throw MailError("wrongAccount")

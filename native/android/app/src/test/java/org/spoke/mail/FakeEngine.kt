@@ -447,6 +447,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             val asleep = (snoozed[key] ?: 0) > now()
             val shown = when (view) {
                 "inbox" -> thread.any { it.folder == "inbox" } && !asleep
+                "unreadInbox" -> thread.any { it.folder == "inbox" } && thread.any { it.unread } && !asleep
                 "all" -> thread.any { mail ->
                     words in "${mail.from} ${mail.senderName} ${mail.subject} ${mail.body}".lowercase() &&
                         (wanted == null || (mail.labels + organization.labels(mail)).any { it.equals(wanted, true) })

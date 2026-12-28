@@ -12,6 +12,7 @@ internal sealed partial class Workspace
     private long? inboxRevision;
     private bool inboxDirty;
     private InboxCounts? displayedCounts;
+    private Button inboxFilter = null!;
 
     private static TextBlock UnreadBadge()
     {
@@ -84,25 +85,33 @@ internal sealed partial class Workspace
     {
         if (displayedCounts == counts) return;
         displayedCounts = counts;
+        RefreshInboxFilter();
         foreach (var (location, link) in folderLinks)
         {
             if (link.Suffix is not { } badge || badge == outboxCount) continue;
-            ulong unread = counts?.For(location.View) ?? 0;
-            bool partial = counts?.Incomplete == true;
-            string number = unread.ToString("N0");
-            // Keep one coverage marker even if the local inbox has no unread mail yet.
-            string marker = partial && (unread > 0 || location == Inbox) ? "*" : "";
-            badge.Text = (unread == 0 ? "" : number) + marker;
-            badge.Visibility = Shown(badge.Text.Length > 0);
-            string help = counts == null ? "" : unread switch
-            {
-                0 => "No unread threads",
-                1 => "1 unread thread",
-                _ => $"{number} unread threads"
-            };
-            if (partial) help += " in cached mail. Count may be incomplete.";
+            var (text, help) = counts?.Badge(location.View) ?? ("", "");
+            badge.Text = text;
+            badge.Visibility = Shown(text.Length > 0);
             AutomationProperties.SetHelpText(link.Button, help);
-            ToolTipService.SetToolTip(link.Button, partial ? help : null);
+            ToolTipService.SetToolTip(link.Button, counts?.Incomplete == true ? help : null);
         }
+    }
+
+    private (InboxCounts? Counts, bool Filtered)? inboxFilterState;
+    private void RefreshInboxFilter()
+    {
+        // Layout and selection updates also refresh the folder links.
+        if (inboxFilterState == (displayedCounts, UnreadOnly)) return;
+        inboxFilterState = (displayedCounts, UnreadOnly);
+        var (text, help) = displayedCounts?.Badge(View.Inbox) ?? ("", "");
+        var inbox = folderLinks[Inbox].Button;
+        AutomationProperties.SetHelpText(inbox, help);
+        // Clearing the filter must remain possible after the last unread thread leaves.
+        string action = UnreadOnly ? "Show full inbox" : "Show unread mail in Inbox";
+        inboxFilter.Content = UnreadOnly ? "×" : text;
+        inboxFilter.Visibility = Shown(UnreadOnly || text.Length > 0);
+        AutomationProperties.SetName(inboxFilter, action);
+        AutomationProperties.SetHelpText(inboxFilter, help);
+        ToolTipService.SetToolTip(inboxFilter, help.Length > 0 ? $"{action} · {help}" : action);
     }
 }

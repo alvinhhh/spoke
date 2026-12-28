@@ -475,6 +475,39 @@ mod tests {
         for id in [Some("work"), Some("personal"), None] {
             for clock in [9, 10] {
                 let counts = serde_json::to_value(pages.inbox_counts(id, clock).unwrap()).unwrap();
+                let inbox = pages
+                    .list(id, View::UnreadInbox, "", clock, 0..20, Arc::default())
+                    .unwrap();
+                assert_eq!(counts["inbox"], inbox.rows.len());
+                assert_eq!(counts["incomplete"], inbox.incomplete);
+                assert!(!inbox.more);
+                assert!(inbox.rows.iter().all(|row| {
+                    row.thread_id == "a" && row.unread && id.is_none_or(|id| row.account_id == id)
+                }));
+                let mailboxes = if id.is_some() { 1 } else { 2 };
+                assert_eq!(inbox.rows.len(), if clock < 10 { 0 } else { mailboxes });
+                let global = pages
+                    .list(id, View::Inbox, "is:unread", clock, 0..20, Arc::default())
+                    .unwrap();
+                assert_eq!(global.rows.len(), 2 * mailboxes);
+                if id.is_none() && clock == 10 {
+                    let page = |offset| {
+                        pages
+                            .list(
+                                id,
+                                View::UnreadInbox,
+                                "",
+                                clock,
+                                offset..offset + 1,
+                                Arc::default(),
+                            )
+                            .unwrap()
+                    };
+                    let first = page(0);
+                    let second = page(1);
+                    assert!(first.more && !second.more);
+                    assert_ne!(first.rows[0].account_id, second.rows[0].account_id);
+                }
                 for view in [
                     View::Inbox,
                     View::Important,

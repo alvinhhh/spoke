@@ -140,7 +140,8 @@ internal sealed partial class Workspace
         if (Writing || (composer != null && HasFocus(reading))) return SaveAndClose;
         if (!MailShown) return CloseSettings;
         if (detail && !panes) return Do(Return);
-        return searching ? CloseSearch : null;
+        if (searching) return CloseSearch;
+        return place == UnreadInbox ? () => Go(Inbox) : null;
     }
 
     private Func<Task>? Shortcut(VirtualKey key, bool ctrl, bool shift, bool alt, MailShortcut action, bool editing)
@@ -385,7 +386,14 @@ internal sealed partial class Workspace
                 ("Later – tomorrow at 9 AM", "", FollowUpTomorrow),
                 ("Later – choose a time…", "", ChooseFollowUpTime)
             });
-        commands.AddRange(Places.Select(p => ("Go to " + p.Name, MailShortcuts.Hint(Destination(p)), (Func<Task>)(() => Go(p)))));
+        // A search for "unread" should offer navigation before changing the selected message.
+        bool filtered = UnreadOnly && composer == null;
+        if (filtered)
+            commands.Insert(1, ("Show full inbox", MailShortcuts.Hint(MailShortcut.Inbox), () => Go(Inbox)));
+        else if (place == Inbox && !searching && composer == null)
+            commands.Insert(1, ("Show unread mail", "", () => Go(UnreadInbox)));
+        foreach (var p in Places)
+            if (!filtered || p != Inbox) commands.Add(("Go to " + p.Name, MailShortcuts.Hint(Destination(p)), () => Go(p)));
         var filter = Input("Find a command");
         var choices = new ListView { MaxHeight = 360, IsItemClickEnabled = true, SelectionMode = ListViewSelectionMode.Single };
         AutomationProperties.SetName(choices, "Commands");

@@ -15,12 +15,29 @@ internal static class InboxCountsTests
         That(all.Incomplete && all.For(View.Inbox) == 15 && all.For(View.Important) == 2 &&
             all.For(View.NeedsReply) == 3 && all.For(View.Waiting) == 4 && all.For(View.Newsletters) == 6,
             "Each mailbox uses its own unread thread count even when coverage is partial");
-        That(await mail.InboxCounts("work") == new InboxCounts(0, 0, 0, 0, 0, false),
+        var empty = await mail.InboxCounts("work");
+        That(empty == new InboxCounts(0, 0, 0, 0, 0, false),
             "An empty mailbox has complete zero counts");
+        That(empty.Badge(View.Inbox) == ("", "No unread threads"), "A complete zero needs no badge");
+        var partial = empty with { Incomplete = true };
+        That(partial.Badge(View.Inbox) == ("*", "No unread threads in cached mail. Count may be incomplete.") &&
+            partial.Badge(View.Important).Text == "", "An incomplete zero keeps just the Inbox coverage marker");
+        That((partial with { Inbox = 1 }).Badge(View.Inbox) == ("1*", "1 unread thread in cached mail. Count may be incomplete."),
+            "A positive partial count keeps its qualification");
         That(engine.Calls.Select(c => c.Request.GetRawText()).SequenceEqual([
             """{"op":"inboxCounts"}""",
             """{"op":"inboxCounts","accountId":"work"}"""
         ]), "Unified counts omit the account and one request covers all five views");
+
+        script.On("list", _ => new MailPage([], false, false, false, 1));
+        await mail.List("work", View.UnreadInbox, "", offset: 50);
+        await mail.List("work", View.Inbox, "");
+        await mail.List(null, View.UnreadInbox, "");
+        That(engine.Calls.Skip(2).Select(c => c.Request.GetRawText()).SequenceEqual([
+            """{"op":"list","accountId":"work","view":"unreadInbox","query":"","limit":50,"offset":50}""",
+            """{"op":"list","accountId":"work","view":"inbox","query":"","limit":50,"offset":0}""",
+            """{"op":"list","view":"unreadInbox","query":"","limit":50,"offset":0}"""
+        ]), "Unread inbox pages and the full inbox keep their account scope without a global query");
 
         using var cancel = new CancellationTokenSource();
         using var released = new ManualResetEventSlim();

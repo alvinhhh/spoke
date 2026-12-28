@@ -103,5 +103,5 @@ internal class SearchDescription(private val engine: Engine, private val scope: 
     asking?.let { account -> AllowSuggestions(vm, account, { asking = null }) { search.read(account.id) } }
 }
 
-@Composable private fun FilterOption(name: String, on: Boolean, choose: () -> Unit) =
-    FilterChip(on, choose, { Text(name) }, leadingIcon = if (!on) null else { { Icon(Icons.Outlined.Check, null, Modifier.size(FilterChipDefaults.IconSize)) } })
+@Composable internal fun FilterOption(name: String, on: Boolean, modifier: Modifier = Modifier, choose: () -> Unit) =
+    FilterChip(on, choose, { Text(name) }, modifier, leadingIcon = if (!on) null else { { Icon(Icons.Outlined.Check, null, Modifier.size(FilterChipDefaults.IconSize)) } })

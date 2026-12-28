@@ -9,6 +9,8 @@ public static class PaletteSearch
             "Done" => "archive",
             "Go to Done" => "archive",
             "Move to Inbox" => "restore return",
+            "Show unread mail" => "inbox filter messages",
+            "Show full inbox" => "go to inbox clear unread filter",
             "Show reading pane" or "Hide reading pane" => "split view preview side by side layout",
             "Show context sidebar" or "Hide context sidebar" => "contacts contact details right sidebar layout",
             "Show mailbox sidebar" or "Hide mailbox sidebar" => "mailboxes folders left sidebar layout",

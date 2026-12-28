@@ -33,7 +33,7 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 |---|---|---|
 | accounts | | Account[] (empty shows login) |
 | sample | | Account[] (test handles only, idempotent, no delivery) |
-| list | accountId?, view? (inbox, archive, all, starred, sent, trash, snoozed, important, needsReply, waiting, newsletters, followUps, reminders), query?, limit? (1–200), offset? | Page below. Any nonempty search covers all mail. |
+| list | accountId?, view? (inbox, unreadInbox, archive, all, starred, sent, trash, snoozed, important, needsReply, waiting, newsletters, followUps, reminders), query?, limit? (1–200), offset? | Page below. Any nonempty search covers all mail. |
 | thread | accountId, threadId | Message[] oldest first. The latest non-draft sets `canReplyAll` if Reply all adds recipients. Files have empty data and matching `attachmentInfo` entries. |
 | inboxCounts | accountId (optional) | Unread conversation totals for the inbox and four groups, plus coverage |
 | contactContext | accountId, threadId | [Contact and thread follow-ups](#contact-and-thread-follow-ups) or null |
@@ -187,6 +187,8 @@ Use `rescheduleSend` for a queued item with a ticket. Pass a Unix time at least 
 Once the provider might have accepted a send, never offer undo. A negative Sent lookup is inconclusive. To return a specific unconfirmed message to editing, warn about duplicate delivery, then pass accountId, draftId, internetId and confirmed=true to `abandon` after explicit confirmation. A later Sent match can still appear as an earlier send. The `submitted` state covers acceptance by the provider or a confirmed match. It does not guarantee receipt.
 
 ## Contact and thread follow-ups
+
+`{"op":"list","view":"unreadInbox"}` lists unread inbox conversations in the same account scope as the count below. Omit the query to keep the filter active. A typed search such as `is:unread` searches all folders, including Done and Snoozed.
 
 `{"op":"inboxCounts"}` returns `{inbox,important,needsReply,waiting,newsletters,incomplete}`. Omit `accountId` to combine mailboxes. Each number counts unread conversations visible in that view without a search. Snoozed mail stays out of the Inbox until it wakes. The group views span folders and honor manual corrections. When `incomplete` is true, counts include only mail already cached on this device.
 

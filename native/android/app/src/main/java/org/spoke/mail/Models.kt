@@ -170,7 +170,7 @@ internal class ReplyCursor(val id: String, val at: Long) {
 }
 enum class Mode { new, reply, replyAll, forward }
 enum class Folder(val title: String) {
-    inbox("Inbox"), all("All mail"), unread("Unread"), starred("Starred"), snoozed("Snoozed"), sent("Sent"),
+    inbox("Inbox"), all("All mail"), unread("All unread"), starred("Starred"), snoozed("Snoozed"), sent("Sent"),
     archive("Done"), spam("Spam"), trash("Trash"),
     important("Important"), needsReply("Needs reply"), waiting("Waiting"), newsletters("Newsletters"),
     reminders("Follow-ups"),

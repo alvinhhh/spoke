@@ -24,6 +24,7 @@ internal static class LibraryTests
     // Need an engine that already has the call.
     public static readonly (string Name, string Op, Func<Task> Run)[] Newer =
     [
+        ("unread inbox membership", "unreadInbox", UnreadInbox),
         ("model setup and preview in sample mail", "inferenceEndpoint", EndpointTests.Native),
         ("mail providers by address", "mailSettings", Providers),
         ("search matches in sample mail", "searchMatch", Matches),
@@ -86,6 +87,26 @@ internal static class LibraryTests
         That((await Find(mail, view: View.Snoozed)).Contains(Quote) && !(await Find(mail)).Contains(Quote), "Snooze");
         await mail.Undo(snooze.ReceiptId);
         That((await Find(mail)).Contains(Quote), "Undo snooze");
+    }
+
+    private static async Task UnreadInbox()
+    {
+        await using var store = await Store.Sample();
+        var mail = store.Mail;
+        async Task<bool> Visible(string? account = "work") =>
+            (await Find(mail, account, View.UnreadInbox, "")).Contains(Quote);
+
+        await mail.Mutate([Quote], Mutation.Read(true));
+        That(!await Visible() && (await Find(mail, "work")).Contains(Quote), "Read mail stays in the full inbox");
+        await mail.Mutate([Quote], Mutation.Read(false));
+        That(await Visible() && await Visible(null) && !await Visible("personal"), "Unread mail respects the selected account");
+        var archived = await mail.Mutate([Quote], Mutation.Archive);
+        That(!await Visible() && (await Find(mail, "work", View.All, "is:unread")).Contains(Quote),
+            "Archived unread mail stays searchable outside the inbox");
+        await mail.Undo(archived.ReceiptId);
+        That(await Visible(), "Undo restores the unread conversation");
+        await mail.Snooze([Quote], Now + 3600);
+        That(!await Visible() && (await Find(mail, "work", View.Snoozed)).Contains(Quote), "Snoozed mail leaves the unread inbox");
     }
 
     private static async Task LocalRules()

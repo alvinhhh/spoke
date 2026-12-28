@@ -17,6 +17,8 @@ internal sealed partial class Workspace
     private sealed record Location(string Name, View View, Kind Kind = Kind.Mail);
 
     private static readonly Location Inbox = new("Inbox", View.Inbox);
+    // A folder selection keeps the account and clears search. A nonempty query searches all mail.
+    private static readonly Location UnreadInbox = new("Unread inbox", View.UnreadInbox);
     private static readonly Location[][] Folders =
     [
         [Inbox, new("Starred", View.Starred), new("Snoozed", View.Snoozed), new("Follow-ups", View.Reminders, Kind.Reminders)],
@@ -49,6 +51,7 @@ internal sealed partial class Workspace
     private AppBarButton find = null!, pane = null!, newMessage = null!, settingsCommand = null!;
     private Appearance look = new();
     private Location place = Inbox;
+    private bool UnreadOnly => place == UnreadInbox && !searching;
     private string? chosen;
     private Dictionary<string, int> pendingByAccount = [];
     private Dictionary<ThreadKey, string> queuedReplies = [];
@@ -310,7 +313,11 @@ internal sealed partial class Workspace
         folders.Items.Clear();
         foreach (var group in Folders)
         {
-            foreach (var next in group) folders.Items.Add(Folder(next));
+            foreach (var next in group)
+            {
+                folders.Items.Add(Folder(next));
+                if (next == Inbox) folders.Items.Add(Folder(UnreadInbox));
+            }
             folders.Items.Add(new MenuFlyoutSeparator());
         }
         folders.Items.Add(Submenu("Categories", [.. Categories.Select(Folder)]));
@@ -430,7 +437,7 @@ internal sealed partial class Workspace
         double units = (width - 2 * side) / scale;
         tools.Visibility = Shown(!searching || units >= 545);
         guide.Margin = new(side, 0, side, 0);
-        bool showGuide = look.ShowShortcuts && (searching || place == Inbox) && units >= 480;
+        bool showGuide = look.ShowShortcuts && (searching || place == Inbox || place == UnreadInbox) && units >= 480;
         // Keep Ctrl+K reachable after hiding the shortcut guide in a narrower list.
         shortcuts.Visibility = Shown(units >= 760 || !showGuide && units >= 485);
         commandsKey.Visibility = Shown(units >= 760);
@@ -581,7 +588,7 @@ internal sealed partial class Workspace
         // R and E. Explicit focus moves and Ctrl selections stay independent.
         if (!panes && !detail && composer == null && dialog == null && MailShown &&
             listPane.Visibility == Visibility.Visible &&
-            results.ShouldSelectFirst(searching, place == Inbox, row != null, list.SelectedItems.Count) &&
+            results.ShouldSelectFirst(searching, place == Inbox || place == UnreadInbox, row != null, list.SelectedItems.Count) &&
             Rows.FirstOrDefault() is Entry { Source: Row } first)
             Choose(first);
 

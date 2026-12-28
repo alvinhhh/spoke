@@ -19,6 +19,7 @@ use std::sync::{
 pub enum View {
     #[default]
     Inbox,
+    UnreadInbox,
     All,
     Starred,
     Sent,
@@ -345,9 +346,13 @@ impl Mailbox {
         let mut values: Vec<Value> = vec![mail::PREVIEW_VERSION.into()];
         let view = if filter.is_none() { view } else { View::All };
         sql.push_str(match view {
-            View::Inbox => {
+            View::Inbox | View::UnreadInbox => {
                 values.push(now.into());
-                "t.inbox=1 AND t.snooze<=?"
+                if view == View::UnreadInbox {
+                    "t.inbox=1 AND t.snooze<=? AND t.unread=1"
+                } else {
+                    "t.inbox=1 AND t.snooze<=?"
+                }
             }
             View::All => "1",
             View::Snoozed => {

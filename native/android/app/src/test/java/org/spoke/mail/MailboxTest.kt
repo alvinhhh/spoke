@@ -263,6 +263,65 @@ class MailboxTest {
         assertEquals(setOf("work"), vm.keys().map { it.accountId }.toSet())
     }
 
+    @Test fun unreadInboxFollowsTheAccountAndLeavesOutArchivedAndSnoozedMail() = runTest {
+        val host = testHost()
+        host.fake.install()
+        host.fake.messages.replaceAll { if (it.threadId == "launch") it.copy(folder = "archive") else it }
+        host.fake.snoozed[ThreadKey("work", "layouts")] = NOW + 600
+        val vm = open(host)
+        fun asked() = host.fake.operations("list").last().let { request ->
+            listOf("accountId", "view", "query").map { request.getValue(it).jsonPrimitive.content }
+        }
+        vm.choose("work"); runCurrent()
+        val all = vm.keys()
+        vm.toggleUnread(); runCurrent()
+        assertEquals(listOf(quote), vm.keys())
+        assertEquals(listOf("work", "unreadInbox", ""), asked())
+        vm.toggleUnread(); runCurrent()
+        assertEquals(all, vm.keys())
+        assertEquals(listOf("work", "inbox", ""), asked())
+
+        vm.toggleUnread(); vm.narrow("personal"); runCurrent()
+        assertEquals(listOf(weekend, ThreadKey("personal", "renewal")), vm.keys())
+        vm.toggleUnread(); runCurrent()
+        assertEquals("personal", vm.filter)
+        assertEquals(listOf("personal", "inbox", ""), asked())
+    }
+
+    @Test fun unreadInboxAndSearchDoNotReplaceEachOther() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        fun asked() = host.fake.operations("list").last().let { it.getValue("view").jsonPrimitive.content to it.getValue("query").jsonPrimitive.content }
+        vm.toggleUnread(); runCurrent()
+        val unread = vm.keys()
+        vm.openSearch(); vm.search("is:unread", 0); runCurrent()
+        assertEquals("inbox" to "is:unread", asked())
+        vm.toggleUnread(); runCurrent()
+        assertEquals("is:unread", vm.query)
+        assertTrue(vm.unreadOnly)
+        vm.closeSearch(); runCurrent()
+        assertEquals("unreadInbox" to "", asked())
+        assertEquals(unread, vm.keys())
+        vm.choose(null, Folder.sent); runCurrent()
+        vm.toggleUnread(); runCurrent()
+        assertFalse(vm.unreadOnly)
+        assertEquals("sent" to "", asked())
+    }
+
+    @Test fun unreadInboxKeepsTheOpenThreadAndBackRestoresAllMail() = runTest {
+        val vm = open(testHost())
+        val all = vm.keys()
+        vm.open(quote); runCurrent()
+        vm.toggleUnread(); runCurrent()
+        assertEquals(quote, vm.opened)
+        vm.back()
+        assertNull(vm.opened)
+        assertTrue(vm.unreadOnly && vm.inside)
+        vm.back(); runCurrent()
+        assertFalse(vm.unreadOnly || vm.inside)
+        assertEquals(all, vm.keys())
+    }
+
     @Test fun halfTypedFiltersChangeNothingYet() = runTest {
         val host = testHost()
         val vm = open(host)

@@ -236,10 +236,11 @@ private fun LazyListScope.end(vm: Mailbox) {
             if (problem == "search") null else "Try again") { vm.reload() }
     } else if (page == null) item("loading") { Waiting() }
     else if (page.rows.isEmpty()) item("empty") {
-        if (vm.folder == Folder.inbox && vm.terms.isEmpty()) EmptyInbox(vm)
+        if (vm.folder == Folder.inbox && vm.terms.isEmpty() && !vm.unreadOnly) EmptyInbox(vm)
         else Empty(when {
             vm.incompleteSearch -> "No matches on this device"
             vm.terms.isNotEmpty() -> "No matches for “${vm.terms}”"
+            vm.unreadOnly -> if (page.incomplete || page.offline) "No downloaded unread mail in Inbox" else "No unread mail in Inbox"
             vm.folder == Folder.all -> "No mail"
             else -> "Nothing in ${vm.folder.title}"
         })
@@ -301,6 +302,8 @@ private fun LazyListScope.end(vm: Mailbox) {
     val name = current?.let(vm::listAccountName) ?: "All accounts"
     var preview by remember { mutableStateOf(false) }
     var opens by remember(vm, vm.filter) { mutableStateOf(false) }
+    val largeText = LocalDensity.current.fontScale >= 1.3f
+    val filterable = mail && vm.folder == Folder.inbox
     if (mail && preview) PreviewChoice(vm) { preview = false }
     if (opens) RecentOpensSheet(vm) { opens = false }
     if (mail) {
@@ -325,7 +328,7 @@ private fun LazyListScope.end(vm: Mailbox) {
         Column(Modifier.weight(1f).then(title).heightIn(min = 48.dp).semantics(mergeDescendants = true) { heading() },
             verticalArrangement = Arrangement.Center) {
             val folder = if (mail) vm.folder.title else vm.place.name
-            if (LocalDensity.current.fontScale >= 1.3f) {
+            if (largeText) {
                 Text(folder, style = MaterialTheme.typography.titleLarge)
                 Text(name, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
             } else {
@@ -338,6 +341,7 @@ private fun LazyListScope.end(vm: Mailbox) {
             }
         }
         if (!mail) AccountSwitch(vm, current, name)
+        if (filterable && !largeText) UnreadFilter(vm)
         compose()
         Overflow(listOfNotNull(if (mail) Item("Select", action = vm::startSelecting) else null, Item("Refresh", action = vm::refresh),
             if (mail) Item("Message preview") { preview = true } else null,
@@ -345,6 +349,13 @@ private fun LazyListScope.end(vm: Mailbox) {
             if (vm.recentOpens.enabled) Item("Recent opens") { opens = true } else null,
             Item("Settings") { vm.show(Place.Settings) }))
     }
+    // Large text needs the whole line for the mailbox and account.
+    if (filterable && largeText) UnreadFilter(vm, Modifier.padding(start = ListEdge))
+}
+
+@Composable private fun UnreadFilter(vm: Mailbox, modifier: Modifier = Modifier) {
+    val label = if (vm.unreadOnly) "Show all inbox mail" else "Show unread mail"
+    FilterOption("Unread", vm.unreadOnly, modifier.semantics { onClick(label, null) }, vm::toggleUnread)
 }
 
 @Composable private fun AccountChoices(vm: Mailbox, leave: (() -> Unit) -> Unit) {

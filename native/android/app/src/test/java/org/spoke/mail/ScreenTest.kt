@@ -101,6 +101,60 @@ class ScreenTest {
         row("Winter seed exchange").assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.StateDescription))
     }
 
+    // Unread is also a status on the expandable message header.
+    private val unreadFilter get() = rule.onNode(hasText("Unread") and hasClickAction() and
+        SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Checkbox))
+
+    @Test fun oneTapShowsUnreadInboxMailAndAnotherRestoresIt() {
+        start()
+        unreadFilter.assertIsNotSelected().performClick().assertIsSelected()
+        quote.assertIsDisplayed()
+        row("Studio visit").assertDoesNotExist()
+        rule.onNode(hasText("All accounts") and isHeading()).assertIsDisplayed()
+        unreadFilter.performClick().assertIsNotSelected()
+        row("Studio visit").assertIsDisplayed()
+        tap("Inbox"); tap("Sent")
+        rule.onNode(hasText("Unread") and hasClickAction()).assertDoesNotExist()
+    }
+
+    @Test fun noUnreadMailIsNotAnEmptyInbox() {
+        start { fake.install().messages.replaceAll { it.copy(unread = false) } }
+        unreadFilter.performClick()
+        shown("No unread mail in Inbox")
+        rule.onNodeWithText("Inbox clear").assertDoesNotExist()
+        unreadFilter.performClick()
+        quote.assertIsDisplayed()
+    }
+
+    @Test fun unreadFilterSaysWhenMailIsMissing() {
+        start { fake.install().messages.replaceAll { it.copy(unread = false) }; fake.incomplete = true }
+        unreadFilter.performClick()
+        shown("No downloaded unread mail in Inbox")
+        shown("Some mail has not been downloaded yet.")
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-420dpi")
+    @Test fun unreadFilterLeavesRoomForTheHeadingWithLargeText() {
+        RuntimeEnvironment.setFontScale(2f)
+        start()
+        val heading = rule.onNode(hasText("Inbox") and isHeading()).assertIsDisplayed().getBoundsInRoot()
+        assertTrue(unreadFilter.assertIsDisplayed().getBoundsInRoot().top >= heading.bottom)
+        unreadFilter.performClick().assertIsSelected()
+        quote.assertIsDisplayed()
+    }
+
+    @Config(qualifiers = "w1280dp-h800dp-land-mdpi")
+    @Test fun unreadFilterKeepsTheReaderOpenOnATablet() {
+        start()
+        rule.onNode(hasText("All unread") and hasClickAction()).assertIsDisplayed()
+        quote.performClick()
+        unreadFilter.performClick().assertIsSelected()
+        row("Studio visit").assertDoesNotExist()
+        rule.onNode(hasText("Reply") and hasClickAction()).assertIsDisplayed()
+        unreadFilter.performClick().assertIsNotSelected()
+        row("Studio visit").assertIsDisplayed()
+    }
+
     @Test fun followUpActionsLeaveTheRowTapForOpeningMail() {
         val key = ThreadKey("work", "quote")
         val recipient = "client@example.org"

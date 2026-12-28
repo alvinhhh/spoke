@@ -155,7 +155,7 @@ public sealed record AddressChange(string AccountId, string PreviousAddress, str
         AccountId == account.Id && PreviousAddress == account.Email && !string.IsNullOrWhiteSpace(NewAddress) &&
         NewAddress != PreviousAddress && !string.IsNullOrEmpty(Challenge) && ExpiresAt > now;
 }
-public enum View { Inbox, All, Starred, Sent, Trash, Snoozed, Important, NeedsReply, Waiting, Newsletters, Reminders, FollowUps, Archive }
+public enum View { Inbox, All, Starred, Sent, Trash, Snoozed, Important, NeedsReply, Waiting, Newsletters, Reminders, FollowUps, Archive, UnreadInbox }
 public enum ComposeMode { New, Reply, ReplyAll, Forward }
 public sealed record ReplyContext([property: JsonRequired] string Sender, [property: JsonRequired] bool ParentVerified,
     [property: JsonRequired] string Preview)

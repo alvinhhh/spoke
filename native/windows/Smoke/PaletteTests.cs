@@ -38,6 +38,12 @@ internal static class PaletteTests
         foreach (var query in new[] { "Outbox", "Scheduled", "Scheduled mail", "Send later", "Go to scheduled" })
             That(PaletteSearch.Matches("Go to Outbox", query), query);
         That(!PaletteSearch.Matches("Go to Outbox projects", "scheduled"), "literal folder name");
+        foreach (var query in new[] { "unread", "unread inbox", "filter unread messages" })
+            That(PaletteSearch.Matches("Show unread mail", query), query);
+        foreach (var query in new[] { "go to inbox", "show full inbox", "clear unread filter" })
+            That(PaletteSearch.Matches("Show full inbox", query), query);
+        That(!PaletteSearch.Matches("Mark as unread", "unread inbox") &&
+            !PaletteSearch.Matches("Show unread mail", "mark unread"), "Navigation and message actions stay distinct");
         foreach (var query in new[] { "Done", "archive", "  ARCHIVE  " })
             That(PaletteSearch.Matches("Done", query), "archive action alias: " + query);
         foreach (var query in new[] { "go to done", "go to archive", "archive", "done" })

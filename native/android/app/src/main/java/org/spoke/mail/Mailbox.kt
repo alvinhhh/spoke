@@ -213,7 +213,7 @@ internal class Mailbox(
     val pairing by lazy { PairingSetup(host, engine.pairing, scope) { accounts } }
     val organizer = engine.organizer
     val records = InboxRecords(host, organizer, scope, required = { id ->
-        folder == Folder.inbox && terms.isEmpty() && page?.rows?.isEmpty() == true && (filter == null || filter == id)
+        wholeInbox && page?.rows?.isEmpty() == true && (filter == null || filter == id)
     }) { this.accounts }
     val sync = Sync(host, engine, { this.accounts }, alerts, ::afterSync)
     private var syncRefresh: Job? = null
@@ -316,10 +316,14 @@ internal class Mailbox(
     /** Null shows every account. It also applies to drafts and the outbox. */
     var filter by mutableStateOf(reminderAccount); private set
     var folder by mutableStateOf(if (reminderAccount == null) Folder.inbox else Folder.reminders); private set
+    /** Leaves read mail out of the inbox. A search still covers all mail. */
+    var unreadOnly by mutableStateOf(false); private set
     var searching by mutableStateOf(false); private set
     var query by mutableStateOf(""); private set
     /** The part of [query] that is complete enough to search for. */
     val terms get() = searchable(query)
+    /** Only here does an empty list mean an empty inbox. */
+    private val wholeInbox get() = folder == Folder.inbox && !unreadOnly && terms.isEmpty()
     var page by mutableStateOf<Page?>(null); private set
     var reading by mutableStateOf(false); private set
     /** An error code. */
@@ -333,7 +337,7 @@ internal class Mailbox(
             selection = value
         }
     /** Changes whenever the list shows something else, so the screen returns to the top. */
-    val listing get() = listOf(filter, folder, terms)
+    val listing get() = listOf(filter, folder, unreadOnly, terms)
     private var window = PAGE
     private var loading: Job? = null
     private var pendingEdits = 0
@@ -366,11 +370,12 @@ internal class Mailbox(
     }
     private suspend fun fetch(count: Int): Page {
         val text = terms
-        val first = engine.list(filter, folder, text, minOf(count, CHUNK))
+        val unread = unreadOnly && folder == Folder.inbox && text.isEmpty()
+        val first = engine.list(filter, folder, text, minOf(count, CHUNK), unreadInbox = unread)
         var last = first
         var rows = first.rows
         while (last.more && rows.size < count && last.rows.isNotEmpty()) {
-            last = engine.list(filter, folder, text, minOf(count - rows.size, CHUNK), rows.size)
+            last = engine.list(filter, folder, text, minOf(count - rows.size, CHUNK), rows.size, unread)
             rows = rows + last.rows
         }
         // Mail can change between parts. Keeping the first version makes the next poll fetch again.
@@ -379,7 +384,7 @@ internal class Mailbox(
     private fun show(next: Page) {
         page = next
         // An empty Inbox needs current provider completeness even when history counting is paused.
-        if (folder == Folder.inbox && terms.isEmpty() && next.rows.isEmpty()) records.refresh()
+        if (wholeInbox && next.rows.isEmpty()) records.refresh()
         inboxCounts.version = next.version
         staleFollowUpRows = emptySet()
         val chosen = selected ?: return
@@ -445,12 +450,18 @@ internal class Mailbox(
 
     fun choose(account: String?, view: Folder = folder) {
         stopProvider()
-        place = Place.Mail; selectAccount(account); folder = view; query = ""; searching = false
+        place = Place.Mail; selectAccount(account); folder = view; unreadOnly = false; query = ""; searching = false
         updateDraftView()
         closeThread(); restart()
     }
     /** Shows one account or all of them, and keeps the view and the search. */
     fun narrow(account: String?) { stopProvider(); selectAccount(account); updateDraftView(); closeThread(); restart() }
+    /** Switches the inbox between unread and all mail. The account and an open thread stay. */
+    fun toggleUnread() {
+        if (place != Place.Mail || folder != Folder.inbox || searching) return
+        unreadOnly = !unreadOnly
+        restart()
+    }
     fun show(next: Place) {
         selected = null
         if (next == Place.Settings) {
@@ -466,7 +477,7 @@ internal class Mailbox(
     fun showStuck() { show(Place.Outbox); if (filter != null) narrow(null) }
 
     /** Whether [back] stays inside the app. */
-    val inside get() = setup != null || editor != null || labeling != null || opened != null || selected != null || searching || place != Place.Mail || folder != Folder.inbox
+    val inside get() = setup != null || editor != null || labeling != null || opened != null || selected != null || searching || place != Place.Mail || folder != Folder.inbox || unreadOnly
     fun back() {
         when {
             setup != null -> if (setup?.back() == false) setup = null

@@ -19,6 +19,22 @@ public sealed record InboxCounts(
         View.Newsletters => Newsletters,
         _ => throw new ArgumentOutOfRangeException(nameof(view))
     };
+
+    public (string Text, string Help) Badge(View view)
+    {
+        ulong unread = For(view);
+        string number = unread.ToString("N0");
+        // Keep one coverage marker even when no unread mail has been cached yet.
+        string marker = Incomplete && (unread > 0 || view == View.Inbox) ? "*" : "";
+        string help = unread switch
+        {
+            0 => "No unread threads",
+            1 => "1 unread thread",
+            _ => $"{number} unread threads"
+        };
+        if (Incomplete) help += " in cached mail. Count may be incomplete.";
+        return ((unread == 0 ? "" : number) + marker, help);
+    }
 }
 
 public sealed partial class Mail

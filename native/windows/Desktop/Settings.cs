@@ -51,7 +51,9 @@ internal sealed partial class Workspace
         page.Children.Add(Column(12, Theme.Text("View", Theme.Strong),
             Toggle("Reading pane beside the list", look.ReadingPane, on => Restyle(look with { ReadingPane = on }), "Shown when the window is wide enough."),
             Toggle("Compact list", look.Compact, on => Restyle(look with { Compact = on })),
-            Toggle("Keyboard shortcuts below the list", look.ShowShortcuts, on => Restyle(look with { ShowShortcuts = on }))));
+            Toggle("Keyboard shortcuts below the list", look.ShowShortcuts, on => Restyle(look with { ShowShortcuts = on })),
+            Setting("Keyboard shortcuts", "Ctrl+K or ? in the message list",
+                Action("View commands", "View commands and keyboard shortcuts", Palette))));
         if (saved.Count > 0)
         {
             var section = Column(12, Theme.Text("Saved searches", Theme.Strong));

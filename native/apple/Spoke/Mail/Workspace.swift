@@ -43,6 +43,7 @@ final class Workspace {
                 invalidateDraftVisit()
                 messageTask?.cancel()
                 messageLoadIssue = nil
+                cancelInboxRefresh()
                 observedChanges = 0
                 #if os(macOS)
                 nextDeliveryCheck = .distantPast
@@ -569,8 +570,8 @@ final class Workspace {
     private struct UndoEntry {
         let token = UUID()
         var id: String?
-        let accounts: Set<String>
-        let anchor: MailKey?
+        var accounts: Set<String>
+        var anchor: MailKey?
         var discard: DiscardedDraft? = nil
         var discardRequested = false
         var followUp: FollowUpEdit? = nil
@@ -612,6 +613,7 @@ final class Workspace {
     private var departing = Set<MailKey>()
     private var navigableRows: [MailRow] { departing.isEmpty ? rows : rows.filter { !departing.contains($0.id) } }
     @ObservationIgnored private var needsReload = false
+    @ObservationIgnored private(set) var pendingInboxRefresh: Task<Void, Never>?
     @ObservationIgnored private var localSearchRead: LocalSearchRead?
     @ObservationIgnored private var pendingEnd: MailKey?
     private var pendingRead: MailKey?
@@ -1149,6 +1151,7 @@ final class Workspace {
     }
 
     func reload(searchChange: Bool = false, adding: Int? = nil, preferred: Int? = nil, focus: MailKey? = nil) {
+        if adding == nil { cancelInboxRefresh() }
         loadTask?.cancel()
         sequence += 1
         needsReload = false
@@ -1543,6 +1546,7 @@ final class Workspace {
         let index = rows.firstIndex { $0.id == selection }
         let anchor = selection.flatMap { keys.contains($0) ? $0 : nil }
         let scope = scopeGeneration
+        let unified = accountId == nil
         let wasReading = readerPresented
         var advanced: MailKey?
         #if os(macOS)
@@ -1587,6 +1591,14 @@ final class Workspace {
                 guard receipt.changed > 0, engine === self.engine, entry.accounts.isSubset(of: accounts.map(\.id)),
                       let pending = undoEntries.firstIndex(where: { $0.token == entry.token }) else { return }
                 undoEntries[pending].id = receipt.receipt
+                // A second device may have already filed part of the selection.
+                // Offer Undo only in the mailboxes that actually changed.
+                let affected = receipt.changedKeys ?? keys
+                let affectedAccounts = Set(affected.map(\.accountId))
+                if receipt.changedKeys != nil {
+                    undoEntries[pending].accounts = affectedAccounts
+                    if let anchor, !affected.contains(anchor) { undoEntries[pending].anchor = nil }
+                }
                 trimUndoHistory()
                 refreshCountsAfterEdit()
                 if scopeGeneration == scope {
@@ -1601,15 +1613,16 @@ final class Workspace {
                     if let k = selection, keys.contains(k), readerPresented || mobileThread { open(k) }
                 } else {
                     refreshVisiblePage()
-                    return
+                    if !markingDone { return }
                 }
                 let returningToInbox = request.action?.kind == "move" && request.action?.folder == "inbox"
                 if markingDone || returningToInbox {
-                    let source = entry.accounts.count == 1 && accountId == nil ? entry.accounts.first : nil
+                    let source = unified && affectedAccounts.count == 1 ? affectedAccounts.first : nil
                     let message = Self.moveNotice(to: markingDone ? .archive : .inbox, changed: receipt.changed,
                                                   account: source, in: accounts)
-                    if markingDone { announceArchive(message, receipt: receipt.receipt) }
-                    else { announce(message, receipt: receipt.receipt) }
+                    if markingDone {
+                        recordArchive(message, receipt: receipt.receipt, visible: scopeGeneration == scope)
+                    } else { announce(message, receipt: receipt.receipt) }
                 } else {
                     announce(label + (receipt.changed > 1 ? " · \(receipt.changed) threads" : ""), receipt: receipt.receipt)
                 }
@@ -1732,11 +1745,12 @@ final class Workspace {
         let anchor = selection?.accountId == account ? selection : nil
         undoEntries.append(UndoEntry(id: receipt.receipt, accounts: [account], anchor: anchor))
         trimUndoHistory()
-        guard accountId == nil || accountId == account else { return }
+        let visible = accountId == nil || accountId == account
+        let noun = receipt.changed == 1 ? "conversation" : "conversations"
+        recordArchive("Moved \(receipt.changed) \(noun) to Done", receipt: receipt.receipt, visible: visible)
+        guard visible else { return }
         marked.removeAll()
         refreshVisiblePage()
-        let noun = receipt.changed == 1 ? "conversation" : "conversations"
-        announceArchive("Moved \(receipt.changed) \(noun) to Done", receipt: receipt.receipt)
     }
 
     // Use only the account menu's position or a fixed label. The notice can
@@ -1758,8 +1772,14 @@ final class Workspace {
 
     // Only group consecutive archives while their Undo is visible. Keep labels
     // with the receipts so restoring a prior offer never reuses a newer number.
-    private func announceArchive(_ text: String, receipt: String) {
+    private func recordArchive(_ text: String, receipt: String, visible: Bool) {
         guard let index = undoEntries.lastIndex(where: { $0.id == receipt }) else { return }
+        // Keep a late receipt available in its original inbox without taking
+        // over a notice in the mailbox the user switched to.
+        guard visible else {
+            undoEntries[index].archive = (UUID(), text)
+            return
+        }
         let group = notice?.receipt.flatMap { nextUndo($0)?.archive?.group }
         archiveNumber = group == nil ? 1 : archiveNumber + 1
         let label = archiveNumber == 1 ? text : "\(text) · #\(archiveNumber)"
@@ -1984,11 +2004,45 @@ final class Workspace {
         return before == editFailures
     }
 
+    private func cancelInboxRefresh() {
+        pendingInboxRefresh?.cancel()
+        pendingInboxRefresh = nil
+    }
+
+    // Older pages usually leave the inbox unchanged. An unseen thread can
+    // still sort to the top, so keep the first deadline even during a long
+    // import. Edits and changes to visible rows bypass this delay.
+    func refreshInbox(after delta: MailChange) {
+        if !delta.reset, delta.draftMarkersOnly != true, !delta.keys.isEmpty,
+           folder == .inbox, query.isEmpty, more, !rows.isEmpty, !fetching {
+            let changed = Set(delta.keys)
+            if !rows.contains(where: { changed.contains($0.id) }),
+               selection.map({ !changed.contains($0) }) ?? true {
+                guard pendingInboxRefresh == nil else { return }
+                pendingInboxRefresh = Task { [weak self] in
+                    do { try await Task.sleep(for: .milliseconds(450)) }
+                    catch { return }
+                    guard let self, !Task.isCancelled else { return }
+                    self.pendingInboxRefresh = nil
+                    self.refreshVisiblePage()
+                }
+                return
+            }
+        }
+        refreshVisiblePage()
+    }
+
     // A sync page must not cancel a user's active search, archive or undo.
     private func refreshVisiblePage() {
         if let localSearchRead { localSearchRead.invalidate() }
         else if fetching { needsReload = true }
         else { reload() }
+    }
+
+    func dismissNotice(_ shown: Notice) {
+        guard notice?.id == shown.id else { return }
+        noticeTask?.cancel()
+        notice = nil
     }
 
     func announce(_ text: String, receipt: String? = nil, for time: Duration = .seconds(6)) {
@@ -2116,7 +2170,7 @@ extension Workspace {
             relatedRefresh &+= 1
         }
         if delta.reset || accountId == nil || delta.keys.contains(where: { $0.accountId == accountId }) {
-            refreshVisiblePage()
+            refreshInbox(after: delta)
             if let key = selection, delta.reset || delta.keys.contains(where: { $0.accountId == key.accountId }) {
                 refreshFollowUps()
             }

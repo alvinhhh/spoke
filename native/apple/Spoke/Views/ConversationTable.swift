@@ -636,7 +636,7 @@ private final class InboxScroll: NSScrollView {
                   let selection = page.selection, let index = page.rows.firstIndex(where: { $0.id == selection }) {
             reveal = layout.reveal(index, in: contentView.bounds)
         } else if let old = displayedLayout, previous?.accountId == page.accountId,
-                  rowsChanged || old.rowHeight != layout.rowHeight {
+                  rowsChanged || old.rowHeight != layout.rowHeight || priorBounds.height > contentView.bounds.height {
             reveal = layout.anchoredTop(from: old, in: priorBounds)
             // Keep new arrivals in sight at the top. Otherwise move the anchor
             // only as far as needed to keep a fully visible selection in view.

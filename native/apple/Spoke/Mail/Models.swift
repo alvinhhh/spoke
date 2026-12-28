@@ -256,7 +256,11 @@ struct MailPage: Decodable, Sendable {
     let more, incomplete, offline: Bool
     let version: UInt64
 }
-struct MailReceipt: Decodable, Sendable { let receipt: String; let changed: Int }
+struct MailReceipt: Decodable, Sendable {
+    let receipt: String
+    let changed: Int
+    var changedKeys: [MailKey]? = nil
+}
 struct MailChange: Decodable, Sendable {
     let keys: [MailKey]
     let version: UInt64

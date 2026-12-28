@@ -307,6 +307,9 @@ struct DesktopMail: View {
                         }
                         mailContent(reading, columns: columns, contact: contact, showReader: showReader)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        if !reading && !showReader {
+                            MailNotice(belowList: true)
+                        }
                     }
                     .frame(width: columns.center)
                     .disabled(replying)
@@ -326,9 +329,11 @@ struct DesktopMail: View {
                         }
                     }
                     .overlay(alignment: .bottom) {
-                        // Follow the actual divider so the notice never obscures another row.
-                        let besideList = showReader && columns.center >= DesktopColumns.sideBySide && readerWidth >= 440
-                        MailNotice().padding(.leading, besideList ? max(0, columns.center - readerWidth) : 0)
+                        if reading || showReader {
+                            // In split view keep the notice on the reader side of the divider.
+                            let besideList = showReader && columns.center >= DesktopColumns.sideBySide && readerWidth >= 440
+                            MailNotice().padding(.leading, besideList ? max(0, columns.center - readerWidth) : 0)
+                        }
                     }
                     if contact.wrappedValue {
                         ContactSidebar(activity: activity) { contact.wrappedValue = false }

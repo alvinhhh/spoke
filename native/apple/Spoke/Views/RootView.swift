@@ -1,7 +1,9 @@
 import SwiftUI
 
 struct MailNotice: View {
-    #if os(iOS)
+    #if os(macOS)
+    var belowList = false
+    #else
     @ScaledMetric(relativeTo: .callout) private var noticeClearance = MobileInboxMetrics.composeClearance
     #endif
     @Environment(Workspace.self) private var model
@@ -33,7 +35,8 @@ struct MailNotice: View {
             #if os(iOS)
             .padding(.bottom, max(MobileInboxMetrics.composeClearance, noticeClearance))
             #else
-            .padding(.bottom, 16)
+            .padding(.top, belowList ? 6 : 0)
+            .padding(.bottom, belowList ? 10 : 16)
             #endif
             .id(notice.id)
         }
@@ -123,7 +126,7 @@ struct MailNotice: View {
             .help(notice.sendDeadline == nil ? "Undo" : "Cancel delivery and restore the draft")
         }
         if notice.sendDeadline == nil {
-            Button { model.notice = nil } label: {
+            Button { model.dismissNotice(notice) } label: {
                 Image(systemName: "xmark").font(.caption.weight(.semibold))
                     .foregroundStyle(MailColor.paper.opacity(0.82)).touchTarget()
             }.buttonStyle(.plain).accessibilityLabel("Dismiss").help("Dismiss")

@@ -1879,10 +1879,58 @@ final class InboxWindowTests: XCTestCase {
         mail.navigate(.inbox, account: "work")
         try await ready { !mail.fetching && mail.selectedRow?.accountId == "work" }
         XCTAssertEqual(mail.undo.count, 1)
+        XCTAssertEqual(mail.lastDoneMove?.receipt, try XCTUnwrap(mail.undo.first))
         XCTAssertFalse(mail.rows.contains { $0.id == key })
         XCTAssertNil(mail.notice)
         XCTAssertNil(mail.failure)
         await mail.engine?.shutdown()
+    }
+
+    func testStaleDismissDoesNotHideTheReplacementUndo() throws {
+        let mail = Workspace()
+        mail.announce("Moved to Done", receipt: "first")
+        let first = try XCTUnwrap(mail.notice)
+        mail.announce("Starred", receipt: "second")
+        let second = try XCTUnwrap(mail.notice)
+        mail.dismissNotice(first)
+        XCTAssertEqual(mail.notice?.id, second.id)
+        mail.dismissNotice(second)
+        XCTAssertNil(mail.notice)
+    }
+
+    func testPartialDoneUsesOnlyTheMailboxThatChanged() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        let work = try XCTUnwrap(mail.rows.first { $0.accountId == "work" }).id
+        let personal = try XCTUnwrap(mail.rows.first { $0.accountId == "personal" }).id
+        // Personal was already filed elsewhere while the unified list still showed both.
+        let other: MailReceipt = try await engine.call(
+            .init(op: "mutate", keys: [personal], action: .archive), lane: .write)
+        XCTAssertEqual(other.changed, 1)
+        mail.perform(.archive, label: "Done", on: [work, personal])
+        let succeeded = await mail.waitForEdits()
+        XCTAssertTrue(succeeded)
+        let notice = try XCTUnwrap(mail.notice)
+        XCTAssertEqual(notice.message, "Moved to Done · Work")
+        let receipt = try XCTUnwrap(notice.receipt)
+        mail.navigate(.inbox, account: "personal")
+        try await ready { !mail.fetching }
+        XCTAssertFalse(mail.canUndo)
+        mail.undoLast(receipt)
+        mail.navigate(.inbox, account: "work")
+        try await ready { !mail.fetching }
+        XCTAssertEqual(mail.lastDoneMove?.receipt, receipt)
+        XCTAssertFalse(mail.rows.contains { $0.id == work })
+        mail.undoLast()
+        let undone = await mail.waitForEdits()
+        XCTAssertTrue(undone)
+        mail.navigate(.inbox, account: nil)
+        try await ready { !mail.fetching && mail.rows.contains { $0.id == work } }
+        XCTAssertFalse(mail.rows.contains { $0.id == personal })
+        XCTAssertNil(mail.failure)
+        await engine.shutdown()
     }
 
     func testUndoKeepsItsMailboxAndDoesNotChangeAnotherSelection() async throws {
@@ -1983,6 +2031,70 @@ final class InboxWindowTests: XCTestCase {
         mail.search("filing")
         mail.search("filing renewal")
         try await ready { !mail.fetching && mail.messages.last?.threadId == "renewal" }
+        await mail.engine?.shutdown()
+    }
+
+    func testUnseenInboxChangesShareOneDeadlineAndReconcileTheLastPage() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        try await mail.applyChanges()
+        try await ready { !mail.fetching }
+        let selected = try XCTUnwrap(mail.selection)
+        let hidden = try XCTUnwrap(mail.rows.last { $0.id != selected })
+        mail.rows.removeAll { $0.id == hidden.id }
+        mail.more = true
+        let _: MailReceipt = try await engine.call(
+            .init(op: "mutate", keys: [hidden.id], action: .star(!hidden.starred)), lane: .write)
+        let requested = try await mail.applyChanges()
+        XCTAssertTrue(requested)
+        let first = try XCTUnwrap(mail.pendingInboxRefresh)
+        for version in 1...20 {
+            let key = MailKey(accountId: selected.accountId, threadId: "older-\(version)")
+            mail.refreshInbox(after: MailChange(keys: [key], version: UInt64(version), reset: false))
+        }
+        XCTAssertFalse(mail.fetching)
+        XCTAssertEqual(first, mail.pendingInboxRefresh)
+        await first.value
+        try await ready { !mail.fetching }
+        XCTAssertNil(mail.pendingInboxRefresh)
+        XCTAssertEqual(mail.rows.first { $0.id == hidden.id }?.starred, !hidden.starred)
+        XCTAssertEqual(mail.selection, selected)
+        let repeated = try await mail.applyChanges()
+        XCTAssertFalse(repeated)
+        await engine.shutdown()
+    }
+
+    func testVisibleChangesAndSearchSupersedeAnOlderInboxRefresh() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let selected = try XCTUnwrap(mail.selection)
+        let neighbor = try XCTUnwrap(mail.rows.first { $0.id != selected })
+        let hidden = MailKey(accountId: selected.accountId, threadId: "older")
+        let older = MailChange(keys: [hidden], version: 1, reset: false)
+        for change in [MailChange(keys: [selected], version: 2, reset: false),
+                       MailChange(keys: [hidden, neighbor.id], version: 3, reset: false),
+                       MailChange(keys: [], version: 4, reset: true)] {
+            mail.more = true
+            mail.refreshInbox(after: older)
+            let delayed = try XCTUnwrap(mail.pendingInboxRefresh)
+            mail.refreshInbox(after: change)
+            XCTAssertTrue(mail.fetching)
+            XCTAssertTrue(delayed.isCancelled)
+            XCTAssertNil(mail.pendingInboxRefresh)
+            try await ready { !mail.fetching }
+        }
+        mail.more = true
+        mail.refreshInbox(after: older)
+        let delayed = try XCTUnwrap(mail.pendingInboxRefresh)
+        mail.search("filing renewal")
+        XCTAssertTrue(delayed.isCancelled)
+        await delayed.value
+        try await ready { !mail.fetching && mail.messages.last?.threadId == "renewal" }
+        XCTAssertNil(mail.pendingInboxRefresh)
+        XCTAssertEqual(mail.query, "filing renewal")
         await mail.engine?.shutdown()
     }
 
@@ -2922,6 +3034,17 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertEqual(scroll.contentView.bounds.minY, 38 + 10 * (40 - 27))
         try assertVisible(selected, in: window)
         XCTAssertTrue(line(for: selected, in: content) === original)
+
+        // A temporary Undo strip reduces the viewport without changing the rows.
+        let originalHeight = window.frame.height
+        let priorTop = scroll.contentView.bounds.minY
+        window.setContentSize(NSSize(width: 680, height: originalHeight - 58))
+        try await ready { scroll.contentView.bounds.height <= originalHeight - 58 }
+        try assertVisible(selected, in: window)
+        XCTAssertEqual(scroll.contentView.bounds.minY, priorTop + 58, accuracy: 1)
+        window.setContentSize(NSSize(width: 680, height: originalHeight))
+        try await ready { scroll.contentView.bounds.height >= originalHeight }
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: priorTop))
 
         // With the last eight points of the selection below the clip, a refresh
         // should leave the first partially visible row exactly where it was.
@@ -4253,8 +4376,16 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertFalse(mail.rows.contains { $0.id == doneKey })
         let receipt = try XCTUnwrap(mail.notice?.receipt)
         XCTAssertTrue(mail.undoShortcutTargets(receipt))
+        try await ready(waitingFor: "Undo below the list") {
+            controller.view.layoutSubtreeIfNeeded()
+            guard let key = mail.selection, let row = self.line(for: key, in: controller.view),
+                  let scroll = row.enclosingScrollView, let undo = controls["mail.undo"], !undo.isEmpty else { return false }
+            let bottom = controller.view.bounds.height - scroll.convert(scroll.bounds, to: nil).minY
+            return undo.minY >= bottom
+        }
         try await record(window, "done")
-        mail.undoLast(receipt)
+        let undo = try XCTUnwrap(controls["mail.undo"])
+        try window.clickContent(undo.midX, undo.midY)
         try await ready { !mail.fetching && mail.rows.map(\.id) == beforeDone && !mail.undoShortcutTargets(receipt) }
         mail.notice = nil
         mail.open(doneKey)
@@ -4373,7 +4504,11 @@ final class InboxWindowTests: XCTestCase {
         try await toggle(.files)
         try await ready { !mail.fetching && mail.query == "is:unread" }
         try await toggle(.unread)
-        try await ready { !mail.fetching && mail.query.isEmpty && mail.rows.map(\.id) == beforeDone }
+        // Applying a filter replaces the AppKit field. Focus is assigned on the next main-loop turn.
+        try await ready(waitingFor: "the inbox and a focused, empty Search field after clearing filters") {
+            !mail.fetching && mail.editingSearch && mail.query.isEmpty && mail.rows.map(\.id) == beforeDone &&
+                (window.firstResponder as? NSTextView)?.string == ""
+        }
         let queryField = try XCTUnwrap(window.firstResponder as? NSTextView)
         queryField.insertText("quote", replacementRange: NSRange(location: 0, length: 0))
         try await ready { mail.query == "quote" }

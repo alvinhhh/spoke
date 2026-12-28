@@ -43,4 +43,12 @@ Use space to separate groups of controls. Reserve shadows for surfaces that sit 
 
 Keep a readable line length, visible sender address and date. Tapping a source opens its original message. The composer displays the full sending address before the user edits a reply. Original opens the referenced message. If another message has arrived since, show the count beside the original. Proposals are reviewed separately, with a way back to the untouched draft.
 
+Keep controls for reading the original with that message, above the reply. A file on the original stays separate from outgoing attachments. When the reader closes, return focus to the last field the sender used.
+
+### Delivery
+
+Keep read receipt requests separate from image tracking. Set both per mailbox. Entering or replacing a tracking service address leaves image tracking off until the user chooses it for that service.
+
+### Feedback
+
 Use the same verbs for actions and shortcuts. Distinguish draft saved, queued, submitting, submitted and delivery unconfirmed. Offer Undo only while an action remains reversible. Show offline or partial coverage next to search results. Explain where content goes and any billing implications before activating an external service.

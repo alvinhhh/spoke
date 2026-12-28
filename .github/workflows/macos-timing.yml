@@ -31,21 +31,31 @@ jobs:
       - name: Measure the native window before and during sync
         run: |
           set -euo pipefail
-          app=target/apple-benchmark-Release/Build/Products/Release/Spoke.app/Contents/MacOS/Spoke
-          "$app" | tee seed.log
-          grep -q '^SPOKE_SEEDED ' seed.log
+          app="$PWD/target/apple-benchmark-Release/Build/Products/Release/Spoke.app"
+          # Ask Launch Services for foreground activation in the runner's GUI session.
+          # Wait for each instance to quit before opening the same bundle again.
           measure() {
-            local scenario="$1"
+            local scenario="$1" log="$PWD/$1.log"
             shift
-            "$app" "$@" | tee "$scenario.log"
+            : > "$log"
+            open -W --stdout "$log" "$app" "$@"
+            grep '^SPOKE_' "$log"
+            if [[ "$scenario" == seed ]]; then
+              grep -q '^SPOKE_SEEDED ' "$log"
+              return
+            fi
             local receipt
-            receipt=$(sed -n 's/^SPOKE_RUN //p' "$scenario.log")
+            receipt=$(sed -nE 's/^SPOKE_(RUN |FAILED [^ ]+ )//p' "$log")
+            test -f "$receipt"
             cp "$receipt" "$scenario.json"
+            grep -q '^SPOKE_RUN ' "$log"
           }
+          measure seed
           measure idle
-          measure sync --benchmark-sync
+          measure sync --args --benchmark-sync
           python3 tools/benchmark-report.py --trials samples.csv idle.json sync.json
       - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && hashFiles('idle.json', 'sync.json') != '' }}
         with:
           name: macos-mailbox-timing
           path: |

@@ -27,7 +27,7 @@ The left sidebar switches mailboxes. The right sidebar shows the selected contac
 On Mac, choose **List** or **Reading pane** in Settings. On Windows, the layout button sits beside Search. A wide Android tablet can show the mailboxes, inbox, conversation and contact together.
 
 <p align="center">
-  <a href="../.github/readme/mac-settings.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/mac-settings.png" width="41%" alt="The List and Reading pane choices in Mac settings"></a>
+  <a href="../.github/readme/mac-settings.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@335ef4c7069ad30d5f64d933b1b0f4cf1856a1ba/.github/readme/mac-settings.png" width="41%" alt="The List and Reading pane choices in Mac settings"></a>
   <a href="../.github/readme/windows-split.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/windows-split.png" width="54%" alt="A Windows inbox with a conversation open beside it"></a>
 </p>
 

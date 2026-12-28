@@ -422,7 +422,9 @@ internal static class SendUndoTests
                 var reply = await mail.Compose(account, ComposeMode.Reply, thread);
                 var session = await DraftSession.Open(mail, reply with
                 {
-                    To = "kim@client.example", Body = "Reply from " + account, SendAt = scheduled ? now + 3600 : null
+                    To = account == "work" ? "kim@client.example" : "lee@client.example",
+                    Cc = "copy@client.example", Bcc = "hidden@client.example",
+                    Body = "Reply from " + account, SendAt = scheduled ? now + 3600 : null
                 }, false);
                 var item = await session.Queue(session.Current);
                 return (item, session.Current);
@@ -430,6 +432,10 @@ internal static class SendUndoTests
             var (work, workSent) = await Send("work", "quote");
             var (personal, personalSent) = await Send("personal", "weekend");
             That(work.AccountId == "work" && personal.AccountId == "personal" && work.Ticket != personal.Ticket, "Each account has its own send");
+            var summaries = Outgoing.ReplyNotices(await mail.Outbox(), _ => "soon");
+            That(summaries.Count == 2 && summaries[new("work", "quote")] == "Reply queued · soon · To kim@client.example" &&
+                summaries[new("personal", "weekend")] == "Reply queued · soon · To lee@client.example",
+                "Conversation summaries use the queued To field and omit Cc and Bcc");
             var earlier = new SendUndo(mail, work, workSent, () => now);
             var latest = new SendUndo(mail, personal, personalSent, () => now);
             That(earlier.Offered && latest.Offered, "Both can be taken back");

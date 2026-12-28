@@ -927,7 +927,10 @@ internal sealed partial class Workspace
         if (line == null)
         {
             var open = Action("Open Outbox", () => Go(Kind.Outbox), quiet: true);
-            header.Children.Add(Line(ReaderMetadata(text), open));
+            // As in Outbox, let the bounded recipient wrap without making it selectable.
+            var summary = Theme.Text(text, Theme.Secondary);
+            summary.TextWrapping = TextWrapping.Wrap;
+            header.Children.Add(Line(summary, open));
         }
         else if (line.Children[0] is TextBlock note && note.Text != text) note.Text = text;
     }
@@ -936,6 +939,7 @@ internal sealed partial class Workspace
     {
         var address = owner.Sample ? $"{owner.Email}  ·  {labels.GetValueOrDefault(owner.Id)}  ·  Sample"
             : accounts.Length > 1 ? owner.Email : "";
+        if (thread != null && address.Length > 0) address = $"Mailbox {address}";
         var next = new ReaderHeading(thread, Named(subject), address, note);
         if (thread != null && reader.Children.FirstOrDefault() is StackPanel { Tag: ReaderHeading old } current && old == next)
             return current;

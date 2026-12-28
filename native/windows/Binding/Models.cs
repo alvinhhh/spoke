@@ -78,8 +78,8 @@ public sealed record Row(string AccountId, string ThreadId, string Sender, strin
 }
 public sealed record MailPage(Row[] Rows, bool More, bool Incomplete, bool Offline, long Version);
 public sealed record Receipt([property: JsonPropertyName("receipt")] string ReceiptId, int Changed);
-// ToPreview is a bounded excerpt of the To field for the Outbox row and detail alone. It never says where a message goes or
-// which one is meant: the account, draft and ticket do. Notices must not repeat it.
+// ToPreview is for display in Outbox and the open conversation only. Keep it out of notifications
+// and identify a queued message by its account, draft and ticket.
 public sealed record Outgoing(string AccountId, string DraftId, string Subject, long Due, string State, string Ticket = "",
     string? ThreadId = null, bool DoneAfterSend = false, string? ToPreview = null)
 {
@@ -91,15 +91,24 @@ public sealed record Outgoing(string AccountId, string DraftId, string Subject, 
     // The note goes first, so a long address can't push it out of a narrow row.
     [JsonIgnore] public string RowDetail => string.Join(" · ", new[] { FilingNote, ToLine }.Where(s => s.Length > 0));
 
-    // Keep at most two lines per thread. A later Send and Done must not label an earlier ordinary reply.
+    // Keep one summary per filing action. Only the reply whose time we show can supply its recipient.
     public static Dictionary<ThreadKey, string> ReplyNotices(IEnumerable<Outgoing> items, Func<long, string> when)
     {
         string Describe(IGrouping<string, Outgoing> group)
         {
-            var due = when(group.First().Due);
+            var next = group.First();
+            var due = when(next.Due);
             var count = group.Count();
             var label = count == 1 ? $"Reply queued · {due}" : $"{count} replies queued · Next {due}";
-            return group.Key == "" ? label : $"{label} · {group.Key}";
+            var detail = next.RowDetail;
+            // Leave room for the conversation and Open Outbox, even with a long recipient list.
+            const int limit = 120;
+            if (detail.Length > limit)
+            {
+                var text = new System.Globalization.StringInfo(detail);
+                if (text.LengthInTextElements > limit) detail = text.SubstringByTextElements(0, limit) + "…";
+            }
+            return detail.Length == 0 ? label : $"{label} · {detail}";
         }
 
         return items.Where(item => item.IsQueuedReply).GroupBy(item => new ThreadKey(item.AccountId, item.ThreadId!))

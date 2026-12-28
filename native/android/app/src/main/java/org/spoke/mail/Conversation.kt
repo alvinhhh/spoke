@@ -295,17 +295,28 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
     }
 }
 
-/** Leads to the replies that wait in Outbox, where they can be canceled. */
+/** Leads to the replies that wait in Outbox, where they can be canceled. Each reply names only its own To line. */
 @Composable private fun QueuedReplies(vm: Mailbox, key: ThreadKey, clock: Clock) {
     val queued = vm.shownOutbox.queuedReplies(key)
     if (queued.isEmpty()) return
     val title = if (queued.size == 1) "Reply in Outbox" else "${queued.size} replies in Outbox"
-    val times = queued.map { it.queuedLabel(vm.minute, clock) }
+    // Hiding message previews also keeps addresses out of the banner.
+    val named = vm.settings.preview != InboxPreview.None
+    val replies = queued.map { (if (named) it.toLine else null) to it.queuedLabel(vm.minute, clock) }
+    val body = MaterialTheme.typography.bodyMedium
     Column(Modifier.fillMaxWidth().threadTarget(onClickLabel = "Open Outbox") { vm.show(Place.Outbox) }
-        .semantics { contentDescription = (listOf(title) + times).joinToString(", ") }
+        .semantics { contentDescription = (listOf(title) + replies.flatMap { listOfNotNull(it.first, it.second) }).joinToString(", ") }
         .heightIn(min = 48.dp).padding(vertical = 6.dp), verticalArrangement = Arrangement.Center) {
         Text(title, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge)
-        times.forEach { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium) }
+        replies.forEachIndexed { index, (recipient, time) ->
+            // A gap keeps each time with its own recipient.
+            Column(Modifier.padding(top = if (index > 0) 4.dp else 0.dp)) {
+                recipient?.let {
+                    Text(it, maxLines = if (LocalDensity.current.fontScale >= 1.5f) 2 else 1, overflow = TextOverflow.Ellipsis, style = body)
+                }
+                Text(time, color = MaterialTheme.colorScheme.onSurfaceVariant, style = body)
+            }
+        }
     }
 }
 

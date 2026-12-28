@@ -98,6 +98,10 @@ internal fun LazyListScope.drafts(vm: Mailbox, clock: Clock) {
 internal fun List<Outbox>.queuedReplies(key: ThreadKey) =
     filter { it.state == "queued" && it.accountId == key.accountId && it.threadId == key.threadId }.sortedBy { it.due }
 
+private val addressSpace = Regex("\\s+")
+internal val Outbox.toLine: String?
+    get() = toPreview?.replace(addressSpace, " ")?.trim()?.takeIf { it.isNotEmpty() }?.let { "To: $it" }
+
 internal fun Outbox.queuedLabel(now: Long, clock: Clock) =
     (if (due > now) "Sends " else "Waiting to send · Due ") + clock.full(due) + if (doneAfterSend) " · Done after sending" else ""
 
@@ -120,7 +124,7 @@ private fun LazyListScope.problem(vm: Mailbox) {
     var choosing by remember(item.ticket, item.state) { mutableStateOf<Long?>(null) }
     val send = vm.uncertain(item)
     val subject = item.subject.ifBlank { "No subject" }
-    val recipient = item.toPreview?.trim()?.takeIf { it.isNotEmpty() }?.let { "To: $it" }
+    val recipient = item.toLine
     val actionLabel = if (recipient == null) subject else "$subject, $recipient"
     Column(modifier.fillMaxWidth().padding(horizontal = Edge)) {
         Entry(vm, item.accountId, subject, when (item.state) {

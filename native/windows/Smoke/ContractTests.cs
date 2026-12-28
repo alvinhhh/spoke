@@ -738,6 +738,22 @@ internal static class ContractTests
         That(notices.Count == 3 && notices[new("w", "t")] == "2 replies queued · Next 10\nReply queued · 20 · Done after sending" &&
             notices[new("h", "t")] == "Reply queued · 10" && notices[new("w", "other")] == "Reply queued · 20 · Done after sending",
             "The earliest time and filing note belong to their own replies, even with matching thread IDs in other accounts");
+        var later = reply with { DraftId = "d3", Due = 30, ToPreview = "later@example.org" };
+        notices = Outgoing.ReplyNotices([later, done with { ToPreview = "done@example.org" },
+            reply with { AccountId = "h", ToPreview = "home@example.org" },
+            reply with { ThreadId = "other", ToPreview = "other@example.org" },
+            reply with { ToPreview = "first@example.org,\r\nsecond@example.org" }], due => due.ToString(CultureInfo.InvariantCulture));
+        That(notices.Count == 3 && notices[new("w", "t")] ==
+            "2 replies queued · Next 10 · To first@example.org, second@example.org\nReply queued · 20 · Done after sending · To done@example.org" &&
+            notices[new("h", "t")] == "Reply queued · 10 · To home@example.org" &&
+            notices[new("w", "other")] == "Reply queued · 10 · To other@example.org",
+            "Each time shows only its own reply's To field, even across matching thread IDs and filing actions");
+        That(Outgoing.ReplyNotices([later, reply], _ => "soon")[new("w", "t")] == "2 replies queued · Next soon",
+            "A missing recipient never falls back to a later reply");
+        var prefix = new string('a', 116) + "🌿";
+        var longReply = reply with { ToPreview = prefix + " <kim@example.org>" };
+        That(Outgoing.ReplyNotices([longReply], _ => "soon")[new("w", "t")] == $"Reply queued · soon · To {prefix}…" &&
+            longReply.RowDetail == $"To {prefix} <kim@example.org>", "A short conversation preview preserves whole characters and leaves Outbox intact");
         Outgoing[] inactive = [old, done with { ThreadId = null }, done with { ThreadId = " " }, done with { AccountId = "" },
             .. new[] { "sending", "submitted", "failed", "uncertain", "unknown" }.Select(state => done with { State = state })];
         That(inactive.All(item => item.FilingNote == "") && Outgoing.ReplyNotices(inactive, _ => "").Count == 0,
@@ -768,8 +784,8 @@ internal static class ContractTests
         That((kim with { DoneAfterSend = true }).RowDetail == "Done after sending · To kim@client.example", "The filing note stays ahead of the address");
         That(new[] { "sending", "uncertain", "failed", "submitted" }.All(state =>
             (kim with { State = state, DoneAfterSend = true }).RowDetail == kim.ToLine), "Other states show the recipient without promising filing");
-        That(!kim.ToString().Contains("kim@") && Outgoing.ReplyNotices([kim, lee], _ => "soon")[new("w", "t")] == "2 replies queued · Next soon",
-            "The address stays out of logs and conversation notices");
+        That(!kim.ToString().Contains("kim@") && Outgoing.ReplyNotices([kim, lee], _ => "soon")[new("w", "t")] ==
+            "2 replies queued · Next soon · To kim@client.example", "Tied times keep the first recipient and logs stay redacted");
 
         // Each request names its own account, draft and ticket. The displayed address neither goes out nor picks the message.
         var engine = new Recorder(new Script()

@@ -296,15 +296,37 @@ internal sealed partial class Workspace : Window
         bar.IsOpen = message.Length > 0;
     }
 
-    private async Task<ContentDialogResult> Show(ContentDialog next)
+    private async Task<ContentDialogResult> Show(ContentDialog next, bool setup = false)
     {
         if (dialog != null) return ContentDialogResult.None;
         dialog = next;
         try
         {
-            // Dialogs open outside the window's tree and do not find its styles on their own.
-            next.XamlRoot = root.XamlRoot;
             next.Style = Theme.Get<Style>("DefaultContentDialogStyle");
+            // On first launch each step replaces the provider choices. When adding
+            // another account, keep the mailbox or settings visible behind the form.
+            if (setup && accounts.Length == 0 && stage.Children.Count == 1 && stage.Children[0] is ScrollViewer welcome)
+            {
+                var clear = new SolidColorBrush(Colors.Transparent);
+                next.Background = clear;
+                next.BorderThickness = new(0);
+                next.Resources["ContentDialogTopOverlay"] = clear;
+                next.Resources["ContentDialogSmokeFill"] = clear;
+                next.Resources["ContentDialogSeparatorThickness"] = new Thickness(0);
+                next.Resources["ContentDialogPadding"] = new Thickness(20, 12, 20, 12);
+                welcome.Visibility = Visibility.Collapsed;
+                try
+                {
+                    stage.Children.Add(next);
+                    return await next.ShowAsync(ContentDialogPlacement.InPlace);
+                }
+                finally
+                {
+                    stage.Children.Remove(next);
+                    welcome.Visibility = Visibility.Visible;
+                }
+            }
+            next.XamlRoot = root.XamlRoot;
             return await next.ShowAsync();
         }
         finally { dialog = null; }

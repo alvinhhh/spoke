@@ -41,7 +41,7 @@ internal sealed partial class Workspace
         {
             StopHistory(open);
             FitOriginal();
-            Enter(open.Body);
+            Enter(open.EditingField);
             return Task.CompletedTask;
         }
         if (!open.Fits || open.Hidden || open.Answered is not Answered context)
@@ -183,6 +183,9 @@ internal sealed partial class Workspace
         SetNote(note, notice);
         var content = Column(4);
         content.Margin = new(0, 8, 0, 12 - OriginalGap);
+        bool Current() => composer == open && open.Answered?.Message == message && open.HistoryRead == null;
+        var file = message == null ? null : SourceAttachment(message, Current);
+        open.SourceFile.Child = file;
         if (message != null)
         {
             content.Children.Add(Head(message, When(message.At)));
@@ -195,7 +198,8 @@ internal sealed partial class Workspace
             var body = message.Body.Length == 0 ? Theme.Text("(Empty)") : BodyText(message);
             body.Margin = new(0, 2, 0, 0);
             content.Children.Add(body);
-            foreach (var row in AttachmentRows(message, () => composer == open)) content.Children.Add(row);
+            if (file == null)
+                foreach (var row in AttachmentRows(message, Current)) content.Children.Add(row);
         }
         reader.Children.Clear();
         reader.Children.Add(content);
@@ -212,7 +216,8 @@ internal sealed partial class Workspace
         if (composer is not Editing open) return;
         double scale = display.TextScaleFactor;
         double least = Math.Max(120 * scale, Math.Ceiling(3 * open.Subject.ActualHeight));
-        double fields = open.Layout.ActualHeight - open.Space.ActualHeight, room = readerPane.ActualHeight - fields;
+        double fields = open.Layout.ActualHeight - open.Space.ActualHeight;
+        double room = readerPane.ActualHeight - open.Sources.ActualHeight - fields;
         // On a compact window allow the header and about eight lines before splitting the space
         // evenly. The Auto row gives any unused height straight back to the draft.
         double height = Math.Floor(Math.Min(room - least, Math.Max(224 * scale, room * 0.52)));
@@ -220,7 +225,7 @@ internal sealed partial class Workspace
         bool show = open.Fits && !open.Hidden && open.Answered != null && open.Session.Current.ThreadId != null;
 
         // The focus must not go with it.
-        if (!show && HasFocus(reading)) open.Body.Focus(FocusState.Programmatic);
+        if (!show && HasFocus(reading)) open.EditingField.Focus(FocusState.Programmatic);
         if (!show) StopHistory(open);
         (reading.Visibility, edge.Visibility) = (Shown(show), Shown(show));
         double tallest = height - OriginalGap;
@@ -303,8 +308,8 @@ internal sealed partial class Workspace
                 using (source.Token.Register(viewer.Hide)) await Show(viewer);
             }
             finally { reads.Cancel(); }
-            // The menu that opened this is gone, so the focus would have nowhere to return to.
-            if (!closing && composer == open && dialog == null) open.Body.Focus(FocusState.Programmatic);
+            // Leave the text box and its selection intact, including in the address fields.
+            if (!closing && composer == open && dialog == null) open.EditingField.Focus(FocusState.Programmatic);
         }
         catch (Exception) when (!Current()) { }
         finally { originals.Finish(source); }
@@ -325,19 +330,16 @@ internal sealed partial class Workspace
         var row = new Grid { ColumnSpacing = 8 };
         row.ColumnDefinitions.Add(new());
         row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        if (OriginalRecipients(message, compact: true) is TextBlock recipients)
+        var recipients = OriginalRecipients(message, compact: true);
+        if (recipients != null)
         {
             recipients.VerticalAlignment = VerticalAlignment.Center;
             Place(row, recipients, 0);
         }
-        var full = new HyperlinkButton
-        {
-            Content = "View full message", FontSize = 12, Padding = new(0), MinHeight = 0,
-            Visibility = Visibility.Collapsed
-        };
-        AutomationProperties.SetAcceleratorKey(full, "Ctrl+Shift+O");
-        ToolTipService.SetToolTip(full, Hint("View full message", "Ctrl+Shift+O"));
-        full.Click += async (_, _) => await Run(ShowOriginal);
+        var full = Action("View full message", ShowOriginal, quiet: true);
+        Name(full, "View full message", "Ctrl+Shift+O");
+        full.Content = Theme.Text("Full message", Theme.Secondary);
+        (full.Padding, full.MinHeight, full.Visibility) = (new(6, 0, 6, 0), 20, Visibility.Collapsed);
         Place(row, full, 0, 1);
 
         // The reader is shared with the inbox and conversation. Observe it only while this
@@ -345,10 +347,11 @@ internal sealed partial class Workspace
         long token = 0;
         void Update()
         {
-            bool more = reading.ScrollableHeight > 0;
+            bool more = reading.ScrollableHeight > 0 || recipients?.IsTextTrimmed == true;
             if (!more && full.FocusState != FocusState.Unfocused) Enter(reading);
             full.Visibility = Shown(more);
         }
+        if (recipients != null) recipients.IsTextTrimmedChanged += (_, _) => Update();
         row.Loaded += (_, _) =>
         {
             token = reading.RegisterPropertyChangedCallback(ScrollViewer.ScrollableHeightProperty, (_, _) => Update());
@@ -544,6 +547,25 @@ internal sealed partial class Workspace
             panel.Children.Add(full);
         };
         return panel;
+    }
+
+    private UIElement? SourceAttachment(Message message, Func<bool> current)
+    {
+        if (OnlyFile(message, current) is not Button file) return null;
+        file.Margin = new(0);
+        if (message.FileAt(0) is not { CanPreviewText: true }) return file;
+
+        // Keep Save available alongside a text preview, as in the full reader.
+        var row = new Grid();
+        row.ColumnDefinitions.Add(new());
+        row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        Place(row, file, 0);
+        var save = SaveAttachment(message, 0, current);
+        save.Content = Theme.Icon("\uE896");
+        save.Padding = new(6, 0, 6, 0);
+        save.MinWidth = 30;
+        Place(row, save, 0, 1);
+        return row;
     }
 
     // One line for a single file. Several, or one that can't be read, are listed in the full message.

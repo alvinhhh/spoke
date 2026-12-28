@@ -145,6 +145,7 @@ jobs:
           name: windows-sample
           path: |
             ${{ runner.temp }}/sample-windows/first-connect.png
+            ${{ runner.temp }}/sample-windows/server-email.png
             ${{ runner.temp }}/sample-windows/server-review.png
             ${{ runner.temp }}/sample-windows/server-settings.png
             ${{ runner.temp }}/sample-windows/server-port-error.png

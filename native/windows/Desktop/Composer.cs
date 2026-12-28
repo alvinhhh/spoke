@@ -15,9 +15,12 @@ internal sealed partial class Workspace
     private sealed record Editing(DraftSession Session, Account Account, Entry? Origin, ScrollViewer Pane, Grid Layout, TextBox Body,
         StackPanel Trouble, DispatcherTimer Autosave, Action ShowDetails, InfoBar ModelProgress, Action ShowChoices, InfoBar SenderNote,
         Border Space, TextBox Subject, Action<bool> NameOriginal, Action<ReplySource?> NameConversation, Action<bool> ShowHistory, TextBlock State,
-        InfoBar FileProgress)
+        InfoBar FileProgress, Grid Sources, Border SourceFile)
     {
         public Control? FileWarning { get; set; }
+        public TextBox? LastField { get; set; }
+        public TextBox EditingField => LastField is { IsLoaded: true, Visibility: Visibility.Visible, IsEnabled: true } active
+            ? active : Body;
         // The message above the draft, whether the window has room for it, and whether someone hid it.
         public Answered? Answered { get; set; }
         public CancellationTokenSource? HistoryRead { get; set; }
@@ -225,7 +228,7 @@ internal sealed partial class Workspace
         TextBlock ccName = Caption("Cc", 3), bccName = Caption("Bcc", 4);
         var cc = Field("Cc", 3, d => d.Cc, (d, v) => d with { Cc = v });
         var bcc = Field("Bcc", 4, d => d.Bcc, (d, v) => d with { Bcc = v });
-        var subjectName = Caption("Subject", 5);
+        Caption("Subject", 5);
         var subject = Field("Subject", 5, d => d.Subject, (d, v) => d with { Subject = v });
         subject.FontSize = 16;
         subject.FontWeight = FontWeights.SemiBold;
@@ -234,8 +237,16 @@ internal sealed partial class Workspace
         original.Content = Theme.Icon("");
         var conversation = Action("Conversation", ShowConversation, quiet: true);
         Name(conversation, "Show conversation", "Ctrl+Shift+H");
-        var conversationText = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 13 };
-        conversation.Content = conversationText;
+        var conversationText = new TextBlock { TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 13 };
+        var threadIcon = Theme.Icon("\uE8F2");
+        threadIcon.FontSize = 14;
+        var conversationFace = new Grid { ColumnSpacing = 7 };
+        conversationFace.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        conversationFace.ColumnDefinitions.Add(new());
+        Place(conversationFace, threadIcon, 0);
+        Place(conversationFace, conversationText, 0, 1);
+        conversation.Content = conversationFace;
+        var sourceFile = new Border { HorizontalAlignment = HorizontalAlignment.Right };
         bool showingHistory = false;
         var close = IconButton("\uE72B", "Back", "Esc");
         var backFace = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
@@ -266,7 +277,12 @@ internal sealed partial class Workspace
         void NameConversation(ReplySource? source)
         {
             sourceInfo = source;
-            var label = showingHistory ? "Back to draft" : source?.ConversationLabel ?? "Conversation";
+            var label = showingHistory ? "Back to draft" : source switch
+            {
+                { Earlier: > 0, Newer: 0 } => source.Earlier == 1 ? "1 earlier message" : $"{source.Earlier} earlier messages",
+                { Earlier: 0, Newer: > 0 } => source.Newer == 1 ? "1 newer message" : $"{source.Newer} newer messages",
+                _ => source?.ConversationLabel ?? "Conversation"
+            };
             if (conversationText.Text == label) return;
             conversationText.Text = label;
             var help = showingHistory ? "Return to the reply." : source?.ConversationHelp ?? "Opens the conversation, newest first.";
@@ -278,34 +294,29 @@ internal sealed partial class Workspace
         {
             showingHistory = show;
             HintClose();
+            sourceFile.Visibility = Shown(!show && reading.Visibility == Visibility.Visible);
+            threadIcon.Glyph = show ? "\uE72B" : "\uE8F2";
             original.Visibility = Shown(!show);
             NameConversation(sourceInfo);
         }
         NameConversation(null);
-        var sources = new Grid { ColumnSpacing = 2, Visibility = Shown(draft.ThreadId != null) };
+        // The conversation and its file belong to the message being answered.
+        // Keep them above the original, outside the editable envelope.
+        var sources = new Grid
+        {
+            ColumnSpacing = 4, Padding = new(8, 2, 8, 0), MinHeight = 34,
+            Visibility = Shown(card)
+        };
         sources.ColumnDefinitions.Add(new());
         sources.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
+        sources.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         Place(sources, conversation, 0);
-        Place(sources, original, 0, 1);
-        var topic = new Grid { ColumnSpacing = 8 };
-        topic.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        topic.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        topic.ColumnDefinitions.Add(new());
-        topic.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        form.Children.Remove(subject);
-        Place(topic, subject, 0);
-        Place(topic, sources, 0, 1);
-        Place(form, topic, 5, 1, 2);
-        // Reserve space for the subject and the original toggle even with long counts or larger text.
-        topic.SizeChanged += (_, e) =>
+        Place(sources, sourceFile, 0, 1);
+        Place(sources, original, 0, 2);
+        sources.SizeChanged += (_, e) =>
         {
-            bool below = e.NewSize.Width / display.TextScaleFactor < 500;
-            Grid.SetColumnSpan(subject, below ? 2 : 1);
-            Grid.SetRow(sources, below ? 1 : 0);
-            Grid.SetColumn(sources, below ? 0 : 1);
-            Grid.SetColumnSpan(sources, below ? 2 : 1);
-            sources.MaxWidth = below ? e.NewSize.Width : e.NewSize.Width * 0.6;
-            subjectName.VerticalAlignment = below && sources.Visibility == Visibility.Visible ? VerticalAlignment.Top : VerticalAlignment.Center;
+            sourceFile.MaxWidth = e.NewSize.Width * 0.4;
+            FitOriginal();
         };
         // Always as tall as the free space, also while the text is limited to less.
         var space = new Border();
@@ -322,9 +333,11 @@ internal sealed partial class Workspace
             button.Padding = new(8, 4, 8, 4);
             button.FontSize = 13;
         }
+        conversation.HorizontalAlignment = HorizontalAlignment.Left;
         var sendKeys = new TextBlock { Text = "Ctrl+Enter", FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
         void NameOriginal(bool visible)
         {
+            sourceFile.Visibility = Shown(visible && !showingHistory);
             var name = visible ? "Hide original" : "Show original";
             if (AutomationProperties.GetName(original) == name) return;
             Name(original, name, visible ? "" : "Ctrl+Shift+O");
@@ -337,7 +350,8 @@ internal sealed partial class Workspace
         {
             to.BorderThickness = subject.BorderThickness = new(0, 0, 0, 1);
             to.FontWeight = FontWeights.SemiBold;
-            subject.FontSize = 15;
+            subject.FontSize = 14;
+            subject.FontWeight = FontWeights.Normal;
             // The edge of the card shows this focus instead of a line across it.
             body.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(0);
         }
@@ -543,7 +557,10 @@ internal sealed partial class Workspace
         space.SizeChanged += (_, _) => FitOriginal();
         AutomationProperties.SetName(pane, "Message editor");
         var editing = composer = new(session, account, origin, pane, layout, body, trouble, autosave, ShowDetails, progress, showChoices, senderNote,
-            space, subject, NameOriginal, NameConversation, ShowHistory, state, fileProgress);
+            space, subject, NameOriginal, NameConversation, ShowHistory, state, fileProgress, sources, sourceFile);
+        foreach (var field in new[] { to, cc, bcc, subject, body })
+            field.GotFocus += (_, _) => editing.LastField = field;
+        if (card) readerPane.Children.Insert(readerPane.Children.IndexOf(reading), sources);
         // Follow the original in both visual and keyboard order. The editor gets focus on open.
         Grid.SetRow(pane, 2);
         readerPane.Children.Insert(readerPane.Children.IndexOf(edge), pane);
@@ -869,7 +886,11 @@ internal sealed partial class Workspace
     {
         double scale = display.TextScaleFactor;
         bool open = composer != null;
-        if (composer != null) composer.Layout.MaxWidth = PageWidth * scale + (composer.Layout.Padding.Left > 0 ? 48 : 32);
+        if (composer != null)
+        {
+            composer.Layout.MaxWidth = PageWidth * scale + (composer.Layout.Padding.Left > 0 ? 48 : 32);
+            composer.Sources.MaxWidth = PageWidth * scale + 16;
+        }
         commands.Visibility = Shown(!open);
         composeRow.Height = open ? new(1, GridUnitType.Star) : new(0);
         // The message above a draft takes only the height it needs. FitOriginal sets the most it may have.
@@ -930,6 +951,7 @@ internal sealed partial class Workspace
         ClearFileProgress(composer);
         if (session.Stored) seen[(session.Current.AccountId, session.Current.Id)] = session.Saved;
         readerPane.Children.Remove(composer.Pane);
+        if (readerPane.Children.Contains(composer.Sources)) readerPane.Children.Remove(composer.Sources);
         composer = null;
         shown = null;
         reader.Children.Clear();

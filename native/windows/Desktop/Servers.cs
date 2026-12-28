@@ -53,7 +53,7 @@ internal sealed partial class Workspace
             address.IsReadOnly = false;
             ServerError(form, note, address, Explain(problem));
         });
-        if (await Show(form) != ContentDialogResult.Primary || !CanConnect(owner) || known is not var (typed, provider)) return;
+        if (await Show(form, setup: true) != ContentDialogResult.Primary || !CanConnect(owner) || known is not var (typed, provider)) return;
         if (provider.Browser) await SignIn(provider.Provider!.Value, email: typed);
         else await ConnectServers(owner, provider.Settings ?? MailServerSettings.Blank(typed), pop3: provider.Pop3Settings);
     }
@@ -134,7 +134,7 @@ internal sealed partial class Workspace
         Fit();
         root.SizeChanged += Resized;
         note.SizeChanged += Resized;
-        try { return await Show(form); }
+        try { return await Show(form, setup: true); }
         finally
         {
             root.SizeChanged -= Resized;

@@ -25,7 +25,7 @@ internal sealed partial class Workspace
     private bool Typing() => Within(e => e is TextBox or PasswordBox or RichEditBox or AutoSuggestBox or ComboBox);
     private bool MailShown => split.Visibility == Visibility.Visible;
     // The editor covers the page, or it has the focus beside the list. Letters are text there, never commands.
-    private bool Writing => composer is Editing open && (!panes || HasFocus(open.Pane));
+    private bool Writing => composer is Editing open && (!panes || HasFocus(open.Pane) || HasFocus(open.Sources));
 
     private readonly MailShortcuts mailKeys = new();
     private readonly QuerySlot replyChecks = new();
@@ -135,7 +135,7 @@ internal sealed partial class Workspace
     private Func<Task>? StepBack()
     {
         if (OverlayOpen) return Do(CloseSidebarOverlays);
-        if (composer is { HistoryRead: not null } open && (!panes || HasFocus(reading) || HasFocus(open.Pane)))
+        if (composer is { HistoryRead: not null } && (Writing || HasFocus(reading)))
             return ShowConversation;
         if (Writing || (composer != null && HasFocus(reading))) return SaveAndClose;
         if (!MailShown) return CloseSettings;

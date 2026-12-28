@@ -87,6 +87,8 @@ function Save-Screenshot([string] $Name) {
     if (-not $ScreenshotFolder -or -not $script:ui) { return }
     # UI Automation can see a new page before its first frame is on screen.
     $previous = switch ($Name) {
+        'server-email' { Join-Path $ScreenshotFolder 'first-connect.png' }
+        'server-review' { Join-Path $ScreenshotFolder 'server-email.png' }
         'server-settings' { Join-Path $ScreenshotFolder 'server-review.png' }
         'server-port-error' { Join-Path $ScreenshotFolder 'server-settings.png' }
         'original'      { Join-Path $ScreenshotFolder 'reply.png' }
@@ -666,6 +668,31 @@ function Test-ReplySources {
             [Math]::Abs((Get-Heights)[1] - $script:both[1]) -le 2
     }
 
+    Wait-Until 'the conversation and original file to sit above the editable reply' $StepSeconds {
+        $script:ui.ReplySourceBar()
+    }
+    Wait-Until 'the attachment on the original' $StepSeconds { $script:ui.Press('Preview print-quote.txt') }
+    Wait-Until 'the corrected price without leaving the reply' $StepSeconds {
+        $script:ui.PreviewHolds('Text of print-quote.txt', ('400 copies ' + [char]0x2014 + ' USD 650'))
+    }
+    Wait-Until 'close the original attachment' $StepSeconds { $script:ui.Press('Close preview') }
+    Wait-Until 'the reply below the original after the preview' $StepSeconds {
+        $script:ui.Absent($button, 'Close preview') -and $script:ui.ReplyBelow($answered)
+    }
+
+    # Both ways to check the thread should return to the field being edited.
+    Wait-Until 'focus in Subject' $StepSeconds { $script:ui.FocusReplyField('Subject') }
+    Wait-Until 'conversation from Subject' $StepSeconds { $script:ui.ReplyShortcut($true, 'Subject') }
+    Wait-Until 'both prices from Subject' $StepSeconds { $script:ui.ComparesQuotes($conversation) }
+    Wait-Until 'Esc from the conversation' $StepSeconds { $script:ui.Escape($conversation) }
+    Wait-Until 'focus back in Subject' $StepSeconds { $script:ui.FocusedEdit('Subject', "Re: $subject") }
+    Wait-Until 'focus in To' $StepSeconds { $script:ui.FocusReplyField('To') }
+    Wait-Until 'original from To' $StepSeconds { $script:ui.ReplyShortcut($false, 'To') }
+    Wait-Until 'corrected price from To' $StepSeconds { $script:ui.AreaHolds($original, $corrected) }
+    Wait-Until 'Esc from the original' $StepSeconds { $script:ui.Escape($original) }
+    Wait-Until 'focus back in To' $StepSeconds { $script:ui.FocusedEdit('To', 'maya@paper.example') }
+    Wait-Until 'focus in the reply body' $StepSeconds { $script:ui.FocusReplyField('Message') }
+
     # One step from the reply to both quotes.
     Wait-Until 'the button that shows the conversation' $StepSeconds { $script:ui.Press('Show conversation') }
     Wait-Until 'the two quote previews above the draft' $StepSeconds {
@@ -988,8 +1015,10 @@ function Test-FollowUps {
 function Test-ServerReview {
     Wait-Until 'the email option' $StepSeconds { $script:ui.Press('Add email account') }
     Wait-Until 'focus in the empty email field' $StepSeconds {
-        $script:ui.FocusedEdit('Email address', '') -and $script:ui.Disabled('Continue')
+        $script:ui.FocusedEdit('Email address', '') -and $script:ui.Disabled('Continue') -and
+        $script:ui.Absent($button, 'Add email account')
     }
+    Save-Screenshot 'server-email'
     Send-SpokeKeys ' '
     Wait-Until 'Continue disabled for whitespace' $StepSeconds {
         $script:ui.FocusedEdit('Email address', ' ') -and $script:ui.Disabled('Continue')
@@ -1012,7 +1041,8 @@ function Test-ServerReview {
     Wait-Until 'both suggested servers and an empty password' $StepSeconds {
         $script:ui.ShowsParts($text, 'imap.web.de', '993', 'IMAP') -and
         $script:ui.ShowsParts($text, 'smtp.web.de', '587', 'STARTTLS') -and
-        $script:ui.ShowsParts($text, 'User name for both servers', 'sample@web.de') -and $script:ui.Disabled('Connect')
+        $script:ui.ShowsParts($text, 'User name for both servers', 'sample@web.de') -and $script:ui.Disabled('Connect') -and
+        $script:ui.Absent($button, 'Add email account')
     }
     Save-Screenshot 'server-review'
     Wait-Until 'Edit servers' $StepSeconds { $script:ui.Press('Edit servers') }

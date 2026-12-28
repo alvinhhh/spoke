@@ -539,20 +539,60 @@ public sealed class SpokeTestWindow
         });
     }
 
-    public bool ReplyShortcut(bool conversation)
+    public bool FocusReplyField(string name)
     {
         return Try(delegate
         {
             var editor = Editor();
             if (editor == null) return false;
-            var body = Find(editor, Edit, n => n == "Message", true);
-            if (body == null) return false;
+            var box = Find(editor, Edit, n => n == name, true);
+            if (box == null) return false;
+            if ((bool)box.GetCurrentPropertyValue(HasKeyboardFocus)) return true;
+            box.SetFocus();
+            return false;
+        });
+    }
+
+    public bool ReplyShortcut(bool conversation, string field = "Message")
+    {
+        return Try(delegate
+        {
+            var editor = Editor();
+            if (editor == null) return false;
+            var box = Find(editor, Edit, n => n == field, true);
+            if (box == null) return false;
             ushort key = conversation ? 'H' : 'O';
-            return SendKeys(body, new[] {
+            return SendKeys(box, new[] {
                 new Input { Type = 1, Key = 0x11 }, new Input { Type = 1, Key = 0x10 },
                 new Input { Type = 1, Key = key }, new Input { Type = 1, Key = key, Flags = 2 },
                 new Input { Type = 1, Key = 0x10, Flags = 2 }, new Input { Type = 1, Key = 0x11, Flags = 2 }
             });
+        });
+    }
+
+    // The source file belongs to the original. Neither it nor the conversation
+    // control should be mistaken for fields or attachments of the outgoing mail.
+    public bool ReplySourceBar()
+    {
+        return Try(delegate
+        {
+            var editor = Editor();
+            if (editor == null) return false;
+            var draft = (double[])editor.GetCurrentPropertyValue(BoundingRectangle);
+            double right = 0;
+            foreach (var label in new[] { "Show conversation", "Preview print-quote.txt", "Save print-quote.txt", "Hide original" })
+            {
+                var button = Find(Button, n => n == label, true);
+                if (button == null) return false;
+                var rect = (double[])button.GetCurrentPropertyValue(BoundingRectangle);
+                if (rect[0] < right - 1 || rect[1] + rect[3] > draft[1] + 1)
+                {
+                    Problem = label + " overlaps another control or the draft.";
+                    return false;
+                }
+                right = rect[0] + rect[2];
+            }
+            return true;
         });
     }
 

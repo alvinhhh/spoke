@@ -1039,13 +1039,7 @@ internal sealed partial class Workspace
             if (part != null)
             {
                 row.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-                var save = Action("Save", "Save " + file.Name, () => Download(message, index, current));
-                save.Style = Theme.Get<Style>(Theme.Subtle);
-                save.MinHeight = 32;
-                save.UseSystemFocusVisuals = true;
-                save.FocusVisualMargin = new(0);
-                save.VerticalAlignment = VerticalAlignment.Center;
-                ToolTipService.SetToolTip(save, "Save " + file.Name);
+                var save = SaveAttachment(message, index, current);
                 Place(row, save, 0, 2);
                 // Keep the filename readable at large text sizes in a narrow pane.
                 row.SizeChanged += (_, e) =>
@@ -1057,6 +1051,19 @@ internal sealed partial class Workspace
             }
             yield return row;
         }
+    }
+
+    private Button SaveAttachment(Message message, int index, Func<bool>? current)
+    {
+        string label = "Save " + message.Attachments[index].Name;
+        var save = Action("Save", label, () => Download(message, index, current));
+        save.Style = Theme.Get<Style>(Theme.Subtle);
+        save.MinHeight = 32;
+        save.UseSystemFocusVisuals = true;
+        save.FocusVisualMargin = new(0);
+        save.VerticalAlignment = VerticalAlignment.Center;
+        ToolTipService.SetToolTip(save, label);
+        return save;
     }
 
     // Keep one selectable body. The original shown in a composer has no review actions.
@@ -1229,7 +1236,7 @@ internal sealed partial class Workspace
             {
                 // A refresh can replace the row below the preview, and the focus would have nowhere to return to.
                 if (opener.IsLoaded || closing || dialog != null || !MailShown || readerPane.Visibility != Visibility.Visible) return;
-                Enter(composer is Editing open ? open.Body : (Control)reading);
+                Enter(composer is Editing open ? open.EditingField : (Control)reading);
             };
         }
         finally { previews.Finish(source); }

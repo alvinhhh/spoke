@@ -4,8 +4,8 @@ import android.content.res.Configuration
 import android.view.InputDevice
 import android.view.KeyCharacterMap
 import android.view.KeyEvent
-import android.view.View
 import android.view.accessibility.AccessibilityManager
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.isImeVisible
@@ -22,28 +22,68 @@ internal fun KeyEvent.isPhysicalKeyDown(): Boolean =
         deviceId != KeyCharacterMap.VIRTUAL_KEYBOARD && isFromSource(InputDevice.SOURCE_KEYBOARD) &&
         flags and (KeyEvent.FLAG_SOFT_KEYBOARD or KeyEvent.FLAG_EDITOR_ACTION or KeyEvent.FLAG_FALLBACK) == 0
 
-internal fun KeyEvent.isMailKey(): Boolean = isPhysicalKeyDown() && hasNoModifiers()
+/** A second key completes navigation before any single-key action can run. */
+internal class MailSequence {
+    private var prefix: Long? = null
+
+    fun handle(event: KeyEvent, commands: () -> Unit, navigate: (MailCommand) -> Boolean,
+               shortcut: (Int) -> Boolean): Boolean {
+        if (!event.isPhysicalKeyDown()) return false
+        val started = prefix
+        prefix = null
+        if (event.keyCode == KeyEvent.KEYCODE_K && (event.hasModifiers(KeyEvent.META_CTRL_ON) ||
+                event.hasModifiers(KeyEvent.META_META_ON))) {
+            commands()
+            return true
+        }
+        if (!event.hasNoModifiers()) return false
+        if (event.keyCode == KeyEvent.KEYCODE_G) {
+            prefix = event.eventTime
+            return true
+        }
+        if (started != null && event.eventTime - started in 0L..1500L) {
+            val next = when (event.keyCode) {
+                KeyEvent.KEYCODE_I -> MailCommand.Inbox
+                KeyEvent.KEYCODE_E -> MailCommand.Archived
+                KeyEvent.KEYCODE_D -> MailCommand.Drafts
+                KeyEvent.KEYCODE_L -> MailCommand.Outbox
+                KeyEvent.KEYCODE_A -> MailCommand.AllMail
+                KeyEvent.KEYCODE_T -> MailCommand.Sent
+                KeyEvent.KEYCODE_H -> MailCommand.FollowUps
+                KeyEvent.KEYCODE_S -> MailCommand.Starred
+                else -> return false
+            }
+            return navigate(next)
+        }
+        return shortcut(event.keyCode)
+    }
+}
 
 /** Let the focused control (including a row, button or link) handle activation first.
  * The listener belongs to the mail window only, never a popup, dialog or editor. */
 @OptIn(ExperimentalLayoutApi::class)
-@Composable internal fun MailKeys(vm: Mailbox, messages: SnackbarHostState, chooseSender: () -> Unit,
+@Composable internal fun MailKeys(vm: Mailbox, messages: SnackbarHostState, commands: MailCommandMenu, chooseSender: () -> Unit,
                                   current: (allowFirst: Boolean) -> Row? = { null }, navigate: (Int) -> Boolean) {
+    val activity = LocalActivity.current as? MainActivity ?: return
     val view = LocalView.current
     if (WindowInsets.isImeVisible) return
     val visit = vm.visit
     val listing = vm.listing
-    val handle by rememberUpdatedState { code: Int ->
-        vm.visit === visit && vm.listing == listing && vm.mailShortcut(code, messages, chooseSender, current, navigate)
+    val place = vm.place
+    val keys = remember(vm, visit, listing, place) { MailSequence() }
+    val handle by rememberUpdatedState { event: KeyEvent ->
+        if (commands.active) commands.consumeWhileOpening(event)
+        else vm.visit === visit && vm.listing == listing && vm.place == place && vm.acceptsCommands() &&
+            keys.handle(event, commands, vm::goTo) { code -> vm.mailShortcut(code, messages, chooseSender, current, navigate) }
     }
-    DisposableEffect(view) {
+    DisposableEffect(activity, view) {
         val accessibility = view.context.getSystemService(AccessibilityManager::class.java)
-        val listener = View.OnUnhandledKeyEventListener { _, event ->
-            event.isMailKey() && view.hasWindowFocus() && accessibility?.isTouchExplorationEnabled != true &&
-                view.findFocus()?.onCheckIsTextEditor() != true && handle(event.keyCode)
+        val listener: (KeyEvent) -> Boolean = { event ->
+            view.hasWindowFocus() && accessibility?.isTouchExplorationEnabled != true &&
+                view.findFocus()?.onCheckIsTextEditor() != true && handle(event)
         }
-        view.addOnUnhandledKeyEventListener(listener)
-        onDispose { view.removeOnUnhandledKeyEventListener(listener) }
+        activity.mailKey = listener
+        onDispose { if (activity.mailKey === listener) activity.mailKey = null }
     }
 }
 
@@ -54,9 +94,8 @@ internal fun Mailbox.newMessage(chooseSender: () -> Unit) {
 
 internal fun Mailbox.mailShortcut(code: Int, host: SnackbarHostState, chooseSender: () -> Unit,
                                   current: (allowFirst: Boolean) -> Row?, navigate: (Int) -> Boolean): Boolean {
-    if (place != Place.Mail || (searching && opened == null) || selected != null || editor != null || setup != null || labeling != null ||
-        removing || removal != null || signingIn != null || senderChoice != null || savedReply != null ||
-        otherReply != null || openingThreadDraft || threadDraftDialog != null || contactPreview != null) return false
+    if (!acceptsCommands()) return false
+    if (place != Place.Mail && code != KeyEvent.KEYCODE_C && code != KeyEvent.KEYCODE_Z) return false
     val key = opened
     when (code) {
         KeyEvent.KEYCODE_C -> newMessage(chooseSender)
@@ -65,9 +104,7 @@ internal fun Mailbox.mailShortcut(code: Int, host: SnackbarHostState, chooseSend
             openSearch()
         }
         KeyEvent.KEYCODE_Z -> {
-            val data = host.currentSnackbarData ?: return false
-            val shown = (data.visuals as? NoticeVisuals)?.notice ?: return false
-            if (shown !== notice || (shown !== sendUndo && shown.action != "Undo")) return false
+            val data = visibleUndo(host) ?: return false
             data.performAction()
         }
         KeyEvent.KEYCODE_J -> return navigate(1)
@@ -85,9 +122,7 @@ internal fun Mailbox.mailShortcut(code: Int, host: SnackbarHostState, chooseSend
                 return true
             }
             val owner = account(key.accountId) ?: return false
-            val latest = messages.getOrNull(latestIndex(messages)) ?: return false
-            if (draftOnlySubject != null || latest.folder == "drafts" ||
-                latest.accountId != key.accountId || latest.threadId != key.threadId) return false
+            val latest = replyTarget() ?: return false
             val mode = when (code) {
                 KeyEvent.KEYCODE_A -> if (latest.hasAdditionalReplyRecipients(owner)) Mode.replyAll else return false
                 KeyEvent.KEYCODE_F -> Mode.forward
@@ -101,13 +136,13 @@ internal fun Mailbox.mailShortcut(code: Int, host: SnackbarHostState, chooseSend
 }
 
 /** Compact windows remove ListPane while reading. Keep the same shortcuts there. */
-@Composable internal fun ReaderShortcuts(vm: Mailbox, messages: SnackbarHostState) {
+@Composable internal fun ReaderShortcuts(vm: Mailbox, messages: SnackbarHostState, commands: MailCommandMenu) {
     var choosing by remember(vm) { mutableStateOf(false) }
     if (choosing) {
         Choice("Send from", vm.accounts.map { it.id to it.email }, null, dismiss = { choosing = false }) {
             vm.compose(it, Mode.new)
         }
-    } else MailKeys(vm, messages, { choosing = true }) { direction ->
+    } else MailKeys(vm, messages, commands, { choosing = true }) { direction ->
         val rows = vm.page?.rows.orEmpty()
         val index = rows.indexOfFirst { it.key == vm.opened }
         val next = if (index < 0) null else rows.getOrNull(index + direction)
@@ -121,7 +156,9 @@ internal fun Mailbox.mailShortcut(code: Int, host: SnackbarHostState, chooseSend
     var showing by remember { mutableStateOf(false) }
     if (showing) AlertDialog(onDismissRequest = { showing = false }, title = { Text("Keyboard shortcuts") },
         text = {
-            Text("J / K    Next / previous conversation\nEnter    Open conversation\nEnter or R    Reply in a conversation\n" +
+            Text("Ctrl+K    Commands\nG then I    Inbox\nG then E    Done\nG then D    Drafts\nG then L    Outbox\n" +
+                "G then T    Sent\nG then S    Starred\nG then H    Follow-ups\nG then A    All mail\n\n" +
+                "J / K    Next / previous conversation\nEnter    Open conversation\nEnter or R    Reply in a conversation\n" +
                 "A    Reply all\nF    Forward\nE    Done\nZ    Undo\nC    Compose\n/    Search\n\n" +
                 "In a message draft\nCtrl+Shift+C    Focus Cc\nCtrl+Shift+B    Focus Bcc",
                 Modifier.verticalScroll(rememberScrollState()))

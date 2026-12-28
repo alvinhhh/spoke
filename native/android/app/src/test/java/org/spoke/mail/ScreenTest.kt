@@ -7,6 +7,7 @@ import android.os.SystemClock
 import android.text.format.DateFormat
 import android.view.InputDevice
 import android.view.KeyEvent
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
@@ -39,6 +40,7 @@ import org.robolectric.shadows.ShadowLooper
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(application = TestApp::class, qualifiers = "w411dp-h891dp-420dpi")
+@OptIn(ExperimentalTestApi::class)
 class ScreenTest {
     @get:Rule val rule = createEmptyComposeRule()
     private val host get() = (RuntimeEnvironment.getApplication() as TestApp).host
@@ -895,6 +897,89 @@ class ScreenTest {
             it.dispatchKeyEvent(KeyEvent.changeAction(down, KeyEvent.ACTION_UP))
         }
         rule.waitForIdle()
+    }
+
+    @Test fun commandsFromTheReaderKeepTheReceivingAccountAndOpenTheRealEditor() {
+        start()
+        quote.performClick()
+        touch("More")
+        tap("Commands")
+        val input = field("Search commands").assertIsFocused()
+        input.performTextInput("reply")
+        input.performImeAction()
+        field("Search commands").assertDoesNotExist()
+        field("Message").assertIsDisplayed().performTextInput("Please hold this quote.")
+        val request = fake.operations("beginReply").single()
+        assertEquals(JsonPrimitive("work"), request["accountId"])
+        assertEquals(JsonPrimitive("quote"), request["threadId"])
+        assertEquals(JsonPrimitive("reply"), request["mode"])
+        assertTrue(fake.outbox.isEmpty())
+    }
+
+    @Test fun commandSearchCanBeClearedAndDismissedWithoutEditingMail() {
+        start()
+        touch("More")
+        tap("Commands")
+        val input = field("Search commands").assertIsFocused()
+        val initial = input.getUnclippedBoundsInRoot().top
+        input.performTextInput("xxxx")
+        input.performImeAction()
+        shown("No matching commands")
+        assertEquals(initial, input.getUnclippedBoundsInRoot().top)
+        touch("Clear search")
+        input.assertIsFocused().performTextInput("go to")
+        input.performKeyInput { pressKey(Key.DirectionDown); pressKey(Key.Escape) }
+        input.assertDoesNotExist()
+        quote.assertIsDisplayed()
+        assertTrue(mutations().isEmpty())
+    }
+
+    @Test fun commandKeyboardSelectionMovesFromInboxToDraftsAndBack() {
+        start()
+        touch("More")
+        tap("Commands")
+        val input = field("Search commands")
+        input.performTextInput("go to")
+        input.performKeyInput { pressKey(Key.DirectionDown); pressKey(Key.Enter) }
+        input.assertDoesNotExist()
+        rule.onNodeWithText("Drafts").assertIsDisplayed()
+        touch("More")
+        tap("Commands")
+        input.assertIsFocused().performTextInput("inbox")
+        tap("Go to Inbox")
+        quote.assertIsDisplayed()
+        assertTrue(mutations().isEmpty())
+    }
+
+    @Test fun commandOpeningConsumesTheNextKeyEvenBeforeTheDialogTakesFocus() {
+        start()
+        quote.performClick()
+        rule.waitForIdle()
+        activity.onActivity { window ->
+            assertTrue("mail activity owns focus", window.hasWindowFocus())
+            val now = SystemClock.uptimeMillis()
+            for ((code, modifiers) in listOf(KeyEvent.KEYCODE_K to KeyEvent.META_CTRL_ON, KeyEvent.KEYCODE_E to 0)) {
+                val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0, modifiers, 3, 0, 0, InputDevice.SOURCE_KEYBOARD)
+                assertTrue("consumed key " + code, window.dispatchKeyEvent(down))
+                window.dispatchKeyEvent(KeyEvent.changeAction(down, KeyEvent.ACTION_UP))
+            }
+        }
+        field("Search commands").assertIsFocused().performKeyInput { pressKey(Key.Escape) }
+        assertTrue(mutations().none { it.first == "archive" })
+    }
+
+    @Test fun commandShortcutDoesNotNavigateToPreviousMailOrReachAnEditor() {
+        start()
+        quote.performClick()
+        rule.waitForIdle()
+        composerKey(KeyEvent.KEYCODE_K, KeyEvent.META_CTRL_ON)
+        field("Search commands").assertIsFocused().performTextInput("reply")
+        field("Search commands").performKeyInput { pressKey(Key.Enter) }
+        field("Message").performClick().performTextInput("Keep this text.")
+        composerKey(KeyEvent.KEYCODE_K, KeyEvent.META_CTRL_ON)
+        field("Search commands").assertDoesNotExist()
+        field("Message").assertTextContains("Keep this text.", substring = true)
+        assertTrue(fake.outbox.isEmpty())
     }
 
     @Test fun newMessageShortcutsKeepPartialAddressesAndOnlyMoveFocusForHardwareChords() {

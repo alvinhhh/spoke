@@ -117,7 +117,8 @@ internal class HeldPlace(private val list: LazyListState) {
 /** Mail, drafts or the outbox, under the one heading that leads to all of them. [mail] and [held] keep its position while a thread is open, [boxes] while the editor is. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable internal fun ListPane(vm: Mailbox, mail: LazyListState, boxes: LazyListState, held: HeldPlace,
-                                  messages: SnackbarHostState, split: Boolean, modifier: Modifier, choose: (() -> Unit)?) {
+                                  messages: SnackbarHostState, split: Boolean, modifier: Modifier, choose: (() -> Unit)?,
+                                  commands: MailCommandMenu) {
     val clock = rememberClock()
     val selecting = vm.selected != null
     val starting = vm.searching && vm.terms.isEmpty()
@@ -131,6 +132,8 @@ internal class HeldPlace(private val list: LazyListState) {
     }
     val showCompose = !selecting && !vm.searching
     var choosingSender by remember(vm, showCompose, vm.place) { mutableStateOf(false) }
+    if (vm.place != Place.Mail && !choosingSender)
+        MailKeys(vm, messages, commands, chooseSender = { choosingSender = true }) { false }
     val floatingCompose = showCompose && !split
     val listPadding = PaddingValues(bottom = if (floatingCompose) ComposeSize + 32.dp else 0.dp)
     val listPane = if (split) modifier.semantics { paneTitle = "Message list" } else modifier
@@ -138,7 +141,7 @@ internal class HeldPlace(private val list: LazyListState) {
         Bar(list.canScrollBackward && !starting, 0.dp) {
             if (selecting) SelectionTitle(vm)
             else Column(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)).padding(top = 8.dp)) {
-                if (vm.searching) SearchField(vm, filters) else ListTitle(vm, choose) {
+                if (vm.searching) SearchField(vm, filters) else ListTitle(vm, choose, commands) {
                     if (split) ComposeButton(vm, choosingSender, floating = false) { choosingSender = it }
                 }
             }
@@ -151,7 +154,7 @@ internal class HeldPlace(private val list: LazyListState) {
         PullToRefreshBox(vm.sync.refreshing, vm::refresh,
             Modifier.padding(padding).consumeWindowInsets(padding).imePadding().fillMaxSize()) {
             if (starting) SearchStart(vm, filters)
-            else if (vm.place == Place.Mail) Rows(vm, list, held, clock, split, listPadding, messages, choosingSender) { choosingSender = true }
+            else if (vm.place == Place.Mail) Rows(vm, list, held, clock, split, listPadding, messages, commands, choosingSender) { choosingSender = true }
             else Column(Modifier.fillMaxSize()) {
                 // A failed refresh must stay reachable even hundreds of rows into a mailbox.
                 vm.boxProblem?.let { code ->
@@ -170,7 +173,8 @@ internal class HeldPlace(private val list: LazyListState) {
 }
 
 @Composable private fun Rows(vm: Mailbox, list: LazyListState, held: HeldPlace, clock: Clock, split: Boolean,
-                             listPadding: PaddingValues, messages: SnackbarHostState, choosingSender: Boolean, chooseSender: () -> Unit) {
+                             listPadding: PaddingValues, messages: SnackbarHostState, commands: MailCommandMenu,
+                             choosingSender: Boolean, chooseSender: () -> Unit) {
     val rows = vm.page?.rows.orEmpty()
     val now = vm.minute
     val sections = remember(rows, clock, now) { rows.groupBy { it.followUp?.section(now) ?: clock.place(it.at, now).first } }
@@ -195,7 +199,7 @@ internal class HeldPlace(private val list: LazyListState) {
             val key = item.key as? List<*> ?: return@mapNotNull null
             ThreadKey(key[0] as String, key[1] as String)
         }
-        MailKeys(vm, messages, chooseSender, current = { allowFirst ->
+        MailKeys(vm, messages, commands, chooseSender, current = { allowFirst ->
             val visible = visibleKeys()
             val key = cursor?.takeIf { it in visible } ?: if (allowFirst) visible.firstOrNull() else null
             vm.page?.rows?.find { it.key == key }
@@ -340,7 +344,7 @@ private fun LazyListScope.end(vm: Mailbox) {
     HStack(Modifier.fillMaxWidth().padding(horizontal = ListEdge).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
         .heightIn(min = 52.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically, content = content)
 
-@Composable private fun ListTitle(vm: Mailbox, choose: (() -> Unit)?, compose: @Composable () -> Unit) {
+@Composable private fun ListTitle(vm: Mailbox, choose: (() -> Unit)?, commands: MailCommandMenu, compose: @Composable () -> Unit) {
     val mail = vm.place == Place.Mail
     val colors = MaterialTheme.colorScheme
     val current = vm.accounts.singleOrNull()?.id ?: vm.filter
@@ -390,7 +394,8 @@ private fun LazyListScope.end(vm: Mailbox) {
         compose()
         Overflow(listOfNotNull(if (mail) Item("Select", action = vm::startSelecting) else null, Item("Refresh", action = vm::refresh),
             if (mail) Item("Message preview") { preview = true } else null,
-            if (mail) keyboardHelpItem() else null,
+            Item("Commands", action = commands),
+            keyboardHelpItem(),
             if (vm.recentOpens.enabled) Item("Recent opens") { opens = true } else null,
             Item("Settings") { vm.show(Place.Settings) }))
     }

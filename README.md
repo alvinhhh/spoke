@@ -82,11 +82,11 @@ Press <kbd>Enter</kbd> to open a conversation. Press it again to reply. In the e
 | Clear selection | Esc on Mac · Ctrl Shift A on Windows |
 | Done (archive) | E |
 | Open Done | G then E |
-| [Open Drafts](docs/gallery.md#saved-drafts) | G then D on Mac and Windows |
+| [Open Drafts](docs/gallery.md#saved-drafts) | G then D on Mac, Windows and Android |
 | Move or label | V or L |
 | Undo | Z |
 | [Search mail](docs/gallery.md#commands-and-search) | / |
-| [Command palette](docs/gallery.md#commands-and-search) | ⌘ K on Mac · Ctrl K on Windows |
+| [Command palette](docs/gallery.md#commands-and-search) | ⌘ K on Mac · Ctrl K on Windows and Android |
 | Send | ⌘ Return on Mac · Ctrl Enter on Windows |
 | Send & Done | ⌘ Shift Return on Mac · Ctrl Shift Enter on Windows |
 

@@ -95,7 +95,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
 /** One thread. [back] is null while the list stays visible beside it. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable internal fun Conversation(vm: Mailbox, key: ThreadKey, modifier: Modifier = Modifier,
-                                      messages: SnackbarHostState? = null, back: (() -> Unit)?) {
+                                      messages: SnackbarHostState? = null, back: (() -> Unit)?, commands: () -> Unit) {
     val clock = rememberClock()
     val target = Target.One(key)
     val account = vm.account(key.accountId) ?: return
@@ -177,6 +177,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                     if (account.usesGmailSenders && delivered?.hasAdditionalReplyRecipients(account) == true)
                         Item("${replyLabels.replyAll} from another address…") { vm.chooseAddress(account.id, Mode.replyAll) } else null,
                     if (account.usesGmailSenders) Item("${replyLabels.forward} from another address…", delivered != null) { vm.chooseAddress(account.id, Mode.forward) } else null,
+                    Item("Commands", action = commands),
                     Item(ORGANIZE) { vm.organize(account.id) },
                     row?.let { Item("Change group") { more.grouping = true } },
                     Item("Summarize", thread.isNotEmpty()) { if (account.id in vm.assisted) vm.summarize() else allow = true },

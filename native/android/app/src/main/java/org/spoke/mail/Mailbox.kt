@@ -726,7 +726,7 @@ internal class Mailbox(
     }
     fun rows(target: Target) = keys(target).toSet().let { keys -> page?.rows.orEmpty().filter { it.key in keys } }
 
-    private fun inInbox(key: ThreadKey): Boolean = page?.rows?.find { it.key == key }?.isInInbox
+    internal fun inInbox(key: ThreadKey): Boolean = page?.rows?.find { it.key == key }?.isInInbox
         ?: (opened == key && messages.any { it.folder == "inbox" })
 
     fun canDone(target: Target): Boolean {

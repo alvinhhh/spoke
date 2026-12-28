@@ -2,6 +2,8 @@
 
 Jetpack Compose client for Android 9 and later. Mail, search, sending and suggestions come from the shared Rust engine through [the binding contract](../../docs/bindings.md). Choose **Add email account** to connect an IMAP or POP3 mailbox. Builds with registered OAuth clients also offer Google and Microsoft sign-in.
 
+Tap **More → Commands** in a mailbox or conversation, or press **Ctrl K**. Use **Enter** to open a conversation and **Enter** again to reply. **E** marks it Done. **G** then **E** opens Done, **G** then **D** opens Drafts and **G** then **L** opens Outbox.
+
 On upgrade, Spoke ignores the former sample selection, cancels its periodic work and withdraws its alerts. It leaves the old store and keys untouched. Pending sample jobs exit without opening either store.
 
 ## Build

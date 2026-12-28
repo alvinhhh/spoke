@@ -2,6 +2,7 @@ package org.spoke.mail
 
 import android.content.Intent
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -25,6 +26,11 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
+    // The focused control gets first refusal. Compose only installs this handler while mail owns the window.
+    internal var mailKey: ((KeyEvent) -> Boolean)? = null
+    override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean =
+        mailKey?.invoke(event) == true || super.onKeyDown(keyCode, event)
+
     private var launchTap: ReminderTap? = null
     private var restoreUnavailable = false
     private val shell: Shell by viewModels { Shell.factory(launchTap, restoreUnavailable) }
@@ -94,7 +100,8 @@ class MainActivity : ComponentActivity() {
                 val split = layout.list != null
                 var choosingMailbox by rememberSaveable { mutableStateOf(false) }
                 val choose = { choosingMailbox = true }
-                if (!split && opened != null) ReaderShortcuts(vm, messages)
+                val commands = mailCommandMenu(vm, messages)
+                if (!split && opened != null) ReaderShortcuts(vm, messages, commands)
                 HStack(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.Center) {
                     if (layout.navigation != null) {
                         MailboxSidebar(vm, layout.navigation, choose)
@@ -102,7 +109,7 @@ class MainActivity : ComponentActivity() {
                     }
                     if (split || opened == null) {
                         ListPane(vm, mail, boxes, held, messages, split, layout.list?.let { Modifier.width(it) } ?: page,
-                            choose = if (layout.navigation == null) choose else null)
+                            choose = if (layout.navigation == null) choose else null, commands = commands)
                     }
                     if (split) VerticalDivider()
                     if (split || opened != null) {
@@ -113,7 +120,7 @@ class MainActivity : ComponentActivity() {
                             } else key(vm.visit) {
                                 CompositionLocalProvider(LocalContactPaneVisible provides (layout.contact != null)) {
                                     Conversation(vm, opened, page, messages = if (split) null else messages,
-                                        back = if (split) null else vm::closeThread)
+                                        back = if (split) null else vm::closeThread, commands = commands)
                                 }
                             }
                         }

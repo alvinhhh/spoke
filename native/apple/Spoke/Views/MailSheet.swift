@@ -161,11 +161,16 @@ struct MailSheet: View {
             let addresses = [item.recipientLine, item.senderLine].compactMap { $0 }
             return height + (item.state == "uncertain" ? 174 : 115) + CGFloat(addresses.count) * 23
         }
-        return min(height + (editingTime == nil ? 0 : 80), 535)
+        return min(height + (editingTime == nil ? 0 : 118), 535)
+    }
+
+    private var queueTitle: String {
+        if editingTime != nil && model.visibleOutbox.count == 1 { return "Change send time" }
+        return model.outboxThread == nil ? "Outbox" : "Outbox · This thread"
     }
 
     private var queue: some View {
-        SheetFrame(model.outboxThread == nil ? "Outbox" : "Outbox · This thread", idealHeight: outboxHeight, done: close) {
+        SheetFrame(queueTitle, idealHeight: outboxHeight, done: close) {
             if queueFailed {
                 ContentUnavailableView {
                     Label("Couldn’t load Outbox", systemImage: "tray.and.arrow.up")
@@ -295,20 +300,27 @@ struct MailSheet: View {
     }
 
     @ViewBuilder
-    private func sendTime(_ item: MailQueue) -> some View {
+    private func sendTime(_ item: MailQueue, proposed: Date? = nil) -> some View {
         if item.state != "failed" {
             TimelineView(.periodic(from: .now, by: 60)) { context in
                 let time = item.date.deliveryTime(relativeTo: context.date)
-                Label(item.date <= context.date ? "Waiting to send · \(time)" : "Scheduled · \(time)", systemImage: "clock")
-                    .font(.callout).foregroundStyle(MailColor.read)
+                if let proposed {
+                    let next = proposed.deliveryTime(relativeTo: context.date)
+                    Label("\(time) → \(next)", systemImage: "clock")
+                        .accessibilityLabel("Change send time from \(time) to \(next)")
+                        .font(.callout).foregroundStyle(MailColor.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Label(item.date <= context.date ? "Waiting to send · \(time)" : "Scheduled · \(time)", systemImage: "clock")
+                        .font(.callout).foregroundStyle(MailColor.read)
+                }
             }
         }
     }
 
     private func editTime(_ item: MailQueue) {
         timeProblem = nil
-        let now = Date.now
-        date = TimeSheet.minute(item.date > now.addingTimeInterval(60) ? item.date : now.addingTimeInterval(3600))
+        date = TimeSheet.minute(item.date)
         editingTime = item
     }
 
@@ -330,11 +342,54 @@ struct MailSheet: View {
         }
     }
 
+    private var sendDate: some View {
+        DatePicker("Send at", selection: $date, displayedComponents: [.date, .hourAndMinute])
+            .datePickerStyle(.compact)
+            .onChange(of: date) { timeProblem = nil }
+    }
+
+    private var laterButtons: some View {
+        HStack(spacing: 4) {
+            laterButton(.hour, label: "+1 hour", name: "One hour later")
+            laterButton(.day, label: "+1 day", name: "One day later")
+        }
+        .font(.callout.weight(.medium))
+        .buttonStyle(ComposerToolStyle())
+        .foregroundStyle(ComposerStyle.accent)
+    }
+
+    @ViewBuilder
+    private func laterButton(_ unit: Calendar.Component, label: String, name: String) -> some View {
+        if let next = Calendar.current.date(byAdding: unit, value: 1, to: date) {
+            Button { date = next } label: {
+                Text(verbatim: label)
+                    .padding(.horizontal, 8).padding(.vertical, 5)
+                    .contentShape(Rectangle()).touchTarget()
+            }
+            .accessibilityLabel(name)
+            .accessibilityValue(next.composerText)
+            .help(Text(verbatim: next.composerText))
+        }
+    }
+
     private func timeEditor(_ item: MailQueue) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            DatePicker("Send at", selection: $date, displayedComponents: [.date, .hourAndMinute])
-                .datePickerStyle(.compact)
-                .onChange(of: date) { timeProblem = nil }
+            sendTime(item, proposed: TimeSheet.replacement(for: item.date, selection: date))
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) {
+                    sendDate.fixedSize()
+                    Spacer(minLength: 0)
+                    laterButtons.fixedSize()
+                }
+                VStack(alignment: .leading, spacing: 4) {
+                    sendDate
+                    laterButtons
+                }
+            }
+            if Calendar.current.timeZone.secondsFromGMT(for: date) != Calendar.current.timeZone.secondsFromGMT(for: item.date) {
+                Text(date, format: .dateTime.month(.abbreviated).day().hour().minute().timeZone())
+                    .font(.callout).foregroundStyle(MailColor.secondary)
+            }
             if let timeProblem {
                 Text(timeProblem).font(.callout).foregroundStyle(MailColor.ink)
                     .fixedSize(horizontal: false, vertical: true)
@@ -344,10 +399,10 @@ struct MailSheet: View {
                 Button("Keep current time") { editingTime = nil }
                     .buttonStyle(ComposerToolStyle()).foregroundStyle(MailColor.read).touchTarget()
                 Button("Save") {
-                    guard busyTicket == nil, editingTime == item,
+                    guard busyTicket == nil, editingTime == item, model.visibleOutbox.contains(item),
                           let chosen = TimeSheet.replacement(for: item.date, selection: date) else { return }
                     guard chosen.unixSeconds >= Date.now.unixSeconds + 10 else {
-                        timeProblem = "Choose a later time."
+                        timeProblem = "Choose a time at least 10 seconds from now."
                         return
                     }
                     busyTicket = item.ticket
@@ -387,7 +442,7 @@ struct MailSheet: View {
                 catch { model.show(error) }
             }
         } label: {
-            Text(item.state == "failed" ? "Edit draft" : "Cancel & edit")
+            Text(item.state == "failed" ? "Edit draft" : "Cancel and edit")
                 .fontWeight(.medium).padding(.horizontal, 7).padding(.vertical, 5)
                 .foregroundStyle(MailColor.read).contentShape(Rectangle()).touchTarget()
         }

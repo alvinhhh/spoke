@@ -2929,6 +2929,53 @@ final class InboxWindowTests: XCTestCase {
 
     /// The same scroll view must stay mounted for Back. Hiding its host removes
     /// both the mouse targets and the focus chain while the reader is open.
+    func testReaderReturnsToTheCorrectAccountAfterRepeatedOpens() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let suite = "reader-test-" + UUID().uuidString
+        let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { settings.removePersistentDomain(forName: suite) }
+        settings.set(false, forKey: "readerBesideList")
+        let root = NSHostingView(rootView: DesktopMail().environment(mail).defaultAppStorage(settings))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1024, height: 674),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        window.contentView = root
+        window.orderForLayout()
+        defer { window.close() }
+
+        func visibleBody(in view: NSView) -> String? {
+            if view.isHidden { return nil }
+            if let text = view as? LinkedTextView, !text.visibleRect.isEmpty { return text.string }
+            for child in view.subviews {
+                if let body = visibleBody(in: child) { return body }
+            }
+            return nil
+        }
+
+        let work = MailKey(accountId: "work", threadId: "quote")
+        let home = MailKey(accountId: "personal", threadId: "weekend")
+        try await ready { self.line(for: work, in: root) != nil }
+        for key in [work, home, work, home] {
+            mail.open(key)
+            mail.readSelection()
+            try await ready {
+                root.layoutSubtreeIfNeeded()
+                guard let message = mail.messages.last, message.threadId == key.threadId,
+                      message.accountId == key.accountId else { return false }
+                return visibleBody(in: root) == message.body
+            }
+            XCTAssertTrue(mail.escapeInbox())
+            try await ready {
+                root.layoutSubtreeIfNeeded()
+                return visibleBody(in: root) == nil
+            }
+        }
+        await mail.engine?.shutdown()
+    }
+
     func testFullWidthReaderHidesInboxAndKeepsScrollPosition() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -3179,8 +3226,8 @@ final class InboxWindowTests: XCTestCase {
             let pane = try XCTUnwrap(reader(in: root))
             let bounds = pane.convert(pane.bounds, to: root)
             if path == .inlineCancel {
-                try window.clickContent(bounds.maxX - 72, 166) // Cancel send
-                try await ready(waitingFor: "Cancel send in the conversation") { mail.editor != nil || mail.sheet != nil }
+                try window.clickContent(bounds.maxX - 72, 166) // Cancel and edit
+                try await ready(waitingFor: "Cancel and edit in the conversation") { mail.editor != nil || mail.sheet != nil }
                 XCTAssertNil(mail.sheet)
                 XCTAssertTrue(window.sheets.isEmpty)
             } else if path == .notice {
@@ -3201,26 +3248,66 @@ final class InboxWindowTests: XCTestCase {
             let content = try XCTUnwrap(sheet.contentView)
             XCTAssertLessThan(content.bounds.height, 320)
             if path == .reader {
-                func hasDatePicker(_ view: NSView) -> Bool {
-                    if view is NSDatePicker { return !view.visibleRect.isEmpty }
-                    return view.subviews.contains { hasDatePicker($0) }
+                func visiblePicker(_ view: NSView) -> NSDatePicker? {
+                    if let picker = view as? NSDatePicker, !picker.visibleRect.isEmpty { return picker }
+                    for child in view.subviews {
+                        if let picker = visiblePicker(child) { return picker }
+                    }
+                    return nil
                 }
-                try await ready(waitingFor: "Change time opens the picker in one click") { hasDatePicker(content) }
+                func advance(by component: Calendar.Component) async throws -> Date {
+                    try await ready(waitingFor: "The selected time in Outbox") {
+                        content.layoutSubtreeIfNeeded()
+                        return visiblePicker(content) != nil
+                    }
+                    let picker = try XCTUnwrap(visiblePicker(content))
+                    let value = TimeSheet.minute(try XCTUnwrap(mail.outbox.first).date)
+                    XCTAssertEqual(TimeSheet.minute(picker.dateValue), value)
+                    let chosen = try XCTUnwrap(Calendar.current.date(byAdding: component, value: 1, to: value))
+                    let row = picker.convert(picker.bounds, to: content)
+                    let y = content.isFlipped ? row.midY : content.bounds.height - row.midY
+                    try sheet.clickContent(content.bounds.width - (component == .day ? 45 : 108), y)
+                    try await ready(waitingFor: "An adjustment changes only the time picker") {
+                        visiblePicker(content)?.dateValue == chosen
+                    }
+                    let beforeSave: [MailQueue] = try await engine.call(.init(op: "outbox"))
+                    XCTAssertEqual(beforeSave, mail.outbox)
+                    XCTAssertEqual(beforeSave.map(\.due), [try XCTUnwrap(snapshot.sendAt)])
+                    return chosen
+                }
+                try await ready(waitingFor: "Change time opens the picker in one click") { visiblePicker(content) != nil }
                 if !andDone { try await record(sheet, "change-time") }
+                _ = try await advance(by: .day)
                 try sheet.clickContent(content.bounds.width - 144, content.bounds.height - 70) // Keep current time
-                try await ready(waitingFor: "Outbox without editing") { !hasDatePicker(content) }
+                try await ready(waitingFor: "Outbox without editing") { visiblePicker(content) == nil }
                 if !andDone { try await record(sheet, "reply-outbox") }
                 try sheet.clickContent(content.bounds.width - 158, content.bounds.height - 68) // Change time
-                try await ready(waitingFor: "Time picker from Outbox") { hasDatePicker(content) }
+                let original = try XCTUnwrap(mail.outbox.first)
+                let chosen = try await advance(by: .hour)
+                if !andDone { try await record(sheet, "adjust-send-time") }
+                try sheet.clickContent(content.bounds.width - 45, content.bounds.height - 70) // Save
+                try await ready(waitingFor: "Save replaces the queued time without opening another editor") {
+                    visiblePicker(content) == nil && mail.outbox.first?.due == chosen.unixSeconds
+                }
+                let afterSave: [MailQueue] = try await engine.call(.init(op: "outbox"))
+                XCTAssertEqual(afterSave.count, 1)
+                let moved = try XCTUnwrap(afterSave.first)
+                XCTAssertNotEqual(moved.ticket, original.ticket)
+                XCTAssertEqual(moved.due, chosen.unixSeconds)
+                XCTAssertEqual(moved.senderLine, original.senderLine)
+                XCTAssertEqual(moved.recipientLine, original.recipientLine)
+                XCTAssertEqual(moved.accountId, origin.accountId)
+                XCTAssertEqual(moved.draftId, original.draftId)
+                XCTAssertEqual(moved.doneAfterSend, original.doneAfterSend)
+                XCTAssertEqual(mail.pendingReplies(to: origin), [moved])
                 mail.sheet = nil
                 try await ready { window.sheets.isEmpty }
-                let unchanged: [MailQueue] = try await engine.call(.init(op: "outbox"))
-                XCTAssertEqual(unchanged.map(\.due), [try XCTUnwrap(snapshot.sendAt)])
+                XCTAssertEqual(mail.selection, origin)
                 XCTAssertNil(mail.editor)
                 await engine.shutdown()
                 return
             }
-            try sheet.clickContent(content.bounds.width - 62, content.bounds.height - 68) // Cancel & edit
+            try sheet.clickContent(content.bounds.width - 62, content.bounds.height - 68) // Cancel and edit
         } else if path == .buttons {
             try await click("send.undo")
         } else if path == .undo {
@@ -3737,10 +3824,13 @@ final class InboxWindowTests: XCTestCase {
             })
         func click(_ id: String) async throws {
             let content = try XCTUnwrap(window.contentView)
+            var previous: CGRect?
             try await ready(waitingFor: id) {
                 content.layoutSubtreeIfNeeded()
-                guard let rect = controls[id] else { return false }
-                return !rect.isEmpty && content.bounds.contains(rect)
+                guard let rect = controls[id], !rect.isEmpty, content.bounds.contains(rect) else { return false }
+                // A resize or disclosure can leave the old hit area inside the new window.
+                defer { previous = rect }
+                return previous == rect
             }
             let rect = try XCTUnwrap(controls[id])
             try window.clickContent(rect.midX, rect.midY)
@@ -3821,8 +3911,11 @@ final class InboxWindowTests: XCTestCase {
         password.insertText("only-for-the-offscreen-test", replacementRange: NSRange(location: 0, length: 0))
         try await ready(waitingFor: "synthetic password entry") { !password.string.isEmpty }
         try await click("server-edit-smtp")
+        try await ready(waitingFor: "Edit outgoing leaves the password screen after resizing") {
+            !hasPasswordField(content) && controls["server-advanced"] != nil
+        }
         try await ready(waitingFor: "Edit outgoing server focuses its hostname") {
-            !hasPasswordField(content) && (window.firstResponder as? NSTextView)?.string == "smtp.northwind.example"
+            (window.firstResponder as? NSTextView)?.string == "smtp.northwind.example"
         }
         try await click("server-advanced")
         try await click("server-port-smtp")
@@ -4097,6 +4190,42 @@ final class InboxWindowTests: XCTestCase {
                     (window.firstResponder as? NSTextView)?.string == mail.query
             }
             XCTAssertEqual(mail.query, #"from:"Maya Patel" has:attachment "#)
+        }
+        try await editSender("Provisional")
+        let marked = try XCTUnwrap(window.firstResponder as? NSTextView)
+        let input = try XCTUnwrap(marked.delegate as? NSTextField)
+        let coordinator = try XCTUnwrap(input.delegate as? DesktopSearchInput.Coordinator)
+        marked.setMarkedText("まや", selectedRange: NSRange(location: 2, length: 0),
+                             replacementRange: NSRange(location: 0, length: marked.string.utf16.count))
+        XCTAssertTrue(marked.hasMarkedText())
+        for command in [#selector(NSResponder.insertNewline(_:)), #selector(NSResponder.cancelOperation(_:)),
+                        #selector(NSResponder.insertTab(_:)), #selector(NSResponder.insertBacktab(_:))] {
+            XCTAssertFalse(coordinator.control(input, textView: marked, doCommandBy: command))
+        }
+        XCTAssertTrue(marked.hasMarkedText())
+        XCTAssertEqual(mail.query, #"from:"Maya Patel" has:attachment "#)
+        marked.insertText("真矢", replacementRange: marked.markedRange())
+        try await ready { !marked.hasMarkedText() && marked.string == "真矢" }
+        marked.doCommand(by: #selector(NSResponder.insertTab(_:)))
+        try await ready(waitingFor: "Tab dismisses the sender editor") {
+            controls["mail.search.from"]?.isEmpty == false && !mail.fetching
+        }
+        XCTAssertEqual(mail.query, "from:真矢 has:attachment ")
+        try await ready(waitingFor: "Tab returns to Search with the committed name") {
+            (window.firstResponder as? NSTextView)?.string == mail.query
+        }
+        try await editSender("Change my mind")
+        let cancelling = try XCTUnwrap(window.firstResponder as? NSTextView)
+        cancelling.doCommand(by: #selector(NSResponder.insertBacktab(_:)))
+        try await ready(waitingFor: "Shift-Tab keeps the previous sender") {
+            mail.editingSearch && (window.firstResponder as? NSTextView)?.string == "from:真矢 has:attachment "
+        }
+        try await editSender("Maya Patel")
+        let tab = try XCTUnwrap(window.firstResponder as? NSTextView)
+        tab.doCommand(by: #selector(NSResponder.insertTab(_:)))
+        try await ready(waitingFor: "Tab preserves quoted names and other filters") {
+            !mail.fetching && mail.query == #"from:"Maya Patel" has:attachment "# &&
+                (window.firstResponder as? NSTextView)?.string == mail.query
         }
         try await editSender("discarded")
         try await clickFilter("query")

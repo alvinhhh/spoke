@@ -468,6 +468,11 @@ private struct PendingReply: View {
     @State private var cancelling = false
     #if os(iOS)
     @Environment(\.dynamicTypeSize) private var typeSize
+    @AppStorage("compactList") private var hidePreviews = false
+    @AppStorage("previewLines") private var previewLines = 1
+    private var showsAddresses: Bool { !hidePreviews && previewLines > 0 }
+    #else
+    private let showsAddresses = true
     #endif
     let key: MailKey
 
@@ -492,10 +497,18 @@ private struct PendingReply: View {
                                 let time = first.date.deliveryTime(relativeTo: context.date)
                                 Text(first.date <= context.date ? "Waiting to send · \(time)" : "Reply scheduled · \(time)")
                             }
-                            if let recipient = first.recipientLine {
-                                Text(verbatim: recipient).mailAddressLayout()
-                                    .lineLimit(1).truncationMode(.middle)
-                                    .help(Text(verbatim: recipient))
+                            if showsAddresses {
+                                if let recipient = first.recipientLine {
+                                    Text(verbatim: recipient).mailAddressLayout()
+                                        .lineLimit(1).truncationMode(.middle)
+                                        .help(Text(verbatim: recipient))
+                                }
+                                if let sender = first.senderLine {
+                                    Text(verbatim: sender).mailAddressLayout()
+                                        .foregroundStyle(MailColor.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                        .accessibilityIdentifier("reader.queuedSender")
+                                }
                             }
                             if first.doneAfterSend == true {
                                 Text("Moves to Done after sending").foregroundStyle(MailColor.secondary)
@@ -536,7 +549,7 @@ private struct PendingReply: View {
                                 catch { model.show(error) }
                             }
                         } label: {
-                            Text("Cancel & edit").padding(.horizontal, 6).frame(minHeight: 26)
+                            Text("Cancel and edit").padding(.horizontal, 6).frame(minHeight: 26)
                                 .contentShape(Rectangle()).touchTarget()
                         }
                         .disabled(model.selecting || model.working)

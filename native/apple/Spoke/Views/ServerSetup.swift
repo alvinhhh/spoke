@@ -26,6 +26,7 @@ struct ServerSetup: View {
     @State private var operationID = UUID()
     @State private var connectionInProgress = false
     @FocusState private var focus: ServerEntryField?
+    @State private var pendingField: ServerEntryField?
 
     private var busy: Bool { loading || model.working }
     private var retrying: Bool { connected != nil || (existing != nil && settings == nil) }
@@ -56,8 +57,18 @@ struct ServerSetup: View {
                                 confirmation(bound.wrappedValue)
                             } else {
                                 accountTitle("Mail servers", bound.wrappedValue.email)
-                                ServerFields(server: bound, otherIncoming: $otherIncoming, advanced: $advanced, focus: $focus, advance: submitHost)
+                                ServerFields(server: bound, otherIncoming: $otherIncoming, advanced: $advanced,
+                                             focus: $focus, pendingField: $pendingField, advance: submitHost)
                                     .onChange(of: settings) { issue = nil }
+                                    .task(id: busy ? nil : pendingField) {
+                                        guard let field = pendingField else { return }
+                                        // The password editor resigns as the host and port fields appear.
+                                        await Task.yield()
+                                        guard !Task.isCancelled, pendingField == field, !busy,
+                                              !reviewing, !addressStep, connected == nil else { return }
+                                        pendingField = nil
+                                        focus = field
+                                    }
                             }
                         } else if let existing {
                             accountTitle("Sign in again", existing.email)
@@ -100,6 +111,7 @@ struct ServerSetup: View {
             otherIncoming = nil
             connected = nil
             reviewing = false
+            pendingField = nil
             editingAddress = false
             issue = nil
             if let existing { loadSettings(existing) }
@@ -330,6 +342,7 @@ struct ServerSetup: View {
             } else if settings == nil {
                 lookup()
             } else {
+                pendingField = .host(incoming: true)
                 editingAddress = false
             }
         } else if let settings {
@@ -353,7 +366,7 @@ struct ServerSetup: View {
                 issue = host.isEmpty ? nil : problem.message
             default: issue = problem.message
             }
-            focus = problem.field
+            pendingField = problem.field
             return
         }
         issue = nil
@@ -438,14 +451,16 @@ struct ServerSetup: View {
         guard existing == nil, reviewing, !busy else { return }
         issue = nil
         credentials.clear()
+        focus = nil
         advanced = true
-        focus = .host(incoming: incoming)
+        pendingField = .host(incoming: incoming)
         reviewing = false
     }
 
     private func backToAddress() {
         issue = nil
         credentials.clear()
+        pendingField = nil
         editingAddress = true
         focus = .email
     }
@@ -482,7 +497,7 @@ struct ServerSetup: View {
                     settings = value
                     otherIncoming = value.pop3Draft(route.pop3Settings)
                     reviewing = route.provider != nil && value.setupIssue == nil
-                    focus = reviewing ? nil : .host(incoming: true)
+                    pendingField = reviewing ? nil : .host(incoming: true)
                 } else if route.restriction == "bridge" {
                     addressRejected = true
                     issue = "Spoke doesn’t support Proton Mail Bridge yet."
@@ -816,6 +831,7 @@ private struct ServerFields: View {
     @Binding var otherIncoming: MailServerSettings.IncomingDraft?
     @Binding var advanced: Bool
     @FocusState.Binding var focus: ServerEntryField?
+    @Binding var pendingField: ServerEntryField?
     let advance: () -> Void
 
     private var stackFields: Bool { typeSize >= .xxLarge }
@@ -840,6 +856,7 @@ private struct ServerFields: View {
                 if [465, 587].contains(server.smtpPort) { server.smtpPort = start ? 587 : 465 }
             }
         Button {
+            pendingField = nil
             if advanced { focus = nil }
             advanced.toggle()
         } label: {
@@ -909,7 +926,7 @@ private struct ServerFields: View {
                     let security = startTls.wrappedValue ? upgrade : "TLS"
                     Button {
                         advanced = true
-                        focus = .port(incoming: incoming)
+                        pendingField = .port(incoming: incoming)
                     } label: {
                         HStack(spacing: 5) {
                             Text(verbatim: "\(security) · \(portText.wrappedValue)").monospacedDigit()

@@ -15,7 +15,6 @@ struct DesktopSearchInput: NSViewRepresentable {
     final class Field: NSTextField {
         var isQuery = false
 
-
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             guard let window else { return }
@@ -53,7 +52,13 @@ struct DesktopSearchInput: NSViewRepresentable {
             case #selector(NSResponder.moveDown(_:)), #selector(NSResponder.moveUp(_:)):
                 guard let advance = input.advance else { return false }
                 advance(selector == #selector(NSResponder.moveDown(_:)) ? 1 : -1)
-            case #selector(NSResponder.insertNewline(_:)): input.submit()
+            case #selector(NSResponder.insertNewline(_:)),
+                 #selector(NSResponder.insertTab(_:)) where input.purpose == .sender:
+                // An input method may have committed the last word in this event.
+                if input.purpose == .sender, input.search != textView.string { input.search = textView.string }
+                input.submit()
+            case #selector(NSResponder.insertBacktab(_:)) where input.purpose == .sender:
+                input.close()
             case #selector(NSResponder.cancelOperation(_:)): input.close()
             default: return false
             }
@@ -85,6 +90,7 @@ struct DesktopSearchInput: NSViewRepresentable {
         case .sender:
             field.placeholderString = "Name or email"
             field.setAccessibilityLabel("From")
+            field.setAccessibilityHelp("Tab applies the sender and returns to Search. Shift-Tab cancels.")
             field.setAccessibilityIdentifier("mail.search.sender")
         }
         field.delegate = context.coordinator

@@ -1383,11 +1383,12 @@ private struct ComposerContent: View {
                 .accessibilityHint("Opens the time picker. Choose Schedule to confirm.")
             }
             iconButton("Remove send time", "xmark") { edit { $0.sendAt = nil } }
-            #if os(macOS)
-            Text("Keep Spoke open and online.")
-                .font(ComposerStyle.detail).foregroundStyle(MailColor.secondary)
-                .padding(.leading, 6).fixedSize(horizontal: false, vertical: true)
-            #endif
+            if canEdit {
+                Text("Not scheduled")
+                    .font(ComposerStyle.detail).foregroundStyle(MailColor.secondary)
+                    .padding(.leading, 6).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityHint("Choose Schedule to confirm this time.")
+            }
         }
         .font(.callout)
     }
@@ -1398,8 +1399,6 @@ private struct ComposerContent: View {
                 #if os(iOS)
                 if let sendAt = draft.sendAt {
                     plannedSendTime(sendAt)
-                    Text("Background delivery may be delayed.")
-                        .font(ComposerStyle.detail).foregroundStyle(MailColor.secondary)
                 }
                 #endif
                 if let remindAt = draft.remindAt {

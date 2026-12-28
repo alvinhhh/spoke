@@ -96,7 +96,7 @@ struct MailNotice: View {
             .help("View scheduled mail")
         }
         if let receipt = notice.receipt {
-            let action = notice.scheduled ? "Cancel send" : (notice.sendDeadline == nil ? "Undo" : "Undo send")
+            let action = notice.scheduled ? "Cancel and edit" : (notice.sendDeadline == nil ? "Undo" : "Undo send")
             Button {
                 guard model.notice?.id == notice.id else { return }
                 model.undoLast(receipt)

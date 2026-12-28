@@ -93,6 +93,9 @@ targets:
         CONFIGURATION_BUILD_DIR: "$(BUILD_DIR)/$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)/TestHost"
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: MacTestHost.plist
+        # The ad hoc test host needs to load XCTest without a signing team.
+        ENABLE_TESTABILITY: YES
+        ENABLE_HARDENED_RUNTIME: NO
         CODE_SIGN_IDENTITY: "-"
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) SPOKE_TEST_HOST"
   SpokeTests:

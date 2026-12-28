@@ -250,8 +250,9 @@ private struct SenderField: View {
     }
 
     private func submit() {
-        if value == query.sender { finish(nil) }
-        else if let updated = query.withSender(value.trimmingCharacters(in: .whitespacesAndNewlines)) {
+        let name = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value == query.sender || (name.isEmpty && query.sender == nil) { finish(nil) }
+        else if let updated = query.withSender(name) {
             finish(updated)
         }
     }

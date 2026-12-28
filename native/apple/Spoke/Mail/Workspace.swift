@@ -411,7 +411,11 @@ final class Workspace {
         #endif
         return sheet
     }
-    var afterSheet: MailCommand?
+    private var deferredCommand: PaletteEntry?
+    var afterSheet: MailCommand? {
+        get { deferredCommand?.command }
+        set { deferredCommand = newValue.map { PaletteEntry($0, in: self) } }
+    }
     @ObservationIgnored private(set) var readerRequest: UInt64 = 0 {
         didSet { invalidateDraftVisit() }
     }
@@ -2149,6 +2153,19 @@ final class Workspace {
             } catch {
                 if engine === self.engine, undoEntries.contains(where: { $0.token == token }) {
                     editFailures &+= 1
+                    // An unavailable receipt is spent. A conflict can clear
+                    // when a later edit to the same thread is undone.
+                    if entry.archive != nil, (error as? MailFailure)?.code == "unavailable" {
+                        undoEntries.removeAll { $0.token == token }
+                        if notice?.receipt == receipt { notice = nil }
+                        if scope == scopeGeneration {
+                            if let anchor = entry.anchor { departing.remove(anchor) }
+                            failure = "This move to Done can no longer be undone."
+                        }
+                        refreshCountsAfterEdit()
+                        if entry.applies(to: accountId) { refreshVisiblePage() }
+                        return
+                    }
                     if let edit = entry.followUp, let deadline = edit.deadline {
                         let refused = (error as? MailFailure)?.code == "conflict"
                         if refused || deadline <= .now {
@@ -3223,9 +3240,9 @@ extension Workspace {
     func sheetDismissed() {
         defer { offerSendNotice() }
         labelContext = nil
-        if let action = afterSheet {
+        if let deferredCommand {
             afterSheet = nil
-            action.run(in: self)
+            deferredCommand.resolve(in: self)?.run(in: self)
         }
         guard let pending = pendingEditor else { return }
         pendingEditor = nil

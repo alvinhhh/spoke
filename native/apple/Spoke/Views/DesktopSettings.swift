@@ -52,6 +52,51 @@ enum SettingsPage: String, CaseIterable, Identifiable {
     }
 }
 
+/// Match the delay control, settings pages and shortcut bindings independently.
+struct SettingsSearch {
+    let undoSend: Bool
+    let pages: [SettingsPage]
+    let shortcuts: [ShortcutGuide.Section]
+
+    var isEmpty: Bool { !undoSend && pages.isEmpty && shortcuts.isEmpty }
+
+    init(_ query: String, hasAccount: Bool) {
+        let filler: Set<Substring> = ["how", "do", "can", "i", "my", "the", "to", "change", "set"]
+        let terms = query.lowercased().split { !$0.isLetter && !$0.isNumber }.filter { !filler.contains($0) }
+        func matches(_ keywords: String) -> Bool {
+            let words = keywords.split(separator: " ")
+            return !terms.isEmpty && terms.allSatisfy { term in
+                words.contains { $0 == term || (term.count > 1 && $0.hasPrefix(term)) }
+            }
+        }
+
+        let seconds = UndoSendDelay.allCases.map { "\($0.rawValue)s" }.joined(separator: " ")
+        undoSend = matches("undo send time sending unsend cancel recall delay timer seconds duration window grace period \(seconds)")
+        pages = SettingsPage.allCases.filter { page in
+            guard hasAccount || !page.needsAccount else { return false }
+            switch page {
+            case .general:
+                return matches("general inbox layout list reading pane split view preview compact rows density")
+                    || matches("show hide mailbox contact sidebar folders people shortcuts below mail")
+                    || matches("mark as read when opened automatically")
+                    || matches("devices pairing privacy support help notices licenses")
+            case .mail:
+                return matches("mail writing signature snippets auto labels rules achievements notifications reminders alerts")
+            case .ai:
+                return matches("ai apple intelligence local templates writing style prepared replies")
+            case .delivery:
+                return matches("tracking delivery options read receipts open activity recent opens image service history")
+            case .accounts:
+                return matches("accounts mailboxes add manage remove delete connect reconnect email address access")
+                    || matches("accounts sign in signin again log login reconnect password app authenticate reauthenticate access")
+            case .shortcuts:
+                return matches("keyboard shortcuts keys hotkeys keybindings bindings cheat sheet")
+            }
+        }
+        shortcuts = ShortcutGuide.results(for: query)
+    }
+}
+
 struct DesktopSettings: View {
     @Environment(Workspace.self) private var model
     let activity: OpenActivitySession
@@ -62,6 +107,19 @@ struct DesktopSettings: View {
     @State private var page = SettingsPage.general
     @State private var accountId: String?
     @State private var editingDelivery = false
+    @State private var query = ""
+    @FocusState private var searching: Bool
+
+    private var results: SettingsSearch? {
+        guard !editingDelivery, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return SettingsSearch(query, hasAccount: account != nil)
+    }
+
+    private func open(_ destination: SettingsPage) {
+        query = ""
+        page = destination
+        searching = destination == .shortcuts
+    }
 
     private var account: MailAccount? { SettingsPage.account(accountId, in: model.accounts) }
     private var busy: Bool { progress != nil || model.working }
@@ -74,28 +132,35 @@ struct DesktopSettings: View {
     }
 
     var body: some View {
+        let matches = results
         HStack(spacing: 0) {
-            SettingsColumn(page: $page, needsAttention: needsAttention)
+            SettingsColumn(page: Binding(get: { page }, set: open), filtering: matches != nil,
+                           needsAttention: needsAttention)
                 .disabled(editingDelivery)
             ComposerRule(axis: .vertical)
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
-                    Text(page.title).font(.title3.bold()).accessibilityAddTraits(.isHeader)
+                    Text(matches == nil ? page.title : "Results").font(.title3.bold()).accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 8)
                     if !editingDelivery {
+                        searchField
                         Button("Close") { model.sheet = nil }
                             .buttonStyle(ComposerToolStyle()).fontWeight(.medium)
-                            .foregroundStyle(MailColor.ink).keyboardShortcut(escape).touchTarget()
+                            .foregroundStyle(MailColor.ink).keyboardShortcut(query.isEmpty ? escape : nil).touchTarget()
                     }
                 }.padding(.horizontal, 24).frame(height: 54)
                 ComposerRule()
-                if page.needsAccount, let account {
+                if matches == nil, page.needsAccount, let account {
                     AccountScope(accounts: model.accounts, account: account) { accountId = $0 }
                         .disabled(busy || editingDelivery)
                     ComposerRule()
                 }
-                if page == .shortcuts {
-                    ShortcutSettings()
+                if let matches {
+                    ScrollView {
+                        searchResults(matches)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 24).padding(.vertical, 20)
+                    }.id(query)
                 } else if page == .delivery, let account, let engine = model.engine {
                     DeliveryOptionsSheet(engine: engine, account: account, navigationLocked: $editingDelivery)
                         .id(account.id).disabled(busy)
@@ -117,7 +182,69 @@ struct DesktopSettings: View {
             guard accountId == nil else { return }
             (page, accountId) = SettingsPage.opening(model.accounts, offers: model.addressChanges,
                                                      preferred: model.currentAccount?.id, showAccounts: model.sheet == .accounts)
-            if model.sheet == .shortcuts && page == .general { page = .shortcuts }
+            if model.sheet == .shortcuts && page == .general { open(.shortcuts) }
+        }
+    }
+
+    private var searchField: some View {
+        HStack(spacing: 6) {
+            Button { searching = true } label: {
+                Image(systemName: "magnifyingglass").foregroundStyle(MailColor.muted)
+            }
+            .buttonStyle(QuietButton()).keyboardShortcut("f")
+            .accessibilityLabel("Search settings")
+            TextField("Search settings", text: $query)
+                .textFieldStyle(.plain)
+                .focused($searching)
+                .accessibilityIdentifier(page == .shortcuts ? "settings.shortcutFilter" : "settings.search")
+                .onSubmit {
+                    if let results, !results.undoSend, results.pages.count == 1 {
+                        open(results.pages[0])
+                    }
+                }
+            if !query.isEmpty {
+                Button {
+                    query = ""
+                    searching = true
+                } label: {
+                    Image(systemName: "xmark.circle.fill").frame(width: 22, height: 22)
+                }
+                .buttonStyle(QuietButton()).foregroundStyle(MailColor.secondary)
+                .accessibilityLabel("Clear search").keyboardShortcut(escape)
+            }
+        }
+        .padding(.horizontal, 9).frame(maxWidth: 210).frame(height: 30)
+        .background(MailColor.field, in: RoundedRectangle(cornerRadius: 8))
+        .overlay {
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(searching ? MailColor.accent : MailColor.line)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private func searchResults(_ matches: SettingsSearch) -> some View {
+        VStack(alignment: .leading, spacing: 20) {
+            if matches.isEmpty {
+                Text("No matching settings or shortcuts").foregroundStyle(MailColor.secondary)
+            }
+            if matches.undoSend {
+                UndoSendPicker().disabled(busy)
+            }
+            if !matches.pages.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(matches.pages) { destination in
+                        Button { open(destination) } label: {
+                            HStack {
+                                Label(destination.title, systemImage: destination.symbol)
+                                Spacer()
+                                Image(systemName: "chevron.right").imageScale(.small)
+                                    .foregroundStyle(MailColor.secondary).accessibilityHidden(true)
+                            }
+                        }.buttonStyle(SettingsRowStyle())
+                    }
+                }
+            }
+            if !matches.shortcuts.isEmpty { ShortcutSettings(sections: matches.shortcuts) }
         }
     }
 
@@ -127,7 +254,7 @@ struct DesktopSettings: View {
         case .mail: if let account { MailSettings(account: account, busy: busy).id(account.id) }
         case .ai: if let account { AssistantPage(account: account, busy: busy).id(account.id) }
         case .delivery: Text("Choose an account to edit tracking.").foregroundStyle(MailColor.secondary)
-        case .shortcuts: EmptyView()
+        case .shortcuts: ShortcutSettings(sections: ShortcutGuide.sections)
         case .accounts: accounts
         }
     }
@@ -165,6 +292,7 @@ struct DesktopSettings: View {
 
 private struct SettingsColumn: View {
     @Binding var page: SettingsPage
+    let filtering: Bool
     let needsAttention: Bool
     @FocusState private var focused: Bool
 
@@ -195,11 +323,11 @@ private struct SettingsColumn: View {
     }
 
     private func row(_ item: SettingsPage) -> some View {
-        let selected = item == page
+        let selected = !filtering && item == page
         let flagged = item == .accounts && needsAttention
         return Button {
+            focused = item != .shortcuts
             page = item
-            focused = true
         } label: {
             HStack(spacing: 9) {
                 Image(systemName: item.symbol).font(.system(size: 13))

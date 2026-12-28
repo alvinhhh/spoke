@@ -398,7 +398,7 @@ final class DiscardUndoTests: XCTestCase {
         var changed = editor.draft
         changed.revision += 1
         changed.body = "A later change"
-        try await engine.perform(.init(op: "save", draft: changed))
+        try await engine.perform(.init(op: "save", draft: changed, expectedRevision: row.revision))
         do {
             try await mail.discardListedDraft(row)
             XCTFail("A newer revision must survive")

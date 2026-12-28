@@ -26,7 +26,20 @@ struct ShortcutGuide {
             case .undo: extra = ["⌘Z"]
             default: extra = []
             }
-            self.init(command.spec.0, base + extra, aliases: command == .archive ? "archive" : "")
+            let aliases: String
+            switch command {
+            case .archive: aliases = "archive mark as done finish file"
+            case .snooze: aliases = "postpone defer hide until later remind me"
+            case .reply, .replyAll: aliases = "respond answer"
+            case .compose: aliases = "new message write email"
+            case .trash: aliases = "delete bin"
+            case .settings: aliases = "preferences"
+            case .readingPane: aliases = "split view preview layout"
+            case .reminders: aliases = "reminders follow ups"
+            case .clearSelection: aliases = "deselect all"
+            default: aliases = ""
+            }
+            self.init(command.spec.0, base + extra, aliases: aliases)
         }
 
         static func name(_ key: String) -> String {
@@ -42,21 +55,17 @@ struct ShortcutGuide {
 
         var spoken: String { keys.map(Self.name).joined(separator: " or ") }
 
-        func matches(_ query: String) -> Bool {
-            let words = query.lowercased().split { $0.isWhitespace || $0 == "+" }.map { word in
-                switch word {
-                case "cmd": "command"
-                case "enter": "return"
-                case "alt": "option"
-                default: String(word)
-                }
-            }
+        func matches(_ words: [String]) -> Bool {
             let action = (title + " " + aliases).lowercased()
+                .replacingOccurrences(of: "&", with: "and")
+                .split { !$0.isLetter && !$0.isNumber }
+            // All key names must belong to one binding, even when an action has alternatives.
             return keys.contains { key in
                 let chord = Self.name(key).lowercased().split(separator: " ")
                 let literal = key.lowercased().replacingOccurrences(of: " ", with: "")
                 return words.allSatisfy { term in
-                    literal == term || chord.contains(Substring(term)) || (term.count > 1 && action.contains(term))
+                    literal == term || chord.contains(Substring(term))
+                        || (term.count > 1 && action.contains { $0.hasPrefix(term) })
                 }
             }
         }
@@ -84,65 +93,41 @@ struct ShortcutGuide {
     ]
 
     static func results(for query: String) -> [Section] {
-        if query.isEmpty { return sections }
+        let terms = query.lowercased().split { $0.isWhitespace || $0 == "+" || $0 == "-" || $0 == "‑" }
+        let filler: Set<Substring> = ["press", "to", "with", "for", "key", "keyboard", "shortcut", "hotkey"]
+        let words = terms.filter { !filler.contains($0) }.map { word in
+            switch word {
+            case "cmd", "⌘": "command"
+            case "enter", "↩": "return"
+            case "alt", "opt", "⌥": "option"
+            case "⇧": "shift"
+            case "escape": "esc"
+            case "backspace": "delete"
+            case "&": "and"
+            default: String(word)
+            }
+        }
+        if words.isEmpty { return query.allSatisfy(\.isWhitespace) ? sections : [] }
         return sections.compactMap { section in
-            let rows = section.rows.filter { $0.matches(query) }
+            let rows = section.rows.filter { $0.matches(words) }
             return rows.isEmpty ? nil : Section(title: section.title, rows: rows)
         }
     }
 }
 
 struct ShortcutSettings: View {
-    @State private var query = ""
-    @FocusState private var searching: Bool
+    let sections: [ShortcutGuide.Section]
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Image(systemName: "magnifyingglass").foregroundStyle(MailColor.muted)
-                TextField("Find a shortcut", text: $query)
-                    .textFieldStyle(.plain)
-                    .focused($searching)
-                    .accessibilityIdentifier("settings.shortcutFilter")
-                if !query.isEmpty {
-                    Button {
-                        query = ""
-                        searching = true
-                    } label: {
-                        Image(systemName: "xmark.circle.fill").frame(width: 22, height: 22)
+        VStack(alignment: .leading, spacing: 22) {
+            ForEach(sections) { group in
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(group.title).font(.headline).accessibilityAddTraits(.isHeader)
+                        .padding(.bottom, 7)
+                    ForEach(group.rows) { row in
+                        ShortcutLine(row: row)
                     }
-                    .buttonStyle(QuietButton()).foregroundStyle(MailColor.secondary).accessibilityLabel("Clear search")
                 }
-            }
-            .padding(.horizontal, 10).frame(height: 34)
-            .background(MailColor.field, in: RoundedRectangle(cornerRadius: 8))
-            .overlay {
-                RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(searching ? MailColor.accent : MailColor.line)
-                    .allowsHitTesting(false)
-            }
-            .contentShape(Rectangle())
-            .onTapGesture { searching = true }
-            .onAppear { searching = true }
-            .padding(.horizontal, 24).padding(.vertical, 16)
-            let results = ShortcutGuide.results(for: query)
-            if results.isEmpty {
-                Text("No matching shortcuts").foregroundStyle(MailColor.secondary).padding(.top, 30)
-                Spacer()
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 22) {
-                        ForEach(results) { group in
-                            VStack(alignment: .leading, spacing: 0) {
-                                Text(group.title).font(.headline).accessibilityAddTraits(.isHeader)
-                                    .padding(.bottom, 7)
-                                ForEach(group.rows) { row in
-                                    ShortcutLine(row: row)
-                                }
-                            }
-                        }
-                    }.padding(.horizontal, 24).padding(.bottom, 20)
-                }.id(query)
             }
         }.foregroundStyle(MailColor.ink)
     }

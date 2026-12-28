@@ -116,6 +116,25 @@ final class ServerRoutingTests: XCTestCase {
 }
 
 @MainActor
+final class ServerEntryFieldTests: XCTestCase {
+    func testReturnVisitsOnlyVisibleServerFieldsBeforeReview() {
+        let incoming = ServerEntryField.host(incoming: true)
+        let outgoing = ServerEntryField.host(incoming: false)
+        XCTAssertEqual(incoming.nextServerField(advanced: false), outgoing)
+        XCTAssertNil(outgoing.nextServerField(advanced: false))
+
+        let fields: [ServerEntryField] = [
+            incoming, .port(incoming: true), .user(incoming: true),
+            outgoing, .port(incoming: false), .user(incoming: false)
+        ]
+        for (field, next) in zip(fields, fields.dropFirst()) {
+            XCTAssertEqual(field.nextServerField(advanced: true), next)
+        }
+        XCTAssertNil(fields.last?.nextServerField(advanced: true))
+    }
+}
+
+@MainActor
 final class ServerSetupCredentialsTests: XCTestCase {
     func testReconnectPreselectsOnlyTheModeAndRequiresFreshPasswords() {
         for separate in [true, false] {

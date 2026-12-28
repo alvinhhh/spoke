@@ -145,6 +145,50 @@ final class SettingsPaneTests: XCTestCase {
         XCTAssertEqual(ShortcutGuide.Row.name("⇧⌘↩"), "Shift Command Return")
     }
 
+    func testSettingsSearchFindsUndoDelayWithoutConfusingItWithUndoLastAction() {
+        for query in ["How do I change the undo send time?", "unsend", "send delay", "cancel sending", "30 seconds"] {
+            let results = SettingsSearch(query, hasAccount: false)
+            XCTAssertTrue(results.undoSend, query)
+            XCTAssertTrue(results.pages.isEmpty, query)
+            XCTAssertTrue(results.shortcuts.isEmpty, query)
+        }
+        let undo = SettingsSearch("undo last action", hasAccount: true)
+        XCTAssertFalse(undo.undoSend)
+        XCTAssertEqual(undo.shortcuts.flatMap(\.rows).map(\.title), ["Undo last action"])
+    }
+
+    func testSettingsSearchRoutesAccountAliasesAndSkipsUnavailablePages() {
+        for query in ["account", "add mailbox", "sign-in", "sign‑in again", "log in", "login", "app password", "reconnect"] {
+            XCTAssertEqual(SettingsSearch(query, hasAccount: false).pages, [.accounts], query)
+        }
+        XCTAssertEqual(SettingsSearch("split view", hasAccount: true).pages, [.general])
+        XCTAssertEqual(SettingsSearch("keybindings", hasAccount: true).pages, [.shortcuts])
+        for (query, page) in [("signature", SettingsPage.mail), ("Apple Intelligence", .ai), ("read receipts", .delivery)] {
+            XCTAssertEqual(SettingsSearch(query, hasAccount: true).pages, [page])
+            XCTAssertTrue(SettingsSearch(query, hasAccount: false).isEmpty)
+        }
+        XCTAssertTrue(SettingsSearch("unknown option", hasAccount: true).isEmpty)
+    }
+
+    func testSettingsSearchKeepsShortcutContextAndAlternativeKeysSeparate() {
+        func rows(_ query: String) -> [ShortcutGuide.Row] {
+            SettingsSearch(query, hasAccount: true).shortcuts.flatMap(\.rows)
+        }
+        let reply = SettingsSearch("Return reply", hasAccount: true).shortcuts
+        XCTAssertEqual(reply.map(\.title), ["In a conversation"])
+        XCTAssertEqual(reply.flatMap(\.rows).map(\.keys), [["↩", "R"]])
+        XCTAssertEqual(rows("enter respond").map(\.title), ["Reply"])
+        XCTAssertEqual(rows("H snooze").map(\.title), ["Snooze"])
+        XCTAssertEqual(rows("press H to snooze").map(\.title), ["Snooze"])
+        XCTAssertEqual(rows("shortcut for Return to reply").map(\.title), ["Reply"])
+        XCTAssertEqual(rows("postpone").map(\.keys), [["H"]])
+        XCTAssertEqual(rows("mark as done").map(\.keys), [["E"]])
+        XCTAssertEqual(rows("go to done").map(\.keys), [["G E"]])
+        XCTAssertEqual(rows("cmd-shift-enter").map(\.title), ["Send & Done"])
+        XCTAssertFalse(rows("return r").contains { $0.title == "Reply" })
+        XCTAssertTrue(rows("⌘ H snooze").isEmpty)
+    }
+
     func testArrowKeysVisitEveryPageAndStopAtTheEnds() {
         var page = SettingsPage.general
         var visited = [page]

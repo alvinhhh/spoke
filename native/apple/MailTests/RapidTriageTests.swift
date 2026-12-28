@@ -192,6 +192,72 @@ final class RapidTriageTests: XCTestCase {
         }
     }
 
+    func testAlreadyUndoneSecondArchiveRetiresOnlyItsOwnReceipt() async throws {
+        try await withInbox { mail in
+            let engine = try XCTUnwrap(mail.engine)
+            let keys = mail.rows.map(\.id)
+            MailCommand.archive.run(in: mail)
+            MailCommand.archive.run(in: mail)
+            try await settle(mail)
+            XCTAssertEqual(mail.undo.count, 2)
+            let first = try XCTUnwrap(mail.undo.first)
+            let second = try XCTUnwrap(mail.notice)
+            let receipt = try XCTUnwrap(second.receipt)
+            XCTAssertNotEqual(first, receipt)
+
+            // Another window used the second receipt before this window refreshed.
+            try await engine.perform(.init(op: "undo", receipt: receipt))
+            mail.undoNotice(second)
+            let succeeded = await mail.waitForEdits()
+            XCTAssertFalse(succeeded)
+            try await settle(mail)
+            XCTAssertNotNil(mail.failure)
+            XCTAssertEqual(mail.rows.map(\.id), Array(keys.dropFirst()))
+            XCTAssertEqual(mail.selection, keys[2])
+            XCTAssertEqual(mail.undo, [first])
+            XCTAssertNil(mail.notice)
+            XCTAssertEqual(mail.lastDoneMove?.receipt, first)
+            XCTAssertTrue(mail.undoShortcutTargets(first))
+
+            mail.failure = nil
+            mail.undoNotice(second)
+            mail.undoLast(receipt)
+            try await settle(mail)
+            XCTAssertEqual(mail.undo, [first])
+            XCTAssertNil(mail.failure)
+            MailCommand.undo.run(in: mail)
+            try await settle(mail)
+            XCTAssertEqual(mail.rows.map(\.id), keys)
+            XCTAssertTrue(mail.undo.isEmpty)
+            XCTAssertNil(mail.failure)
+        }
+    }
+
+    func testConflictingArchiveReceiptCanBeRetriedAfterLaterEditIsUndone() async throws {
+        try await withInbox { mail in
+            let engine = try XCTUnwrap(mail.engine)
+            let key = try XCTUnwrap(mail.selection)
+            MailCommand.archive.run(in: mail)
+            try await settle(mail)
+            let receipt = try XCTUnwrap(mail.undo.last)
+            let later: MailReceipt = try await engine.call(
+                .init(op: "mutate", keys: [key], action: .trash), lane: .write)
+            XCTAssertEqual(later.changed, 1)
+            mail.undoLast(receipt)
+            try await settle(mail)
+            XCTAssertEqual(mail.failure, MailFailure(code: "conflict").errorDescription)
+            XCTAssertEqual(mail.undo, [receipt])
+
+            try await engine.perform(.init(op: "undo", receipt: later.receipt))
+            mail.failure = nil
+            mail.undoLast(receipt)
+            try await settle(mail)
+            XCTAssertTrue(mail.undo.isEmpty)
+            XCTAssertEqual(mail.selection, key)
+            XCTAssertNil(mail.failure)
+        }
+    }
+
     func testUnchangedEditAndRejectedEditCannotUndoEarlierAction() async throws {
         try await withInbox { mail in
             let key = try XCTUnwrap(mail.selection)

@@ -1,4 +1,7 @@
 import Foundation
+#if os(macOS)
+import SwiftUI
+#endif
 import XCTest
 @testable import Spoke
 
@@ -38,12 +41,15 @@ final class ReplyTargetTests: XCTestCase {
         XCTAssertTrue(target.details(locale).contains("2025"))
     }
 
-    func testTargetFollowsThePinnedMessageAndClearsWhenItCannotBeRead() async throws {
+    private func openReply() async throws -> Workspace {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
         let mail = Workspace()
         let key = Data(repeating: 39, count: 32).base64EncodedString()
         let engine = try await MailEngine.open(directory: directory, key: key)
+        addTeardownBlock {
+            await engine.shutdown()
+            try? FileManager.default.removeItem(at: directory)
+        }
         mail.engine = engine
         try await mail.installSample()
         mail.loading = false
@@ -53,6 +59,55 @@ final class ReplyTargetTests: XCTestCase {
         mail.readSelection()
         mail.compose(.reply)
         try await ready { mail.editor != nil }
+        return mail
+    }
+
+    #if os(macOS)
+    private func messageEditors(in view: NSView) -> [MessageTextView] {
+        if let body = view as? MessageTextView { return [body] }
+        return view.subviews.flatMap { messageEditors(in: $0) }
+    }
+
+    func testFirstKeystrokeAndFocusSurviveRefreshingTheOriginal() async throws {
+        let mail = try await openReply()
+        let editor = try XCTUnwrap(mail.editor)
+        let thread = try XCTUnwrap(editor.replyThread)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 740, height: 760),
+                              styleMask: .titled, backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: ConversationReply(session: editor, thread: thread).environment(mail))
+        host.sizingOptions = []
+        window.contentView = host
+        defer { window.contentView = nil }
+
+        try await ready {
+            host.layoutSubtreeIfNeeded()
+            return !self.messageEditors(in: host).isEmpty
+        }
+        let target = try XCTUnwrap(editor.replyTarget)
+        let body = try XCTUnwrap(window.firstResponder as? MessageTextView)
+        XCTAssertEqual(messageEditors(in: host), [body])
+        let initial = editor.draft.body
+        let caret = NSRange(location: MessageBody(initial).message.utf16.count, length: 0)
+        XCTAssertEqual(body.selectedRange(), caret)
+        // Simulate a change arriving between mounting the editor and typing.
+        editor.observeReplyChanges(.init(keys: [target.key], version: 1, reset: false))
+        XCTAssertNil(editor.replyTarget)
+        body.insertText("H", replacementRange: body.selectedRange())
+        let typed = (initial as NSString).replacingCharacters(in: caret, with: "H")
+        XCTAssertEqual(editor.draft.body, typed)
+
+        try await ready { editor.replyTarget == target }
+        try await editor.flush()
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(messageEditors(in: host), [body])
+        XCTAssertTrue(window.firstResponder === body)
+        XCTAssertEqual(body.string, typed)
+        XCTAssertEqual(body.selectedRange(), NSRange(location: caret.location + 1, length: 0))
+    }
+    #endif
+
+    func testTargetFollowsThePinnedMessageAndClearsWhenItCannotBeRead() async throws {
+        let mail = try await openReply()
         let editor = try XCTUnwrap(mail.editor)
         XCTAssertNil(editor.replyTarget)
 
@@ -77,7 +132,6 @@ final class ReplyTargetTests: XCTestCase {
             XCTFail("Another conversation was accepted as the original")
         } catch {}
         XCTAssertNil(editor.replyTarget)
-        await engine.shutdown()
     }
 
     private func ready(_ predicate: @MainActor () -> Bool, file: StaticString = #filePath, line: UInt = #line) async throws {

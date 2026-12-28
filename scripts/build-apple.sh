@@ -37,6 +37,12 @@ if [ "$platform" = test-simulator ]; then
     exit 2
   fi
 fi
+# Xcode links a static library built outside the project. Ask Cargo for the
+# current one before testing. It reuses the build on Swift-only edits.
+case "$platform" in
+  test) ../../scripts/build-rust.sh macos "${SPOKE_RUST_PROFILE:-release}" ;;
+  test-simulator) ../../scripts/build-rust.sh simulator "${SPOKE_RUST_PROFILE:-release}" ;;
+esac
 if [[ -n "$test_target" && "$config" = Debug && "$spec" = project.yml ]]; then
   # XcodeGen tracks spec and source changes. Also check the outputs because
   # registered.yml and direct XcodeGen runs can replace the same project.

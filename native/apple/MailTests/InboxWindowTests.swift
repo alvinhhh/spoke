@@ -1185,7 +1185,8 @@ final class InboxWindowTests: XCTestCase {
         try await marked([])
         let restored: ComposeDraft = try await engine.call(queued.cancellation, lane: .write)
         try await marked([key])
-        try await engine.perform(.init(op: "discard", accountId: restored.accountId, draftId: restored.id), lane: .write)
+        try await engine.perform(.init(op: "discard", accountId: restored.accountId, draftId: restored.id,
+                                       expectedRevision: restored.revision), lane: .write)
         try await marked([])
         await engine.shutdown()
     }
@@ -1787,7 +1788,7 @@ final class InboxWindowTests: XCTestCase {
         var changed = session.draft
         changed.cc = "different@print.example"
         changed.revision += 1
-        let _: ComposeDraft = try await engine.call(.init(op: "save", draft: changed), lane: .write)
+        let _: ComposeDraft = try await engine.call(.init(op: "save", draft: changed, expectedRevision: session.draft.revision), lane: .write)
         mail.resolveReply(old, continueDraft: true)
         try await ready { !mail.working }
         XCTAssertNil(mail.editor)
@@ -4071,6 +4072,48 @@ final class InboxWindowTests: XCTestCase {
         await engine.shutdown()
     }
 
+    func testEscapeSavesTheFocusedInlineReplyAfterTyping() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        let window = InboxTestWindow(contentRect: NSRect(x: 0, y: 0, width: 1216, height: 772),
+                                     styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+                                     backing: .buffered, defer: false)
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: RootView().environment(mail))
+        window.orderForLayout()
+        defer { window.close() }
+
+        mail.readSelection()
+        mail.compose(.reply)
+        try await ready(waitingFor: "reply body focus") { window.firstResponder is MessageTextView }
+        let session = try XCTUnwrap(mail.editor)
+        let body = try XCTUnwrap(window.firstResponder as? MessageTextView)
+        let text = "Sounds good."
+        let expected = text + session.draft.body
+        body.insertText(text, replacementRange: NSRange(location: 0, length: 0))
+        try await ready(waitingFor: "typed reply") { session.draft.body == expected }
+        let draft = session.draft
+        XCTAssertTrue(window.firstResponder === body)
+        XCTAssertNil(session.input.hold(for: draft.body))
+
+        // The inbox passes text input through. The window resolves the composer's shortcut.
+        let monitor = KeyMonitor.Events()
+        monitor.model = mail
+        let escape = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber, context: nil, characters: "\u{1B}", charactersIgnoringModifiers: "\u{1B}",
+            isARepeat: false, keyCode: 53))
+        let forwarded = try XCTUnwrap(monitor.handle(escape, firstResponder: window.firstResponder))
+        XCTAssertTrue(window.performKeyEquivalent(with: forwarded), "Escape unhandled, isKeyWindow=\(window.isKeyWindow)")
+        try await ready(waitingFor: "Escape to close the edited reply") { mail.editor == nil }
+        let saved: ComposeDraft = try await engine.call(.init(op: "openDraft", accountId: draft.accountId, draftId: draft.id))
+        XCTAssertEqual(saved, draft)
+        await engine.shutdown()
+    }
+
     func testEscapeClosesTheWritingPanelBeforeItSavesAndClosesTheReply() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -4392,12 +4435,15 @@ final class InboxWindowTests: XCTestCase {
         try await click("server-advanced")
         try await click("server-port-smtp")
         try await ready(waitingFor: "outgoing port focus") { (window.firstResponder as? NSTextView)?.string == "465" }
-        let port = try XCTUnwrap(window.firstResponder as? NSTextView)
-        port.insertText("2525", replacementRange: NSRange(location: 0, length: 3))
-        try await ready(waitingFor: "custom SMTP port") { port.string == "2525" }
-        try await click("server-user-smtp")
-        try await ready(waitingFor: "outgoing username defaults to email") {
-            (window.firstResponder as? NSTextView)?.string == "alex@northwind.example"
+        try await typeAndContinue("65536")
+        try await ready(waitingFor: "invalid port regains focus before review") {
+            guard let error = controls["server-error"], let user = controls["server-user-smtp"] else { return false }
+            return error.maxY <= user.minY && (window.firstResponder as? NSTextView)?.string == "65536"
+                && !hasPasswordField(content)
+        }
+        try await typeAndContinue("2525")
+        try await ready(waitingFor: "Return moves to the outgoing username with its email default") {
+            controls["server-error"] == nil && (window.firstResponder as? NSTextView)?.string == "alex@northwind.example"
         }
         let login = try XCTUnwrap(window.firstResponder as? NSTextView)
         login.insertText("alex-outgoing", replacementRange: NSRange(location: 0, length: login.string.utf16.count))

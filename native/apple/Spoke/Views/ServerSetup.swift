@@ -3,6 +3,15 @@ import SwiftUI
 enum ServerEntryField: Hashable {
     case email, password, smtpPassword
     case host(incoming: Bool), port(incoming: Bool), user(incoming: Bool)
+
+    func nextServerField(advanced: Bool) -> Self? {
+        switch self {
+        case .host(let incoming) where advanced: return .port(incoming: incoming)
+        case .port(let incoming) where advanced: return .user(incoming: incoming)
+        case .host(incoming: true), .user(incoming: true): return .host(incoming: false)
+        default: return nil
+        }
+    }
 }
 
 /// Show both credential destinations before unlocking the password field.
@@ -21,6 +30,7 @@ struct ServerSetup: View {
     @State private var credentials = ServerSetupCredentials()
     @State private var reviewing = false
     @State private var issue: String?
+    @State private var serverProblem: MailServerSettings.EntryProblem?
     @State private var loading = false
     @State private var task: Task<Void, Never>?
     @State private var operationID = UUID()
@@ -58,8 +68,19 @@ struct ServerSetup: View {
                             } else {
                                 accountTitle("Mail servers", bound.wrappedValue.email)
                                 ServerFields(server: bound, otherIncoming: $otherIncoming, advanced: $advanced,
-                                             focus: $focus, pendingField: $pendingField, advance: submitHost)
-                                    .onChange(of: settings) { issue = nil }
+                                             focus: $focus, pendingField: $pendingField,
+                                             problem: serverProblem, submit: submitServerField)
+                                    .onChange(of: settings) { serverProblem = nil }
+                                    #if os(iOS)
+                                    .toolbar {
+                                        ToolbarItemGroup(placement: .keyboard) {
+                                            if case .port(let incoming) = focus {
+                                                Spacer()
+                                                Button("Next") { submitServerField(.port(incoming: incoming)) }
+                                            }
+                                        }
+                                    }
+                                    #endif
                                     .task(id: busy ? nil : pendingField) {
                                         guard let field = pendingField else { return }
                                         // The password editor resigns as the host and port fields appear.
@@ -113,6 +134,7 @@ struct ServerSetup: View {
             reviewing = false
             pendingField = nil
             editingAddress = false
+            serverProblem = nil
             issue = nil
             if let existing { loadSettings(existing) }
             else { email = ""; focus = .email }
@@ -353,37 +375,38 @@ struct ServerSetup: View {
         }
     }
 
-    private func reviewServers(_ settings: MailServerSettings) {
+    private func reviewServers(_ settings: MailServerSettings, submitted: ServerEntryField? = nil) {
         let review = settings.trimmingServerNames
-        if let problem = review.firstProblem {
+        let problem = review.firstProblem
+        if let submitted, let next = submitted.nextServerField(advanced: advanced),
+           problem?.field != submitted {
+            pendingField = next
+            return
+        }
+        serverProblem = problem
+        if let problem {
             switch problem.field {
-            case .user, .port:
-                advanced = true
-                issue = problem.message
-            case .host(let incoming):
-                // Return in the first field should simply move to the next empty host.
-                let host = incoming ? review.incomingHost : review.smtpHost
-                issue = host.isEmpty ? nil : problem.message
-            default: issue = problem.message
+            case .user, .port: advanced = true
+            default: break
             }
             pendingField = problem.field
             return
         }
         issue = nil
         focus = nil
+        pendingField = nil
         self.settings = review
         credentials.clear()
         reviewing = true
     }
 
-    // A just-committed field can still have the previous view's unwrapped Binding.
-    // Read the current pair here and move focus after the field has resigned.
-    private func submitHost() {
+    // Read the latest binding after the editor commits Return.
+    private func submitServerField(_ field: ServerEntryField) {
         let operation = operationID
         Task { @MainActor in
             guard operationID == operation, !busy, !addressStep, !reviewing,
                   connected == nil, let settings else { return }
-            reviewServers(settings)
+            reviewServers(settings, submitted: field)
         }
     }
 
@@ -458,6 +481,7 @@ struct ServerSetup: View {
     }
 
     private func backToAddress() {
+        serverProblem = nil
         issue = nil
         credentials.clear()
         pendingField = nil
@@ -753,7 +777,9 @@ extension MailServerSettings {
     // Catch entry mistakes before asking for a password. The engine enforces provider restrictions.
     var setupIssue: String? { firstProblem?.message }
 
-    var firstProblem: (field: ServerEntryField, message: String)? {
+    typealias EntryProblem = (field: ServerEntryField, message: String)
+
+    var firstProblem: EntryProblem? {
         for incoming in [true, false] {
             let (name, host, port, user) = incoming
                 ? (provider.title, incomingHost, incomingPort, username)
@@ -832,7 +858,8 @@ private struct ServerFields: View {
     @Binding var advanced: Bool
     @FocusState.Binding var focus: ServerEntryField?
     @Binding var pendingField: ServerEntryField?
-    let advance: () -> Void
+    let problem: MailServerSettings.EntryProblem?
+    let submit: (ServerEntryField) -> Void
 
     private var stackFields: Bool { typeSize >= .xxLarge }
     private var pair: AnyLayout {
@@ -883,6 +910,17 @@ private struct ServerFields: View {
         .padding(.horizontal, 8).frame(minHeight: 26)
         .background(MailColor.field, in: RoundedRectangle(cornerRadius: 7))
         .touchTarget()
+    }
+
+    private func errorMessage(_ message: String) -> some View {
+        Text(verbatim: message)
+            .font(.callout).foregroundStyle(.red)
+            .fixedSize(horizontal: false, vertical: true)
+            #if os(macOS)
+            .desktopIdentifier("server-error")
+            #else
+            .accessibilityIdentifier("server-error")
+            #endif
     }
 
     private func fields(incoming: Bool, host: Binding<String>, port: Binding<Int>,
@@ -940,6 +978,11 @@ private struct ServerFields: View {
                     .accessibilityValue(Text(verbatim: "\(security), \(portText.wrappedValue)"))
                 }
             }
+            if let problem, problem.field == .host(incoming: incoming)
+                || problem.field == .port(incoming: incoming)
+                || (!advanced && problem.field == .user(incoming: incoming)) {
+                errorMessage(problem.message)
+            }
             pair {
                 let example = incoming ? (server.provider == .pop3 ? "pop.example.com" : "imap.example.com") : "smtp.example.com"
                 TextField("", text: host, prompt: Text(verbatim: example))
@@ -948,22 +991,29 @@ private struct ServerFields: View {
                     #if os(iOS)
                     .keyboardType(.URL)
                     #endif
-                    .submitLabel(.next)
-                    .onSubmit(advance)
+                    .submitLabel(incoming || advanced ? .next : .continue)
+                    .onSubmit { submit(.host(incoming: incoming)) }
                     .serverField(.host(incoming: incoming), $focus, caption: advanced ? "Server" : nil)
                 if advanced {
                     TextField("", text: portText).accessibilityLabel("\(name) port")
                         .focused($focus, equals: .port(incoming: incoming))
                         #if os(iOS)
-                        .keyboardType(.numberPad)
+                        .keyboardType(.asciiCapableNumberPad)
                         #endif
+                        .submitLabel(.next)
+                        .onSubmit { submit(.port(incoming: incoming)) }
                         .serverField(.port(incoming: incoming), $focus, caption: "Port")
                         .frame(width: stackFields ? nil : 94)
                 }
             }
             if advanced {
+                if let problem, problem.field == .user(incoming: incoming) {
+                    errorMessage(problem.message)
+                }
                 TextField("", text: user).accessibilityLabel("\(name) username")
                     .focused($focus, equals: .user(incoming: incoming))
+                    .submitLabel(incoming ? .next : .continue)
+                    .onSubmit { submit(.user(incoming: incoming)) }
                     .serverField(.user(incoming: incoming), $focus, caption: "Username")
                     #if os(macOS)
                     .desktopIdentifier(incoming ? "server-user-incoming" : "server-user-smtp")

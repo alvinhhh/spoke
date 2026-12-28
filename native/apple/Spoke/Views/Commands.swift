@@ -90,11 +90,11 @@ enum MailCommand: String, CaseIterable, Identifiable {
 
     @MainActor func matches(_ terms: [Substring], in model: Workspace, isShown: Bool? = nil) -> Bool {
         guard !terms.isEmpty else { return true }
-        // With a conversation selected, a bare filing command must never
-        // navigate away or complete a follow-up when filing is unavailable.
-        if terms.count == 1, model.selection != nil || !model.marked.isEmpty {
+        // E can advance to another conversation. Keep the mailbox alongside
+        // the filing action and require a separate search to finish a follow-up.
+        if terms.count == 1 {
             let term = terms[0].lowercased()
-            if term == "done" || term == "archive" { return self == .archive }
+            if term == "done" || term == "archive" { return self == .archive || self == .done }
         }
         let name = label(in: model, isShown: isShown)
         if self == .read {
@@ -112,7 +112,9 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .clearSelection: aliases = "Deselect all cancel selection"
         #endif
         case .archive: aliases = "Archive"
-        case .done: aliases = "Archived"
+        case .done:
+            let namesMailbox = terms.contains { ["done", "archive", "archived"].contains($0.lowercased()) }
+            aliases = namesMailbox ? "Archived open show folder mailbox" : "Archived"
         case .moveToInbox: aliases = "Restore"
         case .trash: aliases = "Delete"
         case .settings: aliases = "Preferences"
@@ -381,16 +383,34 @@ struct PaletteHover {
 }
 #endif
 
+// The same filing command can remain available after a refresh selects
+// another conversation. Return and a deferred sheet action must keep their target.
+struct PaletteEntry: Identifiable, Equatable {
+    let command: MailCommand
+    private let filingKeys: Set<MailKey>?
+    var id: String { command.id }
+
+    @MainActor init(_ command: MailCommand, in model: Workspace) {
+        self.command = command
+        filingKeys = command == .archive || command == .moveToInbox ? Set(model.activeKeys) : nil
+    }
+
+    @MainActor func resolve(in model: Workspace) -> MailCommand? {
+        if let filingKeys, filingKeys != Set(model.activeKeys) { return nil }
+        return command
+    }
+}
+
 enum PaletteSelection {
     case initial
-    case selected(MailCommand?)
+    case selected(PaletteEntry?)
 
     // Only opening the palette or editing the query picks a default.
     // A refresh may remove the Return target, but cannot substitute another.
-    func active(in matches: [MailCommand]) -> MailCommand? {
+    func active(in matches: [PaletteEntry]) -> PaletteEntry? {
         switch self {
         case .initial: return matches.first
-        case .selected(let command): return command.flatMap { matches.contains($0) ? $0 : nil }
+        case .selected(let entry): return entry.flatMap { matches.contains($0) ? $0 : nil }
         }
     }
 }
@@ -438,7 +458,7 @@ struct Palette: View {
         })
     }
 
-    private var filtered: [MailCommand] {
+    private var filtered: [PaletteEntry] {
         let terms = search.split(whereSeparator: \.isWhitespace)
         var commands = MailCommand.palette(in: model)
         #if os(macOS)
@@ -451,7 +471,7 @@ struct Palette: View {
         }
         return commands.filter {
             $0.matches(terms, in: model, isShown: visibility($0)?.wrappedValue)
-        }
+        }.map { PaletteEntry($0, in: model) }
     }
 
     private var selectionLabel: String? {
@@ -510,8 +530,8 @@ struct Palette: View {
             ScrollViewReader { scroll in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
-                        ForEach(matches) { command in
-                            row(command, active: active == command)
+                        ForEach(matches) { entry in
+                            row(entry, active: active == entry)
                         }
                         if matches.isEmpty {
                             Text("No matching commands").foregroundStyle(MailColor.secondary)
@@ -542,9 +562,10 @@ struct Palette: View {
         #endif
     }
 
-    private func row(_ command: MailCommand, active: Bool) -> some View {
+    private func row(_ entry: PaletteEntry, active: Bool) -> some View {
+        let command = entry.command
         let name = command.label(in: model, isShown: visibility(command)?.wrappedValue)
-        return Button { run(command) } label: {
+        return Button { run(entry) } label: {
             HStack(spacing: 10) {
                 Image(systemName: command.spec.1).frame(width: 20)
                     .foregroundStyle(active ? MailColor.focus : MailColor.secondary)
@@ -594,7 +615,8 @@ struct Palette: View {
         let index = current.flatMap { enabled.firstIndex(of: $0) } ?? (delta > 0 ? -1 : 0)
         let next = enabled[(index + delta + enabled.count) % enabled.count]
         selection = .selected(next)
-        AccessibilityNotification.Announcement(next.label(in: model, isShown: visibility(next)?.wrappedValue)).post()
+        let command = next.command
+        AccessibilityNotification.Announcement(command.label(in: model, isShown: visibility(command)?.wrappedValue)).post()
     }
 
     private func submit() {
@@ -610,13 +632,14 @@ struct Palette: View {
         #endif
     }
 
-    private func run(_ command: MailCommand) {
-        guard filtered.contains(command), command.available(in: model) else { return }
+    private func run(_ entry: PaletteEntry) {
+        let command = entry.command
+        guard filtered.contains(entry), command.available(in: model) else { return }
         #if os(macOS)
         guard model.showingCommands else { return }
         let target = visibility(command)
         close()
-        command.run(in: model, visibility: target)
+        entry.resolve(in: model)?.run(in: model, visibility: target)
         #else
         guard model.sheet == .commands else { return }
         model.afterSheet = command

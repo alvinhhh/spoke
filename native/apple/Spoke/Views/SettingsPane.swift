@@ -131,6 +131,7 @@ struct SettingsPane: View {
 #if os(iOS)
 private struct SettingsHome: View {
     @Environment(Workspace.self) private var model
+    @AppStorage("markReadOnOpen") private var markReadOnOpen = true
     @AppStorage("leadingAction") private var leading = SwipeCommand.read
     @AppStorage("trailingAction") private var trailing = SwipeCommand.archive
     let activity: OpenActivitySession
@@ -149,6 +150,7 @@ private struct SettingsHome: View {
             }
             Section("Inbox") {
                 PreviewLengthPicker()
+                Toggle("Mark as read when opened", isOn: $markReadOnOpen)
                 Picker("Swipe right", selection: $leading) { ForEach(SwipeCommand.swipeChoices) { Text($0.title).tag($0) } }
                 Picker("Swipe left", selection: $trailing) { ForEach(SwipeCommand.swipeChoices) { Text($0.title).tag($0) } }
                 OpenActivityEntry(session: activity, accountId: model.accountId)

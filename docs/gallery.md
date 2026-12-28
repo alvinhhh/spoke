@@ -8,7 +8,9 @@ Captured in the native apps with fictional mail. Select a screenshot to see it a
 
 The left sidebar switches mailboxes. The right sidebar shows the selected contact’s conversations in the same account.
 
-Select the unread count on a desktop or the filter in the mobile inbox to see unread conversations. To include Done and Snoozed, search for `is:unread`.
+On Mac, click **Unread** beside Inbox. On Windows, select the unread count. On mobile, tap the inbox filter. To include Done and Snoozed, search for `is:unread`.
+
+Opening a conversation marks it read. Turn off **Mark as read when opened** in Settings to keep it unread. New replies that arrive while you’re reading stay unread. On Mac and iPhone, if **Undo** puts a read conversation back in Inbox while you’re filtering for unread mail, choose **Show** to see it.
 
 <p align="center">
   <a href="../.github/readme/mac-split.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-split.png" width="100%" alt="Mac reading pane with the inbox, a revised quote and Maya’s Work correspondence"></a>

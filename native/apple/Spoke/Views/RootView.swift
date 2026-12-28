@@ -83,6 +83,15 @@ struct MailNotice: View {
     }
 
     @ViewBuilder private func actions(_ notice: Notice) -> some View {
+        if notice.restored != nil {
+            Button { model.showRestored(notice) } label: {
+                Text("Show").fontWeight(.semibold).fixedSize().touchTarget()
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("mail.showRestored")
+            .accessibilityLabel("Show conversation in Inbox")
+            .help("Show conversation in Inbox")
+        }
         if notice.scheduled {
             Button {
                 guard model.sheet == nil, model.notice?.id == notice.id else { return }
@@ -135,6 +144,7 @@ struct MailNotice: View {
 }
 
 struct RootView: View {
+    @AppStorage("markReadOnOpen") private var markReadOnOpen = true
     @Environment(Workspace.self) private var model
     private var presentedScreen: Binding<Workspace.Screen?> {
         Binding(get: {
@@ -173,6 +183,7 @@ struct RootView: View {
                 MailColumns()
             }
         }
+        .onChange(of: markReadOnOpen, initial: true) { model.markReadOnOpen = markReadOnOpen }
         .tint(ComposerStyle.accent)
         .background(ComposerStyle.surface)
         .overlay(alignment: .bottom) {

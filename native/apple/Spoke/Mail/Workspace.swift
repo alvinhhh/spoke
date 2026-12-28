@@ -8,6 +8,7 @@ struct Notice: Identifiable {
     var sendDeadline: ContinuousClock.Instant?
     var sendDuration: Duration = .seconds(10)
     var scheduled = false
+    var restored: MailWindow.Anchor?
 
     func undoSeconds(at now: ContinuousClock.Instant) -> Int? {
         // For scheduled mail this deadline only dismisses the notice. Cancellation stays in Outbox.
@@ -35,6 +36,7 @@ final class Workspace {
     var engine: MailEngine? {
         didSet {
             if engine !== oldValue {
+                resetReadVisit()
                 if oldValue != nil {
                     pendingReminderTap = nil
                     alerts = nil
@@ -127,6 +129,7 @@ final class Workspace {
     var selection: MailKey? {
         didSet {
             guard selection != oldValue else { return }
+            resetReadVisit()
             invalidateDraftVisit()
             selectionVersion &+= 1
             #if os(macOS)
@@ -400,6 +403,7 @@ final class Workspace {
         didSet {
             // Resizing moves the reader beside the list without leaving the conversation.
             if mobileThread != oldValue && sheet != .threadDrafts { invalidateDraftVisit() }
+            if oldValue && !mobileThread { endReadVisitIfHidden() }
             cancelReaderDelay()
         }
     }
@@ -410,6 +414,7 @@ final class Workspace {
             #endif
             if readerPresented != oldValue { invalidateDraftVisit() }
             if !readerPresented && !showsSplitReader { revealLatest() }
+            if oldValue && !readerPresented { endReadVisitIfHidden() }
         }
     }
     #if os(macOS)
@@ -417,7 +422,10 @@ final class Workspace {
     var narrowReplyContact = false
     #endif
     var showsSplitReader = false {
-        didSet { if showsSplitReader != oldValue && sheet != .threadDrafts { invalidateDraftVisit() } }
+        didSet {
+            if showsSplitReader != oldValue && sheet != .threadDrafts { invalidateDraftVisit() }
+            if oldValue && !showsSplitReader { endReadVisitIfHidden() }
+        }
     }
     var readerVisible: Bool { mobileThread || readerPresented || showsSplitReader }
     private var waitingMessages: [MailMessage]?
@@ -449,6 +457,7 @@ final class Workspace {
     func selectConversation(_ key: MailKey, besideList: Bool) {
         if besideList { readerRequest &+= 1 }
         open(key, showMobile: !besideList)
+        if selection == key { requestReadVisit() }
     }
     #endif
     var enabledAI = Set<String>()
@@ -488,7 +497,9 @@ final class Workspace {
     // A new page should not invalidate the reader when only other
     // conversations changed.
     private func updateSelectedRow() {
-        let next = selection.flatMap { key in rows.first { $0.id == key } }
+        let next = selection.flatMap { key in
+            rows.first { $0.id == key } ?? (readerVisible && readInFilter?.row.id == key ? readInFilter?.row : nil)
+        }
         // A draft that was sent or discarded elsewhere is reported by the next open.
         if selectedRow?.hasDraft == true && next == nil { invalidateDraftVisit() }
         if selectedRow != next { selectedRow = next }
@@ -576,6 +587,7 @@ final class Workspace {
         var discardRequested = false
         var followUp: FollowUpEdit? = nil
         var archive: (group: UUID, text: String)?
+        var readFromUnread: MailWindow.Anchor?
         var send: QueuedSend? = nil
         func applies(to scope: String?) -> Bool {
             guard let scope else { return true }
@@ -617,9 +629,14 @@ final class Workspace {
     @ObservationIgnored private var localSearchRead: LocalSearchRead?
     @ObservationIgnored private var pendingEnd: MailKey?
     private var pendingRead: MailKey?
+    @ObservationIgnored var markReadOnOpen = true
+    @ObservationIgnored private var readVisitGeneration: Int?
+    @ObservationIgnored private var readInFilter: (row: MailRow, index: Int)?
     @ObservationIgnored private var refreshAfterRead: MailKey?
     @ObservationIgnored private var scopeGeneration: UInt64 = 0 {
         didSet {
+            resetReadVisit()
+            if let notice, notice.restored != nil { dismissNotice(notice) }
             invalidateDraftVisit()
             closeFollowUpTime()
         }
@@ -972,7 +989,8 @@ final class Workspace {
 
     private(set) var dueOnly = false
 
-    func navigate(_ view: MailView, account: String?, search: String = "", dueOnly: Bool = false) {
+    func navigate(_ view: MailView, account: String?, search: String = "", dueOnly: Bool = false,
+                  reveal: MailWindow.Anchor? = nil) {
         self.dueOnly = dueOnly
         scopeGeneration &+= 1
         pendingEnd = nil
@@ -1008,7 +1026,7 @@ final class Workspace {
         readerPresented = false
         summary = nil
         threadTask?.cancel()
-        reload(searchChange: !search.isEmpty)
+        reload(searchChange: !search.isEmpty, reveal: reveal)
         Task { try? await loadSideLists() }
     }
 
@@ -1060,14 +1078,9 @@ final class Workspace {
                 announce("This conversation is no longer available on this device.")
                 return
             }
-            // This anchor only bounds the local page lookup. Displayed rows
-            // still come from the store, including draft and filing metadata.
-            let anchor = MailRow(accountId: key.accountId, threadId: key.threadId, sender: "", subject: "", preview: "",
-                                 at: messages.filter { $0.folder != "drafts" }.map(\.at).max() ?? latest.at,
-                                 unread: false, starred: false,
-                                 count: 0, hasAttachments: false, category: "", reason: "", folder: latest.folder)
+            let anchor = MailWindow.Anchor(id: key, at: messages.filter { $0.folder != "drafts" }.map(\.at).max() ?? latest.at)
             let view: MailView = latest.folder == "trash" ? .trash : latest.folder == "snoozed" ? .snoozed : .all
-            let window = MailWindow(accountId: key.accountId, view: view, query: "", visible: 60, adding: nil, retaining: anchor)
+            let window = MailWindow(accountId: key.accountId, view: view, query: "", visible: 60, adding: nil, reveal: anchor)
             let page: MailPage
             if let list { page = try await list(window) }
             else { page = try await window.load { try await engine.call($0) } }
@@ -1150,7 +1163,8 @@ final class Workspace {
         reload(adding: count)
     }
 
-    func reload(searchChange: Bool = false, adding: Int? = nil, preferred: Int? = nil, focus: MailKey? = nil) {
+    func reload(searchChange: Bool = false, adding: Int? = nil, preferred: Int? = nil, focus: MailKey? = nil,
+                reveal: MailWindow.Anchor? = nil) {
         if adding == nil { cancelInboxRefresh() }
         loadTask?.cancel()
         sequence += 1
@@ -1174,7 +1188,7 @@ final class Workspace {
         #endif
         let request = MailWindow(accountId: accountId, view: folder, query: query,
                                  visible: returning ? max(previousPageSize, rows.count) : rows.count,
-                                 adding: adding, retaining: retain, marked: markedRows, dueOnly: dueOnly)
+                                 adding: adding, retaining: retain, marked: markedRows, dueOnly: dueOnly, reveal: reveal)
         let deadline: ContinuousClock.Instant? = searchChange && !query.isEmpty ? .now.advanced(by: .milliseconds(15)) : nil
         if !fetching { fetching = true }
         let finish: @MainActor @Sendable (Result<MailPage, Error>) -> Void = { [weak self] response in
@@ -1254,6 +1268,18 @@ final class Workspace {
                     previousSearchFocus = nil
                     previousPageSize = 0
                 }
+                if let key = reveal?.id, selectionVersion == focusVersion {
+                    guard rows.contains(where: { $0.id == key }) else {
+                        if notice == nil { announce("This conversation is no longer in Inbox.") }
+                        return
+                    }
+                    #if os(iOS)
+                    selectConversation(key, besideList: showsSplitReader)
+                    #else
+                    open(key)
+                    #endif
+                    return
+                }
                 #if os(macOS)
                 if let focus, selectionVersion == focusVersion, rows.contains(where: { $0.id == focus }) {
                     open(focus)
@@ -1283,7 +1309,9 @@ final class Workspace {
     // A refresh can replace a read before or after navigation. Only the most
     // recent read for the current selection may finish presenting the thread.
     func beginThreadRead(_ key: MailKey, showMobile: Bool) -> Int? {
-        guard !departing.contains(key), rows.contains(where: { $0.id == key }) else { return nil }
+        guard !departing.contains(key),
+              rows.contains(where: { $0.id == key }) || (readerVisible && readInFilter?.row.id == key)
+        else { return nil }
         if showMobile { readerRequest &+= 1 }
         let requested = showMobile || (readerDelay != nil && selection == key)
         cancelReaderDelay()
@@ -1355,6 +1383,7 @@ final class Workspace {
                 let previous = result[...lastRead]
                 if !messages.elementsEqual(previous) { messages = Array(previous) }
                 waitingMessages = result
+                markViewedMessages()
                 summary = nil
                 if preparedReplies[key] != nil { preparedReplies[key] = nil }
                 return
@@ -1365,6 +1394,7 @@ final class Workspace {
                 if preparedReplies[key] != nil { preparedReplies[key] = nil }
                 messages = result
             }
+            markViewedMessages()
             prepareReplies()
         }
     }
@@ -1420,6 +1450,79 @@ final class Workspace {
     }
     #endif
 
+    // Selection also drives prefetch, sync and list navigation. A read belongs
+    // to one explicit visit and only to the revisions actually opened.
+    private func requestReadVisit() {
+        guard markReadOnOpen, selectedRow != nil, threadFailure == nil else { return }
+        readVisitGeneration = messageGeneration
+        if pendingRead == nil { markViewedMessages() }
+    }
+
+    private func markViewedMessages() {
+        guard readVisitGeneration == messageGeneration else { return }
+        readVisitGeneration = nil
+        guard markReadOnOpen, readerVisible, let engine, var row = selectedRow, row.unread,
+              !removingAccount, !changingAddress, marked.isEmpty, !selecting,
+              editor == nil, pendingEditor == nil, threadFailure == nil else { return }
+        let key = row.id
+        let viewed = messages.compactMap { message -> ViewedMessage? in
+            guard message.unread, message.accountId == key.accountId, message.threadId == key.threadId,
+                  message.folder != "drafts", !message.labels.contains("spoke:body-unavailable") else { return nil }
+            return ViewedMessage(id: message.id, revision: message.revision)
+        }
+        guard !viewed.isEmpty else { return }
+
+        // Keep reading even when the row no longer matches Unread. The list
+        // reflects the new count and the next J/K starts at the vacated row.
+        let filtered = query.isEmpty ? folder == .unreadInbox : MailSearchFlags(query).contains(.unread)
+        let complete = !hasNewMessage && row.count <= messages.count &&
+            !messages.contains { $0.unread && $0.labels.contains("spoke:body-unavailable") }
+        if complete, let index = rows.firstIndex(where: { $0.id == key }) {
+            // Esc followed by U must mark unread even before the write finishes.
+            row.unread = false
+            if filtered { readInFilter = (row, index) }
+            if rows[index].unread { rows[index].unread = false }
+        }
+        let request = MailRequest(op: "markViewedRead", accountId: key.accountId,
+                                  threadId: key.threadId, messages: viewed)
+        let scope = scopeGeneration
+        let previous = editTask
+        editTask = Task { [weak self] in
+            await previous?.value
+            guard let self, self.engine === engine else { return }
+            let receipt: MailReceipt? = try? await engine.call(request, lane: .write)
+            guard self.engine === engine else { return }
+            let changed = receipt?.changed == 1
+            if changed { self.refreshCountsAfterEdit() }
+            // Refresh only a filter whose membership can change or an
+            // incomplete prediction. Sync reconciles subsequent changes.
+            if scope == self.scopeGeneration && (filtered || !complete || !changed) {
+                self.refreshVisiblePage()
+            }
+        }
+    }
+
+    private func resetReadVisit() {
+        readVisitGeneration = nil
+        readInFilter = nil
+    }
+
+    private func endReadVisitIfHidden() {
+        guard !readerVisible else { return }
+        let anchor = readInFilter
+        resetReadVisit()
+        guard let anchor, anchor.row.id == selection,
+              !rows.contains(where: { $0.id == anchor.row.id }) else { return }
+        selection = nil
+        messages = []
+        summary = nil
+        sourceID = nil
+        #if os(macOS)
+        let remaining = navigableRows
+        if !remaining.isEmpty { open(remaining[min(anchor.index, remaining.count - 1)].id) }
+        #endif
+    }
+
     func readSelection() {
         guard selectedRow != nil else { return }
         #if os(macOS)
@@ -1435,6 +1538,7 @@ final class Workspace {
         #else
         presentMobileReader()
         #endif
+        requestReadVisit()
     }
 
     private func cancelReaderDelay() {
@@ -1453,12 +1557,13 @@ final class Workspace {
     func step(_ delta: Int) {
         let rows = navigableRows
         guard !rows.isEmpty else { return }
-        let index = rows.firstIndex { $0.id == selection } ?? (delta > 0 ? -1 : 0)
+        let index = rows.firstIndex { $0.id == selection } ?? ((readInFilter?.index ?? 0) - (delta > 0 ? 1 : 0))
         let target = min(rows.count - 1, max(0, index + delta))
         #if os(iOS)
         selectConversation(rows[target].id, besideList: showsSplitReader)
         #else
         open(rows[target].id)
+        if readerVisible { requestReadVisit() }
         #endif
         if more && target > rows.count - 5 && !fetching { loadMore() }
     }
@@ -1513,7 +1618,10 @@ final class Workspace {
 
     func areInInbox(_ keys: [MailKey]) -> Bool {
         guard let first = keys.first else { return false }
-        if keys.count == 1 { return rows.first(where: { $0.id == first })?.isInInbox == true }
+        if keys.count == 1 {
+            if selectedRow?.id == first { return selectedRow?.isInInbox == true }
+            return rows.first(where: { $0.id == first })?.isInInbox == true
+        }
         var remaining = Set(keys)
         for row in rows {
             guard remaining.remove(row.id) != nil else { continue }
@@ -1531,6 +1639,7 @@ final class Workspace {
 
     private func change(_ request: MailRequest, label: String, advance: Bool = false) {
         guard let engine, !removingAccount, !changingAddress, let keys = request.keys, !keys.isEmpty else { return }
+        if request.action?.kind == "read", let selection, keys.contains(selection) { readVisitGeneration = nil }
         let markingDone = request.action?.kind == "archive"
         if markingDone && !canFileConversations {
             // A swipe can finish while a different conversation opens for reply.
@@ -1548,6 +1657,8 @@ final class Workspace {
         let scope = scopeGeneration
         let unified = accountId == nil
         let wasReading = readerPresented
+        let filteredRead = markingDone && folder == .unreadInbox && query.isEmpty && keys.count == 1
+            ? readInFilter?.row : nil
         var advanced: MailKey?
         #if os(macOS)
         if advance, !stale, folder == .inbox || folder == .unreadInbox, query.isEmpty, let anchor, let index {
@@ -1567,7 +1678,10 @@ final class Workspace {
         }
         #endif
         let version = selectionVersion
-        let entry = UndoEntry(id: nil, accounts: Set(keys.map(\.accountId)), anchor: anchor)
+        var entry = UndoEntry(id: nil, accounts: Set(keys.map(\.accountId)), anchor: anchor)
+        if let row = filteredRead, row.id == anchor {
+            entry.readFromUnread = MailWindow.Anchor(id: row.id, at: row.at)
+        }
         undoEntries.append(entry)
         let previous = editTask
         editTask = Task {
@@ -1606,6 +1720,8 @@ final class Workspace {
                     marked.subtract(keys)
                     if appliedSelection && marked.isEmpty { selecting = false }
                     if let selected = selection, keys.contains(selected), ["archive","trash","move"].contains(request.action?.kind ?? "") || request.op == "snooze" {
+                        resetReadVisit()
+                        updateSelectedRow()
                         mobileThread = false
                         readerPresented = false
                     }
@@ -1787,13 +1903,17 @@ final class Workspace {
         announce(label, receipt: receipt)
     }
 
-    private func finishUndoNotice(_ entry: UndoEntry, receipt: String) {
+    private func finishUndoNotice(_ entry: UndoEntry, receipt: String, inScope: Bool) {
         guard notice?.receipt == receipt else { return }
         guard let group = entry.archive?.group,
               let earlier = undoEntries.last(where: {
                   $0.archive?.group == group && $0.applies(to: accountId) && !undoing.contains($0.token)
               }), let label = earlier.archive?.text, let id = earlier.id else {
-            notice = nil
+            // Opening the thread made it read. Undo puts it in Inbox, outside the current filter.
+            if inScope, folder == .unreadInbox, query.isEmpty, let restored = entry.readFromUnread,
+               entry.anchor == restored.id, entry.applies(to: accountId) {
+                announce("Back in Inbox", restored: restored)
+            } else { notice = nil }
             return
         }
         announce(label, receipt: id)
@@ -1944,7 +2064,7 @@ final class Workspace {
                 guard engine === self.engine else { return }
                 undoEntries.removeAll { $0.token == entry.token }
                 if entry.followUp == nil { refreshCountsAfterEdit() }
-                finishUndoNotice(entry, receipt: receipt)
+                finishUndoNotice(entry, receipt: receipt, inScope: scope == scopeGeneration)
                 if let edit = entry.followUp {
                     settleFollowUp(edit.draftId, in: edit.key)
                     checkAlerts()
@@ -2045,11 +2165,20 @@ final class Workspace {
         notice = nil
     }
 
-    func announce(_ text: String, receipt: String? = nil, for time: Duration = .seconds(6)) {
+    func showRestored(_ shown: Notice) {
+        guard notice?.id == shown.id, let anchor = shown.restored, folder == .unreadInbox, query.isEmpty,
+              accountId == nil || accountId == anchor.id.accountId, accounts.contains(where: { $0.id == anchor.id.accountId }),
+              !removingAccount, !changingAddress, editor == nil, sheet == nil else { return }
+        dismissNotice(shown)
+        navigate(.inbox, account: accountId, reveal: anchor)
+    }
+
+    func announce(_ text: String, receipt: String? = nil, for time: Duration = .seconds(6),
+                  restored: MailWindow.Anchor? = nil) {
         noticeTask?.cancel()
         let send = receipt.flatMap { id in undoEntries.last(where: { $0.id == id })?.send }
         notice = Notice(message: text, receipt: receipt, sendDeadline: send?.deadline,
-                        sendDuration: send?.duration ?? .seconds(10), scheduled: send?.scheduled == true)
+                        sendDuration: send?.duration ?? .seconds(10), scheduled: send?.scheduled == true, restored: restored)
         #if os(iOS)
         if UIAccessibility.isVoiceOverRunning {
             UIAccessibility.post(notification: .announcement, argument: receipt == nil ? text : text + ". Undo available.")

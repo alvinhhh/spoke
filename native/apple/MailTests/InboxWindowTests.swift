@@ -4308,6 +4308,37 @@ final class InboxWindowTests: XCTestCase {
         await mail.engine?.shutdown()
     }
 
+    func testUnreadFilterInInboxHeader() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let suite = "Spoke.UnreadFilter." + UUID().uuidString
+        let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { settings.removePersistentDomain(forName: suite) }
+        settings.set(true, forKey: "showMailboxSidebar")
+        settings.set(false, forKey: "readerBesideList")
+        var controls: [String: CGRect] = [:]
+        let (window, controller) = inboxWindow(mail, settings: settings) { controls = $0 }
+        defer { window.close() }
+        let inbox = mail.rows.map(\.id)
+        let unread = mail.rows.filter(\.unread).map(\.id)
+        XCTAssertFalse(unread.isEmpty)
+        XCTAssertNotEqual(unread, inbox)
+        for (folder, expected) in [(MailView.unreadInbox, unread), (.inbox, inbox)] {
+            try await ready {
+                controller.view.layoutSubtreeIfNeeded()
+                return controls["inbox.unread"]?.isEmpty == false
+            }
+            let frame = try XCTUnwrap(controls["inbox.unread"])
+            XCTAssertTrue(controller.view.bounds.contains(frame))
+            try window.clickContent(frame.midX, frame.midY)
+            try await ready { mail.folder == folder && !mail.fetching && mail.rows.map(\.id) == expected }
+            XCTAssertFalse(mail.readerPresented)
+            XCTAssertTrue(mail.marked.isEmpty)
+        }
+        await mail.engine?.shutdown()
+    }
+
     func testNativeInboxAndReader() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

@@ -395,6 +395,7 @@ private struct LayoutSwitch: ToggleStyle {
 
 private struct GeneralSettings: View {
     @Environment(Workspace.self) private var model
+    @AppStorage("markReadOnOpen") private var markReadOnOpen = true
     @AppStorage("compactList") private var compact = false
     @AppStorage("readerBesideList") private var split = false
     @AppStorage("showMailShortcuts") private var showShortcuts = false
@@ -422,6 +423,10 @@ private struct GeneralSettings: View {
                     Text("Contact sidebar").frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .desktopIdentifier("settings.contact")
+                Toggle(isOn: $markReadOnOpen) {
+                    Text("Mark as read when opened").frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .accessibilityIdentifier("settings.markRead")
                 Toggle(isOn: $showShortcuts) { Text("Show shortcuts below mail").frame(maxWidth: .infinity, alignment: .leading) }
             }
             .toggleStyle(LayoutSwitch()).padding(.vertical, -4)

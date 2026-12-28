@@ -459,7 +459,10 @@ struct MailList: View {
         if marking { mark(row) }
         else if let command { command.run(row, in: model) }
         else if NSEvent.modifierFlags.contains(.shift), model.selection != nil { model.markRange(through: row.id) }
-        else { model.open(row.id) }
+        else {
+            model.open(row.id)
+            model.readSelection()
+        }
     }
     #endif
 

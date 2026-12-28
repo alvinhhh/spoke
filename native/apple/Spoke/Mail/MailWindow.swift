@@ -30,16 +30,22 @@ struct MailWindow: Sendable {
     let query: String
     let offset: Int
     let count: Int
-    private let retaining: MailRow?
+    // Scrolling to an older conversation needs only its key and date.
+    struct Anchor: Sendable {
+        let id: MailKey
+        let at: Int64
+    }
+    private let retaining: Anchor?
     private let marked: [MailRow]
     private let dueOnly: Bool
 
     init(accountId: String?, view: MailView, query: String, visible: Int, adding: Int?, retaining: MailRow? = nil,
-         marked: [MailRow] = [], dueOnly: Bool = false) {
+         marked: [MailRow] = [], dueOnly: Bool = false, reveal: Anchor? = nil) {
         self.marked = adding == nil ? marked : []
         self.dueOnly = dueOnly && view == .reminders && query.isEmpty
         self.accountId = accountId
-        self.retaining = adding == nil && (accountId == nil || accountId == retaining?.accountId) ? retaining : nil
+        let anchor = reveal ?? retaining.map { Anchor(id: $0.id, at: $0.at) }
+        self.retaining = adding == nil && (accountId == nil || accountId == anchor?.id.accountId) ? anchor : nil
         self.view = view
         self.query = query
         offset = adding == nil ? 0 : visible

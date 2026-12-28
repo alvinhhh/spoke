@@ -183,7 +183,8 @@ struct MailMessage: Codable, Equatable, Identifiable, Sendable {
     let attachments: [ComposeAttachment]
     var attachmentInfo: [AttachmentInfo?]? = nil
     let labels: [String]
-    let unread, starred: Bool
+    var unread: Bool
+    let starred: Bool
 
     func file(at index: Int) -> AttachmentInfo? {
         guard let attachmentInfo, attachmentInfo.count == attachments.count,
@@ -567,6 +568,10 @@ enum UndoSendDelay: Int, CaseIterable, Sendable {
     static let preference = "undoSendSeconds"
 }
 
+struct ViewedMessage: Encodable, Sendable {
+    let id, revision: String
+}
+
 struct MailRequest: Encodable, Sendable {
     let op: String
     var accountId, threadId, messageId, draftId: String?
@@ -578,6 +583,7 @@ struct MailRequest: Encodable, Sendable {
     var fileVersion: String?
     var includePreview: Bool?
     var keys: [MailKey]?
+    var messages: [ViewedMessage]?
     var action: MailAction?
     var receipt: String?
     var mode: ComposeMode?

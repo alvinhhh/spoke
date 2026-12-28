@@ -158,6 +158,38 @@ private struct InboxViewMenu: View {
     static let splits: [MailView] = [.inbox, .unreadInbox, .important, .needsReply, .waiting, .newsletters]
 
     var body: some View {
+        let filtered = model.folder == .unreadInbox
+        HStack(spacing: 4) {
+            menu(title: filtered ? MailView.inbox.title : model.heading)
+            if filtered || model.folder == .inbox {
+                Button {
+                    model.navigate(filtered ? .inbox : .unreadInbox, account: model.accountId)
+                } label: {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 5) {
+                            if !filtered { Image(systemName: "line.3.horizontal.decrease") }
+                            Text("Unread")
+                            if filtered { Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)) }
+                        }.fixedSize()
+                        Image(systemName: filtered ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                            .font(.system(size: 14))
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(filtered ? MailColor.accent : MailColor.read)
+                    .padding(.horizontal, 7).frame(minWidth: 28, minHeight: 28)
+                    .background(filtered ? MailColor.wash : .clear, in: RoundedRectangle(cornerRadius: 7))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(QuietButton())
+                .accessibilityLabel(filtered ? "Show all inbox mail" : "Show unread mail")
+                .accessibilityAddTraits(filtered ? .isSelected : [])
+                .desktopIdentifier("inbox.unread")
+                .help(filtered ? "Show all inbox mail" : "Show unread mail")
+            }
+        }
+    }
+
+    private func menu(title: String) -> some View {
         Menu {
             ForEach(Self.splits) { folder in
                 Button {
@@ -172,7 +204,7 @@ private struct InboxViewMenu: View {
             }
         } label: {
             HStack(alignment: .center, spacing: 7) {
-                Text(model.heading).font(.system(size: 18, weight: .semibold))
+                Text(title).font(.system(size: 18, weight: .semibold))
                 Image(systemName: "chevron.down").font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(MailColor.secondary)
             }

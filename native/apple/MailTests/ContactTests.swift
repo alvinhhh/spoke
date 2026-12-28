@@ -30,6 +30,148 @@ final class ContactTests: XCTestCase {
         }
     }
 
+    private func unreadQuote(in view: MailView = .inbox, query: String = "") async throws -> (Workspace, MailEngine) {
+        let (mail, engine) = try await sample()
+        let _: MailReceipt = try await engine.call(.init(op: "mutate", keys: [quote], action: .read(false)), lane: .write)
+        let inbox: MailPage = try await engine.call(.init(op: "list", view: view, query: query))
+        mail.loading = false
+        mail.folder = view
+        mail.query = query
+        mail.rows = inbox.rows
+        XCTAssertEqual(mail.selectedRow?.unread, true)
+        return (mail, engine)
+    }
+
+    private func awaitRead(_ ready: () -> Bool) async throws {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !ready() {
+            guard ContinuousClock.now < deadline else { throw MailFailure(code: "timeout") }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
+    func testOnlyAnExplicitOpenMarksReadAndManualUnreadSurvivesRefresh() async throws {
+        let (mail, engine) = try await unreadQuote()
+        mail.open(quote)
+        try await awaitRead { !mail.messages.isEmpty }
+        let prefetched: MailPage = try await engine.call(.init(op: "list", view: .inbox), lane: .write)
+        XCTAssertTrue(prefetched.rows.contains { $0.id == quote && $0.unread })
+        mail.readSelection()
+        try await awaitRead { mail.selectedRow?.unread == false }
+        XCTAssertNil(mail.notice)
+        XCTAssertFalse(mail.canUndo)
+        mail.perform(.read(false), label: "Marked unread")
+        try await awaitRead { mail.selectedRow?.unread == true && mail.canUndo }
+        let receipt = try XCTUnwrap(mail.notice?.receipt)
+        mail.open(quote)
+        try await awaitRead { mail.messages.contains(where: { $0.unread }) && !mail.fetching }
+        let refreshed: MailPage = try await engine.call(.init(op: "list", view: .inbox), lane: .write)
+        XCTAssertTrue(refreshed.rows.contains { $0.id == quote && $0.unread })
+        XCTAssertEqual(mail.notice?.receipt, receipt)
+    }
+
+    #if os(macOS)
+    func testEscapeThenUWinsBeforeTheReadCommit() async throws {
+        let (mail, engine) = try await unreadQuote()
+        mail.open(quote)
+        try await awaitRead { !mail.messages.isEmpty }
+        mail.readSelection()
+        mail.readerPresented = false
+        XCTAssertFalse(MailCommand.marksRead(in: mail))
+        MailCommand.read.run(in: mail)
+        let success = await mail.waitForEdits()
+        XCTAssertTrue(success)
+        let inbox: MailPage = try await engine.call(.init(op: "list", view: .inbox))
+        XCTAssertTrue(inbox.rows.contains { $0.id == quote && $0.unread })
+    }
+    #endif
+
+    func testReadVisitRespectsOptOutAndDismissalBeforeLoad() async throws {
+        let (mail, engine) = try await unreadQuote()
+        mail.markReadOnOpen = false
+        mail.open(quote)
+        mail.readSelection()
+        try await awaitRead { !mail.messages.isEmpty }
+        mail.markReadOnOpen = true
+        mail.messages = []
+        mail.open(quote)
+        mail.readSelection()
+        mail.readerPresented = false
+        mail.mobileThread = false
+        try await awaitRead { !mail.messages.isEmpty }
+        let inbox: MailPage = try await engine.call(.init(op: "list", view: .inbox), lane: .write)
+        XCTAssertTrue(inbox.rows.contains { $0.id == quote && $0.unread })
+    }
+
+    func testReadConversationStaysOpenAfterLeavingUnreadResults() async throws {
+        for (view, query) in [(MailView.unreadInbox, ""), (.inbox, "is:unread")] {
+            let (mail, _) = try await unreadQuote(in: view, query: query)
+            mail.open(quote)
+            mail.readSelection()
+            try await awaitRead { !mail.rows.contains { $0.id == quote } && !mail.fetching }
+            XCTAssertTrue(mail.readerVisible)
+            XCTAssertEqual(mail.selectedRow?.id, quote)
+            XCTAssertFalse(mail.messages.isEmpty)
+            XCTAssertTrue(mail.canMarkDone([quote]))
+            XCTAssertFalse(mail.canUndo)
+            mail.readerPresented = false
+            mail.mobileThread = false
+            XCTAssertNotEqual(mail.selectedRow?.id, quote)
+        }
+    }
+
+    func testOpeningDoesNotStealUndoFromAStarOnTheSameConversation() async throws {
+        let (mail, _) = try await unreadQuote()
+        let starred = try XCTUnwrap(mail.selectedRow).starred
+        mail.perform(.star(!starred), label: "Star")
+        try await awaitRead { mail.selectedRow?.starred == !starred && mail.canUndo }
+        let receipt = try XCTUnwrap(mail.notice?.receipt)
+        mail.open(quote)
+        mail.readSelection()
+        try await awaitRead { mail.selectedRow?.unread == false }
+        XCTAssertEqual(mail.notice?.receipt, receipt)
+        mail.undoLast()
+        try await awaitRead { mail.selectedRow?.starred == starred && !mail.fetching }
+        XCTAssertEqual(mail.selectedRow?.unread, false)
+    }
+
+    func testDoneFromUnreadFilesJustTheConversationStillOnScreen() async throws {
+        let (mail, engine) = try await unreadQuote(in: .unreadInbox)
+        let rest = mail.rows.filter { $0.id != quote }.map(\.id)
+        mail.open(quote)
+        mail.readSelection()
+        try await awaitRead { !mail.rows.contains { $0.id == quote } && !mail.fetching }
+        XCTAssertEqual(mail.activeKeys, [quote])
+        mail.perform(.archive, label: "Done")
+        let filed = await mail.waitForEdits()
+        XCTAssertTrue(filed)
+        try await awaitRead { mail.canUndo && !mail.fetching }
+        let done: MailPage = try await engine.call(.init(op: "list", view: .archive))
+        XCTAssertTrue(done.rows.contains { $0.id == quote && !$0.unread })
+        XCTAssertEqual(mail.rows.map(\.id), rest)
+        XCTAssertNotEqual(mail.selectedRow?.id, quote)
+        mail.undoLast()
+        let restored = await mail.waitForEdits()
+        XCTAssertTrue(restored)
+        try await awaitRead { !mail.canUndo && !mail.working && !mail.fetching }
+        let inbox: MailPage = try await engine.call(.init(op: "list", view: .inbox), lane: .write)
+        XCTAssertTrue(inbox.rows.contains { $0.id == quote && !$0.unread })
+        XCTAssertEqual(mail.folder, .unreadInbox)
+        XCTAssertEqual(mail.rows.map(\.id), rest)
+        let notice = try XCTUnwrap(mail.notice)
+        XCTAssertEqual(notice.message, "Back in Inbox")
+        XCTAssertEqual(notice.restored?.id, quote)
+        let scope = mail.accountId
+        mail.showRestored(notice)
+        try await awaitRead { mail.folder == .inbox && !mail.fetching }
+        XCTAssertEqual(mail.selectedRow?.id, quote)
+        XCTAssertEqual(mail.accountId, scope)
+        XCTAssertNil(mail.notice)
+        mail.navigate(.unreadInbox, account: scope)
+        mail.showRestored(notice)
+        XCTAssertEqual(mail.folder, .unreadInbox)
+    }
+
     func testUnreadCountsMatchTheUnifiedListAndRespectAccountScope() async throws {
         let (mail, engine) = try await sample()
         for scope: String? in [nil, "personal", "work"] {

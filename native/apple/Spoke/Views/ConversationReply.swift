@@ -5,8 +5,11 @@ extension EditorSession.ReplySource {
     /// Reuse only the complete pair still on screen. A resumed draft can come
     /// from a different conversation or an older version of the same message.
     func previous(in messages: [MailMessage]) -> MailMessage? {
-        guard newer == 0, earlier == 1, messages.count == 2,
-              messages.last == message, message.reviewable,
+        // Opening the thread can flip the read flag between the reader
+        // snapshot and the reply lookup. All other fields must still agree.
+        guard newer == 0, earlier == 1, messages.count == 2, var latest = messages.last else { return nil }
+        latest.unread = message.unread
+        guard latest == message, message.reviewable,
               let first = messages.first, first.reviewable,
               first.accountId == message.accountId, first.threadId == message.threadId,
               first.id != message.id, first.at < message.at ||

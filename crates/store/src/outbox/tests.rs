@@ -74,6 +74,79 @@ fn state(m: &Mailbox, draft: &str) -> Option<String> {
         .optional()
         .unwrap()
 }
+
+#[test]
+fn recipient_preview_follows_the_exact_queued_copy() {
+    let mut m = mailbox();
+    let mut letter = draft("one", "Private body");
+    letter.cc = "copy@example.com".into();
+    letter.bcc = "blind@example.com".into();
+    compose(&m, &letter);
+    let queued = m.queue(&letter, 110).unwrap();
+    assert_eq!(queued.to_preview, MAYA);
+    assert_eq!(
+        m.outbox().unwrap().as_slice(),
+        std::slice::from_ref(&queued)
+    );
+    let wire = serde_json::to_string(&queued).unwrap();
+    assert!(!wire.contains("copy@") && !wire.contains("blind@") && !wire.contains(&letter.body));
+    // A database created by an earlier client has no recipient projection.
+    m.db.execute_batch("DROP TABLE outbox_recipients").unwrap();
+    reopen(&m);
+    reopen(&m);
+    assert_eq!(m.outbox().unwrap()[0], queued);
+    let moved = m
+        .reschedule_send(&letter.id, &queued.ticket, 250, 115)
+        .unwrap();
+    assert_eq!(moved.to_preview, MAYA);
+    assert_ne!(moved.ticket, queued.ticket);
+    let restored = m
+        .cancel_if_current(&letter.id, Some(&moved.ticket), None)
+        .unwrap();
+    assert_eq!(restored.bcc, letter.bcc);
+    fn recipient_count(m: &Mailbox) -> i64 {
+        m.db.query_row("SELECT count(*) FROM outbox_recipients", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .unwrap()
+    }
+    assert_eq!(recipient_count(&m), 0);
+    let mut next = edited(&restored, "New body");
+    next.to = "next@example.com".into();
+    m.save(&next, 120).unwrap();
+    let again = m.queue(&next, 122).unwrap();
+    assert_eq!(again.to_preview, next.to);
+    assert_eq!(m.outbox().unwrap(), std::slice::from_ref(&again));
+    let sent = m.claim(again.due).unwrap().unwrap();
+    assert!(m.confirm_sent(&sent.internet_id).unwrap());
+    reopen(&m);
+    assert!(m.outbox().unwrap().is_empty());
+    assert_eq!(recipient_count(&m), 0);
+}
+
+#[test]
+fn same_subject_messages_keep_their_own_recipients_across_restart() {
+    let mut m = mailbox();
+    let first = draft("one", "First message");
+    let mut second = draft("two", "Second message");
+    second.to = (0..28)
+        .map(|i| format!("recipient{i}@example.com"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert_eq!(first.subject, second.subject);
+    compose(&m, &first);
+    compose(&m, &second);
+    let a = m.queue(&first, 110).unwrap();
+    let b = m.queue(&second, 120).unwrap();
+    assert_eq!(a.to_preview, MAYA);
+    assert_eq!(b.to_preview, format!("{}…", &second.to[..500]));
+    m.db.execute_batch("DROP TABLE outbox_recipients").unwrap();
+    reopen(&m);
+    assert_eq!(m.outbox().unwrap(), [a, b]);
+    assert_eq!(m.claim(130).unwrap().unwrap().draft.to, first.to);
+    assert_eq!(m.claim(130).unwrap().unwrap().draft.to, second.to);
+}
+
 /// Everything this module stores, row by row.
 fn dump(db: &Connection) -> Vec<String> {
     let mut rows = Vec::new();
@@ -82,6 +155,7 @@ fn dump(db: &Connection) -> Vec<String> {
         "origins",
         "outbox",
         "outbox_tickets",
+        "outbox_recipients",
         "reminders",
         "attempts",
         "attempt_content",

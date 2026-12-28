@@ -66,6 +66,9 @@ pub struct Outbox {
     pub done_after_send: bool,
     pub ticket: String,
     pub subject: String,
+    /// For display in the outbox only. Never used to address or identify a send.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub to_preview: String,
     pub due: i64,
     pub state: String,
 }
@@ -594,6 +597,11 @@ impl Mailbox {
                 self.generation
             ],
         )?;
+        let recipient = d.to.chars().take(501).collect::<String>();
+        tx.execute(
+            "INSERT INTO outbox_recipients(draft,recipient) VALUES(?1,?2)",
+            params![d.id, recipient],
+        )?;
         if done {
             filing::capture(&tx, d, &internet_id, self.account.sample)?;
         }
@@ -626,6 +634,7 @@ impl Mailbox {
             done_after_send: done && state == "queued",
             ticket,
             subject: d.subject.clone(),
+            to_preview: overview::address_preview(Some(recipient)),
             due,
             state: state.into(),
         })
@@ -701,6 +710,7 @@ impl Mailbox {
             done_after_send,
             ticket: next,
             subject: d.subject,
+            to_preview: overview::address_preview(Some(d.to)),
             due: until,
             state: "queued".into(),
         })
@@ -713,8 +723,9 @@ impl Mailbox {
                     q.state='queued' AND EXISTS(
                         SELECT 1 FROM outbox_filing f JOIN drafts d ON d.id=f.draft AND d.revision=f.revision
                         WHERE f.draft=q.id AND f.ticket=t.ticket AND f.internet_id=q.internet_id AND f.tid=q.tid
-                    )
+                    ),r.recipient
              FROM outbox q LEFT JOIN outbox_tickets t ON t.draft=q.id
+             LEFT JOIN outbox_recipients r ON r.draft=q.id
              WHERE q.state<>'submitted' ORDER BY q.due,q.id",
         )?;
         let rows = s.query_map([], |r| {
@@ -727,6 +738,7 @@ impl Mailbox {
                 ticket: r.get(4)?,
                 thread_id: r.get(5)?,
                 done_after_send: r.get(6)?,
+                to_preview: overview::address_preview(r.get(7)?),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

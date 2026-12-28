@@ -24,7 +24,7 @@ pub struct DraftRow {
 }
 
 // Keep the first 500 characters. Make truncation visible even when the row wraps.
-fn copies_preview(value: Option<String>) -> String {
+pub(crate) fn address_preview(value: Option<String>) -> String {
     let mut text = value.unwrap_or_default();
     if text.trim().is_empty() {
         return String::new();
@@ -111,8 +111,8 @@ impl Mailbox {
             .query_row(params![&row.id, row.revision, thread], |r| {
                 Ok((
                     mail::draft_excerpt(&r.get::<_, String>(0)?),
-                    copies_preview(r.get(1)?),
-                    copies_preview(r.get(2)?),
+                    address_preview(r.get(1)?),
+                    address_preview(r.get(2)?),
                 ))
             })
             .optional()?

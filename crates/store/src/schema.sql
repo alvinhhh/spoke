@@ -417,3 +417,24 @@ WHEN NEW.revision<>OLD.revision OR NEW.conflict=3
 BEGIN
     DELETE FROM outbox_filing WHERE draft=NEW.id;
 END;
+
+-- The inbox fetches queue summaries frequently. Keep the To line separate
+-- from the serialized message, and only while it is in the outbox.
+CREATE TABLE IF NOT EXISTS outbox_recipients (
+    draft TEXT PRIMARY KEY REFERENCES outbox(id) ON DELETE CASCADE,
+    recipient TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS retire_outbox_recipient AFTER UPDATE OF state ON outbox
+WHEN NEW.state='submitted'
+BEGIN
+    DELETE FROM outbox_recipients WHERE draft=NEW.id;
+END;
+
+-- Older clients did not save this field. Read each pending payload once.
+-- The extra character tells the reader when to show an ellipsis.
+INSERT INTO outbox_recipients(draft,recipient)
+SELECT q.id, CASE WHEN json_valid(q.payload)
+    THEN coalesce(substr(json_extract(q.payload,'$.to'),1,501),'') ELSE '' END
+FROM outbox q WHERE q.state<>'submitted' AND NOT EXISTS (
+    SELECT 1 FROM outbox_recipients r WHERE r.draft=q.id
+);

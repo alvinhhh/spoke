@@ -12,10 +12,16 @@ internal static class SendUndoTests
         ("a refused or expired send undo is final", Refused),
         ("a lost send undo answer restores only a withdrawn draft as sent", LostAnswer),
         ("an unanswered send undo retries the same ticket and never guesses", Unanswered),
-        ("a second send undo cannot join the first", Concurrent)
+        ("a second send undo cannot join the first", Concurrent),
+        ("a new send time names one ticket and keeps the message queued", Rescheduled),
+        ("a stale ticket cannot change the send time", StaleReschedule)
     ];
-    // Needs the real engine and its sample mail, so it is left out of --contract-only.
-    public static readonly (string Name, string Op, Func<Task> Run) Newer = ("send undo across two accounts in sample mail", "sendState", TwoAccounts);
+    // Need the real engine and its sample mail, so they are left out of --contract-only.
+    public static readonly (string Name, string Op, Func<Task> Run)[] Newer =
+    [
+        ("send undo across two accounts in sample mail", "sendState", TwoAccounts),
+        ("a new send time in sample mail", "rescheduleSend", RescheduledSample)
+    ];
 
     private const long Start = 2_000_000_000;
     private static readonly Draft Letter = new("d1", "work", "thread", "kim@client.example", "lee@client.example",
@@ -197,6 +203,105 @@ internal static class SendUndoTests
         await Fails("changed", undo.Withdraw);
         release.Set();
         That((await first).Matches(Letter) && OnlyCancels(engine, 1) && engine.Calls.Length == 1, "The button and the key together withdraw once");
+    }
+
+    private static async Task Rescheduled()
+    {
+        const long until = Start + 86_400;
+        var waiting = Queued with { ThreadId = "thread", DoneAfterSend = true };
+        var engine = new Recorder(new Script().On("rescheduleSend", r => waiting with
+        {
+            Due = r.GetProperty("until").GetInt64(), Ticket = "ticket-2"
+        }).On("cancelSend", _ => Letter));
+        await using var mail = new Mail(engine);
+        var undo = new SendUndo(mail, waiting, Letter, () => Start);
+        var moved = await mail.RescheduleSend(waiting, until);
+        That(moved == waiting with { Due = until, Ticket = "ticket-2" } && moved.State == "queued" && moved.FilingNote == "Done after sending",
+            "The same message stays queued for the new time, with its Done choice and a new ticket");
+        That(engine.Calls.Single().Request.GetRawText() ==
+            $$"""{"op":"rescheduleSend","accountId":"work","draftId":"d1","ticket":"ticket-1","until":{{until}}}""",
+            "One request names the account, draft, ticket and time, and nothing is withdrawn or queued again");
+        That(undo.Matches(waiting) && !undo.Matches(moved), "The Undo of the earlier ticket doesn't claim the moved send");
+        var restored = await new SendUndo(mail, moved, Letter, () => Start).Withdraw();
+        var withdrawal = engine.Calls.Last();
+        That(restored.Matches(Letter) && withdrawal.Op == "cancelSend" && withdrawal.Request.GetProperty("ticket").GetString() == "ticket-2",
+            "Taking the moved send back names its new ticket");
+
+        engine.Clear();
+        foreach (var ticket in new[] { "", " " })
+            await Fails("conflict", () => mail.RescheduleSend(waiting with { Ticket = ticket }, until));
+        That(engine.Calls.Length == 0, "A send without a ticket is never moved");
+
+        var other = new Recorder(new Script().On("rescheduleSend", _ => waiting with { DraftId = "d2", Ticket = "ticket-2" }));
+        await using var wrong = new Mail(other);
+        await Fails("wrongAccount", () => wrong.RescheduleSend(waiting, until));
+        other = new Recorder(new Script().On("rescheduleSend", _ => waiting with { AccountId = "personal", Ticket = "ticket-2" }));
+        await using var elsewhere = new Mail(other);
+        await Fails("wrongAccount", () => elsewhere.RescheduleSend(waiting, until));
+
+        foreach (var answer in new[]
+        {
+            moved with { Ticket = waiting.Ticket }, moved with { Ticket = " " }, moved with { Due = until + 1 },
+            moved with { State = "sending" }, moved with { ThreadId = "another" }, moved with { DoneAfterSend = false }
+        })
+        {
+            await using var invalid = new Mail(new Recorder(new Script().On("rescheduleSend", _ => answer)));
+            await Fails("internal", () => invalid.RescheduleSend(waiting, until));
+        }
+    }
+
+    private static async Task StaleReschedule()
+    {
+        var current = Queued with { Due = Start + 3600 };
+        var first = current;
+        int issued = 1;
+        var engine = new Recorder(new Script().On("rescheduleSend", r =>
+        {
+            if (r.GetProperty("ticket").GetString() != current.Ticket) throw new MailException("conflict");
+            return current = current with { Due = r.GetProperty("until").GetInt64(), Ticket = $"ticket-{++issued}" };
+        }).On("outbox", _ => new[] { current }));
+        await using var mail = new Mail(engine);
+        var moved = await mail.RescheduleSend(first, Start + 7200);
+        That(moved is { Ticket: "ticket-2", Due: Start + 7200 }, "The first change gets the next ticket");
+        await Fails("conflict", () => mail.RescheduleSend(first, Start + 9000));
+        That((await mail.Outbox()).Single() == moved, "A refused change leaves the message queued for the time of its current ticket");
+        That(engine.Count("rescheduleSend") == 2 && engine.Calls.All(c => c.Op is "rescheduleSend" or "outbox"),
+            "A stale ticket is asked once, and nothing is withdrawn, queued or sent because of it");
+        var again = await mail.RescheduleSend(moved, Start + 9000);
+        That(again is { Ticket: "ticket-3", Due: Start + 9000 } && (await mail.Outbox()).Single() == again, "The current ticket still moves it");
+    }
+
+    // A scheduled reply moves to a later time without leaving the queue, and only its current ticket can move or withdraw it.
+    private static async Task RescheduledSample()
+    {
+        await using var store = await Store.Sample();
+        var mail = store.Mail;
+        long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var reply = await mail.Compose("work", ComposeMode.Reply, "quote");
+        var session = await DraftSession.Open(mail, reply with { To = "kim@client.example", Body = "Later", SendAt = now + 3600 }, false);
+        var queued = await session.Queue(session.Current);
+        store.Engine.Clear();
+
+        var moved = await mail.RescheduleSend(queued, now + 7200);
+        That(moved == queued with { Due = now + 7200, Ticket = moved.Ticket } && moved.State == "queued" &&
+            !string.IsNullOrWhiteSpace(moved.Ticket) && moved.Ticket != queued.Ticket, "The same send waits for the new time under a new ticket");
+        That((await mail.Outbox()).Single() == moved, "Outbox lists it once, with the new time");
+
+        static async Task Refused(Func<Task> work)
+        {
+            try { await work(); }
+            catch (MailException) { return; }
+            throw new InvalidOperationException("Expected a refusal");
+        }
+        await Refused(() => mail.RescheduleSend(queued, now + 9000));
+        await Refused(() => mail.RescheduleSend(moved, now + 5));
+        await Fails("conflict", () => mail.CancelSend(queued));
+        That((await mail.Outbox()).Single() == moved, "A stale ticket or a time that is too close changes nothing");
+        That(store.Engine.Calls.All(c => c.Op is not ("queue" or "queueAndDone" or "tick")), "Changing the time sends and queues nothing");
+
+        var restored = await mail.CancelSend(moved);
+        That(restored.Id == moved.DraftId && restored.AccountId == "work" && (await mail.Outbox()).Length == 0,
+            "The new ticket still returns the message to editing");
     }
 
     // Two replies wait, Undo takes back the later one, and the other is reopened from Outbox after changing folders.

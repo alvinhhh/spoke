@@ -282,6 +282,15 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             if (outbox[request.text("draftId")]?.state !in setOf("queued", "failed")) throw MailError("uncertain")
             outbox -= request.text("draftId"); json(drafts.getValue(request.text("draftId")))
         }
+        "rescheduleSend" -> {
+            val item = outbox[request.text("draftId")]
+            val until = request.long("until")
+            if (item == null || item.accountId != request.text("accountId") || item.ticket != request.text("ticket") ||
+                item.state != "queued") throw MailError("conflict")
+            if (until < now() + 10 || drafts[item.draftId]?.remindAt?.let { until >= it } == true) throw MailError("invalid")
+            drafts[item.draftId]?.let { drafts[item.draftId] = it.copy(sendAt = until) }
+            json(item.copy(due = until, ticket = "send-" + ++tickets).also { outbox[item.draftId] = it })
+        }
         "abandon" -> {
             if (request["confirmed"] != JsonPrimitive(true)) throw MailError("uncertain")
             outbox -= request.text("draftId"); json(drafts.getValue(request.text("draftId")))

@@ -353,9 +353,12 @@ internal val CellInset = Modifier.fillMaxWidth().padding(horizontal = Edge - 12.
 /** Offers a few likely times, then any date and time. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable internal fun TimeSheet(title: String, options: List<TimeOption>, now: Long, dismiss: () -> Unit,
-                                   clear: Pair<String, () -> Unit>? = null, note: String? = null, choose: (Long) -> Unit) {
+                                   clear: Pair<String, () -> Unit>? = null, note: String? = null, current: Long? = null,
+                                   choose: (Long) -> Unit) {
     val clock = rememberClock()
-    val start = remember { clock.at(now).plusHours(1) }
+    val soonest = remember { clock.at(now).plusHours(1) }
+    // Changing a time starts from the one that is already set.
+    val start = remember { current?.let(clock::at)?.takeIf { it > soonest } ?: soonest }
     var custom by remember { mutableStateOf(false) }
     var day by remember { mutableStateOf<LocalDate?>(null) }
     val date = day
@@ -367,9 +370,9 @@ internal val CellInset = Modifier.fillMaxWidth().padding(horizontal = Edge - 12.
         clear?.let { (text, action) -> Line(text) { leave(action) } }
         if (note != null) Text(note, Modifier.padding(horizontal = Edge, vertical = 8.dp),
             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-    } else if (date == null) DayDialog("Choose time", start.toLocalDate(), start.toLocalDate(), dismiss) { day = it }
+    } else if (date == null) DayDialog("Choose time", start.toLocalDate(), soonest.toLocalDate(), dismiss) { day = it }
     else {
-        val state = rememberTimePickerState(start.hour, 0, DateFormat.is24HourFormat(LocalContext.current))
+        val state = rememberTimePickerState(start.hour, if (start == soonest) 0 else start.minute, DateFormat.is24HourFormat(LocalContext.current))
         TimePickerDialog(onDismissRequest = dismiss, title = { Text("Choose a time", Modifier.padding(bottom = 16.dp)) }, confirmButton = {
             TextButton(onClick = {
                 dismiss()

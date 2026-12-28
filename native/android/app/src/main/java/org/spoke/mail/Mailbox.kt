@@ -191,8 +191,8 @@ internal class Mailbox(
     private var beneath = Place.Mail
     private var otherNotice by mutableStateOf<Notice?>(null)
     private val archiveNotices = ArchiveNotices { notice === it }
-    private val sendNotices = SendNotices(scope, host, eligible = { owner ->
-        !removing && account(owner.id) == owner && (filter == null || filter == owner.id)
+    private val sendNotices = SendNotices(scope, host, eligible = { owner, item ->
+        !removing && canChangeSend(item) && account(owner.id) == owner && (filter == null || filter == owner.id)
     }) { finishSendNotice(it, performed = true) }
     val sendUndo: Notice? get() = sendNotices.current
     var notice: Notice?
@@ -1548,13 +1548,18 @@ internal class Mailbox(
                 })
                 closed()
             }
-            host.schedule(sample, item.due)
+            expectSend(item.accountId, item.due)
             if (reminder != null) host.schedule(sample, reminder)
-            if (!sample) sync.expect(item.accountId, item.due)
         }
     }
+    private fun expectSend(accountId: String, due: Long) {
+        host.schedule(sample, due)
+        if (!sample) sync.expect(accountId, due)
+    }
     private var takeBackVersion = 0L
-    private val recovering = mutableSetOf<Outbox>()
+    private var changingSends by mutableStateOf(emptySet<Outbox>())
+    /** False while this send is being taken back or moved to another time. */
+    fun canChangeSend(item: Outbox) = changingSends.none(item::sameSend)
     private fun takeBack(accountId: String, inDrafts: String, action: suspend () -> Draft?): Job {
         // Always recover the draft. A new compose request or mailbox change only supersedes opening it.
         val version = composeVersion
@@ -1572,9 +1577,9 @@ internal class Mailbox(
     /** Takes a message back out of the outbox, if it has not started sending. */
     fun recover(item: Outbox) {
         if (!scope.isActive || removing || account(item.accountId) == null || (filter != null && filter != item.accountId) ||
-            item.state !in setOf("queued", "failed") || item.ticket.isBlank() || recovering.any(item::sameSend)) return
+            item.state !in setOf("queued", "failed") || item.ticket.isBlank() || !canChangeSend(item)) return
         sendNotices.retire(item)
-        recovering += item
+        changingSends += item
         val previous = notice
         takeBack(item.accountId, "Not sent. The message is in Drafts.") {
             try { engine.cancelSend(item) } catch (e: MailError) {
@@ -1586,7 +1591,46 @@ internal class Mailbox(
                 // A late result must not take the action away from a newer send or dialog.
                 if (notice === previous || notice?.action == null) notice = Notice(problem)
                 null
-            } finally { recovering -= item }
+            } finally { changingSends -= item }
+        }
+    }
+    /** Moves a queued message to another time. It never leaves the outbox. */
+    fun reschedule(item: Outbox, until: Long) {
+        if (!scope.isActive || removing || account(item.accountId) == null || (filter != null && filter != item.accountId) ||
+            item.state != "queued" || item.ticket.isBlank() || until == item.due || !canChangeSend(item)) return
+        if (until < now() + 10) { notice = Notice("Choose a future time."); return }
+        // Hide Undo while the write is pending. A rejected date keeps the original deadline.
+        val previous = notice
+        changingSends += item
+        // Background work must learn the new time even if this window closes first.
+        work(host.scope) {
+            var rejected = false
+            val problem = try {
+                val moved = engine.rescheduleSend(item, until)
+                expectSend(moved.accountId, moved.due)
+                // Its old ticket is gone. The row must work even if the refresh below fails.
+                outbox = outbox.map { if (it.sameSend(item)) moved else it }.sortedBy { it.due }
+                null
+            } catch (e: MailError) {
+                rejected = e.code == "invalid"
+                when (e.code) {
+                    "invalid" -> "Choose a future time before the follow-up."
+                    "conflict", "unavailable" -> "Send changed elsewhere. Check Drafts and Outbox."
+                    "uncertain", "sending" -> "Too late to change the time. This message is already being sent."
+                    else -> {
+                        // The change may have been saved. Waking up for nothing is harmless.
+                        expectSend(item.accountId, until)
+                        "Couldn’t confirm the new time. Check Outbox."
+                    }
+                }
+            } finally {
+                if (!rejected) sendNotices.retire(item)
+                changingSends -= item
+                refreshBoxes()
+            }
+            // A late result must not take the action away from a newer send or dialog.
+            if (problem != null) { if (notice?.action == null || (rejected && notice === previous)) notice = Notice(problem) }
+            else if (notice?.action == null && (filter == null || filter == item.accountId)) notice = Notice("Send time changed")
         }
     }
     /** For a message that may have been delivered. Call only after saying so. */

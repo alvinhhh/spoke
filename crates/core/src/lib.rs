@@ -1071,6 +1071,24 @@ impl Engine {
                 }
                 return value(&items);
             }
+            RescheduleSend {
+                account_id,
+                draft_id,
+                ticket,
+                until,
+            } => {
+                let item = state
+                    .store
+                    .mailbox_mut(&account_id)?
+                    .reschedule_send(&draft_id, &ticket, until, clock)?;
+                if let Some(thread_id) = &item.thread_id {
+                    state.changed(vec![ThreadKey {
+                        account_id,
+                        thread_id: thread_id.clone(),
+                    }]);
+                }
+                return value(&item);
+            }
             CancelSend {
                 account_id,
                 draft_id,

@@ -507,6 +507,31 @@ class EngineTest {
         engine.close()
     }
 
+    @Test fun reschedulingSendsOneTicketedRequestAndChecksWhatComesBack() = runBlocking {
+        val item = Outbox("work", "d", "Subject", NOW + 60, "queued", "old", threadId = "quote", doneAfterSend = true)
+        val moved = item.copy(due = NOW + 3600, ticket = "new")
+        var answer = moved
+        val requests = mutableListOf<JsonObject>()
+        val engine = Engine(Fake { requests += it; ok(Json.encodeToJsonElement(answer).toString()) }, 1)
+        assertEquals(moved, engine.rescheduleSend(item, NOW + 3600))
+        assertEquals(buildJsonObject {
+            put("op", "rescheduleSend"); put("accountId", "work"); put("draftId", "d"); put("ticket", "old"); put("until", NOW + 3600)
+        }, requests.single())
+        for ((wrong, code) in listOf(
+            moved.copy(accountId = "personal") to "wrongAccount", moved.copy(draftId = "other") to "wrongAccount",
+            moved.copy(state = "sending") to "internal", moved.copy(due = item.due) to "internal",
+            moved.copy(ticket = "") to "internal", moved.copy(ticket = "old") to "internal",
+            moved.copy(threadId = "different") to "internal", moved.copy(doneAfterSend = false) to "internal",
+        )) {
+            answer = wrong
+            assertEquals(code, runCatching { engine.rescheduleSend(item, NOW + 3600) }.exceptionOrNull()?.code)
+        }
+        val before = requests.size
+        assertEquals("conflict", runCatching { engine.rescheduleSend(item.copy(ticket = ""), NOW + 3600) }.exceptionOrNull()?.code)
+        assertEquals(before, requests.size)
+        engine.close()
+    }
+
     @Test fun queuedRepliesMatchOnlyTheirOwnAccountAndThread() {
         val reply = Outbox("work", "d", "Subject", NOW, "queued", "t", threadId = "quote")
         val sooner = reply.copy(draftId = "sooner", due = NOW - 60)

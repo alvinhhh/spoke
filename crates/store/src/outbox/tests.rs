@@ -6,6 +6,7 @@ use spoke_model::{Account, Page, Provider};
 mod copies;
 mod model;
 mod rename;
+mod reschedule;
 
 const ME: &str = "studio@northwind.example";
 const MAYA: &str = "maya@paper.example";

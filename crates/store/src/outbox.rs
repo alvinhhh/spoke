@@ -582,6 +582,81 @@ impl Mailbox {
             state: state.into(),
         })
     }
+    /// Move one queued send without replacing its delivery attempt or recapturing the inbox.
+    pub fn reschedule_send(
+        &mut self,
+        id: &str,
+        ticket: &str,
+        until: i64,
+        now: i64,
+    ) -> Result<Outbox> {
+        if until < now.saturating_add(10) || until > 253_402_300_799 {
+            return Err(Error::Invalid);
+        }
+        let tx = self.db.transaction()?;
+        let next = random_id();
+        if tx.execute(
+            "UPDATE outbox_tickets SET ticket=?3 WHERE draft=?1 AND ticket=?2",
+            params![id, ticket, next],
+        )? != 1
+        {
+            return Err(Error::Conflict);
+        }
+        let (raw, internet_id, reminder): (String, String, Option<i64>) = tx
+            .query_row(
+                "SELECT q.payload,q.internet_id,a.remind_at FROM outbox q
+                 JOIN attempts a ON a.internet_id=q.internet_id AND a.draft=q.id
+                 WHERE q.id=?1 AND q.owner=?2 AND q.state='queued'
+                 AND a.claim IS NULL AND a.sent_at IS NULL",
+                params![id, self.generation],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or(Error::Uncertain)?;
+        let mut d: Draft = parse(&raw)?;
+        drop(raw);
+        if d.id != id || d.account_id != self.account.id {
+            return Err(Error::WrongAccount);
+        }
+        if d.remind_at.is_some_and(|at| at <= until) || reminder.is_some_and(|at| at <= until) {
+            return Err(Error::Invalid);
+        }
+        if senders::copy_already_sent(&tx, &d)? || checks::unreviewed_send(&tx, id)?.is_some() {
+            return Err(Error::Uncertain);
+        }
+        // Cancellation returns the queue payload, while reopening reads the saved draft.
+        // Keep their content revision and the provider's retry deadline intact.
+        d.send_at = Some(until);
+        let payload = json(&d)?;
+        if tx.execute(
+            "UPDATE drafts SET payload=?1 WHERE id=?2 AND revision=?3 AND conflict=0
+             AND payload=(SELECT payload FROM outbox WHERE id=?2)",
+            params![payload, id, d.revision],
+        )? != 1
+        {
+            return Err(Error::Conflict);
+        }
+        tx.execute(
+            "UPDATE outbox SET due=?1,payload=?2 WHERE id=?3",
+            params![until, payload, id],
+        )?;
+        let done_after_send = tx.execute(
+            "UPDATE outbox_filing SET ticket=?1
+             WHERE draft=?2 AND ticket=?3 AND internet_id=?4 AND revision=?5 AND tid=?6",
+            params![next, id, ticket, internet_id, d.revision, d.thread_id],
+        )? == 1;
+        tx.commit()?;
+        Ok(Outbox {
+            account_id: d.account_id,
+            draft_id: d.id,
+            thread_id: d.thread_id,
+            done_after_send,
+            ticket: next,
+            subject: d.subject,
+            due: until,
+            state: "queued".into(),
+        })
+    }
     pub fn outbox(&self) -> Result<Vec<Outbox>> {
         // Match filing to this queue ticket and revision. A new attempt can reuse the draft ID.
         // Keep message bodies and attachments out of the mailbox overview.

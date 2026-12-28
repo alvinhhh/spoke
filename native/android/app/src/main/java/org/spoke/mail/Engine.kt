@@ -384,6 +384,17 @@ internal class Engine internal constructor(
         if (item.ticket.isBlank()) throw MailError("conflict")
         put("ticket", item.ticket)
     }
+    /** Moves a queued message to [until]. It stays queued, and [item]'s ticket stops working. */
+    suspend fun rescheduleSend(item: Outbox, until: Long): Outbox {
+        if (item.ticket.isBlank()) throw MailError("conflict")
+        return request<Outbox>("rescheduleSend", edits) {
+            draft(item.accountId, item.draftId); put("ticket", item.ticket); put("until", until)
+        }.also {
+            if (it.accountId != item.accountId || it.draftId != item.draftId) throw MailError("wrongAccount")
+            if (it.state != "queued" || it.due != until || it.ticket.isBlank() || it.ticket == item.ticket ||
+                it.threadId != item.threadId || it.doneAfterSend != item.doneAfterSend) throw MailError("internal")
+        }
+    }
     /** Only after a person was told that [send] may have been delivered and still wants to edit it. */
     suspend fun abandon(send: UncertainSend) = stored("abandon", send.accountId, send.draftId, edits) {
         put("internetId", send.internetId); put("confirmed", true)

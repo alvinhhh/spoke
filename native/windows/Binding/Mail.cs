@@ -411,6 +411,21 @@ public sealed partial class Mail : IAsyncDisposable
         if (draft.AccountId != item.AccountId || draft.Id != item.DraftId) throw new MailException("wrongAccount");
         return draft;
     }
+    // The engine refuses a new send time that is closer than this many seconds.
+    public const int RescheduleLead = 10;
+    // Moves one queued message to another time without taking it out of the queue. The answer carries a new
+    // ticket, so anything that still names the old one, such as its Undo, is over.
+    public async Task<Outgoing> RescheduleSend(Outgoing item, long until)
+    {
+        if (string.IsNullOrWhiteSpace(item.Ticket)) throw new MailException("conflict");
+        var moved = await Call<Outgoing>(new { op = "rescheduleSend", item.AccountId, item.DraftId, item.Ticket, until },
+            lane: edits).ConfigureAwait(false);
+        if (moved.AccountId != item.AccountId || moved.DraftId != item.DraftId) throw new MailException("wrongAccount");
+        if (moved.State != "queued" || moved.Due != until || string.IsNullOrWhiteSpace(moved.Ticket) ||
+            moved.Ticket == item.Ticket || moved.ThreadId != item.ThreadId || moved.DoneAfterSend != item.DoneAfterSend)
+            throw new MailException("internal");
+        return moved;
+    }
     // What became of this one send: queued, sending, failed, uncertain, submitted or withdrawn.
     public Task<string> SendState(Outgoing item) => Call<string>(new { op = "sendState", item.AccountId, item.DraftId, item.Ticket });
     public Task Tick() => Call<Unit>(new { op = "tick" }, lane: edits);

@@ -38,7 +38,7 @@ if (args is [var path] && path != "--contract-only")
     NativeLibrary.SetDllImportResolver(typeof(Mail).Assembly, (name, _, _) => name == "spoke" ? NativeLibrary.Load(library) : 0);
     tests.AddRange(LibraryTests.All);
     var engine = File.ReadAllBytes(library);
-    foreach (var (name, op, run) in LibraryTests.Newer.Append(HandoffTests.Newer).Append(DeviceModelTests.Newer).Append(ReminderAlertTests.Newer).Append(SendUndoTests.Newer))
+    foreach (var (name, op, run) in LibraryTests.Newer.Append(HandoffTests.Newer).Append(DeviceModelTests.Newer).Append(ReminderAlertTests.Newer).Concat(SendUndoTests.Newer))
         if (engine.AsSpan().IndexOf(Encoding.ASCII.GetBytes(op)) >= 0) tests.Add((name, run));
         else
         {

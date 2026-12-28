@@ -1029,6 +1029,60 @@ class ScreenTest {
         field("Subject").assertTextContains("planned")
     }
 
+    private fun openOutboxWith(due: Long) {
+        start {
+            fake.install()
+            fake.drafts["planned"] = Draft("planned", "work", to = "maya@paper.example", subject = "Proofs", revision = 1)
+            fake.outbox["planned"] = Outbox("work", "planned", "Proofs", due, "queued", "send-1")
+        }
+        activity.onActivity { ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!.show(Place.Outbox) }
+        rule.waitForIdle()
+    }
+
+    @Test fun changingAQueuedTimeKeepsTheMessageInTheOutbox() {
+        openOutboxWith(NOW + 7200)
+        touch("Change time, Proofs")
+        rule.onNode(hasText("Change send time") and isHeading()).assertIsDisplayed()
+        shown("Pick a date and time")
+        tap("Tomorrow morning")
+        val morning = laterTimes(java.time.Instant.ofEpochSecond(NOW).atZone(java.time.ZoneId.systemDefault()))
+            .single { it.title == "Tomorrow morning" }.at
+        val request = fake.operations("rescheduleSend").single()
+        assertEquals("send-1", request.getValue("ticket").jsonPrimitive.content)
+        assertEquals(morning, request.getValue("until").jsonPrimitive.long)
+        assertEquals(morning, fake.outbox.getValue("planned").due)
+        rule.onNodeWithText("Change send time").assertDoesNotExist()
+        rule.onNodeWithContentDescription("Change time, Proofs").assertIsDisplayed().assertIsEnabled()
+        rule.onNodeWithContentDescription("Cancel and edit, Proofs").assertIsDisplayed().assertIsEnabled()
+        assertTrue(fake.operations("cancelSend").isEmpty() && fake.operations("queue").isEmpty())
+    }
+
+    @Test fun pickingAnotherTimeStartsFromTheOneThatIsSet() {
+        val due = NOW + 3 * 86_400 + 17 * 60
+        openOutboxWith(due)
+        touch("Change time, Proofs")
+        tap("Pick a date and time")
+        tap("Choose time")
+        tap("Set time")
+        // Accepting the same day and time is no change.
+        assertTrue(fake.operations("rescheduleSend").isEmpty())
+        assertEquals("send-1", fake.outbox.getValue("planned").ticket)
+        rule.onNodeWithText("Choose a time").assertDoesNotExist()
+        rule.onAllNodesWithText("Choose a future time.").assertCountEquals(0)
+    }
+
+    @Test fun timeChoicesCloseWhenTheMessageStartsSending() {
+        openOutboxWith(NOW + 7200)
+        touch("Change time, Proofs")
+        shown("Change send time")
+        fake.outbox["planned"] = fake.outbox.getValue("planned").copy(state = "sending")
+        activity.onActivity { ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!.loadBoxes() }
+        rule.waitForIdle()
+        rule.onNodeWithText("Change send time").assertDoesNotExist()
+        shown("Sending now")
+        rule.onNodeWithContentDescription("Change time, Proofs").assertDoesNotExist()
+    }
+
     @Test fun aConversationLinksToItsQueuedReplies() {
         start {
             fake.install()
@@ -1061,13 +1115,7 @@ class ScreenTest {
     }
 
     private fun checkScheduledTime() {
-        start {
-            fake.install()
-            fake.drafts["planned"] = Draft("planned", "work", to = "maya@paper.example", subject = "Proofs", revision = 1)
-            fake.outbox["planned"] = Outbox("work", "planned", "Proofs", NOW + 20 * 86_400, "queued", "send-1")
-        }
-        activity.onActivity { ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!.show(Place.Outbox) }
-        rule.waitForIdle()
+        openOutboxWith(NOW + 20 * 86_400)
         val layouts = mutableListOf<TextLayoutResult>()
         rule.onNodeWithText("Sends ", substring = true).assertIsDisplayed()
             .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
@@ -1075,7 +1123,10 @@ class ScreenTest {
         val last = layout.lineCount - 1
         assertFalse(layout.isLineEllipsized(last))
         assertEquals(layout.layoutInput.text.length, layout.getLineEnd(last, visibleEnd = true))
-        rule.onNode(hasText("Cancel and edit") and hasClickAction()).assertIsDisplayed()
+        for (action in listOf("Change time", "Cancel and edit")) {
+            val bounds = rule.onNode(hasText(action) and hasClickAction()).assertIsDisplayed().getBoundsInRoot()
+            assertTrue(bounds.left >= 0.dp && bounds.right <= 320.dp && bounds.bottom <= 640.dp)
+        }
     }
 
     // Accounts and layout

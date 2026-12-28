@@ -251,6 +251,12 @@ pub enum Request {
     Outbox {
         account_id: Option<String>,
     },
+    RescheduleSend {
+        account_id: String,
+        draft_id: String,
+        ticket: String,
+        until: i64,
+    },
     CancelSend {
         account_id: String,
         draft_id: String,

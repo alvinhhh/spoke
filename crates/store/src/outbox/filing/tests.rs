@@ -405,6 +405,60 @@ fn scheduled_send_files_only_the_original_inbox_items_after_delivery() {
 }
 
 #[test]
+fn rescheduling_preserves_the_original_filing_receipt_items_and_follow_up() {
+    let mut m = mailbox(Provider::Gmail, false);
+    let mut d = reply(&mut m, "d");
+    d.send_at = Some(300);
+    d.remind_at = Some(800);
+    d.revision += 1;
+    let old = m.queue_and_done(&d, 110, Some(1), false).unwrap();
+    let (internet_id, receipt): (String, String) =
+        m.db.query_row("SELECT internet_id,receipt FROM outbox_filing", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    receive(&mut m, vec![mail("new", "quote", "inbox")]);
+    let moved = m.reschedule_send("d", &old.ticket, 600, 200).unwrap();
+    assert_ne!(old.ticket, moved.ticket);
+    assert!(moved.done_after_send);
+    reopen(&m);
+    assert_eq!(m.outbox().unwrap(), [moved]);
+    assert!(m.claim(599).unwrap().is_none());
+    let job = m.claim(600).unwrap().unwrap();
+    d.send_at = Some(600);
+    assert_eq!(job.draft, d);
+    assert_eq!(job.internet_id, internet_id);
+    m.settle(&job, SendOutcome::Submitted).unwrap();
+    assert_eq!(folder(&m, "parent"), "archive");
+    assert_eq!(folder(&m, "new"), "inbox");
+    assert_eq!(count(&m, "changes"), 1);
+    let filed: String =
+        m.db.query_row("SELECT receipt FROM changes", [], |r| r.get(0))
+            .unwrap();
+    assert_eq!(filed, receipt);
+    assert_eq!(m.reminders().unwrap()[0].due, 800);
+    assert!(m.claim(999).unwrap().is_none());
+}
+
+#[test]
+fn a_failed_filing_ticket_update_rolls_back_both_schedules_and_the_undo_ticket() {
+    let mut m = mailbox(Provider::Gmail, false);
+    let (d, old) = scheduled_reply(&mut m, 300);
+    m.db.execute_batch(
+        "CREATE TEMP TRIGGER fail_move BEFORE UPDATE OF ticket ON outbox_filing
+         BEGIN SELECT RAISE(ABORT,'filing unavailable'); END;",
+    )
+    .unwrap();
+    assert_eq!(
+        m.reschedule_send("d", &old.ticket, 600, 200),
+        Err(Error::Storage)
+    );
+    assert_eq!(m.outbox().unwrap(), std::slice::from_ref(&old));
+    assert_eq!(m.draft("d").unwrap(), Some(d.clone()));
+    assert_eq!(m.cancel_if_current("d", Some(&old.ticket), None), Ok(d));
+}
+
+#[test]
 fn undo_scheduled_send_then_send_now_does_not_file_or_send_again() {
     let mut m = mailbox(Provider::Gmail, false);
     let (d, queue) = scheduled_reply(&mut m, 1_000);

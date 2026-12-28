@@ -1149,11 +1149,13 @@ internal sealed partial class Workspace
             sent = Action("Open Sent", () => Go(View.Sent)),
             again = Action("Edit again…", () => Abandon(item)),
             retry = Action("Try again", async () => { await mail.Retry(item.AccountId); pump.Request(); await Sync(); await Load(reread: true); });
+        // Only a send with a ticket can be moved. Rows from before tickets can still be withdrawn and edited.
+        Button[] waiting = string.IsNullOrWhiteSpace(item.Ticket) ? [edit] : [edit, Action("Change time…", () => ChangeTime(item))];
         var (text, actions) = item.State switch
         {
-            "queued" when item.IsQueuedReply => ($"Reply queued · {When(item.Due)}", new[] { edit }),
-            "queued" when item.Due > Now => ($"Scheduled for {When(item.Due)}", new[] { edit }),
-            "queued" => ("Waiting to send", [edit]),
+            "queued" when item.IsQueuedReply => ($"Reply queued · {When(item.Due)}", waiting),
+            "queued" when item.Due > Now => ($"Scheduled for {When(item.Due)}", waiting),
+            "queued" => ("Waiting to send", waiting),
             "sending" => ("Sending…", []),
             "uncertain" => ("Delivery unconfirmed. Check Sent before trying again.", [sent, again]),
             "failed" => ("The mail provider rejected this message.", [edit, retry]),
@@ -1185,6 +1187,42 @@ internal sealed partial class Workspace
             UpdateCommands();
         }
         await Rewrite(store, editor, draft);
+    }
+
+    // The message stays queued under its ticket while the time is chosen. Only a confirmed time is written, and the
+    // engine refuses it if the ticket is no longer the current one or delivery has begun.
+    private async Task ChangeTime(Outgoing item)
+    {
+        var store = mail;
+        if (await ChooseTime("Change send time", item.Due, Mail.RescheduleLead) is not long at || at == item.Due) return;
+        if (closing || store != mail) return;
+        Outgoing? moved = null;
+        string refusal = "";
+        try { moved = await store.RescheduleSend(item, at); }
+        catch (MailException e) when (e.Code is "conflict" or "uncertain" or "invalid")
+        {
+            refusal = e.Code == "invalid" ? "Send time not changed. Choose a later time, before the message’s follow-up reminder."
+                : "Send time not changed. The message is already sending or was changed. Check Outbox and Sent.";
+        }
+        if (closing || store != mail) return;
+        if (moved == null) Notify(refusal, InfoBarSeverity.Warning);
+        else
+        {
+            // The earlier ticket is gone, and with it the Undo and the notice that named it.
+            if (notice.ActionButton is Button { Tag: Reversal { Send: { } named } } && named.Matches(item)) notice.IsOpen = false;
+            if (last is Reversal { Send: { } send } && send.Matches(item))
+            {
+                last = null;
+                UpdateCommands();
+            }
+            // Said only while the mailbox of this message is still the one on screen.
+            if (chosen == null || chosen == moved.AccountId)
+                Notify(moved.FilingNote.Length == 0 ? $"Sends {When(moved.Due)}." : $"Sends {When(moved.Due)} · {moved.FilingNote}.");
+        }
+        await CountOutbox();
+        if (closing || store != mail) return;
+        // The row and the open message show the new time, or whatever became of a send that could not be moved.
+        await Load(reread: place.Kind == Kind.Outbox && shown?.Source is Outgoing);
     }
 
     // The provider may have the message already, so nothing here happens without a warning.

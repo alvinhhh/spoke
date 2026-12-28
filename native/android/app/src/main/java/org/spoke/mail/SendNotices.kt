@@ -15,7 +15,7 @@ internal fun Outbox.sameSend(other: Outbox) =
 internal class SendNotices(
     private val scope: CoroutineScope,
     private val host: Host,
-    private val eligible: (Account) -> Boolean,
+    private val eligible: (Account, Outbox) -> Boolean,
     private val perform: (Notice) -> Unit,
 ) {
     private class Offer(
@@ -24,7 +24,7 @@ internal class SendNotices(
     private var sequence = 0L
     private var offers by mutableStateOf(emptyList<Offer>())
     private val active get() = offers.firstOrNull {
-        scope.isActive && eligible(it.owner) && host.elapsed() < it.expires && host.now() < it.item.due
+        scope.isActive && eligible(it.owner, it.item) && host.elapsed() < it.expires && host.now() < it.item.due
     }
     val current get() = active?.notice
     fun submit() = ++sequence

@@ -1381,13 +1381,24 @@ internal sealed partial class Workspace
             _ => file.OpenStreamForReadAsync())).ToArray();
     }
 
-    private async Task<long?> ChooseTime(string title)
+    // Starts at the time already chosen, if there is one, and accepts only a time at least `lead` seconds away.
+    private async Task<long?> ChooseTime(string title, long? current = null, int lead = 0)
     {
-        var date = new CalendarDatePicker { Header = "Date", Date = DateTimeOffset.Now.AddDays(1), MinDate = DateTimeOffset.Now.Date };
+        var today = DateTime.Today;
+        var date = new CalendarDatePicker { Header = "Date", Date = DateTimeOffset.Now.AddDays(1), MinDate = today };
         var time = new TimePicker { Header = "Time", Time = TimeSpan.FromHours(9) };
+        AutomationProperties.SetName(date, "Date");
+        AutomationProperties.SetName(time, "Time");
+        if (current is long at && Timeline.Local(at, System.Globalization.CultureInfo.CurrentCulture) is DateTime was)
+        {
+            // A message that is overdue can only move to today or later.
+            date.Date = new DateTimeOffset(was.Date > today ? was.Date : today);
+            time.Time = new(was.Hour, was.Minute, 0);
+            foreach (var picker in new Control[] { date, time }) AutomationProperties.SetHelpText(picker, $"Currently {When(at)}");
+        }
         if (!await Ask(title, Column(12, date, time), "Set") || date.Date is not DateTimeOffset day) return null;
         var local = day.Date.Add(time.Time);
-        if (local > DateTime.Now && !TimeZoneInfo.Local.IsInvalidTime(local) && !TimeZoneInfo.Local.IsAmbiguousTime(local))
+        if (local > DateTime.Now.AddSeconds(lead) && !TimeZoneInfo.Local.IsInvalidTime(local) && !TimeZoneInfo.Local.IsAmbiguousTime(local))
             return new DateTimeOffset(local).ToUnixTimeSeconds();
         Notify("Choose a later time. A time that a clock change skips or repeats can’t be used.", InfoBarSeverity.Warning);
         return null;

@@ -158,6 +158,64 @@ fn wait_for_delivery(ticket: &Value) {
     std::thread::sleep(Duration::from_secs(delay.max(0) as u64));
 }
 
+fn reschedule_reply(app: &Engine, draft: &Value, queued: &Value) -> Value {
+    let id = draft["accountId"].as_str().unwrap();
+    let draft_id = draft["id"].as_str().unwrap();
+    let change = |until: i64| {
+        dispatch(
+            app,
+            json!({
+                "op":"rescheduleSend","accountId":id,"draftId":draft_id,
+                "ticket":queued["ticket"],"until":until
+            }),
+        )
+    };
+    assert!(change(now() + 9).is_err());
+    if let Some(reminder) = draft["remindAt"].as_i64() {
+        assert!(change(reminder).is_err());
+    }
+    let original_due = queued["due"].as_i64().unwrap();
+    let later = original_due + 3600;
+    let postponed = change(later).unwrap();
+    assert_eq!(postponed["due"], later);
+    assert_eq!(postponed["doneAfterSend"], queued["doneAfterSend"]);
+    assert_ne!(postponed["ticket"], queued["ticket"]);
+    assert!(change(later + 60).is_err());
+    let stale_cancel = |item: &Value| {
+        let cancel = json!({
+            "op":"cancelSend","accountId":id,"draftId":draft_id,"ticket":item["ticket"]
+        });
+        assert!(dispatch(app, cancel).is_err());
+    };
+    stale_cancel(queued);
+    let outbox = json!({"op":"outbox"});
+    assert_eq!(dispatch(app, outbox.clone()).unwrap(), json!([postponed]));
+
+    // Probe the abandoned deadline without sleeping, then use the real
+    // ten-second delivery window for the replacement across restart.
+    let replacement = {
+        let mut state = app.lock().unwrap();
+        let mailbox = state.store.mailbox_mut(id).unwrap();
+        assert!(mailbox.claim(original_due).unwrap().is_none());
+        assert!(mailbox.claim(later - 1).unwrap().is_none());
+        let clock = now();
+        let ticket = postponed["ticket"].as_str().unwrap();
+        let item = mailbox
+            .reschedule_send(draft_id, ticket, clock + 10, clock)
+            .unwrap();
+        assert_eq!(item.due, clock + 10);
+        assert!(mailbox.claim(item.due - 1).unwrap().is_none());
+        json!(item)
+    };
+    assert_ne!(replacement["ticket"], postponed["ticket"]);
+    assert_ne!(replacement["ticket"], queued["ticket"]);
+    assert_eq!(replacement["doneAfterSend"], queued["doneAfterSend"]);
+    stale_cancel(&postponed);
+    stale_cancel(queued);
+    assert_eq!(dispatch(app, outbox).unwrap(), json!([replacement]));
+    replacement
+}
+
 const FILE_DATA: &str = "AAEC/3g=";
 const ANSWER: &str = "Confirmed. See proof.";
 
@@ -171,6 +229,7 @@ fn send_and_done(login: &Login<'_>, cache: &std::path::Path, id: &str, message: 
     .unwrap();
     assert_eq!(reply["to"], message["from"]);
     reply["body"] = json!(ANSWER);
+    reply["sendAt"] = json!(now() + 1800);
     reply["revision"] = json!(1);
     reply["attachments"] =
         json!([{"name":"proof.bin","mime":"application/octet-stream","data":FILE_DATA}]);
@@ -192,16 +251,35 @@ fn send_and_done(login: &Login<'_>, cache: &std::path::Path, id: &str, message: 
     assert_eq!(queued["state"], "queued");
     assert_ne!(queued["ticket"], first["ticket"]);
     assert!(dispatch(&app, cancel).is_err());
+    assert_eq!(queued["doneAfterSend"], true);
+    let replacement = reschedule_reply(&app, &restored, &queued);
+    assert!(replacement["due"].as_i64().unwrap() < queued["due"].as_i64().unwrap());
     assert_eq!(only_message(&app, id)["folder"], "inbox");
     drop(app);
-    wait_for_delivery(&queued);
+    wait_for_delivery(&replacement);
     let app = open();
     login.sync(&app, id, SyncMode::Background);
+    assert_eq!(dispatch(&app, json!({"op":"outbox"})).unwrap(), json!([]));
+    drop(app);
+    let app = open();
+    login.sync(&app, id, SyncMode::Foreground);
     assert_eq!(dispatch(&app, json!({"op":"outbox"})).unwrap(), json!([]));
     assert_eq!(
         dispatch(&app, json!({"op":"list","accountId":id})).unwrap()["rows"],
         json!([])
     );
+    let thread = dispatch(
+        &app,
+        json!({"op":"thread","accountId":id,"threadId":message["threadId"]}),
+    )
+    .unwrap();
+    let filed = thread
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["internetId"] == message["internetId"])
+        .expect("the original POP3 message must remain available locally");
+    assert_eq!(filed["folder"], "archive");
     assert_eq!(server_message(login)["folder"], "inbox");
 }
 
@@ -261,16 +339,17 @@ fn reply_through_outbox_after_restart() {
     assert_ne!(first["ticket"], second["ticket"]);
     assert!(dispatch(&app, cancel).is_err());
     assert_eq!(second["state"], "queued");
+    let replacement = reschedule_reply(&app, &restored, &second);
     drop(app);
     // Let the real undo window elapse with no app or delivery worker running.
-    wait_for_delivery(&second);
+    wait_for_delivery(&replacement);
     // Checking an alert must leave even an overdue message alone. The
     // delivery wake submits it once, before the user returns to the app.
     {
         let app = open();
         responder.sync(&app, &id, SyncMode::ReceiveOnly);
         let pending = dispatch(&app, json!({"op":"outbox"})).unwrap();
-        assert_eq!(pending[0]["ticket"], second["ticket"]);
+        assert_eq!(pending, json!([replacement]));
         assert_eq!(pending[0]["state"], "queued");
     }
     for mode in [SyncMode::Background, SyncMode::Foreground] {
@@ -283,6 +362,7 @@ fn reply_through_outbox_after_restart() {
     let scheduled = dispatch(&open(), reminders.clone()).unwrap();
     assert_eq!(scheduled.as_array().unwrap().len(), 1);
     assert_eq!(scheduled[0]["recipient"], sender);
+    assert_eq!(scheduled[0]["due"], restored["remindAt"]);
     let mut internet_id = None;
     for (provider, incoming) in [(Provider::Imap, imap), (Provider::Pop3, pop)] {
         let login = Login {
@@ -331,12 +411,18 @@ fn reply_through_outbox_after_restart() {
     )
     .unwrap();
     let parent = internet_id.unwrap();
-    let answer = thread
+    let mut answers = thread
         .as_array()
         .unwrap()
         .iter()
-        .find(|m| m["inReplyTo"] == parent)
+        .filter(|m| m["inReplyTo"] == parent);
+    let answer = answers
+        .next()
         .expect("the answer must be threaded with the original");
+    assert!(
+        answers.next().is_none(),
+        "duplicate reply after rescheduling"
+    );
     assert_eq!(answer["from"], sender);
     assert_eq!(answer["body"].as_str().unwrap().trim_end(), ANSWER);
     let file = dispatch(

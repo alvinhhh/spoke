@@ -32,6 +32,67 @@ fn request(op: &str, queued: &Value) -> Value {
 }
 
 #[test]
+fn a_new_time_replaces_only_the_selected_send_and_survives_restart() {
+    let (dir, app, mut draft) = sample();
+    let future = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        + 3600;
+    draft["sendAt"] = json!(future);
+    draft["remindAt"] = json!(future + 7200);
+    let first = call(&app, json!({"op":"queueAndDone", "draft":draft})).unwrap();
+    let changes = call(&app, json!({"op":"changes", "since":0})).unwrap();
+    let read_changes = json!({"op":"changes", "since":changes["version"]});
+    let mut edit = request("rescheduleSend", &first);
+    for (field, value) in [
+        ("ticket", json!("")),
+        ("accountId", json!("personal")),
+        ("draftId", json!("wrong")),
+        ("until", json!(0)),
+        ("until", json!(future + 7200)),
+    ] {
+        let mut invalid = edit.clone();
+        invalid["until"] = json!(future + 100);
+        invalid[field] = value;
+        assert!(call(&app, invalid).is_err());
+        assert_eq!(call(&app, json!({"op":"outbox"})).unwrap(), json!([first]));
+    }
+    assert_eq!(call(&app, read_changes.clone()).unwrap()["keys"], json!([]));
+    edit["until"] = json!(future + 1800);
+    let next = call(&app, edit.clone()).unwrap();
+    assert_ne!(next["ticket"], first["ticket"]);
+    assert_eq!(next["due"], future + 1800);
+    assert_eq!(next["doneAfterSend"], true);
+    assert_eq!(next["threadId"], "quote");
+    assert_eq!(
+        call(&app, read_changes).unwrap()["keys"],
+        json!([{"accountId":"work", "threadId":"quote"}])
+    );
+    drop(app);
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    assert!(call(&app, edit).is_err());
+    assert!(call(&app, request("cancelSend", &first)).is_err());
+    assert_eq!(
+        call(&app, request("sendState", &first)).unwrap(),
+        "withdrawn"
+    );
+    assert_eq!(call(&app, json!({"op":"outbox"})).unwrap(), json!([next]));
+    let mut earlier = request("rescheduleSend", &next);
+    earlier["until"] = json!(future + 900);
+    let moved = call(&app, earlier).unwrap();
+    assert_ne!(moved["ticket"], next["ticket"]);
+    assert_eq!(moved["doneAfterSend"], true);
+    assert!(call(&app, request("cancelSend", &next)).is_err());
+    let restored = call(&app, request("cancelSend", &moved)).unwrap();
+    assert_eq!(restored["sendAt"], future + 900);
+    assert_eq!(restored["remindAt"], draft["remindAt"]);
+    assert_eq!(restored["body"], draft["body"]);
+    assert_eq!(restored["to"], draft["to"]);
+    assert_eq!(call(&app, json!({"op":"outbox"})).unwrap(), json!([]));
+}
+
+#[test]
 fn stale_undo_cannot_withdraw_a_second_queue_of_the_same_revision() {
     let (_dir, app, draft) = sample();
     let queue = json!({"op":"queue", "draft":draft});

@@ -162,7 +162,7 @@ class SendUndoTest {
         val second = first.copy(accountId = personal.id, subject = "Two")
         val taken = mutableListOf<Outbox>()
         lateinit var offers: SendNotices
-        offers = SendNotices(backgroundScope, host, { true }) { shown -> offers.take(shown)?.let { taken += it } }
+        offers = SendNotices(backgroundScope, host, { _, _ -> true }) { shown -> offers.take(shown)?.let { taken += it } }
         val one = offers.submit()
         val two = offers.submit()
         fun firstReady() = offers.complete(one, work, first, "Sending")
@@ -346,5 +346,142 @@ class SendUndoTest {
             assertEquals(1, host.fake.operations("queue").size)
             assertTrue(host.fake.operations("cancelSend").isEmpty())
         }
+    }
+
+    @Test fun rejectedTimeKeepsTheOriginalUndoWithoutExtendingIt() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        prepare(vm, "Later", due = NOW + 3600)
+        vm.send(); runCurrent()
+        val original = vm.sendUndo!!
+        val item = vm.outbox.single()
+        advanceTimeBy(3_000)
+        host.fake.failures["rescheduleSend"] = "invalid"
+        vm.reschedule(item, NOW + 7200)
+        assertNull(vm.sendUndo)
+        original.perform()
+        runCurrent()
+        assertTrue(host.fake.operations("cancelSend").isEmpty())
+        assertEquals("Choose a future time before the follow-up.", vm.notice?.text)
+        vm.notice = null
+        assertSame(original, vm.notice)
+        assertEquals(item, vm.outbox.single())
+        advanceTimeBy(7_000); runCurrent()
+        assertNull(vm.sendUndo)
+        original.perform()
+        runCurrent()
+        assertTrue(host.fake.operations("cancelSend").isEmpty())
+    }
+
+    @Test fun changingTheTimeKeepsTheMessageQueuedAndRetiresItsOldTicket() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        val draft = prepare(vm, "Later", due = NOW + 3600)
+        vm.send(); runCurrent()
+        val shown = vm.notice!!
+        val item = vm.outbox.single().copy(threadId = "quote", doneAfterSend = true)
+        host.fake.outbox[draft.id] = item
+        vm.loadBoxes(); runCurrent()
+        assertSame(shown, vm.sendUndo)
+
+        vm.reschedule(item, NOW + 7200)
+        assertNull(vm.sendUndo)
+        assertFalse(vm.canChangeSend(item))
+        // Further taps wait for the first answer.
+        vm.reschedule(item, NOW + 9000)
+        vm.recover(item)
+        shown.perform()
+        runCurrent()
+        val moved = vm.outbox.single()
+        assertEquals(item.copy(due = NOW + 7200, ticket = moved.ticket), moved)
+        assertNotEquals(item.ticket, moved.ticket)
+        assertTrue(vm.canChangeSend(moved))
+        assertEquals(NOW + 7200, host.scheduled.last())
+        assertEquals("Send time changed", vm.notice?.text)
+        assertNull(vm.notice?.action)
+        assertNull(vm.editor)
+        shown.perform(); runCurrent()
+        assertEquals(1, host.fake.operations("rescheduleSend").size)
+        assertEquals(1, host.fake.operations("queue").size)
+        assertTrue(host.fake.operations("cancelSend").isEmpty())
+
+        // Editing it afterwards starts from the new time.
+        vm.recover(moved); runCurrent()
+        assertEquals(draft.copy(sendAt = NOW + 7200), vm.editor!!.draft)
+        assertTrue(vm.outbox.isEmpty())
+    }
+
+    @Test fun aRefusedTimeLeavesTheSendAsItWas() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        val draft = Draft("d", "work", to = "maya@paper.example", subject = "Proofs", remindAt = NOW + 9000, revision = 1)
+        val item = Outbox("work", "d", "Proofs", NOW + 3600, "queued", "ticket")
+        host.fake.drafts[draft.id] = draft
+        host.fake.outbox[draft.id] = item
+        vm.loadBoxes(); runCurrent()
+
+        vm.reschedule(item, item.due)
+        vm.reschedule(item, NOW + 9)
+        assertEquals("Choose a future time.", vm.notice?.text)
+        vm.narrow("personal"); vm.reschedule(item, NOW + 7200); runCurrent()
+        assertTrue(host.fake.operations("rescheduleSend").isEmpty())
+        vm.narrow("work"); runCurrent()
+
+        vm.reschedule(item, NOW + 9000); runCurrent()
+        assertEquals("Choose a future time before the follow-up.", vm.notice?.text)
+        host.fake.failures["rescheduleSend"] = "uncertain"
+        vm.reschedule(item, NOW + 7200); runCurrent()
+        assertEquals("Too late to change the time. This message is already being sent.", vm.notice?.text)
+        host.fake.failures.clear()
+        assertEquals(listOf(item), vm.outbox)
+        assertTrue(vm.canChangeSend(item))
+
+        // Another window moved it first.
+        val elsewhere = item.copy(due = NOW + 5000, ticket = "newer")
+        host.fake.outbox[draft.id] = elsewhere
+        vm.reschedule(item, NOW + 7200); runCurrent()
+        assertEquals("Send changed elsewhere. Check Drafts and Outbox.", vm.notice?.text)
+        assertEquals(listOf(elsewhere), vm.outbox)
+        assertTrue(host.scheduled.isEmpty())
+    }
+
+    @Test fun aLostTimeChangeStillWakesForTheNewTimeAndShowsWhatWasSaved() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        prepare(vm, "Lost", due = NOW + 3600)
+        vm.send(); runCurrent()
+        val item = vm.outbox.single()
+        host.fake.loseReply += "rescheduleSend"
+        vm.reschedule(item, NOW + 1800); runCurrent()
+        assertEquals("Couldn’t confirm the new time. Check Outbox.", vm.notice?.text)
+        assertEquals(NOW + 1800, host.scheduled.last())
+        assertEquals(NOW + 1800, vm.outbox.single().due)
+        assertNotEquals(item.ticket, vm.outbox.single().ticket)
+        assertEquals(1, host.fake.operations("rescheduleSend").size)
+    }
+
+    @Test fun aLateTimeChangeKeepsTheMailboxAndActionThatFollowedIt() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        prepare(vm, "Later", due = NOW + 3600)
+        vm.send(); runCurrent()
+        vm.reschedule(vm.outbox.single(), NOW + 7200)
+        vm.narrow("personal")
+        val next = Notice("Follow-up done", "Undo")
+        vm.notice = next
+        runCurrent()
+        assertSame(next, vm.notice)
+        assertEquals("personal", vm.filter)
+        assertTrue(vm.shownOutbox.isEmpty())
+        assertEquals(NOW + 7200, vm.outbox.single().due)
+        assertEquals(NOW + 7200, host.scheduled.last())
+
+        // The row has its new ticket even when the outbox cannot be read again.
+        vm.notice = null
+        vm.narrow("work"); runCurrent()
+        host.fake.failures["mailboxOverview"] = "storage"
+        vm.reschedule(vm.outbox.single(), NOW + 9000); runCurrent()
+        assertEquals(host.fake.outbox.values.toList(), vm.outbox)
+        assertEquals("Send time changed", vm.notice?.text)
     }
 }

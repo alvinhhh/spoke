@@ -105,7 +105,8 @@ internal fun LazyListScope.outbox(vm: Mailbox, clock: Clock) {
     problem(vm)
     val waiting = vm.shownOutbox
     if (waiting.isEmpty() && vm.boxProblem == null) item("empty") { Empty("Nothing waiting to send") }
-    items(waiting, { arrayListOf(it.accountId, it.draftId, it.ticket) }) { item -> OutboxItem(vm, item, clock, Modifier.animateItem()) }
+    // A new time brings a new ticket. The row stays the same one, and keeps focus.
+    items(waiting, { arrayListOf(it.accountId, it.draftId) }) { item -> OutboxItem(vm, item, clock, Modifier.animateItem()) }
 }
 
 private fun LazyListScope.problem(vm: Mailbox) {
@@ -114,7 +115,9 @@ private fun LazyListScope.problem(vm: Mailbox) {
 }
 
 @Composable private fun OutboxItem(vm: Mailbox, item: Outbox, clock: Clock, modifier: Modifier) {
-    var again by remember { mutableStateOf(false) }
+    var again by remember(item.ticket) { mutableStateOf(false) }
+    // When the time choices opened. They close if the message starts sending or changes elsewhere.
+    var choosing by remember(item.ticket, item.state) { mutableStateOf<Long?>(null) }
     val send = vm.uncertain(item)
     val subject = item.subject.ifBlank { "No subject" }
     Column(modifier.fillMaxWidth().padding(horizontal = Edge)) {
@@ -125,8 +128,14 @@ private fun LazyListScope.problem(vm: Mailbox) {
             else -> "Delivery not confirmed"
         })
         when (item.state) {
-            "queued" -> TextButton(onClick = { vm.recover(item) }, Flush.semantics { contentDescription = "Cancel and edit, $subject" }) {
-                Text("Cancel and edit")
+            "queued" -> FlowRow(Flush) {
+                val ready = vm.canChangeSend(item)
+                TextButton(onClick = { choosing = vm.now() }, Modifier.semantics { contentDescription = "Change time, $subject" }, ready) {
+                    Text("Change time")
+                }
+                TextButton(onClick = { vm.recover(item) }, Modifier.semantics { contentDescription = "Cancel and edit, $subject" }, ready) {
+                    Text("Cancel and edit")
+                }
             }
             "sending" -> {}
             "failed" -> Problem("The provider did not accept this message.", action = "Edit and send again") { vm.recover(item) }
@@ -142,6 +151,12 @@ private fun LazyListScope.problem(vm: Mailbox) {
                 if (copied) Problem(text, action = "Open Sent", other = edit) { vm.openSent(item.accountId) }
                 else Problem(text, action = edit?.first) { again = true }
             }
+        }
+    }
+    choosing?.let { start ->
+        TimeSheet("Change send time", laterTimes(clock.at(start)), start, { choosing = null }, current = item.due) {
+            choosing = null
+            vm.reschedule(item, it)
         }
     }
     if (again && send != null) Confirm("Edit this message again?",

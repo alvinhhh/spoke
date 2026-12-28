@@ -29,7 +29,7 @@ Select the unread count on a desktop or the filter in the mobile inbox to see un
 On Mac, choose **List** or **Reading pane** in Settings. On Windows, the layout button sits beside Search. A wide Android tablet can show the mailboxes, inbox, conversation and contact together.
 
 <p align="center">
-  <a href="../.github/readme/mac-settings.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@dc7c4c2b759a28c018f517c9be6988b45652a176/.github/readme/mac-settings.png" width="41%" alt="The List and Reading pane choices in Mac settings"></a>
+  <a href="../.github/readme/mac-settings.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3eb87846dd9e505855e378ecbcb804e0b07106f1/.github/readme/mac-settings.png" width="41%" alt="The List and Reading pane choices in Mac settings"></a>
   <a href="../.github/readme/windows-split.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/windows-split.png" width="54%" alt="A Windows inbox with a conversation open beside it"></a>
 </p>
 
@@ -42,8 +42,8 @@ On Mac, choose **List** or **Reading pane** in Settings. On Windows, the layout 
 Open **Settings → Shortcuts** on Mac. Search by action or key. In the inbox, **Return** opens a conversation. In the reader, it starts a reply.
 
 <p align="center">
-  <a href="../.github/readme/mac-settings-shortcuts.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@dc7c4c2b759a28c018f517c9be6988b45652a176/.github/readme/mac-settings-shortcuts.png" width="49%" alt="Inbox shortcuts in Mac settings"></a>
-  <a href="../.github/readme/mac-settings-filter.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@dc7c4c2b759a28c018f517c9be6988b45652a176/.github/readme/mac-settings-filter.png" width="49%" alt="Searching for send shows Send, Send &amp; Done and Send later"></a>
+  <a href="../.github/readme/mac-settings-shortcuts.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3eb87846dd9e505855e378ecbcb804e0b07106f1/.github/readme/mac-settings-shortcuts.png" width="49%" alt="Inbox shortcuts in Mac settings"></a>
+  <a href="../.github/readme/mac-settings-filter.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3eb87846dd9e505855e378ecbcb804e0b07106f1/.github/readme/mac-settings-filter.png" width="49%" alt="Searching for send shows Send, Send &amp; Done and Send later"></a>
 </p>
 
 ## Commands and search
@@ -91,7 +91,7 @@ Press **C** to compose. In **All accounts**, choose the sending address first. S
 
 ## Replies
 
-Press **Enter** or **Return** in the reader to reply from the address that received the message. On Mac and Windows, the arrow beside **Send** opens **Send & Done**.
+Press **Enter** or **Return** in the reader to reply from the address that received the message. On Mac, iPhone and Windows, the arrow beside **Send** opens **Send & Done**.
 
 <p align="center">
   <a href="../.github/readme/mac-reply-history.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@aab735ce187f19b75acb99fcc5d8cbd3fabd105f/.github/readme/mac-reply-history.png" width="49%" alt="A Work reply below both price quotes"></a>
@@ -113,7 +113,7 @@ Press **Enter** or **Return** in the reader to reply from the address that recei
 
 ## Undo send
 
-Send a reply and keep reading. Click **Undo** or press **Z** to reopen it. On Mac, the line under the message shows how much time is left. With **Send & Done**, the reader advances to the next conversation. The Undo notice shows the subject of the pending reply.
+Click **Undo** or press **Z** to reopen the reply while the timer runs. With **Send & Done**, the reader advances to the next conversation and the notice names the reply. On Mac, choose **Settings → General → Undo send** to change the delay.
 
 <p align="center">
   <a href="../.github/readme/mac-scheduled-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@aab735ce187f19b75acb99fcc5d8cbd3fabd105f/.github/readme/mac-scheduled-reply.png" width="49%" alt="A scheduled reply with the delivery time above Schedule in split view"></a>
@@ -122,16 +122,16 @@ Send a reply and keep reading. Click **Undo** or press **Z** to reopen it. On Ma
 
 ## Scheduled mail
 
-Open **Outbox** from the notice or the sidebar. To find one reply, open the conversation and select **Manage**. **Change time** keeps the message queued. **Cancel send** returns it to Drafts.
+Open **Outbox** beside a scheduled reply or from the sidebar. Check the recipient under the subject before changing a send. **Change time** keeps the message queued. **Cancel send** returns it to Drafts.
 
 <p align="center">
   <a href="../.github/readme/mac-scheduled-undo.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@dc7c4c2b759a28c018f517c9be6988b45652a176/.github/readme/mac-scheduled-undo.png" width="49%" alt="Outbox and Undo on the scheduled reply notice"></a>
-  <a href="../.github/readme/mac-pending-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@dc7c4c2b759a28c018f517c9be6988b45652a176/.github/readme/mac-pending-reply.png" width="49%" alt="Manage beside the scheduled reply in its conversation"></a>
+  <a href="../.github/readme/mac-pending-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3eb87846dd9e505855e378ecbcb804e0b07106f1/.github/readme/mac-pending-reply.png" width="49%" alt="The Work mailbox and a scheduled reply to Maya with its delivery time"></a>
 </p>
 
 <p align="center">
-  <a href="../.github/readme/mac-scheduled-outbox.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@dc7c4c2b759a28c018f517c9be6988b45652a176/.github/readme/mac-scheduled-outbox.png" width="49%" alt="A scheduled reply with Change time and Cancel send"></a>
-  <a href="../.github/readme/mac-change-time.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@dc7c4c2b759a28c018f517c9be6988b45652a176/.github/readme/mac-change-time.png" width="49%" alt="Changing the delivery date and time for a Work reply"></a>
+  <a href="../.github/readme/mac-scheduled-outbox.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3eb87846dd9e505855e378ecbcb804e0b07106f1/.github/readme/mac-scheduled-outbox.png" width="49%" alt="A scheduled reply with Change time and Cancel send"></a>
+  <a href="../.github/readme/mac-change-time.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3eb87846dd9e505855e378ecbcb804e0b07106f1/.github/readme/mac-change-time.png" width="49%" alt="Changing the delivery date and time for a Work reply"></a>
 </p>
 
 ## Saved drafts

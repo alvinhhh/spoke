@@ -106,8 +106,11 @@ internal fun List<Outbox>.queuedReplyKeys(): Set<ThreadKey> = mapNotNullTo(HashS
 }
 
 private val addressSpace = Regex("\\s+")
-internal val Outbox.toLine: String?
-    get() = toPreview?.replace(addressSpace, " ")?.trim()?.takeIf { it.isNotEmpty() }?.let { "To: $it" }
+private fun addressLine(label: String, preview: String?) =
+    preview?.replace(addressSpace, " ")?.trim()?.takeIf { it.isNotEmpty() }?.let { "$label: $it" }
+
+internal val Outbox.toLine: String? get() = addressLine("To", toPreview)
+internal val Outbox.fromLine: String? get() = addressLine("From", fromPreview)
 
 internal fun Outbox.status(now: Long, clock: Clock, uncertain: Boolean) = if (uncertain) "Delivery not confirmed" else when (state) {
     "queued" -> (if (due > now) "Sends " else "Waiting to send · Due ") + clock.full(due) + if (doneAfterSend) " · Done after sending" else ""
@@ -136,7 +139,7 @@ private fun LazyListScope.problem(vm: Mailbox) {
 }
 
 private val Outbox.actionLabel: String
-    get() = listOfNotNull(subject.ifBlank { "No subject" }, toLine).joinToString(", ")
+    get() = listOfNotNull(subject.ifBlank { "No subject" }, toLine, fromLine).joinToString(", ")
 
 @Composable private fun OutboxItem(vm: Mailbox, item: Outbox, clock: Clock, name: String, position: String?, modifier: Modifier) {
     val send = vm.uncertain(item)
@@ -144,7 +147,8 @@ private val Outbox.actionLabel: String
     val status = item.status(vm.minute, clock, send != null)
     val label = if (position == null) name else "$name, ${vm.listAccountName(item.accountId)}, $status, $position"
     Column(modifier.fillMaxWidth().padding(horizontal = Edge)) {
-        Entry(vm, item.accountId, item.subject.ifBlank { "No subject" }, status, preview = item.toLine)
+        Entry(vm, item.accountId, item.subject.ifBlank { "No subject" }, status, preview = item.toLine, previewLines = Int.MAX_VALUE)
+        item.fromLine?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium) }
         when {
             send == null && item.state == "sending" -> {}
             send == null && item.ticket.isBlank() && item.state in setOf("queued", "failed") ->

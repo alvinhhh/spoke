@@ -56,6 +56,13 @@ pub(super) fn previous(db: &Connection, draft: &Draft) -> Result<Option<String>>
     Ok(None)
 }
 
+pub(super) fn sender(db: &Connection, internet_id: &str) -> Result<Option<String>> {
+    Ok(db
+        .prepare_cached("SELECT sender FROM attempt_content WHERE internet_id=?1")?
+        .query_row([internet_id], |r| r.get(0))
+        .optional()?)
+}
+
 /// Remembers what a Message-ID stands for. Queueing the same content again keeps what is known.
 pub(super) fn prepare(db: &Connection, internet_id: &str, d: &Draft, own: &[String]) -> Result<()> {
     let sender: Option<String> = db
@@ -266,10 +273,7 @@ pub(super) fn sent_copy(
     if a.started.is_none() || is_draft(m) {
         return Ok(());
     }
-    let expected: Option<String> = db
-        .prepare_cached("SELECT sender FROM attempt_content WHERE internet_id=?1")?
-        .query_row([&a.internet_id], |r| r.get(0))
-        .optional()?;
+    let expected = sender(db, &a.internet_id)?;
     let own = address::own(account, &m.from).is_some();
     let bound = match expected {
         Some(sender) => address::addresses(&m.from) == [sender.to_ascii_lowercase()],

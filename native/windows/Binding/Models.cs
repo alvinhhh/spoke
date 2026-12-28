@@ -78,18 +78,24 @@ public sealed record Row(string AccountId, string ThreadId, string Sender, strin
 }
 public sealed record MailPage(Row[] Rows, bool More, bool Incomplete, bool Offline, long Version);
 public sealed record Receipt([property: JsonPropertyName("receipt")] string ReceiptId, int Changed);
-// ToPreview is for display in Outbox and the open conversation only. Keep it out of notifications
-// and identify a queued message by its account, draft and ticket.
+// ToPreview is for display in Outbox and the open conversation only, and FromPreview in Outbox only.
+// Keep both out of notifications and identify a queued message by its account, draft and ticket.
+// FromPreview never picks a sender: Identity does.
 public sealed record Outgoing(string AccountId, string DraftId, string Subject, long Due, string State, string Ticket = "",
-    string? ThreadId = null, bool DoneAfterSend = false, string? ToPreview = null)
+    string? ThreadId = null, bool DoneAfterSend = false, string? ToPreview = null, string? FromPreview = null)
 {
     [JsonIgnore] public bool IsQueuedReply => State == "queued" && !string.IsNullOrWhiteSpace(AccountId) &&
         !string.IsNullOrWhiteSpace(ThreadId);
     [JsonIgnore] public string FilingNote => DoneAfterSend && IsQueuedReply ? "Done after sending" : "";
-    // Empty when an older engine leaves the address out.
-    [JsonIgnore] public string ToLine => string.IsNullOrWhiteSpace(ToPreview) ? "" : "To " + ToPreview.ReplaceLineEndings(" ").Trim();
+    // Empty when the engine leaves the address out.
+    [JsonIgnore] public string ToLine => AddressLine("To ", ToPreview);
+    [JsonIgnore] public string FromLine => AddressLine("From ", FromPreview);
     // The note goes first, so a long address can't push it out of a narrow row.
-    [JsonIgnore] public string RowDetail => string.Join(" · ", new[] { FilingNote, ToLine }.Where(s => s.Length > 0));
+    [JsonIgnore] public string RowDetail => Joined(FilingNote, ToLine, FromLine);
+
+    private static string AddressLine(string label, string? address) =>
+        string.IsNullOrWhiteSpace(address) ? "" : label + address.ReplaceLineEndings(" ").Trim();
+    private static string Joined(params string[] parts) => string.Join(" · ", parts.Where(s => s.Length > 0));
 
     // Keep one summary per filing action. Only the reply whose time we show can supply its recipient.
     public static Dictionary<ThreadKey, string> ReplyNotices(IEnumerable<Outgoing> items, Func<long, string> when)
@@ -100,7 +106,7 @@ public sealed record Outgoing(string AccountId, string DraftId, string Subject, 
             var due = when(next.Due);
             var count = group.Count();
             var label = count == 1 ? $"Reply queued · {due}" : $"{count} replies queued · Next {due}";
-            var detail = next.RowDetail;
+            var detail = Joined(next.FilingNote, next.ToLine);
             // Leave room for the conversation and Open Outbox, even with a long recipient list.
             const int limit = 120;
             if (detail.Length > limit)
@@ -117,6 +123,7 @@ public sealed record Outgoing(string AccountId, string DraftId, string Subject, 
     }
 
     // The summary can span filing groups. Never turn its first time or recipient into a choice of send.
+    // Callers compare the item to see whether its buttons still apply, so it leaves out the sender's address.
     public static Dictionary<ThreadKey, (string Text, Outgoing? Item)> ReaderReplies(Outgoing[] items, Func<long, string> when, long now)
     {
         var pending = items.Where(item => item.State != "submitted").ToLookup(item => (item.AccountId, item.ThreadId));
@@ -128,7 +135,8 @@ public sealed record Outgoing(string AccountId, string DraftId, string Subject, 
             var item = group.First();
             return item.IsQueuedReply && item.Due > now && Timeline.Local(item.Due, System.Globalization.CultureInfo.CurrentCulture) != null &&
                 !string.IsNullOrWhiteSpace(item.DraftId) && !string.IsNullOrWhiteSpace(item.Ticket) &&
-                !string.IsNullOrWhiteSpace(item.ToPreview) && drafts[(item.AccountId, item.DraftId)].Count() == 1 ? item : null;
+                !string.IsNullOrWhiteSpace(item.ToPreview) && drafts[(item.AccountId, item.DraftId)].Count() == 1
+                ? item with { FromPreview = null } : null;
         }
         return ReplyNotices(items, when).ToDictionary(pair => pair.Key, pair => (pair.Value, Single(pair.Key)));
     }

@@ -20,6 +20,7 @@ internal static class ContractTests
         ("mailbox overview and account boundaries", Overview), ("inbox preview by usable width", InboxWidths),
         ("queued replies by mailbox and conversation", QueuedReplies),
         ("outbox recipients are only displayed", OutboxRecipients),
+        ("outbox senders are only displayed", OutboxSenders),
         ("grouped result pages", GroupedPages), ("list updates in place", InPlace), ("row place after Done and Undo", RowPlace),
         ("mailbox labels", Labels),
         ("sync progress without focus", SyncProgress), ("sync back-off", SyncBackOff), ("provider rate limit", RateLimit),
@@ -803,6 +804,50 @@ internal static class ContractTests
             ["""{"op":"cancelSend","accountId":"w","draftId":"d2","ticket":"two"}""",
              """{"op":"sendState","accountId":"w","draftId":"d1","ticket":"one"}""",
              """{"op":"rescheduleSend","accountId":"w","draftId":"d1","ticket":"one","until":2000000900}"""], "No request carries the address");
+    }
+
+    private static async Task OutboxSenders()
+    {
+        static Outgoing Read(string extra = "") => Wire.Decode<Outgoing>(
+            """{"ok":true,"data":{"accountId":"w","draftId":"d1","subject":"Quote","due":2000000100,"state":"queued","ticket":"one","threadId":"t","toPreview":"kim@client.example" """ +
+            extra + "}}");
+        var old = Read();
+        That(old is { FromPreview: null, FromLine: "", RowDetail: "To kim@client.example" }, "An unknown sender leaves the row as before");
+        foreach (var blank in new[] { "null", "\"\"", "\" \"", "\"\\r\\n\"" })
+            That(Read(",\"fromPreview\":" + blank) is { FromLine: "", RowDetail: "To kim@client.example" }, "A blank sender adds nothing: " + blank);
+
+        var sales = Read(""","fromPreview":"sales@work.example" """);
+        var help = sales with { FromPreview = " help@work.example\r\n" };
+        That(sales.RowDetail == "To kim@client.example · From sales@work.example" &&
+            help.RowDetail == "To kim@client.example · From help@work.example" && sales != help,
+            "Two aliases with one recipient, subject and time are told apart, and a changed alias updates the row");
+        That(old with { FromPreview = sales.FromPreview } == sales, "The address changes no other field, including account and due time");
+        That((sales with { DoneAfterSend = true }).RowDetail == "Done after sending · To kim@client.example · From sales@work.example" &&
+            (sales with { ToPreview = null }).RowDetail == "From sales@work.example", "The note and recipient come first, and either address can be missing");
+        That(new[] { "sending", "uncertain", "failed", "submitted" }.All(state => (sales with { State = state }).RowDetail == sales.RowDetail),
+            "Every delivery state shows the sender");
+
+        // Outside Outbox, nothing shows the sender or depends on it.
+        var key = new ThreadKey("w", "t");
+        That(!sales.ToString().Contains("sales@") && Outgoing.ReplyNotices([sales], _ => "soon")[key] == "Reply queued · soon · To kim@client.example",
+            "Conversation notices and logs leave the sender out");
+        Outgoing? Target(Outgoing item) => Outgoing.ReaderReplies([item], _ => "soon", Start).GetValueOrDefault(key).Item;
+        That(Target(sales) == old && Target(help) == old && Target(sales with { ToPreview = null }) == null,
+            "A sender's address neither changes, enables nor disables a conversation's actions");
+
+        var saved = NewDraft() with { ThreadId = "t" };
+        var engine = new Recorder(new Script()
+            .On("cancelSend", _ => saved)
+            .On("rescheduleSend", r => help with { Due = r.GetProperty("until").GetInt64(), Ticket = "two" })
+            .On("openDraft", _ => saved)
+            .On("identity", _ => "actual@work.example"));
+        await using var mail = new Mail(engine);
+        That(new SendUndo(mail, sales, saved, () => Start) is var undo && undo.Matches(help) && undo.Matches(old),
+            "Undo recognizes its message by ticket, whatever sender is shown");
+        await mail.CancelSend(sales);
+        await mail.RescheduleSend(sales, Start + 900);
+        That(await sales.RestoredSender(mail, saved, () => true) == "actual@work.example", "A reopened reply uses the saved identity, not the address shown");
+        That(engine.Calls.Length == 4 && engine.Calls.All(call => !call.Request.GetRawText().Contains("sales@")), "No request carries the displayed sender");
     }
 
     private static Task GroupedPages()

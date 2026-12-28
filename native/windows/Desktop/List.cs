@@ -1238,7 +1238,7 @@ internal sealed partial class Workspace
             {
                 subject.Text = entry.Subject + entry.CountSuffix;
                 preview.Text = entry.Preview;
-                // Keep draft details and the Outbox filing action and recipient visible even in a compact list.
+                // Keep draft details and the Outbox filing action and addresses visible even in a compact list.
                 keepDetail = entry.Source is DraftRow or Outgoing;
                 followUp = entry.Source is Row { FollowUp: not null };
                 showDetail = !matched && (!dense || keepDetail) && entry.Preview.Length > 0;

@@ -1335,19 +1335,36 @@ class ScreenTest {
         assertEquals(setOf("maya"), fake.outbox.keys)
     }
 
-    private fun openOutboxWith(due: Long, toPreview: String? = null) {
+    private fun openOutboxWith(due: Long, toPreview: String? = null, fromPreview: String? = null) {
         start {
             fake.install()
             fake.drafts["planned"] = Draft("planned", "work", to = "maya@paper.example", subject = "Proofs", revision = 1)
-            fake.outbox["planned"] = Outbox("work", "planned", "Proofs", due, "queued", "send-1", toPreview = toPreview)
+            fake.outbox["planned"] = Outbox("work", "planned", "Proofs", due, "queued", "send-1",
+                toPreview = toPreview, fromPreview = fromPreview)
         }
         activity.onActivity { ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!.show(Place.Outbox) }
         rule.waitForIdle()
     }
 
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    @Test fun outboxShowsTheWholeSenderAliasAtLargeType() {
+        RuntimeEnvironment.setFontScale(2f)
+        val alias = "editorial.proofs+weekend@publishing.paper.example"
+        openOutboxWith(NOW + 7200, toPreview = "maya@paper.example", fromPreview = alias)
+        rule.onNodeWithText("To: maya@paper.example").assertIsDisplayed()
+        val layouts = mutableListOf<TextLayoutResult>()
+        rule.onNodeWithText("From: $alias").assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        val layout = layouts.single()
+        assertFalse(layout.hasVisualOverflow)
+        assertEquals(layout.layoutInput.text.length, layout.getLineEnd(layout.lineCount - 1, visibleEnd = true))
+        rule.onNodeWithContentDescription("Cancel and edit, Proofs, To: maya@paper.example, From: $alias").assertExists()
+    }
+
     @Test fun changingAQueuedTimeKeepsTheMessageInTheOutbox() {
-        openOutboxWith(NOW + 7200, toPreview = "   ")
+        openOutboxWith(NOW + 7200, toPreview = "   ", fromPreview = " \t ")
         rule.onNodeWithText("To:", substring = true).assertDoesNotExist()
+        rule.onNodeWithText("From:", substring = true).assertDoesNotExist()
         touch("Change time, Proofs")
         rule.onNode(hasText("Change send time") and isHeading()).assertIsDisplayed()
         shown("Pick a date and time")

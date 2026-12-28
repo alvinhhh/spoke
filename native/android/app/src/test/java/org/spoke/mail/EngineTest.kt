@@ -497,23 +497,28 @@ class EngineTest {
         engine.close()
     }
 
-    @Test fun outboxReadsOptionalRecipientAndReplyDetails() = runBlocking {
+    @Test fun outboxReadsOptionalAddressesAndReplyDetails() = runBlocking {
         val fake = FakeEngine().install()
         val engine = Engine(fake, 1)
         val item = """"accountId":"work","draftId":"d","subject":"Subject","due":$NOW,"state":"queued","ticket":"t""""
         fake.answers["outbox"] = Json.parseToJsonElement(
-            """[{$item},{$item,"threadId":"quote","doneAfterSend":true,"toPreview":"maya@paper.example"}]""")
+            """[{$item},{$item,"threadId":"quote","doneAfterSend":true,"toPreview":"maya@paper.example"},
+                {$item,"fromPreview":"  Proofs\tDesk <alias@paper.example>  "}]""")
         val plain = Outbox("work", "d", "Subject", NOW, "queued", "t")
         val rows = engine.outbox()
-        assertEquals(listOf(plain, plain.copy(threadId = "quote", doneAfterSend = true, toPreview = "maya@paper.example")), rows)
-        assertFalse(rows.last().toString().contains("maya@paper.example"))
+        assertEquals(plain, rows[0])
+        assertEquals(plain.copy(threadId = "quote", doneAfterSend = true, toPreview = "maya@paper.example"), rows[1])
+        assertNull(rows[1].fromLine)
+        assertNull(plain.copy(fromPreview = " \t\n ").fromLine)
+        assertEquals("From: Proofs Desk <alias@paper.example>", rows[2].fromLine)
+        assertFalse(rows.toString().contains("paper.example"))
         engine.close()
     }
 
     @Test fun reschedulingSendsOneTicketedRequestAndChecksWhatComesBack() = runBlocking {
         val item = Outbox("work", "d", "Subject", NOW + 60, "queued", "old", threadId = "quote", doneAfterSend = true,
-            toPreview = "maya@paper.example")
-        val moved = item.copy(due = NOW + 3600, ticket = "new", toPreview = null)
+            toPreview = "maya@paper.example", fromPreview = "alias@paper.example")
+        val moved = item.copy(due = NOW + 3600, ticket = "new", toPreview = null, fromPreview = null)
         var answer = moved
         val requests = mutableListOf<JsonObject>()
         val engine = Engine(Fake { requests += it; ok(Json.encodeToJsonElement(answer).toString()) }, 1)

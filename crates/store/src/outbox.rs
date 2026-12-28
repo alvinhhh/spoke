@@ -69,6 +69,9 @@ pub struct Outbox {
     /// For display in the outbox only. Never used to address or identify a send.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub to_preview: String,
+    /// The sender captured for this attempt. Older queues may have no recorded sender.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub from_preview: String,
     pub due: i64,
     pub state: String,
 }
@@ -626,8 +629,10 @@ impl Mailbox {
             [&d.id],
             |r| r.get(0),
         )?;
+        let from_preview = overview::address_preview(evidence::sender(&tx, &internet_id)?);
         tx.commit()?;
         Ok(Outbox {
+            from_preview,
             account_id: self.account.id.clone(),
             draft_id: d.id.clone(),
             thread_id: d.thread_id.clone(),
@@ -702,8 +707,10 @@ impl Mailbox {
              WHERE draft=?2 AND ticket=?3 AND internet_id=?4 AND revision=?5 AND tid=?6",
             params![next, id, ticket, internet_id, d.revision, d.thread_id],
         )? == 1;
+        let from_preview = overview::address_preview(evidence::sender(&tx, &internet_id)?);
         tx.commit()?;
         Ok(Outbox {
+            from_preview,
             account_id: d.account_id,
             draft_id: d.id,
             thread_id: d.thread_id,
@@ -723,9 +730,10 @@ impl Mailbox {
                     q.state='queued' AND EXISTS(
                         SELECT 1 FROM outbox_filing f JOIN drafts d ON d.id=f.draft AND d.revision=f.revision
                         WHERE f.draft=q.id AND f.ticket=t.ticket AND f.internet_id=q.internet_id AND f.tid=q.tid
-                    ),r.recipient
+                    ),r.recipient,s.sender
              FROM outbox q LEFT JOIN outbox_tickets t ON t.draft=q.id
              LEFT JOIN outbox_recipients r ON r.draft=q.id
+             LEFT JOIN attempt_content s ON s.internet_id=q.internet_id
              WHERE q.state<>'submitted' ORDER BY q.due,q.id",
         )?;
         let rows = s.query_map([], |r| {
@@ -739,6 +747,7 @@ impl Mailbox {
                 thread_id: r.get(5)?,
                 done_after_send: r.get(6)?,
                 to_preview: overview::address_preview(r.get(7)?),
+                from_preview: overview::address_preview(r.get(8)?),
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)

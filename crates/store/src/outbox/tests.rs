@@ -84,6 +84,8 @@ fn recipient_preview_follows_the_exact_queued_copy() {
     compose(&m, &letter);
     let queued = m.queue(&letter, 110).unwrap();
     assert_eq!(queued.to_preview, MAYA);
+    assert_eq!(queued.from_preview, ME);
+    assert_ne!(queued.from_preview, m.account.email);
     assert_eq!(
         m.outbox().unwrap().as_slice(),
         std::slice::from_ref(&queued)
@@ -99,6 +101,8 @@ fn recipient_preview_follows_the_exact_queued_copy() {
         .reschedule_send(&letter.id, &queued.ticket, 250, 115)
         .unwrap();
     assert_eq!(moved.to_preview, MAYA);
+    assert_eq!(moved.from_preview, ME);
+    assert_eq!(m.outbox().unwrap()[0], moved);
     assert_ne!(moved.ticket, queued.ticket);
     let restored = m
         .cancel_if_current(&letter.id, Some(&moved.ticket), None)
@@ -116,12 +120,46 @@ fn recipient_preview_follows_the_exact_queued_copy() {
     m.save(&next, 120).unwrap();
     let again = m.queue(&next, 122).unwrap();
     assert_eq!(again.to_preview, next.to);
+    assert_eq!(again.from_preview, ME);
     assert_eq!(m.outbox().unwrap(), std::slice::from_ref(&again));
     let sent = m.claim(again.due).unwrap().unwrap();
     assert!(m.confirm_sent(&sent.internet_id).unwrap());
     reopen(&m);
     assert!(m.outbox().unwrap().is_empty());
     assert_eq!(recipient_count(&m), 0);
+}
+
+#[test]
+fn outbox_sender_is_bound_to_the_attempt_without_guessing_missing_addresses() {
+    let mut m = mailbox();
+    let first = draft("one", "First message");
+    let second = draft("two", "Second message");
+    compose(&m, &first);
+    m.origin(&second, &m.account.email, None, 100).unwrap();
+    m.save(&second, 100).unwrap();
+    let a = m.queue(&first, 110).unwrap();
+    let b = m.queue(&second, 120).unwrap();
+    assert_eq!(a.from_preview, ME);
+    assert_eq!(b.from_preview, m.account.email);
+    reopen(&m);
+    assert_eq!(m.outbox().unwrap(), [a.clone(), b.clone()]);
+
+    // Old attempts can have no sender. In particular the main account address
+    // would be wrong for the first draft.
+    m.db.execute(
+        "DELETE FROM attempt_content WHERE internet_id=(SELECT internet_id FROM outbox WHERE id=?1)",
+        [&first.id],
+    )
+    .unwrap();
+    let items = m.outbox().unwrap();
+    assert!(items[0].from_preview.is_empty());
+    assert_eq!(items[1], b);
+    let wire = serde_json::to_string(&items[0]).unwrap();
+    assert!(!wire.contains("fromPreview"));
+    assert_eq!(serde_json::from_str::<Outbox>(&wire).unwrap(), items[0]);
+    let moved = m.reschedule_send(&first.id, &a.ticket, 250, 115).unwrap();
+    assert!(moved.from_preview.is_empty());
+    assert_eq!(m.outbox().unwrap(), [b, moved]);
 }
 
 #[test]

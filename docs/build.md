@@ -32,7 +32,7 @@ Omit the test names for the full Mac suite. In Xcode, choose the `SpokeTest` sch
 ## Connect a mailbox
 
 - **Gmail or Outlook** — Choose **Sign in with Google** or **Sign in with Microsoft**. These buttons appear when the [provider IDs](registration.md#building-with-client-ids) are set at build time.
-- **Other providers** — Choose **Other email account** or **IMAP or POP3**. Enter the address and confirm the [server settings](mail-servers.md) before entering an app password. **Connect** checks incoming and outgoing authentication without sending mail.
+- **Other providers** — Choose **Add email account** or **Other email account**. Enter the address and confirm the [server settings](mail-servers.md) before entering an app password. **Connect** checks incoming and outgoing authentication without sending mail.
 
 On a Mac with a saved mailbox, choose **Open inbox**. To add another account, open **Settings → Accounts**.
 

@@ -139,8 +139,9 @@ internal sealed partial class Workspace
         foreach (var provider in connect.Children) AutomationProperties.SetHelpText(provider, MailAccess);
         var envelope = Theme.Icon("\uE715");
         AutomationProperties.SetAccessibilityView(envelope, AccessibilityView.Raw);
-        var other = Option(google || microsoft ? "Other email account" : "IMAP or POP3", "I", envelope, ConnectOther, form: true);
+        var other = Option(google || microsoft ? "Other email account" : "Add email account", "I", envelope, ConnectOther, form: true);
         AutomationProperties.SetHelpText(other, "IMAP or POP3 with SMTP");
+        ToolTipService.SetToolTip(other, "IMAP or POP3 with SMTP");
         connect.Children.Add(other);
 
         var name = Theme.Text("Spoke", Theme.Heading);

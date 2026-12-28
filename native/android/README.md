@@ -1,6 +1,6 @@
 # Spoke for Android
 
-Jetpack Compose client for Android 9 and later. Mail, search, sending and suggestions come from the shared Rust engine through [the binding contract](../../docs/bindings.md). Debug and release builds open connected mailboxes or show **Add account**. Choose **IMAP or POP3** for mail servers. Google and Microsoft sign-in require registered OAuth clients.
+Jetpack Compose client for Android 9 and later. Mail, search, sending and suggestions come from the shared Rust engine through [the binding contract](../../docs/bindings.md). Choose **Add email account** to connect an IMAP or POP3 mailbox. Builds with registered OAuth clients also offer Google and Microsoft sign-in.
 
 On upgrade, Spoke ignores the former sample selection, cancels its periodic work and withdraws its alerts. It leaves the old store and keys untouched. Pending sample jobs exit without opening either store.
 
@@ -111,7 +111,7 @@ By hand, check what these tests cannot see: TalkBack order, scrolling, swipes wi
 
 ## IMAP and POP3
 
-Choose **Other email account** or **IMAP or POP3**. Spoke checks the domain on the device before contacting a mail server.
+Choose **Add email account** or **Other email account**. From the accounts list, choose **Add account** and then **IMAP or POP3**. Spoke checks the domain on the device before contacting a mail server.
 
 - Google and Microsoft addresses go on to their own sign-in. Services without IMAP or POP3 get an explanation.
 - Servers that are not known are typed in, with a choice between IMAP and POP3.

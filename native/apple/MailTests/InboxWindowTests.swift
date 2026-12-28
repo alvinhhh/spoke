@@ -3311,7 +3311,8 @@ final class InboxWindowTests: XCTestCase {
         if let original { mail.open(original) }
         let firstLaunch = Workspace()
         firstLaunch.engine = mail.engine
-        try await capture(ConnectionPane().environment(firstLaunch).tint(ComposerStyle.accent)
+        let manualOnly = ConnectionRoutes { _ in false }
+        try await capture(ConnectionPane(testRoutes: manualOnly).environment(firstLaunch).tint(ComposerStyle.accent)
             .background(ComposerStyle.surface), window, "connect-other", 510, 540)
         let appearance = window.appearance
         for dark in [false, true] {

@@ -104,13 +104,18 @@ internal static class ServerTests
         {
             That(Typed(wrong, "587").Settings is { Problem: "serverInvalid", PortProblem: "Enter an incoming port from 1 to 65535." }, $"“{wrong}” is no incoming port");
             That(Typed("993", wrong).Settings is { Problem: "serverInvalid", PortProblem: "Enter an outgoing port from 1 to 65535." }, $"“{wrong}” is no outgoing port");
+            var invalid = Typed("993", wrong);
+            invalid.EncryptOutgoing(false);
+            That(invalid.Outgoing.Port == wrong && invalid.Settings.Problem == "serverInvalid",
+                "Changing encryption cannot repair an invalid outgoing port");
         }
         foreach (var settings in new[] { Servers, PopServers })
             foreach (var port in new[] { 993, 995 })
                 That((settings with { IncomingPort = port, IncomingStartTls = true }).Problem == "serverInvalid" && (settings with { IncomingPort = port }).Problem == null,
                     $"Incoming port {port} only takes TLS");
-        That((Servers with { SmtpPort = 465 }).Problem == "serverInvalid" && (Servers with { StartTls = false }).Problem == "serverInvalid",
-            "The usual outgoing ports only take their own encryption");
+        That((Servers with { SmtpPort = 465 }) is { Problem: "serverInvalid", PortProblem: "Outgoing port 465 needs TLS. For STARTTLS, try port 587." }
+            && (Servers with { StartTls = false }) is { Problem: "serverInvalid", PortProblem: "Outgoing port 587 needs STARTTLS. For TLS, try port 465." },
+            "An outgoing port mismatch suggests a port for the selected encryption");
     }
 
     private static Task Protocols()

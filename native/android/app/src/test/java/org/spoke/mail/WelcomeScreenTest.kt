@@ -66,7 +66,7 @@ class WelcomeScreenTest {
         rule.onNodeWithText(access).assertDoesNotExist()
         rule.onNodeWithText("in this build", substring = true).assertDoesNotExist()
         for (choice in choices.take(2)) button(choice).assertDoesNotExist()
-        val add = button("IMAP or POP3").assertIsDisplayed()
+        val add = button("Add email account").assertIsDisplayed()
         noSamples()
         activity.onActivity { it.window.decorView.requestFocusFromTouch() }
         add.requestFocus().assertIsFocused().performKeyInput { pressKey(Key.Enter) }

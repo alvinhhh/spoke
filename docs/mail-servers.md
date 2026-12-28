@@ -7,7 +7,7 @@ Use Google or Microsoft sign-in for Gmail and Outlook. Those buttons appear in [
 ## Set up another provider
 
 1. Confirm that your plan allows access from a mail client. Enable IMAP and authenticated SMTP with the provider if needed. Create an app password in the provider’s account settings.
-2. Choose **Other email account** or **IMAP or POP3** and enter your email address. Spoke looks up the exact domain on this device. A custom domain can use the same service without matching a preset. Enter the server names and usernames from the provider in that case.
+2. Choose **Add email account** or **Other email account** and enter your email address. Spoke looks up the exact domain on this device. A custom domain can use the same service without matching a preset. Enter the server names and usernames from the provider in that case.
 3. Use **IMAP** to keep changes in sync. Choose **POP3** for inbox downloads. POP3 requires a stable message identifier (UIDL). Spoke leaves messages on the server and keeps changes like archiving local. Drafts for either protocol stay on this device.
 4. Review both servers, usernames, ports and encryption before entering a password. For iCloud, [create an app-specific password](https://support.apple.com/en-us/102654). The incoming username is usually the part before @, while SMTP uses the full email address.
 5. By default, Spoke uses the same app password for incoming mail and SMTP, even if the usernames differ. If the provider issues two passwords, enable the separate SMTP password option and enter each one in its own field.

@@ -90,6 +90,9 @@ internal static class Theme
           <Style x:Key="SecondaryTextStyle" TargetType="TextBlock" BasedOn="{StaticResource CaptionTextBlockStyle}">
             <Setter Property="Foreground" Value="{ThemeResource MutedBrush}" />
           </Style>
+          <Style x:Key="InvalidFieldLabel" TargetType="TextBlock" BasedOn="{StaticResource BodyStrongTextBlockStyle}">
+            <Setter Property="Foreground" Value="{ThemeResource SystemFillColorCriticalBrush}" />
+          </Style>
           <Style x:Key="LineStyle" TargetType="Rectangle">
             <Setter Property="Height" Value="1" />
             <Setter Property="Fill" Value="{ThemeResource LineBrush}" />

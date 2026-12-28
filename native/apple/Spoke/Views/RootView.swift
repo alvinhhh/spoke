@@ -228,7 +228,7 @@ struct ConnectionPane: View {
                     connect(provider)
                 }.accessibilityIdentifier("sign-in-\(provider.rawValue)")
             }
-            option(choices.isEmpty ? "IMAP or POP3" : "Other email account",
+            option(choices.isEmpty ? "Add email account" : "Other email account",
                    icon: Image(systemName: "envelope"), secondary: !choices.isEmpty) {
                 connect(.imap)
             }.accessibilityIdentifier("other-account")

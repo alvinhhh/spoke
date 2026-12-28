@@ -54,6 +54,11 @@ public sealed class SpokeTestWindow
         return Try(delegate { return Find(type, n => ContainsAll(n, parts), true) != null; });
     }
 
+    public bool HiddenParts(int type, params string[] parts)
+    {
+        return Try(delegate { return Find(type, n => ContainsAll(n, parts), true) == null; });
+    }
+
     // Present, even if it has to be scrolled into view.
     public bool Exists(int type, string name)
     {

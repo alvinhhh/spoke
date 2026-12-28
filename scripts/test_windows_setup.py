@@ -44,7 +44,7 @@ class WindowsSetupTests(unittest.TestCase):
             self.welcome,
         )
         self.assertIn(
-            'Option(google || microsoft ? "Other email account" : "IMAP or POP3", "I", envelope, ConnectOther, form: true)', self.welcome
+            'Option(google || microsoft ? "Other email account" : "Add email account", "I", envelope, ConnectOther, form: true)', self.welcome
         )
         self.assertEqual(self.welcome.count("Option("), 4)
         option = between(self.welcome, "Button Option(", "bool google")
@@ -145,8 +145,8 @@ class WindowsSetupTests(unittest.TestCase):
         self.assertIn("$script:ui.Disabled('Send')", self.desktop_test)
 
     def test_names_used_by_the_desktop_test_remain(self):
-        self.assertIn("$script:ui.Shows($text, 'Spoke') -and $script:ui.Shows($button, 'IMAP or POP3')", self.desktop_test)
-        self.assertIn("$script:ui.Press('IMAP or POP3')", self.desktop_test)
+        self.assertIn("$script:ui.Shows($text, 'Spoke') -and $script:ui.Shows($button, 'Add email account')", self.desktop_test)
+        self.assertIn("$script:ui.Press('Add email account')", self.desktop_test)
         self.assertIn('Theme.Text("Spoke", Theme.Heading)', self.welcome)
         self.assertIn('var other = Option(', self.welcome)
         self.assertIn("AutomationProperties.SetName(button, label);", self.welcome)

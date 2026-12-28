@@ -1,5 +1,7 @@
+using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 
@@ -116,14 +118,16 @@ internal sealed partial class Workspace
         };
         // A validation error or a failed sign-in must remain visible even
         // if the password field regains focus and scrolls back into view.
-        form.Content = Column(0, view, note);
+        var body = Column(0, view, note);
+        form.Content = body;
         void Fit()
         {
             view.MinWidth = DialogWidth;
             // The dialog is centered. Reserve the caption buttons' height on both sides, plus padding and the command row.
             double margins = 2 * (titleBar.Height + 8);
             double chrome = 132 + 32 * (display.TextScaleFactor - 1);
-            double feedback = note.IsOpen ? note.ActualHeight : 0;
+            body.Spacing = note.IsOpen ? 12 : 0;
+            double feedback = note.IsOpen ? note.ActualHeight + body.Spacing : 0;
             view.MaxHeight = Math.Max(96, root.ActualHeight - margins - chrome - feedback);
         }
         void Resized(object sender, SizeChangedEventArgs e) => Fit();
@@ -195,12 +199,19 @@ internal sealed partial class Workspace
             sendUser = Field("User name for outgoing mail", "User name", send.Username);
         var note = DialogNote();
         TextBox? invalid = null;
-        void Changed(TextBox field)
+        ComboBox? mismatch = null;
+        void ClearProblem()
         {
-            if (field == invalid) note.IsOpen = false;
+            if (invalid == null) return;
+            if (invalid.Header is TextBlock label) invalid.Header = label.Text;
+            AutomationProperties.SetHelpText(invalid, "");
+            if (mismatch?.Header is TextBlock mode) mismatch.Header = mode.Text;
+            invalid = null;
+            mismatch = null;
+            note.IsOpen = false;
         }
         foreach (var field in new[] { host, port, user, sendHost, sendPort, sendUser })
-            field.TextChanged += (_, _) => Changed(field);
+            field.TextChanged += (_, _) => { if (field == invalid) ClearProblem(); };
         // Encryption changes on its own, together with a usual port. Everything else is taken over from the fields here.
         void Keep()
         {
@@ -217,23 +228,23 @@ internal sealed partial class Workspace
             (host.Text, user.Text, port.Text) = (entry.Host, entry.Username, entry.Port);
             security.SelectedIndex = entry.StartTls ? 1 : 0;
             // A protocol change can fix the encryption even if both ports read 995.
-            Changed(port);
+            if (mismatch == security && !entry.StartTls) ClearProblem();
         };
         security.SelectionChanged += (_, _) =>
         {
             if (security.SelectedIndex < 0 || security.SelectedIndex == 1 == servers.Incoming.StartTls) return;
             Keep();
             servers.EncryptIncoming(security.SelectedIndex == 1);
-            port.Text = servers.Incoming.Port;
-            Changed(port);
+            if (port.Text != servers.Incoming.Port) port.Text = servers.Incoming.Port;
+            if (mismatch == security) ClearProblem();
         };
         sendSecurity.SelectionChanged += (_, _) =>
         {
             if (sendSecurity.SelectedIndex < 0 || sendSecurity.SelectedIndex == 1 == servers.Outgoing.StartTls) return;
             Keep();
             servers.EncryptOutgoing(sendSecurity.SelectedIndex == 1);
-            sendPort.Text = servers.Outgoing.Port;
-            Changed(sendPort);
+            if (sendPort.Text != servers.Outgoing.Port) sendPort.Text = servers.Outgoing.Port;
+            if (mismatch == sendSecurity) ClearProblem();
         };
         StackPanel Section(string name, FrameworkElement protocol, TextBox server, ComboBox encryption, TextBox number, TextBox username)
         {
@@ -263,6 +274,7 @@ internal sealed partial class Workspace
         }, problem =>
         {
             var next = servers.Settings;
+            ClearProblem();
             // ServerEntry maps invalid numbers to zero. PortProblem reports these before encryption mismatches.
             invalid = (problem as MailException)?.Code switch
             {
@@ -273,7 +285,15 @@ internal sealed partial class Workspace
                 "serverNames" => Uri.CheckHostName(next.IncomingHost) == UriHostNameType.Unknown ? host : sendHost,
                 _ => host
             };
-            ServerError(form, note, invalid, next.PortProblem ?? Explain(problem));
+            var message = next.PortProblem ?? Explain(problem);
+            if (invalid.Header is string label) invalid.Header = ServerText(label, "InvalidFieldLabel");
+            if (next.IncomingPort != 0 && next.SmtpPort != 0 && next.PortProblem != null)
+            {
+                mismatch = invalid == port ? security : sendSecurity;
+                if (mismatch.Header is string mode) mismatch.Header = ServerText(mode, "InvalidFieldLabel");
+            }
+            AutomationProperties.SetHelpText(invalid, message);
+            ServerError(form, note, invalid, message);
         });
         var result = await ShowServerDialog(form, "Servers for " + servers.Settings.Email, content, note);
         return result == ContentDialogResult.Primary ? edited : null;
@@ -283,23 +303,38 @@ internal sealed partial class Workspace
     private async Task<(Account? Account, bool Edit, bool Separate)> ConfirmServers(Mail owner, MailServerSettings settings, Account? expected, bool preferSeparate)
     {
         var servers = settings.Destinations;
-        var places = Column(8, servers.Select(s => Column(0, ServerText(s.Server), ServerText(s.User, Theme.Secondary))).ToArray());
+        var sharedUser = settings.Username == settings.SmtpUsername;
+        StackPanel Destination(string direction, string endpoint, string user)
+        {
+            var label = ServerText(direction, Theme.Secondary);
+            AutomationProperties.SetHeadingLevel(label, AutomationHeadingLevel.Level2);
+            var address = ServerText(endpoint);
+            address.FontWeight = FontWeights.SemiBold;
+            var row = Column(2, label, address);
+            if (!sharedUser) row.Children.Add(ServerText(user, Theme.Secondary));
+            return row;
+        }
+        var places = Column(10,
+            Destination("Incoming mail", settings.IncomingText, servers[0].User),
+            Destination("Outgoing mail", settings.OutgoingText, servers[1].User));
+        if (sharedUser) places.Children.Add(ServerText("User name for both servers: " + settings.Username, Theme.Secondary));
         var password = new PasswordBox();
         var separatePassword = new CheckBox
         {
-            Content = ServerText("Use a different password for SMTP"), MinHeight = 32, Padding = new(0), IsChecked = preferSeparate
+            Content = ServerText("Use a different password for SMTP"), MinHeight = 32, Padding = new(8, 4, 0, 4), IsChecked = preferSeparate
         };
         AutomationProperties.SetName(separatePassword, "Use a different password for SMTP");
         var outgoingPassword = new PasswordBox { Header = "SMTP app password" };
         AutomationProperties.SetName(outgoingPassword, "SMTP app password");
         // The focus starts in this field, so a screen reader names both servers and user names there.
         var destinations = string.Join(" ", servers.Select(s => $"{s.Server}. {s.User}."));
-        var routing = ServerText("");
+        var routing = ServerText("", Theme.Secondary);
         var note = DialogNote();
-        var content = Column(12, ServerText("Check both server names."), places, separatePassword, routing, password, outgoingPassword,
-            ServerText("Create an app password in your provider’s security settings.", Theme.Secondary),
-            ServerText(settings.Provider == Provider.Pop3 ? "Drafts and changes such as archiving stay on this device."
-                : "Changes such as archiving also reach the provider. Drafts stay on this device.", Theme.Secondary));
+        var content = Column(16, places, Column(4, separatePassword, routing),
+            Column(10, password, outgoingPassword,
+                ServerText("Create an app password in your provider’s security settings.", Theme.Secondary)),
+            ServerText(settings.Provider == Provider.Pop3 ? "Drafts and mailbox changes stay on this device."
+                : "Mailbox changes sync with the server. Drafts stay on this device.", Theme.Secondary));
         var title = (expected == null ? "Connect " : "Sign in to ") + settings.Email;
         var window = new ContentDialog
         {

@@ -1078,7 +1078,7 @@ class ScreenTest {
         rule.onNodeWithText("Sign in with Google").assertDoesNotExist()
         rule.onNodeWithText("Sign in with Microsoft").assertDoesNotExist()
         rule.onNodeWithText("Open sample mail").assertDoesNotExist()
-        tap("IMAP or POP3")
+        tap("Add email account")
         input("Email address").onFirst().assertIsFocused()
     }
 

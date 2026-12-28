@@ -23,8 +23,8 @@ public sealed record MailServerSettings(Provider Provider, string Email, string 
         IncomingPort is < 1 or > 65535 ? "Enter an incoming port from 1 to 65535."
             : SmtpPort is < 1 or > 65535 ? "Enter an outgoing port from 1 to 65535."
             : IncomingStartTls && IncomingPort is 993 or 995 ? $"Incoming port {IncomingPort} needs TLS. Choose TLS or another port."
-            : SmtpPort == 465 && StartTls ? "Outgoing port 465 needs TLS. Choose TLS or another port."
-            : SmtpPort == 587 && !StartTls ? "Outgoing port 587 needs STARTTLS. Choose STARTTLS or another port." : null;
+            : SmtpPort == 465 && StartTls ? "Outgoing port 465 needs TLS. For STARTTLS, try port 587."
+            : SmtpPort == 587 && !StartTls ? "Outgoing port 587 needs STARTTLS. For TLS, try port 465." : null;
 
     // What is missing before both servers can be shown. The engine checks everything again.
     [JsonIgnore] public string? Problem =>

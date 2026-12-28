@@ -149,7 +149,7 @@ function Test-CombinedScope {
 function Assert-SampleInbox([int] $Seconds) {
     Wait-Until 'the work quote in the sample inbox' $Seconds { $script:ui.ShowsParts($row, $quote) }
     Wait-Until 'the personal sample message' $StepSeconds { $script:ui.ShowsParts($row, $weekend) }
-    Wait-Until 'no sign-in page in the test program' $StepSeconds { $script:ui.Absent($button, 'IMAP or POP3') }
+    Wait-Until 'no sign-in page in the test program' $StepSeconds { $script:ui.Absent($button, 'Add email account') }
 }
 
 function Send-SpokeKeys([string] $Keys, [switch] $InPalette, [string[]] $OnRow) {
@@ -986,7 +986,7 @@ function Test-FollowUps {
 }
 
 function Test-ServerReview {
-    Wait-Until 'the email option' $StepSeconds { $script:ui.Press('IMAP or POP3') }
+    Wait-Until 'the email option' $StepSeconds { $script:ui.Press('Add email account') }
     Wait-Until 'focus in the empty email field' $StepSeconds {
         $script:ui.FocusedEdit('Email address', '') -and $script:ui.Disabled('Continue')
     }
@@ -1012,7 +1012,7 @@ function Test-ServerReview {
     Wait-Until 'both suggested servers and an empty password' $StepSeconds {
         $script:ui.ShowsParts($text, 'imap.web.de', '993', 'IMAP') -and
         $script:ui.ShowsParts($text, 'smtp.web.de', '587', 'STARTTLS') -and
-        $script:ui.ShowsParts($text, 'User name', 'sample@web.de') -and $script:ui.Disabled('Connect')
+        $script:ui.ShowsParts($text, 'User name for both servers', 'sample@web.de') -and $script:ui.Disabled('Connect')
     }
     Save-Screenshot 'server-review'
     Wait-Until 'Edit servers' $StepSeconds { $script:ui.Press('Edit servers') }
@@ -1023,12 +1023,14 @@ function Test-ServerReview {
     Wait-Until 'a port that does not match STARTTLS' $StepSeconds { $script:ui.MismatchSetupPort() }
     Wait-Until 'validation before any password prompt' $StepSeconds { $script:ui.Press('Continue') }
     Wait-Until 'the port error in view with the server editor still open' $StepSeconds {
-        $script:ui.ShowsParts($text, 'Outgoing port 465 needs TLS') -and $script:ui.FocusedEdit('Outgoing port', '465') -and
+        $script:ui.ShowsParts($text, 'Outgoing port 465 needs TLS', '587') -and $script:ui.FocusedEdit('Outgoing port', '465') -and
         $script:ui.Shows($button, 'Continue')
     }
     Save-Screenshot 'server-port-error'
     Wait-Until 'separate user names and a custom SMTP port' $StepSeconds { $script:ui.EditSetupServers() }
-    Wait-Until 'Continue after editing servers' $StepSeconds { $script:ui.Press('Continue') }
+    Wait-Until 'the port correction clears the warning' $StepSeconds {
+        $script:ui.HiddenParts($text, 'Outgoing port 465 needs TLS') -and $script:ui.Press('Continue')
+    }
     Wait-Until 'the edited destinations with no password' $StepSeconds {
         $script:ui.ShowsParts($text, 'imap.web.de', '993', 'IMAP') -and
         $script:ui.ShowsParts($text, 'smtp.web.de', '2525', 'STARTTLS') -and
@@ -1036,7 +1038,7 @@ function Test-ServerReview {
         $script:ui.Disabled('Connect') -and $script:ui.Shows($button, 'Edit servers') -and $script:ui.Press('Cancel')
     }
     Wait-Until 'a return to the empty mailbox' $StepSeconds {
-        $script:ui.Absent($button, 'Edit servers') -and $script:ui.Shows($button, 'IMAP or POP3') -and
+        $script:ui.Absent($button, 'Edit servers') -and $script:ui.Shows($button, 'Add email account') -and
             $script:ui.Absent($button, 'Try sample inbox')
     }
     Write-Output 'Passed: email setup showed both destinations and allowed review without connecting.'
@@ -1057,7 +1059,7 @@ try {
 
     Start-Spoke
     Wait-Until 'the sign-in page' $StartSeconds {
-        $script:ui.Shows($text, 'Spoke') -and $script:ui.Shows($button, 'IMAP or POP3') -and
+        $script:ui.Shows($text, 'Spoke') -and $script:ui.Shows($button, 'Add email account') -and
             $script:ui.Absent($button, 'Try sample inbox') -and
             $script:ui.Absent($link, 'Privacy') -and $script:ui.Absent($link, 'Support')
     }

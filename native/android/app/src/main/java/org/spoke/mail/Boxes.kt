@@ -390,7 +390,7 @@ private fun Mailbox.signIns() = listOf(Provider.gmail, Provider.graph).filter { 
                 vm.signIn(activity!!, provider)
             }
         }
-        ConnectionButton(if (providers.isEmpty()) SERVERS else "Other email account", modifier = Modifier.weight(1f),
+        ConnectionButton(if (providers.isEmpty()) "Add email account" else "Other email account", modifier = Modifier.weight(1f),
             icon = { Icon(Icons.Outlined.Email, null, Modifier.size(20.dp)) }) { vm.connectServers() }
     }
 }

@@ -101,13 +101,13 @@ internal sealed partial class Workspace
             }
             return;
         }
+        if (action == MailShortcut.Consume) { e.Handled = true; return; }
         if (e.KeyStatus.WasKeyDown)
         {
             // Do not let a held Enter fall through to ListView's own activation.
             if (!editing && e.Key == VirtualKey.Enter && FocusedRow != null) e.Handled = true;
             return;
         }
-        if (action == MailShortcut.Consume) { e.Handled = true; return; }
         // The scroll viewer can hand Tab to the toolbar if its content fits.
         // Start at the search result or the first folded message. Once
         // inside the conversation, use normal tab order in both directions.
@@ -125,6 +125,7 @@ internal sealed partial class Workspace
             if (earlier?.Focus(FocusState.Keyboard) == true) { e.Handled = true; return; }
         }
         if (Shortcut(e.Key, ctrl, shift, alt, action, editing) is not Func<Task> run) return;
+        if (e.Key is VirtualKey.Enter or VirtualKey.R) mailKeys.ClaimActivation((ConsoleKey)e.Key);
         draftReads.Cancel();
         e.Handled = true;
         await Run(run);
@@ -161,6 +162,12 @@ internal sealed partial class Workspace
         if (composer is { Session.DiscardPending: true } pending)
             return key == VirtualKey.Escape && !ctrl && !shift && !alt ? Do(() => RetryDiscard(pending)) : null;
         if (alt) return !ctrl && !shift && key == VirtualKey.Left ? StepBack() : null;
+        if (editing && composer is Editing reply)
+        {
+            var command = MailShortcuts.ReplyReader((ConsoleKey)key, ctrl, shift, alt);
+            if (command == MailShortcut.BackToReply && ReadingReply) return () => BackToReply(reply);
+            if (command == MailShortcut.Commands && ReadingReply) return Palette;
+        }
         // A draft can remain open beside a search field. Its send and writing commands belong to the draft.
         if (ctrl && composer is Editing draft && Typing() && !HasFocus(draft.Pane)) return null;
         if (ctrl && action == MailShortcut.None) return (key, shift) switch
@@ -189,10 +196,7 @@ internal sealed partial class Workspace
         if (action == MailShortcut.Open)
         {
             var row = FocusedRow;
-            var focus = FocusManager.GetFocusedElement(root.XamlRoot);
-            // Enter on a button, link or disclosure belongs to that control.
-            bool onReader = Equals(focus, reading) || (focus is TextBlock or RichTextBlock) && HasFocus(reader);
-            action = MailShortcuts.Enter(row != null, onReader, ReadingConversation, row?.Thread == shown?.Thread);
+            action = MailShortcuts.Enter(row != null, ReaderSurface, ReadingConversation, row?.Thread == shown?.Thread);
             if (action == MailShortcut.Open && row != null) return () => OpenEntry(row);
         }
         return action switch
@@ -218,6 +222,28 @@ internal sealed partial class Workspace
             MailShortcut.None => null,
             _ => Places.FirstOrDefault(p => Destination(p) == action) is Location next ? () => Go(next) : null
         };
+    }
+
+    // Enter on a button, link or disclosure belongs to that control.
+    private bool ReaderSurface
+    {
+        get
+        {
+            var focus = FocusManager.GetFocusedElement(root.XamlRoot);
+            return Equals(focus, reading) || (focus is TextBlock or RichTextBlock) && HasFocus(reader);
+        }
+    }
+
+    private bool ReadingReply => MailShown && composer is { Session.Current.ThreadId: not null } &&
+        reading.Visibility == Visibility.Visible && ReaderSurface;
+
+    private Task BackToReply(Editing open)
+    {
+        if (composer != open || !MailShown || open.Session.Current.ThreadId == null || open.Session.DiscardPending || !open.Pane.IsEnabled)
+            return Task.CompletedTask;
+        if (open.HistoryRead != null) return ShowConversation();
+        Enter(open.EditingField);
+        return Task.CompletedTask;
     }
 
     private bool ReadingConversation => MailShown && composer == null && (panes || detail) &&
@@ -336,14 +362,10 @@ internal sealed partial class Workspace
         var rows = Targets;
         var check = CheckSelection(rows);
         var undoStep = last;
-        bool readingNow = ReadingConversation;
+        bool readingNow = ReadingConversation, inReply = ReadingReply;
         var commands = new List<(string Name, string Keys, Func<Task> Run)>
         {
             ("New message", "C", () => Compose(ComposeMode.New)), ("New message from another address", "", () => Compose(ComposeMode.New, true)),
-            (ReplyLabel(rows, compact: false), readingNow ? "Enter or R" : "R", () => Compose(ComposeMode.Reply)),
-            ("Forward", "F", () => Compose(ComposeMode.Forward)),
-            ("Reply from another address…", "", () => Compose(ComposeMode.Reply, true)),
-            ("Forward from another address…", "", () => Compose(ComposeMode.Forward, true)),
             ("Move or label…", "V or L", MoveOrLabel), ("Move to trash", "Delete", Trash), (StarLabel(rows), "S", ToggleStar), (ReadLabel(rows), "U", ToggleRead),
             ("Undo", "Z or Ctrl+Z", () => Undo(undoStep)), ("Snooze…", "H", SnoozeUntil), ("Add a label…", "", () => Label(true)), ("Remove a label…", "", () => Label(false)),
             ("Auto-label rules…", "", () => OpenTool(ShowRules)), ("Local labels and exceptions…", "", LocalLabels),
@@ -353,12 +375,29 @@ internal sealed partial class Workspace
             ("Next message", "J", () => Navigate(1)), ("Previous message", "K", () => Navigate(-1)),
             ("Back", "Esc", () => StepBack()?.Invoke() ?? Task.CompletedTask), ("Next area of the window", "F6", Do(() => NextPane(false))),
             ("Search", "/ or Ctrl+F", OpenSearch), ("Search filters…", "", ChooseFilters), ("Save this search…", "", SaveSearch),
-            ("Folders", MailShortcuts.Hint(MailShortcut.Folders), Do(ShowFolders)), (look.ReadingPane ? "Hide reading pane" : "Show reading pane", "P", TogglePane),
+            (look.ReadingPane ? "Hide reading pane" : "Show reading pane", "P", TogglePane),
             ("Refresh", "F5", Refresh), ("Summarize", "", Summarize), ("Settings", "Ctrl+,", ShowSettings)
         };
-        if (CanFinish(rows)) commands.Insert(6, ("Done", "E", Archive));
-        if (rows.Any(row => row.Source is Row { InInbox: false })) commands.Insert(6, ("Move to Inbox", "", ToInbox));
-        if (rows is [{ Thread: ThreadKey thread }] && (!readingNow || replyAllThread == thread))
+        Task FileRows(Func<Entry[], Task> file)
+        {
+            // CheckSelection guards the keys. A sync can also replace the contents of the same thread.
+            if (FilingSelection.Matches(rows.Select(r => r.Source).OfType<Row>(), Targets.Select(r => r.Source).OfType<Row>()))
+                return file(rows);
+            Notify("The conversation changed. Choose the message again.");
+            return Task.CompletedTask;
+        }
+        if (!inReply && rows is [{ Thread: not null }])
+        {
+            commands.InsertRange(2, new (string Name, string Keys, Func<Task> Run)[] {
+                (ReplyLabel(rows, compact: false), readingNow ? "Enter or R" : "R", () => Compose(ComposeMode.Reply)),
+                ("Forward", "F", () => Compose(ComposeMode.Forward)),
+                ("Reply from another address…", "", () => Compose(ComposeMode.Reply, true)),
+                ("Forward from another address…", "", () => Compose(ComposeMode.Forward, true))
+            });
+        }
+        if (CanFinish(rows)) commands.Insert(6, ("Done", "E", () => FileRows(Archive)));
+        if (rows.Any(row => row.Source is Row { InInbox: false })) commands.Insert(6, ("Move to Inbox", "", () => FileRows(ToInbox)));
+        if (!inReply && rows is [{ Thread: ThreadKey thread }] && (!readingNow || replyAllThread == thread))
         {
             commands.Insert(5, ("Reply all from another address…", "", () => ReplyToAll(true)));
             commands.Insert(3, (ReplyLabel(rows, all: true, compact: false), "A or Shift+R", () => ReplyToAll()));
@@ -388,6 +427,7 @@ internal sealed partial class Workspace
         }
         if (MailShown)
         {
+            commands.Add((accounts.Length > 1 ? "Folders and accounts" : "Folders", MailShortcuts.Hint(MailShortcut.Folders), Do(ShowFolders)));
             commands.Add((look.ShowShortcuts ? "Hide shortcut bar" : "Show shortcut bar", "",
                 () => Restyle(look with { ShowShortcuts = !look.ShowShortcuts })));
             commands.Add((mailboxView.IsPaneOpen ? HideMailbox : ShowMailboxPane, "Ctrl+B", Do(ToggleMailboxSidebar)));
@@ -406,7 +446,12 @@ internal sealed partial class Workspace
             if (composer.Session.Current.ThreadId != null)
             {
                 commands.Insert(1, ("Show original", "Ctrl+Shift+O", ShowOriginal));
-                commands.Insert(2, (composer.HistoryRead == null ? "Show conversation" : "Back to draft", "Ctrl+Shift+H", ShowConversation));
+                if (open.HistoryRead == null)
+                    commands.Insert(2, ("Show conversation", "Ctrl+Shift+H", ShowConversation));
+                else if (!inReply)
+                    commands.Insert(2, ("Back to draft", "Ctrl+Shift+H", () => BackToReply(open)));
+                // The default action from the original must never send or start another reply.
+                if (inReply) commands.Insert(0, ("Back to reply", "Enter or R", () => BackToReply(open)));
             }
             if (WindowsWriter.Packaged) commands.Insert(2, ("Write on this PC…", "Ctrl+Shift+L", WriteOnDevice));
             if (composer.Account.Sample) commands.Insert(2, ("Ask a model…", "Ctrl+Shift+M", AskModel));
@@ -433,7 +478,8 @@ internal sealed partial class Workspace
         var choices = new ListView { MaxHeight = 360, IsItemClickEnabled = true, SelectionMode = ListViewSelectionMode.Single };
         AutomationProperties.SetName(choices, "Commands");
         var matches = commands;
-        var help = Theme.Text($"Enter opens a row or replies while reading. {MailShortcuts.Hint(MailShortcut.DoneFolder)} opens Done.", Theme.Secondary);
+        var help = Theme.Text(inReply ? "Enter returns to the open reply." :
+            $"Enter opens a row or replies while reading. {MailShortcuts.Hint(MailShortcut.DoneFolder)} opens Done.", Theme.Secondary);
         help.TextWrapping = TextWrapping.Wrap;
         var form = new ContentDialog
         {
@@ -451,9 +497,10 @@ internal sealed partial class Workspace
         }
         void Filter()
         {
-            matches = commands.Where(c => PaletteSearch.Matches(c.Name, filter.Text, hasTarget: rows.Length > 0 || composer != null)).ToList();
+            var result = PaletteSearch.Filter(commands, c => c.Name, filter.Text, hasTarget: rows.Length > 0 || composer != null);
+            matches = result.Matches;
             choices.ItemsSource = matches.Select(c => c.Keys.Length > 0 ? $"{c.Name}  ({c.Keys})" : c.Name).ToArray();
-            choices.SelectedIndex = matches.Count > 0 ? 0 : -1;
+            choices.SelectedIndex = result.SelectedIndex;
             form.IsPrimaryButtonEnabled = CanRun();
             if (CanRun()) choices.ScrollIntoView(choices.SelectedItem);
         }
@@ -461,8 +508,10 @@ internal sealed partial class Workspace
         filter.TextCompositionEnded += (_, _) => { enteringText = false; form.IsPrimaryButtonEnabled = CanRun(); };
         form.PreviewKeyDown += (_, e) =>
         {
-            if (e.Key == VirtualKey.Enter && !enteringText && (e.KeyStatus.WasKeyDown ||
-                Down(VirtualKey.Control) || Down(VirtualKey.Menu) || Down(VirtualKey.Shift))) e.Handled = true;
+            if (e.Key != VirtualKey.Enter || enteringText) return;
+            if (e.KeyStatus.WasKeyDown || Down(VirtualKey.Control) || Down(VirtualKey.Menu) || Down(VirtualKey.Shift))
+                e.Handled = true;
+            else mailKeys.ClaimActivation(ConsoleKey.Enter);
         };
         choices.SelectionChanged += (_, _) => form.IsPrimaryButtonEnabled = CanRun();
         choices.ItemClick += (_, e) => Choose(choices.Items.IndexOf(e.ClickedItem));

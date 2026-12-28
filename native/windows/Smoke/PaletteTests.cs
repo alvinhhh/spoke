@@ -29,6 +29,13 @@ internal static class PaletteTests
         }
         That(PaletteSearch.Matches("Show context sidebar", "  SHOW\tRIGHT   SIDEBAR "), "case and whitespace");
         That(!PaletteSearch.Matches("Hide context sidebar", "left sidebar"), "other sidebar");
+        foreach (var query in new[] { "  UNDO SEND  ", "undo send delay", "undo send duration", "accounts", "account settings", "keyboard shortcuts", "shortcuts" })
+            That(PaletteSearch.Matches("Settings", query, hasTarget: true), query);
+        foreach (var query in new[] { "undo", "send", "send later", "done" })
+            That(!PaletteSearch.Matches("Settings", query), "mail command: " + query);
+        That(PaletteSearch.Matches("Folders and accounts", "switch account") &&
+            !PaletteSearch.Matches("Folders", "switch account") && !PaletteSearch.Matches("Settings", "switch account"),
+            "only the multi-account picker offers account switching");
         That(!PaletteSearch.Matches("Go to Hide reading pane", "split"), "literal folder name");
         That(PaletteSearch.Matches("Go to Paper stock", "paper"), "custom mailbox");
         That(!PaletteSearch.Matches("Go to Paper stock", "stock go"), "keep literal order for mailboxes");
@@ -59,9 +66,12 @@ internal static class PaletteTests
         That(!PaletteSearch.Matches("Done with reminder", "archive") &&
             !PaletteSearch.Matches("Go to Follow-ups", "archive"), "archive aliases do not complete or navigate to reminders");
         That(!PaletteSearch.Matches("Done", "go to archive"), "navigation does not run the Done action");
-        // The palette omits Done while a newer message is unseen. Enter runs the first match.
-        string? First(string query, bool targeted, params string[] names) =>
-            names.FirstOrDefault(name => PaletteSearch.Matches(name, query, targeted));
+        // Exercise the same default selection as Enter in the dialog.
+        string? First(string query, bool targeted, params string[] names)
+        {
+            var result = PaletteSearch.Filter(names, name => name, query, targeted);
+            return result.Matches.ElementAtOrDefault(result.SelectedIndex);
+        }
         foreach (var query in new[] { "Done", "done", "don", "archive", "arch", "  ARCHIVE  ", "archive done" })
         {
             That(First(query, true, "Reply", "Go to Inbox", "Go to Done") == null,
@@ -69,13 +79,29 @@ internal static class PaletteTests
             That(First(query, false, "Reply", "Go to Inbox", "Go to Done") == "Go to Done",
                 "without an inbox conversation the folder still opens: " + query);
         }
-        foreach (var query in new[] { "done", "archive" })
+        foreach (var query in new[] { "done", "archive", "  ARCHIVE  " })
         {
-            That(First(query, true, "Done with reminder", "Send & Done", "Reply", "Done", "Go to Done") == "Done",
-                "an available Done runs first: " + query);
-            That(First(query, true, "Done with reminder", "Send & Done", "Go to Archive", "Go to Done") == null,
-                "a blocked action cannot change reminders, submit mail or navigate: " + query);
+            string[] names = ["Done with reminder", "Send & Done", "Schedule & Done", "Go to Archive", "Go to Done"];
+            var available = PaletteSearch.Filter(names.Append("Done"), name => name, query, true);
+            That(available.SelectedIndex == 0 && available.Matches.SequenceEqual(["Done", "Go to Done"]),
+                "Enter files and Down opens the folder: " + query);
+            var blocked = PaletteSearch.Filter(names, name => name, query, true);
+            That(blocked.SelectedIndex == -1 && blocked.Matches.SequenceEqual(["Go to Done"]),
+                "a blocked action leaves navigation visible without redirecting Enter: " + query);
         }
+        That(First("don", true, "Done with reminder", "Send & Done", "Schedule & Done", "Done") == "Done",
+            "a prefix cannot finish a reminder or send a draft");
+        foreach (var folder in new[] { "Go to Inbox", "Show full inbox" })
+        {
+            string[] names = ["Inbox achievements…", "Show unread mail", "Move to Inbox", folder];
+            var inbox = PaletteSearch.Filter(names, name => name, "  INBOX ", true);
+            That(inbox.SelectedIndex == 0 && inbox.Matches.Take(2).SequenceEqual([folder, "Move to Inbox"]),
+                "Inbox opens the full folder before offering to move the conversation");
+            That(First("move to inbox", true, names) == "Move to Inbox" &&
+                First("go to inbox", true, names) == folder, "explicit inbox commands");
+        }
+        That(First("inbox", false, "Show unread mail", "Inbox achievements…", "Go to Inbox") == "Go to Inbox" &&
+            First("", true, "Done with reminder", "Done") == "Done with reminder", "only rank named destinations");
         foreach (var query in new[] { "go to done", "Go to archive", "go done", "to done", "go to d", "archived", "" })
             That(PaletteSearch.Matches("Go to Done", query, hasTarget: true), "deliberate navigation: " + query);
         That(PaletteSearch.Matches("Done with reminder", "done with reminder", hasTarget: true) &&
@@ -101,6 +127,15 @@ internal static class PaletteTests
             "a sync cannot substitute a different conversation or mailbox");
         static Row Item(int i, long at, long? due = null) => new("work", i.ToString(), "", "", "", at,
             false, false, 1, false, "", "", "inbox", FollowUp: due is long d ? new("d", "r", d, 1) : null);
+        var original = Item(1, 100);
+        var outside = Item(2, 99) with { Folder = "archive" };
+        That(FilingSelection.Matches([original, outside], [outside, original with { Unread = true }]),
+            "reordering and read flags preserve the filing targets");
+        foreach (var changed in new[] { original with { AccountId = "home" }, Item(3, 100), Item(1, 101),
+            original with { Count = 2 }, original with { InboxMembership = false } })
+            That(!FilingSelection.Matches([original, outside], [changed, outside]), "reject a stale filing selection");
+        That(!FilingSelection.Matches([outside], [outside with { Folder = "trash" }]) &&
+            !FilingSelection.Matches([original, outside], [original]), "reject a moved or missing conversation");
         var window = new SelectionWindow([Item(1, 100), Item(2, 99), Item(3, 98)], false);
         That(window.NeedsMore([Item(3, 123), Item(1, 100)]) &&
             !window.NeedsMore([Item(2, 99), Item(4, 98)]), "a reply that moves the oldest selection does not hide its neighbor");

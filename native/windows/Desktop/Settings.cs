@@ -46,6 +46,10 @@ internal sealed partial class Workspace
                 if (preferencesChanged.IsCancellationRequested) break;
             }
         } while (preferencesChanged.IsCancellationRequested);
+        page.Children.Add(Column(12,
+            Setting("Undo send", "", UndoDelay()),
+            Setting("Keyboard shortcuts", "Ctrl+K or ? in the message list",
+                Action("View commands", "View commands and keyboard shortcuts", Palette))));
         page.Children.Add(Column(8, [Theme.Text("Mailboxes", Theme.Strong), .. sections]));
         page.Children.Add(Connections());
         page.Children.Add(Column(12, Theme.Text("View", Theme.Strong),
@@ -56,10 +60,7 @@ internal sealed partial class Workspace
                 return SaveLook();
             }),
             Toggle("Compact list", look.Compact, on => Restyle(look with { Compact = on })),
-            Toggle("Keyboard shortcuts below the list", look.ShowShortcuts, on => Restyle(look with { ShowShortcuts = on })),
-            Setting("Keyboard shortcuts", "Ctrl+K or ? in the message list",
-                Action("View commands", "View commands and keyboard shortcuts", Palette))));
-        page.Children.Add(Column(12, Theme.Text("Sending", Theme.Strong), Setting("Undo send", "", UndoDelay())));
+            Toggle("Keyboard shortcuts below the list", look.ShowShortcuts, on => Restyle(look with { ShowShortcuts = on }))));
         if (saved.Count > 0)
         {
             var section = Column(12, Theme.Text("Saved searches", Theme.Strong));

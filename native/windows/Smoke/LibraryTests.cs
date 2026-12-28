@@ -214,18 +214,21 @@ internal static class LibraryTests
             "The saved reply is not replaced");
         warned.Clear();
 
-        saved = await store.Mail.Save(saved with { To = "kim@client.example", Revision = saved.Revision + 1 });
+        var alternate = saved with { To = "kim@client.example", Revision = saved.Revision + 1 };
+        await Fails("conflict", () => store.Mail.Save(alternate));
+        saved = await store.Mail.Save(alternate, saved.Revision);
         That(await Begin() == null && asked == 1, "Other recipients are a question first");
         That(await Begin(Spoke.SavedReply.Continue) is { To: "kim@client.example", Body: "Saved text" } kept && kept.Id == saved.Id, "Continue keeps them");
         That(await Begin(Spoke.SavedReply.New) is { Revision: 0 } fresh && fresh.Id != saved.Id && fresh.To != saved.To, "New reply starts over");
         await Fails("conflict", () => Composition.Reply(store.Mail, store.Work, ComposeMode.Reply, "quote", null, _ => Task.FromResult<string?>(null), async () =>
         {
-            saved = await store.Mail.Save(saved with { Revision = saved.Revision + 1 });
+            saved = await store.Mail.Save(saved with { Revision = saved.Revision + 1 }, saved.Revision);
             return Spoke.SavedReply.Continue;
         }, _ => throw new InvalidOperationException("Warned about another reply")));
         That((await Drafts(store.Mail)).Single() is { Body: "Saved text", To: "kim@client.example" } left && left.Id == saved.Id, "The saved reply stays");
 
-        await store.Mail.Discard("work", saved.Id);
+        await Fails("conflict", () => store.Mail.Discard("work", saved.Id));
+        await store.Mail.Discard("work", saved.Id, saved.Revision);
         That(!await Marked(), "The discarded draft lost its mark");
         That(await Begin() is { Revision: 0 } next && next.Id != saved.Id && asked == 3 && warned.Count == 0, "A discarded reply does not come back");
     }

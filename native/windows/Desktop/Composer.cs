@@ -34,6 +34,7 @@ internal sealed partial class Workspace
     }
     private Editing? composer;
     private bool preparing, finishing;
+    private ReplyRequest? pendingReply;
     // The last revision of each draft that was closed here. Its row in the list can still be from before.
     private readonly Dictionary<(string Account, string Id), long> seen = [];
     private long Seen(string accountId, string draftId, long revision) => Math.Max(revision, seen.GetValueOrDefault((accountId, draftId)));
@@ -44,18 +45,22 @@ internal sealed partial class Workspace
     private Task Compose(ComposeMode mode) => Compose(mode, false);
     private async Task Compose(ComposeMode mode, bool chooseSender)
     {
+        if (accounts.Length == 0 || preparing && pendingReply is not { Active: false }) return;
+        var key = mode == ComposeMode.New ? null : Conversation;
+        if (mode != ComposeMode.New && key == null) { Notify("Select one message first."); return; }
         draftReads.Cancel();
-        if (preparing || accounts.Length == 0) return;
+        var request = pendingReply = key != null && mode is (ComposeMode.Reply or ComposeMode.ReplyAll)
+            ? new ReplyRequest(draftReads, key, composer?.Session) : null;
         preparing = true;
         try
         {
             var store = mail;
-            var key = mode == ComposeMode.New ? null : Conversation;
-            if (mode != ComposeMode.New && key == null) { Notify("Select one message first."); return; }
             if (!MailShown) await CloseSettings();
             var origin = Under;
             var scope = AccountId;
-            bool SameScope() => !closing && store == mail && AccountId == scope && (key == null || Conversation == key);
+            bool SameScope() => !closing && store == mail && AccountId == scope &&
+                (request == null ? key == null || Conversation == key :
+                    MailShown && dialog == null && request.Current(Conversation, composer?.Session));
             var account = key != null ? Owner(key.AccountId) : Scope.Count() == 1 ? Scope.Single() : null;
             string? sender = null;
             if (account == null || chooseSender || (mode == ComposeMode.New && account.LooksUpSenders))
@@ -122,7 +127,16 @@ internal sealed partial class Workspace
             }
             else await Edit(draft, origin, here: Here, stored: stored, sender: sender);
         }
-        finally { preparing = false; }
+        finally
+        {
+            request?.Finish();
+            // Back may already have allowed a second request to take over.
+            if (pendingReply == request)
+            {
+                pendingReply = null;
+                preparing = false;
+            }
+        }
     }
 
     private Task<string?> ChooseSender(string[] addresses) =>

@@ -2,7 +2,7 @@ namespace Spoke;
 
 internal enum MailShortcut
 {
-    None, Consume, New, Next, Previous, Open, Select, Done, Undo, Reply, ReplyAll, Forward,
+    None, Consume, New, Next, Previous, Open, BackToReply, Select, Done, Undo, Reply, ReplyAll, Forward,
     Star, Snooze, Move, Read, Search, Commands, Settings, Pane, Folders,
     Inbox, AllMail, Sent, Drafts, Starred, Reminders, Outbox, DoneFolder
 }
@@ -13,6 +13,11 @@ internal sealed class MailShortcuts
     internal const int Timeout = 1200;
     private long? started;
     private long? generation;
+    private ConsoleKey? activation;
+
+    // Focus can switch to a text field before the key that opened it is
+    // released. A fresh press in the field may repeat normally.
+    internal void ClaimActivation(ConsoleKey key) => activation = key;
 
     private static readonly Dictionary<ConsoleKey, MailShortcut> destinations = new()
     {
@@ -35,6 +40,11 @@ internal sealed class MailShortcuts
     internal MailShortcut Route(ConsoleKey key, long now, bool ctrl = false, bool shift = false,
         bool alt = false, bool blocked = false, bool repeat = false, long page = 0)
     {
+        if (key == activation)
+        {
+            if (repeat) return MailShortcut.Consume;
+            activation = null;
+        }
         bool prefix = started is long at && now - at is >= 0 and < Timeout;
         if (prefix && repeat && key == ConsoleKey.G && !blocked && !ctrl && !shift && !alt)
         {
@@ -93,6 +103,16 @@ internal sealed class MailShortcuts
         };
     }
 
+    // Only the message surface above an open reply gets these shortcuts.
+    // Text fields and controls inside the message keep their own keys.
+    internal static MailShortcut ReplyReader(ConsoleKey key, bool ctrl, bool shift, bool alt) =>
+        (key, ctrl, shift, alt) switch
+        {
+            (ConsoleKey.Enter or ConsoleKey.R, false, false, false) => MailShortcut.BackToReply,
+            (ConsoleKey.K, true, false, false) or (ConsoleKey.Oem2, false, true, false) => MailShortcut.Commands,
+            _ => MailShortcut.None
+        };
+
     internal static MailShortcut Enter(bool onRow, bool onReader, bool reading, bool sameRow) =>
         reading && (onReader || onRow && sameRow) ? MailShortcut.Reply :
         onRow ? MailShortcut.Open : MailShortcut.None;
@@ -105,6 +125,17 @@ internal sealed class MailShortcuts
         (message.CanReplyAll ?? message.To.Length + message.Cc.Length > 1);
 }
 
+// Returning to the list may leave the original thread selected. Only the
+// request from this visit can open an editor or ask about a saved reply.
+internal sealed class ReplyRequest(QuerySlot reads, ThreadKey thread, DraftSession? editor)
+{
+    private readonly CancellationTokenSource source = reads.Start();
+    internal bool Active => reads.Active(source);
+    internal bool Current(ThreadKey? selected, DraftSession? open) =>
+        Active && thread == selected && ReferenceEquals(editor, open);
+    internal void Finish() => reads.Finish(source);
+}
+
 // A save can move a draft to another group or create a separate copy.
 // Remember the confirmed identity, without holding the editor or its text.
 internal sealed class DraftReturn(Draft saved, SearchSession results, long windowInput, long listInput)
@@ -114,6 +145,18 @@ internal sealed class DraftReturn(Draft saved, SearchSession results, long windo
 
     internal bool Current(long input, long list) => input == windowInput && results.Position(list) == position;
     internal bool Matches(object source) => source is DraftRow row && (row.AccountId, row.Id) == key;
+}
+
+internal static class FilingSelection
+{
+    // Order and read/star flags may change while the palette is open.
+    internal static bool Matches(IEnumerable<Row> expected, IEnumerable<Row> current)
+    {
+        static (ThreadKey, long, int, string, bool) Snapshot(Row row) =>
+            (row.Key, row.At, row.Count, row.Folder, row.InInbox);
+        var targets = expected.Select(Snapshot).ToHashSet();
+        return targets.Count > 0 && targets.SetEquals(current.Select(Snapshot));
+    }
 }
 
 // The palette can stay open across a sync. Bind the range to the conversations
@@ -167,6 +210,15 @@ internal sealed class SelectionWindow
         return followUps
             ? last.FollowUp is { } next && pending.Values.Any(due => due >= next.Due)
             : pending.Values.Any(at => at <= last.At);
+    }
+
+    // Done can shrink the last page, even to an empty inbox. Make room for
+    // the restored rows. A full page already filled the gaps with older mail.
+    internal static int RefreshCount(int loaded, int added, bool more, ThreadKey[]? inboxRestore)
+    {
+        int restored = inboxRestore?.Length ?? 0;
+        int count = loaded + added;
+        return Math.Max(50, more ? Math.Max(count, restored) : count + restored);
     }
 
     public static bool LostSelection(int selected, int retained) => selected > 1 && retained != selected;

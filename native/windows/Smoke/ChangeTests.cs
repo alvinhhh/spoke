@@ -22,6 +22,7 @@ internal static class ChangeTests
         ("stale undo buttons cannot claim a replacement", StaleHistory), ("conversation history stays in its mailbox", MailboxHistory),
         ("All accounts keeps both receipts until narrowing", UnifiedHistory),
         ("Undo a partial batch only where mail changed", PartialBatch),
+        ("Undo reloads the entire Done selection", RestoreBatch),
         ("mailbox switch invalidates pending undo history", MailboxSwitch), ("conversation success retires other reversals", ReversalBoundary),
         ("the same change pressed twice", Twice), ("undo from the notice of an earlier change", EarlierNotice),
         ("failure stays on screen", Visible), ("undo offered while a change waits", OtherOffer),
@@ -598,6 +599,39 @@ internal static class ChangeTests
         await desk.Undo();
         That(desk.Stored.SequenceEqual(["undo r-two"]) && desk.Refreshes.Last().Restore?.SequenceEqual(moved) == true,
             "Only the changed rows can be reselected after Undo");
+    }
+
+    private static async Task RestoreBatch()
+    {
+        foreach (bool early in new[] { false, true })
+        foreach (int changed in new[] { 100, 76 })
+        {
+            await using var desk = new Desk();
+            var rows = Enumerable.Range(0, 100).Select(i => new ThreadKey(i % 2 == 0 ? "w" : "h", (i / 2).ToString())).ToArray();
+            var moved = rows.TakeLast(changed).ToArray();
+            var change = desk.Changes.Add(desk.Mail, rows, "archived", false, archive: true, unified: true)!;
+            var receipt = new TaskCompletionSource<Receipt>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var writing = change.Write((_, _) => receipt.Task);
+            var undo = early ? desk.Undo() : null;
+            if (undo != null) That(!undo.IsCompleted, "Undo waits for the exact batch receipt");
+            receipt.SetResult(new Receipt("batch", changed) { ChangedKeys = changed == rows.Length ? null : moved });
+            await writing;
+            var refresh = change.End();
+            That((refresh == null) == early, "A queued Undo defers the Done refresh");
+            await (undo ?? desk.Undo());
+            var restore = desk.Refreshes.Single().Restore!;
+            That(desk.Stored.SequenceEqual(["undo batch"]) && restore.SequenceEqual(moved),
+                "The receipt identifies the changed conversations across accounts");
+
+            int remaining = early ? rows.Length : rows.Length - changed;
+            int count = SelectionWindow.RefreshCount(remaining, 0, false, restore);
+            That((early || count == rows.Length) && rows.Take(count).Where(key => restore.Contains(key)).SequenceEqual(moved),
+                "A shrunken inbox reloads even the oldest restored conversation");
+            That(SelectionWindow.RefreshCount(rows.Length, 0, true, restore) == rows.Length,
+                "A page already filled with older mail does not grow on each Undo");
+            That(SelectionWindow.RefreshCount(remaining, 0, false, null) == Math.Max(50, remaining),
+                "A superseded selection does not expand a different list");
+        }
     }
 
     private static async Task UnifiedHistory()

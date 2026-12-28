@@ -1091,6 +1091,31 @@ function Test-OpenConversationDraft {
     Wait-Until 'the reopened draft to retain both edits after the original loads' $StepSeconds {
         $script:ui.Writes('alex@northwind.example', 'maya@paper.example', $draftSubject, $draftBody)
     }
+    # Return from the conversation to the same field, even for a saved
+    # reply whose subject and body no longer match a freshly composed one.
+    Wait-Until 'focus in the edited subject' $StepSeconds { $script:ui.FocusReplyField('Subject') }
+    Wait-Until 'history from the edited subject' $StepSeconds { $script:ui.ReplyShortcut($true, 'Subject') }
+    Wait-Until 'the conversation above the saved reply' $StepSeconds { $script:ui.ReplyBelow('Conversation, newest message first') }
+    Send-SpokeKeys '{ENTER}'
+    Wait-Until 'Enter to restore the edited subject' $StepSeconds {
+        $script:ui.FocusedEdit('Subject', $draftSubject) -and $script:ui.ReplyBelow('Message being answered')
+    }
+    Wait-Until 'focus in the saved body' $StepSeconds { $script:ui.FocusReplyField('Message') }
+    Wait-Until 'history from the saved body' $StepSeconds { $script:ui.ReplyShortcut($true) }
+    Wait-Until 'the conversation above the saved body' $StepSeconds { $script:ui.ReplyBelow('Conversation, newest message first') }
+    Send-SpokeKeys '^k'
+    Wait-Until 'Back to reply selected before sending or composing' $StepSeconds {
+        $script:ui.RowSelected([string[]] @('Back to reply', 'Enter or R'))
+    }
+    Send-SpokeKeys 'reply' -InPalette
+    Wait-Until 'the existing reply selected by name' $StepSeconds {
+        $script:ui.RowSelected([string[]] @('Back to reply', 'Enter or R'))
+    }
+    Send-SpokeKeys '{ENTER}' -InPalette
+    Wait-Until 'the same focused reply with both edits after the palette' $StepSeconds {
+        $script:ui.Writes('alex@northwind.example', 'maya@paper.example', $draftSubject, $draftBody) -and
+            $script:ui.ReplyBelow('Message being answered')
+    }
     Test-QueuedReply $draftSubject $draftBody
     Close-Reply
 
@@ -1354,6 +1379,29 @@ function Test-ServerReview {
         $script:ui.PreviewHolds('Incoming port', '993') -and $script:ui.PreviewHolds('Outgoing port', '587')
     }
     Save-Screenshot 'server-settings'
+    Wait-Until 'focus on the suggested incoming server' $StepSeconds { $script:ui.FocusedEdit('Incoming server', 'imap.web.de') }
+    Send-SpokeKeys '^aimap.web.de:993{ENTER}'
+    Wait-Until 'a host with a port rejected in the server field' $StepSeconds {
+        $script:ui.ShowsParts($text, 'Enter the incoming server name') -and
+        $script:ui.FocusedEdit('Incoming server', 'imap.web.de:993') -and $script:ui.Absent($button, 'Connect')
+    }
+    # Type over each rejected value without Ctrl+A.
+    Send-SpokeKeys 'imap.web.de'
+    Wait-Until 'the corrected server name and no warning' $StepSeconds {
+        $script:ui.FocusedEdit('Incoming server', 'imap.web.de') -and $script:ui.HiddenParts($text, 'Enter the incoming server name')
+    }
+    Send-SpokeKeys '{TAB}{TAB}'
+    Wait-Until 'the incoming port after encryption' $StepSeconds { $script:ui.FocusedEdit('Incoming port', '993') }
+    Send-SpokeKeys '^a65536{ENTER}'
+    Wait-Until 'an out-of-range port rejected without an encryption change' $StepSeconds {
+        $script:ui.ShowsParts($text, 'Enter an incoming port from 1 to 65535.') -and
+        $script:ui.FocusedEdit('Incoming port', '65536') -and $script:ui.Absent($button, 'Use STARTTLS for incoming mail')
+    }
+    Send-SpokeKeys '993'
+    Wait-Until 'the corrected port and unchanged servers' $StepSeconds {
+        $script:ui.FocusedEdit('Incoming port', '993') -and $script:ui.HiddenParts($text, 'Enter an incoming port') -and
+        $script:ui.PreviewHolds('Incoming server', 'imap.web.de') -and $script:ui.PreviewHolds('Outgoing port', '587')
+    }
     Wait-Until 'a port that does not match STARTTLS' $StepSeconds { $script:ui.MismatchSetupPort() }
     Wait-Until 'validation before any password prompt' $StepSeconds { $script:ui.Press('Continue') }
     Wait-Until 'the port error in view with the server editor still open' $StepSeconds {

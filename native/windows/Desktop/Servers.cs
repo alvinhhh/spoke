@@ -58,7 +58,7 @@ internal sealed partial class Workspace
         else await ConnectServers(owner, provider.Settings ?? MailServerSettings.Blank(typed), pop3: provider.Pop3Settings);
     }
 
-    private void ServerError(ContentDialog form, InfoBar note, TextBox field, string message, Button? action = null)
+    private void ServerError(ContentDialog form, InfoBar note, TextBox field, string message, Button? action = null, bool selectValue = false)
     {
         if (closing || dialog != form) return;
         Say(note, message, InfoBarSeverity.Error, action);
@@ -67,7 +67,12 @@ internal sealed partial class Workspace
         {
             if (closing || dialog != form || !note.IsOpen) return;
             note.UpdateLayout();
-            field.Focus(FocusState.Programmatic);
+            if (field.Focus(FocusState.Programmatic) && selectValue)
+            {
+                field.SelectAll();
+                // The error can shrink the viewport even when focus never left the field.
+                field.StartBringIntoView();
+            }
         });
     }
 
@@ -300,7 +305,8 @@ internal sealed partial class Workspace
             var next = servers.Settings;
             ClearProblem();
             // ServerEntry maps invalid numbers to zero. PortProblem reports these before encryption mismatches.
-            invalid = (problem as MailException)?.Code switch
+            var code = (problem as MailException)?.Code;
+            invalid = code switch
             {
                 "serverInvalid" when next.IncomingPort == 0 => port,
                 "serverInvalid" when next.SmtpPort == 0 => sendPort,
@@ -309,16 +315,24 @@ internal sealed partial class Workspace
                 "serverNames" => Uri.CheckHostName(next.IncomingHost) == UriHostNameType.Unknown ? host : sendHost,
                 _ => host
             };
-            var message = next.PortProblem ?? Explain(problem);
+            var message = code switch
+            {
+                "serverNames" => invalid == host
+                    ? "Enter the incoming server name without a URL prefix or port."
+                    : "Enter the outgoing server name without a URL prefix or port.",
+                "serverInvalid" => next.PortProblem ?? Explain(problem),
+                _ => Explain(problem)
+            };
             if (invalid.Header is string label) invalid.Header = ServerText(label, "InvalidFieldLabel");
-            if (next.IncomingPort != 0 && next.SmtpPort != 0 && next.PortProblem != null)
+            if (code == "serverInvalid" && next.IncomingPort != 0 && next.SmtpPort != 0 && next.PortProblem != null)
             {
                 mismatch = invalid == port ? security : sendSecurity;
                 if (mismatch.Header is string mode) mismatch.Header = ServerText(mode, "InvalidFieldLabel");
             }
             AutomationProperties.SetHelpText(invalid, message);
             ServerError(form, note, invalid, message,
-                mismatch == null ? null : ModeButton(mismatch, mismatch == security ? "incoming" : "outgoing"));
+                mismatch == null ? null : ModeButton(mismatch, mismatch == security ? "incoming" : "outgoing"),
+                selectValue: true);
         });
         var result = await ShowServerDialog(form, "Servers for " + servers.Settings.Email, content, note);
         return result == ContentDialogResult.Primary ? edited : null;

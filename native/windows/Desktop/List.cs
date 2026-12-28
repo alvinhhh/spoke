@@ -553,7 +553,9 @@ internal sealed partial class Workspace
             }
             today = DateTime.Today;
             // New server hits can sort above the selection. Keep the rows already in view.
-            int offset = append ? nextOffset : 0, count = append ? 50 : Math.Max(50, nextOffset + added);
+            int offset = append ? nextOffset : 0;
+            int count = append ? 50 : SelectionWindow.RefreshCount(nextOffset, added, more.Visibility == Visibility.Visible,
+                current == Inbox ? restore : null);
             var follow = current.Kind == Kind.Reminders && restore is [var target] ? target : null;
             var selectionWindow = !append && restore == null && list.SelectedItems.Count > 1
                 ? new SelectionWindow(list.SelectedItems.OfType<Entry>().Select(entry => entry.Source).OfType<Row>(),
@@ -575,7 +577,7 @@ internal sealed partial class Workspace
             benchmark.MergingPage();
 #endif
             Merge(append ? [.. Rows, .. entries] : entries, restore, tryRealized: inboxRefresh,
-                checkPage: inboxRefresh, refreshing: !append && restore == null && ConversationList);
+                checkPage: inboxRefresh, refreshing: !append && ConversationList && (restore == null || current == Inbox));
 #if SPOKE_BENCHMARK
             benchmark.Filled(query, page);
 #endif
@@ -942,9 +944,9 @@ internal sealed partial class Workspace
             }
             var all = Rows.ToArray();
             var wanted = all.Where(e => restore != null ? e.Thread is ThreadKey key && restore.Contains(key) : keep.Contains(e.Key)).ToArray();
-            // A selection made during fetch can also fall outside the returned
-            // page. Never turn the next bulk command into a different action.
-            if (refreshing && SelectionWindow.LostSelection(keep.Count, wanted.Length))
+            // On Undo the receipt owns the selection. A partial page must not
+            // turn the next bulk command into an action on just the visible subset.
+            if (refreshing && SelectionWindow.LostSelection(restore?.Length ?? keep.Count, wanted.Length))
             {
                 list.SelectedItems.Clear();
                 results.SelectionChanged(cleared: true);

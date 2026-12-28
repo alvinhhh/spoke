@@ -108,6 +108,40 @@ internal static class MailShortcutTests
         That(MailShortcuts.Enter(true, false, true, false) == MailShortcut.Open, "Ctrl+arrow focused another row");
         That(MailShortcuts.Enter(false, false, true, true) == MailShortcut.None, "buttons and links keep Enter");
         That(MailShortcuts.Enter(false, true, false, false) == MailShortcut.None, "no loaded conversation");
+        foreach (var key in new[] { ConsoleKey.Enter, ConsoleKey.R })
+        {
+            var routing = new MailShortcuts();
+            routing.ClaimActivation(key);
+            That(routing.Route(key, 0, blocked: true, repeat: true) == MailShortcut.Consume &&
+                routing.Route(key, 1, blocked: true, repeat: true) == MailShortcut.Consume,
+                "holding the shortcut cannot type into the reply: " + key);
+            That(routing.Route(key, 2, blocked: true) == MailShortcut.None &&
+                routing.Route(key, 3, blocked: true, repeat: true) == MailShortcut.None,
+                "a new press and its repeats belong to the field: " + key);
+            That(MailShortcuts.ReplyReader(key, false, false, false) == MailShortcut.BackToReply,
+                "return to the existing reply from its original or history: " + key);
+            That(MailShortcuts.ReplyReader(key, true, false, false) == MailShortcut.None &&
+                MailShortcuts.ReplyReader(key, false, true, false) == MailShortcut.None &&
+                MailShortcuts.ReplyReader(key, false, false, true) == MailShortcut.None, "modified key: " + key);
+        }
+        That(MailShortcuts.ReplyReader(ConsoleKey.K, true, false, false) == MailShortcut.Commands &&
+            MailShortcuts.ReplyReader(ConsoleKey.Oem2, false, true, false) == MailShortcut.Commands,
+            "the reader above a draft supports both palette shortcuts");
+        That(MailShortcuts.ReplyReader(ConsoleKey.K, true, true, false) == MailShortcut.None &&
+            MailShortcuts.ReplyReader(ConsoleKey.K, true, false, true) == MailShortcut.None &&
+            MailShortcuts.ReplyReader(ConsoleKey.A, false, false, false) == MailShortcut.None,
+            "leave snippets, AltGr and unrelated mail actions alone");
+        var reads = new QuerySlot();
+        var thread = new ThreadKey("work", "t");
+        var first = new ReplyRequest(reads, thread, null);
+        That(first.Current(thread, null) && !first.Current(new("home", "t"), null) &&
+            !first.Current(new("work", "other"), null), "only the requested mailbox and thread can take focus");
+        reads.Cancel();
+        That(!first.Current(thread, null), "Back cancels a pending reply even while its row is still selected");
+        var next = new ReplyRequest(reads, thread, null);
+        first.Finish();
+        That(next.Current(thread, null), "the previous completion cannot clear a new reply on the same row");
+        next.Finish();
         var group = Wire.Decode<Message>("""{"ok":true,"data":{"folder":"inbox","to":["one"],"cc":["two"]}}""");
         That(MailShortcuts.CanReplyAll(group), "older messages use To and Cc");
         That(!MailShortcuts.CanReplyAll(group with { CanReplyAll = false }), "respect explicit refusal");

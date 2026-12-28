@@ -757,7 +757,8 @@ internal static class TrackingTests
         That(await tracking.Settle() == quiet, "A queued message can't change. Taken back, it keeps its choice");
 
         // Edited somewhere else at the same time.
-        await store.Mail.Save(form.Session.Current with { Revision = form.Session.Current.Revision + 1, Body = "Theirs" });
+        var concurrent = form.Session.Current;
+        await store.Mail.Save(concurrent with { Revision = concurrent.Revision + 1, Body = "Theirs" }, concurrent.Revision);
         await form.Type(form.Body, "Mine");
         That(form.Copies == 1 && form.Session.Current.Id != draft.Id && await tracking.Settle() == quiet &&
             await store.Mail.TrackingStatus("work", form.Session.Current.Id) == quiet, "A copy keeps the choice");

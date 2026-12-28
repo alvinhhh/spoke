@@ -465,14 +465,27 @@ struct ReadingPane: View {
 
 private struct PendingReply: View {
     @Environment(Workspace.self) private var model
+    @State private var cancelling = false
+    #if os(iOS)
+    @Environment(\.dynamicTypeSize) private var typeSize
+    #endif
     let key: MailKey
 
     var body: some View {
         let replies = model.pendingReplies(to: key)
         if let first = replies.first, model.editor == nil {
-            Button { model.showReplyOutbox(key) } label: {
+            #if os(iOS)
+            let layout = AnyLayout(VStackLayout(alignment: .leading, spacing: 2))
+            let actions = typeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+                : AnyLayout(HStackLayout(spacing: 12))
+            #else
+            let layout = AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
+            let actions = AnyLayout(VStackLayout(alignment: .trailing, spacing: 0))
+            #endif
+            layout {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Image(systemName: "clock")
+                    Image(systemName: "clock").accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 3) {
                         if replies.count == 1 {
                             TimelineView(.periodic(from: .now, by: 60)) { context in
@@ -490,20 +503,60 @@ private struct PendingReply: View {
                         } else {
                             Text("\(replies.count) replies in Outbox")
                         }
-                    }.multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    Text("Outbox").fontWeight(.medium).foregroundStyle(MailColor.ink)
-                    Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
                 }
-                .font(.callout).foregroundStyle(MailColor.read)
-                .padding(.vertical, 8).contentShape(Rectangle()).touchTarget()
+                #if os(macOS)
+                Spacer(minLength: 0)
+                #endif
+                actions {
+                    let single = replies.count == 1
+                    Button { model.showReplyOutbox(key, changing: single ? first : nil) } label: {
+                        HStack(spacing: 5) {
+                            Text(single ? "Change time" : "Outbox")
+                            if !single {
+                                Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+                            }
+                        }
+                        .padding(.horizontal, 6).frame(minHeight: 26).contentShape(Rectangle()).touchTarget()
+                    }
+                    #if os(macOS)
+                    .foregroundStyle(MailColor.ink)
+                    #endif
+                    .accessibilityIdentifier("reader.pendingReplies")
+                    .help(single ? "Change the send time in Outbox" : "Manage pending replies in Outbox")
+                    if replies.count == 1 {
+                        Button {
+                            guard !cancelling else { return }
+                            cancelling = true
+                            Task {
+                                defer { cancelling = false }
+                                do { try await model.restore(first, from: key) }
+                                catch is CancellationError { }
+                                catch { model.show(error) }
+                            }
+                        } label: {
+                            Text("Cancel send").padding(.horizontal, 6).frame(minHeight: 26)
+                                .contentShape(Rectangle()).touchTarget()
+                        }
+                        .disabled(model.selecting || model.working)
+                        .help("Return to Drafts and edit this reply")
+                        .accessibilityIdentifier("reader.cancelSend")
+                    }
+                }
+                .fontWeight(.medium)
+                .disabled(cancelling)
+                #if os(macOS)
+                .buttonStyle(QuietButton()).fixedSize(horizontal: true, vertical: false)
+                #else
+                .buttonStyle(.plain).foregroundStyle(ComposerStyle.accent)
+                #endif
             }
+            .font(.callout).foregroundStyle(MailColor.read)
+            .padding(.vertical, 5)
             #if os(macOS)
-            .buttonStyle(QuietButton()).padding(.top, 6)
-            #else
-            .buttonStyle(.plain)
+            .padding(.top, 6)
             #endif
-            .accessibilityIdentifier("reader.pendingReplies").help("Manage pending replies in Outbox")
         }
     }
 }

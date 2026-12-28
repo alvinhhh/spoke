@@ -49,7 +49,9 @@ struct InboxListColumns: Equatable {
     let leading, trailing, senderWidth, accountWidth: CGFloat
     static let checkboxWidth: CGFloat = 26
     static let toolWidth: CGFloat = 29
-    static let toolsWidth = toolWidth * 4
+    // Use the same width on selected and hovered rows. Moving the pointer
+    // over a button must never change the action under it.
+    static func filingWidth(in width: CGFloat) -> CGFloat { width >= 720 ? 72 : toolWidth }
     static let iconSlot: CGFloat = 19
 
     init(width: CGFloat, locale: Locale, accountCount: Int) {
@@ -71,7 +73,7 @@ struct InboxListColumns: Equatable {
 
     func hoverActions(in width: CGFloat) -> Range<CGFloat> {
         let edge = max(0, width)
-        return max(0, edge - Self.toolsWidth)..<edge
+        return max(0, edge - Self.toolWidth * 3 - Self.filingWidth(in: width))..<edge
     }
 
     func fitsActions(in width: CGFloat) -> Bool {
@@ -399,7 +401,7 @@ struct ConversationLine {
             // Inline matches trim their leading context to fit. Give them a
             // stable width so the matched word never moves on pointer entry.
             let reserve = searching && !compare && columns.fitsActions(in: bounds.width)
-            let restingWidth = bounds.width - (content.showFiling ? InboxListColumns.toolWidth : 0)
+            let restingWidth = bounds.width - (content.showFiling ? InboxListColumns.filingWidth(in: bounds.width) : 0)
             let right = columns.textEnd(in: reserve ? bounds.width : restingWidth, starred: row.starred,
                                         attachment: row.hasAttachments, tools: reserve)
             if !content.showTools {

@@ -161,6 +161,31 @@ private struct InboxViewMenu: View {
     }
 }
 
+private struct InboxSelectionButton: View {
+    @Environment(Workspace.self) private var model
+
+    var body: some View {
+        let active = model.selecting || !model.marked.isEmpty
+        let label = active ? "Clear selection" : model.selectLoadedTitle
+        Button {
+            if active { model.clearMarks() } else { model.selectLoaded() }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: active ? "minus.square" : "square")
+                Text(label)
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(MailColor.read)
+            .fixedSize().padding(.horizontal, 7).frame(height: 28)
+        }
+        .buttonStyle(QuietButton())
+        .disabled(!active && !model.canSelectLoaded)
+        .accessibilityLabel(label)
+        .accessibilityIdentifier("inbox.selectAll")
+        .help(active ? "Clear selection  Esc" : label + "  ⌘A")
+    }
+}
+
 private struct InboxViewOptions: View {
     @Environment(Workspace.self) private var model
     @Binding var contact: Bool
@@ -472,6 +497,9 @@ struct DesktopMail: View {
                 if hasSearch, !split, width >= (mailboxes ? 660 : 810), let row = model.selectedRow {
                     MessageNavigation(row: row)
                     separator
+                }
+                if !hasSearch, width >= (mailboxes ? 720 : 900) {
+                    InboxSelectionButton()
                 }
                 searchField(wide: width >= (mailboxes ? 578 : 735))
                 if !mailboxes && !model.outbox.isEmpty {

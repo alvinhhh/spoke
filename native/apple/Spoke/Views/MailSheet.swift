@@ -199,7 +199,10 @@ struct MailSheet: View {
                     }
                 }
             }
-        }.task { await refreshQueue() }
+        }.task {
+                if let item = model.takeTimeChange() { editTime(item) }
+                await refreshQueue()
+            }
             .onChange(of: model.visibleOutbox) {
                 if let item = editingTime, !model.visibleOutbox.contains(item) {
                     editingTime = nil
@@ -296,14 +299,17 @@ struct MailSheet: View {
         }
     }
 
+    private func editTime(_ item: MailQueue) {
+        timeProblem = nil
+        let now = Date.now
+        date = TimeSheet.minute(item.date > now.addingTimeInterval(60) ? item.date : now.addingTimeInterval(3600))
+        editingTime = item
+    }
+
     @ViewBuilder
     private func changeTime(_ item: MailQueue) -> some View {
         if item.state == "queued" && !item.ticket.isEmpty {
-            Button {
-                timeProblem = nil
-                date = TimeSheet.minute(item.date > Date.now.addingTimeInterval(60) ? item.date : Date.now.addingTimeInterval(3600))
-                editingTime = item
-            } label: {
+            Button { editTime(item) } label: {
                 Text("Change time").fontWeight(.medium)
                     .padding(.horizontal, 7).padding(.vertical, 5)
                     .foregroundStyle(MailColor.ink).contentShape(Rectangle()).touchTarget()
@@ -329,7 +335,7 @@ struct MailSheet: View {
             }
             HStack(spacing: 12) {
                 Spacer(minLength: 0)
-                Button("Cancel") { editingTime = nil }
+                Button("Keep current time") { editingTime = nil }
                     .buttonStyle(ComposerToolStyle()).foregroundStyle(MailColor.read).touchTarget()
                 Button("Save") {
                     guard busyTicket == nil, editingTime == item,

@@ -24,6 +24,7 @@ struct UndoSendPicker: View {
                     }
                     .buttonStyle(QuietButton())
                     .accessibilityLabel("\(value.rawValue) seconds")
+                    .settingIdentifier("settings.undoSend.\(value.rawValue)")
                     .accessibilityAddTraits(selected ? .isSelected : [])
                     .help("Allow \(value.rawValue) seconds to undo a send")
                 }

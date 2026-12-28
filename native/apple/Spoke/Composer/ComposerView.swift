@@ -863,7 +863,9 @@ private struct ComposerContent: View {
         case .saving: Text("Saving…")
         case .saved:
             #if os(macOS)
-            Text("Saved").accessibilityLabel("Draft saved")
+            Text(draft.sendAt == nil ? "Saved" : "Draft saved")
+                .accessibilityLabel("Draft saved")
+                .help(draft.sendAt == nil ? "Draft saved" : "Choose Schedule to queue this draft")
             #else
             ViewThatFits(in: .horizontal) {
                 Text("Draft saved").fixedSize()
@@ -1381,6 +1383,11 @@ private struct ComposerContent: View {
                 .accessibilityHint("Opens the time picker. Choose Schedule to confirm.")
             }
             iconButton("Remove send time", "xmark") { edit { $0.sendAt = nil } }
+            #if os(macOS)
+            Text("Keep Spoke open and online.")
+                .font(ComposerStyle.detail).foregroundStyle(MailColor.secondary)
+                .padding(.leading, 6).fixedSize(horizontal: false, vertical: true)
+            #endif
         }
         .font(.callout)
     }
@@ -1389,7 +1396,11 @@ private struct ComposerContent: View {
         if hasPlannedTimes {
             WrappingLayout(spacing: 8) {
                 #if os(iOS)
-                if let sendAt = draft.sendAt { plannedSendTime(sendAt) }
+                if let sendAt = draft.sendAt {
+                    plannedSendTime(sendAt)
+                    Text("Background delivery may be delayed.")
+                        .font(ComposerStyle.detail).foregroundStyle(MailColor.secondary)
+                }
                 #endif
                 if let remindAt = draft.remindAt {
                     HStack(spacing: 0) {
@@ -1444,7 +1455,7 @@ private struct ComposerContent: View {
         case .scheduled(let date):
             ComposerNotice(
                 symbol: "clock",
-                text: "Scheduled for \(date.composerText). This device must be on and online then."
+                text: "Scheduled for \(date.composerText). Keep Spoke open and online."
             ) {
                 cancelButton("Cancel and edit")
             }
@@ -1909,7 +1920,7 @@ private struct ComposerContent: View {
     private var sendExplanation: String {
         if emptyReply { return "Write a reply or attach a file." }
         if let time = draft.sendAt {
-            return "Schedule for \(Date(unixSeconds: time).composerText). This device must be online to send."
+            return "Schedule for \(Date(unixSeconds: time).composerText). Keep Spoke open and online."
         }
         return "Undo is available for \(host.undoSendSeconds) seconds."
     }
@@ -2054,7 +2065,7 @@ private struct ComposerContent: View {
         case .sendLater:
             TimeSheet(
                 title: "Send later",
-                explanation: "Sent from this device, which must be on and online at that time. You can cancel until then.",
+                explanation: "Keep Spoke open and online to send on time. You can cancel in Outbox.",
                 options: TimeOption.sending(now: now),
                 earliest: now.addingTimeInterval(60),
                 current: sendDate,

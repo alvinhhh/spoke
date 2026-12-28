@@ -347,6 +347,8 @@ final class SendUndoNavigationTests: XCTestCase {
         mail.showReplyOutbox(key)
         XCTAssertNil(mail.sheet)
         mail.outbox.append(contentsOf: [first, last])
+        mail.showReplyOutbox(key, changing: first)
+        XCTAssertNil(mail.sheet)
         mail.showReplyOutbox(.init(accountId: other.id, threadId: key.threadId))
         XCTAssertNil(mail.sheet)
         mail.showReplyOutbox(key)
@@ -356,6 +358,17 @@ final class SendUndoNavigationTests: XCTestCase {
         XCTAssertNil(mail.outboxThread)
         XCTAssertNil(mail.replyListAccount)
         XCTAssertEqual(mail.visibleOutbox, mail.outbox)
+        mail.outbox = [first]
+        mail.showReplyOutbox(key, changing: last)
+        XCTAssertNil(mail.sheet)
+        mail.showReplyOutbox(key, changing: first)
+        XCTAssertEqual(mail.sheet, .outbox)
+        mail.outbox = [last]
+        XCTAssertNil(mail.takeTimeChange())
+        mail.sheet = nil
+        mail.showReplyOutbox(key, changing: last)
+        XCTAssertEqual(mail.takeTimeChange(), last)
+        XCTAssertNil(mail.takeTimeChange())
     }
 
     func testSwitchingSendReceiptsPreservesDeadlinesAndMovesKeyboardUndo() async throws {

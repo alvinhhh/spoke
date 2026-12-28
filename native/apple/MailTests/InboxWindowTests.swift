@@ -1165,6 +1165,53 @@ final class InboxWindowTests: XCTestCase {
         await engine.shutdown()
     }
 
+    func testReaderCancelOnlyTargetsOneCurrentReplyAndLeavesNavigationAlone() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        let key = MailKey(accountId: "work", threadId: "quote")
+        mail.open(key)
+        try await ready { mail.messages.last?.threadId == key.threadId && !mail.working && !mail.fetching }
+        var draft: ComposeDraft = try await engine.call(
+            .init(op: "compose", accountId: key.accountId, threadId: key.threadId, mode: .reply), lane: .write)
+        draft.body = "Please quote both sizes"
+        draft.revision += 1
+        let queued: MailQueue = try await engine.call(.init(op: "queue", draft: draft), lane: .write)
+        try await mail.loadSideLists()
+        XCTAssertEqual(mail.pendingReplies(to: key), [queued])
+        let other = MailQueue(draftId: "other", accountId: key.accountId, subject: queued.subject,
+                              state: "queued", ticket: "other-ticket", due: queued.due, threadId: key.threadId)
+        let otherMailbox = MailKey(accountId: "personal", threadId: key.threadId)
+
+        func mustIgnore(_ thread: MailKey) async throws {
+            try await mail.restore(queued, from: thread) { _, _ in
+                XCTFail("A stale or ambiguous control must not submit a cancellation")
+                throw CancellationError()
+            }
+        }
+        try await mustIgnore(otherMailbox)
+        mail.outbox = [queued, other]
+        try await mustIgnore(key)
+        mail.outbox = [other]
+        try await mustIgnore(key)
+        mail.outbox = [queued]
+        try await mail.restore(queued, from: key) { store, request in
+            let restored: ComposeDraft = try await store.call(request, lane: .write)
+            mail.navigate(.inbox, account: otherMailbox.accountId)
+            return restored
+        }
+        try await ready { !mail.working && !mail.fetching }
+        XCTAssertEqual(mail.accountId, otherMailbox.accountId)
+        XCTAssertNil(mail.pendingEditor)
+        XCTAssertNil(mail.editor)
+        XCTAssertNil(mail.sheet)
+        let saved: ComposeDraft = try await engine.call(.init(op: "openDraft", accountId: key.accountId, draftId: draft.id))
+        XCTAssertEqual(saved.body, draft.body)
+        XCTAssertTrue(mail.pendingReplies(to: key).isEmpty)
+        await engine.shutdown()
+    }
+
     func testSlowCancelSendKeepsDraftWithoutReplacingNewComposeInAnotherMailbox() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -2073,25 +2120,39 @@ final class InboxWindowTests: XCTestCase {
         window.isRestorable = false
         defer { window.close() }
         mail.sheet = .options
+        var controls: [String: CGRect] = [:]
         func present() async throws {
-            var appeared = false
+            controls = [:]
             window.contentView = NSHostingView(rootView: SettingsPane().environment(mail)
-                .defaultAppStorage(settings).onAppear { appeared = true })
+                .defaultAppStorage(settings)
+                .coordinateSpace(name: "settingsWindow")
+                .onPreferenceChange(SettingBounds.self) { frames in
+                    MainActor.assumeIsolated { controls = frames }
+                })
             window.orderForLayout()
-            try await ready(waitingFor: "General") { appeared }
+            try await ready(waitingFor: "General settings layout") {
+                guard let frame = controls["settings.contact"], let content = window.contentView else { return false }
+                return frame.width >= 33 && frame.height >= 19 && content.bounds.contains(frame)
+            }
+        }
+        func click(_ identifier: String) throws {
+            let frame = try XCTUnwrap(controls[identifier])
+            XCTAssertFalse(frame.isEmpty)
+            let x = identifier == "settings.contact" ? frame.maxX - 16 : frame.midX
+            try window.clickContent(x, frame.midY)
         }
         try await present()
-        try window.clickContent(659, 325)
+        try click("settings.contact")
         try await ready(waitingFor: "contact sidebar hidden") { settings.object(forKey: "showContactSidebar") as? Bool == false }
         mail.contactLayout = .narrowSplit
         try await present()
-        try window.clickContent(659, 325)
+        try click("settings.contact")
         try await ready(waitingFor: "contact sidebar in split view") { settings.bool(forKey: "showContactInNarrowSplit") }
         XCTAssertFalse(settings.bool(forKey: "showContactSidebar"))
-        try window.clickContent(652, 431)
+        try click("settings.undoSend.30")
         try await ready(waitingFor: "30-second undo") { settings.integer(forKey: UndoSendDelay.preference) == 30 }
         try await present()
-        try window.clickContent(508, 431)
+        try click("settings.undoSend.5")
         try await ready(waitingFor: "5-second undo") { settings.integer(forKey: UndoSendDelay.preference) == 5 }
         await engine.shutdown()
     }
@@ -2397,7 +2458,9 @@ final class InboxWindowTests: XCTestCase {
                 let actions = unified.hoverActions(in: content)
                 XCTAssertEqual(actions.upperBound, content)
                 XCTAssertEqual(actions, single.hoverActions(in: content))
-                XCTAssertEqual(actions.upperBound - actions.lowerBound, InboxListColumns.toolWidth * 4)
+                let filing: CGFloat = content >= 720 ? 72 : InboxListColumns.toolWidth
+                XCTAssertEqual(actions.upperBound - actions.lowerBound, InboxListColumns.toolWidth * 3 + filing)
+                XCTAssertLessThanOrEqual(unified.time(in: content - filing) + unified.clock.width, content - filing)
                 let hoveredEnd = unified.textEnd(in: content, starred: true, attachment: true, tools: true)
                 XCTAssertLessThan(hoveredEnd, actions.lowerBound)
                 XCTAssertGreaterThan(hoveredEnd - unified.subject, 200)
@@ -2947,7 +3010,11 @@ final class InboxWindowTests: XCTestCase {
         try await exerciseReplyShortcut(andDone: true, scheduled: true, via: .reader)
     }
 
-    private enum ReplyRecovery { case undo, notice, reader }
+    func testCancelSendInTheReaderReopensTheScheduledDraftWithoutASheet() async throws {
+        try await exerciseReplyShortcut(andDone: true, scheduled: true, via: .inlineCancel)
+    }
+
+    private enum ReplyRecovery { case undo, notice, reader, inlineCancel }
 
     private func exerciseReplyShortcut(andDone: Bool, scheduled: Bool = false, via path: ReplyRecovery = .undo) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -3061,18 +3128,25 @@ final class InboxWindowTests: XCTestCase {
             }
             let pane = try XCTUnwrap(reader(in: root))
             let bounds = pane.convert(pane.bounds, to: root)
-            if path == .notice {
+            if path == .inlineCancel {
+                try window.clickContent(bounds.maxX - 72, 166) // Cancel send
+                try await ready(waitingFor: "Cancel send in the conversation") { mail.editor != nil || mail.sheet != nil }
+                XCTAssertNil(mail.sheet)
+                XCTAssertTrue(window.sheets.isEmpty)
+            } else if path == .notice {
                 try window.clickContent(bounds.midX + 67, root.bounds.height - 37)
             } else {
-                try window.clickContent(bounds.maxX - 65, 136) // Outbox
+                try window.clickContent(bounds.maxX - 65, 136) // Change time
             }
+        }
+        if path == .reader || path == .notice {
             try await ready(waitingFor: "Outbox from the scheduled reply") {
                 mail.sheet == .outbox && window.sheets.first != nil && mail.outbox.count == 1
             }
             let sheet = try XCTUnwrap(window.sheets.first)
             XCTAssertEqual(mail.outboxThread, path == .reader ? origin : nil)
             XCTAssertEqual(mail.outbox.first?.recipientLine, "To " + snapshot.to)
-            try await record(sheet, path == .reader ? "reply-outbox" : "scheduled-outbox")
+            if path == .notice { try await record(sheet, "scheduled-outbox") }
             let content = try XCTUnwrap(sheet.contentView)
             XCTAssertLessThan(content.bounds.height, 320)
             if path == .reader {
@@ -3080,10 +3154,13 @@ final class InboxWindowTests: XCTestCase {
                     if view is NSDatePicker { return !view.visibleRect.isEmpty }
                     return view.subviews.contains { hasDatePicker($0) }
                 }
-                XCTAssertFalse(hasDatePicker(content))
-                try sheet.clickContent(content.bounds.width - 158, 142) // Change time
-                try await ready(waitingFor: "Inline delivery time picker") { hasDatePicker(content) }
+                try await ready(waitingFor: "Change time opens the picker in one click") { hasDatePicker(content) }
                 try await record(sheet, "change-time")
+                try sheet.clickContent(content.bounds.width - 144, content.bounds.height - 70) // Keep current time
+                try await ready(waitingFor: "Outbox without editing") { !hasDatePicker(content) }
+                try await record(sheet, "reply-outbox")
+                try sheet.clickContent(content.bounds.width - 158, 142) // Change time
+                try await ready(waitingFor: "Time picker from Outbox") { hasDatePicker(content) }
                 mail.sheet = nil
                 try await ready { window.sheets.isEmpty }
                 let unchanged: [MailQueue] = try await engine.call(.init(op: "outbox"))
@@ -3093,7 +3170,7 @@ final class InboxWindowTests: XCTestCase {
                 return
             }
             try sheet.clickContent(content.bounds.width - 62, 142) // Cancel send
-        } else {
+        } else if path == .undo {
             mail.undoLast(try XCTUnwrap(mail.notice?.receipt))
         }
         try await ready { mail.editor != nil && self.message(in: root) != nil }
@@ -3691,6 +3768,22 @@ final class InboxWindowTests: XCTestCase {
             window.appearance = NSAppearance(named: appearance)
             mail.readerPresented = false
             try await record(window, "inbox-\(name)")
+            if name == "light" {
+                let key = try XCTUnwrap(mail.selection)
+                let line = try XCTUnwrap(self.line(for: key, in: controller.view))
+                let row = try XCTUnwrap(line.superview?.superview)
+                let done = try XCTUnwrap(row.subviews.compactMap { $0 as? NSButton }.first { $0.title == "Done" })
+                XCTAssertEqual(done.accessibilityLabel(), "Done")
+                XCTAssertGreaterThan(done.frame.width, InboxListColumns.toolWidth)
+                try window.clickContent(677, 28) // Select all
+                try await ready(waitingFor: "Select all visible conversations") {
+                    mail.selecting && mail.marked == Set(mail.rows.map(\.id))
+                }
+                try await record(window, "selection")
+                try window.clickContent(677, 28) // Clear selection
+                try await ready { mail.marked.isEmpty && !mail.selecting }
+                XCTAssertEqual(mail.selection, key)
+            }
             mail.readSelection()
             try await record(window, "thread-\(name)")
         }

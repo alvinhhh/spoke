@@ -301,6 +301,7 @@ final class Workspace {
     // Visiting Drafts or Outbox from a reply should preserve the unified inbox.
     private(set) var replyListAccount: String?
     private(set) var outboxThread: MailKey?
+    private var requestedTimeTicket: String?
     var visibleOutbox: [MailQueue] {
         guard let outboxThread else { return outbox }
         return outbox.filter { $0.belongs(to: outboxThread) }
@@ -321,7 +322,10 @@ final class Workspace {
             guard oldValue == .drafts || oldValue == .outbox else { return }
             sideGeneration &+= 1
             if oldValue == .drafts { clearExcerpts() }
-            if oldValue == .outbox { outboxThread = nil }
+            if oldValue == .outbox {
+                outboxThread = nil
+                requestedTimeTicket = nil
+            }
             if replyListAccount != nil {
                 replyListAccount = nil
                 Task { try? await loadSideLists() }
@@ -2438,14 +2442,26 @@ extension Workspace {
         outbox.removeAll { $0.accountId != account.id }
     }
 
-    func showReplyOutbox(_ key: MailKey) {
+    func showReplyOutbox(_ key: MailKey, changing item: MailQueue? = nil) {
         guard sheet == nil, editor == nil, pendingEditor == nil, selection == key,
               accountId == nil || accountId == key.accountId, !removingAccount, !changingAddress,
               let account = accounts.first(where: { $0.id == key.accountId }),
               outbox.contains(where: { $0.state == "queued" && $0.belongs(to: key) }) else { return }
+        if let item {
+            guard !item.ticket.isEmpty, pendingReplies(to: key) == [item] else { return }
+        }
         scopeReplyList(to: account)
         outboxThread = key
+        requestedTimeTicket = item?.ticket
         sheet = .outbox
+    }
+
+    func takeTimeChange() -> MailQueue? {
+        defer { requestedTimeTicket = nil }
+        guard sheet == .outbox, let key = outboxThread, let ticket = requestedTimeTicket else { return nil }
+        let replies = pendingReplies(to: key)
+        guard replies.count == 1, let reply = replies.first, reply.ticket == ticket else { return nil }
+        return reply
     }
 
     func pendingReplies(to key: MailKey) -> [MailQueue] {
@@ -2930,22 +2946,32 @@ extension Workspace {
 
     func restore(
         _ item: MailQueue,
+        from thread: MailKey? = nil,
         cancel: @MainActor (MailEngine, MailRequest) async throws -> ComposeDraft = { try await $0.call($1, lane: .write) }
     ) async throws {
         guard let engine else { return }
         let visit = draftVisit
+        if let thread {
+            guard sheet == nil, readyForThreadDraft(thread), !removingAccount, !changingAddress,
+                  !item.ticket.isEmpty, pendingReplies(to: thread) == [item] else { return }
+        }
         let account = accounts.first { $0.id == item.accountId }
         let d = try await cancel(engine, item.cancellation)
         if engine === self.engine { forgetSends { $0.ticket == item.ticket && $0.account.id == item.accountId } }
-        guard d.id == item.draftId, d.accountId == item.accountId else { throw MailFailure(code: "wrongAccount") }
+        guard d.id == item.draftId, d.accountId == item.accountId,
+              thread == nil || d.threadId == thread?.threadId else { throw MailFailure(code: "wrongAccount") }
         guard engine === self.engine else { return }
         @MainActor func current() -> Bool {
             guard let account, accounts.contains(account) else { return false }
+            if let thread {
+                return sheet == nil && inThreadDraftVisit(visit, thread) && readyForThreadDraft(thread) &&
+                    !removingAccount && !changingAddress
+            }
             return !Task.isCancelled && visit == draftVisit && sheet == .outbox && afterSheet == nil &&
                 !working && editor == nil && pendingEditor == nil && replyReview == nil
         }
         do {
-            // Refresh Drafts even if the user has left Outbox. Only the original visit can reopen the editor.
+            // Always refresh Drafts. Only the original conversation or Outbox visit can reopen the editor.
             try await loadSideLists()
             guard current() else { return }
             try await present(d, trackDraftVisit: true) {

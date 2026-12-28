@@ -889,6 +889,7 @@ private final class InboxActionButton: NSButton {
         isBordered = false
         refusesFirstResponder = true
         imagePosition = .imageOnly
+        imageHugsTitle = true
         imageScaling = .scaleNone
         target = self
         action = #selector(activate)
@@ -905,8 +906,13 @@ private final class InboxActionButton: NSButton {
 
     override func menu(for event: NSEvent) -> NSMenu? { superview?.menu(for: event) }
 
-    func configure(symbol: String, label: String, tint: NSColor, run: @escaping () -> Void) {
+    func configure(symbol: String, label: String, tint: NSColor, caption: String = "", run: @escaping () -> Void) {
         self.run = run
+        if caption != title {
+            font = .systemFont(ofSize: 12, weight: .medium)
+            title = caption
+            imagePosition = caption.isEmpty ? .imageOnly : .imageLeading
+        }
         setAccessibilityLabel(label)
         image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
@@ -926,9 +932,9 @@ private final class InboxActionButton: NSButton {
 
     override func draw(_ dirtyRect: NSRect) {
         if isEnabled && (hovered || isHighlighted) {
-            let size = min(23, bounds.width - 6, bounds.height - 2)
-            let rect = NSRect(x: floor((bounds.width - size) / 2), y: floor((bounds.height - size) / 2),
-                              width: size, height: size)
+            let height = min(23, bounds.height - 2)
+            let rect = NSRect(x: 3, y: floor((bounds.height - height) / 2),
+                              width: bounds.width - 6, height: height)
             NSColor.labelColor.withAlphaComponent(isHighlighted ? 0.18 : 0.09).setFill()
             NSBezierPath(roundedRect: rect, xRadius: 5, yRadius: 5).fill()
         }
@@ -1019,20 +1025,22 @@ private final class InboxRow: NSView {
         // Keep the selected row's Done button in the same hit region through
         // pointer entry and exit. Only the other controls come and go on hover.
         let width = InboxListColumns.toolWidth
-        let start = button.frame.maxX - InboxListColumns.toolsWidth
+        let filingWidth = InboxListColumns.filingWidth(in: button.frame.width)
+        let start = button.frame.minX + entry.columns.hoverActions(in: button.frame.width).lowerBound
         var count = 0
         defer {
             while controls.count > count { controls.removeLast().removeFromSuperview() }
         }
         func action(_ command: SwipeCommand, _ label: String, slot: Int) {
             let rect = NSRect(x: start + CGFloat(slot) * width, y: extra + floor((height - 27) / 2),
-                              width: width, height: 27)
+                              width: slot == 3 ? filingWidth : width, height: 27)
             let tool = control(count, frame: rect)
             count += 1
             tool.isEnabled = entry.enabled && command.available(row, in: entry.model)
             tool.toolTip = command == .archive ? "Done (Archive)  E" : label
             let symbol = command == .archive ? "checkmark.circle" : command.icon(row)
-            tool.configure(symbol: symbol, label: label, tint: NSColor(MailColor.ink)) {
+            let caption = slot == 3 && filingWidth > width ? (command == .archive ? "Done" : "Inbox") : ""
+            tool.configure(symbol: symbol, label: label, tint: NSColor(MailColor.ink), caption: caption) {
                 command.run(row, in: entry.model)
             }
         }

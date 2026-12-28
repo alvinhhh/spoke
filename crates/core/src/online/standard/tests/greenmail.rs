@@ -50,16 +50,11 @@ impl Login<'_> {
         account["id"].as_str().unwrap().to_owned()
     }
 
-    fn sync(&self, app: &Engine, id: &str) {
-        app.refresh_servers(
-            id,
-            SyncMode::Foreground,
-            &Arc::default(),
-            |settings, deadline| {
-                assert!(settings.email == self.email);
-                self.server(settings, deadline)
-            },
-        )
+    fn sync(&self, app: &Engine, id: &str, mode: SyncMode) {
+        app.refresh_servers(id, mode, &Arc::default(), |settings, deadline| {
+            assert!(settings.email == self.email);
+            self.server(settings, deadline)
+        })
         .unwrap();
     }
 }
@@ -110,7 +105,7 @@ fn reply_through_outbox_after_restart() {
     let open = || Engine::open_connected(cache.path(), &[52; 32]).unwrap();
     let app = open();
     let id = responder.connect(&app);
-    responder.sync(&app, &id);
+    responder.sync(&app, &id, SyncMode::Foreground);
     let original = only_message(&app, &id);
     let mut draft = dispatch(
         &app,
@@ -143,9 +138,18 @@ fn reply_through_outbox_after_restart() {
     let delay = second["due"].as_i64().unwrap() - now();
     assert!(delay <= 10);
     std::thread::sleep(Duration::from_secs(delay.max(0) as u64));
-    for _ in 0..2 {
+    // Checking an alert must leave even an overdue message alone. The
+    // delivery wake submits it once, before the user returns to the app.
+    {
         let app = open();
-        responder.sync(&app, &id);
+        responder.sync(&app, &id, SyncMode::ReceiveOnly);
+        let pending = dispatch(&app, json!({"op":"outbox"})).unwrap();
+        assert_eq!(pending[0]["ticket"], second["ticket"]);
+        assert_eq!(pending[0]["state"], "queued");
+    }
+    for mode in [SyncMode::Background, SyncMode::Foreground] {
+        let app = open();
+        responder.sync(&app, &id, mode);
         assert_eq!(dispatch(&app, json!({"op":"outbox"})).unwrap(), json!([]));
     }
     let mut internet_id = None;
@@ -161,8 +165,8 @@ fn reply_through_outbox_after_restart() {
         let cache = tempfile::tempdir().unwrap();
         let app = Engine::open_connected(cache.path(), &[53; 32]).unwrap();
         let id = login.connect(&app);
-        login.sync(&app, &id);
-        login.sync(&app, &id);
+        login.sync(&app, &id, SyncMode::Foreground);
+        login.sync(&app, &id, SyncMode::Foreground);
         let message = only_message(&app, &id);
         assert!(message["from"] == recipient);
         assert_eq!(message["subject"], restored["subject"]);

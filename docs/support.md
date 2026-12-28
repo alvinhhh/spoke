@@ -42,7 +42,7 @@ If outgoing sign-in fails with mail in Outbox, reconnect the same mailbox. Check
 
 To deliberately return an uncertain send to editing, open it in **Outbox**. On Mac or iPhone choose **Return to Drafts…**, then **Move to Drafts**. Choose **Edit again…** on Windows or **Edit it again** on Android. Confirm the warning only after checking for an earlier delivery. Returning to editing does not recall the message. Sending it again can deliver a second copy.
 
-Leave the device online and the app running for scheduled work. Mobile operating systems can defer background work. Reopen the app and sync before relying on the absence of a reply or reminder. [Background delivery limits](notifications.md)
+Leave the device online and the app running for scheduled work. On Mac you can switch to another app. If the Mac sleeps, Spoke checks for overdue mail when it wakes. Mobile operating systems can defer background work. Reopen the app and sync before relying on the absence of a reply or reminder. [Background delivery limits](notifications.md)
 
 ## Optional features
 

@@ -35,7 +35,7 @@ Measure delays on [real phones](#checks-before-release) for a week before adding
 |---|---|---|
 | Android ([`Spoke.kt`](../native/android/app/src/main/java/org/spoke/mail/Spoke.kt), [`Sync.kt`](../native/android/app/src/main/java/org/spoke/mail/Sync.kt)) | About every minute while visible. In the background every 30 minutes, with a network | Android [postpones this work](https://developer.android.com/training/monitoring-device-state/doze-standby) while the phone sleeps, and [limits it further](https://developer.android.com/topic/performance/power/power-details) for apps that are rarely opened |
 | iPhone ([`SpokeApp.swift`](../native/apple/Spoke/SpokeApp.swift)) | About every minute while open. In the background [when iOS chooses](https://developer.apple.com/documentation/backgroundtasks/bgtaskrequest/earliestbegindate), 15 minutes after leaving at the earliest | A locked phone, see below |
-| Mac | About every minute while its window is active. Checks for replies to due follow-ups can also run while inactive | The app must be open and the Mac awake |
+| Mac | About every minute while active. Scheduled sends and checks for replies to due follow-ups also run while another app is in front | The app must be open and the Mac awake |
 | Windows ([`Workspace.cs`](../native/windows/Desktop/Workspace.cs)) | Every minute, or every five minutes while inactive | Nothing runs once it is closed |
 
 ### Follow-up alerts

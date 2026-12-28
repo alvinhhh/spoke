@@ -45,7 +45,7 @@ cargo fetch --locked
 python3 scripts/mail-server/test.py
 ```
 
-The test starts a disposable GreenMail server on the loopback interface. It submits mail over SMTP, retrieves it over IMAP and POP3, then checks a reply after undo and restart. All three connections use TLS. No external mail account is needed.
+The test starts a disposable GreenMail server on the loopback interface. It submits mail over SMTP, retrieves it over IMAP and POP3, then checks Undo, a restart and background delivery. The test counts the messages in the receiving inbox to catch duplicate sends. All three connections use TLS. No external mail account is needed.
 
 ## iOS
 

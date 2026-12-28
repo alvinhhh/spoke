@@ -161,7 +161,10 @@ struct SpokeApp: App {
                         try await Task.sleep(for: .seconds(immediate ? 1 : 5))
                         if phase == .active { await model.tick() }
                         #if os(macOS)
-                        if phase != .active { model.checkAlerts() }
+                        if phase != .active {
+                            await model.deliverQueuedMail()
+                            model.checkAlerts()
+                        }
                         #endif
                     }
                 } catch { }

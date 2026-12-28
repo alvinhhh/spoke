@@ -26,6 +26,9 @@ final class Workspace {
                 messageTask?.cancel()
                 messageLoadIssue = nil
                 observedChanges = 0
+                #if os(macOS)
+                nextDeliveryCheck = .distantPast
+                #endif
                 discardGeneration &+= 1
                 clearDiscardNotice()
                 forgetDiscards { _ in true }
@@ -514,6 +517,9 @@ final class Workspace {
     @ObservationIgnored private var observedChanges: UInt64 = 0
     private(set) var countsVersion: UInt64 = 0
     @ObservationIgnored private var lastRefresh = Date.distantPast
+    #if os(macOS)
+    @ObservationIgnored private var nextDeliveryCheck = Date.distantPast
+    #endif
     @ObservationIgnored private var initializing = false
     private var removingAccount = false
     @ObservationIgnored private var changingAddress = false
@@ -1940,6 +1946,11 @@ extension Workspace {
             }
         } catch { show(error) }
         // A running refresh may bring the reply that settles a follow-up. It checks when it ends.
+        #if os(macOS)
+        if allowRefresh && listAccount != nil && syncTask == nil {
+            await deliverQueuedMail()
+        }
+        #endif
         if allowRefresh && syncTask == nil { checkAlerts() }
     }
 
@@ -2005,7 +2016,37 @@ extension Workspace {
         if !dismissMissing { refresh() }
     }
 
-    func refresh(background: Bool = false) {
+    #if os(macOS)
+    // The visible Outbox belongs to the selected mailbox. A message queued
+    // before switching mailboxes still has to go out when Undo expires.
+    func dueForDelivery(at now: Date) async throws -> Set<String> {
+        guard let engine, syncTask == nil, !removingAccount, !changingAddress else { return [] }
+        let interval = nextDeliveryCheck.timeIntervalSince(now)
+        guard interval <= 0 || interval > 60 else { return [] }
+        // Bound retries on failure. A new send can bring the deadline forward
+        // while this read is in flight. Never move it back in that case.
+        nextDeliveryCheck = now.addingTimeInterval(60)
+        let pending: [MailQueue] = try await engine.call(.init(op: "outbox"))
+        guard engine === self.engine, !Task.isCancelled else { return [] }
+        guard syncTask == nil, !removingAccount, !changingAddress else {
+            nextDeliveryCheck = .distantPast
+            return []
+        }
+        var due = Set<String>()
+        for item in pending where item.state == "queued" {
+            if item.date <= now { due.insert(item.accountId) }
+            else { nextDeliveryCheck = min(nextDeliveryCheck, item.date) }
+        }
+        return due
+    }
+
+    func deliverQueuedMail() async {
+        guard connected, let due = try? await dueForDelivery(at: .now), !due.isEmpty else { return }
+        refresh(background: true, only: due)
+    }
+    #endif
+
+    func refresh(background: Bool = false, only requested: Set<String>? = nil) {
         guard let engine, !removingAccount, !changingAddress else { return }
         if pullingForAlerts {
             // Someone is back. Don't make their mail wait for this.
@@ -2014,9 +2055,9 @@ extension Workspace {
             return
         }
         guard syncTask == nil else { return }
-        let active = accounts.filter { !$0.sample }
+        let active = accounts.filter { !$0.sample && (requested?.contains($0.id) ?? true) }
         guard !active.isEmpty else { return }
-        lastRefresh = Date()
+        if requested == nil { lastRefresh = Date() }
         syncing = true
         syncTask = Task {
             defer { syncTask = nil; syncing = false }
@@ -2765,6 +2806,9 @@ extension Workspace {
     func didQueue(_ session: EditorSession, intent: ComposerSendIntent = .send, now: Date = .now) {
         guard editor === session, engine === session.engine, let item = session.queuedItem,
               item.accountId == session.account.id, item.draftId == session.id else { return }
+        #if os(macOS)
+        if item.state == "queued" { nextDeliveryCheck = min(nextDeliveryCheck, item.date) }
+        #endif
         closeEditor(session.id)
         guard accounts.contains(session.account), accountId == nil || accountId == item.accountId else { return }
         if intent == .sendAndDone {

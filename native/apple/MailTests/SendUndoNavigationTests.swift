@@ -45,13 +45,14 @@ final class SendUndoNavigationTests: XCTestCase {
         let draft: ComposeDraft
     }
 
-    private func send(_ body: String, from mail: Workspace) async throws -> Sent {
+    private func send(_ body: String, from mail: Workspace, at date: Int64? = nil) async throws -> Sent {
         let engine = try XCTUnwrap(mail.engine)
         let account = try XCTUnwrap(mail.accounts.first { $0.id == "work" })
         var draft: ComposeDraft = try await engine.call(.init(op: "compose", accountId: account.id, mode: .new), lane: .write)
         draft.to = "reader@example.com"
         draft.subject = body
         draft.body = body
+        draft.sendAt = date
         draft.revision += 1
         let editor = EditorSession(engine: engine, draft: draft, account: account, sender: account.email, existing: false)
         mail.editor = editor
@@ -66,6 +67,49 @@ final class SendUndoNavigationTests: XCTestCase {
     private func moveDown(_ mail: Workspace) throws {
         let next = try XCTUnwrap(mail.rows.first { $0.id != mail.selection })
         mail.open(next.id)
+    }
+
+    func testSwitchingAppsAndMailboxesDoesNotStrandTheSend() async throws {
+        let (mail, _) = try await inbox()
+        let initial = try await mail.dueForDelivery(at: .now)
+        XCTAssertTrue(initial.isEmpty)
+        let sent = try await send("Keep working", from: mail)
+        mail.navigate(.inbox, account: "personal")
+        try await settle(mail)
+        try await mail.loadSideLists()
+        XCTAssertTrue(mail.outbox.isEmpty)
+        let early = try await mail.dueForDelivery(at: sent.item.date.addingTimeInterval(-0.1))
+        XCTAssertTrue(early.isEmpty)
+        let due = try await mail.dueForDelivery(at: sent.item.date)
+        XCTAssertEqual(due, ["work"])
+        let repeated = try await mail.dueForDelivery(at: sent.item.date.addingTimeInterval(1))
+        XCTAssertTrue(repeated.isEmpty)
+        XCTAssertEqual(mail.accountId, "personal")
+        XCTAssertNil(mail.notice)
+    }
+
+    func testInactiveDeliveryReadsTheQueueAgainAfterUndo() async throws {
+        let (mail, engine) = try await inbox()
+        let sent = try await send("Never submit this", from: mail)
+        let before = try await mail.dueForDelivery(at: sent.item.date.addingTimeInterval(-1))
+        XCTAssertTrue(before.isEmpty)
+        let _: ComposeDraft = try await engine.call(sent.item.cancellation, lane: .write)
+        let due = try await mail.dueForDelivery(at: sent.item.date)
+        XCTAssertTrue(due.isEmpty)
+    }
+
+    func testInactiveDeliveryRechecksAfterSleepWithoutReleasingFutureMail() async throws {
+        let (mail, engine) = try await inbox()
+        let sent = try await send("After lunch", from: mail, at: Int64(Date.now.timeIntervalSince1970) + 7200)
+        let restored = Workspace()
+        restored.engine = engine
+        let future = try await restored.dueForDelivery(at: sent.item.date.addingTimeInterval(-3600))
+        XCTAssertTrue(future.isEmpty)
+        let due = try await restored.dueForDelivery(at: sent.item.date.addingTimeInterval(10))
+        XCTAssertEqual(due, ["work"])
+        restored.engine = nil
+        let closed = try await restored.dueForDelivery(at: sent.item.date.addingTimeInterval(90))
+        XCTAssertTrue(closed.isEmpty)
     }
 
     func testFirstPageArrivingDuringUndoDoesNotCountAsUserNavigation() async throws {

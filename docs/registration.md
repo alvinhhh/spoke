@@ -64,10 +64,7 @@ Together they bring up Google's [checkbox screen](https://developers.google.com/
 
 **Open.** On macOS and Windows, Spoke uses PKCE and sends no `client_secret`. Google's [installed-app guide](https://developers.google.com/identity/protocols/oauth2/native-app) marks the field optional. For renewal, it exempts Android, iOS and Chrome clients by name, but not Desktop ones. Developers [report](https://discuss.google.dev/t/desktop-oauth-pkce-exchange-returns-invalid-request-after-successful-loopback-callback-with-no-client-secret/390526) that new Desktop clients fail with `client_secret is missing`.
 
-Test a development client on both systems, including a renewal after the access token expires. If it works, change nothing. If Google refuses it:
-
-- **macOS** can use an [iOS client](https://developers.google.com/identity/sign-in/ios/start-integrating) through Google Sign-In. The iPhone sign-in code would have to be extended to the Mac.
-- **Windows** has no such library. Google [lists](https://developers.google.com/identity/protocols/oauth2/resources/loopback-migration) a Universal Windows Platform client type, but the guide does not explain it, so ask Google whether it fits. Otherwise add the Desktop secret at build time as a value that is not confidential. Google says an installed app's secret [is not treated as one](https://developers.google.com/identity/protocols/oauth2), but its [policy](https://developers.google.com/identity/protocols/oauth2/policies) keeps client credentials out of public repositories.
+Test initial authorization and renewal separately on both platforms with a dedicated test mailbox. If Google rejects a request, record the platform, the failing step and the provider error code. Leave the affected sign-in flow out of the release until both steps work. Keep client secrets out of the apps, build configuration and repository. Do not include a callback URL, request body, grant or token in a bug report.
 
 ### Sending addresses
 

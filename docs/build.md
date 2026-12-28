@@ -45,7 +45,9 @@ cargo fetch --locked
 python3 scripts/mail-server/test.py
 ```
 
-The test starts a disposable GreenMail server on the loopback interface. It submits mail over SMTP, retrieves it over IMAP and POP3, then checks Undo, a restart and background delivery. The test counts the messages in the receiving inbox to catch duplicate sends. All three connections use TLS. No external mail account is needed.
+The test starts a disposable GreenMail server on the loopback interface. It sends mail over SMTP and retrieves it over IMAP and POP3. All three connections use TLS. No external account is needed.
+
+It checks Undo, delivery after restart, attachment contents and follow-up cancellation. A fresh IMAP cache verifies that Done moves mail to Archive and Undo returns it to Inbox. POP3 keeps Done local. The server counts delivered copies independently of Spoke.
 
 ## iOS
 

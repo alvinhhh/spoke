@@ -1,6 +1,7 @@
 //! GreenMail has two disposable users. The protocol check already sent one
 //! message to the second user. Reply through the app's outbox and read the
 //! first user's mailbox through both protocols, including after a restart.
+//! A final reply goes back over SMTP from the POP3 account.
 use super::*;
 use spoke_sync::standard::Server;
 use std::{fs, path::PathBuf};
@@ -64,7 +65,11 @@ fn dispatch(app: &Engine, input: Value) -> Result<Value> {
 }
 
 fn only_message(app: &Engine, id: &str) -> Value {
-    let page = dispatch(app, json!({"op":"list","accountId":id,"limit":10})).unwrap();
+    let page = dispatch(
+        app,
+        json!({"op":"list","accountId":id,"view":"all","limit":10}),
+    )
+    .unwrap();
     let rows = page["rows"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
     let messages = dispatch(
@@ -76,6 +81,128 @@ fn only_message(app: &Engine, id: &str) -> Value {
     .unwrap();
     assert_eq!(messages.as_array().unwrap().len(), 1);
     messages[0].clone()
+}
+
+// A fresh cache sees only the server's folders and flags.
+fn server_message(login: &Login<'_>) -> Value {
+    let other = tempfile::tempdir().unwrap();
+    let app = Engine::open_connected(other.path(), &[54; 32]).unwrap();
+    let id = login.connect(&app);
+    login.sync(&app, &id, SyncMode::Background);
+    only_message(&app, &id)
+}
+
+fn triage(login: &Login<'_>, cache: &std::path::Path, app: Engine, id: &str, message: &Value) {
+    let key = json!({"accountId":id,"threadId":message["threadId"]});
+    let inbox = json!({"op":"list","accountId":id});
+    let done = dispatch(
+        &app,
+        json!({"op":"mutate","keys":[key],"action":{"kind":"archive"}}),
+    )
+    .unwrap();
+    assert_eq!(done["changed"], 1);
+    assert_eq!(dispatch(&app, inbox.clone()).unwrap()["rows"], json!([]));
+    drop(app);
+
+    let open = || Engine::open_connected(cache, &[53; 32]).unwrap();
+    let app = open();
+    login.sync(&app, id, SyncMode::Background);
+    let remote = server_message(login);
+    assert_eq!(remote["internetId"], message["internetId"]);
+    // IMAP Done moves the message. POP3 Done must leave it on the server.
+    let folder = if login.provider == Provider::Imap {
+        "archive"
+    } else {
+        "inbox"
+    };
+    assert_eq!(remote["folder"], folder);
+    assert_eq!(dispatch(&app, inbox).unwrap()["rows"], json!([]));
+    let archived = dispatch(&app, json!({"op":"list","accountId":id,"view":"archive"})).unwrap();
+    assert_eq!(archived["rows"][0]["threadId"], key["threadId"]);
+    let search = dispatch(
+        &app,
+        json!({"op":"list","accountId":id,"view":"all","query":"print 200 copies"}),
+    )
+    .unwrap();
+    assert_eq!(search["rows"][0]["threadId"], key["threadId"]);
+    let undo = json!({"op":"undo","receipt":done["receipt"]});
+    dispatch(&app, undo.clone()).unwrap();
+    assert!(dispatch(&app, undo).is_err());
+    login.sync(&app, id, SyncMode::Background);
+    let restored = only_message(&app, id);
+    assert_eq!(restored["internetId"], message["internetId"]);
+    assert_eq!(restored["folder"], "inbox");
+    assert_eq!(server_message(login)["folder"], "inbox");
+
+    // A MOVE gives the message a new UID. Subsequent edits must use it.
+    if login.provider == Provider::Imap {
+        assert_eq!(message["starred"], false);
+        let star = dispatch(
+            &app,
+            json!({"op":"mutate","keys":[key],"action":{"kind":"star","value":true}}),
+        )
+        .unwrap();
+        login.sync(&app, id, SyncMode::Foreground);
+        assert_eq!(server_message(login)["starred"], true);
+        drop(app);
+        let app = open();
+        dispatch(&app, json!({"op":"undo","receipt":star["receipt"]})).unwrap();
+        login.sync(&app, id, SyncMode::Foreground);
+        assert_eq!(server_message(login)["starred"], false);
+    }
+}
+
+fn wait_for_delivery(ticket: &Value) {
+    let delay = ticket["due"].as_i64().unwrap() - now();
+    assert!(delay <= 10);
+    std::thread::sleep(Duration::from_secs(delay.max(0) as u64));
+}
+
+const FILE_DATA: &str = "AAEC/3g=";
+const ANSWER: &str = "Confirmed. See proof.";
+
+fn send_and_done(login: &Login<'_>, cache: &std::path::Path, id: &str, message: &Value) {
+    let open = || Engine::open_connected(cache, &[53; 32]).unwrap();
+    let app = open();
+    let mut reply = dispatch(
+        &app,
+        json!({"op":"compose","accountId":id,"threadId":message["threadId"],"mode":"reply"}),
+    )
+    .unwrap();
+    assert_eq!(reply["to"], message["from"]);
+    reply["body"] = json!(ANSWER);
+    reply["revision"] = json!(1);
+    reply["attachments"] =
+        json!([{"name":"proof.bin","mime":"application/octet-stream","data":FILE_DATA}]);
+    let submit = |draft: &Value| {
+        dispatch(
+            &app,
+            json!({"op":"queueAndDone","draft":draft,"sender":login.email}),
+        )
+        .unwrap()
+    };
+    let first = submit(&reply);
+    let cancel = json!({
+        "op":"cancelSend","accountId":id,"draftId":reply["id"],"ticket":first["ticket"]
+    });
+    let restored = dispatch(&app, cancel.clone()).unwrap();
+    assert_eq!(restored["attachments"], reply["attachments"]);
+    assert_eq!(only_message(&app, id)["folder"], "inbox");
+    let queued = submit(&restored);
+    assert_eq!(queued["state"], "queued");
+    assert_ne!(queued["ticket"], first["ticket"]);
+    assert!(dispatch(&app, cancel).is_err());
+    assert_eq!(only_message(&app, id)["folder"], "inbox");
+    drop(app);
+    wait_for_delivery(&queued);
+    let app = open();
+    login.sync(&app, id, SyncMode::Background);
+    assert_eq!(dispatch(&app, json!({"op":"outbox"})).unwrap(), json!([]));
+    assert_eq!(
+        dispatch(&app, json!({"op":"list","accountId":id})).unwrap()["rows"],
+        json!([])
+    );
+    assert_eq!(server_message(login)["folder"], "inbox");
 }
 
 #[test]
@@ -128,6 +255,7 @@ fn reply_through_outbox_after_restart() {
     assert_eq!(restored["body"], draft["body"]);
     let text = "Please print 200 copies.\n.Confirmed";
     restored["body"] = json!(text);
+    restored["remindAt"] = json!(now() + 86_400);
     restored["revision"] = json!(restored["revision"].as_i64().unwrap() + 1);
     let second = queue(&restored, recipient).unwrap();
     assert_ne!(first["ticket"], second["ticket"]);
@@ -135,9 +263,7 @@ fn reply_through_outbox_after_restart() {
     assert_eq!(second["state"], "queued");
     drop(app);
     // Let the real undo window elapse with no app or delivery worker running.
-    let delay = second["due"].as_i64().unwrap() - now();
-    assert!(delay <= 10);
-    std::thread::sleep(Duration::from_secs(delay.max(0) as u64));
+    wait_for_delivery(&second);
     // Checking an alert must leave even an overdue message alone. The
     // delivery wake submits it once, before the user returns to the app.
     {
@@ -152,6 +278,11 @@ fn reply_through_outbox_after_restart() {
         responder.sync(&app, &id, mode);
         assert_eq!(dispatch(&app, json!({"op":"outbox"})).unwrap(), json!([]));
     }
+    let reminders =
+        json!({"op":"followUp","action":"list","accountId":id,"threadId":original["threadId"]});
+    let scheduled = dispatch(&open(), reminders.clone()).unwrap();
+    assert_eq!(scheduled.as_array().unwrap().len(), 1);
+    assert_eq!(scheduled[0]["recipient"], sender);
     let mut internet_id = None;
     for (provider, incoming) in [(Provider::Imap, imap), (Provider::Pop3, pop)] {
         let login = Login {
@@ -184,5 +315,38 @@ fn reply_through_outbox_after_restart() {
             internet_id.get_or_insert_with(|| received.to_owned()),
             received
         );
+        triage(&login, cache.path(), app, &id, &message);
+        if provider == Provider::Pop3 {
+            send_and_done(&login, cache.path(), &id, &message);
+        }
     }
+
+    let app = open();
+    assert_eq!(dispatch(&app, reminders.clone()).unwrap(), scheduled);
+    responder.sync(&app, &id, SyncMode::ReceiveOnly);
+    assert_eq!(dispatch(&app, reminders).unwrap(), json!([]));
+    let thread = dispatch(
+        &app,
+        json!({"op":"thread","accountId":id,"threadId":original["threadId"]}),
+    )
+    .unwrap();
+    let parent = internet_id.unwrap();
+    let answer = thread
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["inReplyTo"] == parent)
+        .expect("the answer must be threaded with the original");
+    assert_eq!(answer["from"], sender);
+    assert_eq!(answer["body"].as_str().unwrap().trim_end(), ANSWER);
+    let file = dispatch(
+        &app,
+        json!({
+            "op":"attachment","accountId":id,"messageId":answer["id"],"index":0,
+            "fileVersion":answer["attachmentInfo"][0]["version"]
+        }),
+    )
+    .unwrap();
+    assert_eq!(file["name"], "proof.bin");
+    assert_eq!(file["data"], FILE_DATA);
 }

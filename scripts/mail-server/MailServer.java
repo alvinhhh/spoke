@@ -17,9 +17,11 @@ class MailServer {
             new ServerSetup(0, LOOPBACK, ServerSetup.PROTOCOL_POP3S)
         });
         var users = Files.readAllLines(Path.of("users"));
-        mail.setUser(users.get(0), users.get(0), users.get(1));
-        mail.setUser(users.get(2), users.get(2), users.get(3));
+        var sender = mail.setUser(users.get(0), users.get(0), users.get(1));
+        var recipient = mail.setUser(users.get(2), users.get(2), users.get(3));
         try {
+            var folders = mail.getManagers().getImapHostManager();
+            var archive = folders.createMailbox(sender, "Archive");
             mail.start();
             var ports = new StringBuilder();
             for (var service : List.of(mail.getSmtps(), mail.getImaps(), mail.getPop3s())) {
@@ -31,9 +33,11 @@ class MailServer {
             Files.writeString(Path.of("ports.tmp"), ports);
             Files.move(Path.of("ports.tmp"), Path.of("ports"));
             System.in.read(); // EOF also stops the server if the runner exits unexpectedly.
-            // Check the raw mailbox count before a client can deduplicate by Message-ID.
-            if (mail.getReceivedMessages().length != 2) {
-                throw new IllegalStateException("Expected one submission and one reply");
+            // Count messages independently of the client's Message-ID deduplication.
+            if (folders.getInbox(sender).getMessageCount() != 1
+                    || folders.getInbox(recipient).getMessageCount() != 2
+                    || archive.getMessageCount() != 0) {
+                throw new IllegalStateException("Expected one submission and two replies");
             }
         } finally {
             mail.stop();

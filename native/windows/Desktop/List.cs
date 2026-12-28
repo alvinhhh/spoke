@@ -1,6 +1,7 @@
 using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
@@ -1311,11 +1312,36 @@ internal sealed partial class Workspace
                 parts.Done.IsEnabled = !row.InInbox || CanFinish([entry]);
     }
 
+    // A second press can land on a different button after the first row leaves.
+    private readonly RowDoneClicks doneClicks = new();
+    [DllImport("user32")] private static extern uint GetDoubleClickTime();
+    [DllImport("user32")] private static extern int GetSystemMetricsForDpi(int index, uint dpi);
+
+    private sealed partial class RowDoneButton : Button
+    {
+        // Button raises Click inside OnPointerReleased. A keyboard or automation
+        // invocation must never consume a pending or abandoned pointer press.
+        public Func<Entry[]>? Pressed;
+        public Func<Entry[]>? Releasing { get; private set; }
+
+        protected override void OnPointerReleased(PointerRoutedEventArgs e)
+        {
+            Releasing = Pressed ?? (() => []);
+            Pressed = null;
+            try { base.OnPointerReleased(e); }
+            finally { Releasing = null; }
+        }
+    }
+
     // The mailbox action is a separate target from the hover strip and never
     // changes the selection. A press stays bound to its row across refreshes.
     private Button RowDone(Grid cell)
     {
-        var button = IconButton("\uE73E", "Done");
+        var button = new RowDoneButton
+        {
+            Content = Theme.Icon("\uE73E"), Style = Theme.Get<Style>(Theme.Subtle), Padding = new(0)
+        };
+        Name(button, "Done", "");
         AutomationProperties.SetAutomationId(button, "DoneConversation");
         AutomationProperties.SetHelpText(button, "Archive this conversation. Undo restores it.");
         button.Width = button.Height = 28;
@@ -1326,13 +1352,23 @@ internal sealed partial class Workspace
         button.VerticalAlignment = VerticalAlignment.Center;
         ((FontIcon)button.Content).FontSize = 14;
         Grid.SetColumn(button, cell.ColumnDefinitions.Count - 1);
-        Func<Entry[]>? pressed = null;
-        button.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) => pressed = RowDoneRows(cell)), true);
-        button.AddHandler(UIElement.PointerCanceledEvent, new PointerEventHandler((_, _) => pressed = null), true);
+        button.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, e) =>
+        {
+            var current = RowDoneRows(cell);
+            button.Pressed = current;
+            if (e.Pointer.PointerDeviceType != PointerDeviceType.Mouse) return;
+            var point = e.GetCurrentPoint(root);
+            double scale = root.XamlRoot.RasterizationScale;
+            uint dpi = (uint)Math.Round(96 * scale);
+            var press = new RowDoneClicks.Press(point.Timestamp, point.Position.X * scale, point.Position.Y * scale);
+            const int SM_CXDOUBLECLK = 36, SM_CYDOUBLECLK = 37;
+            button.Pressed = () => current() is { Length: 1 } rows && doneClicks.Accept(press, GetDoubleClickTime(),
+                GetSystemMetricsForDpi(SM_CXDOUBLECLK, dpi), GetSystemMetricsForDpi(SM_CYDOUBLECLK, dpi)) ? rows : [];
+        }), true);
+        button.AddHandler(UIElement.PointerCanceledEvent, new PointerEventHandler((_, _) => button.Pressed = null), true);
         button.Click += async (_, _) =>
         {
-            var current = pressed ?? RowDoneRows(cell);
-            pressed = null;
+            var current = button.Releasing ?? RowDoneRows(cell);
             if (current() is { Length: 1 } rows)
             {
                 if (button.FocusState != FocusState.Unfocused && Rows.FirstOrDefault(row => row.Key == rows[0].Key) is Entry focused)

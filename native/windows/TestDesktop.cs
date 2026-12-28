@@ -271,6 +271,150 @@ public sealed class SpokeTestWindow
         });
     }
 
+    // Whether the last DoubleClickDone pressed the second row in time. If not, that attempt proves nothing.
+    public bool SecondDoneLanded { get; private set; }
+
+    // Double-click Done on one row with the mouse, holding the second press until the next row's Done
+    // has moved under the pointer. UI Automation's Invoke would bypass the pointer handling under test.
+    // False means nothing was clicked, so the caller can ask again. True means the first row was clicked.
+    public bool DoubleClickDone(string[] first, string[] second)
+    {
+        SecondDoneLanded = false;
+        return Try(delegate
+        {
+            var done = DoneButton(first);
+            var next = DoneButton(second);
+            if (done == null || next == null) { Problem = "Both rows need an enabled Done button."; return false; }
+            Spot point;
+            if (!PointAt(done, out point)) return false;
+            if (Contains(next, point)) { Problem = "The two Done buttons overlap."; return false; }
+
+            // Start before the first press and stop after the second, so the measured time is never too short.
+            long limit = GetDoubleClickTime();
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            if (!LeftClick(null)) return false;
+
+            // The first row is on its way out. From here on, never return false or let Try do so.
+            Problem = "The next Done button did not settle under the pointer within the double-click time.";
+            string settled = null;
+            while (clock.ElapsedMilliseconds < limit - 50)
+            {
+                try
+                {
+                    if (next == null) next = DoneButton(second);
+                    var place = next == null ? null : Place(next);
+                    if (place != null && place == settled && AtPointer(next, point)
+                        && Equals(next.GetCurrentPropertyValue(IsEnabled), true) && clock.ElapsedMilliseconds < limit - 50)
+                    {
+                        long pressed = 0;
+                        bool held = false;
+                        var target = next;
+                        if (!LeftClick(delegate
+                        {
+                            pressed = clock.ElapsedMilliseconds;
+                            // A button that moves away before the release would not be clicked at all.
+                            // Try keeps a failed lookup from sending a third press.
+                            held = Try(delegate { return AtPointer(target, point); });
+                        })) return true;
+                        if (pressed > limit) throw new System.IO.IOException("The second press came after the double-click time.");
+                        SecondDoneLanded = held;
+                        Problem = held ? null : "The next Done button moved during the second press.";
+                        return true;
+                    }
+                    settled = place;
+                }
+                // The list may rebuild the row while it moves. Look it up again.
+                catch (COMException) { next = null; settled = null; }
+                catch (TimeoutException) { next = null; settled = null; }
+                catch (InvalidOperationException) { next = null; settled = null; }
+                Thread.Sleep(15);
+            }
+            return true;
+        });
+    }
+
+    // Undo with the mouse. Windows queues this behind an earlier click, so it can't overtake a second Done.
+    public bool ClickUndo()
+    {
+        return Try(delegate
+        {
+            var undo = Find(Button, n => n == "Undo", true);
+            Spot point;
+            return undo != null && Equals(undo.GetCurrentPropertyValue(IsEnabled), true) && PointAt(undo, out point) && LeftClick(null);
+        });
+    }
+
+    private IUIAutomationElement DoneButton(string[] parts)
+    {
+        var row = Find(ListItem, n => ContainsAll(n, parts), true);
+        var done = row == null ? null : Find(row, Button, n => n == "Done", true, "DoneConversation");
+        return done != null && Equals(done.GetCurrentPropertyValue(IsEnabled), true) ? done : null;
+    }
+
+    // Move the pointer to the middle of a button and confirm that a press there would reach it.
+    private bool PointAt(IUIAutomationElement button, out Spot point)
+    {
+        var place = (double[])button.GetCurrentPropertyValue(BoundingRectangle);
+        point = new Spot { X = (int)(place[0] + place[2] / 2), Y = (int)(place[1] + place[3] / 2) };
+        if (!Covers(point)) return false;
+        if (GetForegroundWindow() != window)
+        {
+            SetForegroundWindow(window);
+            Problem = "The sample window is not in front.";
+            return false;
+        }
+        if (!SetCursorPos(point.X, point.Y)) { Problem = "Could not position the mouse."; return false; }
+        Thread.Sleep(200);
+        if (GetAsyncKeyState(1) < 0) { Problem = "A mouse button is already held down."; return false; }
+        if (AtPointer(button, point)) return true;
+        Problem = "The button is not under the pointer.";
+        return false;
+    }
+
+    private static bool Contains(IUIAutomationElement element, Spot point)
+    {
+        var place = element.GetCurrentPropertyValue(BoundingRectangle) as double[];
+        return place != null && place.Length == 4 && point.X > place[0] && point.X < place[0] + place[2] - 1
+            && point.Y > place[1] && point.Y < place[1] + place[3] - 1;
+    }
+
+    // Bounds alone can describe a covered button, so also ask what is at the point.
+    private bool AtPointer(IUIAutomationElement button, Spot point)
+    {
+        Spot pointer;
+        if (!GetCursorPos(out pointer) || pointer.X != point.X || pointer.Y != point.Y) return false;
+        if (GetForegroundWindow() != window || !Covers(point) || !Contains(button, point)) return false;
+        var hit = automation.ElementFromPoint(point);
+        if (hit == null) return false;
+        if (automation.CompareElements(hit, button)) return true;
+        // The hit can be the icon inside the button.
+        var icons = button.FindAll(Descendants, automation.CreatePropertyCondition(ControlType, Text));
+        for (int i = 0, count = icons == null ? 0 : icons.GetLength(); i < count; i++)
+            if (automation.CompareElements(hit, icons.GetElement(i))) return true;
+        return false;
+    }
+
+    // False only if the button never went down. It is always released.
+    private bool LeftClick(Action whileDown)
+    {
+        if (!LeftButton(2)) { Problem = "Windows refused the mouse press."; return false; }
+        try
+        {
+            if (whileDown != null) whileDown();
+            Thread.Sleep(50);
+        }
+        finally
+        {
+            if (!LeftButton(4)) throw new System.IO.IOException("Windows could not release the mouse button.");
+        }
+        return true;
+    }
+
+    private static bool LeftButton(uint flag)
+    {
+        return SendInput(1, new[] { new Input { MouseFlags = flag } }, Marshal.SizeOf(typeof(Input))) == 1;
+    }
+
     private bool RowAction(string name, string id, bool keyboard, string[] parts)
     {
         return Try(delegate
@@ -1118,6 +1262,8 @@ public sealed class SpokeTestWindow
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool PrintWindow(IntPtr window, IntPtr target, uint flags);
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool SetForegroundWindow(IntPtr window);
     [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetCursorPos(out Spot point);
+    [DllImport("user32.dll")] private static extern uint GetDoubleClickTime();
     [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(Spot point);
     [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr window, uint kind);
     [DllImport("user32.dll")] private static extern void mouse_event(uint flags, uint x, uint y, uint data, UIntPtr extra);
@@ -1126,9 +1272,11 @@ public sealed class SpokeTestWindow
     [ComImport, Guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IUIAutomation
     {
-        void Skip1(); void Skip2(); void Skip3();
+        [return: MarshalAs(UnmanagedType.Bool)] bool CompareElements(IUIAutomationElement first, IUIAutomationElement second);
+        void Skip2(); void Skip3();
         IUIAutomationElement ElementFromHandle(IntPtr window);
-        void Skip5(); void Skip6(); void Skip7(); void Skip8(); void Skip9(); void Skip10(); void Skip11(); void Skip12();
+        IUIAutomationElement ElementFromPoint(Spot point);
+        void Skip6(); void Skip7(); void Skip8(); void Skip9(); void Skip10(); void Skip11(); void Skip12();
         void Skip13(); void Skip14(); void Skip15(); void Skip16(); void Skip17(); void Skip18(); void Skip19(); void Skip20();
         IUIAutomationCondition CreatePropertyCondition(int property, [MarshalAs(UnmanagedType.Struct)] object value);
     }

@@ -1086,6 +1086,30 @@ function Test-OneClickDone([switch] $Keyboard, [switch] $Reader) {
     Open-Quote
 }
 
+function Test-DoubleClickDone {
+    Wait-Until 'the button to return to the inbox' $StepSeconds { $script:ui.Press('Back to the list') }
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        Assert-SampleInbox $StepSeconds
+        Wait-Until 'Done on the first two rows' $StepSeconds { $script:ui.DoubleClickDone($quote, $weekend) }
+        $landed = $script:ui.SecondDoneLanded
+        $why = $script:ui.Problem
+        Wait-Until 'only the work quote to leave the inbox' $StepSeconds {
+            $script:ui.RowAbsent($quote) -and $script:ui.ShowsParts($row, $weekend) -and $script:ui.Shows($button, 'Undo')
+        }
+        Wait-Until 'Undo after the double-click' $StepSeconds { $script:ui.ClickUndo() }
+        Wait-Until 'one Undo to restore the work quote with no other change' $StepSeconds {
+            $script:ui.Shows($text, 'Undone.') -and $script:ui.Absent($button, 'Undo') -and
+                $script:ui.RowSelected($quote) -and $script:ui.ShowsParts($row, $weekend)
+        }
+        if ($landed) {
+            Open-Quote
+            Write-Output 'Passed: a double-click on Done leaves the next row alone.'
+            return
+        }
+    }
+    throw "No second press on the next Done button within the double-click time. $why"
+}
+
 function Test-DoneRestore([switch] $Keyboard, [switch] $Reader) {
     Wait-Until 'Done on the Work conversation' $StepSeconds { $script:ui.Press('Done', 'DoneConversation') }
     Wait-Until 'the Work conversation to leave Inbox' $StepSeconds { $script:ui.RowAbsent($quote) }
@@ -1356,6 +1380,7 @@ try {
     Test-OneClickDone -Keyboard
     Test-OneClickDone -Reader
     Write-Output 'Passed: the row checkmark, keyboard Enter and reader Done archive only the Work quote, and Undo restores it.'
+    Test-DoubleClickDone
     # Test the empty undo stack before Move to Inbox adds its own reversible steps.
     Test-ArchiveAndUndo
     Write-Output 'Passed: E Z restores and selects the work quote.'

@@ -7,6 +7,7 @@ internal static class DoneTests
     public static async Task Run()
     {
         Membership();
+        MouseClicks();
         var existing = new[] { View.Inbox, View.All, View.Starred, View.Sent, View.Trash, View.Snoozed,
             View.Important, View.NeedsReply, View.Waiting, View.Newsletters, View.Reminders, View.FollowUps };
         That(existing.Select(v => (int)v).SequenceEqual(Enumerable.Range(0, 12)), "existing view identities stay unchanged");
@@ -23,6 +24,23 @@ internal static class DoneTests
         That(engine.Calls[^1].Request.GetRawText() ==
             """{"op":"mutate","keys":[{"accountId":"work","threadId":"t"}],"action":{"kind":"move","folder":"inbox"}}""",
             "Move to Inbox keeps the existing move mutation");
+    }
+
+    private static void MouseClicks()
+    {
+        var clicks = new RowDoneClicks();
+        bool Click(ulong time, double x, double y) => clicks.Accept(new(time, x, y), 350, 8, 4);
+
+        That(Click(0, 100, 40), "the first Done click runs immediately");
+        That(!Click(90_000, 100, 40), "a replacement row at the same position cannot take the second click");
+        That(!Click(350_000, 96, 42), "mouse drift inside the system double-click rectangle is ignored");
+        That(Click(350_001, 100, 40), "suppressed clicks do not extend the system interval");
+        That(Click(360_000, 100, 72), "a rapid click on another row runs immediately");
+        That(!Click(365_000, 101, 71), "the new position is protected too");
+        That(Click(370_000, 105, 72) && Click(380_000, 105, 69),
+            "either axis outside its own half-extent starts a separate click");
+        That(new RowDoneClicks().Accept(new(380_000, 105, 69), 350, 8, 4),
+            "separate windows do not share Done clicks");
     }
 
     private static void Membership()

@@ -1317,6 +1317,44 @@ class MailboxTest {
         window.cancelAndJoin()
     }
 
+    @Test fun aClosedDraftIsShownOnlyInAFreshListAndForgottenAfterLeavingIt() = runTest {
+        val host = testHost()
+        for (id in listOf("work", "personal")) host.fake.drafts[id] = Draft(id, id, body = "Draft $id", revision = 1)
+        val vm = open(host)
+        val window = launch { vm.foreground() }
+        vm.show(Place.Drafts); runCurrent()
+        fun openWork() { vm.edit(vm.shownDrafts.first { it.id == "work" }); runCurrent(); assertEquals("work", vm.editor?.draft?.id) }
+        openWork()
+        assertNull(vm.returnedDraft)
+
+        host.fake.failures["mailboxOverview"] = "storage"
+        vm.closeEditor(); runCurrent()
+        assertNull(vm.editor)
+        assertEquals("storage", vm.boxProblem)
+        assertEquals(ReturnedDraft("work", "work"), vm.returnedDraft)
+        assertTrue(vm.drafts.all { it.preview == null })
+        host.fake.failures.clear()
+        vm.loadBoxes(); runCurrent()
+        val listed = vm.returnedDraft!!
+        assertEquals(ReturnedDraft("work", "work", listed = true), listed)
+        // A late callback for an earlier return can't clear this one.
+        vm.forgetReturned(listed.copy())
+        assertSame(listed, vm.returnedDraft)
+
+        vm.narrow("personal"); runCurrent()
+        assertNull(vm.returnedDraft)
+        assertEquals(listOf("personal"), vm.shownDrafts.map { it.id })
+
+        vm.narrow(null); runCurrent()
+        openWork()
+        vm.discardDraft(); runCurrent()
+        assertNull(vm.editor)
+        assertFalse("work" in host.fake.drafts)
+        assertNull(vm.returnedDraft)
+        assertEquals(Place.Drafts to null, vm.place to vm.filter)
+        window.cancelAndJoin()
+    }
+
     @Test fun draftPreviewsFollowOnlyTheVisibleAccountAndWindow() = runTest {
         val host = testHost()
         for (id in listOf("work", "personal")) host.fake.drafts[id] = Draft(id, id, body = "Draft $id", revision = 1)

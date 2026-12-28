@@ -92,6 +92,11 @@ internal class Shell(private val host: Host, initialTap: ReminderTap? = null, un
 /** What the list shows. Settings opens over whichever of the others was there. */
 internal enum class Place { Mail, Drafts, Outbox, Settings }
 
+/** Saving moves a draft up the list, so its place is only known once the list is read again and it is [listed]. */
+internal data class ReturnedDraft(val accountId: String, val id: String, val listed: Boolean = false) {
+    fun matches(row: DraftRow) = row.accountId == accountId && row.id == id
+}
+
 /** The mail an action applies to. A selection is looked up again when the action runs. */
 internal sealed interface Target {
     data object Selection : Target
@@ -1293,6 +1298,8 @@ internal class Mailbox(
     private var preparingEditor = false
     /** Mailboxes where suggestions are turned on. */
     var assisted by mutableStateOf(emptySet<String>()); private set
+    /** The draft that the editor last closed back into Drafts, until the list shows it. */
+    var returnedDraft by mutableStateOf<ReturnedDraft?>(null); private set
     private var boxes: Job? = null
     private var boxesChanged = false
 
@@ -1342,6 +1349,9 @@ internal class Mailbox(
                     // A filtered read leaves the counts for other mailboxes intact.
                     drafts = if (id == null) overview.drafts else
                         (overview.drafts + drafts.filter { it.accountId != id }).sortedByDescending { it.updated }
+                    returnedDraft?.takeIf { view != null && !it.listed }?.let { returned ->
+                        returnedDraft = if (drafts.any(returned::matches)) returned.copy(listed = true) else null
+                    }
                     outbox = overview.outbox
                     sendNotices.reconcile(outbox)
                     issues = overview.delivery
@@ -1352,6 +1362,8 @@ internal class Mailbox(
         }
     }
     private fun refreshBoxes() { boxes?.cancel(); boxes = null; loadBoxes() }
+    /** The list shows [returned], or was scrolled somewhere else first. */
+    fun forgetReturned(returned: ReturnedDraft) { if (returnedDraft === returned) returnedDraft = null }
     /** What keeps a draft from the provider, if a person has to do something about it. */
     fun trouble(accountId: String, draftId: String) =
         issues[accountId]?.drafts?.find { it.draftId == draftId }?.state?.takeIf { it in setOf("conflict", "missing", "rejected") }
@@ -1366,6 +1378,7 @@ internal class Mailbox(
             if (!keepReminder && editor == null) pendingReminder = null
         }
         preparingEditor = false
+        returnedDraft = null
         composeVersion++
         cancelThreadDraft()
         senderChoice = null
@@ -1624,6 +1637,7 @@ internal class Mailbox(
         updateDraftView()
     }
     private fun closed() {
+        returnedDraft = editor?.draft?.takeIf { place == Place.Drafts }?.let { ReturnedDraft(it.accountId, it.id) }
         editor?.stopWriting(); editor = null; updateDraftView(refresh = true)
         resumeReminder()
     }

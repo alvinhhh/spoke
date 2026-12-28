@@ -976,6 +976,49 @@ function Test-SendAndDone([string] $DraftSubject, [string] $DraftBody) {
     Write-Output 'Passed: Ctrl+Shift+Enter queued Send & Done without confirmation. Z restored the edited Work reply and Outbox was empty.'
 }
 
+# Closing a draft opened from Drafts returns to its row, where Enter opens the saved version again.
+function Test-SavedDraftReturn([string] $DraftSubject, [string] $DraftBody) {
+    $draft = [string[]] ('maya@paper.example', $DraftSubject, 'Mailbox alex@northwind.example')
+    $edited = $DraftBody + ' Chen'
+    Send-SpokeKeys '^k' -OnRow $quote
+    Send-SpokeKeys 'go to drafts' -InPalette
+    Wait-Until 'Go to Drafts selected in the palette' $StepSeconds {
+        $script:ui.RowSelected([string[]] @('Go to Drafts'))
+    }
+    Send-SpokeKeys '{ENTER}' -InPalette
+    Wait-Until 'focus on the Work draft in Drafts' $StepSeconds { $script:ui.FocusedQuote($false, $draft) }
+    Send-SpokeKeys '{ENTER}'
+    Wait-Until 'the Work draft opened from Drafts' $StepSeconds {
+        $script:ui.Writes('alex@northwind.example', 'maya@paper.example', $DraftSubject, $DraftBody)
+    }
+
+    # Save a new version, so Enter on the returned row cannot pass with the text opened above.
+    Wait-Until 'the edited Work draft to be saved' $StepSeconds {
+        $script:ui.WriteQuoteDraft($DraftSubject, $edited) -and $script:ui.Shows($text, 'Draft saved')
+    }
+    Wait-Until 'focus in the edited message' $StepSeconds { $script:ui.FocusReplyField('Message') }
+    Wait-Until 'Esc in the edited draft' $StepSeconds { $script:ui.Escape('Message editor') }
+    # Opening Drafts only focuses its first row. The return also selects the saved draft.
+    Send-SpokeKeys '{ENTER}' -OnRow $draft
+    Wait-Until 'Enter on the returned row to reopen the edited Work draft' $StepSeconds {
+        $script:ui.Writes('alex@northwind.example', 'maya@paper.example', $DraftSubject, $edited)
+    }
+
+    # Later steps expect the original text and the inbox.
+    Wait-Until 'the original draft text to be saved again' $StepSeconds {
+        $script:ui.WriteQuoteDraft($DraftSubject, $DraftBody) -and $script:ui.Shows($text, 'Draft saved')
+    }
+    Wait-Until 'Back from the restored draft' $StepSeconds { $script:ui.Press('Back') }
+    Send-SpokeKeys '^k' -OnRow $draft
+    Send-SpokeKeys 'go to inbox' -InPalette
+    Wait-Until 'Go to Inbox selected in the palette' $StepSeconds {
+        $script:ui.RowSelected([string[]] @('Go to Inbox'))
+    }
+    Send-SpokeKeys '{ENTER}' -InPalette
+    Assert-SampleInbox $StepSeconds
+    Write-Output 'Passed: closing a saved draft with Esc or Back returns to its row in Drafts, and Enter reopens the edited Work reply.'
+}
+
 function Test-OpenConversationDraft {
     $script:ui.Maximize()
     Wait-Until 'a reader without a saved draft' $StepSeconds {
@@ -1003,6 +1046,7 @@ function Test-OpenConversationDraft {
     Test-InboxDraft $draftSubject $draftBody
     Write-Output 'Passed: the cold inbox palette opens the saved Work reply and Back returns to its row.'
     Test-SendAndDone $draftSubject $draftBody
+    Test-SavedDraftReturn $draftSubject $draftBody
     Open-Quote
     Test-ArchiveAndUndo -Twice
     Write-Output 'Passed: E E Z restores the personal message and leaves the work quote archived.'

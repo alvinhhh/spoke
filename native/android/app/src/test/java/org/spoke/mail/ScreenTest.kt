@@ -1181,6 +1181,99 @@ class ScreenTest {
         field("Message").assertTextContains("Please confirm delivery.")
     }
 
+    private val mailbox: Mailbox get() {
+        lateinit var current: Mailbox
+        activity.onActivity { current = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!! }
+        return current
+    }
+    /** One account's drafts, scrolled past the first page the engine returns. Proof 1055 is the first one in view. */
+    private fun startInManyDrafts() {
+        start {
+            fake.install()
+            for (number in 1001..1260) fake.drafts["d$number"] =
+                Draft("d$number", "work", to = "maya@paper.example", subject = "Proof $number", body = "Body $number", revision = 1)
+            fake.drafts["private"] = Draft("private", "personal", subject = "Proof private", revision = 1)
+        }
+        mailbox.run { narrow("work"); show(Place.Drafts) }
+        rule.waitForIdle()
+        mailList.performScrollToIndex(205)
+        row("Proof 1055").assertIsDisplayed()
+    }
+    /** What a save does to the engine's order, which is newest first. */
+    private fun moveToNewest(id: String) { fake.drafts[id] = fake.drafts.remove(id)!! }
+    private fun checkStillInWorkDrafts() {
+        assertEquals(Place.Drafts to "work", mailbox.place to mailbox.filter)
+        assertNull(mailbox.returnedDraft)
+        row("Proof private").assertDoesNotExist()
+    }
+
+    @Test fun closingAnUnchangedDraftReturnsToItsExactPlaceInALongList() {
+        startInManyDrafts()
+        val place = row("Proof 1053").assertIsDisplayed().top()
+        row("Proof 1053").performClick()
+        field("Message").assertTextContains("Body 1053")
+        back()
+        assertEquals(place, row("Proof 1053").assertIsDisplayed().top())
+        checkStillInWorkDrafts()
+    }
+
+    @Test fun failedDraftRefreshShowsRetryWithoutLosingTheRow() {
+        startInManyDrafts()
+        row("Proof 1053").performClick()
+        field("Message").performTextInput("Edited ")
+        moveToNewest("d1053")
+        fake.failures["mailboxOverview"] = "storage"
+        back()
+        row("Proof 1053").assertIsDisplayed()
+        shown("Try again")
+        fake.failures.remove("mailboxOverview")
+        tap("Try again")
+        rule.waitForIdle()
+        row("Proof 1053").assertIsDisplayed().assert(hasText("Edited", substring = true))
+        row("Proof 1260").assertIsDisplayed()
+        rule.onNodeWithText("Try again").assertDoesNotExist()
+        checkStillInWorkDrafts()
+    }
+
+    @Test fun returningToDraftsDoesNotFollowAnOldSaveAfterScrolling() {
+        startInManyDrafts()
+        row("Proof 1053").performClick()
+        moveToNewest("d1053")
+        fake.failures["mailboxOverview"] = "storage"
+        back()
+        mailList.performScrollToIndex(95)
+        rule.waitForIdle()
+        shown("Try again")
+        fake.failures.remove("mailboxOverview")
+        tap("Try again")
+        rule.waitForIdle()
+        row("Proof 1053").assertDoesNotExist()
+        checkStillInWorkDrafts()
+    }
+
+    @Test fun closingAnEditedDraftFollowsItToItsNewPlace() {
+        startInManyDrafts()
+        row("Proof 1053").performClick()
+        field("Message").performTextInput("Edited ")
+        moveToNewest("d1053")
+        back()
+        assertTrue("Edited" in fake.drafts.getValue("d1053").body)
+        row("Proof 1053").assertIsDisplayed().assert(hasText("Edited", substring = true))
+        row("Proof 1260").assertIsDisplayed()
+        checkStillInWorkDrafts()
+    }
+
+    @Test fun closingADraftKeepsItInViewWhenTheRowsAroundItMoved() {
+        startInManyDrafts()
+        row("Proof 1053").performClick()
+        // The list would otherwise follow its first visible row to the top.
+        moveToNewest("d1055")
+        back()
+        row("Proof 1053").assertIsDisplayed()
+        row("Proof 1055").assertDoesNotExist()
+        checkStillInWorkDrafts()
+    }
+
     @Test fun pendingFileBlocksCloseAndBackUntilImportIsCancelled() {
         start()
         touch("Compose"); tap("alex@northwind.example")

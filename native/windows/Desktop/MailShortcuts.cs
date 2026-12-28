@@ -95,6 +95,17 @@ internal sealed class MailShortcuts
         (message.CanReplyAll ?? message.To.Length + message.Cc.Length > 1);
 }
 
+// A save can move a draft to another group or create a separate copy.
+// Remember the confirmed identity, without holding the editor or its text.
+internal sealed class DraftReturn(Draft saved, SearchSession results, long windowInput, long listInput)
+{
+    private readonly (string Account, string Id) key = (saved.AccountId, saved.Id);
+    private readonly (long Generation, long Selection, long Focus, long Input) position = results.Position(listInput);
+
+    internal bool Current(long input, long list) => input == windowInput && results.Position(list) == position;
+    internal bool Matches(object source) => source is DraftRow row && (row.AccountId, row.Id) == key;
+}
+
 // The palette can stay open across a sync. Bind the range to the conversations
 // it described, including their accounts, without retaining the list's mail.
 internal sealed record LoadedSelection(int Loaded, ThreadKey[] Keys)

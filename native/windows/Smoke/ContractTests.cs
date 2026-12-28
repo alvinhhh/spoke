@@ -15,6 +15,7 @@ internal static class ContractTests
         ("wire format", WireFormat), ("stale responses", StaleResponses), ("error messages", ErrorMessages),
         ("draft recovery", DraftRecovery), ("search filters", Filters), ("search scope changes", SearchScopes), ("local search while typing", SearchTyping), ("attachment total", AttachmentTotal),
         ("date headings", DateHeadings), ("draft rows told apart", DraftLines), ("draft previews on request", DraftPreviews),
+        ("return to a saved draft after reordering", SavedDraftReturn),
         ("opening a draft in its conversation", ThreadDrafts), ("choosing a conversation draft", ThreadDraftChoice),
         ("confirming saved draft recipients", ThreadDraftApproval), ("leaving a pending draft", ThreadDraftCanceled),
         ("mailbox overview and account boundaries", Overview), ("inbox preview by usable width", InboxWidths),
@@ -2092,6 +2093,38 @@ internal static class ContractTests
         shelf.Drafts.Clear();
         await form.Session.Discard();
         That(form.Copies == 0, "Discarding a draft that is already gone is done");
+    }
+
+    private static async Task SavedDraftReturn()
+    {
+        var shelf = new Shelf(NewDraft(revision: 2));
+        await using var mail = shelf.Mail;
+        var results = new SearchSession();
+        Account[] accounts = [Work, Home];
+        results.Select(mail, accounts, null, "");
+        var original = new DraftRow("w", "d1", 2, "Quote", "kim@client.example", Start, false);
+        var session = new DraftSession(mail, await mail.OpenDraft(original.AccountId, original.Id, original.Revision), Work.Email);
+        session.Edit(draft => draft with { Body = "Updated" });
+        That(await session.FlushForClose(() => true) && session.SavedInStore, "Close after saving the edit");
+        DraftReturn Capture() => new(session.Current, results, 7, 3);
+        var saved = Capture();
+        var updated = original with { Revision = session.Saved, Updated = Start + 1 };
+        DraftRow[] page = [original with { AccountId = "h" }, original with { Id = "d2" }, updated, original with { Id = "d3" }];
+        results.Select(mail, accounts, null, "");
+        int focus = Array.FindIndex(page, row => saved.Matches(row));
+        That(saved.Current(7, 3) && focus == 2 && !page.Take(2).Any(row => saved.Matches(row)),
+            "A same-list refresh follows the draft across groups without falling back to a lookalike or a different account");
+        That(MailShortcuts.NextIndex(page.Length, -1, focus, 1) == 3 &&
+            MailShortcuts.Enter(true, false, false, true) == MailShortcut.Open, "Navigate or reopen from focus without selecting in split view");
+        var target = page[focus];
+        That((await mail.OpenDraft(target.AccountId, target.Id, target.Revision)).Body == "Updated", "Enter reopens the saved revision");
+        That(!saved.Current(8, 3) && !saved.Current(7, 4), "Later input wins over a pending return");
+        results.SelectionChanged();
+        That(!saved.Current(7, 3), "A newer selection wins");
+        saved = Capture();
+        results.Select(mail, accounts, Work.Id, "");
+        results.Select(mail, accounts, null, "");
+        That(!saved.Current(7, 3), "Leaving and returning to All accounts cancels the old focus request");
     }
 
     private static async Task ListedVersion()

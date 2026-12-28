@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.Row as HStack
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -44,6 +45,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 
 // Drafts and outbox
@@ -65,11 +67,41 @@ internal fun DraftRow.spokenLabel(account: String?, time: String) = listOfNotNul
     account, recipient, copies?.takeIf { to.isNotBlank() }, title, preview, time, "Has files".takeIf { hasAttachments },
 ).joinToString(", ")
 
+private fun draftKey(accountId: String, id: String): Any = arrayListOf(accountId, id)
+
+/** Brings the draft that was just closed back into view if saving it or a change elsewhere moved it out. */
+@Composable internal fun ShowReturnedDraft(vm: Mailbox, list: LazyListState) {
+    val returned = vm.returnedDraft
+    LaunchedEffect(returned, list) {
+        if (returned == null) return@LaunchedEffect
+        if (!returned.listed) {
+            // Someone who scrolls before the list is up to date is already looking elsewhere.
+            snapshotFlow { list.isScrollInProgress }.first { it }
+            vm.forgetReturned(returned)
+            return@LaunchedEffect
+        }
+        // An activity can be recreated before this frame. Leave the request for its
+        // replacement unless the user has already started scrolling.
+        if (!list.isScrollInProgress) withFrameNanos { }
+        if (vm.returnedDraft !== returned) return@LaunchedEffect
+        if (!list.isScrollInProgress) {
+            val index = vm.shownDrafts.indexOfFirst(returned::matches)
+            if (index >= 0) {
+                val layout = list.layoutInfo
+                val item = layout.visibleItemsInfo.find { it.key == draftKey(returned.accountId, returned.id) }
+                if (item == null || item.offset < layout.viewportStartOffset ||
+                    item.offset + item.size > layout.viewportEndOffset - layout.afterContentPadding)
+                    list.scrollToItem(index)
+            }
+        }
+        vm.forgetReturned(returned)
+    }
+}
+
 internal fun LazyListScope.drafts(vm: Mailbox, clock: Clock) {
-    problem(vm)
     val drafts = vm.shownDrafts
     if (drafts.isEmpty() && vm.boxProblem == null) item("empty") { Empty("No drafts") }
-    items(drafts, { arrayListOf(it.accountId, it.id) }) { draft ->
+    items(drafts, { draftKey(it.accountId, it.id) }) { draft ->
         Column(Modifier.animateItem(fadeOutSpec = null).fillMaxWidth()) {
             val fullTime = clock.full(draft.updated)
             val account = vm.listAccountName(draft.accountId)
@@ -120,7 +152,6 @@ internal fun Outbox.status(now: Long, clock: Clock, uncertain: Boolean) = if (un
 }
 
 internal fun LazyListScope.outbox(vm: Mailbox, clock: Clock) {
-    problem(vm)
     val waiting = vm.shownOutbox
     if (waiting.isEmpty() && vm.boxProblem == null) item("empty") { Empty("Nothing waiting to send") }
     val labels = waiting.map { it.actionLabel }
@@ -131,11 +162,6 @@ internal fun LazyListScope.outbox(vm: Mailbox, clock: Clock) {
         val position = if (counts.getValue(label) > 1) "${index + 1} of ${waiting.size}" else null
         OutboxItem(vm, item, clock, label, position, Modifier.animateItem())
     }
-}
-
-private fun LazyListScope.problem(vm: Mailbox) {
-    val code = vm.boxProblem ?: return
-    item("problem") { Problem(MailError(code).description, Modifier.padding(horizontal = Edge), "Try again", perform = vm::loadBoxes) }
 }
 
 private val Outbox.actionLabel: String

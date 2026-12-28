@@ -9,7 +9,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -115,14 +114,15 @@ internal class HeldPlace(private val list: LazyListState) {
     fun laidOut() { gaps.lastOrNull()?.let { if (it.settled == null) it.settled = spot() } }
 }
 
-/** Mail, drafts or the outbox, under the one heading that leads to all of them. [mail] and [held] keep its position while a thread is open. */
+/** Mail, drafts or the outbox, under the one heading that leads to all of them. [mail] and [held] keep its position while a thread is open, [boxes] while the editor is. */
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable internal fun ListPane(vm: Mailbox, mail: LazyListState, held: HeldPlace, messages: SnackbarHostState, split: Boolean,
-                                  modifier: Modifier, choose: (() -> Unit)?) {
+@Composable internal fun ListPane(vm: Mailbox, mail: LazyListState, boxes: LazyListState, held: HeldPlace,
+                                  messages: SnackbarHostState, split: Boolean, modifier: Modifier, choose: (() -> Unit)?) {
     val clock = rememberClock()
     val selecting = vm.selected != null
     val starting = vm.searching && vm.terms.isEmpty()
-    val list = if (vm.place == Place.Mail) mail else key(vm.place) { rememberLazyListState() }
+    val list = if (vm.place == Place.Mail) mail else boxes
+    if (vm.place == Place.Drafts) ShowReturnedDraft(vm, boxes)
     val filters = remember(vm) { Filters(vm) }
     var shown by rememberSaveable { mutableStateOf(vm.listing.toString()) }
     LaunchedEffect(vm.listing) {
@@ -152,8 +152,14 @@ internal class HeldPlace(private val list: LazyListState) {
             Modifier.padding(padding).consumeWindowInsets(padding).imePadding().fillMaxSize()) {
             if (starting) SearchStart(vm, filters)
             else if (vm.place == Place.Mail) Rows(vm, list, held, clock, split, listPadding, messages, choosingSender) { choosingSender = true }
-            else LazyColumn(Modifier.fillMaxSize(), list, contentPadding = listPadding) {
-                if (vm.place == Place.Drafts) drafts(vm, clock) else outbox(vm, clock)
+            else Column(Modifier.fillMaxSize()) {
+                // A failed refresh must stay reachable even hundreds of rows into a mailbox.
+                vm.boxProblem?.let { code ->
+                    Problem(MailError(code).description, Modifier.padding(horizontal = Edge), "Try again", perform = vm::loadBoxes)
+                }
+                LazyColumn(Modifier.fillMaxSize(), list, contentPadding = listPadding) {
+                    if (vm.place == Place.Drafts) drafts(vm, clock) else outbox(vm, clock)
+                }
             }
         }
     }

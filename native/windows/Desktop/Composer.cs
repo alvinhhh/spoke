@@ -1065,7 +1065,7 @@ internal sealed partial class Workspace
     }
 
     // Back to where the message was started: the conversation it answers, or the list.
-    private async Task Finish(Entry? origin, string? message = null, bool reload = true)
+    private async Task Finish(Entry? origin, string? message = null, bool reload = true, DraftReturn? saved = null)
     {
         // Coming back from a draft is not a new visit to the conversation.
         viewed.Cancel();
@@ -1082,11 +1082,26 @@ internal sealed partial class Workspace
         }
         else
         {
-            // Selecting nothing keeps the draft that was just closed from opening again.
-            if (panes && place.Kind == Kind.Drafts) Quietly(() => list.SelectedItem = null);
+            // In split view selection opens the editor. In either layout a
+            // missing saved row must not transfer selection to its neighbor.
+            if (saved != null || panes && place.Kind == Kind.Drafts) Quietly(() => list.SelectedItem = null);
             ShowDetail(false);
-            await Load(reread: true);
-            FocusList();
+            bool loaded = await Load(reread: true);
+            if (saved == null) FocusList();
+            else if (loaded && saved.Current(windowInput, listInput) && place.Kind == Kind.Drafts && Query == "" &&
+                composer == null && dialog == null && MailShown && listPane.Visibility == Visibility.Visible)
+            {
+                if (Rows.FirstOrDefault(row => saved.Matches(row.Source)) is Entry target)
+                {
+                    if (!panes) Quietly(() => Choose(target));
+                    list.ScrollIntoView(target);
+                    // Show the focus outline even when Save was clicked.
+                    listFocus = FocusState.Keyboard;
+                    FocusList(target);
+                    UpdateCommands();
+                }
+                else menu.Focus(FocusState.Programmatic);
+            }
         }
         await CountOutbox();
         if (message != null) Notify(message);
@@ -1097,7 +1112,9 @@ internal sealed partial class Workspace
         if (composer is not Editing open) return;
         if (!await Leave()) return;
         bool kept = open.Session.Stored;
-        await Finish(open.Origin, open.Session.SavedInStore && place.Kind != Kind.Drafts ? DraftSaved : null, reload: kept);
+        var saved = open.Session.SavedInStore && place.Kind == Kind.Drafts && Query == ""
+            ? new DraftReturn(open.Session.Current, results, windowInput, listInput) : null;
+        await Finish(open.Origin, open.Session.SavedInStore && place.Kind != Kind.Drafts ? DraftSaved : null, reload: kept, saved: saved);
     }
 
     private static readonly string NothingToSend = new MailException("emptyReply").Message;

@@ -72,6 +72,8 @@ class MainActivity : ComponentActivity() {
     val messages = remember { SnackbarHostState() }
     val mail = rememberLazyListState()
     val held = remember(mail) { HeldPlace(mail) }
+    // The editor replaces the list. Keep the position in Drafts or Outbox here until it closes.
+    val boxes = key(vm.place) { rememberLazyListState() }
     val setup = vm.setup
     val editor = vm.editor
     val opened = vm.opened
@@ -99,7 +101,7 @@ class MainActivity : ComponentActivity() {
                         VerticalDivider()
                     }
                     if (split || opened == null) {
-                        ListPane(vm, mail, held, messages, split, layout.list?.let { Modifier.width(it) } ?: page,
+                        ListPane(vm, mail, boxes, held, messages, split, layout.list?.let { Modifier.width(it) } ?: page,
                             choose = if (layout.navigation == null) choose else null)
                     }
                     if (split) VerticalDivider()

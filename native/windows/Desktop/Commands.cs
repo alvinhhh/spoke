@@ -89,6 +89,18 @@ internal sealed partial class Workspace
         var action = mailKeys.Route((ConsoleKey)e.Key, Environment.TickCount64, ctrl, shift, alt,
             blocked: editing || !MailShown && !ctrl || composer is { Session.DiscardPending: true },
             repeat: e.KeyStatus.WasKeyDown, page: results.Generation);
+        // Keep Ctrl+A native in text, the reader and other lists. A held key
+        // must not fall through to ListView and extend a capped selection.
+        if (ctrl && !alt && e.Key == VirtualKey.A && !editing && HasFocus(list) && ConversationList)
+        {
+            e.Handled = true;
+            if (!e.KeyStatus.WasKeyDown && CanSelectLoaded)
+            {
+                if (shift) await Run(Do(list.SelectedItems.Clear));
+                else if (LoadedRows() is { } loaded) await Run(Do(() => SelectLoaded(loaded)));
+            }
+            return;
+        }
         if (e.KeyStatus.WasKeyDown)
         {
             // Do not let a held Enter fall through to ListView's own activation.
@@ -355,6 +367,21 @@ internal sealed partial class Workspace
                 commands.Add(("Open message", "Enter", () => Current() is Entry row ? OpenEntry(row) : Task.CompletedTask));
             commands.Add((list.SelectedItems.Contains(target) ? "Deselect row" : "Select row", "X",
                 Do(() => { if (Current() is Entry row) ToggleSelection(row); })));
+        }
+        if (CanSelectLoaded && LoadedRows() is { } loaded)
+        {
+            long generation = results.Generation;
+            commands.Add((loaded.Label, "Ctrl+A", Do(() =>
+            {
+                if (CanSelectLoaded && generation == results.Generation &&
+                    loaded.Matches(list.Items.Count, Rows.Select(row => row.Thread))) SelectLoaded(loaded);
+                else Notify("The conversation list changed. Select again.");
+            })));
+            if (rows.Length > 0)
+                commands.Add(("Clear selection", "Ctrl+Shift+A", Do(() =>
+                {
+                    if (CanSelectLoaded && generation == results.Generation) list.SelectedItems.Clear();
+                })));
         }
         if (MailShown)
         {

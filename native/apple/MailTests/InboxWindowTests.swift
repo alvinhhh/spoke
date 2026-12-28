@@ -1858,6 +1858,33 @@ final class InboxWindowTests: XCTestCase {
         await mail.engine?.shutdown()
     }
 
+    func testRefreshKeepsEveryMarkedRowWhenAReplyMovesTheOldestToTheTop() async throws {
+        let before = (0..<130).map { i in
+            MailRow(accountId: "work", threadId: "thread-\(i)", sender: "Maya", subject: "Estimate", preview: "",
+                    at: Int64(500 - i), unread: true, starred: false, count: 1, hasAttachments: false,
+                    category: "", reason: "", folder: "inbox")
+        }
+        let marked = Array(before.prefix(60))
+        var moved = before[59]
+        moved.at = 501
+        var incoming = before[58]
+        incoming.accountId = "personal"
+        incoming.at = 502
+        let snapshot = [incoming, moved] + before.filter { $0.id != moved.id }
+        let window = MailWindow(accountId: nil, view: .inbox, query: "", visible: marked.count, adding: nil,
+                                retaining: moved, marked: marked)
+        let refreshed = try await window.load { request in
+            let offset = try XCTUnwrap(request.offset)
+            XCTAssertTrue(offset == 0 || offset == 60)
+            XCTAssertEqual(request.limit, 60)
+            return MailPage(rows: Array(snapshot.dropFirst(offset).prefix(60)), more: offset + 60 < snapshot.count,
+                            incomplete: false, offline: false, version: 1)
+        }
+        XCTAssertTrue(Set(marked.map(\.id)).isSubset(of: refreshed.rows.map(\.id)))
+        XCTAssertEqual(refreshed.rows.count, 120)
+        XCTAssertTrue(refreshed.more)
+    }
+
     func testDeepInboxRefreshUsesBoundedPagesAndCombinesCoverageBeforeReplacingRows() async throws {
         let rows = (0..<500).map { i in
             MailRow(accountId: "work", threadId: "thread-\(i)", sender: "Maya", subject: "Estimate", preview: "",

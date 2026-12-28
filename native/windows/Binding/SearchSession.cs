@@ -15,8 +15,11 @@ public sealed class SearchSession
     // An in-flight Undo may update the page, but cannot take the selection
     // back from a person who has moved within it or chosen another mailbox.
     public long SelectionVersion { get; private set; }
-    public void SelectionChanged()
+    public bool SelectionCleared { get; private set; }
+    public void SelectionChanged() => SelectionChanged(cleared: false);
+    public void SelectionChanged(bool cleared)
     {
+        SelectionCleared = cleared;
         SelectionVersion++;
         if (focusWhileSearching != null) CancelFocus();
     }
@@ -40,7 +43,7 @@ public sealed class SearchSession
 
     // Explicit keyboard moves (Ctrl+arrow) can focus an unselected row.
     public bool ShouldSelectFirst(bool searching, bool inbox, bool explicitRow, int selectedCount) =>
-        !explicitRow && selectedCount == 0 && (searching ? text.Length != 0 : inbox);
+        !SelectionCleared && !explicitRow && selectedCount == 0 && (searching ? text.Length != 0 : inbox);
 
     // A same-query refresh can replace the page that was supposed to focus
     // the results. Carry that request until the first matching page arrives.
@@ -118,6 +121,7 @@ public sealed class SearchSession
         if (!reset && Matches(store, accounts, accountId, query)) return false;
         Generation++;
         SelectionVersion++;
+        SelectionCleared = false;
         startAtTop = true;
         CancelFocus();
         if (!InMailbox(store, accounts, accountId)) Saved.Cancel();

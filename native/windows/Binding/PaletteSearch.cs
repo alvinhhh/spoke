@@ -4,8 +4,13 @@ public static class PaletteSearch
 {
     public static bool Matches(string name, string query)
     {
+        query = query.Trim();
+        if (name == "Clear selection" && ("deselect all".StartsWith(query, StringComparison.OrdinalIgnoreCase) ||
+            query.Equals("select none", StringComparison.OrdinalIgnoreCase))) return true;
         var aliases = name switch
         {
+            _ when name.StartsWith("Select first ", StringComparison.Ordinal) ||
+                name.StartsWith("Select all loaded ", StringComparison.Ordinal) => "all",
             "Done" => "archive",
             "Go to Done" => "archive",
             "Move to Inbox" => "restore return",
@@ -19,7 +24,6 @@ public static class PaletteSearch
             "Go to Outbox" => "scheduled mail send later",
             _ => ""
         };
-        query = query.Trim();
         if (aliases.Length == 0) return name.Contains(query, StringComparison.CurrentCultureIgnoreCase);
         return query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).All(term =>
             name.Contains(term, StringComparison.CurrentCultureIgnoreCase) ||

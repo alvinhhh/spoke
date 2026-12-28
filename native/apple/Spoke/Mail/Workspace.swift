@@ -437,8 +437,7 @@ final class Workspace {
     /// Leave one layer at a time. In split view the reader is always visible.
     func escapeInbox() -> Bool {
         if selecting || !marked.isEmpty {
-            selecting = false
-            marked.removeAll()
+            clearMarks()
         } else if readerPresented && !showsSplitReader {
             readerPresented = false
         } else if !query.isEmpty {
@@ -476,7 +475,63 @@ final class Workspace {
     func mailboxName(_ account: MailAccount) -> String {
         account.sample && !isSample ? account.sampleLabel : account.shortName
     }
-    var activeKeys: [MailKey] { marked.isEmpty ? selection.map { [$0] } ?? [] : Array(marked) }
+    var activeKeys: [MailKey] {
+        if selecting || !marked.isEmpty { return Array(marked) }
+        return selection.map { [$0] } ?? []
+    }
+
+    // A single engine mutation has one Undo receipt and accepts at most 500 threads.
+    private static let selectionLimit = 500
+
+    func clearMarks() {
+        marked.removeAll()
+        selecting = false
+    }
+
+    func toggleMark(_ key: MailKey) {
+        if marked.remove(key) != nil { return }
+        guard !departing.contains(key), rows.contains(where: { $0.id == key }) else { return }
+        guard marked.count < Self.selectionLimit else {
+            announce("Select up to 500 conversations at a time.")
+            return
+        }
+        marked.insert(key)
+    }
+
+    func markRange(through key: MailKey) {
+        guard let start = rows.firstIndex(where: { $0.id == selection }),
+              let end = rows.firstIndex(where: { $0.id == key }) else { return }
+        let keys = rows[min(start, end)...max(start, end)].lazy.map(\.id)
+        let next = marked.union(keys).subtracting(departing)
+        guard next.count <= Self.selectionLimit else {
+            announce("Select up to 500 conversations at a time.")
+            return
+        }
+        marked = next
+    }
+
+    var selectLoadedTitle: String {
+        let count = navigableRows.count
+        if count > Self.selectionLimit { return "Select first 500" }
+        if more || incomplete || hasMoreOnline { return "Select all loaded" }
+        return "Select all"
+    }
+
+    var canSelectLoaded: Bool {
+        !working && editor == nil && pendingEditor == nil && !navigableRows.isEmpty &&
+            (showsSplitReader || (!readerPresented && !mobileThread))
+    }
+
+    func selectLoaded() {
+        guard canSelectLoaded else { return }
+        let keys = Set(navigableRows.prefix(Self.selectionLimit).map(\.id))
+        guard marked.isSubset(of: keys) else {
+            announce("Clear the selection before choosing the first 500.")
+            return
+        }
+        selecting = true
+        marked = keys
+    }
     var searchScope: String { selectedAccount.map(mailboxName) ?? "All accounts" }
     var heading: String { query.isEmpty ? folder.title : "Search" }
     private struct UndoEntry {
@@ -1033,7 +1088,7 @@ final class Workspace {
         query = input
         summary = nil
         threadTask?.cancel()
-        if !marked.isEmpty { marked.removeAll() }
+        if selecting || !marked.isEmpty { clearMarks() }
         selection = nil
         if !messages.isEmpty { messages = [] }
         if !rows.isEmpty { rows = [] }
@@ -1067,6 +1122,8 @@ final class Workspace {
         // Online hits can sort ahead of the entire visible window, including
         // marked rows and the scroll anchor. Keep its oldest hit in range.
         if !onlinePages.isEmpty, let last = rows.last { retain = last }
+        let initialMarks = marked
+        let markedRows = initialMarks.isEmpty || adding != nil ? [] : rows.filter { initialMarks.contains($0.id) }
         #if os(iOS)
         if returning, showsSplitReader, selection == nil, let reading = previousReading,
            reading.at < (retain?.at ?? .max) {
@@ -1075,7 +1132,7 @@ final class Workspace {
         #endif
         let request = MailWindow(accountId: accountId, view: folder, query: query,
                                  visible: returning ? max(previousPageSize, rows.count) : rows.count,
-                                 adding: adding, retaining: retain, dueOnly: dueOnly)
+                                 adding: adding, retaining: retain, marked: markedRows, dueOnly: dueOnly)
         let deadline: ContinuousClock.Instant? = searchChange && !query.isEmpty ? .now.advanced(by: .milliseconds(15)) : nil
         if !fetching { fetching = true }
         let finish: @MainActor @Sendable (Result<MailPage, Error>) -> Void = { [weak self] response in
@@ -1103,6 +1160,12 @@ final class Workspace {
                 if adding == nil, page.more, selectionVersion != focusVersion,
                    let selectedRow, !page.rows.contains(where: { $0.id == selectedRow.id }) {
                     // A tap during refresh changed the row to preserve.
+                    needsReload = true
+                    return
+                }
+                if adding == nil, page.more, !marked.isSubset(of: initialMarks),
+                   !marked.isSubset(of: page.rows.lazy.map(\.id)) {
+                    // A selection made while the snapshot was loading needs a wider window.
                     needsReload = true
                     return
                 }
@@ -1407,9 +1470,15 @@ final class Workspace {
     }
 
     func areInInbox(_ keys: [MailKey]) -> Bool {
-        !keys.isEmpty && keys.allSatisfy { key in
-            rows.first(where: { $0.id == key })?.isInInbox == true
+        guard let first = keys.first else { return false }
+        if keys.count == 1 { return rows.first(where: { $0.id == first })?.isInInbox == true }
+        var remaining = Set(keys)
+        for row in rows {
+            guard remaining.remove(row.id) != nil else { continue }
+            if !row.isInInbox { return false }
+            if remaining.isEmpty { return true }
         }
+        return false
     }
 
     func snooze(to date: Date, keys: [MailKey]? = nil) {
@@ -1482,7 +1551,9 @@ final class Workspace {
                 trimUndoHistory()
                 refreshCountsAfterEdit()
                 if scopeGeneration == scope {
+                    let appliedSelection = !marked.isDisjoint(with: keys)
                     marked.subtract(keys)
+                    if appliedSelection && marked.isEmpty { selecting = false }
                     if let selected = selection, keys.contains(selected), ["archive","trash","move"].contains(request.action?.kind ?? "") || request.op == "snooze" {
                         mobileThread = false
                         readerPresented = false

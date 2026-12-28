@@ -55,6 +55,42 @@ internal static class PaletteTests
             "restore conversations from Done");
         That(!PaletteSearch.Matches("Go to Archive", "done") &&
             !PaletteSearch.Matches("Go to Archive projects", "done"), "literal provider folders retain their names");
+        var keys = Enumerable.Range(0, 501).Select(i => new ThreadKey(i % 2 == 0 ? "work" : "home", (i / 2).ToString())).ToArray();
+        string[] both = ["work", "home"];
+        That(LoadedSelection.Capture(0, [], both) == null && LoadedSelection.Capture(2, [keys[0], null], both) == null &&
+            LoadedSelection.Capture(2, keys, ["work"]) == null, "no empty, mixed or out-of-scope selection");
+        var full = LoadedSelection.Capture(500, keys, both)!;
+        That(full.Keys.Length == 500 && full.Label == "Select all loaded conversations (500)" &&
+            full.Matches(500, keys) && !full.Matches(501, keys), "include both accounts, reject a new page");
+        var limited = LoadedSelection.Capture(501, keys, both)!;
+        That(limited.Label == "Select first 500 of 501 loaded conversations" && limited.Keys.SequenceEqual(keys.Take(500)),
+            "cap the displayed range in list order");
+        That(limited.Includes([]) && limited.Includes([keys[0], keys[499]]) &&
+            !limited.Includes([keys[0], keys[500]]) && !limited.Includes([null]),
+            "a capped range cannot drop the user's other selections");
+        That(!limited.Matches(501, keys.Skip(1)) && !limited.Matches(501, keys.Prepend(keys[1]).Take(501)),
+            "a sync cannot substitute a different conversation or mailbox");
+        static Row Item(int i, long at, long? due = null) => new("work", i.ToString(), "", "", "", at,
+            false, false, 1, false, "", "", "inbox", FollowUp: due is long d ? new("d", "r", d, 1) : null);
+        var window = new SelectionWindow([Item(1, 100), Item(2, 99), Item(3, 98)], false);
+        That(window.NeedsMore([Item(3, 123), Item(1, 100)]) &&
+            !window.NeedsMore([Item(2, 99), Item(4, 98)]), "a reply that moves the oldest selection does not hide its neighbor");
+        var missing = new SelectionWindow([Item(1, 100), Item(2, 99)], false);
+        That(missing.NeedsMore([Item(1, 100), Item(3, 99)]) && !missing.NeedsMore([Item(4, 98)]),
+            "check equal timestamps and stop after the missing thread");
+        var repeats = new SelectionWindow([Item(1, 100), Item(2, 99)], false);
+        That(repeats.NeedsMore([Item(3, 150)]) && !repeats.NeedsMore([Item(3, 150)]), "stop on a repeated page");
+        var reminders = new SelectionWindow([Item(1, 100, 10), Item(2, 101, 20)], true);
+        That(reminders.NeedsMore([Item(1, 100, 10)]) && !reminders.NeedsMore([Item(3, 101, 30)]),
+            "follow-ups are ordered by due time");
+        That(SelectionWindow.LostSelection(50, 0) && SelectionWindow.LostSelection(50, 49) &&
+            !SelectionWindow.LostSelection(50, 50) && !SelectionWindow.LostSelection(1, 0),
+            "a refresh cannot silently retarget a bulk action");
+        foreach (var label in new[] { full.Label, limited.Label })
+            That(PaletteSearch.Matches(label, "select all") && PaletteSearch.Matches(label, "select loaded") &&
+                !PaletteSearch.Matches(label, "deselect all"), label);
+        That(PaletteSearch.Matches("Clear selection", "deselect all") && PaletteSearch.Matches("Clear selection", "select none") &&
+            !PaletteSearch.Matches("Clear selection", "select all"), "clear and select remain distinct");
         return Task.CompletedTask;
     }
 }

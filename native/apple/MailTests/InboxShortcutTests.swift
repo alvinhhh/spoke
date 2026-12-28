@@ -169,6 +169,74 @@ final class InboxShortcutTests: XCTestCase {
         XCTAssertNil(mail.sheet)
     }
 
+    func testSelectAllKeepsTextControlsAndTheReaderOutOfBulkActions() throws {
+        let mail = inbox()
+        var shortcuts = InboxShortcuts()
+        let event = try key("a", flags: .command)
+        XCTAssertEqual(shortcuts.resolve(event, in: mail, firstResponder: NSTextView()), .pass)
+        mail.readerPresented = true
+        XCTAssertEqual(shortcuts.resolve(event, in: mail, firstResponder: nil), .pass)
+        mail.readerPresented = false
+        XCTAssertEqual(shortcuts.resolve(event, in: mail, firstResponder: nil), .command(.selectLoaded))
+        XCTAssertEqual(shortcuts.resolve(try key("a", flags: .command, repeating: true), in: mail, firstResponder: nil), .consume)
+        mail.more = true
+        XCTAssertEqual(MailCommand.selectLoaded.label(in: mail), "Select all loaded")
+        XCTAssertTrue(MailCommand.selectLoaded.matches(["select", "all"], in: mail))
+        MailCommand.selectLoaded.run(in: mail)
+        XCTAssertEqual(mail.marked, [try XCTUnwrap(mail.selection)])
+        XCTAssertFalse(MailCommand.open.available(in: mail))
+        MailCommand.clearSelection.run(in: mail)
+        XCTAssertFalse(mail.selecting)
+        XCTAssertTrue(mail.marked.isEmpty)
+        XCTAssertTrue(MailCommand.open.available(in: mail))
+    }
+
+    func testEmptySelectionDoesNotActOnTheHighlightedConversation() throws {
+        let mail = inbox()
+        let key = try XCTUnwrap(mail.selection)
+        mail.selecting = true
+        for command in [MailCommand.archive, .star, .read, .snooze, .move, .trash, .moveToInbox, .reply] {
+            XCTAssertFalse(command.available(in: mail), command.id)
+        }
+        mail.toggleMark(key)
+        XCTAssertEqual(mail.activeKeys, [key])
+        XCTAssertTrue(MailCommand.archive.available(in: mail))
+        mail.toggleMark(key)
+        XCTAssertTrue(mail.activeKeys.isEmpty)
+        XCTAssertFalse(MailCommand.archive.available(in: mail))
+        XCTAssertTrue(mail.escapeInbox())
+        XCTAssertEqual(mail.activeKeys, [key])
+    }
+
+    func testSelectingFiveHundredNeverReplacesAnExistingMarkOrIncludesNewMail() throws {
+        let mail = inbox()
+        let seed = try XCTUnwrap(mail.rows.first)
+        mail.rows = (0...500).map { position in
+            var row = seed
+            row.threadId = String(position)
+            return row
+        }
+        mail.selection = mail.rows.first?.id
+        let last = try XCTUnwrap(mail.rows.last?.id)
+        mail.toggleMark(last)
+        mail.markRange(through: last)
+        XCTAssertEqual(mail.marked, [last])
+        XCTAssertEqual(mail.selectLoadedTitle, "Select first 500")
+        mail.selectLoaded()
+        XCTAssertEqual(mail.marked, [last])
+        mail.clearMarks()
+        mail.selectLoaded()
+        XCTAssertEqual(mail.marked, Set(mail.rows.prefix(500).map(\.id)))
+        mail.toggleMark(last)
+        XCTAssertEqual(mail.marked.count, 500)
+        XCTAssertFalse(mail.marked.contains(last))
+        mail.rows.insert(seed, at: 0)
+        XCTAssertFalse(mail.marked.contains(seed.id))
+        mail.search("estimate")
+        XCTAssertTrue(mail.marked.isEmpty)
+        XCTAssertFalse(mail.selecting)
+    }
+
     func testModifiedKeysLeaveNativeControlsAlone() throws {
         let mail = inbox()
         let monitor = KeyMonitor.Events()

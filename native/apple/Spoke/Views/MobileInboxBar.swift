@@ -151,10 +151,12 @@ private struct MobileInboxTitle: View {
                 .accessibilityLabel("Outbox, \(model.outbox.count)")
             }
             Menu {
-                Button(model.selecting ? "Cancel selection" : "Select conversations") {
-                    model.marked.removeAll()
-                    model.selecting.toggle()
+                if model.selecting || !model.marked.isEmpty {
+                    Button("Clear selection") { model.clearMarks() }
+                } else {
+                    Button("Select conversations") { model.selecting = true }.disabled(!model.canSelectLoaded)
                 }
+                Button(model.selectLoadedTitle) { model.selectLoaded() }.disabled(!model.canSelectLoaded)
                 Button("Refresh") { model.reload(); model.refresh() }
                 Menu("Message preview") { PreviewLengthPicker().pickerStyle(.inline) }
                 Button("Commands") { model.sheet = .commands }

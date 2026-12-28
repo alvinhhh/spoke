@@ -26,6 +26,26 @@ final class RapidTriageTests: XCTestCase {
         await engine.shutdown()
     }
 
+    func testSelectLoadedDoneAndUndoRestoreBothMailboxesTogether() async throws {
+        try await withInbox { mail in
+            let rows = mail.rows.map(\.id)
+            XCTAssertGreaterThan(Set(rows.map(\.accountId)).count, 1)
+            MailCommand.selectLoaded.run(in: mail)
+            XCTAssertEqual(mail.marked, Set(rows))
+            MailCommand.archive.run(in: mail)
+            try await settle(mail)
+            XCTAssertTrue(mail.rows.isEmpty)
+            XCTAssertTrue(mail.marked.isEmpty)
+            XCTAssertFalse(mail.selecting)
+            XCTAssertEqual(mail.undo.count, 1)
+            MailCommand.undo.run(in: mail)
+            try await settle(mail)
+            XCTAssertEqual(mail.rows.map(\.id), rows)
+            XCTAssertTrue(mail.undo.isEmpty)
+            XCTAssertNil(mail.failure)
+        }
+    }
+
     func testImmediateUndoBindsToNewArchiveEvenWithEarlierReceipt() async throws {
         try await withInbox { mail in
             let keys = mail.rows.map(\.id)

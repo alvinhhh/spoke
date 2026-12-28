@@ -5,7 +5,7 @@ enum MailCommand: String, CaseIterable, Identifiable {
     case compose, reply, replyAll, forward, replyFrom, replyAllFrom, forwardFrom, archive, star, read, snooze, followUpDone, followUpLater, trash, move, undo, search, next, previous, summarize, drafts, outbox, all, settings, help
     case inbox, done, moveToInbox, sent, snoozed, starred, reminders, unreadInbox
     #if os(macOS)
-    case open, mark, readingPane, mailboxSidebar, contactSidebar, accounts, shortcuts
+    case open, mark, selectLoaded, clearSelection, readingPane, mailboxSidebar, contactSidebar, accounts, shortcuts
     #endif
     var id: String { rawValue }
     var spec: (String, String, String) {
@@ -44,6 +44,8 @@ enum MailCommand: String, CaseIterable, Identifiable {
         #if os(macOS)
         case .open: return ("Open conversation", "envelope.open", "↩")
         case .mark: return ("Select conversation", "checkmark.square", "X")
+        case .selectLoaded: return ("Select all", "checklist", "⌘A")
+        case .clearSelection: return ("Clear selection", "xmark", "Esc")
         case .readingPane: return ("Reading pane", "rectangle.split.2x1", "⌥⌘2")
         case .mailboxSidebar: return ("Mailbox sidebar", "sidebar.left", "⌘B")
         case .contactSidebar: return ("Contact sidebar", "sidebar.right", "⌘.")
@@ -55,8 +57,12 @@ enum MailCommand: String, CaseIterable, Identifiable {
         }
     }
     @MainActor private func targets(_ model: Workspace) -> [MailRow] {
-        if model.marked.isEmpty { return model.selectedRow.map { [$0] } ?? [] }
+        if model.marked.isEmpty { return model.selecting ? [] : model.selectedRow.map { [$0] } ?? [] }
         return model.rows.filter { model.marked.contains($0.id) }
+    }
+
+    @MainActor static func marksRead(in model: Workspace) -> Bool {
+        MailCommand.read.targets(model).contains { $0.unread }
     }
 
     @MainActor func label(in model: Workspace, isShown: Bool? = nil) -> String {
@@ -70,6 +76,7 @@ enum MailCommand: String, CaseIterable, Identifiable {
         #if os(macOS)
         case .mark:
             return model.selection.map { model.marked.contains($0) } == true ? "Deselect conversation" : spec.0
+        case .selectLoaded: return model.selectLoadedTitle
         #endif
         case .star:
             let rows = targets(model)
@@ -94,6 +101,10 @@ enum MailCommand: String, CaseIterable, Identifiable {
         let aliases: String
         switch self {
         case .compose: aliases = "New message"
+        #if os(macOS)
+        case .selectLoaded: aliases = "Select all loaded conversations"
+        case .clearSelection: aliases = "Deselect all cancel selection"
+        #endif
         case .archive: aliases = "Archive"
         case .done: aliases = "Archive"
         case .moveToInbox: aliases = "Restore"
@@ -147,8 +158,10 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .undo: return model.canUndo
         case .next, .previous: return !model.rows.isEmpty
         #if os(macOS)
-        case .open: return !model.readerVisible && model.selectedRow != nil
+        case .open: return !model.readerVisible && !model.selecting && model.marked.isEmpty && model.selectedRow != nil
         case .mark: return (model.showsSplitReader || !model.readerPresented) && model.selectedRow != nil
+        case .selectLoaded: return model.canSelectLoaded
+        case .clearSelection: return model.selecting || !model.marked.isEmpty
         #endif
         default: return true
         }
@@ -182,7 +195,7 @@ enum MailCommand: String, CaseIterable, Identifiable {
             let star = targets(model).contains { !$0.starred }
             model.perform(.star(star), label: star ? "Starred" : "Star removed")
         case .read:
-            let read = targets(model).contains { $0.unread }
+            let read = Self.marksRead(in: model)
             model.perform(.read(read), label: read ? "Marked read" : "Marked unread")
         case .snooze: model.snoozeKeys = model.activeKeys; model.sheet = .snooze
         case .followUpDone: if let target = model.commandFollowUp { model.changeFollowUp(target) }
@@ -215,7 +228,9 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .open: model.readSelection()
         case .mark:
             guard let key = model.selection else { return }
-            if !model.marked.insert(key).inserted { model.marked.remove(key) }
+            model.toggleMark(key)
+        case .selectLoaded: model.selectLoaded()
+        case .clearSelection: model.clearMarks()
         case .readingPane, .mailboxSidebar, .contactSidebar: visibility?.wrappedValue.toggle()
         case .accounts: model.sheet = .accounts
         case .shortcuts: model.sheet = .shortcuts

@@ -161,7 +161,8 @@ internal class Mailbox(
         const val PAGE = 50
         private const val PICKER_PAGE = 20
         private const val CHUNK = 200
-        private const val BATCH = 500
+        /** The most mail the engine changes at once, and so the most that can be marked. One action then has one Undo. */
+        const val SELECTION = 500
         private const val POLL = 2500L
     }
 
@@ -354,7 +355,9 @@ internal class Mailbox(
             try {
                 delay(wait)
                 listChanged = false
-                show(fetch(window))
+                val next = fetch(window)
+                window = maxOf(window, next.rows.size)
+                show(next)
                 listProblem = null
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { listProblem = if (e.code == "invalid" && terms.isNotEmpty()) "search" else e.code }
@@ -372,14 +375,37 @@ internal class Mailbox(
         val text = terms
         val unread = unreadOnly && folder == Folder.inbox && text.isEmpty()
         val first = engine.list(filter, folder, text, minOf(count, CHUNK), unreadInbox = unread)
-        var last = first
-        var rows = first.rows
-        while (last.more && rows.size < count && last.rows.isNotEmpty()) {
-            last = engine.list(filter, folder, text, minOf(count - rows.size, CHUNK), rows.size, unread)
-            rows = rows + last.rows
+        if (!first.more || first.rows.isEmpty()) return first
+        val rows = first.rows.toMutableList()
+        val seen = rows.mapTo(HashSet()) { it.key }
+        var offset = rows.size
+        var more = true
+        var incomplete = first.incomplete
+        var offline = first.offline
+        while (more && (offset < count || selectionContinues(rows, seen))) {
+            val part = if (offset < count) minOf(count - offset, CHUNK) else PAGE
+            val next = engine.list(filter, folder, text, part, offset, unread)
+            // Arrivals can repeat a boundary row. Advance by the provider's page size,
+            // keeping the first version so the next poll notices a concurrent change.
+            val previousSize = rows.size
+            next.rows.filterTo(rows) { seen.add(it.key) }
+            if (next.more && rows.size == previousSize) throw MailError("unavailable")
+            offset += next.rows.size
+            more = next.more
+            incomplete = incomplete || next.incomplete
+            offline = offline || next.offline
         }
-        // Mail can change between parts. Keeping the first version makes the next poll fetch again.
-        return last.copy(rows = rows.distinctBy { it.key }, version = first.version)
+        return first.copy(rows = rows, more = more, incomplete = incomplete, offline = offline)
+    }
+    /** New mail can push marked rows past the loaded window. The list is ordered, so looking for them ends where they were. */
+    private fun selectionContinues(rows: List<Row>, found: Set<ThreadKey>): Boolean {
+        val chosen = selected.orEmpty()
+        if (chosen.isEmpty()) return false
+        val missing = page?.rows?.lastOrNull { it.key in chosen && it.key !in found } ?: return false
+        val last = rows.lastOrNull() ?: return false
+        if (folder != Folder.reminders || terms.isNotEmpty()) return last.at >= missing.at
+        val due = missing.followUp?.due ?: return last.at >= missing.at
+        return last.followUp?.let { it.due <= due } == true
     }
     private fun show(next: Page) {
         page = next
@@ -575,9 +601,30 @@ internal class Mailbox(
 
     fun startSelecting() { selected = emptySet() }
     fun stopSelecting() { selected = null }
-    fun selectAll() { selected = page?.rows.orEmpty().mapTo(mutableSetOf()) { it.key } }
+    /** What [selectAll] would mark. Null when that adds nothing, or would unmark mail further down. */
+    val selectAllLabel: String? get() {
+        val current = page ?: return null
+        val chosen = selected.orEmpty()
+        val first = current.rows.take(SELECTION).mapTo(HashSet()) { it.key }
+        return when {
+            chosen.size >= first.size || !first.containsAll(chosen) -> null
+            current.rows.size > SELECTION -> "Select first $SELECTION"
+            current.more || current.incomplete -> "Select all loaded"
+            else -> "Select all"
+        }
+    }
+    /** Marks loaded rows only, from the top. Mail that loads or arrives later stays unmarked. */
+    fun selectAll() {
+        if (selectAllLabel != null) selected = page?.rows.orEmpty().take(SELECTION).mapTo(mutableSetOf()) { it.key }
+    }
+    /** Unmarks everything and keeps selecting. */
+    fun clearSelection() { if (selected != null) selected = emptySet() }
     fun toggle(key: ThreadKey) {
         val chosen = selected.orEmpty()
+        if (key !in chosen && chosen.size >= SELECTION) {
+            notice = Notice("You can select up to $SELECTION threads at a time.")
+            return
+        }
         selected = if (key in chosen) (chosen - key).ifEmpty { null } else chosen + key
     }
 
@@ -587,7 +634,7 @@ internal class Mailbox(
         is Target.One -> listOf(target.key)
         Target.Selection -> page?.rows.orEmpty().map { it.key }.filter { it in selected.orEmpty() }
     }
-    fun rows(target: Target) = keys(target).let { keys -> page?.rows.orEmpty().filter { it.key in keys } }
+    fun rows(target: Target) = keys(target).toSet().let { keys -> page?.rows.orEmpty().filter { it.key in keys } }
 
     private fun inInbox(key: ThreadKey): Boolean = page?.rows?.find { it.key == key }?.isInInbox
         ?: (opened == key && messages.any { it.folder == "inbox" })
@@ -681,15 +728,15 @@ internal class Mailbox(
                 else shown.rows.map { if (it.key in keys) preview(it) else it })
         }
         work {
-            val receipts = mutableListOf<Receipt>()
-            try { keys.chunked(BATCH).forEach { receipts += run(it) } }
+            var receipt: Receipt? = null
+            try { receipt = run(keys) }
             finally {
-                val done = receipts.filter { it.changed > 0 }
-                val count = done.sumOf { it.changed }
+                val done = receipt
+                val count = done?.changed ?: 0
                 if (number != null) {
                     archiveNotices.complete(number, count,
-                        name = name.takeIf { count == keys.size }, eligible = { canNameArchive(namedKey) }) { undo(done) }
-                } else if (count > 0) notice = Notice(if (count == 1) one else "$count threads $many", "Undo") { undo(done) }
+                        name = name.takeIf { count == keys.size }, eligible = { canNameArchive(namedKey) }) { done?.let(::undo) }
+                } else if (count > 0) notice = Notice(if (count == 1) one else "$count threads $many", "Undo") { done?.let(::undo) }
                 pendingEdits--
                 if (pendingEdits == 0) reload()
                 if (opened in keys) loadThread()
@@ -697,8 +744,8 @@ internal class Mailbox(
             }
         }
     }
-    private fun undo(receipts: List<Receipt>) = work {
-        try { receipts.asReversed().forEach { engine.undo(it.receipt) } }
+    private fun undo(receipt: Receipt) = work {
+        try { engine.undo(receipt.receipt) }
         catch (e: MailError) {
             if (e.code != "conflict") throw e
             notice = Notice("This mail has changed since. It was not undone.")
@@ -1041,7 +1088,7 @@ internal class Mailbox(
         cancelThreadDraft()
         labeling = Labeling(organizer, scope, account, thread, { notice = it }, { reload(); loadThread() },
             archiveNotices::submit) { number, receipt, keys ->
-            archiveNotices.complete(number, receipt?.changed ?: 0) { undo(listOfNotNull(receipt)) }
+            archiveNotices.complete(number, receipt?.changed ?: 0) { receipt?.let(::undo) }
             if (receipt == null || receipt.changed == 0) return@Labeling
             if (opened in keys) closeThread()
             reload(); records.refresh()

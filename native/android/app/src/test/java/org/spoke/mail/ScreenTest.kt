@@ -550,6 +550,35 @@ class ScreenTest {
         rule.onNodeWithText("1 selected").assertDoesNotExist()
     }
 
+    @Test fun clearingTheSelectionIsSeparateFromDone() {
+        start()
+        quote.performTouchInput { longClick() }
+        tap("Select all")
+        rule.onNodeWithText("Select all").assertDoesNotExist()
+        rule.onNode(hasText("Done") and hasClickAction()).assertIsDisplayed().assertIsEnabled()
+        tap("Clear selection")
+        shown("Select mail")
+        quote.assertIsOff()
+        rule.onNode(hasText("Done") and hasClickAction()).assertIsNotEnabled()
+        rule.onNodeWithText("Select all").assertIsDisplayed()
+        assertTrue(mutations().isEmpty())
+        touch("Stop selecting")
+        rule.onNodeWithText("Select mail").assertDoesNotExist()
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    @Test fun selectionLabelsFitANarrowPhoneAtLargeText() {
+        RuntimeEnvironment.setFontScale(2f)
+        start { fake.incomplete = true }
+        quote.performTouchInput { longClick() }
+        val width = rule.onRoot().getBoundsInRoot().right
+        for (label in listOf("1 selected", "Select all loaded", "Done")) {
+            val bounds = rule.onNodeWithText(label).assertIsDisplayed().getBoundsInRoot()
+            assertTrue("$label at $bounds", bounds.right <= width)
+        }
+        rule.onNode(hasContentDescription("More") and hasClickAction()).assertIsDisplayed()
+    }
+
     @Test fun backEndsTheSelectionBeforeLeavingTheApp() {
         start()
         quote.performTouchInput { longClick() }

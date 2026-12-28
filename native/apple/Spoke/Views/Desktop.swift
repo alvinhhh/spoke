@@ -331,7 +331,12 @@ struct DesktopMail: View {
 
     private func viewOptions(_ contact: Binding<Bool>) -> some View {
         Menu {
-            Button("Select conversations") { model.selecting = true }
+            if model.selecting || !model.marked.isEmpty {
+                Button("Clear selection") { model.clearMarks() }
+            } else {
+                Button("Select conversations") { model.selecting = true }.disabled(!model.canSelectLoaded)
+            }
+            Button(model.selectLoadedTitle) { model.selectLoaded() }.disabled(!model.canSelectLoaded)
             Button("Refresh") { model.reload(); model.refresh() }
             Button("Commands") { model.sheet = .commands }
             Divider()

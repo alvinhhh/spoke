@@ -746,9 +746,15 @@ private class Filters(vm: Mailbox) {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun SelectionTitle(vm: Mailbox) {
     val count = vm.selected.orEmpty().size
-    TopAppBar(navigationIcon = { Action(Icons.Outlined.Close, "Stop selecting", Modifier.padding(start = 4.dp), onClick = vm::stopSelecting) }, title = {
-        Text(if (count == 0) "Select mail" else "$count selected", Modifier.semantics { heading(); liveRegion = LiveRegionMode.Polite })
-    }, actions = { TextButton(onClick = vm::selectAll) { Text("Select all") } })
+    val all = vm.selectAllLabel
+    Column {
+        TopAppBar(navigationIcon = { Action(Icons.Outlined.Close, "Stop selecting", Modifier.padding(start = 4.dp), onClick = vm::stopSelecting) }, title = {
+            Text(if (count == 0) "Select mail" else "$count selected", Modifier.semantics { heading(); liveRegion = LiveRegionMode.Polite })
+        })
+        // On its own line, a label that names its reach never squeezes the count.
+        TextButton(enabled = all != null || count > 0, onClick = { if (all != null) vm.selectAll() else vm.clearSelection() },
+            modifier = Modifier.padding(horizontal = ListEdge).then(Flush)) { Text(all ?: "Clear selection") }
+    }
 }
 
 @Composable private fun SelectionActions(vm: Mailbox) {
@@ -759,9 +765,15 @@ private class Filters(vm: Mailbox) {
     Surface {
         Column {
             HorizontalDivider()
-            HStack(Modifier.navigationBarsPadding().fillMaxWidth().padding(8.dp), Arrangement.SpaceEvenly) {
-                if (rows.all { it.isInInbox }) Action(Icons.Outlined.Check, "Done", enabled = vm.canDone(Target.Selection)) {
-                    vm.act(Target.Selection, Mutation.archive)
+            // Large text can need a second line.
+            FlowRow(Modifier.navigationBarsPadding().fillMaxWidth().padding(8.dp), Arrangement.SpaceEvenly,
+                itemVerticalAlignment = Alignment.CenterVertically) {
+                if (rows.all { it.isInInbox }) TextButton(enabled = vm.canDone(Target.Selection),
+                    onClick = { vm.act(Target.Selection, Mutation.archive) }, contentPadding = PaddingValues(horizontal = 8.dp),
+                    modifier = Modifier.heightIn(min = 48.dp).semantics { contentDescription = "Done" }) {
+                    Icon(Icons.Outlined.Check, null, Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Done", maxLines = 1)
                 }
                 Action(Icons.Outlined.Delete, "Move to Trash", enabled = ready) { vm.act(Target.Selection, Mutation.trash) }
                 Action(if (unread) Symbols.Read else Icons.Outlined.Email, if (unread) "Mark read" else "Mark unread", enabled = ready) {

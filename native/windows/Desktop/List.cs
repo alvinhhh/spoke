@@ -219,7 +219,7 @@ internal sealed partial class Workspace
         {
             if (rebuilding) return;
             draftReads.Cancel();
-            results.SelectionChanged();
+            results.SelectionChanged(cleared: list.SelectedItems.Count == 0);
             UpdateCommands();
             if (panes) await Run(() => Read(Selected));
         };
@@ -431,6 +431,29 @@ internal sealed partial class Workspace
         list.SelectedItem = row;
     }
 
+    private bool ConversationList => Query != "" || place.Kind == Kind.Mail;
+    private bool CanSelectLoaded => MailShown && stage.Children.Contains(desk) && listPane.Visibility == Visibility.Visible &&
+        !OverlayOpen && dialog == null && composer == null && !Typing() && !HasFocus(readerPane) &&
+        ConversationList && results.Matches(mail, accounts, AccountId, Query);
+
+    private LoadedSelection? LoadedRows() => LoadedSelection.Capture(list.Items.Count,
+        Rows.Select(row => row.Thread), Scope.Select(account => account.Id));
+
+    private void SelectLoaded(LoadedSelection selection)
+    {
+        if (selection.Loaded == selection.Keys.Length) list.SelectAll();
+        else
+        {
+            if (!selection.Includes(Targets.Select(row => row.Thread)))
+            {
+                Notify("Clear the selection before choosing the first 500.");
+                return;
+            }
+            list.SelectRange(new ItemIndexRange(0, (uint)selection.Keys.Length));
+            if (!notice.IsOpen) Notify($"Selected the first {selection.Keys.Length} of {selection.Loaded} loaded conversations.");
+        }
+    }
+
     // Invalidate immediately, including the interval before AutoSuggestBox delivers TextChanged.
     private bool PrepareResults(bool reset = false)
     {
@@ -508,7 +531,11 @@ internal sealed partial class Workspace
             // New server hits can sort above the selection. Keep the rows already in view.
             int offset = append ? nextOffset : 0, count = append ? 50 : Math.Max(50, nextOffset + added);
             var follow = current.Kind == Kind.Reminders && restore is [var target] ? target : null;
-            var (entries, older, page) = await Fetch(current, query, count, offset, source.Token, follow);
+            var selectionWindow = !append && restore == null && list.SelectedItems.Count > 1
+                ? new SelectionWindow(list.SelectedItems.OfType<Entry>().Select(entry => entry.Source).OfType<Row>(),
+                    current.Kind == Kind.Reminders)
+                : null;
+            var (entries, older, page) = await Fetch(current, query, count, offset, source.Token, follow, selectionWindow);
             if (!Current()) return false;
             if (page != null) RefreshInboxCounts(page.Version);
             nextOffset = offset + entries.Count;
@@ -522,7 +549,7 @@ internal sealed partial class Workspace
             benchmark.MergingPage();
 #endif
             Merge(append ? [.. Rows, .. entries] : entries, restore, tryRealized: inboxRefresh,
-                checkPage: inboxRefresh);
+                checkPage: inboxRefresh, refreshing: !append && restore == null && ConversationList);
 #if SPOKE_BENCHMARK
             benchmark.Filled(query, page);
 #endif
@@ -583,7 +610,7 @@ internal sealed partial class Workspace
     }
 
     private async Task<(List<Entry> Entries, bool Older, MailPage? Page)> Fetch(Location current, string query, int count, int offset,
-        CancellationToken ct, ThreadKey? follow)
+        CancellationToken ct, ThreadKey? follow, SelectionWindow? selectionWindow)
     {
         var entries = new List<Entry>();
         var culture = CultureInfo.CurrentCulture;
@@ -651,7 +678,8 @@ internal sealed partial class Workspace
                     row.Unread, row.Starred, row.HasAttachments, Match: match, Context: match?.Context(today, culture) ?? ""));
             }
             // Rescheduling can move the selected conversation past the last loaded page.
-            if (follow != null && entries.Count >= count) count += 200;
+            bool missing = selectionWindow?.NeedsMore(page.Rows) == true;
+            if ((follow != null || missing) && entries.Count >= count) count += 200;
         } while (page.More && page.Rows.Length > 0 && entries.Count < count);
         return (entries, page.More, page);
     }
@@ -787,7 +815,7 @@ internal sealed partial class Workspace
 
     // Changes only the rows that differ, so the selection, scroll position and focus stay put.
     private void Merge(IEnumerable<Entry> entries, ThreadKey[]? restore = null, bool keepFocus = true, bool tryRealized = false,
-        bool followRestore = true, bool checkPage = false)
+        bool followRestore = true, bool checkPage = false, bool refreshing = false)
     {
         bool unchanged = checkPage && entries is IReadOnlyList<Entry> page && SamePage(page);
         // A confirmed single-pane preview needs no changes to selection or focus.
@@ -814,9 +842,19 @@ internal sealed partial class Workspace
             }
             var all = Rows.ToArray();
             var wanted = all.Where(e => restore != null ? e.Thread is ThreadKey key && restore.Contains(key) : keep.Contains(e.Key)).ToArray();
+            // A selection made during fetch can also fall outside the returned
+            // page. Never turn the next bulk command into a different action.
+            if (refreshing && SelectionWindow.LostSelection(keep.Count, wanted.Length))
+            {
+                list.SelectedItems.Clear();
+                results.SelectionChanged(cleared: true);
+                if (!notice.IsOpen) Notify("Mail changed. Select the conversations again.");
+                return;
+            }
             // The next row takes the place of a selected one that left. A reading pane also starts with the first row. It opens what is
             // selected, so there a draft or queued message waits to be chosen.
-            if (wanted.Length == 0 && all.Length > 0 && (keep.Count > 0 || (panes && composer == null)) && (!panes || all[0].Thread != null))
+            if (wanted.Length == 0 && all.Length > 0 && (keep.Count > 0 || (panes && composer == null && !results.SelectionCleared)) &&
+                (!panes || all[0].Thread != null))
                 wanted = [all[Math.Clamp(position, 0, all.Length - 1)]];
             if (wanted.Length == 1)
             {

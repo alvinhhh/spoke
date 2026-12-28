@@ -81,21 +81,118 @@ class MailboxTest {
         }
     }
 
-    @Test fun selectionIsAppliedInBatchesTheEngineAccepts() = runTest {
+    private fun TestScope.openInbox(host: TestHost, count: Int): Mailbox {
+        host.fake.install()
+        host.fake.messages.clear()
+        host.fake.messages += (1..count).map { mail(it, NOW - it) }
+        return open(host)
+    }
+    private fun work(numbers: Iterable<Int>) = numbers.mapTo(mutableSetOf()) { ThreadKey("work", "t$it") }
+
+    @Test fun selectAllMarksOnlyLoadedMailAndSaysSo() = runTest {
+        val host = testHost()
+        val vm = openInbox(host, 120)
+        assertEquals("Select all loaded", vm.selectAllLabel)
+        vm.selectAll()
+        assertEquals(work(1..50), vm.selected)
+        assertNull(vm.selectAllLabel)
+        // Rows that load later stay unmarked until they are asked for.
+        vm.more(); runCurrent()
+        assertEquals(work(1..50), vm.selected)
+        assertEquals("Select all loaded", vm.selectAllLabel)
+        vm.more(); runCurrent()
+        assertEquals("Select all", vm.selectAllLabel)
+        vm.selectAll()
+        assertEquals(work(1..120), vm.selected)
+        vm.clearSelection()
+        assertEquals(emptySet<ThreadKey>(), vm.selected)
+        vm.act(Target.Selection, Mutation.archive); runCurrent()
+        assertTrue(host.fake.operations("mutate").isEmpty())
+        // Mail that has not been downloaded is not part of all.
+        host.fake.incomplete = true
+        vm.reload(); runCurrent()
+        assertEquals("Select all loaded", vm.selectAllLabel)
+    }
+
+    @Test fun aLongListOffersItsFirst500AsOneReversibleAction() = runTest {
+        val host = testHost()
+        val vm = openInbox(host, 620)
+        while (vm.page!!.more) { vm.more(); runCurrent() }
+        assertEquals("Select first 500", vm.selectAllLabel)
+        vm.selectAll()
+        assertEquals(work(1..500), vm.selected)
+        assertNull(vm.selectAllLabel)
+        // One more is refused, rather than marked and left out of the action.
+        vm.toggle(ThreadKey("work", "t501"))
+        assertEquals(work(1..500), vm.selected)
+        assertEquals("You can select up to 500 threads at a time.", vm.notice?.text)
+        vm.notice = null
+        vm.toggle(ThreadKey("work", "t500")); vm.toggle(ThreadKey("work", "t501"))
+        val chosen = work(1..499) + ThreadKey("work", "t501")
+        assertEquals(chosen, vm.selected)
+        vm.act(Target.Selection, Mutation.archive); runCurrent()
+        assertEquals(chosen, host.fake.operations("mutate").single().keys().toSet())
+        assertNull(vm.selected)
+        assertEquals("500 threads moved to Done", vm.notice?.text)
+        vm.notice!!.perform(); runCurrent()
+        assertEquals(1, host.fake.operations("undo").size)
+        assertTrue(host.fake.messages.all { it.folder == "inbox" })
+    }
+
+    @Test fun selectingTheFirst500NeverUnmarksMailFurtherDown() = runTest {
+        val vm = openInbox(testHost(), 620)
+        while (vm.page!!.more) { vm.more(); runCurrent() }
+        val far = ThreadKey("work", "t600")
+        vm.toggle(far)
+        assertNull(vm.selectAllLabel)
+        vm.selectAll()
+        assertEquals(setOf(far), vm.selected)
+    }
+
+    @Test fun newMailNeitherJoinsTheSelectionNorPushesRowsOutOfIt() = runTest {
+        val host = testHost()
+        val vm = openInbox(host, 130)
+        vm.selectAll()
+        // One marked thread moves up with a reply, while new mail takes the places of others.
+        host.fake.deliver(mail(50, NOW + 1).copy(id = "reply"))
+        (501..503).forEach { host.fake.deliver(mail(it, NOW)) }
+        vm.reload(); runCurrent()
+        assertEquals(work(1..50), vm.selected)
+        assertTrue(vm.keys().containsAll(work(1..50) + work(501..503)))
+        vm.act(Target.Selection, Mutation.archive); runCurrent()
+        assertEquals(work(1..50), host.fake.operations("mutate").single().keys().toSet())
+        assertTrue(host.fake.thread(ThreadKey("work", "t501")).all { it.folder == "inbox" })
+    }
+
+    @Test fun lookingForMarkedMailThatLeftDoesNotLoadTheWholeList() = runTest {
+        val host = testHost()
+        val vm = openInbox(host, 620)
+        vm.toggle(ThreadKey("work", "t1")); vm.toggle(ThreadKey("work", "t50"))
+        host.fake.deliver(host.fake.thread(ThreadKey("work", "t50")).single().copy(folder = "archive"))
+        vm.reload(); runCurrent()
+        assertEquals(work(1..1), vm.selected)
+        assertEquals(50, vm.page?.rows?.size)
+    }
+
+    @Test fun selectAllStaysInsideTheAccountAndUnreadFilter() = runTest {
         val host = testHost()
         host.fake.install()
         host.fake.messages.clear()
-        host.fake.messages += (1..620).map { mail(it, NOW - it) }
+        host.fake.messages += (1..8).map { mail(it, NOW - it).copy(accountId = if (it % 2 == 0) "personal" else "work", unread = it <= 4) }
         val vm = open(host)
-        while (vm.page!!.more) { vm.more(); runCurrent() }
         vm.selectAll()
-        assertEquals(620, vm.selected?.size)
+        assertEquals(8, vm.selected?.size)
+        vm.narrow("personal"); runCurrent()
+        assertNull(vm.selected)
+        vm.selectAll()
+        assertEquals(4, vm.selected?.size)
+        vm.toggleUnread(); runCurrent()
+        assertNull(vm.selected)
+        vm.selectAll()
+        val shown = setOf(ThreadKey("personal", "t2"), ThreadKey("personal", "t4"))
+        assertEquals(shown, vm.selected)
         vm.act(Target.Selection, Mutation.archive); runCurrent()
-        assertEquals(listOf(500, 120), host.fake.operations("mutate").map { it.keys().size })
-        assertEquals("620 threads moved to Done", vm.notice?.text)
-        vm.notice!!.perform(); runCurrent()
-        assertEquals(2, host.fake.operations("undo").size)
-        assertTrue(host.fake.messages.all { it.folder == "inbox" })
+        assertEquals(shown, host.fake.operations("mutate").single().keys().toSet())
     }
 
     // List

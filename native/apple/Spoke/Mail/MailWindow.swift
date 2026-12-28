@@ -31,10 +31,12 @@ struct MailWindow: Sendable {
     let offset: Int
     let count: Int
     private let retaining: MailRow?
+    private let marked: [MailRow]
     private let dueOnly: Bool
 
     init(accountId: String?, view: MailView, query: String, visible: Int, adding: Int?, retaining: MailRow? = nil,
-         dueOnly: Bool = false) {
+         marked: [MailRow] = [], dueOnly: Bool = false) {
+        self.marked = adding == nil ? marked : []
         self.dueOnly = dueOnly && view == .reminders && query.isEmpty
         self.accountId = accountId
         self.retaining = adding == nil && (accountId == nil || accountId == retaining?.accountId) ? retaining : nil
@@ -67,7 +69,7 @@ struct MailWindow: Sendable {
         var offline = first.offline
         var consumed = first.rows.count
         guard consumed > 0 else { throw MailFailure(code: "invalid") }
-        while more && (consumed < count || needsOlderRows(rows)) {
+        while more && (consumed < count || needsOlderRows(rows, seen: seen)) {
             try Task.checkCancellation()
             request.offset = offset + consumed
             request.limit = consumed < count ? min(200, count - consumed) : 60
@@ -87,12 +89,23 @@ struct MailWindow: Sendable {
         return MailPage(rows: rows, more: more, incomplete: incomplete, offline: offline, version: first.version)
     }
 
-    // New arrivals can push an open conversation off the loaded page.
-    // Stop when a page has passed its timestamp or the thread is found.
-    private func needsOlderRows(_ rows: [MailRow]) -> Bool {
-        guard let retaining, let last = rows.last else { return false }
-        // Follow-ups are in order of due time, and a new time can move the open one either way.
-        guard last.at >= retaining.at || (view == .reminders && query.isEmpty) else { return false }
-        return !rows.contains { $0.id == retaining.id }
+    // A reply can move the oldest selected thread to the top while new
+    // arrivals push its neighbors off the page. Check each missing key.
+    private func needsOlderRows(_ rows: [MailRow], seen: Set<MailKey>? = nil) -> Bool {
+        guard let last = rows.last else { return false }
+        let reminders = view == .reminders && query.isEmpty
+        if let retaining, reminders || last.at >= retaining.at,
+           !(seen?.contains(retaining.id) ?? rows.contains { $0.id == retaining.id }) {
+            return true
+        }
+        guard !marked.isEmpty else { return false }
+        let found = seen ?? Set(rows.lazy.map(\.id))
+        return marked.contains { row in
+            guard !found.contains(row.id) else { return false }
+            if reminders, let due = row.followUp?.due, let boundary = last.followUp?.due {
+                return boundary <= due
+            }
+            return last.at >= row.at
+        }
     }
 }

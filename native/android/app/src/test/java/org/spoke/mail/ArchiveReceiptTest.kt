@@ -7,6 +7,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.*
 import org.junit.Test
@@ -109,25 +110,24 @@ class ArchiveReceiptTest {
         } finally { fixture.main.resume() }
     }
 
-    @Test fun partialBatchResultsOfferOnlyChangedReceiptsAndUndoThemInReverseOrder() = runTest {
+    @Test fun aPartlyChangedSelectionCountsAndUndoesOnlyWhatMoved() = runTest {
         val fixture = open {
             val basis = fake.thread(quote).last()
             fake.messages.clear()
             fake.messages += (0..1000).map { basis.copy(id = "mail-$it", threadId = "thread-$it", at = NOW - it, folder = "inbox") }
-            fake.mutationCounts.addAll(listOf(1, 0, 1))
+            fake.mutationCounts.addLast(2)
         }
         val vm = fixture.vm
         while (vm.page!!.more) { vm.more(); runCurrent() }
         vm.selectAll()
         vm.act(Target.Selection, Mutation.archive)
         runCurrent()
-        assertTrue(fixture.fake.mutationCounts.isEmpty())
-        assertEquals(3, fixture.fake.operations("mutate").size)
+        assertEquals(500, fixture.fake.operations("mutate").single().getValue("keys").jsonArray.size)
         assertEquals(2, fixture.fake.messages.count { it.folder == "archive" })
         assertEquals("2 threads moved to Done", vm.notice!!.text)
         vm.notice!!.perform()
         runCurrent()
-        assertEquals(listOf("receipt-3", "receipt-1"), fixture.fake.operations("undo").map { it.getValue("receipt").jsonPrimitive.content })
+        assertEquals(listOf("receipt-1"), fixture.fake.operations("undo").map { it.getValue("receipt").jsonPrimitive.content })
         assertTrue(fixture.fake.messages.all { it.folder == "inbox" })
         assertNull(vm.notice)
     }

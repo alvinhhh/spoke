@@ -184,18 +184,16 @@ class OrganizationScreenTest {
 
     // Inbox history
 
-    private fun clearInbox() {
-        rule.onNode(hasText("Tide tables", substring = true) and hasClickAction()).performTouchInput { longClick() }
-        tap("Select all"); touch("Done")
-    }
-
     @Test fun emptyInboxSaysWhatWasClearedUntilItIsUndone() {
         start {
             fake.messages.removeAll { it.accountId == "personal" && it.folder == "inbox" && it.id != "p5" }
             fake.organization.remember("personal", streak = 2)
         }
         tap("Inbox"); tap("alex@harbor.example")
-        clearInbox()
+        rule.onNode(hasText("Tide tables", substring = true) and hasClickAction()).performTouchInput { longClick() }
+        shown("1 selected")
+        button("Clear selection").assertIsDisplayed()
+        touch("Done")
         shown("Inbox clear"); shown("Cleared 3 days in a row")
         tap("Undo")
         gone("Cleared")

@@ -69,7 +69,7 @@ struct ShortcutGuide {
     }
 
     static let sections: [Section] = [
-        Section(title: "Inbox", rows: [MailCommand.open, .next, .previous, .search, .mark, .archive, .undo, .star, .read, .snooze,
+        Section(title: "Inbox", rows: [MailCommand.open, .next, .previous, .search, .mark, .selectLoaded, .clearSelection, .archive, .undo, .star, .read, .snooze,
                                           .move, .trash, .followUpDone, .followUpLater].map { Row($0) }),
         Section(title: "In a conversation", rows: [Row(.reply), Row(.replyAll), Row(.forward),
                                                    Row("Back to list", ["esc"], aliases: "escape")]),

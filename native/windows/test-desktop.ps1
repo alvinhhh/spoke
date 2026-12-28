@@ -369,6 +369,27 @@ function Test-InboxSidebars {
     if (-not $folded) { Assert-ContactHistory }
 }
 
+function Test-LoadedSelection {
+    Send-SpokeKeys '^k' -OnRow $quote
+    Send-SpokeKeys 'select all' -InPalette
+    Wait-Until 'the command for loaded conversations' $StepSeconds {
+        $script:ui.RowSelected([string[]] @('Select all loaded conversations', 'Ctrl+A'))
+    }
+    Send-SpokeKeys '{ENTER}' -InPalette
+    Wait-Until 'both sample mailboxes selected' $StepSeconds {
+        $script:ui.RowSelected($quote) -and $script:ui.RowSelected($weekend)
+    }
+    Send-SpokeKeys '^+a' -OnRow $quote
+    Wait-Until 'Ctrl+Shift+A to leave focus without an actionable selection' $StepSeconds {
+        $script:ui.FocusedQuote($false, $quote) -and $script:ui.ShowsParts($row, $weekend) -and
+            -not $script:ui.RowSelected($quote) -and -not $script:ui.RowSelected($weekend)
+    }
+    Send-SpokeKeys 'x'
+    Wait-Until 'X to select only the focused conversation' $StepSeconds {
+        $script:ui.RowSelected($quote) -and -not $script:ui.RowSelected($weekend)
+    }
+}
+
 function Test-DoneShortcut([bool] $Visible) {
     try {
         $window = [System.Windows.Automation.AutomationElement]::FromHandle($script:app.MainWindowHandle)
@@ -1171,6 +1192,7 @@ try {
     }
     Test-InboxSidebars
     Write-Output 'Passed: Ctrl+B and Ctrl+period toggle the sidebars, J and K show mailbox-specific history and All accounts restores the work quote.'
+    Test-LoadedSelection
     Send-SpokeKeys '^k' -OnRow $quote
     Send-SpokeKeys 'show shortcut bar' -InPalette
     Wait-Until 'Show shortcut bar in the palette' $StepSeconds {

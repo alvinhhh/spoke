@@ -127,27 +127,67 @@ struct CoverageNotice: View {
 
 struct SelectionTools: View {
     @Environment(Workspace.self) private var model
+
     var body: some View {
-        HStack(spacing: 17) {
-            Button("Done") { model.marked.removeAll(); model.selecting = false }
-            Text("\(model.marked.count) selected").monospacedDigit().lineLimit(1)
-            Spacer()
-            Group {
-                if model.folder == .archive {
-                    Button { MailCommand.moveToInbox.run(in: model) } label: {
-                        Image(systemName: MailView.inbox.icon).touchTarget()
-                    }.accessibilityLabel("Move to Inbox")
-                        .disabled(!MailCommand.moveToInbox.available(in: model))
-                } else if model.rows.contains(where: { model.marked.contains($0.id) && $0.isInInbox }) {
-                    Button { MailCommand.archive.run(in: model) } label: {
-                        Image(systemName: "checkmark").touchTarget()
-                    }.accessibilityLabel("Done")
-                        .disabled(!MailCommand.archive.available(in: model))
+        HStack(spacing: 4) {
+            Button { model.clearMarks() } label: {
+                Image(systemName: "xmark").frame(width: 28, height: 28).touchTarget()
+            }
+            .help("Clear selection").accessibilityLabel("Clear selection")
+            .accessibilityIdentifier("selection.clear")
+            let count = model.marked.count
+            if count == 0 {
+                Button(model.selectLoadedTitle) { model.selectLoaded() }
+                    .disabled(!model.canSelectLoaded).touchTarget()
+                    .accessibilityIdentifier("selection.all")
+                Spacer(minLength: 0)
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    Text("\(count) selected").fixedSize()
+                    Text("\(count)").fixedSize()
                 }
-                Button { model.perform(.read(true), label: "Marked read") } label: { Image(systemName: "envelope.open").touchTarget() }.accessibilityLabel("Mark read")
-                Button { model.perform(.trash, label: "Moved to Trash") } label: { Image(systemName: "trash").touchTarget() }.accessibilityLabel("Move to Trash")
-            }.disabled(model.marked.isEmpty)
-        }.buttonStyle(.borderless).padding(.horizontal, 20).frame(minHeight: 48).background(.bar)
+                .monospacedDigit()
+                .accessibilityLabel("\(count) selected")
+                Spacer(minLength: 0)
+                if model.canMarkDone(model.activeKeys) {
+                    action(.archive, "Done", "checkmark", title: true)
+                } else if MailCommand.moveToInbox.available(in: model) {
+                    action(.moveToInbox, "Move to Inbox", MailView.inbox.icon)
+                }
+                let read = MailCommand.marksRead(in: model)
+                action(.read, read ? "Mark as read" : "Mark as unread", read ? "envelope.open" : "envelope")
+                action(.trash, "Move to Trash", "trash")
+            }
+        }
+        #if os(macOS)
+        .buttonStyle(QuietButton()).font(.system(size: 13, weight: .medium))
+        #else
+        .buttonStyle(.plain).font(.subheadline.weight(.medium))
+        #endif
+        .foregroundStyle(MailColor.ink)
+        .padding(.horizontal, 10).frame(minHeight: 48)
+        .background(MailColor.paper)
+        .overlay(alignment: .top) { Rectangle().fill(MailColor.line).frame(height: 0.5) }
+    }
+
+    private func action(_ command: MailCommand, _ label: String, _ icon: String, title: Bool = false) -> some View {
+        Button {
+            guard !model.marked.isEmpty else { return }
+            command.run(in: model)
+        } label: {
+            ViewThatFits(in: .horizontal) {
+                if title {
+                    Label(label, systemImage: icon).labelStyle(.titleAndIcon)
+                        .padding(.horizontal, 8).fixedSize()
+                }
+                Image(systemName: icon).frame(width: 30, height: 28)
+            }
+            .frame(minHeight: 28).touchTarget()
+        }
+        .disabled(!command.available(in: model))
+        .accessibilityIdentifier("selection." + command.id)
+        .accessibilityLabel(Text(verbatim: label))
+        .help(command == .archive ? "Move to Done  E" : label)
     }
 }
 
@@ -790,14 +830,13 @@ private struct TableEntry {
     }
 
     func mark() {
-        if !model.marked.insert(row.id).inserted { model.marked.remove(row.id) }
+        model.toggleMark(row.id)
     }
 
     private func open() {
         if model.selecting || NSEvent.modifierFlags.contains(.command) { mark(); return }
-        if NSEvent.modifierFlags.contains(.shift), let a = model.rows.firstIndex(where: { $0.id == model.selection }),
-           let b = model.rows.firstIndex(where: { $0.id == row.id }) {
-            model.marked.formUnion(model.rows[min(a,b)...max(a,b)].map(\.id))
+        if NSEvent.modifierFlags.contains(.shift), model.selection != nil {
+            model.markRange(through: row.id)
             return
         }
         model.open(row.id)
@@ -1004,7 +1043,7 @@ private final class InboxRow: NSView {
             let check = control(count, frame: NSRect(x: button.frame.minX, y: extra,
                                                      width: InboxListColumns.checkboxWidth, height: height))
             count += 1
-            check.toolTip = nil
+            check.toolTip = entry.marked ? "Deselect conversation" : "Select conversation  X"
             check.configure(symbol: entry.marked ? "checkmark.square.fill" : "square",
                             label: (entry.marked ? "Deselect " : "Select ") + row.listName,
                             tint: NSColor(entry.marked ? MailColor.focus : MailColor.secondary), run: entry.mark)

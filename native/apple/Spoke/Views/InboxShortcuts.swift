@@ -74,6 +74,7 @@ struct InboxShortcuts {
         if modifiers == .command {
             switch key {
             case "Z" where model.canUndo: command = .undo
+            case "A" where model.canSelectLoaded: command = .selectLoaded
             case "K": command = .help
             case ",": command = .settings
             default:

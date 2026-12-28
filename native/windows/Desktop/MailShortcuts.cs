@@ -94,3 +94,59 @@ internal sealed class MailShortcuts
     internal static bool CanReplyAll(Message message) => message.Folder != "drafts" &&
         (message.CanReplyAll ?? message.To.Length + message.Cc.Length > 1);
 }
+
+// The palette can stay open across a sync. Bind the range to the conversations
+// it described, including their accounts, without retaining the list's mail.
+internal sealed record LoadedSelection(int Loaded, ThreadKey[] Keys)
+{
+    private const int Limit = 500; // Maximum conversations in one mutation.
+    internal string Label => Loaded > Limit ? $"Select first {Limit} of {Loaded} loaded conversations" :
+        $"Select all loaded conversations ({Loaded})";
+
+    internal static LoadedSelection? Capture(int loaded, IEnumerable<ThreadKey?> rows, IEnumerable<string> scope)
+    {
+        if (loaded <= 0) return null;
+        var accounts = scope.ToHashSet();
+        var keys = rows.Take(Math.Min(loaded, Limit)).OfType<ThreadKey>().ToArray();
+        return keys.Length == Math.Min(loaded, Limit) && keys.All(key => accounts.Contains(key.AccountId))
+            ? new(loaded, keys) : null;
+    }
+
+    internal bool Includes(IEnumerable<ThreadKey?> selected)
+    {
+        var included = Keys.ToHashSet();
+        return selected.All(key => key != null && included.Contains(key));
+    }
+
+    internal bool Matches(int loaded, IEnumerable<ThreadKey?> rows) =>
+        loaded == Loaded && rows.Take(Keys.Length).SequenceEqual(Keys);
+}
+
+// New messages can move selected threads off the loaded page. Retain only
+// their keys and ordering values while the replacement list is fetched.
+internal sealed class SelectionWindow
+{
+    private readonly bool followUps;
+    private readonly Dictionary<ThreadKey, long> pending = [];
+    private readonly HashSet<ThreadKey> boundaries = [];
+
+    public SelectionWindow(IEnumerable<Row> selected, bool followUps)
+    {
+        this.followUps = followUps;
+        foreach (var row in selected)
+            pending[row.Key] = followUps ? row.FollowUp?.Due ?? 0 : row.At;
+    }
+
+    public bool NeedsMore(Row[] rows)
+    {
+        if (pending.Count == 0 || rows.Length == 0) return false;
+        foreach (var row in rows) pending.Remove(row.Key);
+        var last = rows[^1];
+        if (pending.Count == 0 || !boundaries.Add(last.Key)) return false;
+        return followUps
+            ? last.FollowUp is { } next && pending.Values.Any(due => due >= next.Due)
+            : pending.Values.Any(at => at <= last.At);
+    }
+
+    public static bool LostSelection(int selected, int retained) => selected > 1 && retained != selected;
+}

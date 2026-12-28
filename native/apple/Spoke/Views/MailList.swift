@@ -471,12 +471,13 @@ struct MailList: View {
         endSearchEditing()
         if marking { mark(row) }
         else if let command { command.run(row, in: model) }
+        else if NSEvent.modifierFlags.contains(.shift), model.selection != nil { model.markRange(through: row.id) }
         else { model.open(row.id) }
     }
     #endif
 
     private func mark(_ row: MailRow) {
-        if !model.marked.insert(row.id).inserted { model.marked.remove(row.id) }
+        model.toggleMark(row.id)
     }
 
     @ViewBuilder private func swipe(_ item: SwipeCommand, _ row: MailRow) -> some View {

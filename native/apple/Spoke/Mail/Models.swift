@@ -285,7 +285,7 @@ struct MailQueue: Decodable, Equatable, Identifiable, Sendable {
         if Calendar.current.isDate(date, equalTo: .now, toGranularity: .year) {
             return date.formatted(.dateTime.month(.abbreviated).day().hour().minute())
         }
-        return date.composerText
+        return date.formatted(date: .abbreviated, time: .shortened)
     }
 }
 struct MailDraftRow: Decodable, Equatable, Identifiable, Sendable {

@@ -116,8 +116,12 @@ internal static class ContractTests
             "First sync gives the inbox an actionable row exactly once");
         That(!session.ShouldSelectFirst(false, false, false, 0) && !session.ShouldSelectFirst(true, true, false, 0),
             "Other folders and an empty search field do not select a conversation");
+        session.SelectionChanged(cleared: true);
+        That(!session.Select(store, accounts, Work.Id, "") && session.SelectionCleared &&
+            !session.ShouldSelectFirst(false, true, false, 0), "Refresh and refocus cannot undo an explicit clear");
 
         session.Select(store, accounts, Work.Id, "quote");
+        That(!session.SelectionCleared, "A new result set starts with normal selection behavior");
         That(!session.TakeFocus(true), "Typing alone does not move focus to results");
         session.RequestFocus(true, 11);
         var provider = session.Provider.Start();

@@ -79,7 +79,7 @@ final class InboxShortcutTests: XCTestCase {
         XCTAssertNil(mail.editor)
         XCTAssertNil(monitor.handle(try key("k", flags: .command), firstResponder: nil))
         XCTAssertTrue(mail.showingCommands)
-        XCTAssertNil(InboxShortcuts.Context(mail))
+        XCTAssertNil(InboxShortcuts.context(mail))
         let choices = MailCommand.palette(in: mail)
         XCTAssertTrue(choices.contains(.compose))
         XCTAssertTrue(choices.contains(.sent))
@@ -217,6 +217,30 @@ final class InboxShortcutTests: XCTestCase {
         XCTAssertFalse(mail.readerPresented)
         XCTAssertTrue(mail.marked.isEmpty)
         XCTAssertNil(mail.sheet)
+    }
+
+    func testChangingConversationOrFocusDuringGoToNeverFilesTheNextMessage() throws {
+        let mail = inbox()
+        var keys = InboxShortcuts()
+        let responder = NSView()
+        for letter in ["e", "a", "l", "s", "d", "h", "t"] {
+            XCTAssertEqual(keys.resolve(try key("g"), in: mail, firstResponder: nil), .consume)
+            mail.selection = nil
+            mail.selection = mail.rows[0].id
+            XCTAssertEqual(keys.resolve(try key(letter), in: mail, firstResponder: nil), .consume, letter)
+        }
+        XCTAssertEqual(keys.resolve(try key("g"), in: mail, firstResponder: nil), .consume)
+        XCTAssertEqual(keys.resolve(try key("e"), in: mail, firstResponder: responder), .consume)
+        XCTAssertEqual(keys.resolve(try key("e"), in: mail, firstResponder: responder), .command(.archive))
+        XCTAssertEqual(keys.resolve(try key("g"), in: mail, firstResponder: nil), .consume)
+        keys.reset()
+        XCTAssertEqual(keys.resolve(try key("e"), in: mail, firstResponder: nil), .consume)
+        XCTAssertEqual(keys.resolve(try key("g"), in: mail, firstResponder: nil), .consume)
+        XCTAssertEqual(keys.resolve(try key("g", at: 1.4, repeating: true), in: mail, firstResponder: nil), .consume)
+        XCTAssertEqual(keys.resolve(try key("e", at: 1.6), in: mail, firstResponder: nil), .consume)
+        XCTAssertEqual(keys.resolve(try key("g", at: 2), in: mail, firstResponder: nil), .consume)
+        keys.reset()
+        XCTAssertEqual(keys.resolve(try key("e", at: 3.25), in: mail, firstResponder: nil), .command(.archive))
     }
 
     func testSelectAllKeepsTextControlsAndTheReaderOutOfBulkActions() throws {

@@ -1,14 +1,7 @@
-#if os(macOS)
-import AppKit
-
+/// A folder shortcut belongs to the conversation and control where G was pressed.
 @MainActor
-struct InboxShortcuts {
-    enum Action: Equatable {
-        case command(MailCommand), escape, consume, pass
-    }
-
-    // A Go To sequence belongs to the same inbox, selection and first responder.
-    struct Context: Equatable {
+struct FolderShortcut {
+    struct Visit: Equatable {
         let workspace: ObjectIdentifier
         let account: String?
         let folder: MailView
@@ -18,10 +11,7 @@ struct InboxShortcuts {
         let marked: Set<MailKey>
         let selecting, split, reading, drafts: Bool
 
-        @MainActor init?(_ model: Workspace) {
-            guard model.connected, model.failure == nil, model.editor == nil, model.pendingEditor == nil,
-                  model.browsingMailboxes, model.afterSheet == nil, model.replyReview == nil, model.threadDraftIssue == nil,
-                  !model.searchFocus, !model.editingSearch else { return nil }
+        @MainActor init(_ model: Workspace, reading: Bool, drafts: Bool = false) {
             workspace = ObjectIdentifier(model)
             account = model.accountId
             folder = model.folder
@@ -31,31 +21,75 @@ struct InboxShortcuts {
             marked = model.marked
             selecting = model.selecting
             split = model.showsSplitReader
-            reading = model.readerPresented
-            drafts = model.sheet == .drafts
+            self.reading = reading
+            self.drafts = drafts
         }
     }
 
-    private var prefix: (context: Context, focus: ObjectIdentifier?, start: TimeInterval)?
-    private static let bindings: [String: MailCommand] = Dictionary(uniqueKeysWithValues: MailCommand.allCases.compactMap { command in
+    enum Result { case destination(MailCommand), consume, cancelled, other }
+    private var prefix: (visit: Visit?, focus: ObjectIdentifier?, start: TimeInterval)?
+    private static let destinations: [String: MailCommand] = Dictionary(uniqueKeysWithValues: MailCommand.allCases.compactMap { command in
         let key = command.spec.2
-        return key.count == 1 || key.hasPrefix("G ") ? (key, command) : nil
+        return key.hasPrefix("G ") ? (String(key.dropFirst(2)), command) : nil
     })
 
-    mutating func reset() { prefix = nil }
-
-    mutating func invalidate(unless context: Context?) {
-        if prefix?.context != context { reset() }
+    // Retain the deadline. Otherwise a late E can file a different conversation.
+    mutating func cancel() { prefix?.visit = nil }
+    mutating func clear() { prefix = nil }
+    mutating func invalidate(unless visit: Visit?) {
+        if prefix?.visit != visit { cancel() }
     }
+
+    mutating func resolve(_ key: String, at time: TimeInterval, visit: Visit,
+                          focus: ObjectIdentifier?, repeating: Bool = false) -> Result {
+        if key == "G" {
+            if repeating { cancel() }
+            else { prefix = (visit, focus, time) }
+            return .consume
+        }
+        defer { clear() }
+        guard let prefix, (0..<1.25).contains(time - prefix.start) else { return .other }
+        guard prefix.visit == visit, prefix.focus == focus else {
+            return Self.destinations[key] == nil ? .other : .cancelled
+        }
+        guard !repeating, let destination = Self.destinations[key] else { return .consume }
+        return .destination(destination)
+    }
+}
+
+#if os(macOS)
+import AppKit
+
+@MainActor
+struct InboxShortcuts {
+    enum Action: Equatable {
+        case command(MailCommand), escape, consume, pass
+    }
+
+    static func context(_ model: Workspace) -> FolderShortcut.Visit? {
+        guard model.connected, model.failure == nil, model.editor == nil, model.pendingEditor == nil,
+              model.browsingMailboxes, model.afterSheet == nil, model.replyReview == nil, model.threadDraftIssue == nil,
+              !model.searchFocus, !model.editingSearch else { return nil }
+        return FolderShortcut.Visit(model, reading: model.readerPresented, drafts: model.sheet == .drafts)
+    }
+
+    private var navigation = FolderShortcut()
+    private static let bindings: [String: MailCommand] = Dictionary(uniqueKeysWithValues: MailCommand.allCases.compactMap { command in
+        let key = command.spec.2
+        return key.count == 1 ? (key, command) : nil
+    })
+
+    mutating func reset() { navigation.cancel() }
+    mutating func invalidate(unless context: FolderShortcut.Visit?) { navigation.invalidate(unless: context) }
 
     mutating func resolve(_ event: NSEvent, in model: Workspace, firstResponder: NSResponder?,
                           suspended: Bool = false) -> Action {
         let modifiers = event.modifierFlags.intersection([.command, .control, .option, .shift])
         let key = event.characters?.uppercased() ?? ""
         let menuKey = modifiers == .command && (key == "K" || key == ",")
-        guard !suspended, let context = Context(model), !(firstResponder is NSText), !(firstResponder is NSControl),
+        guard !suspended, let context = Self.context(model), !(firstResponder is NSText), !(firstResponder is NSControl),
               !(firstResponder is NSTextInputClient) else {
-            reset()
+            navigation.clear()
             // The menu also registers these equivalents. A held ⌘K must not
             // close the palette it just opened, or open it over a search.
             if menuKey && model.editor == nil && (model.sheet == nil || (model.showingCommands && event.isARepeat)) {
@@ -65,12 +99,19 @@ struct InboxShortcuts {
         }
 
         let focus = firstResponder.map(ObjectIdentifier.init)
-        let pending = prefix.map {
-            $0.context == context && $0.focus == focus && (0..<1.25).contains(event.timestamp - $0.start)
-        } ?? false
-        reset()
+        guard !event.modifierFlags.contains(.function) || [125, 126, 76].contains(event.keyCode) else {
+            navigation.clear()
+            return .pass
+        }
+        if modifiers.isEmpty && !key.isEmpty {
+            switch navigation.resolve(key, at: event.timestamp, visit: context, focus: focus, repeating: event.isARepeat) {
+            case .destination(let destination): return .command(destination)
+            case .consume: return .consume
+            case .cancelled: return Self.bindings[key] != nil || key == "L" ? .consume : .pass
+            case .other: break
+            }
+        } else { navigation.clear() }
 
-        guard !event.modifierFlags.contains(.function) || [125, 126, 76].contains(event.keyCode) else { return .pass }
         let command: MailCommand
         if modifiers == .command {
             switch key {
@@ -84,12 +125,6 @@ struct InboxShortcuts {
             }
         } else {
             guard !key.isEmpty else { return .pass }
-            if pending {
-                // An unknown destination must not run the second key as a mail action.
-                guard modifiers.isEmpty else { return .pass }
-                guard !event.isARepeat, let destination = Self.bindings["G " + key] else { return .consume }
-                return .command(destination)
-            }
             if modifiers == .shift && (key == "R" || key == "?") {
                 guard !event.isARepeat else { return .consume }
                 return .command(key == "R" ? .replyAll : .help)
@@ -103,10 +138,6 @@ struct InboxShortcuts {
                 guard MailCommand.mark.available(in: model) else { return .pass }
                 command = .mark
             default:
-                if key == "G" {
-                    if !event.isARepeat { prefix = (context, focus, event.timestamp) }
-                    return .consume
-                }
                 guard key.count == 1, let match = key == "L" ? MailCommand.move : Self.bindings[key] else { return .pass }
                 command = match
             }

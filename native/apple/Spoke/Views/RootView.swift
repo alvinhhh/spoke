@@ -127,7 +127,7 @@ struct MailNotice: View {
                 HStack(spacing: 6) {
                     Text(action).fontWeight(.semibold)
                     #if os(macOS)
-                    if model.undoShortcutTargets(receipt) && InboxShortcuts.Context(model) != nil && MailCommand.undo.available(in: model) {
+                    if model.undoShortcutTargets(receipt) && InboxShortcuts.context(model) != nil && MailCommand.undo.available(in: model) {
                         Text("Z").font(.system(size: 10, weight: .medium))
                             .frame(width: 17, height: 17)
                             .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(MailColor.paper.opacity(0.35)))

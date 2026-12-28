@@ -289,13 +289,13 @@ struct CommandKey: View {
 struct KeyMonitor: NSViewRepresentable {
     let model: Workspace
     let suspended: Bool
-    private let inbox: InboxShortcuts.Context?
+    private let inbox: FolderShortcut.Visit?
 
     init(model: Workspace, suspended: Bool = false) {
         self.model = model
         self.suspended = suspended
         // Observe transitions even when no keystroke occurs while a sheet or field is active.
-        inbox = suspended ? nil : InboxShortcuts.Context(model)
+        inbox = suspended ? nil : InboxShortcuts.context(model)
     }
 
     final class Events: NSView {

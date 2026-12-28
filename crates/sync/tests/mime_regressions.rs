@@ -241,6 +241,34 @@ fn files_keep_their_exact_bytes_in_every_transfer_encoding() {
 }
 
 #[test]
+fn attached_multipart_keeps_its_payload_as_one_file() {
+    let page = html("<p>inner</p><img src=https://example.invalid/pixel>");
+    let image = concat!(
+        "Content-Type: image/png\r\nContent-ID: <logo>\r\n",
+        "Content-Disposition: inline; filename=logo.png\r\n",
+        "Content-Transfer-Encoding: base64\r\n\r\nAP8B"
+    );
+    let group = multipart("related", "r", &[&page, image]);
+    let (_, payload) = group.split_once("\r\n\r\n").unwrap();
+    for (name, expected) in [("bundle.bin", "bundle.bin"), ("../..", "attachment")] {
+        let part = format!("Content-Disposition: attachment; filename=\"{name}\"\r\n{group}");
+        let message = parse(multipart("mixed", "m", &[&text("body"), &part]));
+        assert_eq!(message.body, "body");
+        assert_eq!(message.remote_images, 0);
+        assert_eq!(names(&message), [expected]);
+        assert_eq!(message.attachments[0].mime, "application/octet-stream");
+        assert_eq!(bytes(&message.attachments[0]), payload.as_bytes());
+    }
+
+    let inline = format!("Content-Disposition: inline\r\n{group}");
+    let message = parse(multipart("mixed", "m", &[&text("body"), &inline]));
+    assert_eq!(message.body, "body\ninner");
+    assert_eq!(message.remote_images, 1);
+    assert_eq!(names(&message), ["logo.png"]);
+    assert_eq!(message.attachments[0].data, "AP8B");
+}
+
+#[test]
 fn nested_messages_keep_their_source() {
     let inner = multipart(
         "mixed",

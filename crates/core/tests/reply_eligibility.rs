@@ -307,3 +307,96 @@ fn gmail_uses_selected_send_as_and_sent_labels_without_copying_hidden_recipients
         assert!(!all["cc"].as_str().unwrap().contains("hidden@"));
     }
 }
+
+#[test]
+fn reply_to_excludes_older_identities_without_redirecting_to_from() {
+    let new = "alex@studio.example";
+    let from = "maya@paper.example";
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path(), &KEY).unwrap();
+    store.register(account(Provider::Graph, false)).unwrap();
+    let old = message("old", from, &[ME], &[], ME);
+    let mut mixed = message(
+        "mixed",
+        from,
+        &[ME, PEER],
+        &["LEE@PAPER.EXAMPLE", from, "MAYA@PAPER.EXAMPLE"],
+        r#""Alex, Work" <ALEX@NORTHWIND.EXAMPLE>; lee@paper.example"#,
+    );
+    mixed.bcc = vec!["hidden@paper.example".into()];
+    let mut recent = message("recent", from, &[new], &[], ME);
+    recent.at = i64::MAX / 2;
+    apply(&mut store, vec![old, mixed, recent]);
+    store.change_primary("work", ME, new).unwrap();
+    drop(store);
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+
+    for (id, to, cc) in [("old", "", ""), ("mixed", PEER, from), ("recent", ME, "")] {
+        assert_eq!(thread(&app, id)[0]["canReplyAll"], !cc.is_empty());
+        for mode in ["reply", "replyAll"] {
+            let reply = run(
+                &app,
+                json!({"op":"compose", "accountId":"work", "threadId":id,
+                    "mode":mode, "sender":new}),
+            );
+            assert_eq!(reply["to"], to, "{id} {mode}");
+            assert_eq!(reply["cc"], if mode == "replyAll" { cc } else { "" });
+            assert_eq!(reply["bcc"], "");
+        }
+    }
+}
+
+#[test]
+fn sent_reply_excludes_the_selected_gmail_sender_but_keeps_another_accounts_alias() {
+    let shared = "support@northwind.example";
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path(), &KEY).unwrap();
+    store.register(account(Provider::Gmail, false)).unwrap();
+    store
+        .register(Account {
+            id: "other".into(),
+            email: "other@paper.example".into(),
+            aliases: vec![PEER.into()],
+            ..account(Provider::Imap, true)
+        })
+        .unwrap();
+    store
+        .mailbox("work")
+        .unwrap()
+        .set_gmail_senders(ME, vec![shared.into()], 100)
+        .unwrap();
+    let mut sent = message(
+        "sent",
+        ME,
+        &["SUPPORT@northwind.example", PEER, "LEE@PAPER.EXAMPLE"],
+        &[
+            shared,
+            ME,
+            ALIAS,
+            PEER,
+            "maya@paper.example",
+            "MAYA@paper.example",
+        ],
+        "",
+    );
+    sent.labels = vec!["SENT".into()];
+    sent.bcc = vec!["hidden@paper.example".into()];
+    apply(&mut store, vec![sent]);
+    drop(store);
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    for mode in ["reply", "replyAll"] {
+        let reply = run(
+            &app,
+            json!({"op":"compose", "accountId":"work", "threadId":"sent",
+                "mode":mode, "sender":shared}),
+        );
+        assert_eq!(reply["to"], PEER);
+        let cc = if mode == "replyAll" {
+            "maya@paper.example"
+        } else {
+            ""
+        };
+        assert_eq!(reply["cc"], cc);
+        assert_eq!(reply["bcc"], "");
+    }
+}

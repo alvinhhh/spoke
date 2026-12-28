@@ -131,8 +131,8 @@ pub(crate) fn check_source(raw: &[u8], expected_from: &str, expected: [u8; 32]) 
     }
     for part in rest {
         let head = headers(split(part).0)?;
-        // A multipart attachment is walked as a group by the MIME reader.
-        // Its selected text can match the draft while hiding another version.
+        // Spoke writes one body followed by individual files. A nested
+        // multipart can contain alternatives that the editor cannot reproduce.
         if !head
             .content_disposition()
             .is_some_and(|d| d.is_attachment())
@@ -570,8 +570,17 @@ mod tests {
             body: "First\nSecond\nNote".into(),
             ..Default::default()
         };
-        let (copy, _) = from_mime(nested.as_bytes()).unwrap();
-        assert!(same_draft(&local, &copy));
+        assert!(matches!(
+            from_mime(nested.as_bytes()),
+            Err(Error::Unsupported)
+        ));
         assert_eq!(compare(&nested), Err(Error::Conflict));
+
+        // Without a disposition the selected alternative is visible in the
+        // body. Matching that text alone cannot authorize an overwrite.
+        let inline = nested.replace("Content-Disposition: attachment; filename=note.txt\r\n", "");
+        let (copy, _) = from_mime(inline.as_bytes()).unwrap();
+        assert!(same_draft(&local, &copy));
+        assert_eq!(compare(&inline), Err(Error::Conflict));
     }
 }

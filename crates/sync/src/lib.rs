@@ -16,6 +16,7 @@ pub use drafts::{reply_stamp, same_draft, same_envelope};
 pub use graph::MessageFilter;
 pub use mime::{
     DeliveryOptions, html_to_text, outgoing, outgoing_from, outgoing_with_options, parse_mime,
+    recipient_entries,
 };
 pub use search::MAX_SEARCH_IDS;
 pub use transport::{Http, Method, Request, Response, Transport};

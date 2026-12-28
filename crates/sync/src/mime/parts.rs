@@ -291,8 +291,11 @@ impl<'a> Node<'a> {
             None if digest => ("message", Some("rfc822")),
             None => ("text", None),
         };
+        // An explicit attachment covers the entire multipart, including its resources.
+        let attached = entity.is_attachment();
         let mut parts = Vec::new();
         if kind == "multipart"
+            && !attached
             && depth < MAX_DEPTH
             && let Some(boundary) = declared.and_then(|c| c.attribute("boundary"))
             && !boundary.trim_end().is_empty()
@@ -321,7 +324,7 @@ impl<'a> Node<'a> {
                 };
                 let digest = subtype == Some("digest");
                 let node = Self::new(&part, place, digest, depth + 1, room)?;
-                if related && !part.is_attachment() && node.shows(|role| role != Role::File) {
+                if related && node.shows(|role| role != Role::File) {
                     fallback.get_or_insert(nodes.len());
                     if requested {
                         root.get_or_insert(nodes.len());
@@ -342,7 +345,7 @@ impl<'a> Node<'a> {
             return Ok(Self::Group { versions, nodes });
         }
         let name = headers.attachment_name();
-        let file = (place == Place::Later && name.is_some()) || entity.is_attachment();
+        let file = (place == Place::Later && name.is_some()) || attached;
         let role = match (kind, subtype) {
             _ if file => Role::File,
             ("text", None | Some("plain")) => Role::Plain,

@@ -149,31 +149,45 @@ fn reply_recipients(
             .iter()
             .chain(&mail.cc)
             .any(|a| a.eq_ignore_ascii_case(&mail.from));
-    let to = if ambiguous {
-        String::new()
-    } else if authored {
+    if ambiguous {
+        return Ok((String::new(), String::new()));
+    }
+
+    // A selected Gmail send-as address can be absent from account.aliases.
+    // Other shared addresses may belong to a different participant.
+    let mut seen = std::collections::BTreeSet::new();
+    if !authored && mail.reply_to.is_empty() {
+        seen.insert(mail.from.trim().to_ascii_lowercase());
+    }
+    let mut include = |addr: &str| {
+        !mine(account, addr)
+            && !addr.eq_ignore_ascii_case(sender)
+            && !historical(addr)
+            && seen.insert(addr.to_ascii_lowercase())
+    };
+    let to = if authored {
         mail.to
             .iter()
-            .filter(|a| !mine(account, a) && !historical(a))
+            .filter(|a| include(a.trim()))
             .cloned()
             .collect::<Vec<_>>()
             .join(", ")
     } else if mail.reply_to.is_empty() {
         mail.from.clone()
     } else {
-        mail.reply_to.clone()
+        // A Reply-To can name a former primary now owned by someone else.
+        // If none survive, leave To empty instead of redirecting to From.
+        spoke_sync::recipient_entries(&mail.reply_to)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(item, addr)| include(addr).then_some(item))
+            .collect::<Vec<_>>()
+            .join(", ")
     };
     let mut cc = Vec::new();
-    if reply_all && !ambiguous {
+    if reply_all {
         for addr in mail.to.iter().chain(&mail.cc) {
-            if !mine(account, addr)
-                && !addr.eq_ignore_ascii_case(sender)
-                && !historical(addr)
-                && !to.split(',').any(|to| to.trim().eq_ignore_ascii_case(addr))
-                && !cc
-                    .iter()
-                    .any(|other: &String| other.eq_ignore_ascii_case(addr))
-            {
+            if include(addr.trim()) {
                 cc.push(addr.clone())
             }
         }

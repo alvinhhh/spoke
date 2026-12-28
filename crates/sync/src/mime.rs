@@ -200,6 +200,15 @@ pub(crate) fn address(addr: &str) -> Result<()> {
 }
 
 pub(crate) fn recipients(s: &str) -> Result<Vec<&str>> {
+    parse_recipients(s, |_, address| address)
+}
+
+/// The displayed entry and the exact address that would be used for delivery.
+pub fn recipient_entries(s: &str) -> Result<Vec<(&str, &str)>> {
+    parse_recipients(s, |item, address| (item, address))
+}
+
+fn parse_recipients<'a, T>(s: &'a str, entry: impl Fn(&'a str, &'a str) -> T) -> Result<Vec<T>> {
     header(s)?;
     if s.trim().is_empty() {
         return Ok(vec![]);
@@ -222,7 +231,7 @@ pub(crate) fn recipients(s: &str) -> Result<Vec<&str>> {
             item
         };
         address(addr)?;
-        out.push(addr);
+        out.push(entry(item, addr));
     }
     if quoted {
         return Err(Error::Invalid);

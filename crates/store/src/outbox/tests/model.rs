@@ -397,7 +397,10 @@ impl World {
         };
         let d = edited(&self.mine[i].draft, &body);
         self.note(format!("save {} {body:?}", d.id));
-        self.mail.save(&d, self.now).unwrap();
+        let previous = self.mine[i].draft.revision;
+        self.mail
+            .save_if_current(&d, self.now, Some(previous), true)
+            .unwrap();
         self.mine[i].draft = d;
     }
     fn save_late(&mut self) {
@@ -420,7 +423,9 @@ impl World {
         let replaced = !self.mine[i].missing_copies.is_empty();
         let missing = self.mine[i].missing || replaced;
         let before = (conflict || missing).then(|| dump(&self.mail.db));
-        let mut result = self.mail.queue(&d, self.now);
+        let mut result =
+            self.mail
+                .queue_if_current(&d, self.now, Some(self.mine[i].draft.revision), false);
         self.note(format!("queue {} {:?}: {result:?}", d.id, d.body));
         if conflict {
             assert_eq!(result, Err(Error::Conflict));
@@ -521,7 +526,9 @@ impl World {
         if let Some(i) = self.some(Place::Editor) {
             let id = self.mine[i].draft.id.clone();
             self.note(format!("discard {id}"));
-            self.mail.discard(&id).unwrap();
+            self.mail
+                .discard_if_current(&id, Some(self.mine[i].draft.revision))
+                .unwrap();
             self.mine[i].place = Place::Gone;
             self.seen.insert("discarded");
         }

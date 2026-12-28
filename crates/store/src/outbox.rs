@@ -275,6 +275,42 @@ fn check_revision(
     Err(Error::Conflict)
 }
 
+// Once an editor has saved with a known base, an older editor must not
+// replace, send a different version of, or discard that draft. A retry with
+// the same revision still has to match the complete payload in store().
+fn protected_edit(db: &Connection, id: &str, revision: Option<i64>) -> Result<bool> {
+    Ok(db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM draft_revision_guards g JOIN drafts d ON d.id=g.draft
+         WHERE g.draft=?1 AND d.revision IS NOT ?2)",
+        params![id, revision],
+        |row| row.get(0),
+    )?)
+}
+
+fn store_edit(
+    db: &Connection,
+    account: &Account,
+    d: &Draft,
+    now: i64,
+    expected: Option<i64>,
+    allow_replay: bool,
+) -> Result<()> {
+    check_revision(db, &d.id, expected, allow_replay.then_some(d.revision))?;
+    if expected.is_none() && protected_edit(db, &d.id, Some(d.revision))? {
+        return Err(Error::Conflict);
+    }
+    store(db, account, d, now)?;
+    // Confirming an existing copy for delivery is not an edit. Older
+    // clients can also supply that exact revision to approve a missing copy.
+    if expected.is_some_and(|base| d.revision > base) {
+        db.execute(
+            "INSERT INTO draft_revision_guards(draft) VALUES(?1) ON CONFLICT DO NOTHING",
+            [&d.id],
+        )?;
+    }
+    Ok(())
+}
+
 fn store(db: &Connection, account: &Account, d: &Draft, now: i64) -> Result<()> {
     if account.id != d.account_id {
         return Err(Error::WrongAccount);
@@ -400,8 +436,7 @@ impl Mailbox {
             return Err(Error::WrongAccount);
         }
         let tx = self.db.unchecked_transaction()?;
-        check_revision(&tx, &d.id, expected, allow_replay.then_some(d.revision))?;
-        store(&tx, &self.account, d, now)?;
+        store_edit(&tx, &self.account, d, now, expected, allow_replay)?;
         Ok(tx.commit()?)
     }
     /// Check only the editable text from this conversation. Preparing one
@@ -465,6 +500,9 @@ impl Mailbox {
             return Err(Error::Conflict);
         }
         check_revision(&tx, id, expected, None)?;
+        if expected.is_none() && protected_edit(&tx, id, None)? {
+            return Err(Error::Conflict);
+        }
         tx.execute(
             "INSERT OR IGNORE INTO retired(draft) SELECT id FROM origins WHERE id=?1",
             [id],
@@ -554,8 +592,7 @@ impl Mailbox {
             return Err(Error::Invalid);
         }
         let tx = self.db.transaction()?;
-        check_revision(&tx, &d.id, expected, None)?;
-        store(&tx, &self.account, d, now)?;
+        store_edit(&tx, &self.account, d, now, expected, false)?;
         if senders::copy_already_sent(&tx, d)? {
             return Err(Error::Uncertain);
         }
@@ -988,7 +1025,9 @@ impl Mailbox {
         let Some((sending, expired, duplicate)) = claim else {
             return Ok(false);
         };
-        if duplicate {
+        // Draft sync can discover an edit after pickup. It holds queued sends
+        // directly, but only this worker knows whether submission has begun.
+        if duplicate || drafts::state(&tx, &job.draft.id)? == drafts::CONFLICT {
             job.hold_before_send(&tx)?;
         } else if let Some(candidate) = checks::review_needed(&tx, job)? {
             checks::warn(&tx, job, &candidate, true)?;

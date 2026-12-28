@@ -76,6 +76,62 @@ fn state(m: &Mailbox, draft: &str) -> Option<String> {
 }
 
 #[test]
+fn undoing_a_send_keeps_the_last_checked_edit_safe_from_an_older_window() {
+    let mut m = mailbox();
+    let first = draft("checked", "First");
+    compose(&m, &first);
+    let scheduled = edited(&first, "Final");
+    m.queue_if_current(&scheduled, 105, Some(first.revision), false)
+        .unwrap();
+    assert_eq!(m.cancel(&first.id), Ok(scheduled.clone()));
+
+    let stale = edited(&edited(&first, "Late"), "Even later");
+    assert_eq!(m.save(&stale, 108), Err(Error::Conflict));
+    assert_eq!(m.queue(&stale, 109), Err(Error::Conflict));
+    assert_eq!(m.discard(&first.id), Err(Error::Conflict));
+    assert_eq!(m.drafts().unwrap(), std::slice::from_ref(&scheduled));
+    m.queue_if_current(&scheduled, 110, Some(scheduled.revision), false)
+        .unwrap();
+    assert_eq!(m.claim(135).unwrap().unwrap().draft, scheduled);
+}
+
+#[test]
+fn only_a_committed_checked_save_requires_a_base_for_later_edits() {
+    let m = mailbox();
+    let first = draft("checked", "First");
+    let legacy = draft("older", "First");
+    m.origin(&first, ME, None, 100).unwrap();
+    m.save_if_current(&first, 101, Some(-1), true).unwrap();
+    compose(&m, &legacy);
+
+    let before = dump(&m.db);
+    let changed = edited(&first, "Other window");
+    assert_eq!(m.save(&changed, 102), Err(Error::Conflict));
+    let later = edited(&legacy, "New text");
+    assert_eq!(
+        m.save_if_current(&later, 102, Some(0), true),
+        Err(Error::Conflict)
+    );
+    // Simulate a failure after the draft upsert but before commit.
+    m.db.execute_batch(
+        "CREATE TEMP TRIGGER fail_guard BEFORE INSERT ON draft_revision_guards
+         BEGIN SELECT RAISE(ABORT,'guard write failed'); END;",
+    )
+    .unwrap();
+    assert_eq!(
+        m.save_if_current(&later, 102, Some(legacy.revision), true),
+        Err(Error::Storage)
+    );
+    m.db.execute_batch("DROP TRIGGER fail_guard").unwrap();
+    assert_eq!(dump(&m.db), before);
+    m.save(&later, 103).unwrap();
+    assert_eq!(m.draft(&legacy.id).unwrap(), Some(later));
+    m.save_if_current(&changed, 104, Some(first.revision), true)
+        .unwrap();
+    assert_eq!(m.draft(&first.id).unwrap(), Some(changed));
+}
+
+#[test]
 fn recipient_preview_follows_the_exact_queued_copy() {
     let mut m = mailbox();
     let mut letter = draft("one", "Private body");
@@ -190,6 +246,7 @@ fn dump(db: &Connection) -> Vec<String> {
     let mut rows = Vec::new();
     for table in [
         "drafts",
+        "draft_revision_guards",
         "origins",
         "outbox",
         "outbox_tickets",
@@ -3152,6 +3209,55 @@ mod another_client {
         // Both are about exactly this text, but only one of them is known to have gone out.
         assert_eq!(m.queue(&d, 200).unwrap().state, "submitted");
         assert!(m.claim(99_999).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_draft_conflict_after_pickup_stops_only_an_unauthorized_send() {
+        for p in BOTH {
+            for authorized in [false, true] {
+                let (mut m, mut d, mid) = synced(p);
+                let old = m.queue(&d, 120).unwrap();
+                let moved = m.reschedule_send("d", &old.ticket, 150, 121).unwrap();
+                d.send_at = Some(150);
+                let job = m.claim(150).unwrap().unwrap();
+                assert_eq!(
+                    m.cancel_if_current("d", Some(&moved.ticket), None),
+                    Err(Error::Uncertain)
+                );
+                assert!(m.reschedule_send("d", &moved.ticket, 200, 151).is_err());
+                if authorized {
+                    assert!(m.may_submit(&job, 152).unwrap());
+                }
+                suspect(&mut m, &mid, 2);
+                let check = m.claim_draft(153).unwrap().unwrap();
+                m.settle_draft(&check, DraftOutcome::Conflict, 154).unwrap();
+                assert!(!m.may_submit(&job, 155).unwrap());
+                reopen(&m);
+                assert!(m.claim(200).unwrap().is_none());
+                if authorized {
+                    assert_eq!(waiting(&m), ["uncertain"]);
+                    assert_eq!(m.cancel("d"), Err(Error::Uncertain));
+                    assert!(m.confirm_sent(&job.internet_id).unwrap());
+                    assert!(m.outbox().unwrap().is_empty());
+                    continue;
+                }
+                assert_eq!(waiting(&m), ["failed"]);
+                assert!(!m.confirm_sent(&job.internet_id).unwrap());
+                assert_eq!(
+                    m.cancel_if_current("d", Some(&old.ticket), None),
+                    Err(Error::Conflict)
+                );
+                let back = m.cancel_if_current("d", Some(&moved.ticket), None).unwrap();
+                assert_eq!(back, d);
+                m.keep_local("d").unwrap();
+                let edit = edited(&back, "new text");
+                m.save(&edit, 201).unwrap();
+                reopen(&m);
+                assert_eq!(m.drafts().unwrap(), [edit]);
+                assert!(!m.may_submit(&job, 202).unwrap());
+                assert!(m.claim(9999).unwrap().is_none());
+            }
+        }
     }
 
     #[test]

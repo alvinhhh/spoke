@@ -41,6 +41,10 @@ CREATE TABLE IF NOT EXISTS drafts (
     id TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL, updated INTEGER NOT NULL,
     remote TEXT, synced INTEGER DEFAULT 0, conflict INTEGER NOT NULL DEFAULT 0
 );
+-- A checked edit must not be replaced by an unversioned save.
+CREATE TABLE IF NOT EXISTS draft_revision_guards (
+    draft TEXT PRIMARY KEY REFERENCES drafts(id) ON DELETE CASCADE
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS outbox (
     id TEXT PRIMARY KEY, tid TEXT, subject TEXT NOT NULL, due INTEGER NOT NULL,
     state TEXT NOT NULL, internet_id TEXT NOT NULL UNIQUE, payload TEXT NOT NULL,

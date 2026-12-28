@@ -686,10 +686,9 @@ fn record_thread_reply(db: &Connection, m: &Message, senders: &[String]) -> Resu
     {
         return Ok(());
     }
-    // A new conversation has no provider thread ID until Sent arrives.
-    // A lost delivery response leaves no reminder row at all. Keep the
-    // recipient's latest reply time per candidate thread in either case.
-    // No such candidate is proof that the message went out.
+    // Until Sent arrives, even a reply to an existing thread can land in
+    // a different conversation. Keep candidate times if the reply leaves
+    // the cache. Only the matching thread can answer the reminder.
     let mut stmt = db.prepare_cached(
         "SELECT r.parent,r.participants FROM reminders r JOIN attempts a ON a.internet_id=r.parent
          WHERE r.tid=?1 AND r.state IN ('active','answered') AND a.replied=0
@@ -699,8 +698,8 @@ fn record_thread_reply(db: &Connection, m: &Message, senders: &[String]) -> Resu
          UNION ALL
          SELECT a.internet_id,a.participants FROM attempts a JOIN outbox o USING(internet_id)
          WHERE ?2=0 AND a.started IS NOT NULL AND a.remind_at IS NOT NULL AND a.confirmed=0 AND a.replied=0
-           AND ((a.sent_at IS NULL AND o.state IN ('sending','uncertain') AND (a.tid IS NULL OR a.tid=?1))
-             OR (a.tid=a.internet_id AND a.tid<>?1 AND o.state='submitted' AND EXISTS (
+           AND ((a.sent_at IS NULL AND o.state IN ('sending','uncertain'))
+             OR (a.tid<>?1 AND o.state='submitted' AND EXISTS (
                   SELECT 1 FROM reminders r WHERE r.draft=a.draft AND r.parent=a.internet_id AND r.state IN ('active','answered')
              )))",
     )?;
@@ -723,13 +722,13 @@ fn record_thread_reply(db: &Connection, m: &Message, senders: &[String]) -> Resu
              WHERE answered_at<excluded.answered_at",
             params![parent, m.thread_id, m.at],
         )?;
-        // Some SMTP servers never file a Sent copy. Keep at most the
-        // 32 most recent candidate conversations per unanswered send.
-        // A cached reply can still be checked later by revisit().
+        // Some SMTP servers never file a Sent copy. Keep at most 32
+        // candidates, preserving the draft's thread through busy backfills.
         db.execute(
             "DELETE FROM thread_reply_times WHERE parent=?1 AND tid IN (
                  SELECT tid FROM thread_reply_times WHERE parent=?1
-                 ORDER BY answered_at DESC,tid LIMIT -1 OFFSET 32)",
+                 ORDER BY tid=(SELECT tid FROM attempts WHERE internet_id=?1) DESC,
+                          answered_at DESC,tid LIMIT -1 OFFSET 32)",
             [&parent],
         )?;
         if !historical {

@@ -485,6 +485,48 @@ fn an_answer_can_arrive_and_leave_before_the_provider_confirms_the_thread() -> R
 }
 
 #[test]
+fn sent_can_split_an_existing_thread_after_a_reply_leaves_the_inbox() -> Result<()> {
+    for submitted in [false, true] {
+        for (thread, at, answered) in [
+            ("split", 120, true),
+            ("split", 105, false),
+            ("unrelated", 120, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = open_store(&dir)?;
+            let m = store.mailbox_mut("work")?;
+            let job = queue_follow_up(m)?;
+            if submitted {
+                m.settle(&job, SendOutcome::Submitted)?;
+            }
+            for folder in ["inbox", "trash"] {
+                receive(
+                    m,
+                    Message {
+                        thread_id: thread.into(),
+                        folder: folder.into(),
+                        ..incoming("reply", at)
+                    },
+                )?;
+            }
+            if !submitted {
+                m.settle(&job, SendOutcome::Submitted)?;
+            }
+            // The draft is still in "quote". A candidate alone cannot cancel it.
+            assert!(m.reminder_alert(205)?.notify);
+            sent(m, &job, 111, "split")?;
+            assert_eq!(
+                m.reminders()?[0].state,
+                if answered { "answered" } else { "active" },
+                "submitted={submitted}, thread={thread}, at={at}"
+            );
+            assert_eq!(m.reminder_alert(206)?.id.is_none(), answered);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn upgrading_can_recover_a_previous_answer_in_trash_but_never_infer_a_new_one() -> Result<()> {
     for seen in [true, false] {
         let dir = tempfile::tempdir().unwrap();
@@ -584,6 +626,35 @@ fn an_upgrade_does_not_move_a_known_reply_forward_using_mail_only_seen_in_trash(
     let m = store.mailbox_mut("work")?;
     sent(m, &job, 130, "quote")?;
     assert!(m.reminder_alert(500)?.notify);
+    Ok(())
+}
+
+#[test]
+fn unrelated_backfill_cannot_evict_the_original_thread_reply() -> Result<()> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open_store(&dir)?;
+    let m = store.mailbox_mut("work")?;
+    let job = queue_follow_up(m)?;
+    receive(m, incoming("reply", 120))?;
+    receive(
+        m,
+        Message {
+            folder: "trash".into(),
+            ..incoming("reply", 120)
+        },
+    )?;
+    for n in 0..32 {
+        let tid = format!("other-{n}");
+        receive(
+            m,
+            Message {
+                thread_id: tid.clone(),
+                ..incoming(&tid, 130 + n)
+            },
+        )?;
+    }
+    sent(m, &job, 111, "quote")?;
+    assert_eq!(m.reminders()?[0].state, "answered");
     Ok(())
 }
 

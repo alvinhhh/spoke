@@ -113,6 +113,49 @@ fn offline_edit_survives_exit_and_rejects_stale_save_and_send() {
     assert_eq!(work.drafts().unwrap(), [draft()]);
 }
 
+#[test]
+fn a_late_autosave_without_a_base_cannot_replace_a_checked_edit_after_exit() {
+    let original = Draft {
+        revision: 0,
+        body: "Original".into(),
+        attachments: Vec::new(),
+        ..draft()
+    };
+    let winner = draft();
+    let (_dir, mut store) = after_exit(|work| {
+        save(work, &original);
+        work.save_if_current(&winner, 102, Some(0), true).unwrap();
+    });
+    let work = store.mailbox_mut("work").unwrap();
+    let late = Draft {
+        revision: 21,
+        body: "Other window, still without the file".into(),
+        ..original
+    };
+    for base in [None, Some(0)] {
+        assert_eq!(
+            work.save_if_current(&late, 103, base, true),
+            Err(Error::Conflict)
+        );
+    }
+    assert!(matches!(work.queue(&late, 103), Err(Error::Conflict)));
+    assert!(matches!(
+        work.queue_and_done(&late, 103, None, false),
+        Err(Error::Conflict)
+    ));
+    assert_eq!(work.discard(&winner.id), Err(Error::Conflict));
+    let mut missing_file = winner.clone();
+    missing_file.attachments.clear();
+    assert_eq!(work.save(&missing_file, 104), Err(Error::Conflict));
+    // A lost acknowledgement can still be retried with the exact payload.
+    work.save_if_current(&winner, 105, Some(0), true).unwrap();
+    work.save(&winner, 106).unwrap();
+    assert_eq!(work.drafts().unwrap(), std::slice::from_ref(&winner));
+    work.discard_if_current(&winner.id, Some(winner.revision))
+        .unwrap();
+    assert!(work.drafts().unwrap().is_empty());
+}
+
 fn claim(work: &mut Mailbox) -> Delivery {
     let d = draft();
     save(work, &d);

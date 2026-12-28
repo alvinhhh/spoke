@@ -227,11 +227,19 @@ fn thread_draft_pages_are_scoped_and_reopen_the_selected_revision() {
         call(&app, old),
         Err(Error::Store(spoke_store::Error::Conflict))
     ));
-    resumes(&app, &open_from_thread(&first), &first, false);
-    run(
-        &app,
-        json!({"op":"discard","accountId":"work","draftId":first["id"]}),
-    );
+    let mut discard = json!({"op":"discard","accountId":"work","draftId":first["id"]});
+    for base in [None, Some(0)] {
+        if let Some(base) = base {
+            discard["expectedRevision"] = json!(base);
+        }
+        assert!(matches!(
+            call(&app, discard.clone()),
+            Err(Error::Store(spoke_store::Error::Conflict))
+        ));
+        resumes(&app, &open_from_thread(&first), &first, false);
+    }
+    discard["expectedRevision"] = first["revision"].clone();
+    run(&app, discard);
     assert!(call(&app, open_from_thread(&first)).is_err());
     resumes(&app, &sole_reply(&second), &second, false);
     assert_eq!(run(&app, request)["more"], false);

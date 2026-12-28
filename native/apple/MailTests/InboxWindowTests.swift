@@ -2976,6 +2976,46 @@ final class InboxWindowTests: XCTestCase {
         await mail.engine?.shutdown()
     }
 
+    func testVisibleQueueClockFollowsTheOutboxWithoutReselectingTheThread() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let root = NSHostingView(rootView: ConversationTable(compact: false).environment(mail))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 940, height: 600),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        window.contentView = root
+        window.orderForLayout()
+        defer { window.close() }
+        let key = MailKey(accountId: "work", threadId: "quote")
+        let peer = MailKey(accountId: "personal", threadId: "weekend")
+        try await ready { self.line(for: key, in: root) != nil && self.line(for: peer, in: root) != nil }
+        let row = try XCTUnwrap(line(for: key, in: root))
+        let button = try XCTUnwrap(row.superview as? ConversationLine.RowButton)
+        let selection = mail.selection
+        let initial = button.accessibilityValueDescription()
+        XCTAssertEqual(row.content?.queuedReply, false)
+        func queued(_ account: String, _ ticket: String) -> MailQueue {
+            MailQueue(draftId: ticket, accountId: account, subject: "Quote", state: "queued",
+                      ticket: ticket, due: 2_000_000_000, threadId: key.threadId)
+        }
+        let unrelated = queued("personal", "another-mailbox")
+        mail.outbox = [unrelated, queued("work", "first"), queued("work", "second")]
+        try await ready(waitingFor: "Clock on the original inbox row") { row.content?.queuedReply == true }
+        XCTAssertTrue(button.accessibilityValueDescription()?.contains("Reply in Outbox") == true)
+        XCTAssertEqual(line(for: peer, in: root)?.content?.queuedReply, false)
+        mail.outbox.removeLast()
+        window.displayIfNeeded()
+        XCTAssertEqual(row.content?.queuedReply, true)
+        mail.outbox = [unrelated]
+        try await ready(waitingFor: "Clock clears with the last Work reply") { row.content?.queuedReply == false }
+        XCTAssertEqual(button.accessibilityValueDescription(), initial)
+        XCTAssertEqual(mail.selection, selection)
+        XCTAssertTrue(row === line(for: key, in: root))
+        await mail.engine?.shutdown()
+    }
+
     func testFullWidthReaderHidesInboxAndKeepsScrollPosition() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -4463,9 +4503,14 @@ private extension NSWindow {
         }
         let down = try mouse(.leftMouseDown)
         let up = try mouse(.leftMouseUp)
-        // SwiftUI buttons need both events sent directly. Native switches and segmented
-        // controls run their own tracking loop until they read the mouse-up.
-        if !tracksMouse {
+        // A click on an AppKit field can start a selection loop inside
+        // mouseDown, even when SwiftUI was showing the placeholder a frame ago.
+        // Queue its release before dispatch. SwiftUI buttons need both events directly.
+        let hit = content.superview.flatMap { content.hitTest($0.convert(point, from: nil)) }
+        let native = hit.map { target in
+            sequence(first: target, next: { $0.superview }).contains { $0 is NSControl || $0 is NSTextView }
+        } ?? false
+        if !tracksMouse && !native {
             sendEvent(down)
             sendEvent(up)
             return

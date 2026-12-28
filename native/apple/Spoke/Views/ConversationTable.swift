@@ -796,7 +796,7 @@ private struct TableEntry {
         model === other.model && selected == other.selected && focused == other.focused && marked == other.marked
             && selecting == other.selecting && enabled == other.enabled && accountMark == other.accountMark
             && columns == other.columns && account == other.account && row == other.row && due == other.due
-            && filingCommand == other.filingCommand && filingEnabled == other.filingEnabled
+            && queuedReply == other.queuedReply && filingCommand == other.filingCommand && filingEnabled == other.filingEnabled
     }
 
     private var rowTitle: String {

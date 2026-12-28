@@ -42,7 +42,7 @@ struct PhonePairingView: View {
             Button("Remove computer", role: .destructive) { model.remove(device) }
             Button("Cancel", role: .cancel) {}
         } message: { _ in
-            Text("This ends open requests. Pair again to reconnect." + (isAnyMailboxOn ? " Mailboxes that are turned on stay on for the next computer." : ""))
+            Text("This ends open requests." + (model.allowsSetup && isAnyMailboxOn ? " Mailboxes that are turned on stay on for the next computer." : ""))
         }
         .confirmationDialog("Turn off pairing?", isPresented: $isTurningOff, titleVisibility: .visible) {
             Button("Turn off", role: .destructive, action: model.turnOff)
@@ -97,16 +97,20 @@ struct PhonePairingView: View {
             .disabled(model.isBusy)
         case .off:
             Section {
-                Text("A Mac or Windows PC on the same network can draft replies to sample mail. Review each request on both devices.")
-                    .fixedSize(horizontal: false, vertical: true)
-                Button("Turn on pairing", action: model.turnOn)
+                if model.allowsSetup {
+                    Text("A Mac or Windows PC on the same network can draft replies to sample mail. Review each request on both devices.")
+                        .fixedSize(horizontal: false, vertical: true)
+                    Button("Turn on pairing", action: model.turnOn)
+                } else if !model.hasLeftovers {
+                    Text("Pairing is off.")
+                }
                 if model.hasLeftovers { Button("Erase again", action: model.turnOff) }
             }
             .disabled(model.isBusy)
         case .ready:
             Group {
                 computer
-                if model.computer != nil { mailboxes }
+                if model.allowsSetup && model.computer != nil { mailboxes }
                 Section { Button("Turn off pairing…", role: .destructive) { isTurningOff = true } }
             }
             .disabled(model.isBusy)
@@ -124,17 +128,20 @@ struct PhonePairingView: View {
                     DeviceName(device: device)
                     Text("Paired \(device.pairedDate.formatted(date: .abbreviated, time: .shortened))").quiet()
                 }
-                connection
-                Button("Pair another computer", action: model.scan)
+                if model.allowsSetup {
+                    connection
+                    Button("Pair another computer", action: model.scan)
+                }
                 Button("Remove computer…", role: .destructive) { removing = device }
-            } else {
+            } else if model.allowsSetup {
                 Button("Scan code", systemImage: "qrcode.viewfinder", action: model.scan)
             }
+            if !model.allowsSetup && model.computer == nil && model.unsaved == nil { Text("No paired computer").quiet() }
             if let device = model.unsaved { Button("Finish removing \(device.title)") { model.remove(device) } }
         } header: {
             Text("Computer")
         } footer: {
-            if model.computer == nil { Text("On your computer, open Paired phones in Spoke’s settings and show a code.") }
+            if model.allowsSetup && model.computer == nil { Text("On your computer, open Paired phones in Spoke’s settings and show a code.") }
         }
     }
 

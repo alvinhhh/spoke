@@ -91,6 +91,7 @@ private struct SettingsHome: View {
     let busy: Bool
     @State private var presentingNotices = false
     @State private var presentingPairing = false
+    @State private var showPairing = false
 
     var body: some View {
         Form {
@@ -106,7 +107,7 @@ private struct SettingsHome: View {
                 Picker("Swipe left", selection: $trailing) { ForEach(SwipeCommand.swipeChoices) { Text($0.title).tag($0) } }
                 OpenActivityEntry(session: activity, accountId: model.accountId)
             }
-            if model.pairing != nil {
+            if showPairing && model.pairing != nil {
                 Section("Devices") { SettingsAction(PairingSettings.menuTitle) { presentingPairing = true } }
             }
             Section("Help") {
@@ -117,6 +118,7 @@ private struct SettingsHome: View {
         }
         .formStyle(.grouped).disabled(busy || model.working)
         .sheet(isPresented: $presentingNotices) { Notices() }
+        .modifier(PairingVisibility(visible: $showPairing, presented: presentingPairing))
         .sheet(isPresented: $presentingPairing) {
             if let pairing = model.pairing { PairingSettings(center: pairing, accounts: model.accounts) }
         }

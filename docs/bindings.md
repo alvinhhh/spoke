@@ -8,6 +8,7 @@ List and thread requests have separate read-only SQLCipher connections. Both can
 
 ```c
 const char *spoke_build(void);
+uint64_t spoke_open_connected(const char *directory, const char *key_base64);
 uint64_t spoke_open(const char *directory, const char *key_base64);
 char *spoke_call(uint64_t handle, uint64_t request_id, const char *json);
 void spoke_cancel(uint64_t handle, uint64_t request_id);
@@ -20,6 +21,8 @@ Dedicated benchmarks require "spoke.v1.benchmark" and the mobile callback test r
 "spoke.v1.callback". The C build identifier is borrowed static storage. Do not free it.
 The Android equivalent is Native.buildKind().
 
+Open the app with `spoke_open_connected` (`Native.openConnected` on Android). It rejects `sample` and leaves any test mailboxes from earlier versions unopened and unchanged. Tests and benchmarks use `spoke_open` in a separate directory to load fictional mail.
+
 Supply an absolute app-private directory and a device-specific 32-byte random key, standard padded base64. A zero handle means opening failed. Never replace a key on failure to open existing data. Strings are NUL-terminated, copied before return. Free each non-null result from spoke_call exactly once with spoke_free. The JNI class org.spoke.mail.Native (Kotlin object with external instance functions) provides open(String,String):Long, call(Long,Long,String):String, cancel(Long,Long) and close(Long). Library name spoke. Rust contains panic guards. Success is {"ok":true,"data":VALUE}. Failure is {"ok":false,"error":"code"}. Typical error codes are invalid, unavailable, conflict, uncertain, cancelled, wrongAccount, offline, unauthorized, unsent, storage, internal. Show functional messages, never raw diagnostics.
 
 ## Operations
@@ -29,7 +32,7 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | op | Fields | Success data |
 |---|---|---|
 | accounts | | Account[] (empty shows login) |
-| sample | | Account[] (idempotent, never real sends) |
+| sample | | Account[] (test handles only, idempotent, no delivery) |
 | list | accountId?, view? (inbox, archive, all, starred, sent, trash, snoozed, important, needsReply, waiting, newsletters, followUps, reminders), query?, limit? (1–200), offset? | Page below. Any nonempty search covers all mail. |
 | thread | accountId, threadId | Message[] oldest first. The latest non-draft sets `canReplyAll` if Reply all adds recipients. Files have empty data and matching `attachmentInfo` entries. |
 | inboxCounts | accountId (optional) | Unread conversation totals for the inbox and four groups, plus coverage |
@@ -96,7 +99,7 @@ A Page is {rows:Row[],more:Bool,incomplete:Bool,offline:Bool,version:Long}. A Ro
 
 The Done folder uses `archive` on the wire. It includes conversations with at least one archived message and no message in Inbox. The latest message can be in Sent. Use `inInbox` to decide whether to offer Done. For Undo Send retain the exact account, draft and ticket from the queue result. Never substitute a newer ticket for the same draft.
 
-For first-run smoke tests, use an isolated directory. Call sample, list(limit 2), thread, mutate(archive), undo, list, compose(reply), save, close and reopen, drafts. First row is work/quote, corrected price USD 650. Personal/renewal is in newsletters and searchable across accounts. Never pass real credentials into sample mode.
+For a binding smoke test, use `spoke_open` in an isolated directory. Call sample, list(limit 2), thread, mutate(archive), undo, list, compose(reply), save, close and reopen, drafts. First row is work/quote, corrected price USD 650. Personal/renewal is in newsletters and searchable across accounts. Never pass real credentials into sample mode.
 
 ## Standard mailbox credentials
 

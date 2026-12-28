@@ -62,6 +62,7 @@ final class PairingCenter {
 
     private struct Entry { weak var user: (any PairingUser)? }
 
+    let allowsSetup: Bool
     let client: PairingClient
     let host: PairingHost
     private var entries = [UUID: Entry]()
@@ -70,14 +71,26 @@ final class PairingCenter {
     private var stopWatching: (@MainActor () -> Void)?
     private var last: Task<Void, Never>?
 
-    init(engine: any AccountEngine, host: PairingHost = PairingHost()) {
+    init(engine: any AccountEngine, host: PairingHost = PairingHost(), allowsSetup: Bool = true) {
+        self.allowsSetup = allowsSetup
         client = PairingClient(engine: engine)
         self.host = host
     }
 
     // MARK: Who uses it
 
-    func enter(_ user: any PairingUser) -> Visit {
+    // Older installations may still need to revoke a pairing. Checking the
+    // saved status never enables pairing or starts a listener.
+    func shouldShowSettings(testMailbox: Bool) async -> Bool {
+        if allowsSetup && testMailbox { return true }
+        let visit = enter(nil)
+        defer { visit.end() }
+        // If status fails, keep the recovery and removal controls reachable.
+        do { return try await status().enabled }
+        catch { return !Task.isCancelled }
+    }
+
+    func enter(_ user: (any PairingUser)?) -> Visit {
         let id = UUID()
         entries[id] = Entry(user: user)
         if stopWatching == nil {
@@ -125,6 +138,7 @@ final class PairingCenter {
     func enable() async throws -> Pairing.Status {
         try await inOrder { [self] in
             guard isInUse else { throw CancellationError() }
+            guard allowsSetup else { throw MailFailure(code: "unavailable") }
             return try await client.enable()
         }
     }

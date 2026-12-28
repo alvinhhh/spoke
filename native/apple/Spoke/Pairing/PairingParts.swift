@@ -1,5 +1,33 @@
 import SwiftUI
 
+/// Recheck on return from the device sheet, on account changes and when
+/// Settings becomes active again. Never keep a previous store's result.
+struct PairingVisibility: ViewModifier {
+    @Environment(Workspace.self) private var model
+    @Environment(\.scenePhase) private var phase
+    @Binding var visible: Bool
+    let presented: Bool
+
+    private struct Request: Equatable {
+        let center: ObjectIdentifier?
+        let testMailbox: Bool
+        let active: Bool
+    }
+
+    func body(content: Content) -> some View {
+        let center = model.pairing
+        let request = Request(center: center.map(ObjectIdentifier.init),
+                              testMailbox: model.accounts.contains(where: \.sample),
+                              active: phase == .active && !presented)
+        content.task(id: request) {
+            guard let center else { visible = false; return }
+            guard request.active else { return }
+            let show = await center.shouldShowSettings(testMailbox: request.testMailbox)
+            if !Task.isCancelled && center === model.pairing { visible = show }
+        }
+    }
+}
+
 /// The sheet for everything about pairing. A computer has phones, and a phone has one computer.
 struct PairingSettings: View {
     #if os(macOS)

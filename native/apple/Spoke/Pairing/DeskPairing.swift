@@ -77,6 +77,7 @@ final class DeskPairing: PairingUser {
     private(set) var hasLeftovers = false
 
     private let center: PairingCenter
+    var allowsSetup: Bool { center.allowsSetup }
     private let desk: DeskHost
     @ObservationIgnored private var visit: PairingCenter.Visit?
     @ObservationIgnored private var stopNetworks: (@MainActor () -> Void)?
@@ -112,7 +113,7 @@ final class DeskPairing: PairingUser {
 
     var chosen: LocalNetwork? { networks.first { $0.id == choice } }
     var canListen: Bool {
-        page == .ready && address == nil && !isBusy && isModelChecked && modelProblem == nil && target != nil
+        allowsSetup && page == .ready && address == nil && !isBusy && isModelChecked && modelProblem == nil && target != nil
     }
     private var target: SocketAddress? {
         guard let chosen, let port = UInt16(port), port >= 1024 else { return nil }
@@ -143,7 +144,7 @@ final class DeskPairing: PairingUser {
     func open() {
         guard visit == nil else { return }
         visit = center.enter(self)
-        stopNetworks = desk.watchNetworks { [weak self] in self?.networkChanged($0) }
+        if allowsSetup { stopNetworks = desk.watchNetworks { [weak self] in self?.networkChanged($0) } }
         load()
     }
 
@@ -166,7 +167,7 @@ final class DeskPairing: PairingUser {
             if status.address != nil { status = try await center.stopListening() }
             try check()
             show(status)
-            try await checkModel(check)
+            if allowsSetup { try await checkModel(check) }
         }
     }
 
@@ -196,6 +197,7 @@ final class DeskPairing: PairingUser {
     // MARK: Turning on and off
 
     func turnOn() {
+        guard allowsSetup else { return }
         act(.enable) { [self] check in
             let status = try await center.enable()
             try check()
@@ -324,7 +326,7 @@ final class DeskPairing: PairingUser {
 
     /// Shows a new code. The one before it stops working.
     func showCode() {
-        guard address != nil, work == nil else { return }
+        guard allowsSetup, address != nil, work == nil else { return }
         act(.invite) { [self] check in
             let invitation = try await client.invite()
             try check()

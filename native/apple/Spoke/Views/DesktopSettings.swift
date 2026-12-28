@@ -333,6 +333,7 @@ private struct GeneralSettings: View {
     let busy: Bool
     @State private var presentingNotices = false
     @State private var presentingPairing = false
+    @State private var showPairing = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
@@ -352,7 +353,7 @@ private struct GeneralSettings: View {
                     OpenActivityEntry(session: activity, accountId: nil).buttonStyle(SettingsRowStyle())
                 }
             }
-            if model.pairing != nil {
+            if showPairing && model.pairing != nil {
                 SettingsGroup("Devices") {
                     SettingsRow(PairingSettings.menuTitle, symbol: "iphone") { presentingPairing = true }
                 }
@@ -367,6 +368,7 @@ private struct GeneralSettings: View {
         }
         .disabled(busy)
         .sheet(isPresented: $presentingNotices) { Notices() }
+        .modifier(PairingVisibility(visible: $showPairing, presented: presentingPairing))
         .sheet(isPresented: $presentingPairing) {
             if let pairing = model.pairing { PairingSettings(center: pairing, accounts: model.accounts) }
         }

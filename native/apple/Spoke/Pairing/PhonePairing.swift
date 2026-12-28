@@ -41,6 +41,7 @@ final class PhonePairing: PairingUser {
     private var scanned: String?
 
     private let center: PairingCenter
+    var allowsSetup: Bool { center.allowsSetup }
     private let camera: @MainActor () async -> Camera
     @ObservationIgnored private var visit: PairingCenter.Visit?
     @ObservationIgnored private var action: Task<Void, Never>?
@@ -105,6 +106,7 @@ final class PhonePairing: PairingUser {
     // MARK: Turning on and off
 
     func turnOn() {
+        guard allowsSetup else { return }
         act(.enable) { [self] check in
             let status = try await center.enable()
             try check()
@@ -131,7 +133,7 @@ final class PhonePairing: PairingUser {
 
     /// Asks for the camera only now, when the user wants to use it.
     func scan() {
-        guard page == .ready else { return }
+        guard allowsSetup, page == .ready else { return }
         act(.scan) { [self] check in
             let access = await camera()
             try check()
@@ -239,7 +241,7 @@ final class PhonePairing: PairingUser {
     }
 
     func checkConnection() {
-        guard page == .ready, computer != nil, !isChecking else { return }
+        guard allowsSetup, page == .ready, computer != nil, !isChecking else { return }
         isChecking = true
         let turn = turn
         checking = Task {

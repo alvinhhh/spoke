@@ -6,7 +6,18 @@ The warm-up reuses the same row for a search result, an ordinary message and the
 
 A failure before the timing report is written can leave a diagnostic in the temporary benchmark folder. The runner prints the exception type, code and local method names. It omits the exception message and arguments. A launch without a report fails even if the process returns zero.
 
-## Latest compact diagnostic
+## Windows desktop runs
+
+The table shows the slowest p95 upper bound in each category, in milliseconds. Each hosted Windows run used 50,000 synthetic messages in a 960 × 670 window. The upper bound includes copying the screen. A value above the target calls for a closer look at the lower bound and a test on physical hardware.
+
+| Build | Background sync | Open thread | Done | Undo | Search | Type to search |
+|---|---|---:|---:|---:|---:|---:|
+| [06a163a1](https://github.com/alvinhhh/spoke/actions/runs/52219091151/job/161490122448) | idle | 111.5 | 92.7 | 83.6 | 163.9 | 150.0 |
+| [06a163a1](https://github.com/alvinhhh/spoke/actions/runs/52219091151/job/161490122448) | sync | 100.2 | 91.3 | 85.1 | 158.2 | 152.6 |
+
+Done measures archive. The table includes actions on both the first page and later pages. The [run on 5e51053d](https://github.com/alvinhhh/spoke/actions/runs/52224160187/job/161502057558) tests the updated scroll position after Done and Undo. The detailed results below include storage time separately.
+
+## Previous compact runs
 
 The [26 December run on d92e1955](https://github.com/alvinhhh/spoke/actions/runs/52069543088/job/161000950392) met the screen targets in each full group. It also measured how long an open spent waiting, preparing the body and rendering. Writing changes to disk took longer than showing them, especially during sync.
 

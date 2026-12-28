@@ -52,7 +52,7 @@ struct DeskPairingView: View {
             MailPromptAction("Cancel", role: .cancel) {}
             MailPromptAction("Remove phone", role: .destructive) { model.remove(device) }
         } message: { _ in
-            Text("It loses access at once, also for open requests. To use it again, pair it again.")
+            Text("Removing this phone ends its access and cancels any open requests.")
         }
         .mailPrompt("Turn off pairing?", isPresented: $isTurningOff, titleVisibility: .visible) {
             MailPromptAction("Cancel", role: .cancel) {}
@@ -92,16 +92,20 @@ struct DeskPairingView: View {
             .disabled(model.isBusy)
         case .off:
             Section {
-                Text("Ask this Mac for a reply from Spoke on your phone. Apple Intelligence writes it here. You approve each phone and each request.")
-                    .fixedSize(horizontal: false, vertical: true)
-                modelProblem
-                Button("Turn on pairing", action: model.turnOn).disabled(!model.isModelChecked || model.modelProblem != nil)
+                if model.allowsSetup {
+                    Text("Ask this Mac for a reply from Spoke on your phone. Apple Intelligence writes it here. You approve each phone and each request.")
+                        .fixedSize(horizontal: false, vertical: true)
+                    modelProblem
+                    Button("Turn on pairing", action: model.turnOn).disabled(!model.isModelChecked || model.modelProblem != nil)
+                } else if !model.hasLeftovers {
+                    Text("Pairing is off.")
+                }
                 if model.hasLeftovers { Button("Erase again", action: model.turnOff) }
             }
             .disabled(model.isBusy)
         case .ready:
             Group {
-                listening
+                if model.allowsSetup { listening }
                 phones
                 Section { Button("Turn off pairing…", role: .destructive) { isTurningOff = true } }
             }

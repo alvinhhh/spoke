@@ -581,7 +581,7 @@ final class Workspace {
                 return engine
             }.value
             engine = instance
-            pairing = PairingCenter(engine: instance)
+            pairing = PairingCenter(engine: instance, allowsSetup: MailRun.testHost)
             alerts = ReminderAlerts.Store.current.map {
                 ReminderAlerts(engine: instance, center: SystemAlertCenter.shared, store: $0) { [weak self] due, shown in
                     self?.freshen(due: due, shown: shown) ?? []

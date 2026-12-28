@@ -58,8 +58,8 @@ Press **⌘ K** on Mac or **Ctrl K** on Windows to find a command. Press **/** t
 On Mac, iPhone and Android, choose **From** and enter a name or email address. Combine it with **Unread**, **Starred** or **Attachments**. **Clear filters** keeps the rest of the query.
 
 <p align="center">
-  <a href="../.github/readme/mac-search-filters.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-search-filters.png" width="49%" alt="Search results filtered to mail with attachments"></a>
-  <a href="../.github/readme/mac-search-from.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-search-from.png" width="49%" alt="Filtering those results by sender with Maya Patel in the From field"></a>
+  <a href="../.github/readme/mac-search-filters.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@03065773de9bb73905c7623aa786e3ca3a994c12/.github/readme/mac-search-filters.png" width="49%" alt="Search results filtered to mail with attachments"></a>
+  <a href="../.github/readme/mac-search-from.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@03065773de9bb73905c7623aa786e3ca3a994c12/.github/readme/mac-search-from.png" width="49%" alt="Filtering those results by sender with Maya Patel in the From field"></a>
 </p>
 
 [Search on Windows](../.github/readme/windows-search.png) · [Search on Android](../.github/readme/android-search.png)
@@ -106,7 +106,7 @@ Press **Enter** or **Return** in the reader to reply from the address that recei
 </p>
 
 <p align="center">
-  <a href="../.github/readme/mac-reply-split.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-reply-split.png" width="54%" alt="A Mac reply in the reading pane with the inbox and contact history still visible"></a>
+  <a href="../.github/readme/mac-reply-split.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@03065773de9bb73905c7623aa786e3ca3a994c12/.github/readme/mac-reply-split.png" width="54%" alt="Replying with the inbox and contact history in view"></a>
   <a href="../.github/readme/windows-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/windows-reply.png" width="45%" alt="The original quote and an inline reply from Work on Windows"></a>
 </p>
 
@@ -123,22 +123,29 @@ Press **Enter** or **Return** in the reader to reply from the address that recei
 On Mac, click **Undo send** or press **Z** to reopen the reply. If you move on to another conversation, the notice still shows the sending account, subject and time left. Change the delay in **Settings → General → Undo send**.
 
 <p align="center">
-  <a href="../.github/readme/mac-scheduled-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-scheduled-reply.png" width="49%" alt="A scheduled reply with the delivery time above Schedule in split view"></a>
-  <a href="../.github/readme/mac-send-undo.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-send-undo.png" width="49%" alt="An Undo send countdown for a work reply while a personal conversation is open"></a>
+  <a href="../.github/readme/mac-reply-actions.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@03065773de9bb73905c7623aa786e3ca3a994c12/.github/readme/mac-reply-actions.png" width="49%" alt="Send, Send &amp; Done and Send later beneath an inline Work reply"></a>
+  <a href="../.github/readme/mac-send-undo.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@03065773de9bb73905c7623aa786e3ca3a994c12/.github/readme/mac-send-undo.png" width="49%" alt="An Undo send countdown for a work reply while a personal conversation is open"></a>
 </p>
 
 ## Scheduled mail
 
-For one scheduled reply, choose **Change time** or **Cancel send** in the conversation. If you see **Open Outbox**, check the recipient and delivery time there. Changing the time keeps the message queued. Canceling saves it in Drafts. On Windows, open the saved send time and choose **Remove time** to keep the follow-up. Choose **Send** when you’re ready.
+Choose **Send later** and pick a time. **Schedule** keeps the thread in your inbox. **Schedule & Done** moves the original messages to Done after delivery. New replies stay in the inbox.
 
 <p align="center">
-  <a href="../.github/readme/mac-scheduled-undo.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-scheduled-undo.png" width="49%" alt="Outbox and Cancel send on the scheduled reply notice"></a>
-  <a href="../.github/readme/mac-pending-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@4f99fb646c8361fe959fff3ebb3f6149be4dfc38/.github/readme/mac-pending-reply.png" width="49%" alt="A reply to Maya with its delivery time, Change time and Cancel send"></a>
+  <a href="../.github/readme/mac-scheduled-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@03065773de9bb73905c7623aa786e3ca3a994c12/.github/readme/mac-scheduled-reply.png" width="49%" alt="A scheduled Work reply with the delivery time above Schedule"></a>
+  <a href="../.github/readme/mac-scheduled-undo.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@03065773de9bb73905c7623aa786e3ca3a994c12/.github/readme/mac-scheduled-undo.png" width="49%" alt="The scheduled reply appears in the conversation with a shortcut to Outbox"></a>
 </p>
 
 <p align="center">
-  <a href="../.github/readme/mac-scheduled-outbox.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3eb87846dd9e505855e378ecbcb804e0b07106f1/.github/readme/mac-scheduled-outbox.png" width="49%" alt="A scheduled reply with Change time and Cancel send"></a>
-  <a href="../.github/readme/mac-change-time.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@8bb5eb2aa34d66938f9dd770cb6fea54070f59d8/.github/readme/mac-change-time.png" width="49%" alt="Changing the delivery date and time for a Work reply"></a>
+  <a href="../.github/readme/mac-scheduled-outbox.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@03065773de9bb73905c7623aa786e3ca3a994c12/.github/readme/mac-scheduled-outbox.png" width="49%" alt="A scheduled reply showing the recipient, sending address and delivery time"></a>
+  <a href="../.github/readme/mac-change-time.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@03065773de9bb73905c7623aa786e3ca3a994c12/.github/readme/mac-change-time.png" width="49%" alt="Changing the delivery date and time for a Work reply"></a>
+</p>
+
+Open **Outbox** to check the sending address or **Change time** to reschedule. To rewrite the message, choose **Cancel & edit** in the conversation on Mac or iPhone, or **Cancel send** on Android or Windows. The Mac draft keeps the original time, but delivery stops until you schedule it again.
+
+<p align="center">
+  <a href="../.github/readme/mac-pending-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@03065773de9bb73905c7623aa786e3ca3a994c12/.github/readme/mac-pending-reply.png" width="49%" alt="Change time and Cancel &amp; edit in the conversation"></a>
+  <a href="../.github/readme/mac-edit-scheduled-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@03065773de9bb73905c7623aa786e3ca3a994c12/.github/readme/mac-edit-scheduled-reply.png" width="49%" alt="The same reply back in the composer with its original time"></a>
 </p>
 
 ## Saved drafts
@@ -207,7 +214,12 @@ Choose a provider or enter an address for [IMAP or POP3 with SMTP](mail-servers.
 </p>
 
 <p align="center">
-  <a href="../.github/readme/mac-server-fields.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/mac-server-fields.png" width="36%" alt="Entering incoming and outgoing server names on Mac"></a>
+  <a href="../.github/readme/mac-server-fields.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@03065773de9bb73905c7623aa786e3ca3a994c12/.github/readme/mac-server-fields.png" width="31%" alt="Incoming and outgoing server names on Mac"></a>
+  <a href="../.github/readme/mac-server-ports.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@03065773de9bb73905c7623aa786e3ca3a994c12/.github/readme/mac-server-ports.png" width="31%" alt="A separate SMTP username and outgoing port"></a>
+  <a href="../.github/readme/mac-server-confirm.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@03065773de9bb73905c7623aa786e3ca3a994c12/.github/readme/mac-server-confirm.png" width="31%" alt="Review the two servers or edit one before entering an app password"></a>
+</p>
+
+<p align="center">
   <a href="../.github/readme/android-manual.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/android-manual.png" width="23%" alt="Android mail server settings with IMAP selected"></a>
   <a href="../.github/readme/android-confirm.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/android-confirm.png" width="23%" alt="Reviewing the IMAP and SMTP destinations before entering an app password"></a>
 </p>

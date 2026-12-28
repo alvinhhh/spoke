@@ -36,6 +36,13 @@ struct ContactSidebar: View {
                                      open: { model.requestOpenActivity($0, in: $1) })
                         .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 20)
                 }
+            } else if pane == .contact, let row,
+                      visit.map({ result?.visit != $0 }) ?? model.isOpeningContact(row.id) {
+                // Keep the name in place without building the contact scroller during a thread switch.
+                Text(verbatim: row.sender)
+                    .font(.system(size: 16, weight: .semibold))
+                    .lineLimit(2).truncationMode(.middle).multilineTextAlignment(.center)
+                    .padding(.horizontal, 20).padding(.top, 80)
             } else if let row, let visit {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 20) {
@@ -57,8 +64,6 @@ struct ContactSidebar: View {
                                 if let contact = result.contact, !contact.recent.isEmpty {
                                     recent(contact, visit: visit).disabled(result.failed)
                                 }
-                            } else {
-                                Text(verbatim: row.sender).font(.system(size: 16, weight: .semibold)).lineLimit(2)
                             }
                         case .files:
                             attachments(model.messages.filter {

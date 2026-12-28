@@ -182,6 +182,9 @@ extension Workspace {
             next.failed = true
         }
         guard !Task.isCancelled, visit == followUpVisit else { return }
+        // An ordinary thread with no reminders already renders the empty list.
+        // A row reminder, a pending edit or a failed lookup still needs reconciliation.
+        if threadFollowUps == nil, selectedRow?.followUp == nil, !next.failed, next.items?.isEmpty == true { return }
         if threadFollowUps != next { threadFollowUps = next }
     }
 

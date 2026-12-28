@@ -2449,14 +2449,23 @@ extension Workspace {
         selectedRow?.hasDraft == true && sheet == nil && readyForThreadDraft(key)
     }
 
-    func contactVisit(for key: MailKey) -> ContactVisit? {
-        // The reader holds its position until the user reveals new mail.
-        // A new participant must not become the compose target in the meantime.
-        guard !hasNewMessage, !readerVisible || (pendingRead != key && threadFailure == nil),
-              let engine, let row = selectedRow, row.id == key, !departing.contains(key),
+    private func contactSource(for key: MailKey) -> (MailEngine, MailRow, MailAccount)? {
+        guard !hasNewMessage, let engine, let row = selectedRow, row.id == key, !departing.contains(key),
               accountId == nil || accountId == key.accountId,
               let account = currentAccount, account.id == key.accountId,
               !removingAccount, !changingAddress else { return nil }
+        return (engine, row, account)
+    }
+
+    func isOpeningContact(_ key: MailKey) -> Bool {
+        readerVisible && pendingRead == key && threadFailure == nil && contactSource(for: key) != nil
+    }
+
+    func contactVisit(for key: MailKey) -> ContactVisit? {
+        // The reader holds its position until the user reveals new mail.
+        // A new participant must not become the compose target in the meantime.
+        guard !readerVisible || (pendingRead != key && threadFailure == nil),
+              let (engine, row, account) = contactSource(for: key) else { return nil }
         return ContactVisit(store: ObjectIdentifier(engine), account: account, key: key,
                             selection: selectionVersion, readerVisible: readerVisible,
                             sender: row.sender, at: row.at, count: row.count,

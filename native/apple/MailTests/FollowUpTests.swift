@@ -327,9 +327,26 @@ final class FollowUpTests: XCTestCase {
         }
     }
 
-    func testTheEngineAnswersTheListRequest() async throws {
+    func testFirstEmptyListLeavesTheReaderAloneAndLaterListsStillReplaceItems() async throws {
         try await withInbox { mail, _, _ in
             let visit = try XCTUnwrap(mail.followUpVisit)
+            let row = try XCTUnwrap(mail.selectedRow)
+            XCTAssertNil(row.followUp)
+            await mail.loadFollowUps(visit) { _ in [] }
+            XCTAssertNil(mail.threadFollowUps)
+            let first = followUp(0)
+            await mail.loadFollowUps(visit) { _ in [first] }
+            XCTAssertEqual(mail.readerFollowUps(row), [first])
+            await mail.loadFollowUps(visit) { _ in [] }
+            XCTAssertEqual(mail.readerFollowUps(row), [])
+        }
+    }
+
+    func testTheEngineAnswersTheListRequestAndClearsAnEarlierFailure() async throws {
+        try await withInbox { mail, _, _ in
+            let visit = try XCTUnwrap(mail.followUpVisit)
+            await mail.loadFollowUps(visit) { _ in throw MailFailure(code: "internal") }
+            XCTAssertEqual(mail.threadFollowUps?.failed, true)
             await mail.loadFollowUps(visit)
             XCTAssertNotNil(mail.threadFollowUps?.items)
             XCTAssertEqual(mail.threadFollowUps?.failed, false)

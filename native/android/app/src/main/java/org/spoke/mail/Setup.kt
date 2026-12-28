@@ -406,7 +406,7 @@ private val SetupWidth = 420.dp
         val form = setup.form
         when (setup.step) {
             Setup.Step.Address -> AddressStep(vm, setup)
-            Setup.Step.Servers -> if (form != null) ServersStep(form, setup.known, setup::review)
+            Setup.Step.Servers -> if (form != null) ServersStep(form, setup.known, vm::back, setup::review)
             Setup.Step.Connect -> when (setup.load) {
                 Setup.Load.Loading -> Busy("Loading server settings…", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Setup.Load.Failed -> Problem("Couldn’t load saved server settings.", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
@@ -514,13 +514,14 @@ private fun MailSettings.unavailableReason() = when {
 
 /** [refused] says why the last attempt did not accept this field. */
 @Composable private fun Input(state: TextFieldState, label: String, type: KeyboardType, modifier: Modifier = Modifier,
-                              action: ImeAction = ImeAction.Next, digits: Boolean = false, hint: String? = null, refused: String? = null,
+                              action: ImeAction = ImeAction.Next, digits: Boolean = false, hint: String? = null, example: String? = null, refused: String? = null,
                               perform: (() -> Unit)? = null) {
     val issue = refused ?: if (digits && state.number() == null) "Enter a port from 1 to 65535." else null
     val support = issue ?: hint
     OutlinedTextField(state, modifier.semantics { if (issue != null) error(issue) },
         shape = MaterialTheme.shapes.medium,
         label = { Text(label) }, lineLimits = TextFieldLineLimits.SingleLine, isError = issue != null,
+        placeholder = if (example == null) null else { { Text(example) } },
         supportingText = if (support == null) null else { { Text(support, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } },
         inputTransformation = if (!digits) InputTransformation.maxLength(512)
             else InputTransformation.maxLength(5).then { if (asCharSequence().any { it !in '0'..'9' }) revertAllChanges() },
@@ -528,7 +529,7 @@ private fun MailSettings.unavailableReason() = when {
         onKeyboardAction = perform?.let { { _ -> it() } })
 }
 
-@Composable private fun ServersStep(form: ServerForm, known: Boolean, review: () -> Unit) {
+@Composable private fun ServersStep(form: ServerForm, known: Boolean, editAddress: () -> Unit, review: () -> Unit) {
     var typing by remember { mutableStateOf(false) }
     val advanced = form.advanced
     val incomingFocus = remember { FocusRequester() }
@@ -536,14 +537,16 @@ private fun MailSettings.unavailableReason() = when {
     LaunchedEffect(form) {
         if (!advanced && form.host.text.isBlank()) incomingFocus.requestFocus()
     }
-    Text(form.email, Modifier.padding(bottom = 8.dp), style = MaterialTheme.typography.titleMedium)
+    Line(form.email, inset = 0.dp, trailing = {
+        Text("Edit", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+    }, onClick = editAddress)
     if (advanced) Heading("Incoming mail")
     Line("Incoming protocol", detail = form.provider.protocol, inset = 0.dp, trailing = {
         Icon(Icons.Outlined.KeyboardArrowDown, null)
     }) { typing = true }
     val showHints = known || form.provider == Provider.pop3 || form.host.text.isNotBlank() || form.smtpHost.text.isNotBlank()
     key(form.provider) {
-        Server("Incoming", form.host, form.port, form.user, if (showHints) form.provider.protocol else null, advanced,
+        Server("Incoming", form.host, form.port, form.user, form.provider.protocol, showHints, advanced,
             Modifier.focusRequester(incomingFocus)) {
             smtpFocus.requestFocus()
         }
@@ -552,7 +555,7 @@ private fun MailSettings.unavailableReason() = when {
         EncryptionChoice("Incoming encryption", form.incomingStartTls, form.provider, form::encryptIncoming)
         Heading("Outgoing mail", Modifier.padding(top = 24.dp, bottom = 4.dp))
     } else Spacer(Modifier.height(12.dp))
-    Server("Outgoing", form.smtpHost, form.smtpPort, form.smtpUser, if (showHints) "SMTP" else null, advanced,
+    Server("Outgoing", form.smtpHost, form.smtpPort, form.smtpUser, "SMTP", showHints, advanced,
         Modifier.focusRequester(smtpFocus)) {
         when {
             form.host.text.isBlank() -> incomingFocus.requestFocus()
@@ -588,10 +591,11 @@ private fun encryption(startTls: Boolean, incoming: Provider? = null) = when {
 }
 
 @Composable private fun Server(direction: String, host: TextFieldState, port: TextFieldState, user: TextFieldState,
-                               protocol: String?, advanced: Boolean, modifier: Modifier, next: () -> Unit) {
-    val hint = if (protocol != null && host.text.isBlank()) "Enter your provider’s $protocol server." else null
+                               protocol: String, showHints: Boolean, advanced: Boolean, modifier: Modifier, next: () -> Unit) {
+    val hint = if (showHints && host.text.isBlank()) "Enter your provider’s $protocol server." else null
     Input(host, "$direction server", KeyboardType.Uri, modifier.fillMaxWidth(),
-        hint = hint, perform = if (advanced) null else next)
+        hint = hint, example = if (showHints) null else "${protocol.lowercase()}.example.com",
+        perform = if (advanced) null else next)
     if (!advanced) return
     Input(port, "$direction port", KeyboardType.Number, Modifier.fillMaxWidth().padding(top = 8.dp), digits = true)
     Input(user, "$direction user name", KeyboardType.Email, Modifier.fillMaxWidth().padding(top = 8.dp),

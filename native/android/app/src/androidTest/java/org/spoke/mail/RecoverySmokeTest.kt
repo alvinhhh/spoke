@@ -120,6 +120,37 @@ class RecoverySmokeTest {
         assertTrue(engine.outbox().isEmpty())
     }
 
+    @Test fun undoWindowAndRecipientSurviveRescheduling() = runBlocking {
+        val draft = engine.compose("work", Mode.reply, "quote")
+        val reply = engine.save(draft.copy(
+            body = "Please hold the estimate until Friday." + draft.body,
+            cc = "review@paper.example", bcc = "archive@northwind.example",
+            revision = draft.revision + 1,
+        ))
+        val sender = engine.identity(reply)
+        val start = System.currentTimeMillis() / 1000
+        val queued = engine.queue(reply, sender, andDone = true, undoSend = UndoSend.Thirty)
+        val end = System.currentTimeMillis() / 1000
+        assertTrue(queued.due in (start + 30)..(end + 30))
+        assertTrue(queued.doneAfterSend)
+        assertEquals(reply.to, queued.toPreview)
+        assertTrue(engine.outbox("personal").isEmpty())
+
+        val moved = engine.rescheduleSend(queued, end + 3600)
+        assertEquals(queued.toPreview, moved.toPreview)
+        assertEquals(end + 3600, moved.due)
+        reopen()
+        assertEquals(listOf(moved), engine.outbox("work"))
+        expectError("conflict") { engine.cancelSend(queued) }
+        val restored = engine.cancelSend(moved)
+        assertEquals(reply.body, restored.body)
+        assertEquals(reply.to, restored.to)
+        assertEquals(reply.cc, restored.cc)
+        assertEquals(reply.bcc, restored.bcc)
+        assertEquals(sender, engine.identity(restored))
+        assertTrue(engine.outbox().isEmpty())
+    }
+
     @Test fun sameRecipientKeepsSeparateSendersAndRecoverableDrafts() = runBlocking {
         val work = engine.compose("work", Mode.reply, "quote")
         val personal = engine.compose("personal", Mode.reply, "weekend")

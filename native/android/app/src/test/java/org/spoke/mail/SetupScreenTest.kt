@@ -79,6 +79,30 @@ class SetupScreenTest {
 
     @Test fun blankAddressIsRefusedOnItsFocusedFieldUntilItChanges() = blankAddressIsRefusedInView()
 
+    @Test fun editMailAddressKeepsTheFormOnlyForTheSameAccount() {
+        host.settings = Settings(sample = false)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            openAddress()
+            input("Email address").performTextInput("ada@stduio.example")
+            input("Email address").performImeAction()
+            rule.onNodeWithText("imap.example.com", useUnmergedTree = true).assertIsDisplayed()
+            next().assertIsNotEnabled()
+            input("Incoming server").performTextInput("imap.stduio.example")
+            tap("Edit")
+            input("Email address").assertIsFocused().performImeAction()
+            rule.onNodeWithText("imap.stduio.example").assertExists()
+            tap("ada@stduio.example")
+            input("Email address").performTextReplacement("ada@studio.example")
+            input("Email address").performImeAction()
+            rule.onNodeWithText("ada@studio.example").assertIsDisplayed()
+            rule.onNodeWithText("imap.stduio.example").assertDoesNotExist()
+            input("Incoming server").assertIsFocused()
+            input("Outgoing server").performClick()
+            rule.onNodeWithText("smtp.example.com", useUnmergedTree = true).assertIsDisplayed()
+            next().assertIsNotEnabled()
+        }
+    }
+
     @Test fun keyboardMovesThroughTheServerFieldsAndStopsBeforeSignIn() {
         host.settings = Settings(sample = false)
         ActivityScenario.launch(MainActivity::class.java).use {

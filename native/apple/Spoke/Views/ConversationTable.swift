@@ -478,7 +478,6 @@ private final class InboxScroll: NSScrollView {
     private var displayed: InboxViewport?
     private var columns: InboxListColumns?
     private var marks = [String: String]()
-    private var sharedNames = Set<String>()
     private var displayedLayout: InboxLayout?
     private var rows = [MailKey: InboxRow]()
     private var headings = [Date: NSHostingView<DayHeading>]()
@@ -619,9 +618,6 @@ private final class InboxScroll: NSScrollView {
         guard let columns else { return }
         // Midnight changes the headings. A due follow-up can also move between groups.
         let rowsChanged = previous?.rows != page.rows || previous?.now != page.now
-        if rowsChanged || accountsChanged {
-            sharedNames = marks.isEmpty ? [] : MailRow.sharedNames(page.rows)
-        }
         let layout: InboxLayout
         if !rowsChanged, previous?.compact == page.compact, let old = displayedLayout {
             layout = old
@@ -704,8 +700,7 @@ private final class InboxScroll: NSScrollView {
                 view.show(TableEntry(model: page.model, row: row, due: row.followUp?.isDue(at: page.now) == true,
                                      queuedReply: page.queuedReplyKeys.contains(row.id), columns: columns,
                                      account: page.accounts.first { $0.id == row.accountId },
-                                     accountMark: !page.query.isEmpty || sharedNames.contains(row.listName) || page.selection == row.id
-                                         ? marks[row.accountId] : nil,
+                                     accountMark: marks[row.accountId],
                                      selecting: page.selecting, selected: !page.selecting && page.selection == row.id,
                                      marked: page.marked.contains(row.id), enabled: page.enabled,
                                      focused: page.selection == row.id && !page.editingSearch,
@@ -900,6 +895,13 @@ private final class InboxActionButton: NSButton {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
+    override func mouseDown(with event: NSEvent) {
+        // A row can slide under the pointer between clicks. Only the first
+        // click of a double-click belongs to the action the user saw.
+        guard event.clickCount < 2 else { return }
+        super.mouseDown(with: event)
+    }
+
     @objc private func activate() {
         guard isEnabled, superview != nil else { return }
         run?()
@@ -1038,11 +1040,11 @@ private final class InboxRow: NSView {
             let tool = control(count, frame: rect)
             count += 1
             tool.isEnabled = entry.enabled && command.available(row, in: entry.model)
-            tool.toolTip = command == .archive ? "Done (Archive)  E" : label
+            tool.toolTip = command == .archive ? "Move to Done  E" : label
             let titled = slot == 3 && filingWidth > width
             let title = command == .archive ? "Mark done" : label
-            let symbol = command == .archive && titled ? nil : command.icon(row)
-            let caption = titled ? (command == .archive ? title : "Inbox") : ""
+            let symbol = command == .moveToInbox && titled ? nil : command.icon(row)
+            let caption = titled ? label : ""
             tool.configure(symbol: symbol, label: title, tint: NSColor(MailColor.ink), caption: caption) {
                 command.run(row, in: entry.model)
             }

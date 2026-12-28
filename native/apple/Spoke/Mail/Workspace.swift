@@ -1603,10 +1603,13 @@ final class Workspace {
                     refreshVisiblePage()
                     return
                 }
-                if markingDone {
+                let returningToInbox = request.action?.kind == "move" && request.action?.folder == "inbox"
+                if markingDone || returningToInbox {
                     let source = entry.accounts.count == 1 && accountId == nil ? entry.accounts.first : nil
-                    let message = Self.doneNotice(changed: receipt.changed, account: source, in: accounts)
-                    announceArchive(message, receipt: receipt.receipt)
+                    let message = Self.moveNotice(to: markingDone ? .archive : .inbox, changed: receipt.changed,
+                                                  account: source, in: accounts)
+                    if markingDone { announceArchive(message, receipt: receipt.receipt) }
+                    else { announce(message, receipt: receipt.receipt) }
                 } else {
                     announce(label + (receipt.changed > 1 ? " · \(receipt.changed) threads" : ""), receipt: receipt.receipt)
                 }
@@ -1738,8 +1741,8 @@ final class Workspace {
 
     // Use only the account menu's position or a fixed label. The notice can
     // outlive the row, and the undo history must not retain mail or addresses.
-    static func doneNotice(changed: Int, account id: String?, in accounts: [MailAccount]) -> String {
-        let action = changed == 1 ? "Moved to Done" : "Moved \(changed) conversations to Done"
+    static func moveNotice(to folder: MailView, changed: Int, account id: String?, in accounts: [MailAccount]) -> String {
+        let action = changed == 1 ? "Moved to \(folder.title)" : "Moved \(changed) conversations to \(folder.title)"
         guard accounts.count > 1, let id, let index = accounts.firstIndex(where: { $0.id == id }) else { return action }
         let account = accounts[index]
         let label: String

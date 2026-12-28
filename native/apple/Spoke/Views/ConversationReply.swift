@@ -29,6 +29,9 @@ struct ConversationReply: View {
     @State private var failure: ReplyReadFailure?
     @State private var retry: UInt64 = 0
     @State private var visibleHeader: ReplyBoundary?
+    // Mount the editor once, below the measured original. A refresh or retry
+    // must not replace an editor that already owns the caret and undo stack.
+    @State private var placed = false
     @State private var envelope = InlineReplyLayout.Envelope.folded
 
     /// Budget for the editor while comparing long messages. A short original
@@ -58,25 +61,27 @@ struct ConversationReply: View {
             VStack(spacing: 0) {
                 if !expanded {
                     ReplyOriginal(session: session, inset: inset, compact: original < 260, source: source,
-                                  failure: failure, retry: { retry &+= 1 }, visibleHeader: $visibleHeader)
+                                  failure: failure, retry: { retry &+= 1 }, visibleHeader: $visibleHeader, placed: $placed)
                         .frame(maxHeight: original)
                         .fixedSize(horizontal: false, vertical: true)
                         .clipped()
                 }
-                ComposeHost(session: session)
-                    .environment(\.inlineReply, InlineReplyLayout(resize: { envelope = $0 }, expanded: expanded, leading: inset,
-                        originalSubject: source?.message.subject,
-                        headerVisible: !expanded && source.map { ReplyBoundary($0.message) == visibleHeader } == true,
-                        hasBackButton: showsBack) {
-                        session.expandedReply.toggle()
-                    })
-                    .frame(height: editor)
-                    .clipShape(shape)
-                    .overlay {
-                        shape.strokeBorder(MailColor.ink.opacity(contrast == .increased ? 0.48 : 0.15), lineWidth: 1)
-                            .allowsHitTesting(false)
-                    }
-                    .shadow(color: .black.opacity(0.065), radius: 8, y: 3)
+                if placed || expanded {
+                    ComposeHost(session: session)
+                        .environment(\.inlineReply, InlineReplyLayout(resize: { envelope = $0 }, expanded: expanded, leading: inset,
+                            originalSubject: source?.message.subject,
+                            headerVisible: !expanded && source.map { ReplyBoundary($0.message) == visibleHeader } == true,
+                            hasBackButton: showsBack) {
+                            session.expandedReply.toggle()
+                        })
+                        .frame(height: editor)
+                        .clipShape(shape)
+                        .overlay {
+                            shape.strokeBorder(MailColor.ink.opacity(contrast == .increased ? 0.48 : 0.15), lineWidth: 1)
+                                .allowsHitTesting(false)
+                        }
+                        .shadow(color: .black.opacity(0.065), radius: 8, y: 3)
+                }
             }
             .frame(maxWidth: expanded ? 920 : besideList ? 640 + 2 * inset : ConversationPage.width)
             .padding(.horizontal, besideList ? 8 : ConversationPage.margin)
@@ -107,7 +112,8 @@ struct ConversationReply: View {
             failure = nil
             do {
                 let original = try await session.original()
-                guard !Task.isCancelled, original.message.threadId == thread else { return }
+                try Task.checkCancellation()
+                guard original.message.threadId == thread else { throw MailFailure(code: "conflict") }
                 source = original
             } catch is CancellationError {
                 return
@@ -139,6 +145,7 @@ private struct ReplyOriginal: View {
     let failure: ReplyReadFailure?
     let retry: () -> Void
     @Binding var visibleHeader: ReplyBoundary?
+    @Binding var placed: Bool
     @State private var contentHeight: CGFloat?
     @State private var readerHeight: CGFloat = 0
     @State private var fileFocus: UInt = 0
@@ -251,7 +258,14 @@ private struct ReplyOriginal: View {
             .padding(.top, compact ? 10 : ConversationPage.top)
             .padding(.bottom, padding)
             .id("reply.content")
-            .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { contentHeight = $0 }
+            .onGeometryChange(for: CGFloat?.self) { content in
+                guard source != nil || failure != nil else { return nil }
+                return ceil(content.size.height)
+            } action: { height in
+                guard let height else { return }
+                contentHeight = height
+                placed = true
+            }
             .onGeometryChange(for: CGFloat?.self) { content in
                 guard let viewport = content.bounds(of: .scrollView) else { return nil }
                 return ReplyScroll.next(height: content.size.height, viewport: viewport, padding: padding)

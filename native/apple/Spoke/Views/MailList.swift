@@ -262,7 +262,8 @@ struct MailList: View {
                 }
             }
             .listStyle(.plain).scrollContentBackground(.hidden)
-            .environment(\.defaultMinListRowHeight, 0)
+            // AppKit rejects a zero row height. The contents size each row.
+            .environment(\.defaultMinListRowHeight, 1)
             #if os(macOS)
             .contentMargins(.horizontal, 0, for: .scrollContent)
             .onGeometryChange(for: SplitActionLayout.self) { proxy in

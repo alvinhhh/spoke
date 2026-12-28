@@ -1742,12 +1742,13 @@ final class InboxWindowTests: XCTestCase {
         let work = account("operations", .gmail), home = account("home", .graph)
         let server = account("billing", .imap), second = account("team", .gmail)
         let both = [work, home]
-        XCTAssertEqual(Workspace.doneNotice(changed: 1, account: work.id, in: both), "Moved to Done · Google")
-        XCTAssertEqual(Workspace.doneNotice(changed: 1, account: work.id, in: [second, work]), "Moved to Done · Account 2")
-        XCTAssertEqual(Workspace.doneNotice(changed: 1, account: server.id, in: [server, home]), "Moved to Done · Account 1")
-        XCTAssertEqual(Workspace.doneNotice(changed: 1, account: work.id, in: [work]), "Moved to Done")
-        XCTAssertEqual(Workspace.doneNotice(changed: 1, account: work.id, in: [home, server]), "Moved to Done")
-        XCTAssertEqual(Workspace.doneNotice(changed: 2, account: nil, in: both), "Moved 2 conversations to Done")
+        XCTAssertEqual(Workspace.moveNotice(to: .inbox, changed: 1, account: work.id, in: [second, work]), "Moved to Inbox · Account 2")
+        XCTAssertEqual(Workspace.moveNotice(to: .archive, changed: 1, account: work.id, in: both), "Moved to Done · Google")
+        XCTAssertEqual(Workspace.moveNotice(to: .archive, changed: 1, account: work.id, in: [second, work]), "Moved to Done · Account 2")
+        XCTAssertEqual(Workspace.moveNotice(to: .archive, changed: 1, account: server.id, in: [server, home]), "Moved to Done · Account 1")
+        XCTAssertEqual(Workspace.moveNotice(to: .archive, changed: 1, account: work.id, in: [work]), "Moved to Done")
+        XCTAssertEqual(Workspace.moveNotice(to: .archive, changed: 1, account: work.id, in: [home, server]), "Moved to Done")
+        XCTAssertEqual(Workspace.moveNotice(to: .archive, changed: 2, account: nil, in: both), "Moved 2 conversations to Done")
     }
 
     func testRepeatedArchivesKeepDistinctNoticesAndReofferThePreviousUndo() async throws {
@@ -2441,7 +2442,7 @@ final class InboxWindowTests: XCTestCase {
                 let single = InboxListColumns(width: width, locale: locale, accountCount: 1)
                 let unified = InboxListColumns(width: width, locale: locale, accountCount: marks.count)
                 XCTAssertEqual(single.accountWidth, 0)
-                XCTAssertEqual(unified.accountWidth, 24)
+                XCTAssertEqual(unified.accountWidth, width >= 720 ? 42 : 24)
                 XCTAssertEqual(unified.sender, single.sender, "Sender stays aligned as account labels appear")
                 XCTAssertEqual(unified.subject - single.subject, unified.accountWidth)
                 XCTAssertGreaterThanOrEqual(single.sender, 26)
@@ -2461,7 +2462,7 @@ final class InboxWindowTests: XCTestCase {
                 let actions = unified.hoverActions(in: content)
                 XCTAssertEqual(actions.upperBound, content)
                 XCTAssertEqual(actions, single.hoverActions(in: content))
-                let filing: CGFloat = content >= 720 ? 72 : InboxListColumns.toolWidth
+                let filing: CGFloat = content >= 720 ? 94 : InboxListColumns.toolWidth
                 XCTAssertEqual(actions.upperBound - actions.lowerBound, InboxListColumns.toolWidth * 3 + filing)
                 XCTAssertLessThanOrEqual(unified.time(in: content - filing) + unified.clock.width, content - filing)
                 let hoveredEnd = unified.textEnd(in: content, starred: true, attachment: true, tools: true)
@@ -2734,6 +2735,74 @@ final class InboxWindowTests: XCTestCase {
 
         override var isKeyWindow: Bool { pointer != nil || super.isKeyWindow }
         override var mouseLocationOutsideOfEventStream: NSPoint { pointer ?? NSPoint(x: -1, y: -1) }
+    }
+
+    func testDoubleClickOnDoneDoesNotFileTheConversationThatSlidesUp() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let content = NSHostingView(rootView: ConversationTable(compact: true).environment(mail))
+        let window = InboxTestWindow(contentRect: NSRect(x: 0, y: 0, width: 840, height: 440),
+                                     styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        window.contentView = content
+        window.orderForLayout()
+        defer { window.close() }
+
+        func click(_ key: MailKey, named label: String, count: Int) async throws {
+            try await ready(waitingFor: "conversation row") {
+                content.layoutSubtreeIfNeeded()
+                return self.line(for: key, in: content) != nil
+            }
+            let line = try XCTUnwrap(line(for: key, in: content))
+            let row = try XCTUnwrap(line.superview?.superview)
+            let scroll = try XCTUnwrap(line.enclosingScrollView)
+            let target = line.convert(NSPoint(x: line.bounds.maxX - 32, y: line.bounds.midY), to: nil)
+            try window.movePointer(in: scroll, to: target)
+            let button = try XCTUnwrap(row.subviews.compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == label })
+            XCTAssertEqual(button.title, label == "Mark done" ? "Done" : "Move to Inbox")
+            XCTAssertTrue(button.isEnabled)
+            XCTAssertTrue(button.bounds.contains(button.convert(target, from: nil)))
+            let hit = content.hitTest(content.superview?.convert(target, from: nil) ?? target)
+            XCTAssertTrue(hit === button, "Unexpected control under the pointer: \(String(describing: hit))")
+            let point = content.convert(target, from: nil)
+            try window.clickContent(point.x, content.isFlipped ? point.y : content.bounds.height - point.y,
+                                    clickCount: count)
+            if count == 1 {
+                try await ready(waitingFor: "conversation to leave the current folder") {
+                    !mail.fetching && !mail.rows.contains { $0.id == key }
+                }
+            } else {
+                // Check after the button's release animation could have fired the second action.
+                try await Task.sleep(for: .milliseconds(180))
+            }
+            let saved = await mail.waitForEdits()
+            XCTAssertTrue(saved)
+            try await ready { !mail.fetching }
+        }
+
+        let before = mail.rows.map(\.id)
+        let filed = try XCTUnwrap(before.first)
+        try await click(filed, named: "Mark done", count: 1)
+        try await ready(waitingFor: "first archive") { !mail.fetching && mail.rows.first?.id != filed }
+        XCTAssertEqual(mail.rows.map(\.id), Array(before.dropFirst()))
+        let receipt = try XCTUnwrap(mail.notice?.receipt)
+        let next = try XCTUnwrap(mail.rows.first?.id)
+        try await click(next, named: "Mark done", count: 2)
+        XCTAssertEqual(mail.undo, [receipt])
+        XCTAssertEqual(mail.rows.map(\.id), Array(before.dropFirst()))
+
+        mail.navigate(.archive, account: nil)
+        try await ready { !mail.fetching && mail.rows.contains { $0.id == filed } }
+        try await click(filed, named: "Move to Inbox", count: 1)
+        XCTAssertEqual(mail.notice?.message, "Moved to Inbox · Work")
+        XCTAssertFalse(mail.rows.contains { $0.id == filed }, "Restore did not remove this row from Done")
+        XCTAssertEqual(mail.undo.count, 2)
+        mail.navigate(.inbox, account: nil)
+        try await ready { !mail.fetching }
+        XCTAssertEqual(mail.rows.map(\.id), before)
+        await mail.engine?.shutdown()
     }
 
     func testStationaryPointerKeepsQuickActionsOnTheRowUnderItAfterScrollAndRefresh() async throws {
@@ -3401,6 +3470,9 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertEqual(session.sender, "alex@northwind.example")
         XCTAssertEqual(window.sheets.count, 0)
         let view = try XCTUnwrap(message(in: root))
+        XCTAssertNotNil(session.replyTarget, "The first editable frame should already show the message being answered")
+        let scroll = try XCTUnwrap(view.enclosingScrollView)
+        let top = scroll.convert(scroll.bounds, to: nil).maxY
         XCTAssertTrue(window.makeFirstResponder(view))
         let question = "Hi Maya,\n\nCould you hold the USD 650 quote until Friday afternoon?"
         view.insertText(question, replacementRange: NSRange(location: 0, length: 0))
@@ -3409,6 +3481,9 @@ final class InboxWindowTests: XCTestCase {
         let caret = NSRange(location: 12, length: 0)
         view.setSelectedRange(caret)
         try await record(window, "reply")
+        root.layoutSubtreeIfNeeded()
+        XCTAssertEqual(scroll.convert(scroll.bounds, to: nil).maxY, top, accuracy: 1,
+                       "The editor moved while typing the first reply")
         window.setContentSize(NSSize(width: 1350, height: 805))
         settings.set(true, forKey: "readerBesideList")
         try await ready { mail.showsSplitReader && view.convert(view.bounds, to: nil).minX > 480 }
@@ -4140,12 +4215,18 @@ final class InboxWindowTests: XCTestCase {
                         controls["inbox.selectAll"]?.isEmpty == false
                 }
                 let line = try XCTUnwrap(self.line(for: key, in: controller.view))
+                let labels = MailAccount.inboxLabels(mail.accounts)
+                for row in mail.rows.prefix(5) {
+                    let visible = try XCTUnwrap(self.line(for: row.id, in: controller.view))
+                    XCTAssertEqual(visible.content?.account, labels[row.accountId])
+                }
                 let button = try XCTUnwrap(line.superview as? ConversationLine.RowButton)
                 let row = try XCTUnwrap(button.superview)
                 let done = try XCTUnwrap(row.subviews.compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == "Mark done" })
                 XCTAssertTrue(done.isEnabled)
                 XCTAssertEqual(done.frame.width, InboxListColumns.filingWidth(in: button.frame.width))
-                XCTAssertEqual(done.title, "Mark done", "Expected a labeled action on the wide layout (row width \(button.frame.width))")
+                XCTAssertEqual(done.title, "Done", "Expected a labeled action on the wide layout (row width \(button.frame.width))")
+                XCTAssertNotNil(done.image)
                 try clickSelection()
                 try await ready(waitingFor: "Select all visible conversations") {
                     mail.selecting && mail.marked == Set(mail.rows.map(\.id))
@@ -4492,14 +4573,14 @@ final class InboxWindowTests: XCTestCase {
 }
 
 private extension NSWindow {
-    func clickContent(_ x: CGFloat, _ y: CGFloat, tracksMouse: Bool = false) throws {
+    func clickContent(_ x: CGFloat, _ y: CGFloat, tracksMouse: Bool = false, clickCount: Int = 1) throws {
         let content = try XCTUnwrap(contentView)
         content.layoutSubtreeIfNeeded()
         let point = content.convert(NSPoint(x: x, y: content.isFlipped ? y : content.bounds.height - y), to: nil)
         func mouse(_ type: NSEvent.EventType) throws -> NSEvent {
             try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: windowNumber,
-                context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+                context: nil, eventNumber: 1, clickCount: clickCount, pressure: 1))
         }
         let down = try mouse(.leftMouseDown)
         let up = try mouse(.leftMouseUp)

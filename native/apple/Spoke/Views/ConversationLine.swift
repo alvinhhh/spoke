@@ -51,14 +51,15 @@ struct InboxListColumns: Equatable {
     static let toolWidth: CGFloat = 29
     // Use the same width on selected and hovered rows. Moving the pointer
     // over a button must never change the action under it.
-    static func filingWidth(in width: CGFloat) -> CGFloat { width >= 720 ? 72 : toolWidth }
+    static func filingWidth(in width: CGFloat) -> CGFloat { width >= 720 ? 94 : toolWidth }
     static let iconSlot: CGFloat = 19
 
     init(width: CGFloat, locale: Locale, accountCount: Int) {
         clock = .init(locale: locale)
         leading = min(12, max(4, floor(width * 0.01)))
         trailing = leading + 12
-        accountWidth = accountCount < 2 ? 0 : 24 + 7 * CGFloat(max(0, String(accountCount).count - 2))
+        let mailbox: CGFloat = width >= 720 ? 42 : 24
+        accountWidth = accountCount < 2 ? 0 : mailbox + 7 * CGFloat(max(0, String(accountCount).count - 2))
         senderWidth = min(196, max(112, floor(width * 0.18)))
     }
 

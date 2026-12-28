@@ -19,6 +19,9 @@ class MailServer {
         var users = Files.readAllLines(Path.of("users"));
         var sender = mail.setUser(users.get(0), users.get(0), users.get(1));
         var recipient = mail.setUser(users.get(2), users.get(2), users.get(3));
+        var copy = mail.setUser(users.get(4), users.get(4), users.get(5));
+        var blind = mail.setUser(users.get(6), users.get(6), users.get(7));
+        var forward = mail.setUser(users.get(8), users.get(8), users.get(9));
         try {
             var folders = mail.getManagers().getImapHostManager();
             var archive = folders.createMailbox(sender, "Archive");
@@ -36,8 +39,16 @@ class MailServer {
             // Count messages independently of the client's Message-ID deduplication.
             if (folders.getInbox(sender).getMessageCount() != 1
                     || folders.getInbox(recipient).getMessageCount() != 2
-                    || archive.getMessageCount() != 0) {
-                throw new IllegalStateException("Expected one submission and two replies");
+                    || archive.getMessageCount() != 0
+                    || folders.getInbox(copy).getMessageCount() != 2
+                    || folders.getInbox(blind).getMessageCount() != 1
+                    || folders.getInbox(forward).getMessageCount() != 1) {
+                throw new IllegalStateException("Unexpected mailbox counts after replies and forward");
+            }
+            for (var message : mail.getReceivedMessages()) {
+                if (message.getHeader("Bcc") != null) {
+                    throw new IllegalStateException("Delivered message contains a Bcc header");
+                }
             }
         } finally {
             mail.stop();

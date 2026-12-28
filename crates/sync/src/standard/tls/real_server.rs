@@ -1,4 +1,4 @@
-//! An independent GreenMail server receives one submission into a second mailbox.
+//! GreenMail delivers one submission to the To, Cc and Bcc mailboxes.
 //! Only the TCP destination and trust root are test-specific.
 use super::*;
 use crate::DeliveryOptions;
@@ -27,7 +27,19 @@ fn smtp_delivery_over_imap_and_pop3() {
         PathBuf::from(std::env::var_os("SPOKE_MAIL_TEST_DIR").expect("missing test directory"));
     let users = Zeroizing::new(fs::read_to_string(dir.join("users")).unwrap());
     let fields = users.lines().collect::<Vec<_>>();
-    let &[sender, smtp_password, recipient, password] = fields.as_slice() else {
+    let &[
+        sender,
+        smtp_password,
+        recipient,
+        password,
+        cc,
+        cc_key,
+        blind,
+        blind_key,
+        _,
+        _,
+    ] = fields.as_slice()
+    else {
         panic!("invalid mailbox configuration");
     };
     let ports = fs::read_to_string(dir.join("ports")).unwrap();
@@ -77,6 +89,8 @@ fn smtp_delivery_over_imap_and_pop3() {
     let draft = Draft {
         account_id: account.id.clone(),
         to: recipient.into(),
+        cc: cc.into(),
+        bcc: blind.into(),
         subject: format!("Delivery {nonce:x}"),
         body: format!("Test {nonce:x}\n.Second line"),
         ..Draft::default()
@@ -94,35 +108,46 @@ fn smtp_delivery_over_imap_and_pop3() {
     )
     .expect("SMTP submission");
 
-    let (imap, _) = imap::page(
-        imap::Endpoint::new(Incoming::Implicit(open(imaps)), HOST),
-        recipient,
-        password,
-        "recipient",
-        None,
-        10,
-        false,
-    )
-    .expect("IMAP receive");
-    let (pop, _) = pop3::page(
-        Incoming::Implicit(open(pop3s)),
-        recipient,
-        password,
-        "recipient",
-        None,
-        10,
-    )
-    .expect("POP3 receive");
-    for (protocol, page) in [("IMAP", imap), ("POP3", pop)] {
-        assert_eq!(page.messages.len(), 1, "{protocol} message count");
-        let message = &page.messages[0];
-        assert!(message.internet_id == id, "{protocol} Message-ID");
-        assert!(message.from == sender, "{protocol} sender");
-        assert!(message.to == [recipient], "{protocol} recipient");
-        assert!(message.subject == draft.subject, "{protocol} subject");
-        assert!(
-            message.body.replace("\r\n", "\n").trim_end() == draft.body,
-            "{protocol} body"
-        );
+    for (role, address, key) in [
+        ("recipient", recipient, password),
+        ("cc", cc, cc_key),
+        ("blind", blind, blind_key),
+    ] {
+        let (imap, _) = imap::page(
+            imap::Endpoint::new(Incoming::Implicit(open(imaps)), HOST),
+            address,
+            key,
+            role,
+            None,
+            10,
+            false,
+        )
+        .expect("IMAP receive");
+        let (pop, _) = pop3::page(
+            Incoming::Implicit(open(pop3s)),
+            address,
+            key,
+            role,
+            None,
+            10,
+        )
+        .expect("POP3 receive");
+        for (protocol, page) in [("IMAP", imap), ("POP3", pop)] {
+            assert_eq!(page.messages.len(), 1, "{protocol} {role} message count");
+            let message = &page.messages[0];
+            assert!(message.internet_id == id, "{protocol} {role} Message-ID");
+            assert!(message.from == sender, "{protocol} {role} sender");
+            assert!(message.to == [recipient], "{protocol} {role} To");
+            assert!(message.cc == [cc], "{protocol} {role} Cc");
+            assert!(message.bcc.is_empty(), "{protocol} {role} Bcc");
+            assert!(
+                message.subject == draft.subject,
+                "{protocol} {role} subject"
+            );
+            assert!(
+                message.body.replace("\r\n", "\n").trim_end() == draft.body,
+                "{protocol} {role} body"
+            );
+        }
     }
 }

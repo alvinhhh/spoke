@@ -1,7 +1,6 @@
-//! GreenMail has two disposable users. The protocol check already sent one
-//! message to the second user. Reply through the app's outbox and read the
-//! first user's mailbox through both protocols, including after a restart.
-//! A final reply goes back over SMTP from the POP3 account.
+//! Five disposable GreenMail accounts exchange an original, a reply all,
+//! a private reply and a forward. Read delivered copies through both
+//! protocols after restarting the local outbox.
 use super::*;
 use spoke_sync::standard::Server;
 use std::{fs, path::PathBuf};
@@ -228,6 +227,8 @@ fn send_and_done(login: &Login<'_>, cache: &std::path::Path, id: &str, message: 
     )
     .unwrap();
     assert_eq!(reply["to"], message["from"]);
+    assert_eq!(reply["cc"], "");
+    assert_eq!(reply["bcc"], "");
     reply["body"] = json!(ANSWER);
     reply["sendAt"] = json!(now() + 1800);
     reply["revision"] = json!(1);
@@ -289,7 +290,19 @@ fn reply_through_outbox_after_restart() {
     let dir = PathBuf::from(std::env::var_os("SPOKE_MAIL_TEST_DIR").unwrap());
     let users = Zeroizing::new(fs::read_to_string(dir.join("users")).unwrap());
     let fields = users.lines().collect::<Vec<_>>();
-    let &[sender, sender_key, recipient, recipient_key] = fields.as_slice() else {
+    let &[
+        sender,
+        sender_key,
+        recipient,
+        recipient_key,
+        cc,
+        _,
+        blind,
+        blind_key,
+        forward,
+        forward_key,
+    ] = fields.as_slice()
+    else {
         panic!("missing test mailboxes");
     };
     let ports = fs::read_to_string(dir.join("ports")).unwrap();
@@ -312,14 +325,28 @@ fn reply_through_outbox_after_restart() {
     let id = responder.connect(&app);
     responder.sync(&app, &id, SyncMode::Foreground);
     let original = only_message(&app, &id);
+    assert!(original["cc"] == json!([cc]));
+    assert_eq!(original["canReplyAll"], true);
+    assert_eq!(original["bcc"], json!([]));
+    let hidden = server_message(&Login {
+        email: blind,
+        password: blind_key,
+        ..responder
+    });
+    assert!(hidden["to"] == json!([recipient]));
+    assert!(hidden["cc"] == json!([cc]));
+    assert_eq!(hidden["bcc"], json!([]));
+    assert_eq!(hidden["internetId"], original["internetId"]);
     let mut draft = dispatch(
         &app,
         json!({
-            "op":"compose","accountId":id,"threadId":original["threadId"],"mode":"reply"
+            "op":"compose","accountId":id,"threadId":original["threadId"],"mode":"replyAll"
         }),
     )
     .unwrap();
     assert!(draft["to"] == sender);
+    assert!(draft["cc"] == cc);
+    assert_eq!(draft["bcc"], "");
     draft["body"] = json!("This reply will be cancelled.");
     draft["revision"] = json!(1);
     let queue =
@@ -331,6 +358,8 @@ fn reply_through_outbox_after_restart() {
     });
     let mut restored = dispatch(&app, cancel.clone()).unwrap();
     assert_eq!(restored["body"], draft["body"]);
+    assert!(restored["cc"] == cc);
+    assert_eq!(restored["bcc"], "");
     let text = "Please print 200 copies.\n.Confirmed";
     restored["body"] = json!(text);
     restored["remindAt"] = json!(now() + 86_400);
@@ -380,6 +409,9 @@ fn reply_through_outbox_after_restart() {
         login.sync(&app, &id, SyncMode::Foreground);
         let message = only_message(&app, &id);
         assert!(message["from"] == recipient);
+        assert!(message["to"] == json!([sender]));
+        assert!(message["cc"] == json!([cc]));
+        assert_eq!(message["bcc"], json!([]));
         assert_eq!(message["subject"], restored["subject"]);
         assert_eq!(
             message["body"]
@@ -423,10 +455,63 @@ fn reply_through_outbox_after_restart() {
         answers.next().is_none(),
         "duplicate reply after rescheduling"
     );
-    assert_eq!(answer["from"], sender);
+    assert!(answer["from"] == sender);
+    assert!(answer["to"] == json!([recipient]));
+    assert_eq!(answer["cc"], json!([]));
+    assert_eq!(answer["bcc"], json!([]));
     assert_eq!(answer["body"].as_str().unwrap().trim_end(), ANSWER);
-    let file = dispatch(
+    verify_attachment(&app, &id, answer);
+
+    let mut draft = dispatch(
         &app,
+        json!({"op":"compose","accountId":id,"threadId":original["threadId"],"mode":"forward"}),
+    )
+    .unwrap();
+    for field in ["to", "cc", "bcc"] {
+        assert_eq!(draft[field], "");
+    }
+    assert!(draft["threadId"].is_null());
+    assert_eq!(draft["attachments"].as_array().unwrap().len(), 1);
+    assert!(draft["body"].as_str().unwrap().contains(ANSWER));
+    draft["to"] = json!(forward);
+    draft["revision"] = json!(1);
+    let ticket = dispatch(&app, json!({"op":"queue","draft":draft,"sender":recipient})).unwrap();
+    drop(app);
+    wait_for_delivery(&ticket);
+    responder.sync(&open(), &id, SyncMode::Background);
+    assert_eq!(
+        dispatch(&open(), json!({"op":"outbox"})).unwrap(),
+        json!([])
+    );
+
+    for (provider, incoming) in [(Provider::Imap, imap), (Provider::Pop3, pop)] {
+        let login = Login {
+            email: forward,
+            password: forward_key,
+            incoming,
+            provider,
+            ..responder
+        };
+        let cache = tempfile::tempdir().unwrap();
+        let receiver = Engine::open_connected(cache.path(), &[55; 32]).unwrap();
+        let receiver_id = login.connect(&receiver);
+        login.sync(&receiver, &receiver_id, SyncMode::Foreground);
+        let delivered = only_message(&receiver, &receiver_id);
+        assert!(delivered["from"] == recipient);
+        assert!(delivered["to"] == json!([forward]));
+        assert_eq!(delivered["cc"], json!([]));
+        assert_eq!(delivered["bcc"], json!([]));
+        assert_eq!(delivered["subject"], draft["subject"]);
+        assert!(delivered["body"].as_str().unwrap().contains(ANSWER));
+        assert_ne!(delivered["internetId"], answer["internetId"]);
+        verify_attachment(&receiver, &receiver_id, &delivered);
+    }
+}
+
+fn verify_attachment(app: &Engine, id: &str, answer: &Value) {
+    assert_eq!(answer["attachmentInfo"].as_array().unwrap().len(), 1);
+    let file = dispatch(
+        app,
         json!({
             "op":"attachment","accountId":id,"messageId":answer["id"],"index":0,
             "fileVersion":answer["attachmentInfo"][0]["version"]

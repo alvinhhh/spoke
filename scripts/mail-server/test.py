@@ -38,7 +38,8 @@ def greenmail(work):
 
 def identity(work):
     (work / "store-password").write_text(secrets.token_hex(24))
-    users = [f"{secrets.token_hex(12)}@example.test\n{secrets.token_hex(24)}\n" for _ in range(2)]
+    # Address/password pairs for sender, recipient, Cc, Bcc and forward destination.
+    users = [f"{secrets.token_hex(12)}@example.test\n{secrets.token_hex(24)}\n" for _ in range(5)]
     (work / "users").write_text("".join(users))
     store = ["-alias", "mail", "-storetype", "PKCS12", "-keystore", "server.p12",
              "-storepass:file", "store-password"]

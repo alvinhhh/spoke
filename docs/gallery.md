@@ -93,7 +93,7 @@ Press **C** to compose. In **All accounts**, choose the sending address first. S
 
 <p align="center">
   <a href="../.github/readme/mac-new-message.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@aab735ce187f19b75acb99fcc5d8cbd3fabd105f/.github/readme/mac-new-message.png" width="49%" alt="New message from Work with the Send later button next to Send"></a>
-  <a href="../.github/readme/mac-new-message-timed-compact.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@8bb5eb2aa34d66938f9dd770cb6fea54070f59d8/.github/readme/mac-new-message-timed-compact.png" width="49%" alt="A message set for tomorrow at 08:00 in a narrow Mac window"></a>
+  <a href="../.github/readme/mac-new-message-timed-compact.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a97c808c614fc5f35258a4ea2c15c3d31613a64c/.github/readme/mac-new-message-timed-compact.png" width="49%" alt="A message set for tomorrow at 08:00 in a narrow Mac window"></a>
 </p>
 
 ## Replies
@@ -132,21 +132,16 @@ On Mac, click **Undo send** or press **Z** to reopen the reply. If you move on t
 Choose **Send later** and pick a time. **Schedule** keeps the thread in your inbox. **Schedule & Done** moves the original messages to Done after delivery. New replies stay in the inbox.
 
 <p align="center">
-  <a href="../.github/readme/mac-scheduled-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@03065773de9bb73905c7623aa786e3ca3a994c12/.github/readme/mac-scheduled-reply.png" width="49%" alt="A scheduled Work reply with the delivery time above Schedule"></a>
-  <a href="../.github/readme/mac-scheduled-undo.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@03065773de9bb73905c7623aa786e3ca3a994c12/.github/readme/mac-scheduled-undo.png" width="49%" alt="The scheduled reply appears in the conversation with a shortcut to Outbox"></a>
+  <a href="../.github/readme/mac-scheduled-undo.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a97c808c614fc5f35258a4ea2c15c3d31613a64c/.github/readme/mac-scheduled-undo.png" width="49%" alt="The scheduled reply appears in the conversation with a shortcut to Outbox"></a>
+  <a href="../.github/readme/mac-edit-scheduled-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a97c808c614fc5f35258a4ea2c15c3d31613a64c/.github/readme/mac-edit-scheduled-reply.png" width="49%" alt="A canceled reply with its previous time available for rescheduling"></a>
 </p>
 
 <p align="center">
-  <a href="../.github/readme/mac-scheduled-outbox.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@03065773de9bb73905c7623aa786e3ca3a994c12/.github/readme/mac-scheduled-outbox.png" width="49%" alt="A scheduled reply showing the recipient, sending address and delivery time"></a>
-  <a href="../.github/readme/mac-change-time.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@03065773de9bb73905c7623aa786e3ca3a994c12/.github/readme/mac-change-time.png" width="49%" alt="Changing the delivery date and time for a Work reply"></a>
+  <a href="../.github/readme/mac-scheduled-outbox.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a97c808c614fc5f35258a4ea2c15c3d31613a64c/.github/readme/mac-scheduled-outbox.png" width="49%" alt="A scheduled reply showing the recipient, sending address and delivery time"></a>
+  <a href="../.github/readme/mac-change-time.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a97c808c614fc5f35258a4ea2c15c3d31613a64c/.github/readme/mac-change-time.png" width="49%" alt="The current delivery time and the proposed time one hour later"></a>
 </p>
 
-Open **Outbox** to check the sending address or **Change time** to reschedule. To rewrite the message, choose **Cancel & edit** in the conversation on Mac or iPhone, or **Cancel send** on Android or Windows. The Mac draft keeps the original time, but delivery stops until you schedule it again.
-
-<p align="center">
-  <a href="../.github/readme/mac-pending-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@03065773de9bb73905c7623aa786e3ca3a994c12/.github/readme/mac-pending-reply.png" width="49%" alt="Change time and Cancel &amp; edit in the conversation"></a>
-  <a href="../.github/readme/mac-edit-scheduled-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@03065773de9bb73905c7623aa786e3ca3a994c12/.github/readme/mac-edit-scheduled-reply.png" width="49%" alt="The same reply back in the composer with its original time"></a>
-</p>
+Check the sending address in the conversation or in **Outbox**. Choose **Change time** to reschedule. On Mac, **+1 hour** and **+1 day** start from the scheduled time. Choose **Cancel and edit** to stop delivery and reopen the draft.
 
 ## Saved drafts
 
@@ -199,7 +194,7 @@ Spoke checks the selected accounts before showing **Inbox clear**. If all remain
 Schedule a reply and set a reminder for later if no one responds. Open **Follow-ups** to finish or postpone a reminder.
 
 <p align="center">
-  <a href="../.github/readme/mac-composer-times.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@aab735ce187f19b75acb99fcc5d8cbd3fabd105f/.github/readme/mac-composer-times.png" width="49%" alt="Scheduled delivery and a follow-up in the Mac composer"></a>
+  <a href="../.github/readme/mac-composer-times.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a97c808c614fc5f35258a4ea2c15c3d31613a64c/.github/readme/mac-composer-times.png" width="49%" alt="Scheduled delivery and a follow-up in the Mac composer"></a>
   <a href="../.github/readme/mac-follow-ups.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/mac-follow-ups.png" width="49%" alt="An upcoming courier reminder with Done and Later controls"></a>
 </p>
 

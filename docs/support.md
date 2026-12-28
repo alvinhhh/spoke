@@ -24,7 +24,7 @@
 
 ## Drafts, sends and reminders
 
-Open **Drafts** on the device where you wrote the message. If you already scheduled it, open **Outbox** and choose **Cancel & edit** on Mac or iPhone, **Cancel send and edit** on Windows or **Cancel and edit** on Android. Once delivery starts, you can no longer recall it from Outbox.
+Open **Drafts** on the device where you wrote the message. If you already scheduled it, open **Outbox** and choose **Cancel and edit**. Once delivery starts, you can no longer recall it from Outbox.
 
 If another window changed or removed the draft while you were editing, keep the editor open until your text is saved.
 

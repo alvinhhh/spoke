@@ -101,7 +101,7 @@ internal const val ORGANIZE = "Auto-labels and cleanup"
                 if (unused.isNotEmpty()) item("suggestions") { Section("Suggested rules") }
                 items(unused, { "suggestion ${it.label}" }) { idea -> Line(idea.label, Modifier.animateItem(), idea.conditions) { labeling.edit(idea) } }
             }
-            item("cleanup") { Section("Cleanup"); Line("Archive older mail from one sender", detail = "You choose what to archive.") { asking = true } }
+            item("cleanup") { Section("Cleanup"); Line("Move older mail from one sender to Done") { asking = true } }
             if (index != null && index.undo.isNotEmpty()) {
                 item("changes") { Section("Labels added to existing mail") }
                 items(index.undo, { "change ${it.receipt}" }) { batch ->
@@ -114,7 +114,7 @@ internal const val ORGANIZE = "Auto-labels and cleanup"
     }
     if (asking) {
         var refused by remember { mutableStateOf(false) }
-        TextPrompt("Archive older mail", "Sender’s address", "Show mail", max = 320, keyboard = ADDRESS.copy(imeAction = ImeAction.Done),
+        TextPrompt("Move older mail to Done", "Sender’s address", "Show mail", max = 320, keyboard = ADDRESS.copy(imeAction = ImeAction.Done),
             problem = { if (refused && !validAddress(it)) "Enter a complete address." else null }, dismiss = { asking = false }) {
             // Asking again at once keeps the dialog and its text.
             if (validAddress(it)) labeling.cleanUp(it) else { refused = true; asking = true }
@@ -144,7 +144,7 @@ private fun LazyListScope.thread(vm: Mailbox, labeling: Labeling) {
     val sender = vm.messages.lastOrNull { mail -> mail.folder !in setOf("drafts", "sent") && labeling.account.addresses.none { it.equals(mail.from, true) } }?.from
     if (sender != null && validAddress(sender)) item("sender") {
         Line("Label mail from $sender") { labeling.edit(LabelRule(sender = sender)) }
-        Line("Archive older mail from $sender") { labeling.cleanUp(sender) }
+        Line("Move older mail from $sender to Done") { labeling.cleanUp(sender) }
     }
 }
 
@@ -212,13 +212,13 @@ private fun files(value: Boolean?) = when (value) { null -> "Any"; true -> "Only
     val rule = review.rule
     val matches = review.matches
     val count = review.selected.size
-    Frame(if (rule == null) "Archive older mail" else "Matching mail", vm::back, list.canScrollBackward, messages, modifier, actions = {
+    Frame(if (rule == null) "Move older mail to Done" else "Matching mail", vm::back, list.canScrollBackward, messages, modifier, actions = {
         if (matches.isNotEmpty()) TextButton(enabled = !labeling.busy, onClick = review::toggleAll) { Text(if (review.all) "Select none" else "Select all") }
     }, bottom = {
         if (matches.isNotEmpty()) ActionBar(Arrangement.SpaceBetween) {
             Text("$count of ${matches.size} selected", Modifier.padding(horizontal = 12.dp).semantics { liveRegion = LiveRegionMode.Polite },
                 style = MaterialTheme.typography.bodyMedium)
-            MainButton(if (rule == null) "Archive" else "Add label", Modifier.padding(horizontal = Edge - 12.dp), count > 0 && !labeling.busy) {
+            MainButton(if (rule == null) "Done" else "Add label", Modifier.padding(horizontal = Edge - 12.dp), count > 0 && !labeling.busy) {
                 if (rule == null) confirming = true else labeling.confirm()
             }
         }
@@ -235,21 +235,21 @@ private fun files(value: Boolean?) = when (value) { null -> "Any"; true -> "Only
                 }
             }
             if (review.found == null) { if (review.problem == null) item("loading") { Waiting() } }
-            else if (matches.isEmpty()) item("empty") { Empty(if (rule == null) "Nothing to archive" else "No matches without this label") }
+            else if (matches.isEmpty()) item("empty") { Empty(if (rule == null) "No older mail to move to Done" else "No matches without this label") }
             items(matches, { it.messageId }) { match ->
                 val sent = clock.sent(match.at, vm.minute)
                 Match(match.subject.ifBlank { "No subject" }, if (rule == null) sent else "${match.sender}, $sent", match.messageId in review.selected,
                     !labeling.busy, Modifier.animateItem()) { review.toggle(match) }
             }
             if (review.found?.hasMore == true) item("more") {
-                val done = if (rule == null) "archived" else "labeled"
+                val done = if (rule == null) "moved to Done" else "labeled"
                 Quiet("Only the newest ${matches.size} are listed. The next ones follow once some of these are $done.", Modifier.padding(top = 8.dp))
             }
         }
     }
-    if (confirming) Confirm(if (count == 1) "Archive 1 thread?" else "Archive $count threads?", (if (count == 1) "It moves" else "They move") + " from the inbox to Archive" +
-        if (labeling.account.sample || labeling.account.provider == Provider.pop3) " on this device only." else ", here and at the provider.",
-        "Archive", { confirming = false }) { labeling.confirm() }
+    if (confirming) Confirm(if (count == 1) "Mark 1 thread done?" else "Mark $count threads done?", (if (count == 1) "It moves" else "They move") + " from Inbox to Done" +
+        if (labeling.account.sample || labeling.account.provider == Provider.pop3) " on this device only." else " in Spoke. The change also syncs to the provider.",
+        "Done", { confirming = false }) { labeling.confirm() }
 }
 
 @Composable private fun Match(subject: String, detail: String, chosen: Boolean, enabled: Boolean, modifier: Modifier, toggle: () -> Unit) {

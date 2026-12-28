@@ -27,7 +27,7 @@ internal class ArchiveNotices(private val isShowing: (Notice) -> Boolean) {
 
     fun complete(number: Long, count: Int, name: String? = null, eligible: () -> Boolean = { false }, undo: () -> Unit) {
         if (count <= 0) return
-        val text = (if (count == 1) "Archived" else "$count threads archived") + " · #$number"
+        val text = (if (count == 1) "Done" else "$count threads done") + " · #$number"
         fun restore(shown: Notice) { if (isShowing(shown) && dismiss(shown)) undo() }
         lateinit var plain: Notice
         plain = Notice(text, "Undo") { restore(plain) }

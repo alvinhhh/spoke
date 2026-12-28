@@ -19,10 +19,12 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.error
 import androidx.compose.ui.semantics.heading
@@ -354,14 +356,27 @@ internal fun Throwable.connecting() = MailError(when (code) {
             Setup.Step.Address -> AddressStep(vm, setup)
             Setup.Step.Servers -> if (form != null) ServersStep(form, setup.known)
             Setup.Step.Connect -> when (setup.load) {
-                Setup.Load.Loading -> Note("Loading server settings…", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                Setup.Load.Loading -> Busy("Loading server settings…", color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Setup.Load.Failed -> Problem("Couldn’t load saved server settings.", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                 Setup.Load.Idle -> setup.confirmation?.let { ConnectStep(setup, it) }
             }
         }
-        setup.problem?.let { Problem(MailError(it).description, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
+        // An address that is not one is marked on its own field.
+        setup.problem?.takeUnless { setup.step == Setup.Step.Address && it == INCOMPLETE_ADDRESS }?.let {
+            Problem(MailError(it).description, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        }
     }
 }
+
+/** The engine's code for an address it cannot look up. */
+private const val INCOMPLETE_ADDRESS = "email"
+
+/** Something that is under way, beside the words that say what. */
+@Composable private fun Busy(text: String, modifier: Modifier = Modifier, color: Color = Color.Unspecified) =
+    Row(modifier, Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
+        CircularProgressIndicator(Modifier.size(20.dp).clearAndSetSemantics {}, strokeWidth = 2.dp)
+        Text(text, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, color, style = MaterialTheme.typography.bodyMedium)
+    }
 
 /** One filled button: the next step. */
 @Composable private fun SetupActions(vm: Mailbox, setup: Setup) {
@@ -373,8 +388,7 @@ internal fun Throwable.connecting() = MailError(when (code) {
         if (setup.load == Setup.Load.Failed) {
             MainButton("Try again", edge, true, setup::retryLoad)
         } else if (setup.connecting) {
-            Text("Connecting…", Modifier.padding(horizontal = 12.dp).semantics { liveRegion = LiveRegionMode.Polite },
-                style = MaterialTheme.typography.bodyMedium)
+            Busy("Connecting…", Modifier.padding(horizontal = 12.dp))
             TextButton(onClick = setup::stop) { Text("Cancel") }
         } else {
             if (editable) TextButton(onClick = setup::edit) { Text("Edit servers") }
@@ -410,16 +424,21 @@ private fun MailSettings.explanation(available: Boolean) = when {
 @Composable private fun AddressStep(vm: Mailbox, setup: Setup) {
     val focus = remember { FocusRequester() }
     LaunchedEffect(Unit) { focus.requestFocus() }
-    Input(setup.address, "Email address", KeyboardType.Email, Modifier.fillMaxWidth().focusRequester(focus), ImeAction.Go) { setup.find() }
-    setup.route?.let { route ->
+    val route = setup.route
+    Input(setup.address, "Email address", KeyboardType.Email, Modifier.fillMaxWidth().focusRequester(focus), ImeAction.Go,
+        hint = if (route == null) "Spoke looks up the mail servers for this address on this device." else null,
+        refused = setup.problem?.takeIf { it == INCOMPLETE_ADDRESS }?.let { MailError(it).description }) { setup.find() }
+    route?.let {
         Text(route.explanation(route.provider?.let(vm::available) == true),
             Modifier.padding(top = 16.dp).semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyLarge)
     }
 }
 
+/** [refused] says why the last attempt did not accept this field. */
 @Composable private fun Input(state: TextFieldState, label: String, type: KeyboardType, modifier: Modifier = Modifier,
-                              action: ImeAction = ImeAction.Next, digits: Boolean = false, hint: String? = null, perform: (() -> Unit)? = null) {
-    val issue = if (digits && state.number() == null) "Enter a port from 1 to 65535." else null
+                              action: ImeAction = ImeAction.Next, digits: Boolean = false, hint: String? = null, refused: String? = null,
+                              perform: (() -> Unit)? = null) {
+    val issue = refused ?: if (digits && state.number() == null) "Enter a port from 1 to 65535." else null
     val support = issue ?: hint
     OutlinedTextField(state, modifier.semantics { if (issue != null) error(issue) },
         label = { Text(label) }, lineLimits = TextFieldLineLimits.SingleLine, isError = issue != null,
@@ -494,7 +513,7 @@ private fun encryption(startTls: Boolean, incoming: Provider? = null) = when {
     val incoming = encryption(servers.incomingStartTls, servers.provider)
     Destination("Incoming mail", servers.incomingHost, "${servers.provider.protocol}, port ${servers.incomingPort}, $incoming", servers.username)
     Destination("Outgoing mail", servers.smtpHost, "SMTP, port ${servers.smtpPort}, ${encryption(servers.startTls)}", servers.smtpUsername)
-    if (setup.expected == null) Note(if (servers.provider == Provider.pop3) "Drafts, archiving, labels and other changes stay on this device." else "Drafts stay on this device.",
+    if (setup.expected == null) Note(if (servers.provider == Provider.pop3) "Drafts, moving mail to Done, labels and other changes stay on this device." else "Drafts stay on this device.",
         Modifier.padding(top = 8.dp))
     Row(Modifier.fillMaxWidth().padding(top = 8.dp).toggleable(separate, enabled = !setup.connecting, role = Role.Checkbox,
         onValueChange = setup::useDifferentSmtpPassword).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {

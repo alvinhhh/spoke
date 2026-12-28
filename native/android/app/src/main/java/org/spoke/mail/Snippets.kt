@@ -142,18 +142,37 @@ private fun findSnippets(rows: List<Snippet>, query: String): List<Snippet> {
     return names + bodies
 }
 
+private fun snippetIndex(rows: List<Snippet>, words: String, choice: String?): Int {
+    val picked = if (choice == null) -1 else rows.indexOfFirst { it.id == choice }
+    return if (picked < 0 && words.isNotEmpty() && rows.isNotEmpty()) 0 else picked
+}
+
 @Composable internal fun Snippets(engine: Engine, accountId: String, modifier: Modifier, dismiss: () -> Unit, insert: (String) -> Unit) {
     key(engine, accountId) {
         val session = remember { SnippetSession(engine, accountId) }
         val scope = rememberCoroutineScope()
         var search by remember { mutableStateOf(TextFieldValue()) }
+        var explicitSelection by remember(session.rows) { mutableStateOf<String?>(null) }
+        var inserted by remember { mutableStateOf(false) }
         val listState = rememberLazyListState()
         fun run(command: SnippetCommand) { scope.launch { session.request(command) } }
         LaunchedEffect(session) { session.request(SnippetCommand.List) }
         val rows = session.rows
         val query = search.text.trim()
         val matches = remember(rows, query) { findSnippets(rows.orEmpty(), query) }
-        LaunchedEffect(query) { listState.scrollToItem(0) }
+        val selectedIndex = snippetIndex(matches, query, explicitSelection)
+        val selected = matches.getOrNull(selectedIndex)
+        var displayedQuery by remember { mutableStateOf<String?>(null) }
+        LaunchedEffect(query, selectedIndex, selected?.id, session.edit) {
+            if (session.edit != null || matches.isEmpty()) return@LaunchedEffect
+            val layout = listState.layoutInfo
+            val item = layout.visibleItemsInfo.firstOrNull { it.key == selected?.id }
+            if (query != displayedQuery || item == null || item.offset < layout.viewportStartOffset ||
+                item.offset + item.size > layout.viewportEndOffset) {
+                listState.scrollToItem(selectedIndex.coerceAtLeast(0))
+            }
+            displayedQuery = query
+        }
         val ready = !session.busy && rows != null
         val form = session.edit
         val stale = session.stale
@@ -172,18 +191,47 @@ private fun findSnippets(rows: List<Snippet>, query: String): List<Snippet> {
         fun save() {
             if (form != null && canSave) run(SnippetCommand.Save(form.name, form.text, if (creating) null else form.original))
         }
-        fun insertFirstMatch() {
-            // The keyboard can commit new text and submit before the next composition.
-            if (session.edit != null || session.busy) return
+        fun updateSearch(value: TextFieldValue) {
+            search = value
+            val picked = explicitSelection ?: return
+            val row = session.rows?.find { it.id == picked }
+            val words = value.text.trim()
+            if (row == null || (!row.name.contains(words, ignoreCase = true) &&
+                    !row.text.contains(words, ignoreCase = true))) explicitSelection = null
+        }
+        fun moveSelection(direction: Int) {
             val current = session.rows ?: return
-            val words = search.text.trim().ifEmpty { return }
-            val first = findSnippets(current, words).firstOrNull() ?: return
-            if (words == query && listState.firstVisibleItemIndex > 0) {
-                scope.launch { listState.scrollToItem(0) }
+            val words = search.text.trim()
+            val found = findSnippets(current, words)
+            if (found.isEmpty()) return
+            val index = snippetIndex(found, words, explicitSelection)
+            val next = if (index < 0) {
+                if (direction > 0) 0 else found.lastIndex
+            } else (index + direction).coerceIn(0, found.lastIndex)
+            explicitSelection = found[next].id
+        }
+        fun insertRow(row: Snippet) {
+            if (inserted || session.edit != null || session.busy || session.rows?.contains(row) != true) return
+            inserted = true
+            insert(row.text)
+            dismiss()
+        }
+        fun insertSelection() {
+            // The keyboard can commit new text and submit before the next composition.
+            if (search.composition != null) return
+            val current = session.rows ?: return
+            val words = search.text.trim()
+            if (current !== rows || session.edit != null || session.busy) return
+            val found = if (words == query) matches else findSnippets(current, words)
+            val index = snippetIndex(found, words, explicitSelection)
+            val row = found.getOrNull(index) ?: return
+            // After browsing further down, show what Search will insert first.
+            // A keyboard can commit a new query and submit it in the same frame.
+            if (words == query && listState.layoutInfo.visibleItemsInfo.none { it.key == row.id }) {
+                scope.launch { listState.scrollToItem(index) }
                 return
             }
-            insert(first.text)
-            dismiss()
+            insertRow(row)
         }
 
         BackHandler(onBack = ::close)
@@ -248,20 +296,28 @@ private fun findSnippets(rows: List<Snippet>, query: String): List<Snippet> {
                             val searchFocus = remember { FocusRequester() }
                             var searchFocused by remember { mutableStateOf(false) }
                             var accepting by remember { mutableStateOf(false) }
-                            TextField(search, { search = it }, Modifier.fillMaxWidth().focusRequester(searchFocus)
+                            TextField(search, ::updateSearch, Modifier.fillMaxWidth().focusRequester(searchFocus)
                                 .onFocusChanged {
                                     searchFocused = it.isFocused
                                     if (!searchFocused) accepting = false
                                 }
                                 .onPreviewKeyEvent { event ->
-                                    if (searchFocused && (event.key == Key.Enter || event.key == Key.NumPadEnter) &&
-                                        !event.isCtrlPressed && !event.isMetaPressed && !event.isAltPressed && !event.isShiftPressed) {
+                                    val unmodified = !event.isCtrlPressed && !event.isMetaPressed &&
+                                        !event.isAltPressed && !event.isShiftPressed
+                                    if (searchFocused && unmodified && search.composition == null &&
+                                        !session.busy && (event.key == Key.DirectionDown || event.key == Key.DirectionUp)) {
+                                        if (event.type == KeyEventType.KeyDown) {
+                                            moveSelection(if (event.key == Key.DirectionDown) 1 else -1)
+                                        }
+                                        true
+                                    } else if (searchFocused && unmodified &&
+                                        (event.key == Key.Enter || event.key == Key.NumPadEnter)) {
                                         if (event.type == KeyEventType.KeyDown) {
                                             accepting = search.composition == null
                                             accepting
                                         } else if (event.type == KeyEventType.KeyUp && accepting) {
                                             accepting = false
-                                            if (search.composition == null) insertFirstMatch()
+                                            if (search.composition == null) insertSelection()
                                             true
                                         } else false
                                     } else false
@@ -269,21 +325,21 @@ private fun findSnippets(rows: List<Snippet>, query: String): List<Snippet> {
                                 label = { Text("Find a snippet") }, singleLine = true,
                                 trailingIcon = if (search.text.isNotEmpty()) {
                                     {
-                                        IconButton(onClick = { search = TextFieldValue(); searchFocus.requestFocus() }) {
+                                        IconButton(onClick = { updateSearch(TextFieldValue()); searchFocus.requestFocus() }) {
                                             Icon(Icons.Outlined.Close, contentDescription = "Clear search")
                                         }
                                     }
                                 } else null,
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                                keyboardActions = KeyboardActions(onSearch = { insertFirstMatch() }))
+                                keyboardActions = KeyboardActions(onSearch = { insertSelection() }))
                             Spacer(Modifier.height(8.dp))
                         }
                         if (rows.isEmpty()) Text("No snippets")
                         else if (matches.isEmpty()) Text("No matches.", notice)
                         else LazyColumn(state = listState) {
                             items(matches, key = { it.id }) { row ->
-                                SnippetRow(row, ready, highlighted = query.isNotEmpty() && row.id == matches.first().id,
-                                    insert = { insert(row.text); dismiss() },
+                                SnippetRow(row, ready, highlighted = row.id == selected?.id,
+                                    insert = { insertRow(row) },
                                     edit = { session.show(SnippetSession.Edit(row)) }, delete = { run(SnippetCommand.Delete(row)) })
                             }
                         }

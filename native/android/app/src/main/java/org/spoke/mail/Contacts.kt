@@ -8,6 +8,7 @@ import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.Row as HStack
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -117,21 +118,31 @@ internal class ContactSelection(val source: ContactSource, val info: ContactCont
 }
 
 @Composable internal fun ContactPane(vm: Mailbox, modifier: Modifier = Modifier) {
-    key(vm, vm.visit) {
+    var opens by remember(vm, vm.filter) { mutableStateOf(false) }
+    val showingOpens = opens && vm.recentOpens.enabled
+    key(vm, vm.filter) {
         Column(modifier.background(MaterialTheme.colorScheme.surfaceContainerLow)
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical))
-            .semantics { paneTitle = "Contact" }.verticalScroll(rememberScrollState()).padding(vertical = 20.dp)) {
-            Heading("Contact", Modifier.padding(horizontal = Edge).padding(bottom = 16.dp))
-            ContactContent(vm)
+            .semantics { paneTitle = if (showingOpens) "Recent opens" else "Contact" }
+            .verticalScroll(rememberScrollState()).padding(vertical = 20.dp)) {
+            if (vm.recentOpens.enabled) ContactTabs(showingOpens, contact = { opens = false }) {
+                opens = true; vm.recentOpens.open()
+            } else Heading("Contact", Modifier.padding(horizontal = Edge).padding(bottom = 16.dp))
+            if (showingOpens) RecentOpensContent(vm, vm.recentOpens) else key(vm.visit) { ContactContent(vm) }
         }
     }
 }
 
 @Composable internal fun ContactSheet(vm: Mailbox, dismiss: () -> Unit) {
+    var opens by remember(vm, vm.filter) { mutableStateOf(false) }
+    val showingOpens = opens && vm.recentOpens.enabled
     Sheet(dismiss) { leave ->
-        Box(Modifier.fillMaxWidth().semantics { paneTitle = "Contact" }) {
+        Box(Modifier.fillMaxWidth().semantics { paneTitle = if (showingOpens) "Recent opens" else "Contact" }) {
             Column(Modifier.fillMaxWidth()) {
-                ContactContent(vm, leave, dismiss)
+                if (vm.recentOpens.enabled) ContactTabs(showingOpens, Modifier.padding(end = 48.dp), contact = { opens = false }) {
+                    opens = true; vm.recentOpens.open()
+                }
+                if (showingOpens) RecentOpensContent(vm, vm.recentOpens, opened = dismiss) else ContactContent(vm, leave, dismiss)
             }
             Box(Modifier.align(Alignment.TopEnd).padding(end = 8.dp)) {
                 Hint("Close contact") {
@@ -140,6 +151,21 @@ internal class ContactSelection(val source: ContactSource, val info: ContactCont
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable private fun ContactTabs(opens: Boolean, modifier: Modifier = Modifier, contact: () -> Unit, activity: () -> Unit) {
+    Column(modifier.fillMaxWidth().padding(bottom = 12.dp)) {
+        HStack(Modifier.selectableGroup()) {
+            Tab(selected = !opens, onClick = contact, modifier = Modifier.weight(1f), text = {
+                Text("Contact", Modifier.semantics { heading() })
+            })
+            Tab(selected = opens, onClick = activity, modifier = Modifier.weight(1f), text = { Text("Opens") })
+        }
+        Box(Modifier.fillMaxWidth().height(2.dp)) {
+            HorizontalDivider(Modifier.fillMaxWidth(0.5f).align(if (opens) Alignment.CenterEnd else Alignment.CenterStart),
+                thickness = 2.dp, color = MaterialTheme.colorScheme.primary)
         }
     }
 }

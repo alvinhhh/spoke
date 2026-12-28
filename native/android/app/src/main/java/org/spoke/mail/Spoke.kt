@@ -12,7 +12,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 internal enum class Swipe(val title: String) {
-    Archive("Archive"), Trash("Trash"), Read("Mark read or unread"), Star("Star"), Off("Off")
+    Archive("Done"), Trash("Trash"), Read("Mark read or unread"), Star("Star"), Off("Off")
 }
 internal enum class InboxPreview(val lines: Int, val title: String) {
     None(0, "None"), One(1, "1 line"), Two(2, "2 lines");

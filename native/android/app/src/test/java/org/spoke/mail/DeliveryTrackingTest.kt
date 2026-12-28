@@ -112,6 +112,31 @@ class DeliveryTrackingTest {
 
     // Settings of a mailbox
 
+    @Test fun sampleOpensUseConfirmedLocalConfigurationAndKeepReceiptsIndependent() = runTest {
+        val it = setup()
+        val page = it.window(); runCurrent()
+        page.requestReceipts(true); runCurrent()
+        page.showSampleOpens(true); runCurrent()
+        assertEquals(settings(pixel = true, receipt = true), page.settings)
+        assertEquals(TrackingCommand.Configure(SERVICE, true, true, confirmed = true).fields,
+            JsonObject(it.calls("configure").last().filterKeys { key -> key != "op" && key != "accountId" }))
+        page.showSampleOpens(false); runCurrent()
+        assertEquals(settings(pixel = false, receipt = true), page.settings)
+        assertEquals(JsonPrimitive(false), it.calls("configure").last()["pixel"])
+        page.showSampleOpens(true); runCurrent()
+        assertEquals(settings(pixel = true, receipt = true), page.settings)
+        assertTrue(it.calls("refresh").isEmpty() && it.calls("revoke").isEmpty())
+    }
+
+    @Test fun sampleOpensCannotConfigureARealAccount() = runTest {
+        val it = setup(sample = false)
+        val page = it.window(); runCurrent()
+        val before = page.settings
+        page.showSampleOpens(true); runCurrent()
+        assertEquals(before, page.settings)
+        assertTrue(it.calls("configure").isEmpty())
+    }
+
     @Test fun receiptsNeedNoServiceAndStayWhenItIsDisconnected() = runTest {
         val it = setup()
         val page = it.window(); runCurrent()

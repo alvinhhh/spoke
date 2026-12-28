@@ -1,0 +1,350 @@
+package org.spoke.mail
+
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.encodeToJsonElement
+import org.junit.Assert.*
+import org.junit.Test
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class SendUndoTest {
+    private fun TestScope.open(host: TestHost): Mailbox {
+        host.fake.install()
+        return Mailbox(host, host.engine, host.scope, Settings(sample = true), host.fake.accounts.toList()) { _, _ -> }
+            .also { runCurrent() }
+    }
+
+    private fun TestScope.prepare(vm: Mailbox, subject: String, account: String = "work", due: Long? = null): Draft {
+        vm.compose(account, Mode.new, vm.account(account)!!.email)
+        runCurrent()
+        val editor = requireNotNull(vm.editor)
+        editor.edit { copy(to = "maya@paper.example", subject = subject, body = "Message for $subject", sendAt = due) }
+        runCurrent()
+        return editor.draft
+    }
+
+    private fun TestScope.queueReply(host: TestHost, vm: Mailbox, account: String): Draft {
+        vm.narrow(account)
+        val message = host.fake.messages.first { it.accountId == account && it.folder == "inbox" }
+        val thread = ThreadKey(account, message.threadId)
+        vm.open(thread)
+        runCurrent()
+        vm.compose(account, Mode.reply, vm.account(account)!!.email)
+        runCurrent()
+        val editor = requireNotNull(vm.editor)
+        editor.edit { copy(body = "Reply from $account") }
+        runCurrent()
+        val reply = editor.draft
+        assertEquals(thread, reply.key)
+        vm.send()
+        runCurrent()
+        assertNull(vm.editor)
+        assertEquals("queued", vm.outbox.single { it.draftId == reply.id }.state)
+        return reply
+    }
+
+    @Test fun switchingMailboxesLetsMeUndoBothRepliesWithoutCancellingTheOtherTicket() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        val work = queueReply(host, vm, "work")
+        val workUndo = requireNotNull(vm.notice)
+        val personal = queueReply(host, vm, "personal")
+        val personalUndo = requireNotNull(vm.notice)
+        val queued = vm.outbox.associateBy { it.accountId }
+        assertFalse(vm.finishSendNotice(workUndo, performed = true))
+        vm.narrow("work"); runCurrent()
+        assertFalse(vm.finishSendNotice(personalUndo, performed = true))
+        assertTrue(vm.finishSendNotice(workUndo, performed = true))
+        vm.narrow("personal")
+        assertTrue(vm.finishSendNotice(personalUndo, performed = true))
+        runCurrent()
+
+        val cancellations = host.fake.operations("cancelSend")
+        assertEquals(2, cancellations.size)
+        listOf(work, personal).zip(cancellations).forEach { (reply, request) ->
+            assertEquals(JsonPrimitive(reply.accountId), request["accountId"])
+            assertEquals(JsonPrimitive(reply.id), request["draftId"])
+            assertEquals(JsonPrimitive(queued.getValue(reply.accountId).ticket), request["ticket"])
+            assertEquals(reply, host.fake.drafts[reply.id])
+        }
+        assertEquals(personal, vm.editor!!.draft)
+        assertNull(vm.sendUndo)
+        assertTrue(vm.outbox.isEmpty())
+    }
+
+    @Test fun returningAfterTheCountdownOnlyDeliversTheReplyThatWasNotUndone() = runTest {
+        var seconds = 0L
+        val host = TestHost(backgroundScope, StandardTestDispatcher(testScheduler)) { seconds }
+        val vm = open(host)
+        val active = backgroundScope.launch { vm.foreground() }
+        runCurrent()
+        val work = queueReply(host, vm, "work")
+        val workUndo = requireNotNull(vm.notice)
+        val personal = queueReply(host, vm, "personal")
+        val personalUndo = requireNotNull(vm.notice)
+        personalUndo.perform(); runCurrent()
+        assertEquals(personal, vm.editor!!.draft)
+        vm.closeEditor(); runCurrent()
+        vm.narrow(null); runCurrent()
+        assertSame(workUndo, vm.notice)
+        active.cancel(); runCurrent()
+        assertFalse(vm.visible)
+
+        // The clocks advance while the app's delayed callbacks are suspended.
+        seconds = 12
+        backgroundScope.launch { vm.foreground() }
+        runCurrent()
+        assertTrue(vm.visible)
+        assertNull(vm.sendUndo)
+        workUndo.perform()
+        personalUndo.perform()
+        advanceTimeBy(2_500); runCurrent()
+        assertEquals(2, host.fake.operations("queue").size)
+        assertEquals(JsonPrimitive(personal.id), host.fake.operations("cancelSend").single()["draftId"])
+        assertEquals(personal, host.fake.drafts[personal.id])
+        assertTrue(vm.outbox.isEmpty())
+        val sent = host.fake.messages.single { it.folder == "sent" && it.body == work.body }
+        assertEquals(work.key, ThreadKey(sent.accountId, sent.threadId))
+        assertFalse(host.fake.messages.any { it.folder == "sent" && it.body == personal.body })
+    }
+
+    @Test fun onlyDurableEnqueueLeavesDraftsAndTheSnackbarAndOutboxShareOneCancellation() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        vm.show(Place.Drafts)
+        val draft = prepare(vm, "Private subject")
+        val editor = vm.editor
+        vm.send(); vm.send()
+        assertSame(editor, vm.editor)
+        assertNull(vm.sendUndo)
+        runCurrent()
+        assertNull(vm.editor)
+        assertEquals(Place.Mail, vm.place)
+        assertEquals(1, host.fake.operations("queue").size)
+        val item = vm.outbox.single()
+        val shown = requireNotNull(vm.notice)
+        assertSame(shown, vm.sendUndo)
+        assertFalse(shown.text.contains(draft.subject))
+        assertTrue(vm.finishSendNotice(shown, performed = true))
+        assertFalse(vm.finishSendNotice(shown, performed = true))
+        shown.perform()
+        vm.recover(item)
+        runCurrent()
+        val request = host.fake.operations("cancelSend").single()
+        assertEquals(JsonPrimitive(item.accountId), request["accountId"])
+        assertEquals(JsonPrimitive(item.draftId), request["draftId"])
+        assertEquals(JsonPrimitive(item.ticket), request["ticket"])
+        assertEquals(draft, vm.editor!!.draft)
+        assertTrue(vm.outbox.isEmpty())
+        assertNull(vm.sendUndo)
+        vm.send(); runCurrent()
+        shown.perform(); runCurrent()
+        assertNotEquals(item.ticket, vm.outbox.single().ticket)
+        assertEquals(1, host.fake.operations("cancelSend").size)
+    }
+
+    @Test fun firstSendCompletesFirst() = rapidCompletions(newestFirst = false)
+    @Test fun secondSendCompletesFirst() = rapidCompletions(newestFirst = true)
+
+    private fun rapidCompletions(newestFirst: Boolean) = runTest {
+        val host = testHost()
+        host.fake.install()
+        val work = host.fake.accounts.first { it.id == "work" }
+        val personal = host.fake.accounts.first { it.id == "personal" }
+        val first = Outbox(work.id, "shared", "One", NOW + 10, "queued", "same-ticket")
+        val second = first.copy(accountId = personal.id, subject = "Two")
+        val taken = mutableListOf<Outbox>()
+        lateinit var offers: SendNotices
+        offers = SendNotices(backgroundScope, host, { true }) { shown -> offers.take(shown)?.let { taken += it } }
+        val one = offers.submit()
+        val two = offers.submit()
+        fun firstReady() = offers.complete(one, work, first, "Sending")
+        fun secondReady() = offers.complete(two, personal, second, "Sending")
+        if (newestFirst) secondReady() else firstReady()
+        val early = requireNotNull(offers.current)
+        if (newestFirst) firstReady() else secondReady()
+        val latest = requireNotNull(offers.current)
+        assertEquals("Sending · #2", latest.text)
+        if (newestFirst) assertSame(early, latest) else {
+            early.perform()
+            assertTrue(taken.isEmpty())
+        }
+        latest.perform(); latest.perform()
+        assertEquals(listOf(second), taken)
+        val remaining = requireNotNull(offers.current)
+        assertNotSame(latest, remaining)
+        remaining.perform(); remaining.perform()
+        assertEquals(listOf(second, first), taken)
+        assertNull(offers.current)
+    }
+
+    @Test fun twoRapidUndosRestoreBothAndOnlyTheLatestRequestOpensAnEditor() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        val first = prepare(vm, "First")
+        vm.send(); runCurrent()
+        val older = vm.notice!!
+        val second = prepare(vm, "Second")
+        vm.send(); runCurrent()
+        val newer = vm.notice!!
+        assertNotEquals(older.text, newer.text)
+        older.perform()
+        assertSame(newer, vm.notice)
+        newer.perform()
+        assertSame(older, vm.notice)
+        older.perform()
+        runCurrent()
+        assertEquals(listOf(second.id, first.id).map { JsonPrimitive(it) },
+            host.fake.operations("cancelSend").map { it["draftId"] })
+        assertEquals(first, vm.editor!!.draft)
+        assertEquals(second, host.fake.drafts[second.id])
+        assertTrue(vm.outbox.isEmpty())
+        assertNull(vm.sendUndo)
+    }
+
+    @Test fun staleActionsCannotCrossAnAccountOrAnInterveningNotice() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        val draft = prepare(vm, "Work")
+        vm.send(); runCurrent()
+        val shown = vm.notice!!
+        vm.narrow("personal"); runCurrent()
+        assertNull(vm.sendUndo)
+        shown.perform()
+        vm.recover(vm.outbox.single())
+        vm.narrow("work"); runCurrent()
+        vm.show(Place.Settings); vm.back()
+        vm.notice = Notice("Search saved")
+        shown.perform(); runCurrent()
+        assertTrue(host.fake.operations("cancelSend").isEmpty())
+        vm.notice = null
+        assertSame(shown, vm.notice)
+        shown.perform()
+        vm.compose("work", Mode.new, vm.account("work")!!.email)
+        runCurrent()
+        assertNotEquals(draft.id, vm.editor!!.draft.id)
+        assertEquals(draft, host.fake.drafts[draft.id])
+        assertEquals("Not sent. The message is in Drafts.", vm.notice?.text)
+        assertEquals(1, host.fake.operations("cancelSend").size)
+    }
+
+    @Test fun aHiddenOfferAndAScheduledOfferExpireIndependently() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        prepare(vm, "First")
+        vm.send(); runCurrent()
+        val first = vm.notice!!
+        advanceTimeBy(3_000)
+        val scheduled = prepare(vm, "Later", due = NOW + 40)
+        vm.send(); runCurrent()
+        val second = vm.notice!!
+        assertTrue(second.text.startsWith("Scheduled"))
+        advanceTimeBy(7_000); runCurrent()
+        first.perform()
+        assertSame(second, vm.notice)
+        advanceTimeBy(3_000); runCurrent()
+        assertNull(vm.notice)
+        second.perform(); runCurrent()
+        assertTrue(host.fake.operations("cancelSend").isEmpty())
+        assertEquals(2, vm.outbox.size)
+        vm.recover(vm.outbox.single { it.draftId == scheduled.id }); runCurrent()
+        assertEquals(scheduled, vm.editor!!.draft)
+    }
+
+    @Test fun deadlineIsCheckedAtTapEvenBeforeTheTimerRuns() = runTest {
+        var seconds = 0L
+        val host = TestHost(backgroundScope, StandardTestDispatcher(testScheduler)) { seconds }
+        val vm = open(host)
+        prepare(vm, "Delayed")
+        vm.send(); runCurrent()
+        val shown = vm.notice!!
+        seconds = 10
+        shown.perform(); runCurrent()
+        assertNull(vm.sendUndo)
+        assertTrue(host.fake.operations("cancelSend").isEmpty())
+    }
+
+    @Test fun dismissalOrAChangedOutboxRowRetiresOnlyThatTicket() = runTest {
+        for (change in listOf("dismiss", "missing", "replace", "sending", "failed", "uncertain")) {
+            val host = testHost()
+            val vm = open(host)
+            val draft = prepare(vm, change)
+            vm.send(); runCurrent()
+            val shown = vm.notice!!
+            val item = vm.outbox.single()
+            when (change) {
+                "dismiss" -> assertTrue(vm.finishSendNotice(shown, performed = false))
+                "missing" -> host.fake.outbox.clear()
+                "replace" -> host.fake.outbox[draft.id] = item.copy(ticket = "another-ticket")
+                else -> host.fake.outbox[draft.id] = item.copy(state = change)
+            }
+            vm.loadBoxes(); runCurrent()
+            shown.perform(); runCurrent()
+            assertNull(vm.sendUndo)
+            assertTrue(host.fake.operations("cancelSend").isEmpty())
+            assertNull(vm.editor)
+            if (change == "failed") {
+                vm.recover(vm.outbox.single()); runCurrent()
+                assertEquals(draft, vm.editor!!.draft)
+            }
+        }
+    }
+
+    @Test fun aLostCancellationResponseNeverQueuesAnotherCopyOrReplaysUndo() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        val draft = prepare(vm, "Lost response")
+        vm.send(); runCurrent()
+        val shown = vm.notice!!
+        host.fake.loseReply += "cancelSend"
+        shown.perform(); runCurrent()
+        shown.perform(); runCurrent()
+        assertNull(vm.editor)
+        assertNull(vm.sendUndo)
+        assertEquals("Couldn’t confirm Undo. Check Drafts, Outbox and Sent.", vm.notice?.text)
+        assertEquals(draft.id, vm.drafts.single().id)
+        assertTrue(vm.outbox.isEmpty())
+        assertEquals(1, host.fake.operations("cancelSend").size)
+        assertEquals(1, host.fake.operations("queue").size)
+    }
+
+    @Test fun aLateCancellationErrorCannotReplaceANewerAction() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        prepare(vm, "In flight")
+        vm.send(); runCurrent()
+        val shown = vm.notice!!
+        host.fake.failures["cancelSend"] = "uncertain"
+        shown.perform()
+        val next = Notice("Follow-up done", "Undo")
+        vm.notice = next
+        runCurrent()
+        assertSame(next, vm.notice)
+        assertNull(vm.editor)
+        assertEquals(1, host.fake.operations("cancelSend").size)
+        assertEquals(1, vm.outbox.size)
+    }
+
+    @Test fun failedOrAmbiguousQueueRepliesNeverOfferUndo() = runTest {
+        for (state in listOf("failed", "uncertain", "queued")) {
+            val host = testHost()
+            val vm = open(host)
+            val draft = prepare(vm, state)
+            host.fake.answers["queue"] = Json.encodeToJsonElement(Outbox(draft.accountId, draft.id, draft.subject,
+                NOW + 10, state, if (state == "queued") "" else "ticket"))
+            vm.send(); vm.send(); runCurrent()
+            assertNull(vm.sendUndo)
+            assertNull(vm.editor)
+            assertEquals("Open Outbox", vm.notice?.action)
+            assertEquals(1, host.fake.operations("queue").size)
+            assertTrue(host.fake.operations("cancelSend").isEmpty())
+        }
+    }
+}

@@ -68,7 +68,7 @@ class ArchiveReceiptTest {
             main.release(if (secondFirst) 1 else 0)
             runCurrent()
             val first = vm.notice!!
-            assertEquals("Archived · #${if (secondFirst) 2 else 1}", first.text)
+            assertEquals("Done · #${if (secondFirst) 2 else 1}", first.text)
             main.release()
             runCurrent()
             assertSame(first, vm.notice)
@@ -80,7 +80,7 @@ class ArchiveReceiptTest {
             assertTrue(host.fake.thread(restored).all { it.folder == "inbox" })
             assertTrue(host.fake.thread(waiting).all { it.folder == "archive" })
             val next = vm.notice!!
-            assertEquals("Archived · #${if (secondFirst) 1 else 2}", next.text)
+            assertEquals("Done · #${if (secondFirst) 1 else 2}", next.text)
             first.perform()
             runCurrent()
             assertEquals(1, host.fake.operations("undo").size)
@@ -101,7 +101,7 @@ class ArchiveReceiptTest {
             vm.change(vm.settings.copy(preview = InboxPreview.None))
             fixture.main.release()
             runCurrent()
-            assertEquals("Archived · #1", vm.notice!!.text)
+            assertEquals("Done · #1", vm.notice!!.text)
             fixture.main.holding = false
             vm.notice!!.perform()
             runCurrent()
@@ -124,7 +124,7 @@ class ArchiveReceiptTest {
         assertTrue(fixture.fake.mutationCounts.isEmpty())
         assertEquals(3, fixture.fake.operations("mutate").size)
         assertEquals(2, fixture.fake.messages.count { it.folder == "archive" })
-        assertEquals("2 threads archived · #1", vm.notice!!.text)
+        assertEquals("2 threads done · #1", vm.notice!!.text)
         vm.notice!!.perform()
         runCurrent()
         assertEquals(listOf("receipt-3", "receipt-1"), fixture.fake.operations("undo").map { it.getValue("receipt").jsonPrimitive.content })
@@ -140,7 +140,7 @@ class ArchiveReceiptTest {
         assertNull(fixture.vm.notice)
         fixture.vm.act(Target.One(weekend), Mutation.archive)
         runCurrent()
-        assertEquals("Archived · #2", fixture.vm.notice!!.text)
+        assertEquals("Done · #2", fixture.vm.notice!!.text)
         fixture.vm.notice!!.perform()
         runCurrent()
         assertEquals(1, fixture.fake.operations("undo").size)
@@ -164,7 +164,7 @@ class ArchiveReceiptTest {
             vm.notice = null
             send.perform()
             assertTrue(canceled)
-            assertEquals("Archived · #1", vm.notice?.text)
+            assertEquals("Done · #1", vm.notice?.text)
             assertTrue(fixture.fake.operations("undo").isEmpty())
         } finally { fixture.main.resume() }
     }
@@ -186,7 +186,7 @@ class ArchiveReceiptTest {
         assertSame(first, vm.notice)
         vm.notice!!.perform()
         runCurrent()
-        assertEquals("Archived · #2", vm.notice!!.text)
+        assertEquals("Done · #2", vm.notice!!.text)
         vm.notice!!.perform()
         runCurrent()
         assertEquals(2, fixture.fake.operations("undo").size)
@@ -200,7 +200,7 @@ class ArchiveReceiptTest {
         runCurrent()
         val first = vm.notice!!
         assertTrue(vm.finishArchiveNotice(first, performed = false))
-        assertEquals("Archived · #2", vm.notice!!.text)
+        assertEquals("Done · #2", vm.notice!!.text)
         first.perform()
         runCurrent()
         assertTrue(fixture.fake.operations("undo").isEmpty())

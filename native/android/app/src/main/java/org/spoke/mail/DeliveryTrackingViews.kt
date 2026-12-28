@@ -53,10 +53,13 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable internal fun TrackingPage(vm: Mailbox, account: Account, messages: SnackbarHostState, modifier: Modifier = Modifier, close: () -> Unit) {
     val state = vm.tracking.of(account)
+    val opens = vm.opens.of(account)
     val clock = rememberClock()
     val list = rememberLazyListState()
     var connecting by rememberSaveable { mutableStateOf(false) }
+    var showingOpens by remember(account.id) { mutableStateOf(false) }
     LaunchedEffect(state) { state.load() }
+    LaunchedEffect(opens, vm.accounts) { opens.select(account.id, vm.accounts, force = true) }
     BackHandler(onBack = close)
     Scaffold(modifier, topBar = {
         Bar(list.canScrollBackward) {
@@ -67,29 +70,33 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
     }, snackbarHost = { SnackbarHost(messages) }) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(top = padding.calculateTopPadding()), list, PaddingValues(bottom = padding.calculateBottomPadding() + 24.dp)) {
             item("defaults") { TrackingDefaults(state, account, sheet = connecting) { state.forgetProblem(); connecting = true } }
-            item("about") {
-                Column(Modifier.fillMaxWidth().padding(horizontal = Edge).padding(top = 24.dp), Arrangement.spacedBy(4.dp)) {
-                    Heading("Tracked messages")
-                    TrackingNote("A load does not prove that someone read the message. Scanners, privacy proxies and forwarded copies can load the image. " +
-                        "Mail apps can block or cache it.")
-                    TrackingNote(if (account.sample) "Sample mail is simulated and never contacts the image service." else "Results change only when you check them.")
+            if (opens.enabled) item("opens") { Line("Recent opens", onClick = { showingOpens = true }) }
+            if (!account.sample) {
+                item("about") {
+                    Column(Modifier.fillMaxWidth().padding(horizontal = Edge).padding(top = 24.dp), Arrangement.spacedBy(4.dp)) {
+                        Heading("Tracked messages")
+                        TrackingNote("A load does not prove that someone read the message. Scanners, privacy proxies and forwarded copies can load the image. " +
+                            "Mail apps can block or cache it.")
+                        TrackingNote("Results change only when you check them.")
+                    }
                 }
-            }
-            val images = state.images
-            if (images?.isEmpty() == true) item("empty") { Empty("No tracked messages") }
-            items(images.orEmpty(), { it.eventId }) { ImageRow(state, it, clock, vm.minute) }
-            // One problem at a time. If the settings could not be read either, the top of the page says so.
-            val problem = state.unlisted.takeIf { state.unread == null }
-            if (problem != null) item("problem") {
-                Problem("The list may be out of date. ${MailError(problem).description}", Modifier.padding(horizontal = Edge), "Try again", perform = state::load)
-            } else if (state.more) item("more") {
-                TextButton(state::loadMore, Modifier.padding(horizontal = Edge - 12.dp, vertical = 8.dp), !state.reading) {
-                    Text(if (state.reading) "Loading…" else "Load more")
+                val images = state.images
+                if (images?.isEmpty() == true) item("empty") { Empty("No tracked messages") }
+                items(images.orEmpty(), { it.eventId }) { ImageRow(state, it, clock, vm.minute) }
+                // One problem at a time. If the settings could not be read either, the top of the page says so.
+                val problem = state.unlisted.takeIf { state.unread == null }
+                if (problem != null) item("problem") {
+                    Problem("The list may be out of date. ${MailError(problem).description}", Modifier.padding(horizontal = Edge), "Try again", perform = state::load)
+                } else if (state.more) item("more") {
+                    TextButton(state::loadMore, Modifier.padding(horizontal = Edge - 12.dp, vertical = 8.dp), !state.reading) {
+                        Text(if (state.reading) "Loading…" else "Load more")
+                    }
                 }
             }
         }
     }
-    if (connecting) ServiceSheet(state) { state.forgetProblem(); connecting = false }
+    if (connecting && !account.sample) ServiceSheet(state) { state.forgetProblem(); connecting = false }
+    if (showingOpens) RecentOpensSheet(vm, opens) { showingOpens = false }
 }
 
 @Composable private fun TrackingDefaults(state: MailboxTracking, account: Account, sheet: Boolean, service: () -> Unit) {
@@ -101,15 +108,20 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
         val shown = state.saving ?: state.settings
         if (shown != null) {
             val origin = shown.origin
-            Line("Image service", detail = origin?.let(::serviceName) ?: "Not set up", onClick = service)
-            if (origin != null) TrackingSwitch("Track image loads", shown.pixel, !state.slow, "Adds an invisible image to each message", change = state::trackImages)
+            if (account.sample) {
+                TrackingSwitch("Show sample opens", shown.pixel, !state.slow,
+                    "Simulated image loads; no service is contacted", change = state::showSampleOpens)
+            } else {
+                Line("Image service", detail = origin?.let(::serviceName) ?: "Not set up", onClick = service)
+                if (origin != null) TrackingSwitch("Track image loads", shown.pixel, !state.slow, "Adds an invisible image to each message", change = state::trackImages)
+            }
             TrackingSwitch("Request read receipts", shown.receipt, !state.slow, "Recipients or their mail apps can decline", change = state::requestReceipts)
         }
         val live = edge.semantics { liveRegion = LiveRegionMode.Polite }
         if (state.slow) TrackingNote("Saving…", live)
         // The sheet shows it while it is open.
         if (!sheet) state.unsaved?.let { Problem("Not saved. ${settingsTrouble(it)}", live) }
-        TrackingNote("You can change this for each message while writing. In mail you receive, Spoke loads no remote images and sends no read receipts.",
+        if (!account.sample) TrackingNote("You can change this for each message while writing. In mail you receive, Spoke loads no remote images and sends no read receipts.",
             edge.padding(top = 4.dp))
     }
 }
@@ -214,8 +226,8 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
 @Composable internal fun TrackingRows(tracking: DraftTracking, enabled: Boolean) {
     val shown = tracking.shown ?: return
     val origin = shown.origin
-    if (shown.pixel && origin != null) Extra("Tracks image loads through ${serviceName(origin)}" + if (shown.sample) " (simulated)" else "",
-        "Do not track image loads", enabled) { tracking.trackImages(false) }
+    if (shown.pixel && origin != null) Extra(if (shown.sample) "Simulates image loads" else "Tracks image loads through ${serviceName(origin)}",
+        if (shown.sample) "Do not simulate image loads" else "Do not track image loads", enabled) { tracking.trackImages(false) }
     if (shown.receipt) Extra("Requests a read receipt", "Do not request a read receipt", enabled) { tracking.requestReceipt(false) }
 }
 
@@ -223,7 +235,7 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
 internal fun trackingItems(tracking: DraftTracking): Array<Item> {
     val shown = tracking.shown ?: return emptyArray()
     return listOfNotNull(
-        if (shown.origin != null && !shown.pixel) Item("Track image loads") { tracking.trackImages(true) } else null,
+        if (shown.origin != null && !shown.pixel) Item(if (shown.sample) "Simulate image loads" else "Track image loads") { tracking.trackImages(true) } else null,
         if (!shown.receipt) Item("Request read receipt") { tracking.requestReceipt(true) } else null,
     ).toTypedArray()
 }

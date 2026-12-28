@@ -1,0 +1,160 @@
+package org.spoke.mail
+
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModelProvider
+import androidx.test.core.app.ActivityScenario
+import kotlinx.serialization.json.*
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(application = TestApp::class, qualifiers = "w1440dp-h900dp-land-mdpi")
+class RecentOpensScreenTest {
+    @get:Rule val rule = createEmptyComposeRule()
+    private val host get() = (RuntimeEnvironment.getApplication() as TestApp).host
+    private val fake get() = host.fake
+    private val width = mutableStateOf(1440.dp)
+    private lateinit var activity: ActivityScenario<MainActivity>
+    private fun button(text: String) = rule.onNode(hasText(text) and hasClickAction())
+    private fun start(enabled: Boolean = true, thread: String? = null, recipientCount: Int = 3) {
+        fake.install()
+        if (enabled) fake.tracking.connect("work")
+        fake.openActivity.rows += OpenActivityRow("work", "event", "hidden@example.org", recipientCount, "Group proof", NOW - 100, NOW, true, thread)
+        activity = ActivityScenario.launch(MainActivity::class.java)
+        activity.onActivity {
+            val shell = ViewModelProvider(it, Shell.Factory)[Shell::class.java]
+            it.setContent {
+                SpokeTheme { Box(Modifier.fillMaxSize()) { Box(Modifier.width(width.value)) { Home(shell) } } }
+            }
+        }
+        rule.waitForIdle()
+    }
+    @After fun stop() { if (::activity.isInitialized) activity.close() }
+    private fun resize(dp: Int) { rule.runOnIdle { width.value = dp.dp }; rule.waitForIdle() }
+    private fun back() { activity.onActivity { it.onBackPressedDispatcher.onBackPressed() }; rule.waitForIdle() }
+    private fun refreshed() = fake.operations("openActivity").filter { it["refresh"] == JsonPrimitive(true) }
+
+    @Test fun opensIsHiddenWithoutTrackingInBothWideAndPhoneLayouts() {
+        start(enabled = false)
+        rule.onNode(hasText("Contact") and isHeading()).assertIsDisplayed()
+        button("Opens").assertDoesNotExist()
+        assertTrue(refreshed().isEmpty())
+        resize(411)
+        rule.onNodeWithContentDescription("More").performClick()
+        button("Recent opens").assertDoesNotExist()
+        assertTrue(refreshed().isEmpty())
+    }
+
+    @Test fun unknownRecipientsShowSentMessageWithoutAnIdentity() {
+        start(recipientCount = 0)
+        button("Opens").performClick()
+        rule.onNodeWithText("Sent message", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("To 0 recipients", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("hidden@example.org", substring = true).assertDoesNotExist()
+    }
+
+    @Test fun wideTabShowsMailboxGroupCountSampleAndExpandableFirstLoadWithoutAddresses() {
+        start()
+        assertTrue(refreshed().isEmpty())
+        button("Opens").assertIsDisplayed().performClick().assertIsSelected()
+        assertEquals(1, refreshed().size)
+        assertEquals(JsonNull, refreshed().single()["accountId"])
+        rule.onNodeWithText("Image loads can come from proxies or scanners and do not prove a message was read.").assertIsDisplayed()
+        rule.onNodeWithText("From alex@northwind.example").assertIsDisplayed()
+        button("Group proof").assertHasClickAction().assertIsDisplayed()
+        rule.onNodeWithText("To 3 recipients", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("Sample", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("hidden@example.org", substring = true).assertDoesNotExist()
+        rule.onNodeWithText("Latest image load", substring = true, useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithContentDescription("Latest image load", substring = true).assertExists()
+        rule.onNodeWithText("First image load", substring = true).assertDoesNotExist()
+        rule.onNodeWithContentDescription("Show image load details").assertHeightIsAtLeast(48.dp).performClick()
+        rule.onNodeWithText("First image load", substring = true, useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("Simulated image loads", useUnmergedTree = true).assertIsDisplayed()
+        assertEquals(1, refreshed().size)
+        rule.onNodeWithContentDescription("Refresh recent opens").performClick()
+        assertEquals(2, refreshed().size)
+        button("Contact").performClick()
+        button("Opens").performClick()
+        assertEquals(3, refreshed().size)
+    }
+
+    @Test fun phoneMenuOpensTheSameHistoryAndDismissesWithoutChangingTheMailbox() {
+        start()
+        resize(411)
+        rule.onNodeWithContentDescription("More").performClick()
+        button("Recent opens").performClick()
+        button("Group proof").assertIsDisplayed()
+        rule.onNodeWithText("All accounts").assertExists()
+        assertEquals(1, refreshed().size)
+        rule.onNodeWithContentDescription("Close recent opens").assertHeightIsAtLeast(48.dp).performClick()
+        button("Group proof").assertDoesNotExist()
+        assertEquals(1, refreshed().size)
+    }
+
+    @Test fun thePhoneContactSheetIncludesTheSameConditionalOpensTab() {
+        start()
+        resize(411)
+        button(fake.thread(ThreadKey("work", "quote")).last().subject).performClick()
+        rule.onNodeWithContentDescription("More").performClick()
+        button("Contact").performClick()
+        button("Opens").performClick().assertIsSelected()
+        button("Group proof").assertIsDisplayed()
+        assertEquals(1, refreshed().size)
+        rule.onNodeWithContentDescription("Close contact").performClick()
+        button("Group proof").assertDoesNotExist()
+        rule.onNodeWithContentDescription("Back").assertIsDisplayed()
+    }
+
+    @Test fun trackingSettingsOfferTheirOwnScopedHistoryAndDisableItWhenTrackingIsOff() {
+        start()
+        resize(411)
+        rule.onNodeWithContentDescription("More").performClick()
+        button("Settings").performClick()
+        rule.onNode(hasText("Work") and hasText("Image loads") and hasClickAction()).performScrollTo().performClick()
+        rule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Recent opens"))
+        button("Recent opens").performClick()
+        button("Group proof").assertIsDisplayed()
+        assertEquals(JsonPrimitive("work"), refreshed().single()["accountId"])
+        rule.onNodeWithText("From alex@northwind.example", useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithContentDescription("Close recent opens").performClick()
+        rule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Show sample opens"))
+        rule.onNode(hasText("Show sample opens") and isToggleable()).performClick().assertIsOff()
+        button("Recent opens").assertDoesNotExist()
+        back(); back()
+        resize(1440)
+        button("Opens").assertDoesNotExist()
+        assertEquals(1, refreshed().size)
+    }
+
+    @Test fun linkedPhoneRowsJumpToTheCachedConversationAndCloseTheHistory() {
+        start(thread = "quote")
+        resize(411)
+        rule.onNodeWithContentDescription("More").performClick()
+        button("Recent opens").performClick()
+        button("Group proof").performClick()
+        rule.onNodeWithContentDescription("Close recent opens").assertDoesNotExist()
+        rule.onNodeWithContentDescription("Back").assertIsDisplayed()
+        activity.onActivity {
+            val vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!
+            assertEquals(ThreadKey("work", "quote"), vm.opened)
+            assertNull(vm.filter)
+        }
+    }
+}

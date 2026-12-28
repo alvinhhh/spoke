@@ -73,6 +73,60 @@ internal class DevicePermissions(engine: Engine, val runtime: DeviceRuntime) {
     }
 }
 
+/** Warning previews are advisory and belong to one exact version of the review text. */
+internal class DeviceReviewWarnings(
+    private val scope: CoroutineScope, private val worker: CoroutineDispatcher = Dispatchers.Default,
+) {
+    private var work: Job? = null
+    private var revision = 0L
+    private var reviewed by mutableStateOf<String?>(null)
+    private var values by mutableStateOf<List<DeviceWarning>>(emptyList())
+    private var failure by mutableStateOf<String?>(null)
+    private var busy by mutableStateOf(false)
+
+    fun warnings(message: String) = if (reviewed == message) values else emptyList()
+    fun problem(message: String) = if (reviewed == message) failure else null
+    fun pending(message: String) = message.isNotBlank() && (reviewed != message || busy)
+
+    fun begin(message: String, warnings: List<DeviceWarning>) {
+        cancel()
+        reviewed = message
+        values = warnings
+    }
+
+    fun update(message: String, current: () -> Boolean, preview: suspend () -> List<DeviceWarning>) {
+        cancel()
+        val expected = revision
+        reviewed = message
+        if (message.isBlank()) return
+        busy = true
+        work = scope.launch {
+            try {
+                if (!current()) return@launch
+                val result = withContext(worker) { delay(300); preview() }
+                ensureActive()
+                if (revision == expected && current()) values = result
+            } catch (e: CancellationException) { throw e }
+            catch (_: Exception) {
+                ensureActive()
+                if (revision == expected && current()) failure = "Couldn’t refresh warnings. Check the edited message."
+            } finally {
+                if (revision == expected) busy = false
+            }
+        }
+    }
+
+    fun cancel() {
+        revision++
+        work?.cancel()
+        work = null
+        reviewed = null
+        values = emptyList()
+        failure = null
+        busy = false
+    }
+}
+
 /** One active review. No model call can save, queue or send mail. */
 internal class DeviceWriter(
     private val host: Host, private val scope: CoroutineScope, private val access: DevicePermissions,
@@ -87,6 +141,8 @@ internal class DeviceWriter(
     private var modelVersion = -1L
     private var permission = -1L
     private var closed = false
+    private var reviewObserver: Job? = null
+    private val reviewWarnings = DeviceReviewWarnings(scope)
     var task by mutableStateOf(WritingTask.write)
     val instruction = TextFieldState()
     var step by mutableStateOf(WriterStep.Task); private set
@@ -97,6 +153,12 @@ internal class DeviceWriter(
     var proposal by mutableStateOf<DeviceProposal?>(null); private set
     var message by mutableStateOf(TextFieldState()); private set
     var problem by mutableStateOf<String?>(null); private set
+    val warnings get() = if (step == WriterStep.Review && preview != null && !closed)
+        reviewWarnings.warnings(message.text.toString()) else emptyList()
+    val warningProblem get() = if (step == WriterStep.Review && preview != null && !closed)
+        reviewWarnings.problem(message.text.toString()) else null
+    val warningsPending get() = step == WriterStep.Review && preview != null && !closed &&
+        reviewWarnings.pending(message.text.toString())
 
     private var granting = false
     private val observe = scope.launch {
@@ -197,6 +259,7 @@ internal class DeviceWriter(
             proposal = result
             message = TextFieldState(result.message)
             step = WriterStep.Review
+            observeWarnings(result, basis)
             expire(result.expiresAt)
         }
     }
@@ -206,11 +269,35 @@ internal class DeviceWriter(
         val edited = message.text.toString()
         if (step != WriterStep.Review || problem != null || preview == null ||
             edited.isBlank() || !current(answer.expiresAt)) return
+        stopWarnings()
         run(WriterStep.Checking) {
             val checked = client.check(id, answer, basis, edited)
             currentCoroutineContext().ensureActive()
             if (current(answer.expiresAt)) editor.finishWriting(checked.body)
         }
+    }
+
+    private fun observeWarnings(answer: DeviceProposal, original: Draft) {
+        stopWarnings()
+        reviewWarnings.begin(answer.message, answer.warnings)
+        reviewObserver = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            var previous = answer.message
+            snapshotFlow { message.text.toString() }.collect { edited ->
+                if (edited != previous) {
+                    previous = edited
+                    reviewWarnings.update(edited, current = {
+                        proposal === answer && basis === original && step == WriterStep.Review &&
+                            message.text.toString() == edited && preview != null && current(answer.expiresAt)
+                    }) { client.preview(id, answer, original, edited).warnings }
+                }
+            }
+        }
+    }
+
+    private fun stopWarnings() {
+        reviewObserver?.cancel()
+        reviewObserver = null
+        reviewWarnings.cancel()
     }
 
     private suspend fun expire(at: Long) {
@@ -223,6 +310,7 @@ internal class DeviceWriter(
     }
 
     private fun invalidate(reason: String?) {
+        stopWarnings()
         work?.cancel()
         work = null
         preview?.let { forget(it.requestId) }

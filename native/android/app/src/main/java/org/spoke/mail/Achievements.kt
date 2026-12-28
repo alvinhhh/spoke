@@ -20,36 +20,73 @@ import kotlinx.coroutines.launch
 
 /** What the engine last said about cleared inboxes, by account. Nothing here counts anything itself. */
 internal class InboxRecords(
-    private val host: Host, private val organizer: Organizer, private val scope: CoroutineScope, private val accounts: () -> List<Account>,
+    private val host: Host, private val organizer: Organizer, private val scope: CoroutineScope,
+    private val required: (String) -> Boolean = { false }, private val accounts: () -> List<Account>,
 ) {
     var histories by mutableStateOf(emptyMap<String, InboxHistory>()); private set
     /** Error codes of failed looks, by account. */
     var problems by mutableStateOf(emptyMap<String, String>()); private set
     private var reader: Job? = null
+    private var generation = 0L
+    var reading by mutableStateOf(false); private set
 
     private suspend fun ask(id: String, action: HistoryAction) {
         val answer = organizer.history(id, action, host.now())
         histories = histories + (id to answer)
         problems = problems - id
     }
-    /** Looks at the accounts that keep count, or at [all]. The first look also gives the engine this device's time zone. */
+    /** Reads counting accounts, the empty Inbox scope, or [all]. Status reads leave paused history paused. */
     fun refresh(all: Boolean = false) {
         reader?.cancel()
+        val request = ++generation
+        reading = true
         reader = scope.launch {
-            for (account in accounts()) if (all || histories[account.id]?.enabled != false) try { ask(account.id, HistoryAction.status) }
-            catch (e: CancellationException) { throw e }
-            catch (e: Exception) { problems = problems + (account.id to e.code) }
+            try {
+                for (account in accounts()) if (all || required(account.id) || histories[account.id]?.enabled != false) try { ask(account.id, HistoryAction.status) }
+                catch (e: CancellationException) { throw e }
+                catch (e: Exception) { problems = problems + (account.id to e.code) }
+            } finally { if (generation == request) reading = false }
         }
     }
     fun change(id: String, action: HistoryAction, failed: (Throwable) -> Unit) {
         // An older look must not cover the answer.
         reader?.cancel()
+        val request = ++generation
+        reading = true
         scope.launch {
             try { ask(id, action) }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { failed(e) }
+            finally { if (generation == request) reading = false }
         }
     }
+}
+
+internal enum class InboxEmptyState(val title: String, val detail: String? = null) {
+    Clear("Inbox clear"),
+    Checking("Checking Inbox"),
+    Partial("No downloaded mail in Inbox"),
+    Unconfirmed("No downloaded mail in Inbox", "Waiting for a complete sync."),
+    Unavailable("Inbox status unavailable", "Refresh Inbox or check account settings."),
+    HiddenMail("No visible mail in Inbox", "Snoozed mail stays in the inbox count."),
+}
+
+/** A cleared view is only a cleared Inbox when every visible account confirms it. Counting days is optional. */
+internal fun Mailbox.emptyInboxState(): InboxEmptyState {
+    val shown = accounts.filter { filter == null || it.id == filter }
+    val page = page ?: return InboxEmptyState.Checking
+    if (shown.isEmpty() || problem != null || listProblem != null || shown.any { account ->
+        account.id in records.problems || sync.health[account.id]?.let {
+            (it.problem != null && it.problem != "offline") || (it.status?.failed ?: 0) > 0 || it.status?.addressChange != null
+        } == true
+    }) return InboxEmptyState.Unavailable
+    if (page.offline || shown.any { sync.health[it.id]?.problem == "offline" }) return InboxEmptyState.Partial
+    if (page.incomplete || page.more) return InboxEmptyState.Partial
+    if (inboxSettling || shown.any { records.histories[it.id] == null }) return InboxEmptyState.Checking
+    val histories = shown.map { records.histories.getValue(it.id) }
+    if (histories.any { !it.complete }) return InboxEmptyState.Unconfirmed
+    if (histories.any { it.inboxCount != 0L }) return InboxEmptyState.HiddenMail
+    return InboxEmptyState.Clear
 }
 
 private fun days(count: Int) = if (count == 1) "1 day" else "$count days"
@@ -73,6 +110,7 @@ internal fun Mailbox.clearedInboxes(): List<String> {
     if (folder != Folder.inbox || terms.isNotEmpty() || page?.incomplete == true || page?.offline == true) return emptyList()
     val shown = accounts.filter { filter == null || it.id == filter }
     return shown.mapNotNull { account ->
+        if (account.id in records.problems || sync.health[account.id]?.problem != null) return@mapNotNull null
         val run = records.histories[account.id]?.takeIf { it.enabled && it.complete && it.today && it.inboxCount == 0L }?.run ?: return@mapNotNull null
         if (shown.size == 1) run else "${labels[account.id]}: $run"
     }

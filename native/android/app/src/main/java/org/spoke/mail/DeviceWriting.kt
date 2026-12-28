@@ -31,6 +31,7 @@ import kotlinx.serialization.json.*
 }
 
 @Serializable private class DeviceConsent(val enabled: Boolean)
+@Serializable internal class DeviceWarningPreview(val warnings: List<DeviceWarning>)
 
 /** Only the local deviceModel commands. The caller runs the model and owns review and saving. */
 internal class DeviceWriting(private val engine: Engine) {
@@ -56,6 +57,17 @@ internal class DeviceWriting(private val engine: Engine) {
     private fun verify(accountId: String, draft: Draft) {
         if (draft.accountId != accountId) throw MailError("wrongAccount")
         match(draft.id.isNotBlank() && draft.revision >= 0)
+    }
+
+    private fun verify(accountId: String, proposal: DeviceProposal, draft: Draft) {
+        verify(accountId, draft)
+        match(proposal.accountId == accountId && proposal.draftId == draft.id && proposal.threadId == draft.threadId)
+        match(proposal.proposalId.isNotBlank() && draft.revision >= proposal.revision && draft.revision < Long.MAX_VALUE)
+    }
+
+    private fun verify(warnings: List<DeviceWarning>) {
+        match(warnings.size <= 12 && warnings.all { it.kind.isNotBlank() && it.text.isNotBlank() &&
+            it.text.codePointCount(0, it.text.length) <= 80 })
     }
 
     private fun JsonObjectBuilder.preview(draft: Draft) {
@@ -95,17 +107,27 @@ internal class DeviceWriting(private val engine: Engine) {
         with(proposal) {
             match(proposalId.isNotBlank() && expiresAt > 0 && revision == draft.revision && sourceIds == request.sourceIds)
             match(message.isNotBlank() && this.text.startsWith(message))
-            match(warnings.size <= 12 && warnings.all { it.kind.isNotBlank() && it.text.isNotBlank() &&
-                it.text.codePointCount(0, it.text.length) <= 80 })
+            verify(warnings)
         }
         return proposal.copy(accountId = accountId, draftId = draft.id, threadId = draft.threadId)
     }
 
+    suspend fun preview(accountId: String, proposal: DeviceProposal, draft: Draft, message: String): DeviceWarningPreview =
+        withContext(Dispatchers.Default) {
+            verify(accountId, proposal, draft)
+            if (message.isBlank()) throw MailError("invalid")
+            val result = call<DeviceWarningPreview>(accountId, "preview") {
+                put("proposalId", proposal.proposalId)
+                put("draft", codec.encodeToJsonElement(draft))
+                if (message != proposal.message) put("message", message)
+            }
+            verify(result.warnings)
+            result
+        }
+
     suspend fun check(accountId: String, proposal: DeviceProposal, draft: Draft, message: String): Draft =
         withContext(Dispatchers.Default) {
-            verify(accountId, draft)
-            match(proposal.accountId == accountId && proposal.draftId == draft.id && proposal.threadId == draft.threadId)
-            match(draft.revision >= proposal.revision && draft.revision < Long.MAX_VALUE)
+            verify(accountId, proposal, draft)
             if (message.isBlank()) throw MailError("invalid")
             val updated = call<Draft>(accountId, "check") {
                 put("proposalId", proposal.proposalId)

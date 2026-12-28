@@ -225,7 +225,7 @@ class OrganizationTest {
         review.toggleAll()
         page.confirm(); runCurrent()
         val first = vm.notice!!
-        assertEquals("100 threads archived · #1", first.text)
+        assertEquals("100 threads done · #1", first.text)
         assertEquals(30 to emptySet<String>(), review.matches.size to review.selected)
         assertFalse(review.found!!.hasMore)
         review.toggleAll(); page.confirm(); runCurrent()
@@ -234,7 +234,7 @@ class OrganizationTest {
         assertSame(first, vm.notice)
         first.perform(); runCurrent()
         assertEquals(30, host.fake.messages.count { it.folder == "archive" && it.accountId == "personal" })
-        assertEquals("30 threads archived · #2", vm.notice?.text)
+        assertEquals("30 threads done · #2", vm.notice?.text)
         vm.notice!!.perform(); runCurrent()
         assertEquals(0, host.fake.messages.count { it.folder == "archive" && it.accountId == "personal" })
     }
@@ -258,7 +258,7 @@ class OrganizationTest {
         val request = host.fake.operations("cleanupArchive").single()
         assertEquals(listOf("personal", "news@studio.example") to listOf("thread3", "thread1"),
             listOf(request.text("accountId"), request.text("sender")) to request.getValue("threadIds").jsonArray.map { it.jsonPrimitive.content })
-        assertEquals("2 threads archived · #1" to "Undo", vm.notice!!.text to vm.notice!!.action)
+        assertEquals("2 threads done · #1" to "Undo", vm.notice!!.text to vm.notice!!.action)
         // The thread underneath is gone from the inbox like after any other archiving.
         assertNull(vm.opened)
         assertFalse(first in vm.keys())
@@ -429,7 +429,7 @@ class OrganizationTest {
         host.fake.install()
         host.fake.messages.removeAll { it.accountId == "personal" && it.folder == "inbox" && it.id != "p1" }
         val vm = open(host)
-        vm.narrow("personal"); vm.act(Target.One(ThreadKey("personal", "weekend")), Mutation.archive); runCurrent()
+        vm.narrow("personal"); runCurrent(); vm.act(Target.One(ThreadKey("personal", "weekend")), Mutation.archive); runCurrent()
         assertEquals(listOf("Cleared today"), vm.clearedInboxes())
         val others = listOf<Mailbox.() -> Unit>({ choose("personal", Folder.snoozed) }, { choose("personal", Folder.inbox); search("nothing like this", 0) }, { choose("work", Folder.inbox) })
         for (leave in others) { vm.leave(); runCurrent(); assertTrue(vm.clearedInboxes().isEmpty()) }
@@ -508,7 +508,7 @@ class OrganizationTest {
         host.fake.organization.unsure += "work"
         host.fake.messages.removeAll { it.accountId == "work" && it.folder == "inbox" && it.id != "q2" }
         val vm = open(host, sample = false)
-        vm.narrow("work"); vm.act(Target.One(quote), Mutation.archive); runCurrent()
+        vm.narrow("work"); runCurrent(); vm.act(Target.One(quote), Mutation.archive); runCurrent()
         // Archived here, but the provider has not confirmed it.
         assertFalse(vm.records.histories.getValue("work").today)
         assertTrue(vm.keys().isEmpty() && vm.clearedInboxes().isEmpty())

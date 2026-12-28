@@ -36,7 +36,8 @@ class SetupPasswordScreenTest {
     )
 
     private fun review() {
-        button("Add other account").performClick()
+        // Large text puts the provider buttons first, so the address route can be a scroll away.
+        button("Add other account").performScrollTo().performClick()
         rule.onNode(hasText("Email address") and hasSetTextAction()).performTextInput(FASTMAIL.email)
         button("Continue").performClick()
     }

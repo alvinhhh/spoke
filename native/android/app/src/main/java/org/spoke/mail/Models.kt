@@ -67,9 +67,11 @@ internal val Account.usesGmailSenders get() = !sample && provider == Provider.gm
     val preview: String, val at: Long, val unread: Boolean, val starred: Boolean,
     val count: Int, val hasAttachments: Boolean, val category: String, val reason: String,
     val folder: String, val hasDraft: Boolean = false, val searchMatch: SearchMatch? = null,
-    val followUp: FollowUp? = null,
+    val followUp: FollowUp? = null, val inInbox: Boolean? = null,
 ) {
     val key get() = ThreadKey(accountId, threadId)
+    // Older responses omit membership; folder only describes the newest message.
+    val isInInbox get() = inInbox ?: (folder == "inbox")
     internal fun matchFor(terms: String) = searchMatch?.takeIf {
         terms.isNotBlank() && it.messageId.isNotBlank() && it.text.isNotBlank()
     }
@@ -105,6 +107,7 @@ internal val Account.usesGmailSenders get() = !sample && provider == Provider.gm
     val suspectedTrackers: Int = 0, val receiptRequested: Boolean = false,
     val attachmentInfo: List<AttachmentInfo?> = emptyList(),
     val webLinks: List<WebLink> = emptyList(),
+    val canReplyAll: Boolean? = null,
 ) {
     override fun toString() = "Message(<redacted>)"
     val sender get() = senderName.ifBlank { from }
@@ -168,7 +171,7 @@ internal class ReplyCursor(val id: String, val at: Long) {
 enum class Mode { new, reply, replyAll, forward }
 enum class Folder(val title: String) {
     inbox("Inbox"), all("All mail"), unread("Unread"), starred("Starred"), snoozed("Snoozed"), sent("Sent"),
-    archive("Archive"), spam("Spam"), trash("Trash"),
+    archive("Done"), spam("Spam"), trash("Trash"),
     important("Important"), needsReply("Needs reply"), waiting("Waiting"), newsletters("Newsletters"),
     reminders("Follow-ups"),
 }

@@ -54,6 +54,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     var retryAfter: Long? = null
     var incomplete = false
     val tracking = FakeTracking(this)
+    val openActivity = FakeOpenActivity(this)
 
     val organization = FakeOrganization(this)
 
@@ -265,7 +266,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             JsonNull
         }
         "deliveryIssues" -> json(delivery(account(request.text("accountId")).id))
-        "queue" -> {
+        "queue", "queueAndDone" -> {
             val draft = request.draft()
             request.checkRevision(draft.id)
             when (issues[draft.accountId]?.drafts?.find { it.draftId == draft.id }?.state) {
@@ -367,6 +368,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
         "searches" -> json(searches[request.text("accountId")].orEmpty())
         "followUp" -> followUp(request)
         "tracking" -> tracking.answer(request)
+        "openActivity" -> openActivity.answer(request)
         else -> throw MailError("invalid")
     }
 
@@ -453,6 +455,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
                 thread.any { it.unread }, thread.any { it.starred }, thread.size, thread.any { it.attachments.isNotEmpty() },
                 category, if (key in groups) "You chose this group" else "The latest message contains a question", last.folder,
                 hasDraft = drafts.values.any { it.key == key && it.id !in outbox },
+                inInbox = thread.any { it.folder == "inbox" },
                 followUp = if (view == "followUps") followUps.getValue(key).let { items ->
                     items.minBy { it.due }.copy(count = items.size)
                 } else null)

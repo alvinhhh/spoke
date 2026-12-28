@@ -28,6 +28,7 @@ class DeviceWritingTest {
     private val replies = mutableMapOf<String, JsonElement>(
         "status" to buildJsonObject { put("enabled", false) }, "consent" to buildJsonObject { put("enabled", true) },
         "begin" to preview, "finish" to review, "check" to Json.encodeToJsonElement(updated), "cancel" to JsonNull,
+        "preview" to buildJsonObject { put("warnings", review.getValue("warnings")) },
     )
     private var failure: String? = null
     private val bridge = object : Bridge by FakeEngine() {
@@ -102,6 +103,46 @@ class DeviceWritingTest {
         assertEquals(expected, client.check(account, proposal, current, "Edited answer"))
         assertEquals(JsonPrimitive("Edited answer"), calls.last()["message"])
         assertEquals(expected, client.check(account, suggest(), current, expected.body))
+    }
+
+    @Test fun warningPreviewUsesTheCompleteOriginalSnapshotWithoutConsumingTheProposal() = runBlocking {
+        val proposal = suggest()
+        val before = draft.copy()
+        val result = client.preview(account, proposal, draft, "Reviewed Thursday")
+        assertEquals("Thursday", result.warnings.single().text)
+        val command = calls.last()
+        assertEquals(JsonPrimitive("preview"), command["action"])
+        assertEquals(JsonPrimitive("proposal"), command["proposalId"])
+        assertEquals(JsonPrimitive("Reviewed Thursday"), command["message"])
+        assertEquals(draft, Json.decodeFromJsonElement<Draft>(command.getValue("draft")))
+        assertEquals(before, draft)
+        client.preview(account, proposal, draft, proposal.message)
+        assertFalse("message" in calls.last())
+        assertEquals(updated, client.check(account, proposal, draft, proposal.message))
+        assertEquals(listOf("begin", "finish", "preview", "preview", "check"),
+            calls.map { it.getValue("action").jsonPrimitive.content })
+    }
+
+    @Test fun warningPreviewRejectsWrongIdentitiesAndMalformedWarnings() = runBlocking {
+        val proposal = suggest()
+        val count = calls.size
+        for (other in listOf(draft.copy(id = "different"), draft.copy(threadId = null),
+            draft.copy(accountId = "different"), draft.copy(revision = draft.revision - 1))) {
+            rejects { client.preview(other.accountId, proposal, other, "Edited") }
+        }
+        rejects("wrongAccount") { client.preview("other", proposal, draft, "Edited") }
+        rejects("invalid") { client.preview(account, proposal, draft, " ") }
+        assertEquals(count, calls.size)
+        for (warnings in listOf(
+            List(13) { DeviceWarning("detail", "Date") },
+            listOf(DeviceWarning("", "Date")), listOf(DeviceWarning("detail", " ")),
+            listOf(DeviceWarning("detail", "x".repeat(81))),
+        )) {
+            replies["preview"] = Json.encodeToJsonElement(DeviceWarningPreview(warnings))
+            rejects { client.preview(account, proposal, draft, "Edited") }
+        }
+        replies["preview"] = buildJsonObject { put("warnings", JsonArray(emptyList())) }
+        assertTrue(client.preview(account, proposal, draft, "Edited").warnings.isEmpty())
     }
 
     @Test fun mismatchedExcerptsAndUnrelatedThreadsAreRejected() = runBlocking {

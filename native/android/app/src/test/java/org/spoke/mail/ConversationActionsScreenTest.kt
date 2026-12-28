@@ -1,0 +1,384 @@
+package org.spoke.mail
+
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.height
+import androidx.compose.ui.unit.width
+import androidx.lifecycle.ViewModelProvider
+import androidx.test.core.app.ActivityScenario
+import kotlinx.serialization.json.*
+import org.junit.After
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
+import org.robolectric.shadows.ShadowLooper
+import java.util.concurrent.TimeUnit
+
+@RunWith(RobolectricTestRunner::class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(application = TestApp::class, qualifiers = "w411dp-h891dp-420dpi")
+class ConversationActionsScreenTest {
+    @get:Rule val rule = createEmptyComposeRule()
+    private val host get() = (RuntimeEnvironment.getApplication() as TestApp).host
+    private val fake get() = host.fake
+    private val key = ThreadKey("work", "quote")
+    private val subject = "Revised quote for the print run"
+    private lateinit var activity: ActivityScenario<MainActivity>
+    private lateinit var vm: Mailbox
+
+    @After fun stop() {
+        if (::activity.isInitialized) activity.close()
+        RuntimeEnvironment.setFontScale(1f)
+    }
+
+    private fun start(prepare: FakeEngine.() -> Unit = {}) {
+        fake.install().prepare()
+        activity = ActivityScenario.launch(MainActivity::class.java)
+        rule.waitForIdle()
+        activity.onActivity { vm = ViewModelProvider(it)[Shell::class.java].mailbox!! }
+    }
+
+    private fun open(prepare: FakeEngine.() -> Unit = {}) {
+        start(prepare)
+        row().performClick()
+        rule.waitForIdle()
+    }
+
+    private fun row() = rule.onNode(hasText(subject) and hasClickAction())
+    private fun button(text: String) = rule.onNode(hasText(text) and hasClickAction())
+    private fun done() = rule.onNode(hasContentDescription("Done") and hasClickAction())
+    private fun rowDone() = rule.onNode(hasContentDescription("Done: $subject") and hasClickAction())
+    private fun archiveRequests() = fake.operations("mutate").filter {
+        it.getValue("action").jsonObject["kind"] == JsonPrimitive("archive")
+    }
+
+    private fun assertRequest(op: String, mode: String) {
+        val request = fake.operations(op).single()
+        assertEquals(JsonPrimitive(key.accountId), request["accountId"])
+        assertEquals(JsonPrimitive(key.threadId), request["threadId"])
+        assertEquals(JsonPrimitive(mode), request["mode"])
+        assertNull(request["sender"])
+        assertTrue(fake.operations("queue").isEmpty())
+    }
+
+    private fun assertArchivedOnlyThisThread() {
+        val request = archiveRequests().single()
+        assertEquals(Json.encodeToJsonElement(listOf(key)), request["keys"])
+        assertTrue(fake.thread(key).all { it.folder == "archive" })
+        assertTrue(fake.thread(ThreadKey("personal", "weekend")).all { it.folder == "inbox" })
+    }
+
+    private fun assertLabelFits(label: String) {
+        val layouts = mutableListOf<TextLayoutResult>()
+        rule.onNodeWithText(label, useUnmergedTree = true).assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        val layout = layouts.single()
+        val last = layout.lineCount - 1
+        assertEquals(label.length, layout.getLineEnd(last, visibleEnd = true))
+        assertTrue(layout.getLineBottom(last) <= layout.size.height + 0.5f)
+        for (line in 0..last) {
+            assertFalse(layout.isLineEllipsized(line))
+            assertTrue(layout.getLineLeft(line) >= -0.5f)
+            assertTrue(layout.getLineRight(line) <= layout.size.width + 0.5f)
+        }
+    }
+
+    @Test fun ordinaryReplyAndForwardAreVisibleAndReplyNeedsOneTouch() {
+        open()
+        button("Reply").assertIsDisplayed().assertIsEnabled()
+        button("Forward").assertIsDisplayed().assertIsEnabled()
+        rule.onNodeWithText("Reply all").assertDoesNotExist()
+        button("Reply").performTouchInput { click() }
+        rule.waitForIdle()
+        assertRequest("beginReply", "reply")
+    }
+
+    @Test fun eligibleReplyAllUsesTheReceivingAccountAndChosenIdentity() {
+        val alias = "studio@northwind.example"
+        open {
+            accounts.replaceAll { if (it.id == key.accountId) it.copy(aliases = listOf(alias)) else it }
+            deliver(thread(key).last().copy(to = listOf(alias), cc = listOf("copy@example.org"), canReplyAll = true))
+            answers["identity"] = JsonPrimitive(alias)
+        }
+        button("Reply").assertIsDisplayed()
+        button("Reply all").assertIsDisplayed().performTouchInput { click() }
+        rule.waitForIdle()
+        assertRequest("beginReply", "replyAll")
+        rule.runOnIdle {
+            assertEquals(alias, vm.editor!!.from)
+            assertEquals("copy@example.org", vm.editor!!.draft.cc)
+        }
+    }
+
+    @Test fun authoritativeIneligibilityHidesReplyAllWithoutHidingOtherActions() {
+        open { deliver(thread(key).last().copy(cc = listOf("copy@example.org"), canReplyAll = false)) }
+        rule.onNodeWithText("Reply all").assertDoesNotExist()
+        button("Reply").assertIsDisplayed().assertIsEnabled()
+        button("Forward").assertIsDisplayed().assertIsEnabled()
+    }
+
+    @Test fun forwardingKeepsTheLatestMessageAndItsFiles() {
+        open()
+        val latest = fake.thread(key).last()
+        assertTrue(latest.attachments.isNotEmpty())
+        button("Forward").performTouchInput { click() }
+        rule.waitForIdle()
+        assertRequest("compose", "forward")
+        rule.runOnIdle {
+            val editor = vm.editor!!
+            assertEquals(key.accountId, editor.draft.accountId)
+            assertEquals(latest.attachments, editor.draft.attachments)
+            assertTrue(editor.draft.body.contains(latest.body))
+        }
+    }
+
+    @Test fun readerDoneArchivesOneThreadAndKeepsUndo() {
+        open()
+        done().assertIsDisplayed().performTouchInput { click() }
+        rule.waitForIdle()
+        assertArchivedOnlyThisThread()
+        rule.runOnIdle { assertNull(vm.opened) }
+        button("Undo").assertIsDisplayed().performTouchInput { click() }
+        rule.waitForIdle()
+        assertEquals(1, fake.operations("undo").size)
+        assertTrue(fake.thread(key).all { it.folder == "inbox" })
+        row().assertIsDisplayed()
+    }
+
+    @Test fun rowDoneArchivesWithoutOpeningAndKeepsUndo() {
+        start()
+        rowDone().assertIsDisplayed().performTouchInput { click() }
+        rule.waitForIdle()
+        assertArchivedOnlyThisThread()
+        assertTrue(fake.operations("thread").isEmpty())
+        rule.runOnIdle { assertNull(vm.opened) }
+        row().assertDoesNotExist()
+        button("Undo").assertIsDisplayed().performTouchInput { click() }
+        rule.waitForIdle()
+        assertTrue(fake.thread(key).all { it.folder == "inbox" })
+        rowDone().assertIsDisplayed()
+    }
+
+    @Test fun sentLatestInboxConversationKeepsRowAccessibilityAndReaderDone() {
+        start {
+            deliver(thread(key).last().copy(id = "latest-sent", at = NOW + 1, folder = "sent"))
+        }
+        rowDone().assertIsDisplayed()
+        assertTrue(row().fetchSemanticsNode().config[SemanticsActions.CustomActions].any { it.label == "Done" })
+        row().performClick()
+        rule.waitForIdle()
+        done().assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        assertEquals("sent", fake.thread(key).last().folder)
+        assertTrue(fake.thread(key).dropLast(1).all { it.folder == "archive" })
+        assertEquals(Json.encodeToJsonElement(listOf(key)), archiveRequests().single()["keys"])
+    }
+
+    private fun doneFolder() {
+        start { thread(key).forEach { deliver(it.copy(folder = "archive")) } }
+        rule.runOnIdle { vm.choose(key.accountId, Folder.archive) }
+        rule.waitForIdle()
+    }
+
+    private fun assertRestoredOnlyThisThread() {
+        val request = fake.operations("mutate").single()
+        assertEquals(Json.encodeToJsonElement(listOf(key)), request["keys"])
+        assertEquals(JsonPrimitive("move"), request.getValue("action").jsonObject["kind"])
+        assertEquals(JsonPrimitive("inbox"), request.getValue("action").jsonObject["folder"])
+        assertTrue(fake.thread(key).all { it.folder == "inbox" })
+        assertTrue(fake.thread(ThreadKey("personal", "weekend")).all { it.folder == "inbox" })
+    }
+
+    @Test fun doneRowOffersAccessibleMoveToInboxAndNoDoneOrDoneSelection() {
+        doneFolder()
+        rowDone().assertDoesNotExist()
+        val actions = row().fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        assertFalse(actions.any { it.label == "Done" })
+        assertTrue(actions.any { it.label == "Move to Inbox" })
+        val restore = rule.onNode(hasContentDescription("Move to Inbox: $subject") and hasClickAction())
+        restore.assertIsDisplayed()
+        row().performTouchInput { longClick() }
+        rule.waitForIdle()
+        done().assertDoesNotExist()
+        rule.runOnIdle { vm.stopSelecting() }
+        rule.waitForIdle()
+        restore.performClick()
+        rule.waitForIdle()
+        assertRestoredOnlyThisThread()
+        assertTrue(fake.operations("thread").isEmpty())
+    }
+
+    @Test fun doneReaderOffersAccessibleMoveToInboxWithoutADeadDone() {
+        doneFolder()
+        row().performClick()
+        rule.waitForIdle()
+        done().assertDoesNotExist()
+        rule.onNode(hasContentDescription("Move to Inbox") and hasClickAction()).assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        assertRestoredOnlyThisThread()
+    }
+
+    @Test fun nonInboxSentRowAndReaderNeverOfferDoneAndConfiguredDoneSwipeIsDisabled() {
+        start { thread(key).forEach { deliver(it.copy(folder = "sent")) } }
+        rule.runOnIdle { vm.choose(key.accountId, Folder.sent) }
+        rule.waitForIdle()
+        rowDone().assertDoesNotExist()
+        assertFalse(row().fetchSemanticsNode().config[SemanticsActions.CustomActions].any { it.label == "Done" })
+        row().performTouchInput { swipeLeft() }
+        rule.waitForIdle()
+        assertTrue(archiveRequests().isEmpty())
+        row().performClick()
+        rule.waitForIdle()
+        done().assertDoesNotExist()
+    }
+
+    @Test fun capturedReaderDoneCannotArchiveAfterANewerMessageIsLoadedUntilItIsVisible() {
+        open { deliver(thread(key).last().copy(body = (1..70).joinToString("\n") { "Existing message line $it" })) }
+        val stale = done().fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+        rule.runOnIdle {
+            fake.deliver(fake.thread(key).last().copy(id = "unseen-arrival", at = NOW + 1, body = "New arrival body"))
+        }
+        ShadowLooper.idleMainLooper(3000, TimeUnit.MILLISECONDS)
+        rule.waitForIdle()
+        rule.runOnIdle {
+            assertTrue(vm.visit!!.hasNewMessage)
+            stale()
+        }
+        rule.waitForIdle()
+        assertTrue(archiveRequests().isEmpty())
+        done().assertDoesNotExist()
+        rule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("New arrival body"))
+        rule.waitForIdle()
+        rule.runOnIdle { assertFalse(vm.visit!!.hasNewMessage) }
+        done().assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        assertEquals(Json.encodeToJsonElement(listOf(key)), archiveRequests().single()["keys"])
+    }
+
+    @Test fun explicitNonInboxMembershipBlocksCapturedRowDoneAccessibilityAndSwipe() {
+        start()
+        val stale = rowDone().fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+        val accessibility = row().fetchSemanticsNode().config[SemanticsActions.CustomActions].single { it.label == "Done" }.action
+        rule.runOnIdle {
+            val page = vm.page!!
+            fake.answers["list"] = Json.encodeToJsonElement(page.copy(rows = page.rows.map {
+                if (it.key == key) it.copy(inInbox = false) else it
+            }))
+            vm.reload()
+        }
+        rule.waitForIdle()
+        rowDone().assertDoesNotExist()
+        rule.runOnIdle {
+            stale()
+            assertFalse(accessibility())
+        }
+        row().performTouchInput { swipeLeft() }
+        rule.waitForIdle()
+        assertTrue(archiveRequests().isEmpty())
+        row().performClick()
+        rule.waitForIdle()
+        done().assertDoesNotExist()
+    }
+
+    @Test fun selectingKeepsTheTextColumnSteadyAndBlocksACapturedDoneTap() {
+        start()
+        val stale = rowDone().fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+        val title = rule.onNodeWithText(subject, useUnmergedTree = true)
+        val before = title.getBoundsInRoot()
+        row().performTouchInput { longClick() }
+        rule.waitForIdle()
+        rowDone().assertDoesNotExist()
+        val after = title.getBoundsInRoot()
+        assertEquals(before.left, after.left)
+        assertEquals(before.right, after.right)
+        rule.runOnIdle { stale() }
+        rule.waitForIdle()
+        assertTrue(archiveRequests().isEmpty())
+        rule.runOnIdle { assertEquals(setOf(key), vm.selected) }
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    @Test fun largeTypeActionsWrapWithinThePhoneAndKeepTouchTargets() {
+        RuntimeEnvironment.setFontScale(2f)
+        start { deliver(thread(key).last().copy(cc = listOf("copy@example.org"), canReplyAll = true)) }
+        val rowTarget = rowDone().assertIsDisplayed().getBoundsInRoot()
+        assertTrue(rowTarget.width >= 48.dp && rowTarget.height >= 48.dp)
+        row().performClick()
+        rule.waitForIdle()
+        val root = rule.onRoot().getBoundsInRoot()
+        val labels = listOf("Reply", "Reply all", "Forward")
+        val controls = labels.map { it to button(it) } + ("Done" to done())
+        val bounds = controls.map { (label, control) ->
+            control.assertIsDisplayed().assertIsEnabled().getBoundsInRoot().also {
+                assertTrue("$label needs a 48 dp target, got $it", it.width >= 48.dp && it.height >= 48.dp)
+                assertTrue("$label outside $root at $it", it.left >= root.left && it.right <= root.right)
+                assertTrue("$label outside $root at $it", it.top >= root.top && it.bottom <= root.bottom)
+            }
+        }
+        for (i in bounds.indices) for (j in 0 until i) {
+            val a = bounds[i]; val b = bounds[j]
+            assertTrue(a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top)
+        }
+        for (label in labels) assertLabelFits(label)
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    @Test fun earlierSearchMatchKeepsAllActionsTargetedAtLatest() {
+        RuntimeEnvironment.setFontScale(2f)
+        start {
+            val earlier = thread(key).first()
+            val latest = thread(key).last().copy(cc = listOf("copy@example.org"), canReplyAll = true)
+            deliver(latest)
+            val hit = SearchMatch(earlier.id, earlier.at, earlier.folder, true, "body", "USD 800")
+            val result = Row(key.accountId, key.threadId, latest.sender, latest.subject, latest.body,
+                latest.at, false, false, 2, true, "other", "", latest.folder, searchMatch = hit)
+            answers["list"] = Json.encodeToJsonElement(Page(listOf(result), false, false, false, 1))
+        }
+        rule.onNodeWithContentDescription("Search").performClick()
+        rule.onNode(hasSetTextAction()).performTextInput("800")
+        ShadowLooper.idleMainLooper(500, TimeUnit.MILLISECONDS)
+        rule.waitForIdle()
+        row().performClick()
+        rule.waitForIdle()
+        button("Reply to latest").assertIsDisplayed()
+        button("Reply all to latest").assertIsDisplayed()
+        val root = rule.onRoot().getBoundsInRoot()
+        for (label in listOf("Reply to latest", "Reply all to latest", "Forward latest")) {
+            val bounds = button(label).assertIsDisplayed().getBoundsInRoot()
+            assertTrue(bounds.left >= root.left && bounds.right <= root.right)
+            assertTrue(bounds.height >= 48.dp)
+            assertLabelFits(label)
+        }
+        button("Forward latest").performTouchInput { click() }
+        rule.waitForIdle()
+        assertRequest("compose", "forward")
+        rule.runOnIdle { assertTrue(vm.editor!!.draft.body.contains("USD 650")) }
+    }
+
+    @Test fun anExistingDraftKeepsItsOwnActionAndContents() {
+        val held = Draft("held", key.accountId, key.threadId, to = "saved@example.org", body = "Unsent draft", revision = 3)
+        open {
+            drafts[held.id] = held
+            changedRecipients += held.id
+        }
+        button("Reply").assertIsDisplayed()
+        button("Forward").assertIsDisplayed()
+        button("Open draft").assertIsDisplayed().assertIsEnabled().performTouchInput { click() }
+        rule.waitForIdle()
+        rule.onNodeWithText("Check saved recipients").assertIsDisplayed()
+        rule.onNodeWithText("The saved recipients differ from a new reply.").assertIsDisplayed()
+        rule.onNodeWithText("To: ${held.to}").assertIsDisplayed()
+        rule.onNodeWithText(held.body).assertIsDisplayed()
+        assertEquals(held, fake.drafts[held.id])
+        assertTrue(fake.operations("compose").isEmpty())
+        assertTrue(fake.operations("beginReply").isEmpty())
+    }
+}

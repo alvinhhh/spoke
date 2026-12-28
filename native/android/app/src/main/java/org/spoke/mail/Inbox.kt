@@ -26,10 +26,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.*
@@ -78,6 +80,7 @@ internal fun crossAccountSenders(rows: List<Row>): Set<String> {
         if (current != shown) { mail.scrollToItem(0); shown = current }
     }
     val showCompose = !selecting && !vm.searching
+    var choosingSender by remember(vm, showCompose, vm.place) { mutableStateOf(false) }
     val listPadding = PaddingValues(bottom = if (showCompose) ComposeSize + 32.dp else 0.dp)
     val listPane = if (split) modifier.semantics { paneTitle = "Message list" } else modifier
     Scaffold(listPane, topBar = {
@@ -90,12 +93,12 @@ internal fun crossAccountSenders(rows: List<Row>): Set<String> {
     }, bottomBar = {
         if (selecting) SelectionActions(vm)
     }, floatingActionButton = {
-        if (showCompose) ComposeButton(vm)
+        if (showCompose) ComposeButton(vm, choosingSender) { choosingSender = it }
     }, snackbarHost = { SnackbarHost(messages) }) { padding ->
         PullToRefreshBox(vm.sync.refreshing, vm::refresh,
             Modifier.padding(padding).consumeWindowInsets(padding).imePadding().fillMaxSize()) {
             if (starting) SearchStart(vm, filters)
-            else if (vm.place == Place.Mail) Rows(vm, list, clock, split, listPadding)
+            else if (vm.place == Place.Mail) Rows(vm, list, clock, split, listPadding, messages, choosingSender) { choosingSender = true }
             else LazyColumn(Modifier.fillMaxSize(), list, contentPadding = listPadding) {
                 if (vm.place == Place.Drafts) drafts(vm, clock) else outbox(vm, clock)
             }
@@ -107,7 +110,8 @@ internal fun crossAccountSenders(rows: List<Row>): Set<String> {
     if (filters.label) LabelSearch(vm) { filters.label = false }
 }
 
-@Composable private fun Rows(vm: Mailbox, list: LazyListState, clock: Clock, split: Boolean, listPadding: PaddingValues) {
+@Composable private fun Rows(vm: Mailbox, list: LazyListState, clock: Clock, split: Boolean, listPadding: PaddingValues,
+                             messages: SnackbarHostState, choosingSender: Boolean, chooseSender: () -> Unit) {
     val rows = vm.page?.rows.orEmpty()
     val sharedSenders = remember(rows) { crossAccountSenders(rows) }
     val now = vm.minute
@@ -120,6 +124,32 @@ internal fun crossAccountSenders(rows: List<Row>): Set<String> {
         previous[0] = first
     }
     val notes = vm.notes()
+    val focus = LocalFocusManager.current
+    var cursor by remember(vm.listing, vm.opened, vm.selected != null) { mutableStateOf<ThreadKey?>(null) }
+    if (!vm.searching && vm.selected == null && !choosingSender) {
+        // Visible keys survive new arrivals, changing section headings and a sync warning above the list.
+        fun visibleKeys() = list.layoutInfo.visibleItemsInfo.mapNotNull { item ->
+            val key = item.key as? List<*> ?: return@mapNotNull null
+            ThreadKey(key[0] as String, key[1] as String)
+        }
+        MailKeys(vm, messages, chooseSender, current = { allowFirst ->
+            val visible = visibleKeys()
+            val key = cursor?.takeIf { it in visible } ?: if (allowFirst) visible.firstOrNull() else null
+            vm.page?.rows?.find { it.key == key }
+        }) { direction ->
+            val visible = visibleKeys()
+            val current = vm.opened ?: cursor?.takeIf { it in visible }
+            val next = adjacentMail(sections.values, notes.isNotEmpty(), current, visible.firstOrNull(), direction)
+                ?: return@MailKeys false
+            focus.clearFocus()
+            if (vm.opened == null) cursor = next.value.key else vm.open(next.value)
+            val layout = list.layoutInfo
+            val item = layout.visibleItemsInfo.find { it.index == next.index }
+            if (item == null || item.offset < layout.viewportStartOffset || item.offset + item.size > layout.viewportEndOffset)
+                list.requestScrollToItem(next.index)
+            true
+        }
+    }
     LazyColumn(Modifier.fillMaxSize(), list, contentPadding = listPadding) {
         if (notes.isNotEmpty()) item("notes") { Notes(notes) }
         if (vm.terms.isNotEmpty()) item("search") { SearchTools(vm) }
@@ -131,6 +161,7 @@ internal fun crossAccountSenders(rows: List<Row>): Set<String> {
             }
             items(group, { arrayListOf(it.accountId, it.threadId) }, { "row" }) { row ->
                 MailRow(vm, row, clock, split && row.key == vm.opened, Modifier,
+                    highlighted = vm.opened == null && row.key == cursor, onFocus = { cursor = row.key },
                     showAccount = vm.terms.isNotBlank() || row.listSender in sharedSenders)
             }
         }
@@ -146,10 +177,10 @@ private fun LazyListScope.end(vm: Mailbox) {
             if (problem == "search") null else "Try again") { vm.reload() }
     } else if (page == null) item("loading") { Waiting() }
     else if (page.rows.isEmpty()) item("empty") {
-        Empty(when {
+        if (vm.folder == Folder.inbox && vm.terms.isEmpty()) EmptyInbox(vm)
+        else Empty(when {
             vm.incompleteSearch -> "No matches on this device"
             vm.terms.isNotEmpty() -> "No matches for “${vm.terms}”"
-            vm.folder == Folder.inbox -> (listOf("No mail in your inbox") + vm.clearedInboxes()).joinToString("\n")
             vm.folder == Folder.all -> "No mail"
             else -> "Nothing in ${vm.folder.title}"
         })
@@ -170,6 +201,22 @@ private fun LazyListScope.end(vm: Mailbox) {
         }
     }
 }
+
+@Composable private fun EmptyInbox(vm: Mailbox) {
+    val state = vm.emptyInboxState()
+    val colors = MaterialTheme.colorScheme
+    Column(Modifier.fillMaxWidth().padding(Edge).semantics { liveRegion = LiveRegionMode.Polite },
+        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (state == InboxEmptyState.Clear) Icon(Icons.Outlined.CheckCircle, null, Modifier.size(32.dp), colors.primary)
+        Text(state.title, Modifier.semantics { heading() }, color = colors.onSurface,
+            style = MaterialTheme.typography.titleLarge)
+        state.detail?.let { Text(it, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium) }
+        vm.clearedInboxes().forEach { Text(it, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium) }
+        if (state == InboxEmptyState.Clear) TextButton(onClick = { vm.choose(vm.filter, Folder.archive) }) { Text("Go to Done") }
+        else if (state == InboxEmptyState.Unavailable) TextButton(onClick = vm::refresh) { Text("Refresh") }
+    }
+}
+
 @Composable internal fun Empty(text: String) =
     Text(text, Modifier.padding(Edge), MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge)
 
@@ -194,7 +241,9 @@ private fun LazyListScope.end(vm: Mailbox) {
     val current = vm.accounts.singleOrNull()?.id ?: vm.filter
     val name = current?.let(vm::listAccountName) ?: "All accounts"
     var preview by remember { mutableStateOf(false) }
+    var opens by remember(vm, vm.filter) { mutableStateOf(false) }
     if (mail && preview) PreviewChoice(vm) { preview = false }
+    if (opens) RecentOpensSheet(vm) { opens = false }
     if (mail) {
         MailSearchBar {
             if (choose != null) Action(Icons.Outlined.Menu, "Mailboxes", onClick = choose)
@@ -233,6 +282,8 @@ private fun LazyListScope.end(vm: Mailbox) {
         if (!mail) AccountSwitch(vm, current, name)
         Overflow(listOfNotNull(if (mail) Item("Select", action = vm::startSelecting) else null, Item("Refresh", action = vm::refresh),
             if (mail) Item("Message preview") { preview = true } else null,
+            if (mail) keyboardHelpItem() else null,
+            if (vm.recentOpens.enabled) Item("Recent opens") { opens = true } else null,
             Item("Settings") { vm.show(Place.Settings) }))
     }
 }
@@ -310,17 +361,15 @@ private fun LazyListScope.end(vm: Mailbox) {
     }, "Add account") { SignInOptions(vm, LocalActivity.current) }
 }
 
-@Composable private fun ComposeButton(vm: Mailbox) {
-    var choosing by remember { mutableStateOf(false) }
-    val only = vm.filter ?: vm.accounts.singleOrNull()?.id
+@Composable private fun ComposeButton(vm: Mailbox, choosing: Boolean, setChoosing: (Boolean) -> Unit) {
     val colors = MaterialTheme.colorScheme
     Box {
         FloatingActionButton(
-            onClick = { if (only != null) vm.compose(only, Mode.new) else choosing = true },
+            onClick = { vm.newMessage { setChoosing(true) } },
             modifier = Modifier.size(ComposeSize), containerColor = colors.primary, contentColor = colors.onPrimary,
             elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 3.dp),
         ) { Icon(Icons.Outlined.Edit, "Compose") }
-        DropdownMenu(choosing, { choosing = false }) {
+        DropdownMenu(choosing, { setChoosing(false) }) {
             Heading("Send from", Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
             vm.accounts.forEach { account ->
                 DropdownMenuItem(text = {
@@ -328,7 +377,7 @@ private fun LazyListScope.end(vm: Mailbox) {
                         Text(vm.listAccountName(account.id), style = MaterialTheme.typography.bodyLarge)
                         Text(account.email, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
                     }
-                }, onClick = { choosing = false; vm.compose(account.id, Mode.new) })
+                }, onClick = { setChoosing(false); vm.compose(account.id, Mode.new) })
             }
         }
     }
@@ -400,10 +449,12 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable private fun MailRow(vm: Mailbox, row: Row, clock: Clock, open: Boolean, modifier: Modifier,
-                               showAccount: Boolean) {
+                               highlighted: Boolean, onFocus: () -> Unit, showAccount: Boolean) {
     val selecting = vm.selected != null
     val chosen = row.key in vm.selected.orEmpty()
     val interactions = remember { MutableInteractionSource() }
+    val focus = LocalFocusManager.current
+    var focused by remember { mutableStateOf(false) }
     val toggleLabel = if (chosen) "Deselect" else "Select"
     val target = Target.One(row.key)
     // Removing the row can cancel reset(). Undo must not restore a completed swipe.
@@ -416,9 +467,11 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
         if (state.targetValue != SwipeToDismissBoxValue.Settled) haptics.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
     }
     val settings = vm.settings
+    val canDone = vm.canDone(target)
+    fun allowed(swipe: Swipe) = if (swipe == Swipe.Archive && !canDone) Swipe.Off else swipe
     fun swipe(value: SwipeToDismissBoxValue) = when (value) {
-        SwipeToDismissBoxValue.StartToEnd -> settings.right
-        SwipeToDismissBoxValue.EndToStart -> settings.left
+        SwipeToDismissBoxValue.StartToEnd -> allowed(settings.right)
+        SwipeToDismissBoxValue.EndToStart -> allowed(settings.left)
         SwipeToDismissBoxValue.Settled -> Swipe.Off
     }
     val colors = MaterialTheme.colorScheme
@@ -428,14 +481,21 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
     val earlier = remember(match, clock, row.at, now) {
         match?.takeIf { it.earlier && it.folder != "drafts" }?.let { clock.earlier(it.at, row.at, now) }
     }
-    SwipeToDismissBox(state, enableDismissFromStartToEnd = settings.right != Swipe.Off, modifier = modifier,
-        enableDismissFromEndToStart = settings.left != Swipe.Off, gesturesEnabled = !selecting,
+    SwipeToDismissBox(state, enableDismissFromStartToEnd = allowed(settings.right) != Swipe.Off, modifier = modifier,
+        enableDismissFromEndToStart = allowed(settings.left) != Swipe.Off, gesturesEnabled = !selecting,
         onDismiss = { value -> vm.swipe(row, swipe(value)); scope.launch { state.reset() } },
         backgroundContent = { SwipeHint(row, swipe(state.dismissDirection), state.dismissDirection == SwipeToDismissBoxValue.StartToEnd) }) {
-        HStack(Modifier.fillMaxWidth().background(if (chosen || open && !selecting) colors.secondaryContainer else colors.surface)
+        HStack(Modifier.fillMaxWidth().background(if (chosen || (open || highlighted) && !selecting) colors.secondaryContainer else colors.surface)
+            .onFocusChanged { focused = it.isFocused; if (focused) onFocus() }
             .rowHover(interactions).combinedClickable(interactionSource = interactions, indication = LocalIndication.current,
             onClickLabel = if (selecting) toggleLabel else "Open", onLongClickLabel = toggleLabel, onLongClick = { vm.toggle(row.key) },
-            onClick = { if (selecting) vm.toggle(row.key) else vm.open(row) }).semantics(mergeDescendants = true) {
+            onClick = {
+                if (selecting) vm.toggle(row.key) else {
+                    // A split window keeps the row mounted. A second Enter belongs to the reader.
+                    if (focused) focus.clearFocus()
+                    vm.open(row)
+                }
+            }).semantics(mergeDescendants = true) {
                 // This replaces the state a checkbox would announce, so it says that as well.
                 val state = if (selecting) (if (chosen) "Selected" else "Not selected") else if (open) "Open" else null
                 listOfNotNull(state, if (row.unread) "Unread" else null).let { if (it.isNotEmpty()) stateDescription = it.joinToString() }
@@ -443,9 +503,14 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
                     role = Role.Checkbox
                     toggleableState = ToggleableState(chosen)
                 } else if (open) selected = true
-                customActions = listOf(
+                customActions = listOfNotNull(
                     CustomAccessibilityAction(toggleLabel) { vm.toggle(row.key); true },
-                    CustomAccessibilityAction("Archive") { vm.act(target, Mutation.archive); true },
+                    if (!selecting && canDone) CustomAccessibilityAction("Done") {
+                        if (vm.selected == null && vm.canDone(target)) { vm.act(target, Mutation.archive); true } else false
+                    } else null,
+                    if (!selecting && vm.canRestoreToInbox(row.key)) CustomAccessibilityAction("Move to Inbox") {
+                        if (vm.selected == null && vm.canRestoreToInbox(row.key)) { vm.act(target, Mutation.move("inbox")); true } else false
+                    } else null,
                     CustomAccessibilityAction("Move to Trash") { vm.act(target, Mutation.trash); true },
                     CustomAccessibilityAction(if (row.unread) "Mark read" else "Mark unread") { vm.act(target, Mutation.read(row.unread)); true },
                     CustomAccessibilityAction(if (row.starred) "Remove star" else "Star") { vm.act(target, Mutation.star(!row.starred)); true },
@@ -474,6 +539,7 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
                     latestTime = item == null && row.labelsLatest(match), showAccount = showAccount)
                 if (item != null) FollowUpLine(vm, row.key, item, clock, inList = true)
             }
+            InboxRowDone(vm, row, Modifier.align(Alignment.CenterVertically))
         }
     }
 }
@@ -493,7 +559,7 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
 
 @Composable private fun SwipeHint(row: Row, swipe: Swipe, start: Boolean) {
     val (icon, text) = when (swipe) {
-        Swipe.Archive -> Symbols.Archive to "Archive"
+        Swipe.Archive -> Icons.Outlined.Check to "Done"
         Swipe.Trash -> Icons.Outlined.Delete to "Move to Trash"
         Swipe.Read -> if (row.unread) Symbols.Read to "Mark read" else Icons.Outlined.Email to "Mark unread"
         Swipe.Star -> Icons.Outlined.Star to if (row.starred) "Remove star" else "Star"
@@ -601,7 +667,9 @@ private class Filters(vm: Mailbox) {
         Column {
             HorizontalDivider()
             HStack(Modifier.navigationBarsPadding().fillMaxWidth().padding(8.dp), Arrangement.SpaceEvenly) {
-                Action(Symbols.Archive, "Archive", enabled = ready) { vm.act(Target.Selection, Mutation.archive) }
+                if (rows.all { it.isInInbox }) Action(Icons.Outlined.Check, "Done", enabled = vm.canDone(Target.Selection)) {
+                    vm.act(Target.Selection, Mutation.archive)
+                }
                 Action(Icons.Outlined.Delete, "Move to Trash", enabled = ready) { vm.act(Target.Selection, Mutation.trash) }
                 Action(if (unread) Symbols.Read else Icons.Outlined.Email, if (unread) "Mark read" else "Mark unread", enabled = ready) {
                     vm.act(Target.Selection, Mutation.read(unread))
@@ -626,7 +694,8 @@ internal class MoreState {
 }
 
 internal fun moveItems(vm: Mailbox, target: Target) = listOf(Folder.inbox, Folder.archive, Folder.spam)
-    .filter { it != vm.folder }.map { folder -> Item("Move to ${folder.title}") { vm.act(target, Mutation.move(folder.name)) } }
+    .filter { it != vm.folder && (it != Folder.archive || vm.canDone(target)) }
+    .map { folder -> Item("Move to ${folder.title}") { vm.act(target, Mutation.move(folder.name)) } }
 
 /** Gmail identifies labels by codes that the engine cannot look up, so names only work elsewhere. */
 internal fun labelItem(vm: Mailbox, accounts: List<String>, more: MoreState) =

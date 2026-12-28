@@ -6,6 +6,8 @@ import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.encodeToJsonElement
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Rule
@@ -49,6 +51,33 @@ class ArchiveNoticeTest {
     private fun undo(text: String) = rule.onNode(hasText("Undo") and hasContentDescription("Undo: $text") and hasClickAction())
     private fun notice(): String = rule.runOnIdle { vm.notice!!.text }
 
+    @Test fun confirmedClearInboxOpensDoneInTheSameAccount() {
+        start()
+        rule.runOnIdle { vm.narrow("personal") }
+        rule.waitForIdle()
+        rule.runOnIdle { vm.selectAll(); vm.act(Target.Selection, Mutation.archive) }
+        rule.waitForIdle()
+        rule.onNode(hasText("Inbox clear") and isHeading()).assertIsDisplayed()
+        rule.onNodeWithText("Go to Done").assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        rule.runOnIdle {
+            assertEquals("personal", vm.filter)
+            assertEquals(Folder.archive, vm.folder)
+        }
+        rule.onNode(hasText("Done") and isHeading()).assertIsDisplayed()
+    }
+
+    @Test fun incompleteInboxShowsDownloadedScopeWithoutClearOrDoneNavigation() {
+        start(prepare = {
+            fake.answers["list"] = Json.encodeToJsonElement(Page(emptyList(), more = false,
+                incomplete = true, offline = false, version = 1))
+        })
+        rule.onNodeWithText("No downloaded mail in Inbox").assertIsDisplayed()
+        rule.onNodeWithText("Some mail has not been downloaded yet.").assertIsDisplayed()
+        rule.onNodeWithText("Inbox clear").assertDoesNotExist()
+        rule.onNodeWithText("Go to Done").assertDoesNotExist()
+    }
+
     @Test fun adjacentArchivesKeepBothNamedUndoActionsReachableAtLargeText() {
         RuntimeEnvironment.setFontScale(2f)
         start(prepare = {
@@ -58,7 +87,7 @@ class ArchiveNoticeTest {
         })
         archive(quote)
         val first = notice()
-        assertEquals("Archived · #1: Revised quote for the print run", first)
+        assertEquals("Done · #1: Revised quote for the print run", first)
         rule.onNodeWithText(first).assertIsDisplayed()
         val staleClick = undo(first).fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
 
@@ -71,8 +100,8 @@ class ArchiveNoticeTest {
         assertTrue(fake.thread(weekend).all { it.folder == "archive" })
         val latest = notice()
         assertNotEquals(first, latest)
-        assertTrue(latest.startsWith("Archived · #2: Studio arrangements"))
-        assertTrue(latest.length <= "Archived · #2: ".length + 40)
+        assertTrue(latest.startsWith("Done · #2: Studio arrangements"))
+        assertTrue(latest.length <= "Done · #2: ".length + 40)
         rule.onNodeWithText(latest).assertIsDisplayed()
         val button = undo(latest).assertIsDisplayed()
         val bounds = button.getBoundsInRoot()
@@ -98,7 +127,7 @@ class ArchiveNoticeTest {
         })
         archive(quote)
         val text = notice()
-        assertEquals("Archived · #1: Revised quote for the print run", text)
+        assertEquals("Done · #1: Revised quote for the print run", text)
         assertFalse(text.contains("Private body marker"))
         undo(text).assertIsDisplayed()
     }
@@ -116,13 +145,13 @@ class ArchiveNoticeTest {
     private fun checkPrivateOffers() {
         archive(quote)
         archive(weekend)
-        assertEquals("Archived · #1", notice())
-        undo("Archived · #1").assertIsDisplayed().performClick()
+        assertEquals("Done · #1", notice())
+        undo("Done · #1").assertIsDisplayed().performClick()
         rule.waitForIdle()
         assertTrue(fake.thread(quote).all { it.folder == "inbox" })
         assertTrue(fake.thread(weekend).all { it.folder == "archive" })
-        assertEquals("Archived · #2", notice())
-        undo("Archived · #2").assertIsDisplayed().performClick()
+        assertEquals("Done · #2", notice())
+        undo("Done · #2").assertIsDisplayed().performClick()
         rule.waitForIdle()
         assertEquals(2, fake.operations("undo").size)
         assertTrue(fake.thread(weekend).all { it.folder == "inbox" })
@@ -136,15 +165,15 @@ class ArchiveNoticeTest {
         archive(weekend)
         rule.runOnIdle { vm.change(vm.settings.copy(preview = InboxPreview.None)) }
         rule.waitForIdle()
-        assertEquals("Archived · #1", notice())
+        assertEquals("Done · #1", notice())
         rule.onNodeWithText(named).assertDoesNotExist()
         rule.runOnIdle { staleClick() }
         rule.waitForIdle()
         assertTrue(fake.operations("undo").isEmpty())
-        undo("Archived · #1").performClick()
+        undo("Done · #1").performClick()
         rule.waitForIdle()
-        assertEquals("Archived · #2", notice())
-        undo("Archived · #2").assertIsDisplayed()
+        assertEquals("Done · #2", notice())
+        undo("Done · #2").assertIsDisplayed()
         assertTrue(fake.thread(quote).all { it.folder == "inbox" })
         assertTrue(fake.thread(weekend).all { it.folder == "archive" })
     }
@@ -163,7 +192,7 @@ class ArchiveNoticeTest {
         }
         val firstKeys = archivePair()
         val first = notice()
-        assertEquals("2 threads archived · #1", first)
+        assertEquals("2 threads done · #1", first)
         val latestKeys = archivePair()
         assertEquals(first, notice())
         undo(first).performClick()
@@ -171,7 +200,7 @@ class ArchiveNoticeTest {
         assertTrue(firstKeys.all { key -> fake.thread(key).all { it.folder == "inbox" } })
         assertTrue(latestKeys.all { key -> fake.thread(key).all { it.folder == "archive" } })
         val latest = notice()
-        assertEquals("2 threads archived · #2", latest)
+        assertEquals("2 threads done · #2", latest)
         undo(latest).performClick()
         rule.waitForIdle()
         assertTrue(firstKeys.all { key -> fake.thread(key).all { it.folder == "inbox" } })

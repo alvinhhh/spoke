@@ -2,6 +2,7 @@ package org.spoke.mail
 
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -31,6 +32,12 @@ class SnippetPickerTest {
     private val rows = (1..10).map {
         Snippet("s$it", "personal", 1, "Snippet $it", "Standard reply $it.")
     } + listOf(named, bodyMatch)
+    private val followUp = Snippet("follow", "personal", 1, "Follow up", "Checking in.")
+    private val findTime = Snippet("time", "personal", 1, "Find a time", "Are you available for a call?")
+    private val thankYou = Snippet("thanks", "personal", 1, "Thank you", "Thank you for your help.")
+    private val keyboardRows = listOf(followUp, findTime) + (1..16).map {
+        Snippet("follow$it", "personal", 1, "Follow note $it", "Saved reply $it.")
+    } + thankYou
 
     private fun reply(rows: List<Snippet>) {
         fake.answers["snippets"] = Json.encodeToJsonElement(rows)
@@ -39,6 +46,9 @@ class SnippetPickerTest {
     private fun touch(label: String) = rule.onNode(hasContentDescription(label) and hasClickAction()).performClick()
     private fun draft(label: String) = rule.onNode(hasContentDescription(label) and hasSetTextAction())
     private fun search() = rule.onNode(hasText("Find a snippet") and hasSetTextAction())
+    private fun assertMessage(text: String) {
+        assertEquals(text, draft("Message").fetchSemanticsNode().config[SemanticsProperties.EditableText].text)
+    }
     private fun open() { touch("More"); tap("Insert snippet") }
     private fun start() {
         fake.install()
@@ -100,7 +110,7 @@ class SnippetPickerTest {
         assertOnlyLists()
     }
 
-    @Test fun imeCanCommitDifferentTextAndSubmitItInOneFrame() {
+    @Test fun imeCanCommitDifferentTextAndSubmitOnlyOnceInOneFrame() {
         start()
         reply(listOf(bodyMatch, named))
         draft("Message").performTextInputSelection(TextRange(7))
@@ -113,8 +123,93 @@ class SnippetPickerTest {
         rule.runOnIdle {
             assertTrue(set(AnnotatedString("wire")))
             assertTrue(submit())
+            assertTrue(set(AnnotatedString("balance")))
+            assertTrue(submit())
         }
-        draft("Message").assertTextContains("Before " + bodyMatch.text + "after")
+        assertMessage("Before " + bodyMatch.text + "after")
+        search().assertDoesNotExist()
+        assertOnlyLists()
+    }
+
+    @Test fun arrowsKeepTheExplicitSelectionWhenBackspaceBroadensTheQuery() {
+        start()
+        reply(keyboardRows)
+        draft("Message").performTextInputSelection(TextRange(7))
+        open()
+        search().performTextInput("fo")
+        rule.onNodeWithText(followUp.name).assertIsSelected()
+        search().performTextInput("r")
+        rule.onNodeWithText(findTime.name).assertIsSelected()
+        search().performKeyInput { keyDown(Key.DirectionDown); keyUp(Key.DirectionDown) }
+        rule.onNodeWithText(thankYou.name).assertIsSelected()
+        search().performKeyInput { keyDown(Key.Backspace); keyUp(Key.Backspace) }
+        search().assertTextContains("fo")
+        rule.onNodeWithText(thankYou.name).assertIsSelected().assertIsDisplayed()
+
+        search().performKeyInput { keyDown(Key.DirectionUp); keyUp(Key.DirectionUp) }
+        rule.onNodeWithText(findTime.name).assertIsSelected().assertIsDisplayed()
+        search().performKeyInput { keyDown(Key.DirectionDown); keyUp(Key.DirectionDown) }
+        rule.onNodeWithText(thankYou.name).assertIsSelected().assertIsDisplayed()
+        val submit = search().fetchSemanticsNode().config[SemanticsActions.OnImeAction].action!!
+        search().performKeyInput { keyDown(Key.Enter); keyUp(Key.Enter) }
+        rule.runOnIdle { assertTrue(submit()) }
+        assertMessage("Before ${thankYou.text}after")
+        search().assertDoesNotExist()
+        assertOnlyLists()
+    }
+
+    @Test fun searchRevealsAnOffscreenSelectionBeforeInserting() {
+        start()
+        reply(keyboardRows)
+        draft("Message").performTextInputSelection(TextRange(7))
+        open()
+        search().performTextInput("fo")
+        rule.onNodeWithText(followUp.name).assertIsSelected()
+        search().performKeyInput { keyDown(Key.DirectionDown); keyUp(Key.DirectionDown) }
+        rule.onNodeWithText(followUp.name).assertIsDisplayed()
+        val choice = keyboardRows[2]
+        rule.onNodeWithText(choice.name).assertIsSelected()
+        rule.onNode(hasScrollToIndexAction()).performScrollToIndex(14)
+        rule.onNodeWithText(choice.name).assertIsNotDisplayed()
+        search().performImeAction()
+        rule.onNodeWithText(choice.name).assertIsSelected().assertIsDisplayed()
+        search().performImeAction()
+        search().assertDoesNotExist()
+        assertMessage("Before ${choice.text}after")
+        assertOnlyLists()
+    }
+
+    @Test fun clearingAnUnmatchedQueryCannotRestoreAnExplicitSelectionEvenInOneFrame() {
+        start()
+        reply(keyboardRows)
+        draft("Message").performTextInputSelection(TextRange(7))
+        open()
+        search().performTextInput("for")
+        search().performKeyInput { keyDown(Key.DirectionDown); keyUp(Key.DirectionDown) }
+        rule.onNodeWithText(thankYou.name).assertIsSelected()
+        val config = search().fetchSemanticsNode().config
+        val set = config[SemanticsActions.SetText].action!!
+        val submit = config[SemanticsActions.OnImeAction].action!!
+        rule.runOnIdle {
+            assertTrue(set(AnnotatedString("unmatched")))
+            assertTrue(set(AnnotatedString("")))
+            assertTrue(submit())
+        }
+        search().assertExists()
+        rule.onAllNodes(isSelected()).assertCountEquals(0)
+        search().performTextInput("for")
+        rule.onNodeWithText(findTime.name).assertIsSelected()
+        search().performKeyInput { keyDown(Key.DirectionDown); keyUp(Key.DirectionDown) }
+        rule.onNodeWithText(thankYou.name).assertIsSelected()
+        search().performTextReplacement("unmatched")
+        touch("Clear search")
+        search().performImeAction()
+        search().assertExists()
+        rule.onAllNodes(isSelected()).assertCountEquals(0)
+        search().performTextInput("for")
+        rule.onNodeWithText(findTime.name).assertIsSelected()
+        search().performImeAction()
+        assertMessage("Before ${findTime.text}after")
         search().assertDoesNotExist()
         assertOnlyLists()
     }

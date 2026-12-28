@@ -217,6 +217,7 @@ internal class DraftTracking(
 /** The tracking page of one mailbox. It shows what this device has stored. Only a press contacts a service. */
 internal class MailboxTracking(
     private val host: Host, private val client: DeliveryTracking, private val scope: CoroutineScope, val account: Account,
+    private val settingsChanged: () -> Unit = {},
 ) {
     class Request(val eventId: String, val stop: Boolean)
     class Failure(val code: String, val stop: Boolean)
@@ -249,7 +250,11 @@ internal class MailboxTracking(
         reader?.cancel()
         reading = true
         reader = scope.launch {
-            unread = attempt { settings = client.defaults(account) }
+            unread = attempt {
+                val previous = settings
+                settings = client.defaults(account)
+                if (previous != null && previous != settings) settingsChanged()
+            }
             unlisted = attempt { list() }
             reading = false
         }
@@ -280,6 +285,10 @@ internal class MailboxTracking(
 
     fun connect(origin: String, pixel: Boolean, done: () -> Unit) = change(done) { copy(origin = origin, pixel = pixel) }
     fun disconnect(done: () -> Unit) = change(done) { copy(origin = null, pixel = false) }
+    fun showSampleOpens(on: Boolean) {
+        if (!account.sample) return
+        change { copy(origin = if (on) "https://images.example.org" else origin, pixel = on) }
+    }
     fun trackImages(on: Boolean) = change { copy(pixel = on) }
     fun requestReceipts(on: Boolean) = change { copy(receipt = on) }
     private fun change(done: () -> Unit = {}, edit: TrackingSettings.() -> TrackingSettings) {
@@ -290,7 +299,7 @@ internal class MailboxTracking(
         // A choice that was made is stored even if the window closes.
         host.scope.launch {
             val timer = launch { delay(400); slow = true }
-            try { settings = client.configure(account, seen, wanted); done() }
+            try { settings = client.configure(account, seen, wanted); settingsChanged(); done() }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { unsaved = e.code }
             finally { timer.cancel(); slow = false; saving = null; load() }
@@ -322,9 +331,14 @@ internal class MailboxTracking(
 }
 
 /** The tracking pages of a window. Nothing is read before one is shown. */
-internal class TrackingPages(private val host: Host, private val client: DeliveryTracking, private val scope: CoroutineScope) {
+internal class TrackingPages(
+    private val host: Host, private val client: DeliveryTracking, private val scope: CoroutineScope,
+    private val settingsChanged: (String) -> Unit = {},
+) {
     private val pages = mutableMapOf<String, MailboxTracking>()
-    fun of(account: Account) = pages.getOrPut(account.id) { MailboxTracking(host, client, scope, account) }
+    fun of(account: Account) = pages.getOrPut(account.id) {
+        MailboxTracking(host, client, scope, account) { settingsChanged(account.id) }
+    }
 }
 
 /** Why the settings of a mailbox were not stored. */

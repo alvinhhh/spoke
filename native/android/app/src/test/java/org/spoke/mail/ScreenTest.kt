@@ -208,9 +208,9 @@ class ScreenTest {
             .assert(hasContentDescription("Personal, alex@harbor.example", substring = true))
         rule.onNode(hasText("Personal · Sample mail") and isHeading()).assertIsDisplayed()
         rule.onNodeWithContentDescription("Switch account").assert(hasStateDescription("Personal"))
-        tap("Inbox"); tap("Archive")
-        shown("Nothing in Archive")
-        tap("Archive"); tap("All accounts")
+        tap("Inbox"); tap("Done")
+        shown("Nothing in Done")
+        tap("Done"); tap("All accounts")
         row("Forwarding request").assertIsDisplayed()
         back()
         quote.assertIsDisplayed()
@@ -261,10 +261,10 @@ class ScreenTest {
         // Screen readers announce this in place of the checkbox's own state.
         quote.assert(hasStateDescription("Selected, Unread"))
         row("Studio visit on Thursday").assert(hasStateDescription("Not selected"))
-        touch("Archive")
+        touch("Done")
         assertEquals(listOf("archive" to listOf("quote", "weekend")), mutations())
         quote.assertDoesNotExist()
-        shown("2 threads archived")
+        shown("2 threads done")
         tap("Undo")
         quote.assertIsDisplayed()
     }
@@ -273,7 +273,7 @@ class ScreenTest {
         start()
         touch("More"); tap("Select")
         shown("Select mail")
-        rule.onNode(hasContentDescription("Archive") and hasClickAction()).assertIsNotEnabled()
+        rule.onNode(hasContentDescription("Done") and hasClickAction()).assertIsNotEnabled()
         weekend.performClick()
         touch("More"); tap("Star")
         assertEquals(listOf("star" to listOf("weekend")), mutations())
@@ -291,7 +291,7 @@ class ScreenTest {
     @Test fun everyRowGestureIsAlsoAnAccessibilityAction() {
         start()
         fun actions() = quote.fetchSemanticsNode().config[SemanticsActions.CustomActions]
-        assertEquals(listOf("Select", "Archive", "Move to Trash", "Mark read", "Remove star"), actions().map { it.label })
+        assertEquals(listOf("Select", "Done", "Move to Trash", "Mark read", "Remove star"), actions().map { it.label })
         rule.runOnUiThread { actions().first { it.label == "Mark read" }.action() }; rule.waitForIdle()
         assertEquals(listOf("read" to listOf("quote")), mutations())
         assertEquals("Mark unread", actions()[3].label)
@@ -305,7 +305,7 @@ class ScreenTest {
         rule.waitForIdle()
         assertEquals(listOf("archive" to listOf("weekend")), mutations())
         weekend.assertDoesNotExist()
-        shown("Archived")
+        shown("Done")
         val undo = rule.onNode(hasText("Undo") and hasClickAction()).assertIsDisplayed().getBoundsInRoot()
         assertTrue(undo.bottom <= rule.onNodeWithContentDescription("Compose").getBoundsInRoot().top)
         tap("Undo")
@@ -873,7 +873,8 @@ class ScreenTest {
         tap("Connect to mail server")
         input("Email address").onFirst().assertIsFocused()
         back()
-        shown("Inbox")
+        // An empty inbox says “Inbox” too. Only the list’s own title is a heading with exactly that name.
+        rule.onNode(hasText("Inbox") and isHeading()).assertIsDisplayed()
         shown("Fastmail")
         rule.onNodeWithText("Connect to mail server").assertDoesNotExist()
         assertEquals(1, fake.accounts.size)
@@ -920,7 +921,7 @@ class ScreenTest {
         assertTrue(fake.operations("connectStandard").isEmpty())
         tap("Connect")
         assertEquals("smtp.mail.me.com", fake.operations("connectStandard").single().getValue("settings").jsonObject.getValue("smtpHost").jsonPrimitive.content)
-        shown("Inbox")
+        rule.onNode(hasText("Inbox") and isHeading()).assertIsDisplayed()
         assertEquals("sam@icloud.com", fake.accounts.single().email)
         assertEquals(listOf("abcd-efgh"), host.ledger.passwords.secrets.values.toList())
     }
@@ -1019,7 +1020,7 @@ class ScreenTest {
         input("Outgoing server").onFirst().performScrollTo().performTextInput("smtp.studio.example")
         tap("Continue")
         for (text in listOf("pop.studio.example", "POP3, port 995, TLS", "smtp.studio.example", "SMTP, port 465, TLS")) shown(text)
-        rule.onNodeWithText("Drafts, archiving, labels and other changes stay on this device.").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithText("Drafts, moving mail to Done, labels and other changes stay on this device.").performScrollTo().assertIsDisplayed()
         input("App password").onFirst().performScrollTo().performTextInput("wrong")
         tap("Connect")
         shown("did not accept the user name or app password")
@@ -1163,7 +1164,8 @@ class ScreenTest {
     @Test fun setupStaysUsableAtTheLargestTextSize() {
         RuntimeEnvironment.setFontScale(2f)
         start { settings = Settings(sample = false) }
-        tap("Add other account"); check("address")
+        // Large text puts the provider buttons first. The address route is a scroll away.
+        rule.onNode(hasText("Add other account") and hasClickAction()).performScrollTo().performClick(); check("address")
         input("Email address").onFirst().performTextInput("sam@studio.example")
         tap("Continue"); check("servers")
         input("Incoming server").onFirst().performScrollTo().performTextInput("imap.studio.example")

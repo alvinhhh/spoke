@@ -57,8 +57,26 @@ class DeliveryTrackingScreenTest {
         input("Message").performTextInput("Are these final?")
     }
 
-    @Test fun serviceStartsWithImagesSelectedAndReceiptsOff() {
+    @Test fun samplesUseOneToggleWithoutAServiceFormAndKeepReceiptsIndependent() {
         start(); open("Nothing tracked")
+        switch("Show sample opens").assertIsOff().assertHeightIsAtLeast(48.dp)
+        gone("Image service"); gone("Service address"); gone("Connect"); gone("Tracked messages")
+        switch("Request read receipts").performClick().assertIsOn()
+        switch("Show sample opens").performClick().assertIsOn()
+        assertEquals(Json.parseToJsonElement("""{"op":"tracking","accountId":"work","action":"configure",
+            "origin":"https://images.example.org","pixel":true,"receipt":true,"confirmed":true}"""), asked("configure").last())
+        button("Recent opens").assertExists()
+        switch("Show sample opens").performClick().assertIsOff()
+        assertEquals(JsonPrimitive(false), asked("configure").last()["pixel"])
+        assertEquals(JsonPrimitive(true), asked("configure").last()["receipt"])
+        switch("Request read receipts").assertIsOn()
+        button("Recent opens").assertDoesNotExist()
+        gone("Image service"); gone("Service address"); gone("Disconnect")
+        assertTrue(asked("refresh").isEmpty() && asked("revoke").isEmpty())
+    }
+
+    @Test fun realServiceStartsWithImagesSelectedAndReceiptsOff() {
+        start(sample = false); open("Nothing tracked")
         shown("New messages from alex@northwind.example")
         gone("Track image loads")
         button("Image service").assert(hasText("Not set up")).performClick()
@@ -74,15 +92,14 @@ class DeliveryTrackingScreenTest {
         button("Image service").assert(hasText("images.example.org"))
         switch("Track image loads").assertIsOn()
         switch("Request read receipts").assertIsOff().performClick().assertIsOn()
-        reach("Sample mail is simulated and never contacts the image service.")
+        reach("Results change only when you check them.")
         back()
         line("Image loads and read receipts").assertIsDisplayed()
-        // The other mailbox keeps its own settings.
-        line("Nothing tracked", "Personal").assertIsDisplayed()
+
     }
 
     @Test fun refusedAddressIsExplainedWhereItIsTyped() {
-        start(); open("Nothing tracked"); tap("Image service")
+        start(sample = false); open("Nothing tracked"); tap("Image service")
         address.performTextReplacement("http://images.example.org")
         button("Connect").performScrollTo().performClick()
         shown("Enter an HTTPS address without a path")
@@ -94,7 +111,7 @@ class DeliveryTrackingScreenTest {
 
     @Test fun disconnectingAsksFirstAndKeepsReceipts() {
         tracking.connect("work", receipt = true)
-        start(); open("Image loads and read receipts"); tap("Image service")
+        start(sample = false); open("Image loads and read receipts"); tap("Image service")
         button("Disconnect").performScrollTo().performClick()
         shown("Disconnect images.example.org?")
         shown("Images in mail you already sent stay active for up to 14 days.")
@@ -109,20 +126,20 @@ class DeliveryTrackingScreenTest {
         tracking.connect("work")
         start(); write()
         shown("From alex@northwind.example")
-        shown("Tracks image loads through images.example.org (simulated)")
+        shown("Simulates image loads")
         gone("Requests a read receipt")
-        touch("More"); gone("Track image loads"); tap("Request read receipt")
+        touch("More"); gone("Simulate image loads"); tap("Request read receipt")
         shown("Requests a read receipt")
-        touch("Do not track image loads")
-        gone("Tracks image loads")
+        touch("Do not simulate image loads")
+        gone("Simulates image loads")
         tap("Simulate send")
         assertEquals(FakeTracking.Saved("https://images.example.org", receipt = true), tracking.queued.values.single())
         shown("Sending (simulated)")
         tap("Undo")
-        shown("Requests a read receipt"); gone("Tracks image loads")
+        shown("Requests a read receipt"); gone("Simulates image loads")
         input("Message").assertTextContains("Are these final?", substring = true)
-        touch("More"); tap("Track image loads")
-        shown("Tracks image loads through")
+        touch("More"); tap("Simulate image loads")
+        shown("Simulates image loads")
     }
 
     @Test fun choiceThatIsNotStoredKeepsTheMessageOpen() {
@@ -133,7 +150,7 @@ class DeliveryTrackingScreenTest {
         shown("Not sent. Delivery options not saved.")
         assertTrue(fake.outbox.isEmpty())
         input("Message").assertTextContains("Are these final?", substring = true)
-        touch("Do not track image loads")
+        touch("Do not simulate image loads")
         touch("Save and close")
         rule.onNodeWithText("Delivery options not saved").assertIsDisplayed()
         tap("Keep editing")

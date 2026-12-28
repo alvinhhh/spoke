@@ -2,6 +2,7 @@ package org.spoke.mail
 
 import android.net.Uri
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
+import androidx.compose.runtime.snapshots.Snapshot
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.*
@@ -53,8 +54,9 @@ class DeviceWriterTest {
                 "finish" -> {
                     val text = input.getValue("text").jsonPrimitive.content
                     Json.encodeToJsonElement(DeviceProposal("proposal", text, text, listOf("first"),
-                        draft().revision, fake.now() + 900, emptyList()))
+                        draft().revision, fake.now() + 900, listOf(DeviceWarning("detail", "Original detail"))))
                 }
+                "preview" -> Json.encodeToJsonElement(DeviceWarningPreview(emptyList()))
                 "check" -> {
                     val d = draft()
                     val body = input["message"]?.jsonPrimitive?.content ?: "Suggestion"
@@ -132,6 +134,100 @@ class DeviceWriterTest {
         f.unchanged()
     }
 
+    @Test fun editedReviewHidesOriginalWarningsBeforeObservationAndClosingCancelsRefresh() = runTest {
+        val f = Fixture(this)
+        val writer = preview(f)
+        writer.submit()
+        runCurrent()
+        assertEquals("Original detail", writer.warnings.single().text)
+        writer.message.setTextAndPlaceCursorAtEnd("Edited suggestion")
+        assertTrue(writer.warnings.isEmpty())
+        assertTrue(writer.warningsPending)
+        Snapshot.sendApplyNotifications()
+        runCurrent()
+        f.editor.stopWriting()
+        runCurrent()
+        assertTrue(writer.warnings.isEmpty())
+        assertFalse(writer.warningsPending)
+        assertEquals(1, f.runtime.requests.size)
+        assertTrue(f.local.calls("check").isEmpty())
+        f.unchanged()
+    }
+
+    @Test fun warningEditsDebounceAndClearWarningsBeforeTheWorkerRuns() = runTest {
+        val review = DeviceReviewWarnings(this, StandardTestDispatcher(testScheduler))
+        val original = DeviceWarning("detail", "Original detail")
+        review.begin("Original", listOf(original))
+        assertEquals(listOf(original), review.warnings("Original"))
+        assertTrue(review.warnings("First edit").isEmpty())
+        val requested = mutableListOf<String>()
+        review.update("First edit", { true }) { requested += "First edit"; listOf(original) }
+        runCurrent()
+        advanceTimeBy(200)
+        review.update("Latest edit", { true }) { requested += "Latest edit"; emptyList() }
+        runCurrent()
+        assertTrue(review.warnings("Latest edit").isEmpty())
+        assertTrue(review.pending("Latest edit"))
+        advanceTimeBy(299)
+        runCurrent()
+        assertTrue(requested.isEmpty())
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(listOf("Latest edit"), requested)
+        assertFalse(review.pending("Latest edit"))
+        assertNull(review.problem("Latest edit"))
+        assertTrue(review.warnings("Latest edit").isEmpty())
+    }
+
+    @Test fun supersededWarningResponsesCannotReplaceTheLatestWarnings() = runTest {
+        val review = DeviceReviewWarnings(this, StandardTestDispatcher(testScheduler))
+        val late = CompletableDeferred<List<DeviceWarning>>()
+        review.update("First edit", { true }) { withContext(NonCancellable) { late.await() } }
+        advanceTimeBy(300)
+        runCurrent()
+        val latest = DeviceWarning("amount", "\$42")
+        review.update("Latest edit", { true }) { listOf(latest) }
+        advanceTimeBy(300)
+        runCurrent()
+        assertEquals(listOf(latest), review.warnings("Latest edit"))
+        late.complete(listOf(DeviceWarning("detail", "Stale detail")))
+        runCurrent()
+        assertEquals(listOf(latest), review.warnings("Latest edit"))
+        assertTrue(review.warnings("First edit").isEmpty())
+    }
+
+    @Test fun warningFailuresStayAdvisoryAndSnapshotChangesOrCancellationDiscardResults() = runTest {
+        val review = DeviceReviewWarnings(this, StandardTestDispatcher(testScheduler))
+        review.update("Edited", { true }) { throw MailError("unavailable") }
+        advanceTimeBy(300)
+        runCurrent()
+        assertNotNull(review.problem("Edited"))
+        assertTrue(review.warnings("Edited").isEmpty())
+        assertFalse(review.pending("Edited"))
+        for (cancel in listOf(false, true)) {
+            var current = true
+            val late = CompletableDeferred<List<DeviceWarning>>()
+            review.update("Edited", { current }) { withContext(NonCancellable) { late.await() } }
+            advanceTimeBy(300)
+            runCurrent()
+            if (cancel) review.cancel() else current = false
+            late.complete(listOf(DeviceWarning("detail", "Too late")))
+            runCurrent()
+            assertTrue(review.warnings("Edited").isEmpty())
+            assertNull(review.problem("Edited"))
+        }
+        var requested = false
+        review.update("Edited", { true }) { requested = true; emptyList() }
+        runCurrent()
+        review.cancel()
+        advanceTimeBy(300)
+        runCurrent()
+        assertFalse(requested)
+        review.update(" ", { true }) { fail("Blank text previewed"); emptyList() }
+        runCurrent()
+        assertFalse(review.pending(" "))
+    }
+
     @Test fun sendIsBlockedUntilReviewClosesAndUndoRestoresTheOriginal() = runTest {
         val f = Fixture(this)
         runCurrent()
@@ -147,11 +243,16 @@ class DeviceWriterTest {
         runCurrent()
         f.unchanged()
         writer.message.setTextAndPlaceCursorAtEnd("Reviewed")
+        Snapshot.sendApplyNotifications()
+        runCurrent()
+        assertTrue(writer.warnings.isEmpty())
         writer.accept()
         // Checking a draft can finish on a dispatcher outside the virtual test clock.
         val undo = f.notice.await()
         assertEquals("Undo", undo.action)
         assertNull(f.editor.deviceWriter)
+        assertFalse(writer.warningsPending)
+        assertEquals(1, f.runtime.requests.size)
         assertEquals(f.draft.copy(body = "Reviewed", revision = 6), f.editor.draft)
         assertEquals(JsonPrimitive("Reviewed"), f.local.calls("check").single()["message"])
         undo.perform()

@@ -363,7 +363,7 @@ internal class Engine internal constructor(
     }
     suspend fun deliveryIssues(id: String) = request<DeliveryIssues>("deliveryIssues") { account(id) }
     suspend fun queue(draft: Draft, sender: String, expectedRevision: Long? = null,
-                      acknowledgeMissing: Boolean = false) = request<Outbox>("queue", edits) {
+                      acknowledgeMissing: Boolean = false, andDone: Boolean = false) = request<Outbox>(if (andDone) "queueAndDone" else "queue", edits) {
         expected(expectedRevision)
         if (acknowledgeMissing) put("acknowledgeMissing", true)
         put("sender", sender)
@@ -405,6 +405,14 @@ internal class Engine internal constructor(
     suspend fun endpoint(id: String, action: String, fields: JsonObjectBuilder.() -> Unit) =
         request<JsonElement>("endpoint") { account(id); put("action", action); fields() }
     val tracking = DeliveryTracking(this)
+    suspend fun openActivity(accountId: String?, refresh: Boolean = false, statusOnly: Boolean = false) =
+        request<OpenActivity>("openActivity", if (refresh && !statusOnly) this.refresh else null) {
+            put("accountId", accountId?.let(::JsonPrimitive) ?: JsonNull)
+            put("refresh", refresh); put("statusOnly", statusOnly)
+        }.also { activity ->
+            if (activity.accountId != accountId || accountId != null && activity.rows.any { it.accountId != accountId })
+                throw MailError("wrongAccount")
+        }
     suspend fun track(id: String, command: TrackingCommand) = request<JsonElement>("tracking", when (command) {
         is TrackingCommand.Status, is TrackingCommand.Events -> null
         is TrackingCommand.Choose -> edits

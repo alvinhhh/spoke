@@ -111,8 +111,8 @@ class OrganizationScreenTest {
     @Test fun cleanupShowsTheMailAndAsksBeforeItArchives() {
         start { fake.messages += listOf(oldMail(1, 30), oldMail(2, 20)) }
         settings(); line("Personal", "No rules on").performClick()
-        rule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Archive older mail from one sender"))
-        rule.onNode(hasText("Archive older mail from one sender") and hasClickAction()).performClick()
+        rule.onNode(hasScrollToIndexAction()).performScrollToNode(hasText("Move older mail from one sender to Done"))
+        rule.onNode(hasText("Move older mail from one sender to Done") and hasClickAction()).performClick()
         field("Sender’s address").performTextInput("news")
         tap("Show mail")
         shown("Enter a complete address.")
@@ -121,15 +121,15 @@ class OrganizationScreenTest {
         tap("Show mail")
         shown("news@studio.example"); shown("at least 7 days old")
         rule.onNode(hasText("Studio news 1") and isToggleable()).performClick()
-        tap("Archive")
-        shown("Archive 1 thread?"); shown("on this device only")
+        tap("Done")
+        shown("Mark 1 thread done?"); shown("on this device only")
         assertTrue(fake.operations("cleanupArchive").isEmpty())
         tap("Cancel")
         assertTrue(fake.operations("cleanupArchive").isEmpty())
-        tap("Archive"); rule.onAllNodes(hasText("Archive") and hasClickAction()).onLast().performClick()
+        tap("Done"); rule.onAllNodes(hasText("Done") and hasClickAction()).onLast().performClick()
         assertEquals("archive", fake.messages.first { it.id == "old1" }.folder)
         assertEquals("inbox", fake.messages.first { it.id == "old2" }.folder)
-        shown("Archived · #1"); tap("Undo")
+        shown("Done · #1"); tap("Undo")
         assertEquals("inbox", fake.messages.first { it.id == "old1" }.folder)
     }
 
@@ -137,10 +137,10 @@ class OrganizationScreenTest {
         start()
         rule.onNode(hasText("Revised quote", substring = true) and hasClickAction()).performClick()
         touch("More"); tap("Auto-labels and cleanup")
-        tap("Archive older mail from maya@paper.example")
-        shown("Nothing to archive")
+        tap("Move older mail from maya@paper.example to Done")
+        shown("No older mail to move to Done")
         rule.onNodeWithText("Select all").assertDoesNotExist()
-        rule.onNode(hasText("Archive") and hasClickAction()).assertDoesNotExist()
+        rule.onNode(hasText("Done") and hasClickAction()).assertDoesNotExist()
     }
 
     @Test fun unsavedRuleIsNotLostWithoutAsking() {
@@ -186,7 +186,7 @@ class OrganizationScreenTest {
 
     private fun clearInbox() {
         rule.onNode(hasText("Tide tables", substring = true) and hasClickAction()).performTouchInput { longClick() }
-        tap("Select all"); touch("Archive")
+        tap("Select all"); touch("Done")
     }
 
     @Test fun emptyInboxSaysWhatWasClearedUntilItIsUndone() {
@@ -196,7 +196,7 @@ class OrganizationScreenTest {
         }
         tap("Inbox"); tap("alex@harbor.example")
         clearInbox()
-        shown("No mail in your inbox\nCleared 3 days in a row")
+        shown("Inbox clear"); shown("Cleared 3 days in a row")
         tap("Undo")
         gone("Cleared")
         shown("Tide tables")

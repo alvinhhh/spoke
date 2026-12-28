@@ -113,6 +113,20 @@ internal class Removal(val account: Account, val unsent: Boolean)
 internal class ThreadVisit(val key: ThreadKey, val fromSearch: Boolean, match: SearchMatch?) {
     var hit by mutableStateOf(match?.takeIf { fromSearch && it.folder != "drafts" }); private set
     val matchId get() = hit?.messageId
+    private var knownMessages: Set<String>? = null
+    private var unseenMessages by mutableStateOf(emptySet<String>())
+    val hasNewMessage get() = unseenMessages.isNotEmpty()
+    var loadedMessageCount by mutableStateOf(0); private set
+
+    /** The initial load is already being opened; later delivered IDs wait for the reader viewport. */
+    fun checkNewMessages(messages: List<Message>) {
+        val delivered = messages.filterNot { it.folder == "drafts" }.mapTo(mutableSetOf()) { it.id }
+        knownMessages?.let { unseenMessages = (unseenMessages + (delivered - it)).intersect(delivered) }
+        knownMessages = delivered
+        loadedMessageCount = messages.size
+    }
+
+    fun acknowledgeMessages(visible: Set<String>) { unseenMessages = unseenMessages - visible }
 
     fun clearMatch() { hit = null }
     fun checkMatch(messages: List<Message>) {
@@ -170,7 +184,9 @@ internal class Mailbox(
     val device get() = engine.device
     val writerInstallation by lazy { WriterInstallation(scope) }
     val endpoints = engine.endpoints.takeIf { sample }
-    val tracking = TrackingPages(host, engine.tracking, scope)
+    val opens = OpenActivityPages(engine, scope)
+    val recentOpens get() = opens.mail
+    val tracking = TrackingPages(host, engine.tracking, scope, opens::settingsChanged)
     var settings by mutableStateOf(settings); private set
     var accounts by mutableStateOf(accounts); private set
     val labels by derivedStateOf { accountLabels(this.accounts) }
@@ -178,18 +194,30 @@ internal class Mailbox(
     private var beneath = Place.Mail
     private var otherNotice by mutableStateOf<Notice?>(null)
     private val archiveNotices = ArchiveNotices { notice === it }
+    private val sendNotices = SendNotices(scope, host, eligible = { owner ->
+        !removing && account(owner.id) == owner && (filter == null || filter == owner.id)
+    }) { finishSendNotice(it, performed = true) }
+    val sendUndo: Notice? get() = sendNotices.current
     var notice: Notice?
-        get() = otherNotice ?: archiveNotices.current
+        get() = otherNotice ?: sendUndo ?: archiveNotices.current
         set(value) {
             if (value != null || otherNotice != null) otherNotice = value
-            else archiveNotices.current?.let(archiveNotices::dismiss)
+            else sendUndo?.let(sendNotices::take) ?: archiveNotices.current?.let(archiveNotices::dismiss)
         }
+    fun finishSendNotice(shown: Notice, performed: Boolean): Boolean {
+        if (notice !== shown) return false
+        val item = sendNotices.take(shown) ?: return false
+        if (performed) recover(item)
+        return true
+    }
     fun finishArchiveNotice(shown: Notice, performed: Boolean) = archiveNotices.finish(shown, performed)
     /** An error code for a local problem that is not tied to one account. */
     var problem by mutableStateOf<String?>(null); private set
     val pairing by lazy { PairingSetup(host, engine.pairing, scope) { accounts } }
     val organizer = engine.organizer
-    val records = InboxRecords(host, organizer, scope) { this.accounts }
+    val records = InboxRecords(host, organizer, scope, required = { id ->
+        folder == Folder.inbox && terms.isEmpty() && page?.rows?.isEmpty() == true && (filter == null || filter == id)
+    }) { this.accounts }
     val sync = Sync(host, engine, { this.accounts }, alerts, ::afterSync)
     private var syncRefresh: Job? = null
     private var listChanged = false
@@ -312,6 +340,7 @@ internal class Mailbox(
     private var window = PAGE
     private var loading: Job? = null
     private var pendingEdits = 0
+    val inboxSettling get() = reading || pendingEdits > 0 || records.reading || sync.refreshing
 
     /** Fetches everything the list has been extended to, so new mail never shortens it. */
     fun reload(wait: Long = 0) {
@@ -352,6 +381,8 @@ internal class Mailbox(
     }
     private fun show(next: Page) {
         page = next
+        // An empty Inbox needs current provider completeness even when history counting is paused.
+        if (folder == Folder.inbox && terms.isEmpty() && next.rows.isEmpty()) records.refresh()
         inboxCounts.version = next.version
         staleFollowUpRows = emptySet()
         val chosen = selected ?: return
@@ -407,6 +438,7 @@ internal class Mailbox(
 
     private fun selectAccount(account: String?) {
         filter = account
+        recentOpens.select(account, accounts)
         val current = followUpNotice ?: return
         if (account != null && account != current.key.accountId) {
             if (notice === current.message) notice = null
@@ -425,6 +457,7 @@ internal class Mailbox(
     fun show(next: Place) {
         selected = null
         if (next == Place.Settings) {
+            recentOpens.select(filter, accounts, force = true)
             clearCompose()
             if (place != next) beneath = place
             accounts.filter { it.canChangeAddress }.forEach { work { sync.reread(it.id) } }
@@ -442,7 +475,7 @@ internal class Mailbox(
             setup != null -> if (setup?.back() == false) setup = null
             editor != null -> closeEditor()
             labeling != null -> if (labeling?.back() == false) labeling = null
-            place == Place.Settings -> { place = beneath; updateDraftView() }
+            place == Place.Settings -> { recentOpens.select(filter, accounts, force = true); place = beneath; updateDraftView() }
             contactPreview != null -> contactPreview = null
             selected != null -> stopSelecting()
             opened != null -> closeThread()
@@ -548,9 +581,30 @@ internal class Mailbox(
     }
     fun rows(target: Target) = keys(target).let { keys -> page?.rows.orEmpty().filter { it.key in keys } }
 
+    private fun inInbox(key: ThreadKey): Boolean = page?.rows?.find { it.key == key }?.isInInbox
+        ?: (opened == key && messages.any { it.folder == "inbox" })
+
+    fun canDone(target: Target): Boolean {
+        val keys = keys(target)
+        return keys.isNotEmpty() && keys.all { key ->
+            inInbox(key) && (opened != key || visit?.hasNewMessage == false &&
+                page?.rows?.find { it.key == key }?.let { row ->
+                    row.count <= (visit?.loadedMessageCount ?: 0) && (row.folder == "drafts" ||
+                        row.at <= (messages.lastOrNull { it.folder != "drafts" }?.at ?: Long.MIN_VALUE))
+                } != false)
+        }
+    }
+
+    fun canRestoreToInbox(key: ThreadKey): Boolean {
+        val row = page?.rows?.find { it.key == key }
+        return !inInbox(key) && (row?.let { it.folder == "archive" || folder == Folder.archive }
+            ?: (opened == key && messages.any { it.folder == "archive" }))
+    }
+
     fun act(target: Target, action: Mutation) {
+        if ((action.kind == "archive" || action.kind == "move" && action.folder == "archive") && !canDone(target)) return
         val (one, many) = when (action.kind) {
-            "archive" -> "Archived" to "archived"
+            "archive" -> "Done" to "done"
             "trash" -> "Moved to Trash" to "moved to Trash"
             "move" -> Folder.valueOf(requireNotNull(action.folder)).title.let { "Moved to $it" to "moved to $it" }
             "read" -> if (action.value == true) "Marked read" to "marked read" else "Marked unread" to "marked unread"
@@ -565,6 +619,8 @@ internal class Mailbox(
             preview = { row -> when (action.kind) {
                 "read" -> row.copy(unread = action.value == false)
                 "star" -> row.copy(starred = action.value == true)
+                "archive", "trash" -> row.copy(inInbox = false)
+                "move" -> row.copy(inInbox = action.folder == "inbox")
                 else -> row
             } }) { engine.mutate(it, action) }
     }
@@ -574,6 +630,7 @@ internal class Mailbox(
         host.schedule(sample, until)
     }
     fun swipe(row: Row, swipe: Swipe) {
+        if (selected != null) return
         act(Target.One(row.key), when (swipe) {
             Swipe.Archive -> Mutation.archive
             Swipe.Trash -> Mutation.trash
@@ -699,6 +756,19 @@ internal class Mailbox(
         open(ThreadVisit(row.key, terms.isNotBlank(), row.matchFor(terms)))
     }
     fun open(key: ThreadKey) = open(ThreadVisit(key, false, null))
+    fun openRecentOpen(state: RecentOpens, row: OpenActivityRow): Boolean {
+        val thread = row.threadId?.takeIf { it.isNotBlank() } ?: return false
+        val owner = account(row.accountId) ?: return false
+        if (state === recentOpens) {
+            if (place == Place.Settings) return false
+        } else if (place != Place.Settings || !opens.isSettingsPage(state, owner.id)) return false
+        if (!scope.isActive || !state.enabled || state.rows?.any { it === row } != true || owner.sample != row.sample ||
+            state.accountId != null && state.accountId != row.accountId ||
+            composeInProgress || openingDraft?.isActive == true || reminderBlocked()) return false
+        if (place != Place.Mail || filter != state.accountId) choose(state.accountId, Folder.sent)
+        open(ThreadKey(row.accountId, thread))
+        return true
+    }
     fun contactSource(): ContactSource? {
         val source = visit ?: return null
         val owner = account(source.key.accountId) ?: return null
@@ -800,6 +870,7 @@ internal class Mailbox(
                 if (!isActive || visit !== current) return@launch
                 val loaded = if (current.fromSearch) thread.filterNot { it.folder == "drafts" } else thread
                 current.checkMatch(loaded)
+                current.checkNewMessages(thread)
                 if (messages.isNotEmpty() && loaded.map { it.id to it.body } != messages.map { it.id to it.body }) closeSummary()
                 draftOnlySubject = if (loaded.isEmpty()) thread.lastOrNull()?.subject else null
                 messages = loaded; threadProblem = if (thread.isEmpty()) "unavailable" else null
@@ -1044,6 +1115,7 @@ internal class Mailbox(
                     drafts = if (id == null) overview.drafts else
                         (overview.drafts + drafts.filter { it.accountId != id }).sortedByDescending { it.updated }
                     outbox = overview.outbox
+                    sendNotices.reconcile(outbox)
                     issues = overview.delivery
                     boxProblem = null
                 } catch (e: CancellationException) { throw e }
@@ -1443,11 +1515,16 @@ internal class Mailbox(
         work { engine.retryDraft(accountId, draftId); refreshBoxes(); sync.expect(accountId, now()) }
     }
     fun send(current: Editor? = editor, revision: Long? = current?.draft?.revision,
-             confirmed: SendCautions? = null, onMissing: (Draft) -> Unit = { notice = Notice(MISSING_DRAFT) }) {
+             confirmed: SendCautions? = null, andDone: Boolean = false,
+             onMissing: (Draft) -> Unit = { notice = Notice(MISSING_DRAFT) }) {
         if (current == null || editor !== current || current.draft.revision != revision) return
+        current.pendingSendReview = null
+        if (andDone && !current.canSendAndDone) return
         if (!current.check()) return
         val reminder = current.draft.remindAt
-        current.send(acknowledgeMissing = confirmed?.acknowledgesMissing(current) == true, onMissing = {
+        val scheduled = current.draft.sendAt != null
+        val number = sendNotices.submit()
+        current.send(andDone = andDone, acknowledgeMissing = confirmed?.acknowledgesMissing(current, andDone) == true, onMissing = {
             val rejected = current.draft
             refreshBoxes()
             boxes?.join()
@@ -1459,38 +1536,57 @@ internal class Mailbox(
                 if (editor == null && account(current.account.id) == current.account) showStuck()
             }
         }) { item ->
-            if (editor === current) closed()
             if (item.state == "submitted") {
+                if (editor === current) closed()
                 notice = Notice("This message had already been sent. It was not sent again.")
                 return@send
+            }
+            if (editor === current) {
+                place = Place.Mail
+                otherNotice = null
+                sendNotices.complete(number, current.account, item,
+                    if (scheduled) "Scheduled" else if (sample) "Sending (simulated)" else "Sending")
+                closed()
             }
             host.schedule(sample, item.due)
             if (reminder != null) host.schedule(sample, reminder)
             if (!sample) sync.expect(item.accountId, item.due)
-            val later = item.due - now() > 60
-            notice = Notice(if (later) "Scheduled" else if (sample) "Sending (simulated)" else "Sending", "Undo") { recover(item) }
         }
     }
+    private var takeBackVersion = 0L
+    private val recovering = mutableSetOf<Outbox>()
     private fun takeBack(accountId: String, inDrafts: String, action: suspend () -> Draft?): Job {
         // Always recover the draft. A new compose request or mailbox change only supersedes opening it.
         val version = composeVersion
-        val owner = account(accountId)?.takeUnless { composeInProgress || removing }
+        val request = ++takeBackVersion
+        val owner = account(accountId)?.takeUnless { composeInProgress || reminderBlocked() }
         return work {
             val draft = try { action() } finally { refreshBoxes() } ?: return@work
-            if (owner != null && version == composeVersion && editor == null && !removing &&
+            if (request != takeBackVersion) return@work
+            if (owner != null && version == composeVersion && !composeInProgress && !reminderBlocked() &&
                 (filter == null || filter == accountId) && account(accountId) == owner && draft.accountId == accountId) {
                 edit(owner, draft)
-            } else notice = Notice(inDrafts)
+            } else if (notice?.action == null) notice = Notice(inDrafts)
         }
     }
     /** Takes a message back out of the outbox, if it has not started sending. */
-    fun recover(item: Outbox) = takeBack(item.accountId, "Not sent. The message is in Drafts.") {
-        try { engine.cancelSend(item) } catch (e: MailError) {
-            if (e.code == "conflict") {
-                notice = Notice("Send changed elsewhere. Check Drafts and Outbox.")
-                return@takeBack null
-            }
-            throw if (e.code == "uncertain") MailError("sending") else e
+    fun recover(item: Outbox) {
+        if (!scope.isActive || removing || account(item.accountId) == null || (filter != null && filter != item.accountId) ||
+            item.state !in setOf("queued", "failed") || item.ticket.isBlank() || recovering.any(item::sameSend)) return
+        sendNotices.retire(item)
+        recovering += item
+        val previous = notice
+        takeBack(item.accountId, "Not sent. The message is in Drafts.") {
+            try { engine.cancelSend(item) } catch (e: MailError) {
+                val problem = when (e.code) {
+                    "conflict" -> "Send changed elsewhere. Check Drafts and Outbox."
+                    "uncertain", "sending" -> MailError("sending").description
+                    else -> "Couldn’t confirm Undo. Check Drafts, Outbox and Sent."
+                }
+                // A late result must not take the action away from a newer send or dialog.
+                if (notice === previous || notice?.action == null) notice = Notice(problem)
+                null
+            } finally { recovering -= item }
         }
     }
     /** For a message that may have been delivered. Call only after saying so. */
@@ -1601,6 +1697,7 @@ internal class Mailbox(
         removal = null
         if (removing || account.sample) return
         removing = true
+        opens.clear()
         stopProvider()
         clearCompose()
         host.scope.launch {
@@ -1610,6 +1707,7 @@ internal class Mailbox(
                 reopen(null, if (cleared) Notice("${account.email} removed") else Notice(MailError("credentials").description))
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
+                recentOpens.select(filter, accounts)
                 if (e.code == "unsent") removal = Removal(account, unsent = true) else notice = Notice(e.description())
             } finally { removing = false }
         }
@@ -1619,6 +1717,7 @@ internal class Mailbox(
 
     // Last, because these read the state declared above.
     init {
+        recentOpens.select(filter, accounts)
         reload(); loadBoxes(); loadSearches(); records.refresh()
         for (account in accounts) work { if (engine.status(account.id).localAI) assisted = assisted + account.id }
         if (!sample) work { host.auth.settle(engine) }

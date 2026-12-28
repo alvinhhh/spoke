@@ -93,13 +93,15 @@ internal fun TextFieldValue.matchesDraft(shown: Draft, current: Draft): Boolean 
 internal data class SendCautions(
     val messages: List<String>, val earlier: EarlierSend?, val revision: Long,
     val owner: Editor?, private val missing: Boolean,
+    val andDone: Boolean = false,
 ) {
-    fun acknowledgesMissing(editor: Editor) = missing && owner === editor && editor.draft.revision == revision
+    fun acknowledgesMissing(editor: Editor, andDone: Boolean = false) =
+        missing && this.andDone == andDone && owner === editor && editor.draft.revision == revision
 }
 
 /** Provider state can change without an edit. Two different sends can also display the same minute. */
 internal fun Mailbox.sendCautions(draft: Draft, clock: Clock, confirmed: SendCautions? = null,
-                                  missingAtQueue: Boolean = false): SendCautions? {
+                                  missingAtQueue: Boolean = false, andDone: Boolean = false): SendCautions? {
     val prior = earlier(draft)
     val missing = missingAtQueue || trouble(draft.accountId, draft.id) == "missing"
     val messages = draft.cautions() + listOfNotNull(prior?.let {
@@ -107,9 +109,9 @@ internal fun Mailbox.sendCautions(draft: Draft, clock: Clock, confirmed: SendCau
     }, if (missing) "The provider’s draft is missing. This message may already have been sent from another device." else null)
     if (messages.isEmpty()) return null
     val owner = editor?.takeIf { it.draft === draft }
-    if (confirmed != null && confirmed.owner === owner && confirmed.revision == draft.revision &&
+    if (confirmed != null && confirmed.andDone == andDone && confirmed.owner === owner && confirmed.revision == draft.revision &&
         (prior == null || prior == confirmed.earlier) && confirmed.messages.containsAll(messages)) return null
-    return SendCautions(messages, prior, draft.revision, owner, missing)
+    return SendCautions(messages, prior, draft.revision, owner, missing, andDone)
 }
 
 internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldValue {
@@ -186,7 +188,9 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         }
     }
     var discarding by remember(editor, draft.revision) { mutableStateOf(false) }
-    fun send(confirmed: SendCautions? = null) {
+    fun send(confirmed: SendCautions? = null, andDone: Boolean = false) {
+        editor.pendingSendReview = null
+        if (andDone && !editor.canSendAndDone) return
         if (!editor.check()) {
             scope.launch { scroll.animateScrollTo(0) }
             return
@@ -195,11 +199,11 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         val tidy = draft.tidied()
         if (tidy != draft) editor.edit { tidy }
         val ready = editor.draft
-        val found = vm.sendCautions(ready, clock, confirmed)
+        val found = vm.sendCautions(ready, clock, confirmed, andDone = andDone)
         if (found != null) editor.pendingSendReview = found
-        else vm.send(editor, ready.revision, confirmed) { rejected ->
+        else vm.send(editor, ready.revision, confirmed, andDone = andDone) { rejected ->
             // The queue rejection is authoritative even if the overview refresh failed.
-            editor.pendingSendReview = vm.sendCautions(rejected, clock, missingAtQueue = true)
+            editor.pendingSendReview = vm.sendCautions(rejected, clock, missingAtQueue = true, andDone = andDone)
         }
     }
     val enabled = !editor.busy
@@ -242,6 +246,10 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             }, actions = {
                 if (!attachBelow) Attach()
                 Overflow(listOfNotNull(
+                    if (editor.canSendAndDone && !editor.recoveryPending) Item("Send & Done",
+                        editor.canStartWriting && !editor.tracking.loading && !editor.emptyReply) {
+                        withSettledText { send(andDone = true) }
+                    } else null,
                     if (draft.threadId != null) Item("Review conversation") { reading = ReplyView.Conversation } else null,
                     if (draft.threadId != null) Item("Show original") { reading = ReplyView.Original } else null,
                     if (editor.canWriteOnDevice && editor.canStartWriting)
@@ -322,9 +330,9 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     }
     editor.pendingSendReview?.takeIf { it.owner === editor && it.revision == draft.revision }?.let { found ->
         key(found) {
-            Confirm("Check before sending", found.messages.joinToString("\n"), "Send anyway",
+            Confirm("Check before sending", found.messages.joinToString("\n"), if (found.andDone) "Send & Done anyway" else "Send anyway",
                 { if (editor.pendingSendReview === found) editor.pendingSendReview = null }, "Keep editing") {
-                withSettledText { send(found) }
+                withSettledText { send(found, andDone = found.andDone) }
             }
         }
     }

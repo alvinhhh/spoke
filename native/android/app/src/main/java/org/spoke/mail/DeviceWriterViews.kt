@@ -9,6 +9,7 @@ import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
@@ -237,24 +238,28 @@ private val WriterModel.summary get() = if (this == ExampleModelDownload.model) 
     Heading("Current draft")
     SelectionContainer { Text(editor.draft.body.ifEmpty { "Empty draft" }) }
     Heading("Suggested message")
-    OutlinedTextField(writer.message, Modifier.fillMaxWidth(), readOnly = !ready,
+    OutlinedTextField(writer.message, Modifier.fillMaxWidth().testTag("device-review-text"), readOnly = !ready,
         label = { Text("Edit suggestion") }, lineLimits = androidx.compose.foundation.text.input.TextFieldLineLimits.MultiLine(3, 12))
     val tail = result.text.removePrefix(result.message)
     if (tail.isNotBlank()) Explanation(tail.trimStart())
-    result.warnings.forEach {
-        val label = when (it.kind) {
-            "amount" -> "Check amount"
-            "link" -> "Check link or address"
-            "attachment" -> "No attachment"
-            "placeholder" -> "Fill in"
-            "commitment" -> "Check commitment"
-            else -> "Check detail"
+    Column(Modifier.testTag("device-review-warnings").semantics { liveRegion = LiveRegionMode.Polite }) {
+        if (writer.warningsPending) Explanation("Checking edited message…")
+        writer.warningProblem?.let { Explanation(it) }
+        writer.warnings.forEach {
+            val label = when (it.kind) {
+                "amount" -> "Check amount"
+                "link" -> "Check link or address"
+                "attachment" -> "No attachment"
+                "placeholder" -> "Fill in"
+                "commitment" -> "Check commitment"
+                else -> "Check detail"
+            }
+            Problem("$label — ${it.text}")
         }
-        Problem("$label — ${it.text}")
     }
-    if (request != null && request.sources.isNotEmpty()) {
-        Heading("Excerpts used")
+    if (request != null) {
         Limits(request)
+        if (request.sources.isNotEmpty()) Heading("Excerpts used")
         request.sources.forEachIndexed { index, source ->
             var expanded by remember(request, source.id) { mutableStateOf(index == request.sources.lastIndex) }
             Line("Message ${index + 1} · ${if (source.own) "You" else "Correspondent"}", inset = 0.dp,
@@ -263,6 +268,8 @@ private val WriterModel.summary get() = if (this == ExampleModelDownload.model) 
         }
     }
     if (ready) Explanation("Check names and details before replacing the message. Expires ${clock.full(result.expiresAt)}.")
-    MainButton("Replace message", enabled = ready && writer.message.text.isNotBlank(), onClick = writer::accept)
+    Box(Modifier.testTag("device-review-accept").semantics(mergeDescendants = true) {}) {
+        MainButton("Replace message", enabled = ready && writer.message.text.isNotBlank(), onClick = writer::accept)
+    }
     TextButton(enabled = writer.step != WriterStep.Checking, onClick = writer::restart) { Text("Start over") }
 }

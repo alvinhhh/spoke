@@ -18,6 +18,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.Delete
@@ -58,6 +59,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.flow.collect
 
 /** The widest comfortable column of text. Every page on a large window is this wide, bars included, so their edges agree. */
 internal val ReadingWidth = 640.dp
@@ -120,6 +122,13 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
     val list = key(visit, thread.isEmpty()) {
         rememberLazyListState(if (earlier && match >= hidden) firstMessage + match - hidden else 0)
     }
+    LaunchedEffect(visit, list, thread) {
+        snapshotFlow { list.layoutInfo.visibleItemsInfo.mapNotNull { item ->
+            (item.key as? String)?.takeIf { it.startsWith("message:") }?.removePrefix("message:")
+        }.toSet() }.collect { visible ->
+            if (vm.visit === visit) visit?.acknowledgeMessages(visible)
+        }
+    }
     var backToMatch by rememberSaveable(visit, matchId, earlier) { mutableStateOf(false) }
     var revealId by remember(visit, matchId, earlier) { mutableStateOf<String?>(null) }
     val more = remember(key) { MoreState() }
@@ -153,7 +162,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                     list.requestScrollToItem(firstMessage + destination - if (unfold) 0 else hidden)
                     backToMatch = !backToMatch
                 }
-                Action(Symbols.Archive, "Archive") { vm.act(target, Mutation.archive) }
+                ConversationDone(vm, key)
                 if (!earlier) Action(Icons.Outlined.Delete, "Move to Trash") { vm.act(target, Mutation.trash) }
                 Overflow(listOfNotNull(
                     if (earlier) Item("Move to Trash") { vm.act(target, Mutation.trash) } else null,
@@ -163,7 +172,8 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                     if (!docked) Item("Contact") { if (vm.visit === visit) contact = true } else null,
                 ) + moveItems(vm, target) + labelItem(vm, listOf(account.id), more) + listOfNotNull(
                     if (account.usesGmailSenders) Item("${replyLabels.reply} from another address…", delivered != null) { vm.chooseAddress(account.id, Mode.reply) } else null,
-                    if (account.usesGmailSenders) Item("${replyLabels.replyAll} from another address…", delivered != null) { vm.chooseAddress(account.id, Mode.replyAll) } else null,
+                    if (account.usesGmailSenders && delivered?.hasAdditionalReplyRecipients(account) == true)
+                        Item("${replyLabels.replyAll} from another address…") { vm.chooseAddress(account.id, Mode.replyAll) } else null,
                     if (account.usesGmailSenders) Item("${replyLabels.forward} from another address…", delivered != null) { vm.chooseAddress(account.id, Mode.forward) } else null,
                     Item(ORGANIZE) { vm.organize(account.id) },
                     row?.let { Item("Change group") { more.grouping = true } },
@@ -480,17 +490,26 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
         if (name.isNotEmpty() && !inside) Text("Account: $name", Modifier.fillMaxWidth().padding(horizontal = Edge - 12.dp),
             MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
         FilledTonalButton(enabled = latest != null, onClick = { vm.compose(account.id, Mode.reply) },
-            modifier = Modifier.padding(start = Edge - 12.dp)) {
+            modifier = Modifier.padding(start = Edge - 12.dp).heightIn(min = 48.dp),
+            contentPadding = PaddingValues(horizontal = 12.dp)) {
             Icon(Symbols.Reply, null, Modifier.size(18.dp)); Text(labels.reply, Modifier.padding(start = 8.dp))
             if (inside) {
                 Text("·", Modifier.padding(horizontal = 6.dp).clearAndSetSemantics {})
                 Text(name)
             }
         }
-        if (latest != null && !latest.directTo(account)) TextButton(colors = quiet, onClick = { vm.compose(account.id, Mode.replyAll) }) { Text(labels.replyAll) }
-        TextButton(colors = quiet, enabled = latest != null, onClick = { vm.compose(account.id, Mode.forward) }) { Text(labels.forward) }
+        if (latest?.hasAdditionalReplyRecipients(account) == true) TextButton(colors = quiet,
+            modifier = Modifier.heightIn(min = 48.dp), onClick = { vm.compose(account.id, Mode.replyAll) }) {
+            Icon(ReplyAllIcon, null, Modifier.size(18.dp))
+            Text(labels.replyAll, Modifier.padding(start = 8.dp))
+        }
+        TextButton(colors = quiet, enabled = latest != null, modifier = Modifier.heightIn(min = 48.dp),
+            onClick = { vm.compose(account.id, Mode.forward) }) {
+            Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.size(18.dp))
+            Text(labels.forward, Modifier.padding(start = 8.dp))
+        }
         if (draftVisit != null) TextButton(enabled = latest != null && !vm.openingThreadDraft,
-            onClick = { vm.openThreadDraft(draftVisit) }) {
+            modifier = Modifier.heightIn(min = 48.dp), onClick = { vm.openThreadDraft(draftVisit) }) {
             Icon(Icons.Outlined.Edit, null, Modifier.size(18.dp))
             Text("Open draft", Modifier.padding(start = 8.dp))
         }

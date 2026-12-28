@@ -91,6 +91,7 @@ class MainActivity : ComponentActivity() {
                 val split = layout.list != null
                 var choosingMailbox by rememberSaveable { mutableStateOf(false) }
                 val choose = { choosingMailbox = true }
+                if (!split && opened != null) ReaderShortcuts(vm, messages)
                 HStack(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.Center) {
                     if (layout.navigation != null) {
                         MailboxSidebar(vm, layout.navigation, choose)
@@ -133,11 +134,12 @@ class MainActivity : ComponentActivity() {
     LaunchedEffect(notice) {
         if (notice == null) return@LaunchedEffect
         val result = messages.showSnackbar(NoticeVisuals(notice, when {
-            notice === vm.followUpUndo -> SnackbarDuration.Indefinite
+            notice === vm.followUpUndo || notice === vm.sendUndo -> SnackbarDuration.Indefinite
             notice.action == null -> SnackbarDuration.Short
             else -> SnackbarDuration.Long
         }))
         if (vm.notice !== notice) return@LaunchedEffect
+        if (vm.finishSendNotice(notice, result == SnackbarResult.ActionPerformed)) return@LaunchedEffect
         if (vm.finishArchiveNotice(notice, result == SnackbarResult.ActionPerformed)) return@LaunchedEffect
         // A follow-up receipt is valid only while its original offer is still showing.
         if (notice !== vm.followUpUndo) vm.notice = null

@@ -154,6 +154,7 @@ internal class Editor(
 
     fun edit(change: Draft.() -> Draft) {
         if (busy || finished) return
+        pendingSendReview = null
         val before = draft
         draft = before.change().copy(id = before.id, accountId = before.accountId, threadId = before.threadId, revision = before.revision + 1)
         writer?.changed()
@@ -299,7 +300,7 @@ internal class Editor(
         closed()
     }
 
-    fun finish() { finished = true; cancelImport(); timer?.cancel(); dismiss() }
+    fun finish() { finished = true; pendingSendReview = null; cancelImport(); timer?.cancel(); dismiss() }
 
     /** A lost reply can leave either the initial copy or a later save in Drafts. */
     private class Recovery(val original: Draft, val sender: String) {
@@ -408,6 +409,7 @@ internal class Editor(
     }
 
     val emptyReply get() = draft.isEmptyReply(account.signature)
+    val canSendAndDone get() = draft.threadId != null && !forwarding
     val problems get() = draft.problems(account, host.now())
     /** Returns whether the draft can be queued. The screen shows [problems] if not. */
     fun check(): Boolean { checked = true; return canStartWriting && problems.isEmpty() && tracking.shown != null }
@@ -415,13 +417,15 @@ internal class Editor(
     fun send(unconfirmed: () -> Unit = { notify(Notice("Send status unknown. Check Outbox and Sent.")) },
              acknowledgeMissing: Boolean = false,
              onMissing: suspend () -> Unit = { notify(Notice(MISSING_DRAFT)) },
+             andDone: Boolean = false,
              queued: (Outbox) -> Unit) {
-        if (!canStartWriting || emptyReply) return
-        queue(draft, unconfirmed, acknowledgeMissing, onMissing, queued)
+        if (!canStartWriting || emptyReply || (andDone && !canSendAndDone)) return
+        pendingSendReview = null
+        queue(draft, unconfirmed, acknowledgeMissing, onMissing, andDone, queued)
     }
 
     private fun queue(requested: Draft, unconfirmed: () -> Unit, acknowledgeMissing: Boolean,
-                      onMissing: suspend () -> Unit, queued: (Outbox) -> Unit) = work {
+                      onMissing: suspend () -> Unit, andDone: Boolean, queued: (Outbox) -> Unit) = work {
         // A concurrent flush can discover an applied suggestion while this send waits.
         writing.withLock {
             if (finished || recoveryPending || draft !== requested || reconcile()) return@work
@@ -433,7 +437,7 @@ internal class Editor(
         val submitted = draft
         val item = try {
             engine.queue(submitted, from, expectedRevision = stored,
-                acknowledgeMissing = acknowledgeMissing && submitted === requested)
+                acknowledgeMissing = acknowledgeMissing && submitted === requested, andDone = andDone)
         } catch (e: Exception) {
             if (e is MailError) when (e.code) {
                 "draftMissing" -> { onMissing(); return@work }

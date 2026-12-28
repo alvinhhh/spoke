@@ -20,6 +20,9 @@ struct MobileInboxHeader: View {
         VStack(spacing: 2) {
             if searchOpen || !model.query.isEmpty {
                 searchField
+                if search {
+                    SearchRefinements { search = true }
+                }
             } else {
                 searchBar
                 MobileInboxTitle()

@@ -2,6 +2,52 @@ import XCTest
 @testable import Spoke
 
 final class SearchFilterTests: XCTestCase {
+    func testSearchButtonsKeepThePhraseAndTheMailboxFilters() throws {
+        let original = #"subject:"Invoice from Maya" in:archive label:"is:starred project" café"#
+        let query = MailSearchFlags(original)
+        XCTAssertFalse(query.contains(.starred))
+        let withFile = try XCTUnwrap(query.toggling(.files))
+        let both = try XCTUnwrap(MailSearchFlags(withFile).toggling(.unread))
+        XCTAssertEqual(both, "is:unread has:attachment " + original)
+        let one = try XCTUnwrap(MailSearchFlags(both).toggling(.files))
+        XCTAssertEqual(MailSearchFlags(one).toggling(.unread), original)
+    }
+
+    func testSearchButtonsClearDuplicatesAndRespectOperatorCase() {
+        let input = MailSearchFlags(#"IS:unread has:attachments Has:attachment is:STARRED is:unread subject:"is:unread" is:starredness"#)
+        XCTAssertTrue(input.contains(.unread))
+        XCTAssertTrue(input.contains(.files))
+        XCTAssertFalse(input.contains(.starred))
+        XCTAssertEqual(input.toggling(.unread), #"has:attachments Has:attachment is:STARRED subject:"is:unread" is:starredness"#)
+        XCTAssertEqual(input.toggling(.files), #"IS:unread is:STARRED is:unread subject:"is:unread" is:starredness"#)
+        XCTAssertEqual(MailSearchFlags("is:unread\u{3000}is:unread  ").toggling(.unread), "")
+    }
+
+    func testFilterBeforeAnOpenQuoteLeavesItsContentsAlone() throws {
+        let original = #"from:"Mai is:unread"#
+        let parsed = MailSearchFlags(original)
+        XCTAssertFalse(parsed.contains(.unread))
+        let updated = try XCTUnwrap(parsed.toggling(.unread))
+        XCTAssertEqual(updated, "is:unread " + original)
+        XCTAssertEqual(MailSearchFlags(updated).toggling(.unread), original)
+        XCTAssertEqual(MailSearchFlags("").toggling(.starred), "is:starred ")
+    }
+
+    func testRemovingFlagsPreservesWhitespaceInOtherTerms() throws {
+        let original = "  from:ali  subject:\"a  b\"\tto: "
+        let updated = try XCTUnwrap(MailSearchFlags(original).toggling(.files))
+        XCTAssertEqual(MailSearchFlags(updated).removingFlags, original)
+        XCTAssertEqual(MailSearchFlags("price  list   is:unread has:attachment").removingFlags, "price  list")
+        XCTAssertEqual(MailSearchFlags("is:starred\tprice\t\tlist  has:attachments  ").removingFlags, "price\t\tlist")
+    }
+
+    func testFilterButtonsRespectUTF8LimitWithoutTruncatingText() {
+        let fits = String(repeating: "é", count: 1019)
+        XCTAssertEqual(MailSearchFlags(fits).toggling(.unread)?.utf8.count, 2048)
+        XCTAssertNil(MailSearchFlags(fits + "a").toggling(.unread))
+        XCTAssertEqual(MailSearchFlags("is:unread " + fits + "a").toggling(.unread), fits + "a")
+    }
+
     private func input(_ query: String, account: String? = "work") -> SearchFilterInput? {
         SearchFilterInput(accountId: account, enabled: ["work", "other"], query: query)
     }

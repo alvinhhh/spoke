@@ -254,6 +254,7 @@ struct DesktopMail: View {
     @State private var readerWidth: CGFloat = 0
     @FocusState private var searching: Bool
     @State private var activatingSearch = false
+    @State private var activity = OpenActivitySession()
 
     var body: some View {
         let reading = !split && model.drawsReader && model.selectedRow != nil
@@ -264,7 +265,15 @@ struct DesktopMail: View {
             let needsRoom = replying && DesktopColumns.narrowReply(width: layout.size.width, mailboxes: mailboxes)
             let mode: ContactVisibility.Layout = needsRoom ? .narrowReply : (narrow ? .narrowSplit : .standard)
             let contact = contacts.binding(for: mode)
-            let columns = DesktopColumns(width: layout.size.width, mailboxes: mailboxes, contact: contact.wrappedValue, split: split)
+            // No selection means no reader or contact to show. Keep both layout
+            // preferences and the mailbox-wide Opens tab when tracking is on.
+            let empty = model.rows.isEmpty && model.selectedRow == nil && model.query.isEmpty
+                && !activatingSearch && !replying && !model.selecting && model.marked.isEmpty
+            let showReader = split && !empty
+            let hideContact = empty && !activity.visible(in: model.openActivityScope(
+                accountId: model.accountId, revision: activity.revision))
+            let columns = DesktopColumns(width: layout.size.width, mailboxes: mailboxes,
+                                         contact: contact.wrappedValue && !hideContact, split: split)
             VStack(spacing: 0) {
                 HStack(spacing: 0) {
                     if mailboxes {
@@ -286,10 +295,15 @@ struct DesktopMail: View {
                         .disabled(replying)
                     }
                     VStack(spacing: 0) {
-                        if !split || columns.center < DesktopColumns.sideBySide {
-                            navigation(reading, columns: columns, contact: contact)
+                        if !showReader || columns.center < DesktopColumns.sideBySide {
+                            navigation(reading, columns: columns, contact: contact, empty: empty)
+                            if activatingSearch && !reading {
+                                SearchRefinements(onApply: activateSearch)
+                                    .frame(maxWidth: .infinity, alignment: .trailing)
+                                    .padding(.horizontal, 16)
+                            }
                         }
-                        mailContent(reading, columns: columns, contact: contact)
+                        mailContent(reading, columns: columns, contact: contact, showReader: showReader)
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                     .frame(width: columns.center)
@@ -311,14 +325,16 @@ struct DesktopMail: View {
                     }
                     .overlay(alignment: .bottom) {
                         // Follow the actual divider so the notice never obscures another row.
-                        let besideList = split && columns.center >= DesktopColumns.sideBySide && readerWidth >= 440
+                        let besideList = showReader && columns.center >= DesktopColumns.sideBySide && readerWidth >= 440
                         MailNotice().padding(.leading, besideList ? max(0, columns.center - readerWidth) : 0)
                     }
                     if contact.wrappedValue {
-                        ContactSidebar { contact.wrappedValue = false }
+                        ContactSidebar(activity: activity) { contact.wrappedValue = false }
                             .frame(width: columns.right)
-                            .disabled(replying)
-                            .overlay(alignment: .leading) { sidebarEdge }
+                            .disabled(replying || hideContact)
+                            .overlay(alignment: .leading) { if !hideContact { sidebarEdge } }
+                            .opacity(hideContact ? 0 : 1)
+                            .accessibilityHidden(hideContact)
                     }
                 }
                 if showShortcuts && !replying && model.marked.isEmpty && !model.selecting {
@@ -365,14 +381,19 @@ struct DesktopMail: View {
         mailboxToggle
     }
 
-    @ViewBuilder private func mailContent(_ reading: Bool, columns: DesktopColumns, contact: Binding<Bool>) -> some View {
+    @ViewBuilder private func mailContent(_ reading: Bool, columns: DesktopColumns, contact: Binding<Bool>, showReader: Bool) -> some View {
         let width = columns.center
-        if split {
+        if showReader {
             if width >= DesktopColumns.sideBySide {
                 let list = columns.listWidths
                 HSplitView {
                     VStack(spacing: 0) {
                         listHeader(columns: columns, contact: contact)
+                        if activatingSearch {
+                            SearchRefinements(onApply: activateSearch)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.horizontal, 16)
+                        }
                         MailList()
                     }
                     .frame(minWidth: list.minimum, idealWidth: list.ideal, maxWidth: list.maximum)
@@ -468,7 +489,7 @@ struct DesktopMail: View {
         .frame(height: DesktopColumns.bar)
     }
 
-    private func navigation(_ reading: Bool, columns: DesktopColumns, contact: Binding<Bool>) -> some View {
+    private func navigation(_ reading: Bool, columns: DesktopColumns, contact: Binding<Bool>, empty: Bool) -> some View {
         // The rail moves both sidebar controls into the navigation bar.
         let controls: CGFloat = columns.rail ? 2 * (28 + 5) + columns.navigationInset - 10 : 0
         let width = columns.center - controls
@@ -521,7 +542,7 @@ struct DesktopMail: View {
                     MessageNavigation(row: row)
                     separator
                 }
-                if !hasSearch, width >= (mailboxes ? 720 : 900) {
+                if !hasSearch, !empty, width >= (mailboxes ? 720 : 900) {
                     InboxSelectionButton()
                 }
                 searchField(wide: width >= (mailboxes ? 578 : 735))
@@ -538,7 +559,7 @@ struct DesktopMail: View {
                         .accessibilityIdentifier("compose")
                 }
             }
-            if !contact.wrappedValue {
+            if !contact.wrappedValue && !empty {
                 separator
                 showContactButton(contact)
             }

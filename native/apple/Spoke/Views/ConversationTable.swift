@@ -260,9 +260,7 @@ struct ConversationTable: View {
         VStack(spacing: 0) {
             CoverageNotice()
             if model.rows.isEmpty && !model.fetching {
-                Text(model.emptyListTitle)
-                    .font(.title3).foregroundStyle(MailColor.secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                EmptyMailbox()
             } else {
                 InboxViewport(model: model, compact: compact, locale: locale, now: now)
             }
@@ -906,15 +904,15 @@ private final class InboxActionButton: NSButton {
 
     override func menu(for event: NSEvent) -> NSMenu? { superview?.menu(for: event) }
 
-    func configure(symbol: String, label: String, tint: NSColor, caption: String = "", run: @escaping () -> Void) {
+    func configure(symbol: String?, label: String, tint: NSColor, caption: String = "", run: @escaping () -> Void) {
         self.run = run
         if caption != title {
             font = .systemFont(ofSize: 12, weight: .medium)
             title = caption
-            imagePosition = caption.isEmpty ? .imageOnly : .imageLeading
+            imagePosition = symbol == nil ? .noImage : (caption.isEmpty ? .imageOnly : .imageLeading)
         }
         setAccessibilityLabel(label)
-        image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
+        image = symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }?
             .withSymbolConfiguration(.init(pointSize: 13, weight: .medium))
         contentTintColor = tint
     }
@@ -1038,9 +1036,11 @@ private final class InboxRow: NSView {
             count += 1
             tool.isEnabled = entry.enabled && command.available(row, in: entry.model)
             tool.toolTip = command == .archive ? "Done (Archive)  E" : label
-            let symbol = command == .archive ? "checkmark.circle" : command.icon(row)
-            let caption = slot == 3 && filingWidth > width ? (command == .archive ? "Done" : "Inbox") : ""
-            tool.configure(symbol: symbol, label: label, tint: NSColor(MailColor.ink), caption: caption) {
+            let titled = slot == 3 && filingWidth > width
+            let title = command == .archive ? "Mark done" : label
+            let symbol = command == .archive && titled ? nil : command.icon(row)
+            let caption = titled ? (command == .archive ? title : "Inbox") : ""
+            tool.configure(symbol: symbol, label: title, tint: NSColor(MailColor.ink), caption: caption) {
                 command.run(row, in: entry.model)
             }
         }

@@ -5,11 +5,11 @@ import SwiftUI
 /// mailbox and remains available without a selected conversation.
 struct ContactSidebar: View {
     @Environment(Workspace.self) private var model
+    let activity: OpenActivitySession
     let collapse: () -> Void
     @State private var pane: Pane = .contact
     @State private var result: ContactResult?
     @State private var retry = 0
-    @State private var activity = OpenActivitySession()
     @State private var activityRefresh = 0
 
     private enum Pane: String, CaseIterable {
@@ -80,6 +80,9 @@ struct ContactSidebar: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .id(row.id)
+            } else if model.rows.isEmpty, activity.visible(in: scope) {
+                Button("Recent opens") { pane = .opens }
+                    .buttonStyle(QuietButton()).padding(.top, 12)
             } else {
                 empty
             }
@@ -105,7 +108,7 @@ struct ContactSidebar: View {
             .help("Hide contact sidebar  ⌘.").accessibilityLabel("Hide contact sidebar")
             .accessibilityIdentifier("sidebar.toggleContact")
             Spacer(minLength: 10)
-            ForEach(Pane.allCases.filter { $0 != .opens || activity.visible(in:
+            ForEach(Pane.allCases.filter { $0 != .opens ? !model.rows.isEmpty : activity.visible(in:
                 model.openActivityScope(accountId: model.accountId, revision: activity.revision)) }, id: \.self) { item in
                 let active = pane == item
                 Button { pane = item } label: {
@@ -139,7 +142,7 @@ struct ContactSidebar: View {
                 if model.threadFailure != nil {
                     Text("Contact unavailable").foregroundStyle(MailColor.secondary)
                 }
-            } else {
+            } else if !model.rows.isEmpty {
                 Text("Select a conversation").foregroundStyle(MailColor.secondary)
             }
         }.padding(18).frame(maxWidth: .infinity, alignment: .leading)

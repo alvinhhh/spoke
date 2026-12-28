@@ -182,22 +182,8 @@ struct MailList: View {
             MobileInboxHeader(search: $search, searchOpen: $searchOpen)
             #endif
             CoverageNotice()
-            if model.rows.isEmpty && !model.fetching && !model.offline && !model.incomplete
-                && model.folder == .inbox && model.query.isEmpty && !model.remoteLimited {
-                ClearedInbox()
-            } else if model.rows.isEmpty && !model.fetching {
-                ContentUnavailableView {
-                    Label(model.emptyListTitle, systemImage: model.query.isEmpty ? "tray" : "magnifyingglass")
-                } description: {
-                    if !model.query.isEmpty && !model.searchCoverageIncomplete {
-                        Text("Check the filters or search all accounts.")
-                    }
-                } actions: {
-                    if model.query.isEmpty && model.folder == .unreadInbox {
-                        Button("Show Inbox") { model.navigate(.inbox, account: model.accountId) }
-                            .buttonStyle(ComposerToolStyle()).touchTarget()
-                    }
-                }
+            if model.rows.isEmpty && !model.fetching {
+                EmptyMailbox()
             } else {
                 conversations
             }

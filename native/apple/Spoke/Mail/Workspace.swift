@@ -575,6 +575,13 @@ final class Workspace {
         guard let entry = nextUndo(nil) else { return false }
         return canRequestUndo(entry)
     }
+    // After the notice closes, offer the same move only while it is still the
+    // next undo in this mailbox. A different edit must never inherit its button.
+    var lastDoneMove: (receipt: String, description: String)? {
+        guard notice == nil, let entry = nextUndo(nil), let archive = entry.archive,
+              let receipt = entry.id, canRequestUndo(entry) else { return nil }
+        return (receipt, archive.text)
+    }
     func undoShortcutTargets(_ receipt: String) -> Bool {
         guard let entry = nextUndo(nil), entry.id == receipt else { return false }
         return canRequestUndo(entry)

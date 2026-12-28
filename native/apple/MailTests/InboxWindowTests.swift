@@ -2776,7 +2776,7 @@ final class InboxWindowTests: XCTestCase {
         let donePoint = row.convert(NSPoint(x: button.frame.maxX - 0.5 * InboxListColumns.toolWidth,
                                             y: row.bounds.midY), to: nil)
         let done = try XCTUnwrap(content.hitTest(content.superview?.convert(donePoint, from: nil) ?? donePoint) as? NSButton)
-        XCTAssertEqual(done.accessibilityLabel(), "Done")
+        XCTAssertEqual(done.accessibilityLabel(), "Mark done")
         try window.movePointer(in: scroll, to: donePoint)
         XCTAssertTrue(try actionUnderPointer() === done)
         window.pointer = row.convert(NSPoint(x: button.frame.maxX - 2.5 * InboxListColumns.toolWidth,
@@ -3747,22 +3747,14 @@ final class InboxWindowTests: XCTestCase {
         await engine.shutdown()
     }
 
-    func testNativeInboxAndReader() async throws {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let mail = try await sample(directory)
-        // Keep the window preferences for this check separate from the app.
-        let storeName = "Spoke.ReaderTests." + UUID().uuidString
-        let settings = try XCTUnwrap(UserDefaults(suiteName: storeName))
-        defer { settings.removePersistentDomain(forName: storeName) }
-        settings.set(false, forKey: "readerBesideList")
-        var controls: [String: CGRect] = [:]
+    private func inboxWindow(_ mail: Workspace, settings: UserDefaults,
+                             observe: @escaping @MainActor ([String: CGRect]) -> Void) -> (NSWindow, NSViewController) {
         let controller = NSHostingController(rootView: RootView().environment(mail)
             .defaultAppStorage(settings)
             .coordinateSpace(name: "contentWindow")
             .ignoresSafeArea(.container, edges: .top)
             .onPreferenceChange(DesktopControlBounds.self) { frames in
-                MainActor.assumeIsolated { controls = frames }
+                MainActor.assumeIsolated { observe(frames) }
             })
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1216, height: 772),
                               styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
@@ -3776,6 +3768,84 @@ final class InboxWindowTests: XCTestCase {
         window.contentMinSize = inboxSize
         window.setContentSize(inboxSize)
         window.orderForLayout()
+        return (window, controller)
+    }
+
+    func testInboxClearAndSearchRecoveryInTheNativeTable() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let before = mail.rows.map(\.id)
+        XCTAssertGreaterThan(Set(before.map(\.accountId)).count, 1)
+        // Keep the window preferences for this check separate from the app.
+        let storeName = "Spoke.EmptyTests." + UUID().uuidString
+        let settings = try XCTUnwrap(UserDefaults(suiteName: storeName))
+        defer { settings.removePersistentDomain(forName: storeName) }
+        settings.set(false, forKey: "readerBesideList")
+        var controls: [String: CGRect] = [:]
+        let (window, _) = inboxWindow(mail, settings: settings) { controls = $0 }
+        defer { window.close() }
+        window.appearance = NSAppearance(named: .darkAqua)
+        func click(_ id: String) async throws {
+            try await ready(waitingFor: id) {
+                !mail.fetching && controls[id]?.isEmpty == false
+            }
+            let rect = try XCTUnwrap(controls[id])
+            let bounds = try XCTUnwrap(window.contentView).bounds
+            guard bounds.contains(rect) else {
+                XCTFail("\(id) frame \(rect) outside \(bounds)")
+                throw MailFailure(code: "geometry")
+            }
+            try window.clickContent(rect.midX, rect.midY)
+        }
+
+        mail.perform(.archive, label: "Done", on: before)
+        try await ready(waitingFor: "confirmed empty Inbox across accounts") {
+            mail.notice?.receipt != nil && controls["inbox.goToDone"] != nil
+        }
+        let receipt = try XCTUnwrap(mail.notice?.receipt)
+        XCTAssertTrue(mail.rows.isEmpty)
+        XCTAssertTrue(mail.canVerifyInboxClear)
+        XCTAssertNil(controls["inbox.selectAll"])
+        let doneFrame = try XCTUnwrap(controls["inbox.goToDone"])
+        XCTAssertEqual(doneFrame.midX, (1216 + floor(1216 * 0.155)) / 2, accuracy: 2)
+        XCTAssertNil(mail.lastDoneMove)
+        try await record(window, "inbox-zero")
+        try await click("inbox.goToDone")
+        try await ready(waitingFor: "open Done") { mail.folder == .archive && !mail.fetching && !mail.rows.isEmpty }
+        XCTAssertTrue(Set(before).isSubset(of: Set(mail.rows.map(\.id))))
+        mail.navigate(.inbox, account: nil)
+        try await ready { controls["inbox.goToDone"] != nil && mail.canVerifyInboxClear }
+        mail.notice = nil
+        XCTAssertEqual(mail.lastDoneMove?.receipt, receipt)
+        try await click("inbox.undoDone")
+        try await ready { !mail.fetching && mail.rows.map(\.id) == before && controls["inbox.goToDone"] == nil }
+        XCTAssertNil(mail.lastDoneMove)
+
+        // Snoozing every message hides them from the same list without clearing the inbox.
+        mail.snooze(to: Date().addingTimeInterval(3_600), keys: before)
+        try await click("inbox.showSnoozed")
+        try await ready { mail.folder == .snoozed && !mail.fetching && !mail.rows.isEmpty }
+        XCTAssertNil(controls["inbox.goToDone"])
+        mail.navigate(.inbox, account: "work", search: #"is:starred has:attachments subject:"orchid telescope""#)
+        try await click("mail.search.clearFlags")
+        try await ready { mail.query == #"subject:"orchid telescope""# && mail.editingSearch }
+        XCTAssertEqual(mail.accountId, "work")
+        XCTAssertNil(controls["inbox.goToDone"])
+        await mail.engine?.shutdown()
+    }
+
+    func testNativeInboxAndReader() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        // Keep the window preferences for this check separate from the app.
+        let storeName = "Spoke.ReaderTests." + UUID().uuidString
+        let settings = try XCTUnwrap(UserDefaults(suiteName: storeName))
+        defer { settings.removePersistentDomain(forName: storeName) }
+        settings.set(false, forKey: "readerBesideList")
+        var controls: [String: CGRect] = [:]
+        let (window, controller) = inboxWindow(mail, settings: settings) { controls = $0 }
         defer { window.close() }
         func clickSelection() throws {
             let frame = try XCTUnwrap(controls["inbox.selectAll"])
@@ -3797,10 +3867,10 @@ final class InboxWindowTests: XCTestCase {
                 let line = try XCTUnwrap(self.line(for: key, in: controller.view))
                 let button = try XCTUnwrap(line.superview as? ConversationLine.RowButton)
                 let row = try XCTUnwrap(button.superview)
-                let done = try XCTUnwrap(row.subviews.compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == "Done" })
+                let done = try XCTUnwrap(row.subviews.compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == "Mark done" })
                 XCTAssertTrue(done.isEnabled)
                 XCTAssertEqual(done.frame.width, InboxListColumns.filingWidth(in: button.frame.width))
-                XCTAssertEqual(done.title, "Done", "Expected a labeled action on the wide layout (row width \(button.frame.width))")
+                XCTAssertEqual(done.title, "Mark done", "Expected a labeled action on the wide layout (row width \(button.frame.width))")
                 try clickSelection()
                 try await ready(waitingFor: "Select all visible conversations") {
                     mail.selecting && mail.marked == Set(mail.rows.map(\.id))
@@ -3833,6 +3903,31 @@ final class InboxWindowTests: XCTestCase {
         mail.notice = nil
         mail.open(doneKey)
         mail.readerPresented = false
+        try await ready { mail.messages.last?.threadId == doneKey.threadId }
+
+        MailCommand.search.run(in: mail)
+        func toggle(_ flag: MailSearchFlags.Flag) async throws {
+            let id = "mail.search." + flag.rawValue
+            try await ready(waitingFor: "search filter " + flag.title) {
+                mail.editingSearch && controls[id]?.isEmpty == false
+            }
+            let rect = try XCTUnwrap(controls[id])
+            XCTAssertTrue(controller.view.bounds.contains(rect), "Filter outside the inbox: \(rect)")
+            try window.clickContent(rect.midX, rect.midY)
+        }
+        try await toggle(.files)
+        try await ready(waitingFor: "mail with attachments") {
+            !mail.fetching && mail.query == "has:attachment " && !mail.rows.isEmpty
+        }
+        try await record(window, "search-filters")
+        try await toggle(.unread)
+        try await ready { !mail.fetching && mail.query == "is:unread has:attachment " }
+        try await toggle(.files)
+        try await ready { !mail.fetching && mail.query == "is:unread" }
+        try await toggle(.unread)
+        try await ready { !mail.fetching && mail.query.isEmpty && mail.rows.map(\.id) == beforeDone }
+        XCTAssertTrue(mail.editingSearch)
+        mail.open(doneKey)
         try await ready { mail.messages.last?.threadId == doneKey.threadId }
 
         window.contentMinSize = .zero

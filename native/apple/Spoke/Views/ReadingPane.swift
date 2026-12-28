@@ -184,7 +184,7 @@ struct ReadingPane: View {
                     }
                     #endif
                 }
-            } else {
+            } else if !model.rows.isEmpty {
                 Text("Select a conversation").foregroundStyle(MailColor.secondary)
             }
         }

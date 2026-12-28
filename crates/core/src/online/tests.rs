@@ -61,10 +61,19 @@ impl Transport for TransportFixture {
             .expect("unexpected request");
         assert_eq!(request.method(), &call.verb);
         assert_eq!(request.url().host_str(), Some("gmail.googleapis.com"));
-        assert_eq!(
-            request.url().path(),
-            format!("/gmail/v1/users/me/{}", call.suffix)
-        );
+        let (path, query) = call.suffix.split_once('?').unwrap_or((call.suffix, ""));
+        assert_eq!(request.url().path(), format!("/gmail/v1/users/me/{path}"));
+        if !query.is_empty() {
+            for key in ["pageToken", "startHistoryId"] {
+                let expected = query
+                    .split('&')
+                    .filter_map(|part| part.split_once('='))
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v);
+                let actual = request.url().query_pairs().find(|(k, _)| k == key);
+                assert_eq!(actual.map(|(_, v)| v).as_deref(), expected, "{key}");
+            }
+        }
         call.reply
     }
 }
@@ -125,6 +134,15 @@ impl Fixture {
             &Arc::default(),
         )
     }
+    fn wake_page(&self) -> Result<Value> {
+        self.engine.pull_page(
+            &self.account,
+            &self.client,
+            None,
+            &Arc::default(),
+            Poll::Wake,
+        )
+    }
     fn page(&self, q: &str) -> Value {
         self.engine
             .execute(Request::List {
@@ -153,6 +171,182 @@ impl Fixture {
         drop(std::mem::replace(&mut self.engine, blank));
         self.engine = Engine::open(self.dir.path(), &[35; 32]).unwrap();
     }
+}
+
+#[test]
+fn gmail_delivers_new_mail_before_backfill_finishes_and_resumes_both_feeds() {
+    let mut f = Fixture::gmail();
+    f.wire.expect([
+        get("profile", json!({"historyId":"20"})),
+        get("messages", json!({"nextPageToken":"a"})),
+        get("messages?pageToken=a", json!({"nextPageToken":"b"})),
+        get("messages?pageToken=b", json!({"nextPageToken":"c"})),
+        get(
+            "history?startHistoryId=20",
+            json!({"historyId":"24","nextPageToken":"delta","history":[
+                {"id":"21","messagesAdded":[{"message":{"id":"arrival"}}]}
+            ]}),
+        ),
+        get("messages/arrival", raw("arrival", "Fresh invoice")),
+        get("messages?pageToken=c", json!({"nextPageToken":"d"})),
+        get(
+            "history?startHistoryId=20&pageToken=delta",
+            json!({"historyId":"24","nextPageToken":"last"}),
+        ),
+        get("messages?pageToken=d", json!({})),
+        get(
+            "history?startHistoryId=20&pageToken=last",
+            json!({"historyId":"25"}),
+        ),
+        get("history?startHistoryId=25", json!({"historyId":"26"})),
+    ]);
+    for _ in 0..3 {
+        assert_eq!(f.sync(None).unwrap()["more"], true);
+    }
+    f.restart();
+    let arrival = f.sync(None).unwrap();
+    assert_eq!(arrival["changed"], 1);
+    assert_eq!(arrival["incomplete"], true);
+    assert_eq!(f.page("fresh invoice")["rows"][0]["threadId"], "arrival");
+    f.restart();
+    // Even endless history must give the older list a turn. Ending the
+    // listing cannot finish the sync while the last delta is outstanding.
+    for _ in 0..3 {
+        let result = f.sync(None).unwrap();
+        assert_eq!(result["more"], true);
+        assert_eq!(result["incomplete"], true);
+    }
+    f.restart();
+    assert_eq!(f.sync(None).unwrap()["more"], false);
+    assert_eq!(f.sync(None).unwrap()["incomplete"], false);
+    f.wire.done();
+}
+
+#[test]
+fn gmail_reply_check_shares_eight_pages_and_keeps_the_advanced_anchor() {
+    let mut f = Fixture::gmail();
+    f.wire.expect([
+        get("profile", json!({"historyId":"20"})),
+        get("messages", json!({"nextPageToken":"a"})),
+        get("history?startHistoryId=20", json!({"historyId":"22"})),
+        get("messages?pageToken=a", json!({"nextPageToken":"b"})),
+        get("messages?pageToken=b", json!({"nextPageToken":"c"})),
+        get("messages?pageToken=c", json!({"nextPageToken":"d"})),
+        get("history?startHistoryId=22", json!({"historyId":"23"})),
+        get("messages?pageToken=d", json!({"nextPageToken":"e"})),
+        get("messages?pageToken=e", json!({"nextPageToken":"f"})),
+        get("messages?pageToken=f", json!({"nextPageToken":"g"})),
+    ]);
+    f.sync(None).unwrap();
+    let result = f
+        .engine
+        .background(
+            &f.account,
+            &mut f.client,
+            &Arc::default(),
+            Instant::now() + Duration::from_secs(20),
+            SyncMode::ReceiveOnly,
+        )
+        .unwrap();
+    f.wire.done();
+    assert_eq!(result["more"], true);
+    assert_eq!(result["incomplete"], true);
+    f.restart();
+    f.wire.expect([
+        get("history?startHistoryId=23", json!({"historyId":"26"})),
+        get("messages?pageToken=g", json!({})),
+        get("history?startHistoryId=26", json!({"historyId":"27"})),
+    ]);
+    f.sync(None).unwrap();
+    assert_eq!(f.sync(None).unwrap()["more"], false);
+    f.sync(None).unwrap();
+    f.wire.done();
+}
+
+#[test]
+fn a_failed_gmail_history_check_yields_to_the_list_and_keeps_its_retry() {
+    let mut f = Fixture::gmail();
+    f.wire.expect([
+        get("profile", json!({"historyId":"20"})),
+        get("messages", json!({"nextPageToken":"a"})),
+        reply(Method::GET, "history?startHistoryId=20", 503, json!({})),
+        get("messages?pageToken=a", json!({})),
+        get("history?startHistoryId=20", json!({"historyId":"24"})),
+    ]);
+    f.sync(None).unwrap();
+    assert_eq!(f.wake_page(), Err(Error::Offline));
+    f.restart();
+    let result = f.wake_page().unwrap();
+    assert_eq!(result["more"], true);
+    assert_eq!(result["incomplete"], true);
+    assert_eq!(f.wake_page().unwrap()["more"], false);
+    f.wire.done();
+}
+
+#[test]
+fn expired_gmail_history_page_retries_the_anchor_without_losing_the_list() {
+    let mut f = Fixture::gmail();
+    f.wire.expect([
+        get("profile", json!({"historyId":"20"})),
+        get("messages", json!({"nextPageToken":"a"})),
+        get(
+            "history?startHistoryId=20",
+            json!({"historyId":"23","nextPageToken":"stale"}),
+        ),
+        get("messages?pageToken=a", json!({"nextPageToken":"b"})),
+        reply(
+            Method::GET,
+            "history?startHistoryId=20&pageToken=stale",
+            404,
+            json!({}),
+        ),
+        get("history?startHistoryId=20", json!({"historyId":"24"})),
+        get("messages?pageToken=b", json!({})),
+        get("history?startHistoryId=24", json!({"historyId":"25"})),
+    ]);
+    f.sync(None).unwrap();
+    f.wake_page().unwrap();
+    f.sync(None).unwrap();
+    assert_eq!(f.sync(None).unwrap()["recovering"], true);
+    f.restart();
+    assert_eq!(f.sync(None).unwrap()["more"], true);
+    assert_eq!(f.sync(None).unwrap()["more"], false);
+    f.sync(None).unwrap();
+    f.wire.done();
+}
+
+#[test]
+fn expired_gmail_anchor_during_backfill_replaces_both_checkpoints() {
+    let mut f = Fixture::gmail();
+    f.wire.expect([
+        get("profile", json!({"historyId":"20"})),
+        get(
+            "messages",
+            json!({"nextPageToken":"a","messages":[{"id":"kept"}]}),
+        ),
+        get("messages/kept", raw("kept", "Saved invoice")),
+        reply(Method::GET, "history?startHistoryId=20", 404, json!({})),
+        get("profile", json!({"historyId":"41"})),
+        get("messages", json!({"nextPageToken":"new"})),
+        get("history?startHistoryId=41", json!({"historyId":"42"})),
+        get(
+            "messages?pageToken=new",
+            json!({"messages":[{"id":"kept"}]}),
+        ),
+        get("messages/kept", raw("kept", "Saved invoice")),
+        get("history?startHistoryId=42", json!({"historyId":"43"})),
+    ]);
+    f.sync(None).unwrap();
+    assert_eq!(f.wake_page().unwrap()["recovering"], true);
+    f.restart();
+    let page = f.page("saved invoice");
+    assert_eq!(page["rows"][0]["threadId"], "kept");
+    assert_eq!(page["incomplete"], true);
+    assert_eq!(f.wake_page().unwrap()["more"], true);
+    assert_eq!(f.wake_page().unwrap()["more"], true);
+    assert_eq!(f.wake_page().unwrap()["more"], false);
+    assert_eq!(f.wake_page().unwrap()["incomplete"], false);
+    f.wire.done();
 }
 
 #[test]

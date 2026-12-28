@@ -680,13 +680,11 @@ impl<T: Transport> Client<T> {
     ) -> Result<(Page, usize)> {
         let delta = matches!(listing, Listing::Delta(_) | Listing::DeltaContinuation);
         // Later pages can repeat an ID with state from before a move or deletion.
-        // Even the first page after a saved cursor can report an intermediate
-        // move. Check the immutable ID if the row belongs to another folder.
+        // A move can also appear on the first page, including after a reset.
+        // Check the immutable ID if the row belongs to another folder.
         let use_listed_state = |item: &Value| match &listing {
             Listing::Collection | Listing::FolderCollection => next.is_none(),
-            Listing::Delta(folder) => {
-                next.is_none() || item["parentFolderId"].as_str() == Some(folder.as_str())
-            }
+            Listing::Delta(folder) => item["parentFolderId"].as_str() == Some(folder.as_str()),
             Listing::DeltaContinuation => false,
         };
         let expected = base.url.clone();

@@ -226,3 +226,46 @@ fn incomplete_history_cannot_advance_the_checkpoint() {
     assert_eq!(page.removed, ["m"]);
     assert_eq!(page.cursor.as_deref(), Some("100"));
 }
+
+#[test]
+fn history_requires_inbox_changes_at_the_reported_revision() {
+    let first = json!({"historyId":"110","nextPageToken":"more","history":[
+        {"id":"95","labelsRemoved":[{"message":{"id":"done"},"labelIds":["INBOX"]}]}
+    ]});
+    let last = json!({"historyId":"110","history":[
+        {"id":"109","labelsAdded":[{"message":{"id":"new"},"labelIds":["INBOX","UNREAD"]}]}
+    ]});
+    let more = "history?startHistoryId=90&pageToken=more";
+    let sync = client(vec![
+        (HISTORY, first.clone()),
+        ("messages/done", message("done", "95", &["INBOX"])),
+        (HISTORY, first),
+        ("messages/done", message("done", "95", &[])),
+        (more, last.clone()),
+        ("messages/new", message("new", "109", &["UNREAD"])),
+        (more, last.clone()),
+        ("messages/new", message("new", "109", &["INBOX", "UNREAD"])),
+    ]);
+    let read = |next| sync.changes("all", Some("90"), next, 1);
+    assert_eq!(read(None), Err(Error::Protocol));
+    let partial = read(None).unwrap();
+    assert_eq!(partial.messages[0].folder, "archive");
+    assert!(partial.cursor.is_none());
+    let next = partial.next.as_deref();
+    assert_eq!(next, Some("more"));
+    assert_eq!(read(next), Err(Error::Protocol));
+    let complete = read(next).unwrap();
+    assert_eq!(complete.messages[0].folder, "inbox");
+    assert!(complete.messages[0].unread);
+    assert_eq!(complete.cursor.as_deref(), Some("110"));
+    assert!(sync.transport.0.lock().unwrap().is_empty());
+
+    // The user archived the arrival after the history response.
+    let newer = client(vec![
+        (more, last),
+        ("messages/new", message("new", "111", &[])),
+    ]);
+    let page = newer.changes("all", Some("90"), next, 1).unwrap();
+    assert_eq!(page.messages[0].folder, "archive");
+    assert_eq!(page.cursor.as_deref(), Some("110"));
+}

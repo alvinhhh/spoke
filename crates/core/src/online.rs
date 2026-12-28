@@ -35,6 +35,10 @@ struct Stream {
     failures: u8,
 }
 impl Stream {
+    fn incomplete(&self) -> bool {
+        self.cursor.is_none() || self.next.is_some() || self.failures != 0
+    }
+
     /// New mail is still arriving page by page. A first listing also has a
     /// continuation, but it leads to older mail. A failing feed waits its turn.
     fn live(&self) -> bool {
@@ -46,9 +50,42 @@ impl Stream {
         self.failures == 0 && self.cursor.is_none() && self.change_started.is_some()
     }
 }
+
+const GMAIL_LIST_PAGES: u8 = 3;
+
+// While Gmail lists old messages, the main stream owns the opaque list
+// continuation. History has its own anchor, page token and retry count.
+#[derive(Serialize, Deserialize)]
+struct GmailHistory {
+    feed: Stream,
+    listed: u8,
+}
+
+impl GmailHistory {
+    fn due(&self, poll: Poll) -> bool {
+        // Reserve a listing turn even across consecutive one-page wakes.
+        self.listed > 0
+            && (self.listed >= GMAIL_LIST_PAGES
+                || self.feed.next.is_some()
+                || matches!(poll, Poll::Wake | Poll::ReceiveOnly(Slot::Inbox)))
+    }
+
+    fn select(&mut self, poll: Poll) -> Option<&mut Stream> {
+        if self.due(poll) {
+            self.listed = 0;
+            Some(&mut self.feed)
+        } else {
+            self.listed = self.listed.saturating_add(1);
+            None
+        }
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct SyncState {
     streams: Vec<Stream>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    gmail_history: Option<GmailHistory>,
     turn: usize,
     discovered: i64,
     #[serde(default)]
@@ -200,7 +237,11 @@ impl SyncState {
     }
 
     fn more(&self, graph: bool) -> bool {
-        (graph && self.discovered == 0 && self.retry_discovery == 0)
+        if !graph {
+            // A successful page can hand off to a feed that still needs a retry.
+            return self.streams.iter().any(Stream::incomplete);
+        }
+        (self.discovered == 0 && self.retry_discovery == 0)
             || self.streams.iter().any(|stream| {
                 stream.pending_since.is_some()
                     || (stream.failures == 0 && (stream.cursor.is_none() || stream.next.is_some()))
@@ -243,6 +284,9 @@ fn identity(p: Provider, subject: &str) -> String {
 // lower-fidelity import from a different folder.
 fn content_failures(m: &Mailbox, poll: Poll) -> Result<u8> {
     let cursor = m.get::<SyncState>("sync")?.unwrap_or_default();
+    if let Some(history) = cursor.gmail_history.as_ref().filter(|h| h.due(poll)) {
+        return Ok(history.feed.failures);
+    }
     let index = cursor.index(poll);
     Ok(cursor
         .streams
@@ -365,7 +409,8 @@ fn settling(m: &Mailbox, clock: i64) -> Result<bool> {
     // A reply can have been moved by another client before we see it. Any fresh
     // feed may bring it, whatever an older one is still doing.
     Ok(m.get::<SyncState>("sync")?.is_some_and(|sync| {
-        sync.streams.iter().any(|s| {
+        let history = sync.gmail_history.iter().map(|h| &h.feed);
+        sync.streams.iter().chain(history).any(|s| {
             recent(s.pending_since) || ((s.live() || s.relisting()) && recent(s.change_started))
         }) || (settle_window(sync.last_inbox_check, clock) && sync.stale_folder().is_some())
     }))
@@ -767,7 +812,9 @@ impl Engine {
         } else {
             previous
         };
-        let stream = &mut cursor.streams[i];
+        let history = cursor.gmail_history.as_mut().and_then(|h| h.select(poll));
+        let reading_history = history.is_some();
+        let stream = history.unwrap_or(&mut cursor.streams[i]);
         let first_listing = graph && stream.cursor.is_none() && stream.next.is_none();
         let fetched = if let Some(anchor) = stream.cursor.as_deref() {
             client.changes(&stream.folder, Some(anchor), stream.next.as_deref(), 16)
@@ -782,7 +829,21 @@ impl Engine {
         stream.pending_since = None;
         let page = match fetched {
             Ok(p) => p,
+            Err(Remote::Expired) if reading_history && stream.next.is_some() => {
+                // Retry the last committed history anchor before discarding a
+                // valid listing. Replaying the intervening pages is idempotent.
+                stream.next = None;
+                stream.failures = 0;
+                if let Some(history) = &mut cursor.gmail_history {
+                    history.listed = GMAIL_LIST_PAGES;
+                }
+                self.lock()?.store.mailbox(id)?.set("sync", &cursor)?;
+                return Ok(json!({"more":true,"changed":0,"recovering":true}));
+            }
             Err(Remote::Expired) => {
+                // A lost list token or history anchor invalidates the pair.
+                cursor.gmail_history = None;
+                let stream = &mut cursor.streams[i];
                 let scope = graph.then(|| stream.folder.clone());
                 stream.change_started =
                     relist_start(stream.change_started, stream.cursor.is_some(), now());
@@ -871,6 +932,28 @@ impl Engine {
                 stream.checked_at = Some(now());
             }
         }
+        if a.provider == Provider::Gmail && !reading_history {
+            let stream = &mut cursor.streams[i];
+            if stream.cursor.is_none() && cursor.gmail_history.is_none() {
+                // Every listing page returns the original pre-list anchor,
+                // including pages resumed from an older saved checkpoint.
+                cursor.gmail_history = Some(GmailHistory {
+                    feed: Stream {
+                        folder: stream.folder.clone(),
+                        cursor: Some(page.cursor.clone().ok_or(Error::Unavailable)?),
+                        ..Default::default()
+                    },
+                    listed: 1,
+                });
+            } else if stream.cursor.is_some()
+                && let Some(history) = cursor.gmail_history.take()
+            {
+                // The final list page still reports the original anchor. Keep
+                // the actual history progress, including any unfinished page.
+                *stream = history.feed;
+                stream.rounds = stream.rounds.saturating_add(1);
+            }
+        }
         if check_folders {
             cursor.begin_folder_pass(now());
         }
@@ -879,10 +962,7 @@ impl Engine {
         // A routine poll of the next folder need not show a backfill banner.
         let incomplete = graph && cursor.discovered == 0
             || cursor.retry_discovery != 0
-            || cursor
-                .streams
-                .iter()
-                .any(|s| s.cursor.is_none() || s.next.is_some() || s.failures != 0);
+            || cursor.streams.iter().any(Stream::incomplete);
         let mut s = self.lock()?;
         check(cancel)?;
         let (n, pending) = commit_page(

@@ -522,8 +522,44 @@ fn first_delta_page_rechecks_a_move_out_of_the_cursor_folder() {
 }
 
 #[test]
+fn reset_after_expiry_keeps_new_mail_and_rechecks_a_stale_move() {
+    let mut new_mail = item("In", "new");
+    new_mail["id"] = json!("n");
+    let mut client = mailbox(
+        json!([new_mail, item("Hidden", "stale")]),
+        Some(Ok(item("Out", "current"))),
+        false,
+    );
+    client.transport.failure = Some(("/v1.0/me/mailFolders/In/messages/delta", Ok(410)));
+    assert_eq!(
+        client.changes("inbox", Some(OLD), None, 50),
+        Err(Error::Expired)
+    );
+    client.transport.failure = None;
+    let page = client.backfill("inbox", None, 50).unwrap();
+    let requests = client.transport.requests.lock().unwrap();
+    assert_eq!(requests[0].as_str(), OLD);
+    let reset = requests
+        .iter()
+        .skip(1)
+        .find(|url| url.path().ends_with("/messages/delta"))
+        .unwrap();
+    assert!(reset.query_pairs().any(|(key, _)| key == "$select"));
+    assert!(!reset.query_pairs().any(|(key, _)| key == "$deltatoken"));
+    assert!(page.removed.is_empty());
+    assert_eq!(page.messages.len(), 2);
+    assert_eq!(page.messages[0].id, "n");
+    assert_eq!(page.messages[0].folder, "inbox");
+    assert_eq!(page.messages[1].id, "m");
+    assert_eq!(page.messages[1].folder, "archive");
+    assert_eq!(page.messages[1].revision, "current");
+    assert_eq!(page.cursor.as_deref(), Some(NEW));
+}
+
+#[test]
 fn backfill_skips_a_message_already_in_recoverable_items() {
-    let client = mailbox(json!([item("Hidden", "deleted")]), None, false);
+    let deleted = item("Hidden", "deleted");
+    let client = mailbox(json!([deleted]), Some(Ok(deleted)), false);
     let page = client.backfill("inbox", None, 50).unwrap();
     assert!(page.messages.is_empty());
     assert_eq!(page.removed, ["m"]);

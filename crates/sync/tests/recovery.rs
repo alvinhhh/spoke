@@ -12,6 +12,8 @@ use support::{BOTH, Respond, Script, account, body, ok, queries, reply};
 
 const GOOD: &str = "From: Pat <pat@example.test>\r\nTo: me@example.test\r\nSubject: Good\r\nMessage-ID: <good@example.test>\r\n\r\nReadable";
 const DELTA: &str =
+    "https://graph.microsoft.com/v1.0/me/mailFolders/In/messages/delta?$deltatoken=1";
+const WORK_DELTA: &str =
     "https://graph.microsoft.com/v1.0/me/mailFolders/Work=/messages/delta?$deltatoken=1";
 const NEXT: &str =
     "https://graph.microsoft.com/v1.0/me/mailFolders/Work=/messages/delta?$skiptoken=1";
@@ -161,7 +163,7 @@ fn an_unreadable_graph_message_does_not_stop_sync_or_search() {
         }
         let (client, script) = Script::client(Graph, replies);
         let page = if n % 2 == 0 {
-            client.backfill("Work=", None, 10).unwrap()
+            client.backfill("In", None, 10).unwrap()
         } else {
             client.search("subject", None, 10).unwrap()
         };
@@ -339,7 +341,7 @@ fn transient_failures_fail_the_page_without_a_placeholder() {
     for (failure, error) in failures() {
         let page = ok(json!({"value":[item("late","In")],"@odata.deltaLink":DELTA}));
         let (client, script) = Script::client(Graph, vec![page, ok(json!({"id":"In"})), failure]);
-        assert_eq!(client.changes("Work=", None, None, 10), Err(error));
+        assert_eq!(client.changes("In", None, None, 10), Err(error));
         script.done();
     }
     // The same holds when only the metadata of a placeholder fails.
@@ -446,7 +448,7 @@ fn only_a_missing_message_is_removed() {
                 reply(status, ""),
             ],
         );
-        let page = client.changes("Work=", None, None, 10).unwrap();
+        let page = client.changes("In", None, None, 10).unwrap();
         assert_eq!(page.removed, ["gone"]);
         assert_eq!(page.messages.len(), 1);
         assert_placeholder(&page.messages[0]);
@@ -458,7 +460,7 @@ fn only_a_missing_message_is_removed() {
 fn removed_item() -> Result<Response> {
     let mut entry = item("m", "In");
     entry["@removed"] = json!({"reason":"deleted"});
-    ok(json!({"value":[entry],"@odata.deltaLink":DELTA}))
+    ok(json!({"value":[entry],"@odata.deltaLink":WORK_DELTA}))
 }
 
 #[test]
@@ -855,7 +857,7 @@ fn a_page_with_too_much_content_keeps_every_message() {
     // The last entry is read first.
     replies.extend([GOOD, &large, &large, &large, &large].map(|mail| reply(200, mail)));
     let (client, script) = Script::client(Graph, replies);
-    let page = client.changes("Work=", None, None, 10).unwrap();
+    let page = client.changes("In", None, None, 10).unwrap();
     script.done();
     let shown: Vec<_> = page
         .messages

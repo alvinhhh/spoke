@@ -340,6 +340,7 @@ impl<T: Transport> Client<T> {
         }
         let mut ids = Vec::new();
         let mut latest = HashMap::<&str, u64>::new();
+        let mut label_changes = HashMap::<(&str, u64), Vec<(&str, bool)>>::new();
         for entry in array(&v, "history")? {
             // A checkpoint can cover many changes. Without the event's
             // own history ID a stale message can look newer than the cursor.
@@ -352,6 +353,18 @@ impl<T: Transport> Client<T> {
                 *required = (*required).max(at);
                 ids.push(id);
             }
+            for (key, added) in [("labelsAdded", true), ("labelsRemoved", false)] {
+                for change in array(entry, key)? {
+                    let id = required(&change["message"], "id")?;
+                    for label in array(change, "labelIds")? {
+                        let label = label.as_str().ok_or(Error::Protocol)?;
+                        label_changes
+                            .entry((id, at))
+                            .or_default()
+                            .push((label, added));
+                    }
+                }
+            }
         }
         let mut page = Page {
             cursor: next.is_none().then(|| checkpoint.into()),
@@ -362,8 +375,19 @@ impl<T: Transport> Client<T> {
         // An older read would permanently skip the change on the next poll.
         // Newer reads are fine, including changes made after this page.
         for message in &page.messages {
-            if history_number(&message.revision)? < latest[message.id.as_str()] {
+            let id = message.id.as_str();
+            let revision = history_number(&message.revision)?;
+            if revision < latest[id] {
                 return Err(Error::Protocol);
+            }
+            // A matching revision must reflect its explicit label changes.
+            // A later revision may already have undone them.
+            if let Some(changes) = label_changes.get(&(id, revision)) {
+                for &(label, added) in changes {
+                    if message.labels.iter().any(|l| l == label) != added {
+                        return Err(Error::Protocol);
+                    }
+                }
             }
         }
         Ok(page)

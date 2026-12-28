@@ -73,10 +73,14 @@ final class ComposeDraftTests: XCTestCase {
         XCTAssertEqual(summary(to: "dana@b.co"), "", "The address is already visible")
         XCTAssertEqual(summary(to: "Dana Reyes <dana@b.co>"), "To dana@b.co", "The field shows only the name")
         XCTAssertEqual(summary(to: "a@b.co", cc: "c@b.co"), "2 recipients")
-        XCTAssertEqual(summary(bcc: "private@b.co"), "1 recipient")
+        XCTAssertEqual(summary(bcc: "private@b.co"), "1 Bcc recipient")
+        XCTAssertEqual(summary(bcc: "private@b.co, second@b.co"), "2 Bcc recipients")
         XCTAssertEqual(summary(to: "dana"), "No recipients")
 
         XCTAssertEqual(PinnedHeaderLayout.headerHeight(ideal: 130, available: 420), 130)
+        XCTAssertEqual(PinnedHeaderLayout.headerHeight(ideal: 138, available: 244, inline: true), 138)
+        XCTAssertEqual(PinnedHeaderLayout.headerHeight(ideal: 400, available: 244, inline: true), 144)
+        XCTAssertEqual(PinnedHeaderLayout.headerHeight(ideal: 400, available: 180, inline: true), 90)
         XCTAssertEqual(PinnedHeaderLayout.headerHeight(ideal: 900, available: 420), 210)
         XCTAssertEqual(PinnedHeaderLayout.headerHeight(ideal: 900, available: 600), 360)
     }

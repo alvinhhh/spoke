@@ -17,10 +17,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalView
 
-internal fun KeyEvent.isMailKey(): Boolean =
-    action == KeyEvent.ACTION_DOWN && repeatCount == 0 && hasNoModifiers() && !isCanceled &&
+internal fun KeyEvent.isPhysicalKeyDown(): Boolean =
+    action == KeyEvent.ACTION_DOWN && repeatCount == 0 && !isCanceled &&
         deviceId != KeyCharacterMap.VIRTUAL_KEYBOARD && isFromSource(InputDevice.SOURCE_KEYBOARD) &&
         flags and (KeyEvent.FLAG_SOFT_KEYBOARD or KeyEvent.FLAG_EDITOR_ACTION or KeyEvent.FLAG_FALLBACK) == 0
+
+internal fun KeyEvent.isMailKey(): Boolean = isPhysicalKeyDown() && hasNoModifiers()
 
 /** Let the focused control (including a row, button or link) handle activation first.
  * The listener belongs to the mail window only, never a popup, dialog or editor. */
@@ -120,7 +122,8 @@ internal fun Mailbox.mailShortcut(code: Int, host: SnackbarHostState, chooseSend
     if (showing) AlertDialog(onDismissRequest = { showing = false }, title = { Text("Keyboard shortcuts") },
         text = {
             Text("J / K    Next / previous conversation\nEnter    Open conversation\nEnter or R    Reply in a conversation\n" +
-                "A    Reply all\nF    Forward\nE    Done\nZ    Undo\nC    Compose\n/    Search",
+                "A    Reply all\nF    Forward\nE    Done\nZ    Undo\nC    Compose\n/    Search\n\n" +
+                "In a message draft\nCtrl+Shift+C    Focus Cc\nCtrl+Shift+B    Focus Bcc",
                 Modifier.verticalScroll(rememberScrollState()))
         }, confirmButton = { TextButton(onClick = { showing = false }) { Text("Close") } })
     return Item("Keyboard shortcuts") { showing = true }

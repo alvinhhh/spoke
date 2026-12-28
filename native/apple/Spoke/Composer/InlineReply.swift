@@ -4,6 +4,8 @@ import SwiftUI
 /// Set by the host when a reply is written below the message it answers. The host owns the
 /// height. Without it the composer is a window of its own.
 struct InlineReplyLayout {
+    enum Envelope { case folded, subject, copies }
+    var resize: ((Envelope) -> Void)?
     /// Whether the reply has the whole window.
     let expanded: Bool
     /// From the left edge of the composer to the reply text.

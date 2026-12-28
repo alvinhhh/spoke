@@ -30,6 +30,10 @@ internal static class MailShortcutTests
         That(keys.Route(ConsoleKey.F, 0, ctrl: true) == MailShortcut.Search, "Ctrl+F");
         That(keys.Route(ConsoleKey.Z, 0, ctrl: true) == MailShortcut.Undo, "Ctrl+Z");
         That(keys.Route(ConsoleKey.K, 0, ctrl: true, shift: true) == MailShortcut.None, "leave snippet shortcut alone");
+        foreach (var key in new[] { ConsoleKey.C, ConsoleKey.B })
+            foreach (bool blocked in new[] { false, true })
+                That(keys.Route(key, 0, ctrl: true, shift: true, blocked: blocked) == MailShortcut.None, "leave Cc and Bcc to the composer: " + key);
+        That(keys.Route(ConsoleKey.C, 0, ctrl: true) == MailShortcut.None, "Ctrl+C copies and never starts a message");
         That(keys.Route(ConsoleKey.Enter, 0, ctrl: true) == MailShortcut.None, "leave Send alone");
         That(keys.Route(ConsoleKey.Enter, 0, shift: true) == MailShortcut.None, "no Shift+Enter reply");
         That(keys.Route(ConsoleKey.E, 0, shift: true) == MailShortcut.None, "no Shift+E archive");

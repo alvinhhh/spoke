@@ -167,6 +167,8 @@ internal sealed partial class Workspace
         {
             (VirtualKey.B, false) when MailShown && !editing => Do(ToggleMailboxSidebar),
             ((VirtualKey)190, false) when MailShown && !editing => Do(ToggleContextSidebar), // VK_OEM_PERIOD
+            (VirtualKey.C, true) when Writing && composer is Editing open => Do(() => open.AddCopies(false)),
+            (VirtualKey.B, true) when Writing && composer is Editing open => Do(() => open.AddCopies(true)),
             (VirtualKey.K, true) when composer != null => InsertSnippet,
             (VirtualKey.O, true) when composer?.Session.Current.ThreadId != null => ShowOriginal,
             (VirtualKey.H, true) when composer?.Session.Current.ThreadId != null => ShowConversation,
@@ -395,6 +397,9 @@ internal sealed partial class Workspace
             commands.Insert(0, (composer.Session.SendLabel() + " this draft", "Ctrl+Enter", Send));
             if (composer.Session.CanSendAndDone) commands.Insert(1, (composer.Session.SendLabel(true), "Ctrl+Shift+Enter", SendAndDone));
             commands.Insert(1, ("Insert a snippet…", "Ctrl+Shift+K", InsertSnippet));
+            var open = composer;
+            commands.Insert(2, ("Add Cc", "Ctrl+Shift+C", Do(() => open.AddCopies(false))));
+            commands.Insert(3, ("Add Bcc", "Ctrl+Shift+B", Do(() => open.AddCopies(true))));
             if (composer.Session.Current.ThreadId != null)
             {
                 commands.Insert(1, ("Show original", "Ctrl+Shift+O", ShowOriginal));

@@ -1,6 +1,7 @@
 package org.spoke.mail
 
 import android.text.format.Formatter
+import android.view.KeyEvent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts.OpenMultipleDocuments
 import androidx.compose.foundation.clickable
@@ -33,6 +34,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.layout.onPlaced
 import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalContext
@@ -228,7 +230,18 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     @Composable fun Attach() {
         Action(Symbols.Attach, "Attach files", enabled = enabled) { files.launch(arrayOf("*/*")) }
     }
-    Scaffold(Modifier.imePadding(), topBar = {
+    var copyFocus by remember(editor) { mutableStateOf<CopyField?>(null) }
+    Scaffold(Modifier.imePadding().onPreviewKeyEvent { event ->
+        val key = event.nativeKeyEvent
+        if (editor.busy || settling || vm.editor !== editor || !key.isPhysicalKeyDown() ||
+            !key.hasModifiers(KeyEvent.META_CTRL_ON or KeyEvent.META_SHIFT_ON)) return@onPreviewKeyEvent false
+        copyFocus = when (key.keyCode) {
+            KeyEvent.KEYCODE_C -> CopyField.Cc
+            KeyEvent.KEYCODE_B -> CopyField.Bcc
+            else -> return@onPreviewKeyEvent false
+        }
+        true
+    }, topBar = {
         Bar(scroll.canScrollBackward) {
             TopAppBar(navigationIcon = {
                 Action(Icons.Outlined.Close, if (editor.recoveryPending) "Close" else "Save and close",
@@ -279,7 +292,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             Problems(vm, editor)
             if (!editor.recoveryPending) TrackingProblem(editor.tracking)
             Sender(editor, mailbox, column, Modifier.onPlaced { senderEnd = (it.positionInParent().y + it.size.height).roundToInt() })
-            Fields(editor, enabled, column)
+            Fields(editor, enabled, column, copyFocus) { copyFocus = null }
             if (!editor.recoveryPending) draft.sendAt?.let { Extra("Schedule for ${clock.full(it)}", "Remove send time", enabled) { editor.edit { copy(sendAt = null) } } }
             if (!editor.recoveryPending) draft.remindAt?.let { Extra("Remind me ${clock.full(it)} if no reply", "Remove reminder", enabled) { editor.edit { copy(remindAt = null) } } }
             if (!editor.recoveryPending) TrackingRows(editor.tracking, enabled)
@@ -448,21 +461,33 @@ private object AddressSize : TextAutoSize {
     if (editor.checked) editor.problems.forEach { Problem(it, edge.semantics { liveRegion = LiveRegionMode.Polite }) }
 }
 
-@Composable private fun Fields(editor: Editor, enabled: Boolean, column: Dp?) {
+private enum class CopyField { Cc, Bcc }
+
+@Composable private fun Fields(editor: Editor, enabled: Boolean, column: Dp?, copyFocus: CopyField?, onFocused: () -> Unit) {
     val draft = editor.draft
     var copies by rememberSaveable { mutableStateOf(draft.cc.isNotEmpty() || draft.bcc.isNotEmpty()) }
+    val showCopies = copies || copyFocus != null
     val start = remember { FocusRequester() }
     var focused by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(Unit) { if (!focused && draft.to.isBlank()) start.requestFocus(); focused = true }
     val address = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next)
-    Field("To", draft.to, enabled, address, column, Modifier.focusRequester(start), if (copies) null else ({
-        TextButton(onClick = { copies = true }, colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)) {
+    Field("To", draft.to, enabled, address, column, Modifier.focusRequester(start), if (showCopies) null else ({
+        TextButton(onClick = { copies = true }, enabled = enabled,
+            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)) {
             Text("Cc/Bcc", style = MaterialTheme.typography.bodyMedium)
         }
     })) { editor.edit { copy(to = it) } }
-    if (copies) {
-        Field("Cc", draft.cc, enabled, address, column) { editor.edit { copy(cc = it) } }
-        Field("Bcc", draft.bcc, enabled, address, column) { editor.edit { copy(bcc = it) } }
+    if (showCopies) {
+        val cc = remember { FocusRequester() }
+        val bcc = remember { FocusRequester() }
+        Field("Cc", draft.cc, enabled, address, column, Modifier.focusRequester(cc)) { editor.edit { copy(cc = it) } }
+        Field("Bcc", draft.bcc, enabled, address, column, Modifier.focusRequester(bcc)) { editor.edit { copy(bcc = it) } }
+        // Request focus only after both text fields are attached, including on the first shortcut.
+        if (copyFocus != null) LaunchedEffect(copyFocus) {
+            copies = true
+            if (!editor.busy) (if (copyFocus == CopyField.Cc) cc else bcc).requestFocus()
+            onFocused()
+        }
     }
     Field("Subject", draft.subject, enabled, KeyboardOptions(KeyboardCapitalization.Sentences, imeAction = ImeAction.Next), column) {
         editor.edit { copy(subject = it) }

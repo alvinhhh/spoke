@@ -1254,6 +1254,17 @@ try {
     Write-Output 'Passed: Done rows offer Move to Inbox through pointer and keyboard, and the Done reader restores through the same action.'
     Open-Reply -Keyboard
     Write-Output 'Passed: Tab reaches the first estimate, Space opens and closes it, and R focuses a work reply to Maya.'
+    Wait-Until 'Ctrl+Shift+B in the reply body' $StepSeconds { $script:ui.CopyShortcut($true, 'Message') }
+    Wait-Until 'empty Cc and Bcc fields with focus in Bcc' $StepSeconds { $script:ui.CopyFieldsReady('Bcc') }
+    Wait-Until 'Ctrl+Shift+C in Bcc' $StepSeconds { $script:ui.CopyShortcut($false, 'Bcc') }
+    Wait-Until 'focus in Cc after Ctrl+Shift+C' $StepSeconds { $script:ui.CopyFieldsReady('Cc') }
+    Close-Reply
+    Open-Reply -SkipPicture
+    Wait-Until 'Ctrl+Shift+C in the reply body' $StepSeconds { $script:ui.CopyShortcut($false, 'Message') }
+    Wait-Until 'empty Cc and Bcc fields with focus in Cc from the keyboard' $StepSeconds { $script:ui.CopyFieldsReady() }
+    Write-Output 'Passed: Ctrl+Shift+B and Ctrl+Shift+C reveal and focus Bcc and Cc in a reply.'
+    Close-Reply
+    Open-Reply -SkipPicture
     Wait-Until 'the copy fields button' $StepSeconds { $script:ui.Press('Add Cc and Bcc') }
     Wait-Until 'empty Cc and Bcc fields with focus in Cc' $StepSeconds { $script:ui.CopyFieldsReady() }
     Write-Output 'Passed: the To row reveals Cc and Bcc and focuses Cc.'

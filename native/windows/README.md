@@ -109,6 +109,7 @@ Press E or click **Done** to archive a conversation and move to the next one. Pr
 | Ctrl+Enter | Send |
 | Ctrl+Shift+Enter | Send & Done for a reply |
 | Ctrl+, | Settings |
+| Ctrl+Shift+C, Ctrl+Shift+B | Show Cc and Bcc while writing and go to Cc or Bcc |
 | Ctrl+Shift+K | Insert a snippet |
 | Ctrl+Shift+H | Compare messages above a reply or return to the draft. In a small window, open the conversation in a dialog. |
 | Ctrl+Shift+O | Show the original message during a reply |

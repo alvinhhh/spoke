@@ -29,12 +29,20 @@ struct ConversationReply: View {
     @State private var failure: ReplyReadFailure?
     @State private var retry: UInt64 = 0
     @State private var visibleHeader: ReplyBoundary?
+    @State private var envelope = InlineReplyLayout.Envelope.folded
 
     /// Budget for the editor while comparing long messages. A short original
     /// sizes itself to its text, so a reply starts immediately after it.
-    static func editorHeight(in height: CGFloat, comparing: Bool) -> CGFloat {
+    static func editorHeight(in height: CGFloat, comparing: Bool, envelope: InlineReplyLayout.Envelope = .folded) -> CGFloat {
         let minimum = min(284, max(250, height - 256))
-        return min(height, max(minimum, min(380, floor(height * (comparing ? 0.37 : 0.41)))))
+        let base = max(minimum, min(380, floor(height * (comparing ? 0.37 : 0.41))))
+        // Make room for the address rows without hiding the original or taking over the window.
+        let preferred: CGFloat = switch envelope {
+        case .folded: base
+        case .subject: 318
+        case .copies: 380
+        }
+        return min(height, max(base, min(preferred, height - 172)))
     }
 
     var body: some View {
@@ -43,7 +51,7 @@ struct ConversationReply: View {
             let top: CGFloat = expanded || area.size.height < 600 ? 36 : DesktopColumns.bar
             let showsBack = !expanded && top == DesktopColumns.bar
             let available = max(0, area.size.height - top - 16)
-            let editor = expanded ? available : Self.editorHeight(in: available, comparing: comparing)
+            let editor = expanded ? available : Self.editorHeight(in: available, comparing: comparing, envelope: envelope)
             let original = max(0, available - editor)
             let inset: CGFloat = besideList ? 16 : ConversationPage.inset
             let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
@@ -56,7 +64,7 @@ struct ConversationReply: View {
                         .clipped()
                 }
                 ComposeHost(session: session)
-                    .environment(\.inlineReply, InlineReplyLayout(expanded: expanded, leading: inset,
+                    .environment(\.inlineReply, InlineReplyLayout(resize: { envelope = $0 }, expanded: expanded, leading: inset,
                         originalSubject: source?.message.subject,
                         headerVisible: !expanded && source.map { ReplyBoundary($0.message) == visibleHeader } == true,
                         hasBackButton: showsBack) {

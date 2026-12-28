@@ -526,14 +526,14 @@ public sealed class SpokeTestWindow
         });
     }
 
-    public bool CopyFieldsReady()
+    public bool CopyFieldsReady(string focused = "Cc")
     {
         return Try(delegate
         {
             var editor = Editor();
             if (editor == null) return false;
-            var cc = Find(editor, Edit, n => n == "Cc", true);
-            return cc != null && (bool)cc.GetCurrentPropertyValue(HasKeyboardFocus)
+            var box = Find(editor, Edit, n => n == focused, true);
+            return box != null && (bool)box.GetCurrentPropertyValue(HasKeyboardFocus)
                 && Holds(editor, "Cc", "") && Holds(editor, "Bcc", "")
                 && Find(editor, Button, n => n == "Add Cc and Bcc", true) == null;
         });
@@ -556,6 +556,11 @@ public sealed class SpokeTestWindow
     public bool ReplyShortcut(bool conversation, string field = "Message")
     {
         return ReplyChord(field, conversation ? 'H' : 'O');
+    }
+
+    public bool CopyShortcut(bool blind, string field)
+    {
+        return ReplyChord(field, blind ? 'B' : 'C');
     }
 
     public bool SendQuoteAndDone(string subject, string message)

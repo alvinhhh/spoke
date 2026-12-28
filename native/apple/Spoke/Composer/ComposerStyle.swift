@@ -182,7 +182,7 @@ struct ComposerRule: View {
 
 /// Composer commands and their shortcuts. The host can list these in its shortcut help.
 enum ComposerCommand: CaseIterable, Identifiable {
-    case send, sendAndDone, sendLater, remind, delivery, attach, snippets, copyFields, suggest, acceptSuggestion, close
+    case send, sendAndDone, sendLater, remind, delivery, attach, snippets, cc, bcc, suggest, acceptSuggestion, close
 
     var id: Self { self }
 
@@ -195,7 +195,8 @@ enum ComposerCommand: CaseIterable, Identifiable {
         case .delivery: return "Delivery options"
         case .attach: return "Attach files"
         case .snippets: return "Insert snippet"
-        case .copyFields: return "Show Cc and Bcc"
+        case .cc: return "Add Cc"
+        case .bcc: return "Add Bcc"
         case .suggest: return "Suggest a draft"
         case .acceptSuggestion: return "Use suggested text"
         case .close: return "Close and keep draft"
@@ -212,7 +213,8 @@ enum ComposerCommand: CaseIterable, Identifiable {
         case .delivery: return "o"
         case .attach: return "a"
         case .snippets: return "k"
-        case .copyFields: return "b"
+        case .cc: return "c"
+        case .bcc: return "b"
         case .suggest: return "j"
         case .close: return .escape
         }
@@ -222,7 +224,7 @@ enum ComposerCommand: CaseIterable, Identifiable {
         switch self {
         case .send: return .command
         case .sendAndDone: return [.command, .shift]
-        case .attach: return [.command, .shift]
+        case .attach, .cc, .bcc: return [.command, .shift]
         case .close: return []
         default: return [.command, .option]
         }
@@ -292,13 +294,21 @@ struct ReplyAddressSummary: Equatable {
 struct ComposerAudience: Equatable {
     /// Someone in two fields gets one message and counts once.
     let recipients: Int
+    let blindCopies: Int
+    let visibleCopy: Bool
     let singleAddress: String?
     private let showsAddress: Bool
     let incomplete: Int
 
     init(_ draft: ComposeDraft) {
-        let all = [draft.to, draft.cc, draft.bcc].flatMap { RecipientFieldState($0).recipients }
-        recipients = Set(all.filter(\.isValid).map { $0.address.lowercased() }).count
+        let visible = [draft.to, draft.cc].flatMap { RecipientFieldState($0).recipients }
+        let blind = RecipientFieldState(draft.bcc).recipients
+        let all = visible + blind
+        let publicAddresses = Set(visible.filter(\.isValid).map { $0.address.lowercased() })
+        let bcc = Set(blind.filter(\.isValid).map { $0.address.lowercased() })
+        recipients = publicAddresses.union(bcc).count
+        blindCopies = bcc.subtracting(publicAddresses).count
+        visibleCopy = !bcc.isDisjoint(with: publicAddresses)
         incomplete = all.filter { !$0.isValid }.count
         // Do not surface an address from a collapsed Bcc field in the footer.
         singleAddress = recipients == 1 && incomplete == 0 && draft.bcc.isEmpty && draft.cc.isEmpty
@@ -306,13 +316,19 @@ struct ComposerAudience: Equatable {
         showsAddress = all.count == 1 && all.first?.displayName == singleAddress
     }
 
-    var text: String { recipients == 1 ? "1 recipient" : recipients == 0 ? "no recipients" : "\(recipients) recipients" }
+    var text: String {
+        if blindCopies > 0, blindCopies == recipients {
+            return recipients == 1 ? "1 Bcc recipient" : "\(recipients) Bcc recipients"
+        }
+        let count = recipients == 1 ? "1 recipient" : recipients == 0 ? "no recipients" : "\(recipients) recipients"
+        return blindCopies == 0 ? count : "\(count) · \(blindCopies) Bcc"
+    }
 
     // Never push a warning or an enabled delivery option off the trailing
-    // edge behind a list of recipients. Bcc stays out of the visible label.
+    // edge behind a list of recipients. Never show a Bcc address here.
     func compactStatus(request: String?) -> String {
         if let request {
-            return incomplete > 0 ? "Check addresses · " + request : request
+            return problem != nil ? "Check addresses · " + request : request
         }
         return problem ?? text
     }
@@ -326,7 +342,7 @@ struct ComposerAudience: Equatable {
 
     var problem: String? {
         switch incomplete {
-        case 0: return nil
+        case 0: return visibleCopy ? "A Bcc address is visible in To or Cc" : nil
         case 1: return "1 incomplete address"
         default: return "\(incomplete) incomplete addresses"
         }
@@ -499,10 +515,13 @@ struct FillingLayout: Layout {
 /// Keeps the first view above the second, at its full height unless that leaves too little room to
 /// write. The first view must be able to scroll what no longer fits.
 struct PinnedHeaderLayout: Layout {
-    static let messageMinimum: CGFloat = 240
+    var inline = false
 
-    static func headerHeight(ideal: CGFloat, available: CGFloat) -> CGFloat {
-        min(ideal, max(available / 2, available - messageMinimum))
+    static func headerHeight(ideal: CGFloat, available: CGFloat, inline: Bool = false) -> CGFloat {
+        // An inline reply needs room for the four address rows and the subject.
+        // Share the space once even a short reply would otherwise disappear.
+        let messageMinimum: CGFloat = inline ? 100 : 240
+        return min(ideal, max(available / 2, available - messageMinimum))
     }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
@@ -512,7 +531,7 @@ struct PinnedHeaderLayout: Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         guard subviews.count == 2 else { return }
         let ideal = subviews[0].sizeThatFits(ProposedViewSize(width: bounds.width, height: nil)).height
-        let height = Self.headerHeight(ideal: ideal, available: bounds.height)
+        let height = Self.headerHeight(ideal: ideal, available: bounds.height, inline: inline)
         subviews[0].place(at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: height))
         subviews[1].place(
             at: CGPoint(x: bounds.minX, y: bounds.minY + height),

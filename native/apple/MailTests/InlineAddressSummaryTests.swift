@@ -32,6 +32,20 @@ final class InlineAddressSummaryTests: XCTestCase {
         XCTAssertNil(page(0, height: 0))
     }
 
+    @MainActor func testAddressRowsBorrowSpaceFromTheOriginal() {
+        for height: CGFloat in [506, 540, 620, 800, 1100] {
+            for comparing in [false, true] {
+                let folded = ConversationReply.editorHeight(in: height, comparing: comparing)
+                let subject = ConversationReply.editorHeight(in: height, comparing: comparing, envelope: .subject)
+                let copies = ConversationReply.editorHeight(in: height, comparing: comparing, envelope: .copies)
+                XCTAssertGreaterThanOrEqual(subject, folded)
+                XCTAssertGreaterThanOrEqual(copies, subject)
+                XCTAssertGreaterThanOrEqual(height - copies, 172)
+                XCTAssertGreaterThanOrEqual(copies, min(height - 172, 380))
+            }
+        }
+    }
+
     @MainActor func testShortWindowKeepsBothTheMessageAndReplyInView() {
         for height: CGFloat in [506, 518, 540, 570, 640, 800, 1100, 1250] {
             let editor = ConversationReply.editorHeight(in: height, comparing: false)

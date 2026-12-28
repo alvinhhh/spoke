@@ -25,6 +25,8 @@ The [inbox](gallery.md#inbox) puts mailboxes on the left and contact history on 
 
 In Spoke, Return opens a conversation from the list and replies to the sender in the reader. Reply all is a separate choice so a second Return never adds people. The shortcut, reader button and command palette open the same draft. The original stays above a Mac reply, with recipients and sender together. Send returns to mail with an Undo action. Done removes the conversation from Inbox and keeps it searchable.
 
+[Gmail](https://support.google.com/mail/answer/6594?hl=en) uses Shift with Command or Ctrl and the first letter of Cc or Bcc. [Superhuman](https://help.superhuman.com/hc/en-us/articles/46005654497549-Auto-Bcc) uses the same Bcc shortcut. In Spoke, the shortcut moves the cursor straight to the address field and leaves the reply in place.
+
 ## Product comparisons
 
 These are descriptions from the projects. They help identify features and setup costs. They do not measure quality, performance or market share.

@@ -256,7 +256,8 @@ private struct ComposerContent: View {
             let panelWidth = min(400, area.size.width * 0.4)
             let bars = barInsets(width: area.size.width, panelWidth: panelVisible && isWide ? panelWidth + 0.5 : 0)
             #if os(macOS)
-            let short = inline != nil && InlineReplyLayout.isShort(area.size.height)
+            let short = inline != nil && (InlineReplyLayout.isShort(area.size.height)
+                || (inline?.expanded == false && fieldsVisible))
             #else
             let short = false
             #endif
@@ -276,7 +277,7 @@ private struct ComposerContent: View {
                         let text = textColumn(width: column.size.width)
                         let panelHeight = isWide ? nil : max(280, column.size.height * 0.5)
                         #if os(macOS)
-                        PinnedHeaderLayout {
+                        PinnedHeaderLayout(inline: inline?.expanded == false) {
                             header(text, short: short)
                             GeometryReader { rest in
                                 writingArea(text, height: rest.size.height,
@@ -327,11 +328,17 @@ private struct ComposerContent: View {
         .background { shortcuts }
         #if os(macOS)
         .background {
-            ComposerSendKeys { intent in
+            ComposerKeys { command in
                 guard canEdit, sheet == nil, !isPickingFiles, !asksToDiscard,
-                      subjectConfirmation == nil, missingDraft == nil,
-                      intent == .send || canSendAndDone else { return false }
-                send(.shortcut, intent: intent)
+                      subjectConfirmation == nil, missingDraft == nil else { return false }
+                switch command {
+                case .send: send(.shortcut, intent: .send)
+                case .sendAndDone where canSendAndDone: send(.shortcut, intent: .sendAndDone)
+                case .cc, .bcc:
+                    guard !panelVisible else { return false }
+                    showCopyFields(command == .cc ? .cc : .bcc)
+                default: return false
+                }
                 return true
             }
         }
@@ -461,6 +468,7 @@ private struct ComposerContent: View {
     private var placedSession: some View {
         reviewingSession
         #if os(macOS)
+        .onChange(of: envelopeSize, initial: true) { _, size in inline?.resize?(size) }
         // Once open, the fields stay open until the user folds them. They must not go while
         // someone is still typing in one.
         .onChange(of: ReplyRecipients(draft).needsFields, initial: true) { _, needed in
@@ -710,26 +718,17 @@ private struct ComposerContent: View {
     private func replyBar(_ layout: InlineReplyLayout) -> some View {
         HStack(alignment: .center, spacing: 5) {
             if let route = compactRoute {
-                Button { showsFields = true } label: {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(alignment: .firstTextBaseline, spacing: 16) {
-                            replyDestination(route.recipient)
-                            replySender(route.sender)
-                        }.fixedSize()
-                        VStack(alignment: .leading, spacing: 3) {
-                            replyDestination(route.recipient)
-                            replySender(route.sender)
-                        }.fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.horizontal, 6).padding(.vertical, 5)
-                    .contentShape(Rectangle())
+                ViewThatFits(in: .horizontal) {
+                    HStack(alignment: .firstTextBaseline, spacing: 14) {
+                        replyDestination(route.recipient)
+                        replySender(route.sender)
+                    }.fixedSize()
+                    VStack(alignment: .leading, spacing: 1) {
+                        replyDestination(route.recipient)
+                        replySender(route.sender)
+                    }.fixedSize(horizontal: false, vertical: true)
                 }
-                .buttonStyle(ComposerToolStyle())
-                .padding(.leading, -6)
-                .help("Edit recipients and subject")
-                .accessibilityLabel(Text(verbatim: "To \(route.recipient), from \(route.sender.senderWithLabel)"))
-                .accessibilityHint("Edit recipients and subject")
-                .accessibilityIdentifier("compose.fields")
+                .layoutPriority(1)
             } else {
                 Label(InlineReplyLayout.title(newer: host.replyTarget?.newer),
                       systemImage: "arrowshape.turn.up.left")
@@ -737,6 +736,7 @@ private struct ComposerContent: View {
                     .accessibilityAddTraits(.isHeader)
             }
             Spacer(minLength: 2)
+            if !fieldsVisible && !copyFieldsVisible { copyButtons }
             if let show = host.showOriginal {
                 Button(action: show) {
                     ViewThatFits(in: .horizontal) {
@@ -770,11 +770,24 @@ private struct ComposerContent: View {
     }
 
     private func replyDestination(_ recipient: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 7) {
-            Text("To").foregroundStyle(MailColor.secondary)
-            Text(verbatim: recipient).mailAddressLayout().fontWeight(.medium).foregroundStyle(MailColor.ink)
-            disclosure("chevron.down")
+        Button {
+            showsFields = true
+            focus = .to
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 7) {
+                Text("To").foregroundStyle(MailColor.secondary)
+                Text(verbatim: recipient).mailAddressLayout().fontWeight(.medium).foregroundStyle(MailColor.ink)
+                disclosure("chevron.down")
+            }
+            .padding(.horizontal, 6).padding(.vertical, 4)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(ComposerToolStyle())
+        .padding(.leading, -6)
+        .help("Edit recipients and subject")
+        .accessibilityLabel(Text(verbatim: "To \(recipient)"))
+        .accessibilityHint("Edit recipients and subject")
+        .accessibilityIdentifier("compose.fields")
     }
 
     private func replySender(_ identity: ComposerIdentity) -> some View {
@@ -786,6 +799,11 @@ private struct ComposerContent: View {
                     .font(ComposerStyle.detail.weight(.semibold)).foregroundStyle(accountColor)
             }
         }
+        .help("Replies are sent from the account that received the message.")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("From")
+        .accessibilityValue(Text(verbatim: identity.senderWithLabel))
+        .accessibilityHint("Replies are sent from the account that received the message.")
     }
 
     /// Shows its shortcut wherever there is room. While a writing panel is open, Escape closes
@@ -935,7 +953,7 @@ private struct ComposerContent: View {
             ScrollViewReader { scroll in
                 ScrollView {
                     VStack(spacing: 0) {
-                        if fieldsVisible { fields(column) } else { foldedRecipients(column, short: short) }
+                        if fieldsVisible { fields(column, short: short) } else { foldedRecipients(column, short: short) }
                     }
                 }
                 .scrollBounceBehavior(.basedOnSize)
@@ -961,6 +979,11 @@ private struct ComposerContent: View {
 
     /// Only an inline reply that shares the window with its original folds the fields.
     private var fieldsVisible: Bool { showsFields || !canFoldFields }
+
+    private var envelopeSize: InlineReplyLayout.Envelope {
+        guard fieldsVisible else { return .folded }
+        return copyFieldsVisible ? .copies : .subject
+    }
 
     private var canFoldFields: Bool { inline?.canFold(draft) == true }
 
@@ -1059,29 +1082,22 @@ private struct ComposerContent: View {
     }
     #endif
 
-    @ViewBuilder private func fields(_ column: ComposerColumn) -> some View {
-        row("To", column) {
+    @ViewBuilder private func fields(_ column: ComposerColumn, short: Bool = false) -> some View {
+        row("To", column, short: short) {
             let recipientsLayout = typeSize.isAccessibilitySize
                 ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
                 : AnyLayout(HStackLayout(alignment: .firstTextBaseline))
             recipientsLayout {
                 recipients("To", .to, \.to)
-                if !copyFieldsVisible {
-                    Button("Cc/Bcc") { showCopyFields() }
-                        .buttonStyle(.borderless)
-                        .tint(MailColor.secondary)
-                        .help(ComposerCommand.copyFields.help)
-                        .accessibilityLabel("Show Cc and Bcc")
-                        .disabled(!canEdit)
-                }
+                if !copyFieldsVisible { copyButtons }
             }
         }
         .id(ComposerField.to)
         if copyFieldsVisible {
-            row("Cc", column) { recipients("Cc", .cc, \.cc) }.id(ComposerField.cc)
-            row("Bcc", column) { recipients("Bcc", .bcc, \.bcc) }.id(ComposerField.bcc)
+            row("Cc", column, short: short) { recipients("Cc", .cc, \.cc) }.id(ComposerField.cc)
+            row("Bcc", column, short: short) { recipients("Bcc", .bcc, \.bcc) }.id(ComposerField.bcc)
         }
-        row("Subject", column) {
+        row("Subject", column, short: short) {
             TextField("", text: Binding(
                 get: { draft.subject },
                 set: { new in edit { $0.subject = new.split(whereSeparator: \.isNewline).joined(separator: " ") } }),
@@ -1163,14 +1179,43 @@ private struct ComposerContent: View {
 
     private var copyFieldsVisible: Bool { showsCopyFields || !draft.cc.isEmpty || !draft.bcc.isEmpty }
 
-    private func showCopyFields() {
+    private var copyButtons: some View {
+        HStack(spacing: 1) {
+            copyButton("Cc", .cc, .cc)
+            copyButton("Bcc", .bcc, .bcc)
+        }
+        .disabled(!canEdit)
+        .fixedSize()
+    }
+
+    private func copyButton(_ title: String, _ field: ComposerField, _ command: ComposerCommand) -> some View {
+        Button { showCopyFields(field) } label: {
+            Text(verbatim: title).fontWeight(.medium)
+                .foregroundStyle(MailColor.secondary)
+                #if os(macOS)
+                .padding(.horizontal, 7).frame(minHeight: 26)
+                #else
+                .frame(minWidth: 44, minHeight: 44)
+                #endif
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(ComposerToolStyle())
+        .help(command.help)
+        .accessibilityLabel(command.title)
+        .accessibilityIdentifier("compose.show." + title.lowercased())
+    }
+
+    private func showCopyFields(_ field: ComposerField) {
+        guard canEdit, sheet == nil, !isPickingFiles, !asksToDiscard, !panelVisible,
+              subjectConfirmation == nil, missingDraft == nil else { return }
         showsCopyFields = true
         #if os(macOS)
+        bodyHandle.cancelInitialFocus()
         showsFields = true
         #else
         editingEnvelope = true
         #endif
-        focus = .cc
+        focus = field
     }
 
     /// The label hangs to the left of the message text, so the values share its left edge. In an
@@ -1963,7 +2008,14 @@ private struct ComposerContent: View {
                 if let delivery { shortcut(.delivery) { delivery.show() } }
                 shortcut(.attach) { isPickingFiles = true }
                 shortcut(.snippets) { sheet = .snippets }
-                shortcut(.copyFields) { showCopyFields() }
+                #if os(iOS)
+                shortcut(.cc) { showCopyFields(.cc) }
+                shortcut(.bcc) { showCopyFields(.bcc) }
+                #endif
+                // Keep the original shortcut for opening both fields.
+                Button("Show Cc and Bcc") { showCopyFields(.cc) }
+                    .focusable(false)
+                    .keyboardShortcut("b", modifiers: [.command, .option])
                 if host.assistance.access != .off {
                     shortcut(.suggest) { showsSuggestion.toggle() }
                 }
@@ -2258,24 +2310,32 @@ private struct ComposerContent: View {
 #if os(macOS)
 /// SwiftUI can match ⌘Return before ⇧⌘Return. Resolve both against the same
 /// event so an unavailable Send & Done never falls back to a normal send.
-private struct ComposerSendKeys: NSViewRepresentable {
+private struct ComposerKeys: NSViewRepresentable {
     @Environment(\.isEnabled) private var enabled
-    let handle: (ComposerSendIntent) -> Bool
+    let handle: (ComposerCommand) -> Bool
 
-    init(_ handle: @escaping (ComposerSendIntent) -> Bool) { self.handle = handle }
+    init(_ handle: @escaping (ComposerCommand) -> Bool) { self.handle = handle }
 
     final class Keys: NSView {
-        var handle: ((ComposerSendIntent) -> Bool)?
+        var handle: ((ComposerCommand) -> Bool)?
         override func hitTest(_ point: NSPoint) -> NSView? { nil }
         override func performKeyEquivalent(with event: NSEvent) -> Bool {
-            guard event.type == .keyDown, !event.isARepeat, event.keyCode == 36 || event.keyCode == 76,
+            guard event.type == .keyDown, !event.isARepeat,
                   let window, event.window === window, window.attachedSheet == nil,
                   (window.firstResponder as? NSTextInputClient)?.hasMarkedText() != true else { return false }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
                 .subtracting([.capsLock, .numericPad])
-            switch flags {
-            case .command: return handle?(.send) ?? false
-            case [.command, .shift]: return handle?(.sendAndDone) ?? false
+            if event.keyCode == 36 || event.keyCode == 76 {
+                switch flags {
+                case .command: return handle?(.send) ?? false
+                case [.command, .shift]: return handle?(.sendAndDone) ?? false
+                default: return false
+                }
+            }
+            guard flags == [.command, .shift] else { return false }
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "c": return handle?(.cc) ?? false
+            case "b": return handle?(.bcc) ?? false
             default: return false
             }
         }

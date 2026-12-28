@@ -288,10 +288,23 @@ final class ComposerPresentationTests: XCTestCase {
         XCTAssertEqual(unfinished.problem, "2 incomplete addresses")
     }
 
+    func testOnlyBlindCopiesAreCountedAsPrivate() {
+        let audience = ComposerAudience(draft(to: "maya@example.com", cc: "review@example.com",
+                                              bcc: "Maya <MAYA@example.com>, private@example.com, PRIVATE@example.com"))
+        XCTAssertEqual(audience.text, "3 recipients · 1 Bcc")
+        XCTAssertEqual(audience.problem, "A Bcc address is visible in To or Cc")
+        XCTAssertFalse(audience.summary.contains("@"))
+        XCTAssertEqual(audience.compactStatus(request: "Receipt"), "Check addresses · Receipt")
+        let only = ComposerAudience(draft(bcc: "private@example.com"))
+        XCTAssertNil(only.singleAddress)
+        XCTAssertNil(only.problem)
+        XCTAssertEqual(only.text, "1 Bcc recipient")
+    }
+
     func testCompactDeliveryKeepsWarningsAndBothRequestsAheadOfRecipients() {
         let valid = ComposerAudience(draft(to: "dana@example.com", bcc: "private@example.com"))
         let unfinished = ComposerAudience(draft(to: "dana@example.com, sam@"))
-        XCTAssertEqual(valid.compactStatus(request: nil), "2 recipients")
+        XCTAssertEqual(valid.compactStatus(request: nil), "2 recipients · 1 Bcc")
         XCTAssertEqual(unfinished.compactStatus(request: nil), "1 incomplete address")
         let both = DeliveryTracking.Selection(accountId: "work", sample: true, origin: nil, pixel: true, receipt: true)
         XCTAssertEqual(valid.compactStatus(request: both.compactRequest), "Tracking + receipt")
@@ -360,6 +373,8 @@ final class ComposerPresentationTests: XCTestCase {
         let shortcuts = ComposerCommand.allCases.map(\.shortcutText)
         XCTAssertEqual(Set(shortcuts).count, shortcuts.count)
         XCTAssertEqual(ComposerCommand.send.shortcutText, "⌘↩")
+        XCTAssertEqual(ComposerCommand.cc.shortcutText, "⇧⌘C")
+        XCTAssertEqual(ComposerCommand.bcc.shortcutText, "⇧⌘B")
         XCTAssertEqual(ComposerCommand.acceptSuggestion.shortcutText, "⌥⌘U")
         XCTAssertEqual(ComposerCommand.close.shortcutText, "esc", "Shown beside the close button on a Mac")
     }

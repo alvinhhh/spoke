@@ -110,7 +110,17 @@ struct RecipientField: View {
             .accessibilityLabel("Add \(title) recipient")
             .accessibilityHint("Separate addresses with commas")
             .padding(.vertical, 4)
-            #if os(iOS)
+            #if os(macOS)
+            .overlay(alignment: .leading) {
+                if isEditable, focus.wrappedValue != field, !state.recipients.isEmpty, typed.isEmpty, state.entry.isEmpty {
+                    Image(systemName: "plus").font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(MailColor.secondary)
+                        .padding(.leading, 4)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            #else
             .frame(width: showsSingleAddress ? 44 : nil)
             .frame(minHeight: showsSingleAddress ? 44 : nil)
             .overlay {

@@ -15,7 +15,7 @@ internal sealed partial class Workspace
     private sealed record Editing(DraftSession Session, Account Account, Entry? Origin, ScrollViewer Pane, Grid Layout, TextBox Body,
         StackPanel Trouble, DispatcherTimer Autosave, Action ShowDetails, InfoBar ModelProgress, Action ShowChoices, InfoBar SenderNote,
         Border Space, TextBox Subject, Action<bool> NameOriginal, Action<ReplySource?> NameConversation, Action<bool> ShowHistory, TextBlock State,
-        InfoBar FileProgress, Grid Sources, Border SourceFile)
+        InfoBar FileProgress, Grid Sources, Border SourceFile, Action<bool> AddCopies)
     {
         public Control? FileWarning { get; set; }
         public TextBox? LastField { get; set; }
@@ -218,7 +218,9 @@ internal sealed partial class Workspace
         Caption("To", 2);
         var to = Field("To", 2, d => d.To, (d, v) => d with { To = v });
         var copies = new Button { Content = "Cc, Bcc", Style = Theme.Get<Style>(Theme.Subtle) };
-        Name(copies, "Add Cc and Bcc", "");
+        Name(copies, "Add Cc and Bcc", "Ctrl+Shift+C");
+        ToolTipService.SetToolTip(copies, "Add Cc (Ctrl+Shift+C) or Bcc (Ctrl+Shift+B)");
+        AutomationProperties.SetHelpText(copies, "Moves to Cc. Ctrl+Shift+B moves to Bcc.");
         var recipient = new Grid { ColumnSpacing = 6 };
         recipient.ColumnDefinitions.Add(new());
         recipient.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
@@ -229,6 +231,8 @@ internal sealed partial class Workspace
         TextBlock ccName = Caption("Cc", 3), bccName = Caption("Bcc", 4);
         var cc = Field("Cc", 3, d => d.Cc, (d, v) => d with { Cc = v });
         var bcc = Field("Bcc", 4, d => d.Bcc, (d, v) => d with { Bcc = v });
+        AutomationProperties.SetAcceleratorKey(cc, "Ctrl+Shift+C");
+        AutomationProperties.SetAcceleratorKey(bcc, "Ctrl+Shift+B");
         Caption("Subject", 5);
         var subject = Field("Subject", 5, d => d.Subject, (d, v) => d with { Subject = v });
         subject.FontSize = 16;
@@ -361,7 +365,14 @@ internal sealed partial class Workspace
             foreach (var item in new FrameworkElement[] { ccName, cc, bccName, bcc }) item.Visibility = Shown(show);
             copies.Visibility = Shown(!show);
         }
-        copies.Click += (_, _) => { Copies(true); cc.Focus(FocusState.Programmatic); };
+        void AddCopies(bool blind)
+        {
+            // The parent disables the fields while the draft is being sent or discarded.
+            if (!cc.IsEnabled) return;
+            Copies(true);
+            Enter(blind ? bcc : cc);
+        }
+        copies.Click += (_, _) => AddCopies(false);
         Copies(draft.Cc.Length + draft.Bcc.Length > 0);
         form.SizeChanged += (_, e) =>
         {
@@ -564,7 +575,7 @@ internal sealed partial class Workspace
         space.SizeChanged += (_, _) => FitOriginal();
         AutomationProperties.SetName(pane, "Message editor");
         var editing = composer = new(session, account, origin, pane, layout, body, trouble, autosave, ShowDetails, progress, showChoices, senderNote,
-            space, subject, NameOriginal, NameConversation, ShowHistory, state, fileProgress, sources, sourceFile);
+            space, subject, NameOriginal, NameConversation, ShowHistory, state, fileProgress, sources, sourceFile, AddCopies);
         foreach (var field in new[] { to, cc, bcc, subject, body })
             field.GotFocus += (_, _) => editing.LastField = field;
         if (card) readerPane.Children.Insert(readerPane.Children.IndexOf(reading), sources);

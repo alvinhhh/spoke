@@ -3,6 +3,9 @@ package org.spoke.mail
 import android.content.res.Configuration
 import android.os.Bundle
 import android.os.Parcel
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.KeyEvent
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
@@ -743,6 +746,75 @@ class ScreenTest {
     }
 
     // Reply and review
+
+    private fun composerKey(code: Int, modifiers: Int = KeyEvent.META_CTRL_ON or KeyEvent.META_SHIFT_ON, flags: Int = 0) {
+        activity.onActivity {
+            val now = SystemClock.uptimeMillis()
+            val down = KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0, modifiers, 3, 0, flags, InputDevice.SOURCE_KEYBOARD)
+            it.dispatchKeyEvent(down)
+            it.dispatchKeyEvent(KeyEvent.changeAction(down, KeyEvent.ACTION_UP))
+        }
+        rule.waitForIdle()
+    }
+
+    @Test fun newMessageShortcutsKeepPartialAddressesAndOnlyMoveFocusForHardwareChords() {
+        start()
+        touch("Compose"); tap("alex@harbor.example")
+        field("To").assertIsFocused()
+        composerKey(KeyEvent.KEYCODE_C, KeyEvent.META_CTRL_ON)
+        field("To").assertIsFocused()
+        field("Cc").assertDoesNotExist()
+        composerKey(KeyEvent.KEYCODE_B, flags = KeyEvent.FLAG_SOFT_KEYBOARD)
+        field("To").assertIsFocused()
+        field("Bcc").assertDoesNotExist()
+
+        // The platform text field owns non-shortcut keys. Start with a known
+        // partial address before switching fields with the physical keyboard.
+        field("To").performTextReplacement("maya@")
+        composerKey(KeyEvent.KEYCODE_B)
+        field("Bcc").assertIsFocused().assertIsDisplayed().performTextInput("private@")
+        composerKey(KeyEvent.KEYCODE_C)
+        field("Cc").assertIsFocused().assertIsDisplayed().performTextInput("team@")
+        composerKey(KeyEvent.KEYCODE_B)
+        field("Bcc").assertIsFocused().assertTextContains("private@").performTextInput("paper.example")
+        field("Bcc").assertTextContains("private@paper.example")
+        field("Cc").assertTextContains("team@")
+        field("To").assertTextContains("maya@")
+        shown("From alex@harbor.example")
+    }
+
+    @Test fun replyShortcutsRevealCcFromTheBodyWithoutEditingTheDraftOrChangingSender() {
+        start()
+        quote.performClick(); tap("Reply")
+        field("Message").assertIsFocused().performTextInput("Hold this quote.")
+        lateinit var before: Draft
+        activity.onActivity { before = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!.editor!!.draft }
+        field("Cc").assertDoesNotExist()
+        composerKey(KeyEvent.KEYCODE_C)
+        field("Cc").assertIsFocused().assertIsDisplayed()
+        activity.onActivity {
+            val editor = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!.editor!!
+            assertEquals(before, editor.draft)
+            assertEquals("alex@northwind.example", editor.from)
+        }
+        field("Cc").performTextInput("team@paper.example")
+        composerKey(KeyEvent.KEYCODE_B)
+        field("Bcc").assertIsFocused().assertIsDisplayed().performTextInput("private@paper.example")
+        field("Cc").assertTextContains("team@paper.example")
+        field("Bcc").assertTextContains("private@paper.example")
+        field("Message").assertTextContains("Hold this quote.", substring = true)
+        assertTrue(fake.outbox.isEmpty())
+    }
+
+    @Test fun touchRevealsBothCopyFieldsAndKeepsThemEditable() {
+        start()
+        touch("Compose"); tap("alex@northwind.example")
+        tap("Cc/Bcc")
+        field("Cc").performClick().assertIsFocused().performTextInput("team@paper.example")
+        field("Bcc").performClick().assertIsFocused().performTextInput("private@paper.example")
+        field("Cc").assertTextContains("team@paper.example")
+        field("Bcc").assertTextContains("private@paper.example")
+    }
 
     @Test fun suggestionIsReviewedBeforeItIsUsedAndSent() {
         start()

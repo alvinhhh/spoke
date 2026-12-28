@@ -3206,6 +3206,76 @@ final class InboxWindowTests: XCTestCase {
         await mail.engine?.shutdown()
     }
 
+    func testInlineReplyCopyShortcutsRevealAndFocusTheirOwnFields() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1040, height: 680),
+                              styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.appearance = NSAppearance(named: .aqua)
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        let root = NSHostingView(rootView: RootView().environment(mail))
+        window.contentView = root
+        window.orderForLayout()
+        defer { window.close() }
+
+        mail.readSelection()
+        mail.compose(.reply)
+        try await ready { mail.editor != nil && message(in: root) != nil }
+        let session = try XCTUnwrap(mail.editor)
+        let original = session.draft
+        let body = try XCTUnwrap(message(in: root))
+        XCTAssertTrue(window.makeFirstResponder(body))
+        let text = "The revised price works."
+        body.insertText(text, replacementRange: NSRange(location: 0, length: 0))
+        try await ready { session.draft.body.hasPrefix(text) }
+        func press(_ key: String, code: UInt16) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [.command, .shift],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+                characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: code))
+            XCTAssertTrue(window.performKeyEquivalent(with: event))
+        }
+        func typeAddress(_ address: String) throws {
+            let field = try XCTUnwrap(window.firstResponder as? NSTextView)
+            XCTAssertTrue(field.isFieldEditor)
+            XCTAssertGreaterThanOrEqual(field.visibleRect.height, field.bounds.height - 1)
+            field.insertText(address, replacementRange: field.selectedRange())
+        }
+        try press("B", code: 11)
+        try await ready(waitingFor: "Bcc entry") { (window.firstResponder as? NSTextView)?.isFieldEditor == true }
+        try typeAddress("private@studio.example")
+        try await ready(waitingFor: "Bcc value") { session.draft.bcc == "private@studio.example" }
+        try press("C", code: 8)
+        try await ready(waitingFor: "Cc entry") {
+            guard let editor = window.firstResponder as? NSTextView else { return false }
+            return editor.isFieldEditor && editor.string.isEmpty
+        }
+        try typeAddress("review@studio.example")
+        try await ready(waitingFor: "Cc value") { session.draft.cc == "review@studio.example" }
+        XCTAssertTrue(window.makeFirstResponder(body))
+        XCTAssertTrue(body === message(in: root))
+        XCTAssertEqual(session.draft.to, original.to)
+        XCTAssertEqual(session.draft.bcc, "private@studio.example")
+        XCTAssertEqual(session.draft.accountId, original.accountId)
+        XCTAssertEqual(session.draft.body, text + original.body)
+        XCTAssertFalse(session.expandedReply)
+        XCTAssertTrue(window.sheets.isEmpty)
+        try await record(window, "reply-recipients")
+        try await session.flush()
+        session.finish(discard: false, in: mail)
+        try await ready { mail.editor == nil }
+        let saved: ComposeDraft = try await engine.call(.init(op: "openDraft", accountId: "work", draftId: original.id))
+        XCTAssertEqual(saved.bcc, "private@studio.example")
+        XCTAssertEqual(saved.cc, "review@studio.example")
+        await engine.shutdown()
+    }
+
     func testEscapeClosesTheWritingPanelBeforeItSavesAndClosesTheReply() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -3733,11 +3803,20 @@ private extension NSWindow {
         let content = try XCTUnwrap(contentView)
         content.layoutSubtreeIfNeeded()
         let point = content.convert(NSPoint(x: x, y: content.isFlipped ? y : content.bounds.height - y), to: nil)
-        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-            let event = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+        func mouse(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
                 timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: windowNumber,
                 context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
-            sendEvent(event)
+        }
+        // A native switch can wait for mouse-up inside mouseDown. Put the release in
+        // the test app's own queue first. SwiftUI buttons can leave it for us to deliver.
+        let down = try mouse(.leftMouseDown)
+        let up = try mouse(.leftMouseUp)
+        NSApp.postEvent(up, atStart: true)
+        sendEvent(down)
+        if NSApp.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: false) === up,
+           let release = NSApp.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: true) {
+            sendEvent(release)
         }
     }
 

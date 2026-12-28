@@ -86,7 +86,7 @@ Press **C** to compose. In **All accounts**, choose the sending address first. S
 
 <p align="center">
   <a href="../.github/readme/mac-new-message.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@aab735ce187f19b75acb99fcc5d8cbd3fabd105f/.github/readme/mac-new-message.png" width="49%" alt="New message from Work with the Send later button next to Send"></a>
-  <a href="../.github/readme/mac-new-message-timed-compact.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@aab735ce187f19b75acb99fcc5d8cbd3fabd105f/.github/readme/mac-new-message-timed-compact.png" width="49%" alt="A message set for tomorrow at 08:00 in a narrow Mac window"></a>
+  <a href="../.github/readme/mac-new-message-timed-compact.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@8bb5eb2aa34d66938f9dd770cb6fea54070f59d8/.github/readme/mac-new-message-timed-compact.png" width="49%" alt="A message set for tomorrow at 08:00 in a narrow Mac window"></a>
 </p>
 
 ## Replies
@@ -116,22 +116,22 @@ Press **Enter** or **Return** in the reader to reply from the address that recei
 Click **Undo** or press **Z** to reopen the reply while the timer runs. With **Send & Done**, the reader advances to the next conversation and the notice names the reply. On Mac, choose **Settings → General → Undo send** to change the delay.
 
 <p align="center">
-  <a href="../.github/readme/mac-scheduled-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@aab735ce187f19b75acb99fcc5d8cbd3fabd105f/.github/readme/mac-scheduled-reply.png" width="49%" alt="A scheduled reply with the delivery time above Schedule in split view"></a>
+  <a href="../.github/readme/mac-scheduled-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@8bb5eb2aa34d66938f9dd770cb6fea54070f59d8/.github/readme/mac-scheduled-reply.png" width="49%" alt="A scheduled reply with the delivery time above Schedule in split view"></a>
   <a href="../.github/readme/mac-send-undo.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@dc7c4c2b759a28c018f517c9be6988b45652a176/.github/readme/mac-send-undo.png" width="49%" alt="The inbox remains available while Undo is on screen"></a>
 </p>
 
 ## Scheduled mail
 
-Open **Outbox** beside a scheduled reply or from the sidebar. Check the recipient under the subject before changing a send. **Change time** keeps the message queued. **Cancel send** returns it to Drafts.
+On Mac and iPhone, choose **Change time** or **Cancel send** in the conversation. If several replies are queued, open **Outbox** and check the **To** line. Changing the time keeps the message queued. Canceling returns it to Drafts.
 
 <p align="center">
   <a href="../.github/readme/mac-scheduled-undo.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@dc7c4c2b759a28c018f517c9be6988b45652a176/.github/readme/mac-scheduled-undo.png" width="49%" alt="Outbox and Undo on the scheduled reply notice"></a>
-  <a href="../.github/readme/mac-pending-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3eb87846dd9e505855e378ecbcb804e0b07106f1/.github/readme/mac-pending-reply.png" width="49%" alt="The Work mailbox and a scheduled reply to Maya with its delivery time"></a>
+  <a href="../.github/readme/mac-pending-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@8bb5eb2aa34d66938f9dd770cb6fea54070f59d8/.github/readme/mac-pending-reply.png" width="49%" alt="A reply to Maya with its delivery time, Change time and Cancel send"></a>
 </p>
 
 <p align="center">
   <a href="../.github/readme/mac-scheduled-outbox.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3eb87846dd9e505855e378ecbcb804e0b07106f1/.github/readme/mac-scheduled-outbox.png" width="49%" alt="A scheduled reply with Change time and Cancel send"></a>
-  <a href="../.github/readme/mac-change-time.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@3eb87846dd9e505855e378ecbcb804e0b07106f1/.github/readme/mac-change-time.png" width="49%" alt="Changing the delivery date and time for a Work reply"></a>
+  <a href="../.github/readme/mac-change-time.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@8bb5eb2aa34d66938f9dd770cb6fea54070f59d8/.github/readme/mac-change-time.png" width="49%" alt="Changing the delivery date and time for a Work reply"></a>
 </p>
 
 ## Saved drafts
@@ -157,10 +157,13 @@ Open the source of a suggestion to check the price and attachment. [Writing tool
 
 ## Organization
 
-Click the checkmark or press **E** to move a conversation to **Done**. Press **Z** to undo. You can still find the conversation in search.
+Click **Done** or press **E** to archive a conversation. Press **Z** to undo. Later, open **Done** and choose **Inbox** to bring it back.
+
+On Mac, **Select all** selects the conversations loaded in the list. Choose **Clear selection** to start over.
 
 <p align="center">
-  <a href="../.github/readme/mac-done.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/mac-done.png" width="98%" alt="After Done, the next conversation is selected and the Undo button appears at the bottom"></a>
+  <a href="../.github/readme/mac-done.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@8bb5eb2aa34d66938f9dd770cb6fea54070f59d8/.github/readme/mac-done.png" width="49%" alt="The next conversation is selected and Undo appears below the list"></a>
+  <a href="../.github/readme/mac-selection.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@8bb5eb2aa34d66938f9dd770cb6fea54070f59d8/.github/readme/mac-selection.png" width="49%" alt="24 conversations selected on Mac with Done, Snooze and Move or label in the sidebar"></a>
 </p>
 
 <p align="center">

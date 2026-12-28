@@ -170,6 +170,81 @@ fn draft_pages_omit_body_and_files_and_refuse_queued_edits() {
 }
 
 #[test]
+fn queued_aliases_stay_with_their_account_across_restart_and_time_changes() {
+    let work = "studio@northwind.example";
+    let personal = "alex@harbor.example";
+    let (dir, app) = fixture(&[work], &[]);
+    let due = spoke_core::now() + 3600;
+    let mut draft = call(
+        &app,
+        json!({"op":"compose","mode":"reply","accountId":"work","threadId":"alias"}),
+    )
+    .unwrap();
+    let mut other = call(
+        &app,
+        json!({"op":"compose","mode":"new","accountId":"personal"}),
+    )
+    .unwrap();
+    other["to"] = draft["to"].clone();
+    other["subject"] = draft["subject"].clone();
+    let queue = |d: &mut Value, sender: &str| {
+        d["body"] = json!("The same text in both mailboxes.");
+        d["revision"] = json!(2);
+        d["sendAt"] = json!(due);
+        d["bcc"] = json!("private@paper.example");
+        let item = call(&app, json!({"op":"queue","draft":d,"sender":sender})).unwrap();
+        assert_eq!(item["fromPreview"], sender);
+        assert!(!item.to_string().contains("private@"));
+        item
+    };
+    let first = queue(&mut draft, work);
+    let second = queue(&mut other, personal);
+    assert_ne!(first["ticket"], second["ticket"]);
+    assert_eq!(first["toPreview"], second["toPreview"]);
+    assert_eq!(first["subject"], second["subject"]);
+    drop(app);
+
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    let check = |work_item: &Value| {
+        let all = call(&app, json!({"op":"outbox"})).unwrap();
+        assert_eq!(all.as_array().unwrap().len(), 2);
+        assert_eq!(
+            call(&app, json!({"op":"mailboxOverview"})).unwrap()["outbox"],
+            all
+        );
+        for item in [work_item, &second] {
+            assert!(all.as_array().unwrap().contains(item));
+            let owner = &item["accountId"];
+            assert_eq!(
+                call(&app, json!({"op":"outbox","accountId":owner})).unwrap(),
+                json!([item])
+            );
+            assert_eq!(
+                call(&app, json!({"op":"mailboxOverview","accountId":owner})).unwrap()["outbox"],
+                json!([item])
+            );
+        }
+    };
+    check(&first);
+    let move_work = |ticket: &Value| {
+        call(
+            &app,
+            json!({"op":"rescheduleSend","accountId":"work","draftId":first["draftId"],
+                   "ticket":ticket,"until":due + 600}),
+        )
+    };
+    assert_eq!(
+        move_work(&second["ticket"]),
+        Err(Error::Store(spoke_store::Error::Conflict))
+    );
+    let moved = move_work(&first["ticket"]).unwrap();
+    assert_ne!(moved["ticket"], first["ticket"]);
+    assert_eq!(moved["fromPreview"], work);
+    assert!(!moved.to_string().contains("private@"));
+    check(&moved);
+}
+
+#[test]
 fn mailbox_overview_keeps_pages_and_delivery_state_in_their_accounts() {
     let dir = tempfile::tempdir().unwrap();
     let app = Engine::open(dir.path(), &KEY).unwrap();

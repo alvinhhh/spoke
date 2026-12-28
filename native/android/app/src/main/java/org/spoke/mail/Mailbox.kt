@@ -1679,7 +1679,7 @@ internal class Mailbox(
                     scheduled -> "Scheduled in Outbox"
                     andDone -> "Sending, then Done"
                     else -> "Sending"
-                }, undoSend, if (scheduled) "Cancel send" else "Undo send")
+                }, undoSend, if (scheduled) "Cancel and edit" else "Undo send")
                 closed()
             }
             expectSend(item.accountId, item.due)

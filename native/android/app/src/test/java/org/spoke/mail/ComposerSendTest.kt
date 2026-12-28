@@ -70,7 +70,7 @@ class ComposerSendTest {
         assertFalse("undoSeconds" in normal)
         assertEquals(due, Json.decodeFromJsonElement<Draft>(normal.getValue("draft")).sendAt)
         assertEquals(due, host.scheduled.last())
-        assertEquals("Scheduled in Outbox" to "Cancel send", vm.notice?.text to vm.notice?.action)
+        assertEquals("Scheduled in Outbox" to "Cancel and edit", vm.notice?.text to vm.notice?.action)
         assertTrue(host.fake.operations("queueAndDone").isEmpty())
         vm.notice!!.perform(); runCurrent()
 
@@ -79,7 +79,7 @@ class ComposerSendTest {
         assertEquals(JsonObject(normal + ("op" to JsonPrimitive("queueAndDone"))), done)
         assertEquals(due, host.scheduled.last())
         assertEquals("Scheduled in Outbox · Done after sending · #2", vm.notice?.text)
-        assertEquals("Cancel send", vm.notice?.action)
+        assertEquals("Cancel and edit", vm.notice?.action)
         advanceTimeBy(10_000); runCurrent()
         assertNull(vm.sendUndo)
         assertEquals(due, vm.outbox.single().due)

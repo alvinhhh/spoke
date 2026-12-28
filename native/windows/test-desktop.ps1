@@ -857,7 +857,7 @@ function Test-QueuedReply([string] $DraftSubject, [string] $DraftBody) {
     }
     # The confirmation's default button has the same name as the button behind it.
     Send-SpokeKeys '{ENTER}'
-    $queued = [string[]] @('Reply queued', $date, '8:00', 'maya@paper.example')
+    $queued = [string[]] @('Reply queued', $date, '8:00', 'To maya@paper.example', 'From alex@northwind.example')
     Wait-Until 'the queued reply on the Work quote' $StepSeconds {
         $script:ui.Absent($edit, 'Message') -and $script:ui.ShowsParts($text, $queued) -and $script:ui.Press('Back to the list')
     }
@@ -868,17 +868,18 @@ function Test-QueuedReply([string] $DraftSubject, [string] $DraftBody) {
     }
     Open-Quote
     Wait-Until 'Change time beside the same queued reply after reopening the quote' $StepSeconds {
-        $script:ui.ShowsParts($text, $queued) -and $script:ui.Shows($button, 'Cancel send') -and $script:ui.Press('Change time')
+        $script:ui.ShowsParts($text, $queued) -and $script:ui.Shows($button, 'Cancel and edit') -and $script:ui.Press('Change time')
     }
 
     Wait-Until 'the quick choice for a week from today' $StepSeconds { $script:ui.Press('In a week') }
     Wait-Until 'Set after choosing next week' $StepSeconds { $script:ui.Press('Set') }
-    $nextWeek = [string[]] @('Reply queued', $tomorrow.AddDays(6).ToShortDateString(), '8:00', 'maya@paper.example')
-    Wait-Until 'the new date on the queued reply before Cancel send' $StepSeconds {
+    $nextWeek = [string[]] @('Reply queued', $tomorrow.AddDays(6).ToShortDateString(), '8:00',
+        'To maya@paper.example', 'From alex@northwind.example')
+    Wait-Until 'the new date on the queued reply before Cancel and edit' $StepSeconds {
         $script:ui.Absent($button, 'Set') -and $script:ui.HiddenParts($text, $queued) -and
-            $script:ui.ShowsParts($text, $nextWeek) -and $script:ui.Press('Cancel send')
+            $script:ui.ShowsParts($text, $nextWeek) -and $script:ui.Press('Cancel and edit')
     }
-    # Cancel send withdraws the ticket, keeping the chosen time as a draft setting.
+    # Cancel and edit withdraws the ticket, keeping the chosen time as a draft setting.
     $restoredTime = [string[]] @('Change send time, ', $tomorrow.AddDays(6).ToShortDateString(), '8:00')
     Wait-Until 'the unsent draft to retain its new time' $StepSeconds {
         $script:ui.Writes('alex@northwind.example', 'maya@paper.example', $DraftSubject, $DraftBody) -and
@@ -891,7 +892,7 @@ function Test-QueuedReply([string] $DraftSubject, [string] $DraftBody) {
             $script:ui.Shows($text, 'Draft saved')
     }
     Assert-WorkReply $DraftSubject $DraftBody
-    Write-Output 'Passed: Change time moved the reply to next week. Cancel send restored the draft to Maya. Remove time kept the edits.'
+    Write-Output 'Passed: Change time moved the reply to next week. Cancel and edit restored the draft to Maya. Remove time kept the edits.'
 }
 
 function Test-SendAndDone([string] $DraftSubject, [string] $DraftBody) {

@@ -827,10 +827,25 @@ internal static class ContractTests
         That(new[] { "sending", "uncertain", "failed", "submitted" }.All(state => (sales with { State = state }).RowDetail == sales.RowDetail),
             "Every delivery state shows the sender");
 
-        // Outside Outbox, nothing shows the sender or depends on it.
+        // The conversation shows the sender of the reply it describes, and only that one.
         var key = new ThreadKey("w", "t");
-        That(!sales.ToString().Contains("sales@") && Outgoing.ReplyNotices([sales], _ => "soon")[key] == "Reply queued · soon · To kim@client.example",
-            "Conversation notices and logs leave the sender out");
+        string Notice(params Outgoing[] items) => Outgoing.ReaderReplies(items, _ => "soon", Start)[key].Text;
+        That(!sales.ToString().Contains("sales@") && Notice(sales) == "Reply queued · soon · To kim@client.example · From sales@work.example" &&
+            Notice(help) == "Reply queued · soon · To kim@client.example · From help@work.example",
+            "The conversation names the exact alias on one line, and logs stay redacted");
+        That(Notice(old) == "Reply queued · soon · To kim@client.example" && Notice(sales with { Ticket = " " }) == Notice(old),
+            "A missing sender, or one without a ticket, is left out");
+        var next = help with { DraftId = "d2", Ticket = "two", Due = sales.Due + 60, ToPreview = "lee@client.example" };
+        That(Notice(next, sales) == "2 replies queued · Next soon · To kim@client.example · From sales@work.example" &&
+            Notice(next, old) == "2 replies queued · Next soon · To kim@client.example",
+            "The first reply never borrows the sender of a later one");
+        That(Notice(next with { DoneAfterSend = true }, sales) == "Reply queued · soon · To kim@client.example · From sales@work.example\n" +
+            "Reply queued · soon · Done after sending · To lee@client.example · From help@work.example",
+            "Replies on separate lines keep their own recipient and sender");
+        That(Notice(sales, help with { AccountId = "h" }, next with { ThreadId = "other" }) == Notice(sales),
+            "Another mailbox or conversation never supplies the sender");
+        That(Notice(sales with { ToPreview = new string('a', 200) }) == $"Reply queued · soon · To {new string('a', 117)}… · From sales@work.example",
+            "A long recipient list is cut before the sender, which stays whole");
         Outgoing? Target(Outgoing item) => Outgoing.ReaderReplies([item], _ => "soon", Start).GetValueOrDefault(key).Item;
         That(Target(sales) == old && Target(help) == old && Target(sales with { ToPreview = null }) == null,
             "A sender's address neither changes, enables nor disables a conversation's actions");

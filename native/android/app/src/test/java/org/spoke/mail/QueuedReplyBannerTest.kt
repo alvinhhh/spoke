@@ -22,7 +22,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
-/** The banner in an open conversation that names who each reply waiting in Outbox goes to, and changes a single one. */
+/** The reader shows each pending reply's addresses and lets a single queued reply be changed. */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(application = TestApp::class, qualifiers = "w411dp-h891dp-420dpi")
@@ -57,7 +57,7 @@ class QueuedReplyBannerTest {
     private fun action(name: String) = rule.onNode(hasText(name) and hasClickAction())
     private fun assertNoActions() {
         action("Change time").assertDoesNotExist()
-        action("Cancel send").assertDoesNotExist()
+        action("Cancel and edit").assertDoesNotExist()
     }
     /** The engine's copy changes, and the window hears about it. */
     private fun replace(vararg waiting: Outbox) {
@@ -72,10 +72,11 @@ class QueuedReplyBannerTest {
     private fun ticket(operation: String) = fake.operations(operation).last().getValue("ticket").jsonPrimitive.content
 
     @Test fun aSingleReplyMovesToAnotherTimeWithoutLeavingTheConversation() {
-        open(reply("planned", NOW + 7200, "maya@paper.example")) { saveDraft() }
+        val alias = "proofs+review@paper.example"
+        open(reply("planned", NOW + 7200, "maya@paper.example").copy(fromPreview = alias)) { saveDraft() }
         val before = banner().lines()
         action("Change time").assertIsDisplayed().assertIsNotFocused()
-            .assertContentDescriptionEquals("Change time, Reply, To: maya@paper.example").performClick()
+            .assertContentDescriptionEquals("Change time, Reply, To: maya@paper.example, From: $alias").performClick()
         rule.onNode(hasText("Change send time") and isHeading()).assertIsDisplayed()
         action("Tomorrow morning").performClick()
         rule.waitForIdle()
@@ -88,15 +89,16 @@ class QueuedReplyBannerTest {
         // The next change carries the ticket that came with the new time.
         val moved = fake.outbox.getValue("planned").ticket
         assertNotEquals("send-planned", moved)
-        action("Cancel send").assertIsEnabled().performClick()
+        action("Cancel and edit").assertIsEnabled()
+            .assertContentDescriptionEquals("Cancel and edit, Reply, To: maya@paper.example, From: $alias").performClick()
         rule.waitForIdle()
         assertEquals(moved, ticket("cancelSend"))
     }
 
     @Test fun cancelingASingleReplyReturnsItToTheComposer() {
         open(reply("planned", NOW + 7200, "maya@paper.example")) { saveDraft() }
-        action("Cancel send").assertIsDisplayed().assertIsNotFocused()
-            .assertContentDescriptionEquals("Cancel send, Reply, To: maya@paper.example").performClick()
+        action("Cancel and edit").assertIsDisplayed().assertIsNotFocused()
+            .assertContentDescriptionEquals("Cancel and edit, Reply, To: maya@paper.example").performClick()
         rule.waitForIdle()
         assertEquals("send-planned", ticket("cancelSend"))
         assertTrue(fake.outbox.isEmpty())
@@ -111,7 +113,7 @@ class QueuedReplyBannerTest {
     @Test fun onlyASingleReplyThatIsStillQueuedCanBeChangedHere() {
         val planned = reply("planned", NOW + 7200, "maya@paper.example")
         open(planned)
-        action("Cancel send").assertIsDisplayed()
+        action("Cancel and edit").assertIsDisplayed()
         for ((state, text) in listOf("sending" to "Sending now", "failed" to "Not sent", "uncertain" to "Delivery not confirmed")) {
             replace(planned.copy(state = state))
             assertEquals(listOf("Reply in Outbox", "To: maya@paper.example", text), banner().assertIsDisplayed().lines())
@@ -202,12 +204,13 @@ class QueuedReplyBannerTest {
     }
 
     @Test fun aStaleTicketChangesNothingAndTheNewOneWorks() {
-        val planned = reply("planned", NOW + 7200, "maya@paper.example")
+        val planned = reply("planned", NOW + 7200, "maya@paper.example").copy(fromPreview = "old@paper.example")
         open(planned) { saveDraft() }
+        banner().assert(hasText("From: old@paper.example"))
         // Another window sent it again. This one has not heard yet.
-        val newer = planned.copy(ticket = "send-again", due = NOW + 9000)
+        val newer = planned.copy(ticket = "send-again", due = NOW + 9000, fromPreview = "new@paper.example")
         fake.outbox["planned"] = newer
-        action("Cancel send").performClick()
+        action("Cancel and edit").performClick()
         rule.waitForIdle()
         assertEquals("send-planned", ticket("cancelSend"))
         assertEquals(newer, fake.outbox["planned"])
@@ -216,7 +219,10 @@ class QueuedReplyBannerTest {
             assertNull(vm.editor)
             assertEquals(listOf(newer), vm.outbox)
         }
-        action("Cancel send").assertIsEnabled().performClick()
+        banner().assert(hasText("From: new@paper.example"))
+        assertFalse("old@paper.example" in banner().name())
+        action("Cancel and edit").assertIsEnabled()
+            .assertContentDescriptionEquals("Cancel and edit, Reply, To: maya@paper.example, From: new@paper.example").performClick()
         rule.waitForIdle()
         assertEquals("send-again", ticket("cancelSend"))
         rule.runOnIdle { assertEquals("planned", vm.editor?.draft?.id) }
@@ -258,7 +264,7 @@ class QueuedReplyBannerTest {
         rule.runOnIdle { vm.open(ThreadKey("personal", "weekend")) }
         rule.waitForIdle()
         rule.onNodeWithText("Change send time").assertDoesNotExist()
-        action("Cancel send").assertContentDescriptionEquals("Cancel send, Reply, To: lee@harbor.example")
+        action("Cancel and edit").assertContentDescriptionEquals("Cancel and edit, Reply, To: lee@harbor.example")
         action("Change time").performClick()
         rule.onNodeWithText("Change send time").assertIsDisplayed()
         rule.runOnIdle { vm.narrow("work") }
@@ -267,61 +273,82 @@ class QueuedReplyBannerTest {
         assertNoActions()
         rule.runOnIdle { vm.open(ThreadKey("work", "quote")) }
         rule.waitForIdle()
-        action("Cancel send").performClick()
+        action("Cancel and edit").performClick()
         rule.waitForIdle()
         assertEquals("planned", fake.operations("cancelSend").single().getValue("draftId").jsonPrimitive.content)
         assertEquals(setOf("visit"), fake.outbox.keys)
         assertTrue(fake.operations("rescheduleSend").isEmpty())
     }
 
-    @Test fun eachReplyNamesItsOwnRecipientAboveItsTime() {
+    @Test fun eachReplyNamesOnlyItsOwnAddressesAboveItsTime() {
         open(
-            reply("late", NOW - 3600, "review@paper.example"),
-            reply("blank", NOW + 3600, "   "),
-            reply("planned", NOW + 7200, "Maya Patel <maya@paper.example>", done = true),
+            reply("late", NOW - 3600, "review@paper.example").copy(fromPreview = "reviewer@paper.example"),
+            reply("blank", NOW + 3600, "   ").copy(fromPreview = " \t "),
+            reply("planned", NOW + 7200, "Maya Patel <maya@paper.example>", done = true)
+                .copy(fromPreview = "  Proofs\n\t<proofs@paper.example>  "),
             reply("account", NOW + 60, "elsewhere@harbor.example", account = "personal"),
             reply("thread", NOW + 60, "courier@port.example", thread = "delivery"),
         )
         val banner = banner("3 replies in Outbox").assertIsDisplayed()
         val lines = banner.lines()
-        assertEquals(6, lines.size)
+        assertEquals(8, lines.size)
         assertEquals("To: review@paper.example", lines[1])
-        assertTrue(lines[2].startsWith("Waiting to send · Due "))
-        // A reply without a To line shows its time alone and takes no neighbor's address.
-        assertTrue(lines[3].startsWith("Sends "))
-        assertEquals("To: Maya Patel <maya@paper.example>", lines[4])
-        assertTrue(lines[5].startsWith("Sends ") && lines[5].endsWith(" · Done after sending"))
+        assertEquals("From: reviewer@paper.example", lines[2])
+        assertTrue(lines[3].startsWith("Waiting to send · Due "))
+        assertTrue(lines[4].startsWith("Sends "))
+        assertEquals("To: Maya Patel <maya@paper.example>", lines[5])
+        assertEquals("From: Proofs <proofs@paper.example>", lines[6])
+        assertTrue(lines[7].startsWith("Sends ") && lines[7].endsWith(" · Done after sending"))
         assertEquals(lines.joinToString(", "), banner.name())
+        assertNoActions()
         val mailbox = fake.accounts.first { it.id == "work" }.email
         assertTrue(lines.none { mailbox in it || "harbor.example" in it || "courier@" in it })
     }
 
     @Test fun aReplyWithoutToShowsNoCcOrBcc() {
-        open(reply("blind", NOW + 7200, null)) {
+        open(reply("blind", NOW + 7200, null).copy(fromPreview = "proofs@paper.example")) {
             fake.drafts["blind"] = Draft("blind", "work", "quote", cc = "copy@paper.example", bcc = "hidden@paper.example",
                 subject = "Proofs", revision = 1)
         }
         val lines = banner().assertIsDisplayed().lines()
-        assertEquals(2, lines.size)
-        assertTrue(lines[1].startsWith("Sends "))
+        assertEquals(3, lines.size)
+        assertEquals("From: proofs@paper.example", lines[1])
+        assertTrue(lines[2].startsWith("Sends "))
+        assertTrue(lines.none { "copy@paper.example" in it || "hidden@paper.example" in it })
         assertEquals(lines.joinToString(", "), banner().name())
-        assertTrue(lines.none { "To:" in it || "@" in it })
+        action("Cancel and edit").assertContentDescriptionEquals("Cancel and edit, Reply, From: proofs@paper.example")
     }
 
-    @Test fun hiddenPreviewsKeepTheAddressOutUntilTheyAreShownAgain() {
-        open(reply("planned", NOW + 7200, "maya@paper.example"), preview = InboxPreview.None)
+    @Test fun hiddenPreviewsKeepBothAddressesOutUntilTheyAreShownAgain() {
+        open(reply("planned", NOW + 7200, "maya@paper.example").copy(fromPreview = "proofs@paper.example"),
+            preview = InboxPreview.None)
         assertEquals(2, banner().assertIsDisplayed().lines().size)
-        assertFalse("maya@paper.example" in banner().name())
+        assertFalse("@" in banner().name())
         action("Change time").assertContentDescriptionEquals("Change time, Reply")
-        action("Cancel send").assertContentDescriptionEquals("Cancel send, Reply")
+        action("Cancel and edit").assertContentDescriptionEquals("Cancel and edit, Reply")
         rule.runOnIdle { vm.change(vm.settings.copy(preview = InboxPreview.One)) }
         rule.waitForIdle()
         assertEquals("To: maya@paper.example", banner().lines()[1])
-        assertTrue(banner().name().startsWith("Reply in Outbox, To: maya@paper.example, Sends "))
+        assertEquals("From: proofs@paper.example", banner().lines()[2])
+        assertTrue(banner().name().startsWith("Reply in Outbox, To: maya@paper.example, From: proofs@paper.example, Sends "))
         banner().performClick()
         rule.waitForIdle()
         rule.runOnIdle { assertEquals(Place.Outbox, vm.place) }
         assertTrue(fake.operations("cancelSend").isEmpty())
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    @Test fun theWholeQueuedSenderIsReadableAtLargeType() {
+        RuntimeEnvironment.setFontScale(2f)
+        val alias = "editorial.proofs+weekend@publishing.paper.example"
+        open(reply("long", NOW + 7200, "maya@paper.example").copy(fromPreview = alias))
+        val layouts = mutableListOf<TextLayoutResult>()
+        rule.onNodeWithText("From: $alias", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        val layout = layouts.single()
+        assertFalse(layout.hasVisualOverflow)
+        assertEquals(layout.layoutInput.text.length, layout.getLineEnd(layout.lineCount - 1, visibleEnd = true))
+        assertEquals(banner().lines().joinToString(", "), banner().name())
     }
 
     @Config(qualifiers = "w320dp-h640dp-mdpi")
@@ -351,7 +378,7 @@ class QueuedReplyBannerTest {
 
     private fun checkActionsFit() {
         open(reply("planned", NOW + 20 * 86_400, "maya@paper.example", done = true))
-        for (name in listOf("Change time", "Cancel send")) {
+        for (name in listOf("Change time", "Cancel and edit")) {
             val bounds = action(name).performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(40.dp).getBoundsInRoot()
             assertTrue(bounds.left >= 0.dp && bounds.right <= 320.dp && bounds.bottom <= 640.dp)
             val layouts = mutableListOf<TextLayoutResult>()

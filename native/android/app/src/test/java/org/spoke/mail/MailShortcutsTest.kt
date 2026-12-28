@@ -101,7 +101,7 @@ class MailShortcutsTest {
     }
 
     @Test fun undoKeyTakesBackBothImmediateAndScheduledSends() = runTest {
-        for ((due, action) in listOf(null to "Undo send", NOW + 3600 to "Cancel send")) {
+        for ((due, action) in listOf(null to "Undo send", NOW + 3600 to "Cancel and edit")) {
             val host = testHost()
             host.fake.install()
             val vm = mail(host)

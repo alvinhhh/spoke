@@ -956,7 +956,7 @@ internal sealed partial class Workspace
         }
         bool busy = false;
         var change = Action("Change time", () => Manage(true), quiet: true);
-        var cancel = Action("Cancel send", () => Manage(false), quiet: true);
+        var cancel = Action("Cancel and edit", () => Manage(false), quiet: true);
         line.Children.Add(change);
         line.Children.Add(cancel);
         if (focused != null) (Equals(focused.Content, cancel.Content) ? cancel : change).Focus(FocusState.Keyboard);
@@ -1213,7 +1213,7 @@ internal sealed partial class Workspace
 
     private void ShowOutgoing(Outgoing item)
     {
-        Button edit = Action(item.State == "queued" ? "Cancel send and edit" : "Edit message", () => Reopen(item)),
+        Button edit = Action(item.State == "queued" ? "Cancel and edit" : "Edit message", () => Reopen(item)),
             sent = Action("Open Sent", () => Go(View.Sent)),
             again = Action("Edit again…", () => Abandon(item)),
             retry = Action("Try again", async () => { await mail.Retry(item.AccountId); pump.Request(); await Sync(); await Load(reread: true); });

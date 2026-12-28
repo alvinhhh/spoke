@@ -295,27 +295,33 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
     }
 }
 
-/** Leads to the replies that wait in Outbox. Each names only its own To line.
- * A single reply that is still queued can be changed here. Anything less certain is left to Outbox. */
+private class QueuedReplyLines(val recipient: String?, val sender: String?, val status: String) {
+    val addresses = listOfNotNull(recipient, sender)
+}
+
+/** Only a single reply that is still queued can be changed here. Other sends open in Outbox. */
 @Composable private fun QueuedReplies(vm: Mailbox, key: ThreadKey, clock: Clock) {
     val waiting = vm.shownOutbox.waitingReplies(key)
     if (waiting.isEmpty()) return
     val title = if (waiting.size == 1) "Reply in Outbox" else "${waiting.size} replies in Outbox"
-    // Hiding message previews also keeps addresses out of the banner.
-    val named = vm.settings.preview != InboxPreview.None
-    val replies = waiting.map { (if (named) it.toLine else null) to it.status(vm.minute, clock, vm.uncertain(it) != null) }
+    // The account's current address may differ from the sender queued with this reply.
+    val preview = vm.settings.preview != InboxPreview.None
+    val replies = waiting.map {
+        QueuedReplyLines(if (preview) it.toLine else null, if (preview) it.fromLine else null,
+            it.status(vm.minute, clock, vm.uncertain(it) != null))
+    }
     val body = MaterialTheme.typography.bodyMedium
     Column(Modifier.fillMaxWidth().threadTarget(onClickLabel = "Open Outbox") { vm.show(Place.Outbox) }
-        .semantics { contentDescription = (listOf(title) + replies.flatMap { listOfNotNull(it.first, it.second) }).joinToString(", ") }
+        .semantics { contentDescription = (listOf(title) + replies.flatMap { it.addresses + it.status }).joinToString(", ") }
         .heightIn(min = 48.dp).padding(vertical = 6.dp), verticalArrangement = Arrangement.Center) {
         Text(title, color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelLarge)
-        replies.forEachIndexed { index, (recipient, time) ->
-            // A gap keeps each time with its own recipient.
+        replies.forEachIndexed { index, reply ->
             Column(Modifier.padding(top = if (index > 0) 4.dp else 0.dp)) {
-                recipient?.let {
+                reply.recipient?.let {
                     Text(it, maxLines = if (LocalDensity.current.fontScale >= 1.5f) 2 else 1, overflow = TextOverflow.Ellipsis, style = body)
                 }
-                Text(time, color = MaterialTheme.colorScheme.onSurfaceVariant, style = body)
+                reply.sender?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant, style = body) }
+                Text(reply.status, color = MaterialTheme.colorScheme.onSurfaceVariant, style = body)
             }
         }
     }
@@ -323,7 +329,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
     val item = waiting.singleOrNull()?.takeIf { it.state == "queued" && vm.hasSendTicket(it) } ?: return
     // A new time keeps the controls in place. A new visit dismisses any old picker.
     key(visit, item.draftId) {
-        QueuedActions(vm, item, clock, listOfNotNull("Reply", replies.single().first).joinToString(", "), "Cancel send") {
+        QueuedActions(vm, item, clock, (listOf("Reply") + replies.single().addresses).joinToString(", "), "Cancel and edit") {
             vm.visit === visit && vm.uncertain(item) == null && vm.shownOutbox.waitingReplies(key).singleOrNull() == item
         }
     }

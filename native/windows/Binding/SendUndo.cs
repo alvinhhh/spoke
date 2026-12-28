@@ -6,7 +6,7 @@ public sealed class SendUndo(Mail mail, Outgoing queued, Draft sent, Func<long> 
 {
     // A message scheduled for later can still be edited from Outbox when this is over.
     public const int ScheduledSeconds = 20;
-    public string ActionLabel => sent.SendAt == null ? "Undo send" : "Cancel send";
+    public string ActionLabel => sent.SendAt == null ? "Undo send" : "Cancel and edit";
     // A message sent now keeps the delay it was sent with, whatever Settings says later.
     public int Seconds { get; } = sent.SendAt != null ? ScheduledSeconds : undoSeconds;
 

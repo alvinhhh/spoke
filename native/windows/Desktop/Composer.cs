@@ -1492,7 +1492,7 @@ internal sealed partial class Workspace
         (await PickTime(title, current, lead, sending, canRemove: false)).Time;
 
     // Only a draft can drop its time here. A queued send requires a new time
-    // or a separate Cancel send, which first withdraws it from the outbox.
+    // or a separate Cancel and edit, which first withdraws it from the outbox.
     private async Task<(bool Accepted, long? Time)> PickTime(string title, long? current, int lead, bool sending, bool canRemove)
     {
         var now = DateTime.Now;

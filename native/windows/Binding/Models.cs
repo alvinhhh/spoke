@@ -78,7 +78,7 @@ public sealed record Row(string AccountId, string ThreadId, string Sender, strin
 }
 public sealed record MailPage(Row[] Rows, bool More, bool Incomplete, bool Offline, long Version);
 public sealed record Receipt([property: JsonPropertyName("receipt")] string ReceiptId, int Changed);
-// ToPreview is for display in Outbox and the open conversation only, and FromPreview in Outbox only.
+// ToPreview and FromPreview are for display in Outbox and the open conversation only.
 // Keep both out of notifications and identify a queued message by its account, draft and ticket.
 // FromPreview never picks a sender: Identity does.
 public sealed record Outgoing(string AccountId, string DraftId, string Subject, long Due, string State, string Ticket = "",
@@ -97,7 +97,7 @@ public sealed record Outgoing(string AccountId, string DraftId, string Subject, 
         string.IsNullOrWhiteSpace(address) ? "" : label + address.ReplaceLineEndings(" ").Trim();
     private static string Joined(params string[] parts) => string.Join(" · ", parts.Where(s => s.Length > 0));
 
-    // Keep one summary per filing action. Only the reply whose time we show can supply its recipient.
+    // Keep one summary per filing action. Only the reply whose time we show can supply its recipient and sender.
     public static Dictionary<ThreadKey, string> ReplyNotices(IEnumerable<Outgoing> items, Func<long, string> when)
     {
         string Describe(IGrouping<string, Outgoing> group)
@@ -114,7 +114,8 @@ public sealed record Outgoing(string AccountId, string DraftId, string Subject, 
                 var text = new System.Globalization.StringInfo(detail);
                 if (text.LengthInTextElements > limit) detail = text.SubstringByTextElements(0, limit) + "…";
             }
-            return detail.Length == 0 ? label : $"{label} · {detail}";
+            // Added after the cut, so the whole address can be checked. The mailbox address never stands in for a missing one.
+            return Joined(label, detail, string.IsNullOrWhiteSpace(next.Ticket) ? "" : next.FromLine);
         }
 
         return items.Where(item => item.IsQueuedReply).GroupBy(item => new ThreadKey(item.AccountId, item.ThreadId!))
@@ -123,7 +124,7 @@ public sealed record Outgoing(string AccountId, string DraftId, string Subject, 
     }
 
     // The summary can span filing groups. Never turn its first time or recipient into a choice of send.
-    // Callers compare the item to see whether its buttons still apply, so it leaves out the sender's address.
+    // Only the text includes the sender. A preview change alone must not invalidate a ticket.
     public static Dictionary<ThreadKey, (string Text, Outgoing? Item)> ReaderReplies(Outgoing[] items, Func<long, string> when, long now)
     {
         var pending = items.Where(item => item.State != "submitted").ToLookup(item => (item.AccountId, item.ThreadId));

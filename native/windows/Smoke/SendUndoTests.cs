@@ -67,7 +67,7 @@ internal static class SendUndoTests
         long now = Start;
         var later = Queued with { Due = Start + 86_400 };
         var undo = new SendUndo(mail, later, Letter with { SendAt = later.Due }, () => now);
-        That(undo.ActionLabel == "Cancel send", "The scheduled message offers cancellation");
+        That(undo.ActionLabel == "Cancel and edit", "A scheduled message names both the cancellation and the editor it opens");
         That(undo.Offered && undo.Until == Start + SendUndo.ScheduledSeconds, "A scheduled message has its own short Undo");
         now = undo.Until;
         await Fails("conflict", undo.Withdraw);
@@ -539,9 +539,9 @@ internal static class SendUndoTests
             var (personal, personalSent) = await Send("personal", "weekend");
             That(work.AccountId == "work" && personal.AccountId == "personal" && work.Ticket != personal.Ticket, "Each account has its own send");
             var summaries = Outgoing.ReplyNotices(await mail.Outbox(), _ => "soon");
-            That(summaries.Count == 2 && summaries[new("work", "quote")] == "Reply queued · soon · To kim@client.example" &&
-                summaries[new("personal", "weekend")] == "Reply queued · soon · To lee@client.example",
-                "Conversation summaries use the queued To field and omit Cc and Bcc");
+            That(summaries.Count == 2 && summaries[new("work", "quote")] == "Reply queued · soon · To kim@client.example · From alex@northwind.example" &&
+                summaries[new("personal", "weekend")] == "Reply queued · soon · To lee@client.example · From alex@harbor.example",
+                "Reply notices show the queued recipient and sender for each mailbox and omit Cc and Bcc");
             var earlier = new SendUndo(mail, work, workSent, () => now);
             var latest = new SendUndo(mail, personal, personalSent, () => now);
             That(earlier.Offered && latest.Offered, "Both can be taken back");

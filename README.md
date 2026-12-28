@@ -28,7 +28,7 @@ Spoke connects directly to your mail server. Search works offline. The mail cach
 ## Screenshots
 
 <p align="center">
-  <a href="./.github/readme/mac-reply-compact-dark.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@2aa000b8fa8673a4548d4bbfb67bf174a5de90e3/.github/readme/mac-reply-compact-dark.png" width="49%" alt="Replying from Work with the latest price above the editor on Mac"></a>
+  <a href="./.github/readme/mac-reply-compact-dark.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@aab735ce187f19b75acb99fcc5d8cbd3fabd105f/.github/readme/mac-reply-compact-dark.png" width="49%" alt="Replying from Work with the latest price above the editor on Mac"></a>
   <a href="./.github/readme/windows-matched-price.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/windows-matched-price.png" width="49%" alt="A Windows search for 800 finds the estimate and shows the revised price"></a>
 </p>
 

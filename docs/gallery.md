@@ -1,6 +1,6 @@
 # Spoke gallery
 
-[Inbox](#inbox) · [Layouts](#layouts) · [Keyboard shortcuts](#keyboard-shortcuts) · [Commands and search](#commands-and-search) · [Earlier matches](#earlier-matches) · [Links](#links) · [Replies](#replies) · [Undo send](#undo-send) · [Scheduled mail](#scheduled-mail) · [Saved drafts](#saved-drafts) · [Writing tools](#writing-tools) · [Organization](#organization) · [Follow-ups](#follow-ups) · [Account setup](#account-setup)
+[Inbox](#inbox) · [Layouts](#layouts) · [Keyboard shortcuts](#keyboard-shortcuts) · [Commands and search](#commands-and-search) · [Earlier matches](#earlier-matches) · [Links](#links) · [New messages](#new-messages) · [Replies](#replies) · [Undo send](#undo-send) · [Scheduled mail](#scheduled-mail) · [Saved drafts](#saved-drafts) · [Writing tools](#writing-tools) · [Organization](#organization) · [Follow-ups](#follow-ups) · [Account setup](#account-setup)
 
 Captured in the native apps with fictional mail. Select a screenshot to see it at full size.
 
@@ -80,21 +80,30 @@ Check where a link goes before opening it. Here, both layouts use the same domai
 
 [Mac](../.github/readme/mac-message-links.png) · [Android message](../.github/readme/android-links.png) · [Android link](../.github/readme/android-link.png) · [Both links on iPhone](../.github/readme/iphone-all-links.png)
 
-## Replies
+## New messages
 
-Press **Enter** or **Return** in the reader to reply from the address that received the message.
+Press **C** to compose. In **All accounts**, choose the sending address first. Select **Send later** to pick a time. Click the time beside **Schedule** to change it.
 
 <p align="center">
-  <a href="../.github/readme/mac-reply-history.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@2aa000b8fa8673a4548d4bbfb67bf174a5de90e3/.github/readme/mac-reply-history.png" width="49%" alt="A Work reply below both price quotes"></a>
-  <a href="../.github/readme/mac-reply-compact-dark.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@2aa000b8fa8673a4548d4bbfb67bf174a5de90e3/.github/readme/mac-reply-compact-dark.png" width="49%" alt="The latest message and the reply in a smaller window"></a>
+  <a href="../.github/readme/mac-new-message.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@aab735ce187f19b75acb99fcc5d8cbd3fabd105f/.github/readme/mac-new-message.png" width="49%" alt="New message from Work with the Send later button next to Send"></a>
+  <a href="../.github/readme/mac-new-message-timed-compact.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@aab735ce187f19b75acb99fcc5d8cbd3fabd105f/.github/readme/mac-new-message-timed-compact.png" width="49%" alt="A message set for tomorrow at 08:00 in a narrow Mac window"></a>
+</p>
+
+## Replies
+
+Press **Enter** or **Return** in the reader to reply from the address that received the message. On Mac, the arrow beside **Send** opens **Send & Done**.
+
+<p align="center">
+  <a href="../.github/readme/mac-reply-history.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@aab735ce187f19b75acb99fcc5d8cbd3fabd105f/.github/readme/mac-reply-history.png" width="49%" alt="A Work reply below both price quotes"></a>
+  <a href="../.github/readme/mac-reply-compact-dark.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@aab735ce187f19b75acb99fcc5d8cbd3fabd105f/.github/readme/mac-reply-compact-dark.png" width="49%" alt="The latest message and the reply in a smaller window"></a>
 </p>
 
 <p align="center">
-  <a href="../.github/readme/mac-reply-split.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@dc7c4c2b759a28c018f517c9be6988b45652a176/.github/readme/mac-reply-split.png" width="54%" alt="A Mac reply in the reading pane with the inbox and contact history still visible"></a>
+  <a href="../.github/readme/mac-reply-split.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@aab735ce187f19b75acb99fcc5d8cbd3fabd105f/.github/readme/mac-reply-split.png" width="54%" alt="A Mac reply in the reading pane with the inbox and contact history still visible"></a>
   <a href="../.github/readme/windows-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/windows-reply.png" width="45%" alt="The original quote and an inline reply from Work on Windows"></a>
 </p>
 
-[Reader](../.github/readme/mac-thread-light.png) · [Wide window](../.github/readme/mac-reply-wide-dark.png) · [Original on iPhone](../.github/readme/iphone-thread.png) · [Android in dark mode](../.github/readme/android-thread-dark.png)
+[Cc and Bcc](../.github/readme/mac-reply-recipients.png) · [Reader](../.github/readme/mac-thread-light.png) · [Wide window](../.github/readme/mac-reply-wide-dark.png) · [Original on iPhone](../.github/readme/iphone-thread.png) · [Android in dark mode](../.github/readme/android-thread-dark.png)
 
 <p align="center">
   <a href="../.github/readme/android-thread.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/android-thread.png" width="31%" alt="A message with an attachment and the Reply and Forward controls"></a>
@@ -107,7 +116,7 @@ Press **Enter** or **Return** in the reader to reply from the address that recei
 Send a reply and keep reading. Click **Undo** or press **Z** to reopen it. On Mac, the line under the message shows how much time is left. With **Send & Done**, the reader advances to the next conversation. The Undo notice shows the subject of the pending reply.
 
 <p align="center">
-  <a href="../.github/readme/mac-scheduled-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@dc7c4c2b759a28c018f517c9be6988b45652a176/.github/readme/mac-scheduled-reply.png" width="49%" alt="Schedule and Schedule &amp; Done next to each other below a reply"></a>
+  <a href="../.github/readme/mac-scheduled-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@aab735ce187f19b75acb99fcc5d8cbd3fabd105f/.github/readme/mac-scheduled-reply.png" width="49%" alt="A scheduled reply with the delivery time above Schedule in split view"></a>
   <a href="../.github/readme/mac-send-undo.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@dc7c4c2b759a28c018f517c9be6988b45652a176/.github/readme/mac-send-undo.png" width="49%" alt="The inbox remains available while Undo is on screen"></a>
 </p>
 
@@ -165,7 +174,7 @@ Click the checkmark or press **E** to move a conversation to **Done**. Press **Z
 Schedule a reply and set a reminder for later if no one responds. Open **Follow-ups** to finish or postpone a reminder.
 
 <p align="center">
-  <a href="../.github/readme/mac-composer-times.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@2aa000b8fa8673a4548d4bbfb67bf174a5de90e3/.github/readme/mac-composer-times.png" width="49%" alt="Scheduled delivery and a follow-up in the Mac composer"></a>
+  <a href="../.github/readme/mac-composer-times.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@aab735ce187f19b75acb99fcc5d8cbd3fabd105f/.github/readme/mac-composer-times.png" width="49%" alt="Scheduled delivery and a follow-up in the Mac composer"></a>
   <a href="../.github/readme/mac-follow-ups.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/mac-follow-ups.png" width="49%" alt="An upcoming courier reminder with Done and Later controls"></a>
 </p>
 

@@ -92,7 +92,7 @@ Press <kbd>Enter</kbd> to open a conversation. Press it again to reply. In the e
 
 On Mac, iPhone and Windows, choose **Send & Done** from the arrow beside **Send**. On Android, tap **Send & Done** in the reply toolbar. It files the conversation after the reply goes out. Pick a time first for **Schedule & Done**. New replies stay in the inbox.
 
-[Undo send](docs/gallery.md#undo-send) reopens the draft. You have 10 seconds by default. Choose 5, 10, 20 or 30 seconds in **Settings**. To reschedule, choose [Change time](docs/gallery.md#scheduled-mail) in Outbox or directly in the conversation on Mac and iPhone.
+[Undo send](docs/gallery.md#undo-send) reopens the draft. You have 10 seconds by default. Choose 5, 10, 20 or 30 seconds in **Settings**. To reschedule a reply, choose [Change time](docs/gallery.md#scheduled-mail) in the conversation. If you have several replies queued, pick one in **Outbox**.
 
 ## Development
 

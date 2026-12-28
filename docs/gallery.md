@@ -122,7 +122,7 @@ Click **Undo** or press **Z** to reopen the reply while the timer runs. With **S
 
 ## Scheduled mail
 
-On Mac and iPhone, choose **Change time** or **Cancel send** in the conversation. If several replies are queued, open **Outbox** and check the **To** line. Changing the time keeps the message queued. Canceling returns it to Drafts.
+For one scheduled reply, choose **Change time** or **Cancel send** in the conversation. If you see **Open Outbox**, check the recipient and delivery time there. Changing the time keeps the message queued. Canceling saves it in Drafts.
 
 <p align="center">
   <a href="../.github/readme/mac-scheduled-undo.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@dc7c4c2b759a28c018f517c9be6988b45652a176/.github/readme/mac-scheduled-undo.png" width="49%" alt="Outbox and Undo on the scheduled reply notice"></a>

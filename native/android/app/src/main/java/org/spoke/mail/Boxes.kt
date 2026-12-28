@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Row as HStack
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
@@ -94,23 +95,33 @@ internal fun LazyListScope.drafts(vm: Mailbox, clock: Clock) {
     }
 }
 
-/** Replies in one conversation that can still be taken back, the next to go out first. */
-internal fun List<Outbox>.queuedReplies(key: ThreadKey) =
-    filter { it.state == "queued" && it.accountId == key.accountId && it.threadId == key.threadId }.sortedBy { it.due }
+/** Replies in one conversation that are not known to be sent, the next to go out first. */
+internal fun List<Outbox>.waitingReplies(key: ThreadKey) =
+    filter { it.state != "submitted" && it.accountId == key.accountId && it.threadId == key.threadId }.sortedBy { it.due }
 
 private val addressSpace = Regex("\\s+")
 internal val Outbox.toLine: String?
     get() = toPreview?.replace(addressSpace, " ")?.trim()?.takeIf { it.isNotEmpty() }?.let { "To: $it" }
 
-internal fun Outbox.queuedLabel(now: Long, clock: Clock) =
-    (if (due > now) "Sends " else "Waiting to send · Due ") + clock.full(due) + if (doneAfterSend) " · Done after sending" else ""
+internal fun Outbox.status(now: Long, clock: Clock, uncertain: Boolean) = if (uncertain) "Delivery not confirmed" else when (state) {
+    "queued" -> (if (due > now) "Sends " else "Waiting to send · Due ") + clock.full(due) + if (doneAfterSend) " · Done after sending" else ""
+    "sending" -> "Sending now"
+    "failed" -> "Not sent"
+    else -> "Delivery not confirmed"
+}
 
 internal fun LazyListScope.outbox(vm: Mailbox, clock: Clock) {
     problem(vm)
     val waiting = vm.shownOutbox
     if (waiting.isEmpty() && vm.boxProblem == null) item("empty") { Empty("Nothing waiting to send") }
+    val labels = waiting.map { it.actionLabel }
+    val counts = labels.groupingBy { it }.eachCount()
     // A new time brings a new ticket. The row stays the same one, and keeps focus.
-    items(waiting, { arrayListOf(it.accountId, it.draftId) }) { item -> OutboxItem(vm, item, clock, Modifier.animateItem()) }
+    itemsIndexed(waiting, { _, item -> arrayListOf(item.accountId, item.draftId) }) { index, item ->
+        val label = labels[index]
+        val position = if (counts.getValue(label) > 1) "${index + 1} of ${waiting.size}" else null
+        OutboxItem(vm, item, clock, label, position, Modifier.animateItem())
+    }
 }
 
 private fun LazyListScope.problem(vm: Mailbox) {
@@ -118,33 +129,22 @@ private fun LazyListScope.problem(vm: Mailbox) {
     item("problem") { Problem(MailError(code).description, Modifier.padding(horizontal = Edge), "Try again", perform = vm::loadBoxes) }
 }
 
-@Composable private fun OutboxItem(vm: Mailbox, item: Outbox, clock: Clock, modifier: Modifier) {
-    var again by remember(item.ticket) { mutableStateOf(false) }
-    // When the time choices opened. They close if the message starts sending or changes elsewhere.
-    var choosing by remember(item.ticket, item.state) { mutableStateOf<Long?>(null) }
+private val Outbox.actionLabel: String
+    get() = listOfNotNull(subject.ifBlank { "No subject" }, toLine).joinToString(", ")
+
+@Composable private fun OutboxItem(vm: Mailbox, item: Outbox, clock: Clock, name: String, position: String?, modifier: Modifier) {
     val send = vm.uncertain(item)
-    val subject = item.subject.ifBlank { "No subject" }
-    val recipient = item.toLine
-    val actionLabel = if (recipient == null) subject else "$subject, $recipient"
+    var again by remember(item.ticket, send) { mutableStateOf(false) }
+    val status = item.status(vm.minute, clock, send != null)
+    val label = if (position == null) name else "$name, ${vm.listAccountName(item.accountId)}, $status, $position"
     Column(modifier.fillMaxWidth().padding(horizontal = Edge)) {
-        Entry(vm, item.accountId, subject, when (item.state) {
-            "queued" -> item.queuedLabel(vm.minute, clock)
-            "sending" -> "Sending now"
-            "failed" -> "Not sent"
-            else -> "Delivery not confirmed"
-        }, preview = recipient)
-        when (item.state) {
-            "queued" -> FlowRow(Flush) {
-                val ready = vm.canChangeSend(item)
-                TextButton(onClick = { choosing = vm.now() }, Modifier.semantics { contentDescription = "Change time, $actionLabel" }, ready) {
-                    Text("Change time")
-                }
-                TextButton(onClick = { vm.recover(item) }, Modifier.semantics { contentDescription = "Cancel and edit, $actionLabel" }, ready) {
-                    Text("Cancel and edit")
-                }
-            }
-            "sending" -> {}
-            "failed" -> Problem("The provider did not accept this message.", action = "Edit and send again") { vm.recover(item) }
+        Entry(vm, item.accountId, item.subject.ifBlank { "No subject" }, status, preview = item.toLine)
+        when {
+            send == null && item.state == "sending" -> {}
+            send == null && item.ticket.isBlank() && item.state in setOf("queued", "failed") ->
+                Problem("Couldn’t load send details.", action = "Refresh Outbox", perform = vm::loadBoxes)
+            send == null && item.state == "queued" -> QueuedActions(vm, item, clock, label, "Cancel and edit")
+            send == null && item.state == "failed" -> Problem("The provider did not accept this message.", action = "Edit and send again") { vm.recover(item) }
             else -> {
                 // Sending it again could deliver it twice, so looking comes first. Mail servers need not keep a copy in Sent.
                 val copied = vm.account(item.accountId)?.provider?.standard != true
@@ -159,14 +159,30 @@ private fun LazyListScope.problem(vm: Mailbox) {
             }
         }
     }
+    if (again && send != null) Confirm("Edit this message again?",
+        "It may already have been delivered. If you send it again, people could receive it twice.", "Edit again", { again = false }) { vm.editAgain(send) }
+}
+
+/** Moves a queued message or takes it back. [label] tells screen readers which one. Nothing happens once [current] is false. */
+@Composable internal fun QueuedActions(vm: Mailbox, item: Outbox, clock: Clock, label: String, cancel: String,
+                                       current: () -> Boolean = { true }) {
+    // When the time choices opened. They close if the message starts sending or changes elsewhere.
+    var choosing by remember(item.ticket, item.state) { mutableStateOf<Long?>(null) }
+    val ready = vm.canChangeSend(item)
+    FlowRow(Flush) {
+        TextButton(onClick = { if (current()) choosing = vm.now() }, Modifier.semantics { contentDescription = "Change time, $label" }, ready) {
+            Text("Change time")
+        }
+        TextButton(onClick = { if (current()) vm.recover(item) }, Modifier.semantics { contentDescription = "$cancel, $label" }, ready) {
+            Text(cancel)
+        }
+    }
     choosing?.let { start ->
         TimeSheet("Change send time", laterTimes(clock.at(start)), start, { choosing = null }, current = item.due) {
             choosing = null
-            vm.reschedule(item, it)
+            if (current()) vm.reschedule(item, it)
         }
     }
-    if (again && send != null) Confirm("Edit this message again?",
-        "It may already have been delivered. If you send it again, people could receive it twice.", "Edit again", { again = false }) { vm.editAgain(send) }
 }
 
 // Settings

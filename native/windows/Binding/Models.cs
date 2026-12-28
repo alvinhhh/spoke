@@ -116,6 +116,35 @@ public sealed record Outgoing(string AccountId, string DraftId, string Subject, 
                 thread.OrderBy(item => item.Due).GroupBy(item => item.FilingNote).Select(Describe)));
     }
 
+    // The summary can span filing groups. Never turn its first time or recipient into a choice of send.
+    public static Dictionary<ThreadKey, (string Text, Outgoing? Item)> ReaderReplies(Outgoing[] items, Func<long, string> when, long now)
+    {
+        var pending = items.Where(item => item.State != "submitted").ToLookup(item => (item.AccountId, item.ThreadId));
+        var drafts = items.ToLookup(item => (item.AccountId, item.DraftId));
+        Outgoing? Single(ThreadKey key)
+        {
+            var group = pending[(key.AccountId, key.ThreadId)];
+            if (group.Count() != 1) return null;
+            var item = group.First();
+            return item.IsQueuedReply && item.Due > now && Timeline.Local(item.Due, System.Globalization.CultureInfo.CurrentCulture) != null &&
+                !string.IsNullOrWhiteSpace(item.DraftId) && !string.IsNullOrWhiteSpace(item.Ticket) &&
+                !string.IsNullOrWhiteSpace(item.ToPreview) && drafts[(item.AccountId, item.DraftId)].Count() == 1 ? item : null;
+        }
+        return ReplyNotices(items, when).ToDictionary(pair => pair.Key, pair => (pair.Value, Single(pair.Key)));
+    }
+
+    // A withdrawal can outlive the reader. Only reopen its exact saved revision and pin the
+    // sender for DraftSession.Open, including when the reply was sent from an alias.
+    public async Task<string?> RestoredSender(Mail store, Draft draft, Func<bool> current)
+    {
+        if (!IsQueuedReply || draft.AccountId != AccountId || draft.Id != DraftId || draft.ThreadId != ThreadId ||
+            draft.Revision < 0 || !current()) return null;
+        var saved = await store.OpenDraft(AccountId, DraftId, draft.Revision);
+        if (!current() || !saved.Matches(draft)) return null;
+        var sender = await store.Identity(saved);
+        return current() && !string.IsNullOrWhiteSpace(sender) ? sender : null;
+    }
+
     public override string ToString() => "Outgoing(<redacted>)";
 }
 // Without text and files, which load when a draft opens. The preview is a short untrusted excerpt, empty unless it was asked for.

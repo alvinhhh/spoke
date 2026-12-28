@@ -536,13 +536,15 @@ class EngineTest {
         engine.close()
     }
 
-    @Test fun queuedRepliesMatchOnlyTheirOwnAccountAndThread() {
+    @Test fun waitingRepliesMatchOnlyTheirOwnAccountAndThread() {
         val reply = Outbox("work", "d", "Subject", NOW, "queued", "t", threadId = "quote")
         val sooner = reply.copy(draftId = "sooner", due = NOW - 60)
-        val others = listOf(reply.copy(accountId = "personal"), reply.copy(threadId = "other"), reply.copy(threadId = null)) +
-            listOf("sending", "submitted", "uncertain", "failed").map { reply.copy(state = it) }
-        assertEquals(listOf(sooner, reply), (others + reply + sooner).queuedReplies(ThreadKey("work", "quote")))
-        assertTrue(others.queuedReplies(ThreadKey("work", "quote")).isEmpty())
+        val others = listOf(reply.copy(accountId = "personal"), reply.copy(threadId = "other"), reply.copy(threadId = null),
+            reply.copy(state = "submitted"))
+        // A reply that is going out, was refused or may have arrived still needs to be seen.
+        val unsettled = listOf("sending", "uncertain", "failed").map { reply.copy(state = it) }
+        assertEquals(listOf(sooner, reply) + unsettled, (others + reply + sooner + unsettled).waitingReplies(ThreadKey("work", "quote")))
+        assertTrue(others.waitingReplies(ThreadKey("work", "quote")).isEmpty())
     }
 
     @Test fun overviewPagesOnlyTheSelectedDraftsAndKeepsOtherAccountsDeliveryWarnings() = runBlocking {

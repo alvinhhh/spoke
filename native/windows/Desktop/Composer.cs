@@ -1489,39 +1489,57 @@ internal sealed partial class Workspace
     }
 
     // Starts at the time already chosen, if there is one, and accepts only a time at least `lead` seconds away.
-    private async Task<long?> ChooseTime(string title, long? current = null, int lead = 0)
+    private async Task<long?> ChooseTime(string title, long? current = null, int lead = 0, bool sending = false)
     {
-        var today = DateTime.Today;
-        var date = new CalendarDatePicker { Header = "Date", Date = DateTimeOffset.Now.AddDays(1), MinDate = today };
-        var time = new TimePicker { Header = "Time", Time = TimeSpan.FromHours(9) };
+        var now = DateTime.Now;
+        var today = now.Date;
+        var date = new CalendarDatePicker { Header = "Date", Date = today.AddDays(1), MinDate = today };
+        var time = new TimePicker { Header = "Time", Time = TimeSpan.FromHours(sending ? 8 : 9) };
         AutomationProperties.SetName(date, "Date");
         AutomationProperties.SetName(time, "Time");
-        if (current is long at && Timeline.Local(at, System.Globalization.CultureInfo.CurrentCulture) is DateTime was)
+        if (current is long existing && Timeline.Local(existing, System.Globalization.CultureInfo.CurrentCulture) is DateTime was)
         {
             // A message that is overdue can only move to today or later.
             date.Date = new DateTimeOffset(was.Date > today ? was.Date : today);
             time.Time = new(was.Hour, was.Minute, 0);
-            foreach (var picker in new Control[] { date, time }) AutomationProperties.SetHelpText(picker, $"Currently {When(at)}");
+            foreach (var picker in new Control[] { date, time }) AutomationProperties.SetHelpText(picker, $"Currently {When(existing)}");
         }
-        if (!await Ask(title, Column(12, date, time), "Set") || date.Date is not DateTimeOffset day) return null;
-        var local = day.Date.Add(time.Time);
-        if (local > DateTime.Now.AddSeconds(lead) && !TimeZoneInfo.Local.IsInvalidTime(local) && !TimeZoneInfo.Local.IsAmbiguousTime(local))
-            return new DateTimeOffset(local).ToUnixTimeSeconds();
+        var fields = Column(12, date, time);
+        if (sending)
+        {
+            var choices = Line();
+            foreach (var (label, at) in Timeline.SendTimes(now))
+            {
+                if (Timeline.FutureTime(at, at.TimeOfDay, Now + lead, TimeZoneInfo.Local) is not long seconds) continue;
+                var choice = Action(label, () =>
+                {
+                    date.Date = new DateTimeOffset(at);
+                    time.Time = at.TimeOfDay;
+                    return Task.CompletedTask;
+                }, quiet: true);
+                ToolTipService.SetToolTip(choice, When(seconds));
+                AutomationProperties.SetHelpText(choice, When(seconds));
+                choices.Children.Add(choice);
+            }
+            fields.Children.Insert(0, choices);
+        }
+        if (!await Ask(title, fields, "Set") || date.Date is not DateTimeOffset day) return null;
+        if (Timeline.FutureTime(day.Date, time.Time, Now + lead, TimeZoneInfo.Local) is long selected) return selected;
         Notify("Choose a later time. A time that a clock change skips or repeats can’t be used.", InfoBarSeverity.Warning);
         return null;
     }
 
     private Task ScheduleSending() =>
-        Schedule("Send at", d => d.SendAt, (d, at) => d with { SendAt = at });
+        Schedule("Send at", d => d.SendAt, (d, at) => d with { SendAt = at }, sending: true);
 
     private Task ScheduleReminder() =>
         Schedule("Remind me at", d => d.RemindAt, (d, at) => d with { RemindAt = at });
 
-    private async Task Schedule(string title, Func<Draft, long?> get, Func<Draft, long, Draft> set)
+    private async Task Schedule(string title, Func<Draft, long?> get, Func<Draft, long, Draft> set, bool sending = false)
     {
         if (composer is not Editing open || open.Submitting || dialog != null) return;
         var draft = open.Session.Current;
-        var chosen = await ChooseTime(title, get(draft));
+        var chosen = await ChooseTime(title, get(draft), sending: sending);
         if (closing || finishing || composer != open || open.Submitting || open.Session.DiscardPending ||
             open.Session.Current.Id != draft.Id) return;
         if (chosen is long at)

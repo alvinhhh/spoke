@@ -919,20 +919,84 @@ internal sealed partial class Workspace
     {
         if (reader.Children.FirstOrDefault() is not StackPanel { Tag: ReaderHeading { Thread: ThreadKey key } } header) return;
         var line = header.Children.LastOrDefault() as Flow;
-        if (!queuedReplies.TryGetValue(key, out var text) || !ReadingThread(mail, key) || Conversation != key)
+        if (!queuedReplies.TryGetValue(key, out var notice) || !ReadingThread(mail, key) || Conversation != key)
         {
             if (line != null) header.Children.Remove(line);
             return;
         }
-        if (line == null)
+        var store = mail;
+        var owner = Scope.First(a => a.Id == key.AccountId);
+        var visit = (results.Generation, results.SelectionVersion, AccountId, panes, detail);
+        var item = notice.Item is { } reply && reply.Due > Now && !string.IsNullOrWhiteSpace(owner.Email) ? reply : null;
+        var tag = (store, owner, visit, item);
+        if (line != null && Equals(line.Tag, tag))
         {
-            var open = Action("Open Outbox", () => Go(Kind.Outbox), quiet: true);
-            // As in Outbox, let the bounded recipient wrap without making it selectable.
-            var summary = Theme.Text(text, Theme.Secondary);
-            summary.TextWrapping = TextWrapping.Wrap;
-            header.Children.Add(Line(summary, open));
+            if (line.Children[0] is TextBlock note && note.Text != notice.Text) note.Text = notice.Text;
+            return;
         }
-        else if (line.Children[0] is TextBlock note && note.Text != text) note.Text = text;
+        var focused = line != null && HasFocus(line) ? FocusManager.GetFocusedElement(root.XamlRoot) as Button : null;
+        if (line != null) header.Children.Remove(line);
+        var summary = Theme.Text(notice.Text, Theme.Secondary);
+        AutomationProperties.SetLiveSetting(summary, AutomationLiveSetting.Polite);
+        summary.TextWrapping = TextWrapping.Wrap;
+        summary.VerticalAlignment = VerticalAlignment.Center;
+        line = Line(summary);
+        line.Tag = tag;
+        header.Children.Add(line);
+        bool Here() => ReadingThread(store, key) && MailShown && (panes || detail) && dialog == null && !preparing &&
+            visit == (results.Generation, results.SelectionVersion, AccountId, panes, detail) && Conversation == key &&
+            results.Matches(store, accounts, AccountId, Query) && Scope.Contains(owner) && reader.Children.FirstOrDefault() == header;
+        bool Attached() => Here() && line.IsLoaded && header.Children.Contains(line);
+        if (item == null)
+        {
+            var open = Action("Open Outbox", () => Attached() ? Go(Kind.Outbox) : Task.CompletedTask, quiet: true);
+            line.Children.Add(open);
+            if (focused != null) open.Focus(FocusState.Keyboard);
+            return;
+        }
+        bool busy = false;
+        var change = Action("Change time", () => Manage(true), quiet: true);
+        var cancel = Action("Cancel send", () => Manage(false), quiet: true);
+        line.Children.Add(change);
+        line.Children.Add(cancel);
+        if (focused != null) (Equals(focused.Content, cancel.Content) ? cancel : change).Focus(FocusState.Keyboard);
+
+        async Task Manage(bool move)
+        {
+            if (busy || !Attached()) return;
+            busy = true;
+            var source = draftReads.Start();
+            var visibility = UIElement.VisibilityProperty;
+            var mailbox = split.RegisterPropertyChangedCallback(visibility, (_, _) => source.Cancel());
+            var pane = readerPane.RegisterPropertyChangedCallback(visibility, (_, _) => source.Cancel());
+            // A successful withdrawal removes the line. The visit must still own any editor we open.
+            bool Current() => draftReads.Active(source) && Here();
+            bool Pending() => draftReads.Active(source) && Attached() && item.Due > Now && queuedReplies.GetValueOrDefault(key).Item == item;
+            try
+            {
+                if (move && Pending()) await ChangeTime(item, Pending);
+                else if (!move && await outboxReads.RefreshWhenIdle(Pending, CountOutbox) && Pending())
+                    await Reopen(item, Current);
+                else
+                {
+                    UpdateQueuedReplies();
+                    SendUnchanged(store, item, move);
+                }
+            }
+            catch (MailException e) when (!move && e.Code is "conflict" or "uncertain")
+            {
+                SendUnchanged(store, item, move);
+                if (!closing && store == mail) await CountOutbox();
+            }
+            catch (Exception) when (closing || store != mail || !Scope.Contains(owner)) { }
+            finally
+            {
+                split.UnregisterPropertyChangedCallback(visibility, mailbox);
+                readerPane.UnregisterPropertyChangedCallback(visibility, pane);
+                draftReads.Finish(source);
+                busy = false;
+            }
+        }
     }
 
     private StackPanel Header(string subject, Account owner, string note = "", ThreadKey? thread = null)
@@ -1184,7 +1248,7 @@ internal sealed partial class Workspace
         if (inside) Enter(reading);
     }
 
-    private async Task Reopen(Outgoing item)
+    private async Task Reopen(Outgoing item, Func<bool>? here = null)
     {
         var store = mail;
         var editor = composer;
@@ -1197,16 +1261,28 @@ internal sealed partial class Workspace
             if (notice.ActionButton is Button action && ReferenceEquals(action.Tag, undo)) notice.IsOpen = false;
             UpdateCommands();
         }
-        await Rewrite(store, editor, draft);
+        await Rewrite(store, editor, draft, here == null ? null : (item, here));
+    }
+
+    private void SendUnchanged(Mail store, Outgoing item, bool move)
+    {
+        if (closing || store != mail || !Scope.Any(a => a.Id == item.AccountId)) return;
+        Notify(move ? "Send time not changed. Check Outbox and Sent." : "Couldn’t cancel send. Check Outbox and Sent.",
+            InfoBarSeverity.Warning);
     }
 
     // The message stays queued under its ticket while the time is chosen. Only a confirmed time is written, and the
     // engine refuses it if the ticket is no longer the current one or delivery has begun.
-    private async Task ChangeTime(Outgoing item)
+    private async Task ChangeTime(Outgoing item, Func<bool>? pending = null)
     {
         var store = mail;
-        if (await ChooseTime("Change send time", item.Due, Mail.RescheduleLead) is not long at || at == item.Due) return;
+        if (await ChooseTime("Change send time", item.Due, Mail.RescheduleLead, sending: true) is not long at || at == item.Due) return;
         if (closing || store != mail) return;
+        if (pending != null && (!await outboxReads.RefreshWhenIdle(pending, CountOutbox) || !pending()))
+        {
+            SendUnchanged(store, item, true);
+            return;
+        }
         Outgoing? moved = null;
         string refusal = "";
         try { moved = await store.RescheduleSend(item, at); }
@@ -1216,7 +1292,10 @@ internal sealed partial class Workspace
                 : "Send time not changed. The message is already sending or was changed. Check Outbox and Sent.";
         }
         if (closing || store != mail) return;
-        if (moved == null) Notify(refusal, InfoBarSeverity.Warning);
+        if (moved == null)
+        {
+            if (Scope.Any(a => a.Id == item.AccountId)) Notify(refusal, InfoBarSeverity.Warning);
+        }
         else
         {
             // The earlier ticket is gone, and with it the Undo and the notice that named it.
@@ -1227,11 +1306,12 @@ internal sealed partial class Workspace
                 UpdateCommands();
             }
             // Said only while the mailbox of this message is still the one on screen.
-            if (chosen == null || chosen == moved.AccountId)
+            if (Scope.Any(a => a.Id == moved.AccountId))
                 Notify(moved.FilingNote.Length == 0 ? $"Sends {When(moved.Due)}." : $"Sends {When(moved.Due)} · {moved.FilingNote}.");
         }
         await CountOutbox();
-        if (closing || store != mail) return;
+        // Keep the reader and selection in place when the action came from a conversation.
+        if (closing || store != mail || pending != null) return;
         // The row and the open message show the new time, or whatever became of a send that could not be moved.
         await Load(reread: place.Kind == Kind.Outbox && shown?.Source is Outgoing);
     }
@@ -1257,27 +1337,49 @@ internal sealed partial class Workspace
         await Rewrite(store, editor, await store.OpenDraft(item.AccountId, item.DraftId));
     }
 
-    private async Task Rewrite(Mail store, Editing? editor, Draft draft)
+    private async Task Rewrite(Mail store, Editing? editor, Draft draft, (Outgoing Item, Func<bool> Here)? reply = null)
     {
         if (closing || store != mail) return;
         // Undo can leave the editor that was open when clicked, but never a later one.
-        bool superseded = false;
+        bool superseded = reply is { } initial && !initial.Here();
+        ThreadKey? withdrawn = null;
         bool Here()
         {
             superseded |= closing || store != mail || preparing || !ReferenceEquals(composer, editor) ||
+                reply is { } pending && !pending.Here() || withdrawn != null && queuedReplies.ContainsKey(withdrawn) ||
                 Seen(draft.AccountId, draft.Id, draft.Revision) != draft.Revision;
             return !superseded;
         }
         var origin = Under;
-        await CountOutbox();
-        if (closing || store != mail) return;
-        await Load();
-        if (Here()) await Edit(draft, origin, here: Here);
+        try
+        {
+            bool refreshed = await outboxReads.RefreshWhenIdle(() => !closing && store == mail, CountOutbox);
+            if (closing || store != mail) return;
+            if (reply is { } canceled)
+            {
+                withdrawn = new(canceled.Item.AccountId, canceled.Item.ThreadId!);
+                superseded |= !refreshed;
+            }
+            if (reply == null || Here()) await Load();
+            string? sender = null;
+            if (reply is { } inline && Here())
+            {
+                sender = await inline.Item.RestoredSender(store, draft, Here);
+                superseded |= sender == null;
+            }
+            if (Here()) await Edit(draft, origin, here: Here, sender: sender);
+        }
+        catch (Exception) when (reply != null && ReferenceEquals(composer, editor))
+        {
+            // Cancellation already succeeded. A failed refresh or sender check must not hide the saved draft.
+            superseded = true;
+        }
         if (closing || store != mail || !superseded && !ReferenceEquals(composer, editor)) return;
 
         // Leave reports save and attachment failures itself. Keep Undo's generic confirmation
         // from replacing that feedback or the location of a draft we skipped opening.
-        if (superseded) Notify("Check Drafts for the message.", action: "Open Drafts", run: () => Go(Kind.Drafts));
+        if (superseded && (reply == null || Scope.Any(a => a.Id == draft.AccountId)))
+            Notify("Check Drafts for the message.", action: "Open Drafts", run: () => Go(Kind.Drafts));
         throw new OperationCanceledException();
     }
 

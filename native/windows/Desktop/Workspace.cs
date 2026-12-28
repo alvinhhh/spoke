@@ -489,8 +489,9 @@ internal sealed partial class Workspace : Window
             // A different thread from the same sender can change contact history
             // without replacing the selected row.
             if (changes.Reset || changes.Keys.Length > 0) InvalidateContactContext();
-            await CountOutbox();
-            if (composer != null) await ShowTrouble(composer);
+            // A background count must not supersede the ticket check for a send being edited.
+            if (await outboxReads.RefreshWhenIdle(() => !closing && open == mail, CountOutbox) && composer != null)
+                await ShowTrouble(composer);
         }
         finally { polling = false; }
     }

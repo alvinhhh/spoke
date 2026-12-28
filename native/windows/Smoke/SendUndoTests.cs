@@ -17,6 +17,9 @@ internal static class SendUndoTests
         ("a lost send undo answer restores only a withdrawn draft as sent", LostAnswer),
         ("an unanswered send undo retries the same ticket and never guesses", Unanswered),
         ("a second send undo cannot join the first", Concurrent),
+        ("send time choices use calendar days and reject skipped, repeated and elapsed times", TimeChoices),
+        ("reader actions identify one future reply in one mailbox", ReaderReplies),
+        ("a canceled reader reply only reopens for its visit, revision and sender", ReaderRecovery),
         ("a new send time names one ticket and keeps the message queued", Rescheduled),
         ("a stale ticket cannot change the send time", StaleReschedule)
     ];
@@ -307,6 +310,80 @@ internal static class SendUndoTests
         await Fails("changed", undo.Withdraw);
         release.Set();
         That((await first).Matches(Letter) && OnlyCancels(engine, 1) && engine.Calls.Length == 1, "The button and the key together withdraw once");
+    }
+
+    private static Task TimeChoices()
+    {
+        var now = new DateTime(2026, 12, 31, 15, 59, 0);
+        That(Timeline.SendTimes(now).Select(o => o.At).SequenceEqual([
+            new DateTime(2026, 12, 31, 18, 0, 0), new DateTime(2027, 1, 1, 8, 0, 0), new DateTime(2027, 1, 7, 8, 0, 0)
+        ]), "Evening, tomorrow and next week cross into January at the stated local hour");
+        That(Timeline.SendTimes(now.AddMinutes(1)).First().Title == "Tomorrow", "This evening leaves the menu at 4 PM");
+        var zone = TimeZoneInfo.FindSystemTimeZoneById(OperatingSystem.IsWindows() ? "Pacific Standard Time" : "America/Los_Angeles");
+        var spring = new DateTime(2026, 3, 8);
+        var fall = new DateTime(2026, 11, 1);
+        That(Timeline.FutureTime(spring, new(2, 30, 0), 0, zone) == null &&
+             Timeline.FutureTime(fall, new(1, 30, 0), 0, zone) == null, "Never guess a missing or repeated minute");
+        long expected = new DateTimeOffset(2026, 3, 8, 8, 0, 0, TimeSpan.FromHours(-7)).ToUnixTimeSeconds();
+        That(Timeline.FutureTime(spring, new(8, 0, 0), expected - 1, zone) == expected &&
+             Timeline.FutureTime(spring, new(8, 0, 0), expected, zone) == null, "Apply the chosen day's offset and recheck the deadline");
+        return Task.CompletedTask;
+    }
+
+    private static Task ReaderReplies()
+    {
+        var key = new ThreadKey("work", "thread");
+        var reply = Queued with { ThreadId = key.ThreadId, ToPreview = Letter.To, Due = Start + 3600, DoneAfterSend = true };
+        Outgoing? Target(params Outgoing[] items) => Outgoing.ReaderReplies(items, _ => "soon", Start).GetValueOrDefault(key).Item;
+        var second = reply with { DraftId = "d2", Ticket = "two", DoneAfterSend = false };
+        That(Target(reply, reply with { AccountId = "personal" }, second with { ThreadId = "other" }) == reply,
+            "Identical times and recipients in other threads or accounts do not change the target");
+        That(Target(reply, second) == null && Target(reply, reply) == null &&
+            Target(reply, reply with { ThreadId = "other" }) == null, "Mixed filing groups and duplicate drafts keep Open Outbox");
+        foreach (var state in new[] { "sending", "failed", "uncertain", "unknown" })
+            That(Target(reply, second with { State = state }) == null, "A second pending delivery keeps Open Outbox");
+        foreach (var row in new[] { reply with { Ticket = " " }, reply with { DraftId = "" }, reply with { Due = Start },
+            reply with { Due = long.MaxValue }, reply with { ToPreview = null }, reply with { ToPreview = " " } })
+            That(Outgoing.ReaderReplies([row], _ => "soon", Start)[key].Item == null, "An unsafe reply retains its summary only");
+        var moved = reply with { Ticket = "replacement" };
+        That(Target(moved) == moved && Target(moved) != reply && Target(reply with { State = "sending" }) == null,
+            "A refresh invalidates the old button even when the displayed summary is unchanged");
+        return Task.CompletedTask;
+    }
+
+    private static async Task ReaderRecovery()
+    {
+        var reply = Queued with { ThreadId = Letter.ThreadId, ToPreview = Letter.To };
+        var saved = Letter;
+        string sender = "alias@work.example";
+        var engine = new Recorder(new Script().On("openDraft", _ => saved).On("identity", _ => sender));
+        await using var mail = new Mail(engine);
+        bool here = false;
+        Task<string?> Restore() => reply.RestoredSender(mail, Letter, () => here);
+        That(await Restore() == null, "Leaving before the cancellation returns never opens a draft");
+        here = true;
+        foreach (var wrong in new[] { Letter with { ThreadId = "other" }, Letter with { AccountId = "personal" }, Letter with { Id = "other" } })
+            That(await reply.RestoredSender(mail, wrong, () => here) == null, "A mismatched withdrawal is never opened");
+        That(engine.Calls.Length == 0, "No reads for another visit or another draft");
+        foreach (var step in new[] { "openDraft", "identity" })
+        {
+            here = true;
+            engine.Before = op => { if (op == step) here = false; };
+            That(await Restore() == null, "Leaving during " + step + " invalidates the editor");
+        }
+        That(engine.Count("identity") == 1, "A stale draft read stops before the sender lookup");
+        engine.Before = null;
+        here = true;
+        saved = Letter with { Revision = Letter.Revision + 1 };
+        await Fails("changed", Restore);
+        saved = Letter with { ThreadId = "other" };
+        That(await Restore() == null, "A different saved reply cannot replace the withdrawn one");
+        saved = Letter;
+        var alias = await Restore();
+        That(alias == sender, "Keep the draft's original alias");
+        sender = "primary@work.example";
+        await Fails("wrongAccount", () => DraftSession.Open(mail, Letter, true, alias));
+        That(engine.Calls.All(c => c.Op is "openDraft" or "identity"), "Recovery never writes or requeues a draft");
     }
 
     private static async Task Rescheduled()

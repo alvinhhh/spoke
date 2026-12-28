@@ -54,8 +54,8 @@ internal sealed partial class Workspace
     private bool UnreadOnly => place == UnreadInbox && !searching;
     private string? chosen;
     private Dictionary<string, int> pendingByAccount = [];
-    private Dictionary<ThreadKey, string> queuedReplies = [];
-    private long outboxRequest;
+    private Dictionary<ThreadKey, (string Text, Outgoing? Item)> queuedReplies = [];
+    private readonly QuerySlot outboxReads = new();
     private int unsent => Scope.Sum(account => pendingByAccount.GetValueOrDefault(account.Id));
     // Panes: list and message side by side. Detail: otherwise, the message is on screen and not the list.
     private bool panes, detail;
@@ -681,16 +681,21 @@ internal sealed partial class Workspace
         await Load(reset: true, focus: !searching);
     }
 
-    private async Task CountOutbox()
+    private async Task<bool> CountOutbox()
     {
         var store = mail;
-        var request = ++outboxRequest;
-        var outgoing = await store.Outbox();
-        if (store != mail || closing || request != outboxRequest) return;
-        pendingByAccount = outgoing.Where(o => o.State != "submitted").GroupBy(o => o.AccountId).ToDictionary(g => g.Key, g => g.Count());
-        queuedReplies = Outgoing.ReplyNotices(outgoing, When);
-        UpdateQueuedReplies();
-        ShowOutboxCount();
+        var request = outboxReads.Start();
+        try
+        {
+            var outgoing = await store.Outbox();
+            if (store != mail || closing || !outboxReads.Active(request)) return false;
+            pendingByAccount = outgoing.Where(o => o.State != "submitted").GroupBy(o => o.AccountId).ToDictionary(g => g.Key, g => g.Count());
+            queuedReplies = Outgoing.ReaderReplies(outgoing, When, Now);
+            UpdateQueuedReplies();
+            ShowOutboxCount();
+            return true;
+        }
+        finally { outboxReads.Finish(request); }
     }
 
     private void ShowOutboxCount()

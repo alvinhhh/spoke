@@ -835,6 +835,47 @@ function Test-InboxDraft([string] $DraftSubject, [string] $DraftBody) {
     }
 }
 
+function Test-QueuedReply([string] $DraftSubject, [string] $DraftBody) {
+    if ($script:app.ProcessName -ne 'SpokeSample') { throw 'Scheduling requires the sample program.' }
+    # The picker starts at 8 AM tomorrow. Check both the editor and the confirmation
+    # before queuing anything. Match the date separately from the localized AM marker.
+    $tomorrow = [DateTime]::Today.AddDays(1)
+    $date = $tomorrow.ToShortDateString()
+    Wait-Until 'Schedule sending on the saved Work reply' $StepSeconds { $script:ui.Press($schedule) }
+    Wait-Until 'Set in the send time dialog' $StepSeconds { $script:ui.Press('Set') }
+    Wait-Until 'the saved reply scheduled for tomorrow morning' $StepSeconds {
+        $script:ui.ShowsParts($button, [string[]] @('Change send time, ', $date, '8:00')) -and
+            $script:ui.Shows($text, 'Draft saved') -and
+            $script:ui.Writes('alex@northwind.example', 'maya@paper.example', $DraftSubject, $DraftBody) -and
+            $script:ui.Press('Schedule')
+    }
+    Wait-Until 'the scheduled send confirmation for Maya' $StepSeconds {
+        $script:ui.Shows($text, 'To maya@paper.example') -and $script:ui.Shows($text, "Subject $DraftSubject") -and
+            $script:ui.ShowsParts($text, [string[]] @('Sends ', $date, '8:00')) -and $script:ui.Shows($button, 'Cancel')
+    }
+    # The confirmation's default button has the same name as the button behind it.
+    Send-SpokeKeys '{ENTER}'
+    $queued = [string[]] @('Reply queued', $date, '8:00', 'maya@paper.example')
+    Wait-Until 'the queued reply on the Work quote' $StepSeconds {
+        $script:ui.Absent($edit, 'Message') -and $script:ui.ShowsParts($text, $queued) -and $script:ui.Press('Back to the list')
+    }
+    Assert-SampleInbox $StepSeconds
+    Open-Quote
+    Wait-Until 'Change time beside the same queued reply after reopening the quote' $StepSeconds {
+        $script:ui.ShowsParts($text, $queued) -and $script:ui.Shows($button, 'Cancel send') -and $script:ui.Press('Change time')
+    }
+
+    Wait-Until 'the quick choice for a week from today' $StepSeconds { $script:ui.Press('In a week') }
+    Wait-Until 'Set after choosing next week' $StepSeconds { $script:ui.Press('Set') }
+    $nextWeek = [string[]] @('Reply queued', $tomorrow.AddDays(6).ToShortDateString(), '8:00', 'maya@paper.example')
+    Wait-Until 'the new date on the queued reply before Cancel send' $StepSeconds {
+        $script:ui.Absent($button, 'Set') -and $script:ui.HiddenParts($text, $queued) -and
+            $script:ui.ShowsParts($text, $nextWeek) -and $script:ui.Press('Cancel send')
+    }
+    Assert-WorkReply $DraftSubject $DraftBody
+    Write-Output 'Passed: Change time moved the queued Work reply to next week and Cancel send restored the saved reply to Maya.'
+}
+
 function Test-SendAndDone([string] $DraftSubject, [string] $DraftBody) {
     if ($script:app.ProcessName -ne 'SpokeSample') { throw 'Send & Done requires the sample program.' }
     Wait-Until 'the combined sample inbox before Send & Done' $StepSeconds { Test-CombinedScope }
@@ -912,6 +953,7 @@ function Test-OpenConversationDraft {
     Wait-Until 'the reopened draft to retain both edits after the original loads' $StepSeconds {
         $script:ui.Writes('alex@northwind.example', 'maya@paper.example', $draftSubject, $draftBody)
     }
+    Test-QueuedReply $draftSubject $draftBody
     Close-Reply
 
     Test-InboxDraft $draftSubject $draftBody

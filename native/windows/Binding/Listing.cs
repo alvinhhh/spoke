@@ -18,6 +18,22 @@ public static class Timeline
         return at >= calendar.MinSupportedDateTime && at <= calendar.MaxSupportedDateTime ? at : null;
     }
 
+    // Use local calendar days, including weeks containing a clock change.
+    public static IEnumerable<(string Title, DateTime At)> SendTimes(DateTime now)
+    {
+        if (now.Hour < 16) yield return ("This evening", now.Date.AddHours(18));
+        yield return ("Tomorrow", now.Date.AddDays(1).AddHours(8));
+        yield return ("In a week", now.Date.AddDays(7).AddHours(8));
+    }
+
+    public static long? FutureTime(DateTime day, TimeSpan time, long after, TimeZoneInfo zone)
+    {
+        var local = DateTime.SpecifyKind(day.Date.Add(time), DateTimeKind.Unspecified);
+        if (zone.IsInvalidTime(local) || zone.IsAmbiguousTime(local)) return null;
+        var at = new DateTimeOffset(local, zone.GetUtcOffset(local)).ToUnixTimeSeconds();
+        return at > after ? at : null;
+    }
+
     public static string Heading(DateTime at, DateTime today, CultureInfo culture)
     {
         int days = Age(at, today);

@@ -295,14 +295,15 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
     }
 }
 
-/** Leads to the replies that wait in Outbox, where they can be canceled. Each reply names only its own To line. */
+/** Leads to the replies that wait in Outbox. Each names only its own To line.
+ * A single reply that is still queued can be changed here. Anything less certain is left to Outbox. */
 @Composable private fun QueuedReplies(vm: Mailbox, key: ThreadKey, clock: Clock) {
-    val queued = vm.shownOutbox.queuedReplies(key)
-    if (queued.isEmpty()) return
-    val title = if (queued.size == 1) "Reply in Outbox" else "${queued.size} replies in Outbox"
+    val waiting = vm.shownOutbox.waitingReplies(key)
+    if (waiting.isEmpty()) return
+    val title = if (waiting.size == 1) "Reply in Outbox" else "${waiting.size} replies in Outbox"
     // Hiding message previews also keeps addresses out of the banner.
     val named = vm.settings.preview != InboxPreview.None
-    val replies = queued.map { (if (named) it.toLine else null) to it.queuedLabel(vm.minute, clock) }
+    val replies = waiting.map { (if (named) it.toLine else null) to it.status(vm.minute, clock, vm.uncertain(it) != null) }
     val body = MaterialTheme.typography.bodyMedium
     Column(Modifier.fillMaxWidth().threadTarget(onClickLabel = "Open Outbox") { vm.show(Place.Outbox) }
         .semantics { contentDescription = (listOf(title) + replies.flatMap { listOfNotNull(it.first, it.second) }).joinToString(", ") }
@@ -316,6 +317,14 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                 }
                 Text(time, color = MaterialTheme.colorScheme.onSurfaceVariant, style = body)
             }
+        }
+    }
+    val visit = vm.visit?.takeIf { it.key == key } ?: return
+    val item = waiting.singleOrNull()?.takeIf { it.state == "queued" && vm.hasSendTicket(it) } ?: return
+    // A new time keeps the controls in place. A new visit dismisses any old picker.
+    key(visit, item.draftId) {
+        QueuedActions(vm, item, clock, listOfNotNull("Reply", replies.single().first).joinToString(", "), "Cancel send") {
+            vm.visit === visit && vm.uncertain(item) == null && vm.shownOutbox.waitingReplies(key).singleOrNull() == item
         }
     }
 }

@@ -1619,8 +1619,8 @@ internal class Mailbox(
     }
     private var takeBackVersion = 0L
     private var changingSends by mutableStateOf(emptySet<Outbox>())
-    /** False while this send is being taken back or moved to another time. */
-    fun canChangeSend(item: Outbox) = changingSends.none(item::sameSend)
+    fun hasSendTicket(item: Outbox) = item.ticket.isNotBlank() && uncertain(item) == null
+    fun canChangeSend(item: Outbox) = hasSendTicket(item) && changingSends.none(item::sameSend)
     private fun takeBack(accountId: String, inDrafts: String, action: suspend () -> Draft?): Job {
         // Always recover the draft. A new compose request or mailbox change only supersedes opening it.
         val version = composeVersion
@@ -1638,12 +1638,17 @@ internal class Mailbox(
     /** Takes a message back out of the outbox, if it has not started sending. */
     fun recover(item: Outbox) {
         if (!scope.isActive || removing || account(item.accountId) == null || (filter != null && filter != item.accountId) ||
-            item.state !in setOf("queued", "failed") || item.ticket.isBlank() || !canChangeSend(item)) return
+            item.state !in setOf("queued", "failed") || !canChangeSend(item)) return
         sendNotices.retire(item)
         changingSends += item
         val previous = notice
         takeBack(item.accountId, "Not sent. The message is in Drafts.") {
-            try { engine.cancelSend(item) } catch (e: MailError) {
+            try {
+                val draft = engine.cancelSend(item)
+                // Cancellation is confirmed even if the next overview fails. Keep a later enqueue.
+                outbox = outbox.filterNot(item::sameSend)
+                draft
+            } catch (e: MailError) {
                 val problem = when (e.code) {
                     "conflict" -> "Send changed elsewhere. Check Drafts and Outbox."
                     "uncertain", "sending" -> MailError("sending").description
@@ -1658,7 +1663,7 @@ internal class Mailbox(
     /** Moves a queued message to another time. It never leaves the outbox. */
     fun reschedule(item: Outbox, until: Long) {
         if (!scope.isActive || removing || account(item.accountId) == null || (filter != null && filter != item.accountId) ||
-            item.state != "queued" || item.ticket.isBlank() || until == item.due || !canChangeSend(item)) return
+            item.state != "queued" || until == item.due || !canChangeSend(item)) return
         if (until < now() + 10) { notice = Notice("Choose a future time."); return }
         // Hide Undo while the write is pending. A rejected date keeps the original deadline.
         val previous = notice

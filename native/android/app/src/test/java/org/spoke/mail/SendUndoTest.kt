@@ -540,6 +540,39 @@ class SendUndoTest {
         assertEquals(1, host.fake.operations("rescheduleSend").size)
     }
 
+    @Test fun canceledReplyLeavesOutboxEvenIfReloadFails() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        val reply = queueReply(host, vm, "work")
+        val item = vm.outbox.single()
+        host.fake.failures["mailboxOverview"] = "storage"
+        vm.recover(item)
+        runCurrent()
+        assertEquals(reply, vm.editor?.draft)
+        assertEquals("storage", vm.boxProblem)
+        assertTrue(vm.outbox.isEmpty())
+        assertEquals(1, host.fake.operations("cancelSend").size)
+        assertNull(vm.sendUndo)
+    }
+
+    @Test fun cancelingAReplyAndMovingOnRestoresOneDraftWithoutTakingOverTheReader() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        val draft = queueReply(host, vm, "work")
+        val item = vm.outbox.single()
+        val source = requireNotNull(vm.opened)
+        vm.recover(item)
+        vm.recover(item)
+        vm.open(source)
+        runCurrent()
+        assertEquals(1, host.fake.operations("cancelSend").size)
+        assertEquals(draft, host.fake.drafts[draft.id])
+        assertEquals(draft.id, vm.drafts.single().id)
+        assertTrue(vm.outbox.isEmpty())
+        assertNull(vm.editor)
+        assertEquals(source, vm.opened)
+    }
+
     @Test fun aLateTimeChangeKeepsTheMailboxAndActionThatFollowedIt() = runTest {
         val host = testHost()
         val vm = open(host)

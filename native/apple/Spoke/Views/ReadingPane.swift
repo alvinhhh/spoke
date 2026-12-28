@@ -656,6 +656,13 @@ struct ReplyTools: View {
             || model.replyReview != nil || model.editor != nil || model.pendingEditor != nil
             || model.selecting || !MailCommand.reply.available(in: model)
         VStack(alignment: .leading, spacing: 4) {
+            #if os(macOS)
+            // Keep one set of actions, menus and shortcut hints as the column narrows.
+            WrappingLayout(spacing: besideList ? 4 : 6) {
+                actions(account: account, showAll: showAll, horizontal: true)
+            }
+            .disabled(disabled)
+            #else
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: besideList ? 4 : 6) {
                     actions(account: account, showAll: showAll, horizontal: true)
@@ -671,7 +678,6 @@ struct ReplyTools: View {
                 }
             }
             .disabled(disabled)
-            #if os(iOS)
             HStack(spacing: 8) {
                 ReaderFiling(row: row)
                 Spacer(minLength: 0)
@@ -716,7 +722,11 @@ struct ReplyTools: View {
             HStack(spacing: 7) {
                 Label(title, systemImage: command.spec.1)
                     .labelStyle(.titleAndIcon)
+                    #if os(macOS)
+                    .fixedSize(horizontal: false, vertical: true)
+                    #else
                     .fixedSize(horizontal: horizontal, vertical: true)
+                    #endif
                 #if os(macOS)
                 if horizontal {
                     Text(command == .reply && model.readerVisible ? "↩" : command.spec.2)

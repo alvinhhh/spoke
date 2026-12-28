@@ -251,13 +251,14 @@ struct ContactSidebar: View {
         VStack(alignment: .leading, spacing: 6) {
             Text(verbatim: row.subject).font(.headline).lineLimit(3).padding(.bottom, 10)
             command(.reply)
-            command(.replyAll)
+            if MailCommand.replyAll.available(in: model) { command(.replyAll) }
             command(.forward)
             command(.summarize)
             Divider().padding(.vertical, 8)
             command(.snooze)
             command(.move)
-            command(.archive)
+            if MailCommand.archive.available(in: model) { command(.archive) }
+            if MailCommand.moveToInbox.available(in: model) { command(.moveToInbox) }
             section("Group").padding(.top, 20)
             Menu {
                 ForEach([MailView.important, .needsReply, .waiting, .newsletters]) { group in
@@ -282,7 +283,7 @@ struct ContactSidebar: View {
                 let name = item == .reply && model.accounts.count > 1 ? model.currentAccount?.shortName : nil
                 Text(verbatim: item.label(in: model) + (name.map { " · " + $0 } ?? "")).lineLimit(1)
                 Spacer(minLength: 0)
-                Text(item.spec.2).font(.system(size: 11, design: .monospaced)).foregroundStyle(MailColor.secondary)
+                Text(item.shortcut(in: model)).font(.system(size: 11, design: .monospaced)).foregroundStyle(MailColor.secondary)
             }
             .font(.system(size: 13)).padding(.horizontal, 6).frame(minHeight: 28).contentShape(Rectangle())
         }

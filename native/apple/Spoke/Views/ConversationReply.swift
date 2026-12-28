@@ -41,6 +41,7 @@ struct ConversationReply: View {
         GeometryReader { area in
             let comparing = source.map { $0.earlier > 0 && session.expandedHistory == ReplyBoundary($0.message) } ?? false
             let top: CGFloat = expanded || area.size.height < 600 ? 36 : DesktopColumns.bar
+            let showsBack = !expanded && top == DesktopColumns.bar
             let available = max(0, area.size.height - top - 16)
             let editor = expanded ? available : Self.editorHeight(in: available, comparing: comparing)
             let original = max(0, available - editor)
@@ -57,7 +58,8 @@ struct ConversationReply: View {
                 ComposeHost(session: session)
                     .environment(\.inlineReply, InlineReplyLayout(expanded: expanded, leading: inset,
                         originalSubject: source?.message.subject,
-                        headerVisible: !expanded && source.map { ReplyBoundary($0.message) == visibleHeader } == true) {
+                        headerVisible: !expanded && source.map { ReplyBoundary($0.message) == visibleHeader } == true,
+                        hasBackButton: showsBack) {
                         session.expandedReply.toggle()
                     })
                     .frame(height: editor)
@@ -73,18 +75,18 @@ struct ConversationReply: View {
             .padding(.top, top)
             .frame(width: area.size.width, height: area.size.height, alignment: .top)
             .overlay(alignment: .topLeading) {
-                if !expanded && top == DesktopColumns.bar {
+                if showsBack {
                     Button { session.finish(discard: false, in: model) } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
-                            Text("Back").font(.system(size: 13, weight: .medium))
+                            Text("Close reply").font(.system(size: 13, weight: .medium))
                         }
                         .foregroundStyle(MailColor.read)
                         .padding(.horizontal, 8).frame(height: 28).contentShape(Rectangle())
                     }
                     .buttonStyle(QuietButton())
-                    .accessibilityLabel("Back and keep draft")
-                    .help("Back and keep draft  Esc")
+                    .accessibilityLabel("Close reply and keep draft")
+                    .help("Close reply and keep draft  Esc")
                     .accessibilityIdentifier("reply.back")
                     .frame(height: top)
                     .padding(.leading, besideList ? 14 : navigationInset)

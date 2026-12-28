@@ -5,6 +5,7 @@ struct Notice: Identifiable {
     let id = UUID()
     var message: String
     var receipt: String?
+    var sendDeadline: ContinuousClock.Instant?
 }
 
 @MainActor @Observable
@@ -110,6 +111,9 @@ final class Workspace {
             guard selection != oldValue else { return }
             invalidateDraftVisit()
             selectionVersion &+= 1
+            #if os(macOS)
+            releaseReaderFrame()
+            #endif
             waitingMessages = nil
             pendingRead = nil
             refreshAfterRead = nil
@@ -354,6 +358,9 @@ final class Workspace {
     }
     var readerPresented = false {
         didSet {
+            #if os(macOS)
+            if !readerPresented { releaseReaderFrame() }
+            #endif
             if readerPresented != oldValue { invalidateDraftVisit() }
             if !readerPresented && !showsSplitReader { revealLatest() }
         }
@@ -1189,6 +1196,9 @@ final class Workspace {
     func finishThreadRead(_ response: Result<[MailMessage], Error>, for key: MailKey, generation: Int) {
         guard !Task.isCancelled, generation == messageGeneration, key == selection else { return }
         pendingRead = nil
+        #if os(macOS)
+        releaseReaderFrame()
+        #endif
         defer {
             if refreshAfterRead == key {
                 refreshAfterRead = nil
@@ -1272,9 +1282,30 @@ final class Workspace {
         }
     }
 
+    #if os(macOS)
+    // Keyboard routing and the contact panel follow the new selection immediately.
+    // Give a local read one frame to arrive before laying out an empty conversation.
+    private var readerFrame: Task<Void, Never>?
+    var drawsReader: Bool { readerPresented && readerFrame == nil }
+
+    private func releaseReaderFrame() {
+        guard let readerFrame else { return }
+        readerFrame.cancel()
+        self.readerFrame = nil
+    }
+    #endif
+
     func readSelection() {
         guard selectedRow != nil else { return }
         #if os(macOS)
+        if !readerPresented, !showsSplitReader, pendingRead == selection, messages.isEmpty {
+            readerFrame = Task { [weak self] in
+                do { try await Task.sleep(for: .milliseconds(14)) }
+                catch { return }
+                guard !Task.isCancelled else { return }
+                self?.readerFrame = nil
+            }
+        }
         readerPresented = true
         #else
         presentMobileReader()
@@ -1823,7 +1854,8 @@ final class Workspace {
 
     func announce(_ text: String, receipt: String? = nil, for time: Duration = .seconds(6)) {
         noticeTask?.cancel()
-        notice = Notice(message: text, receipt: receipt)
+        let deadline = receipt.flatMap { id in undoEntries.last(where: { $0.id == id })?.send?.deadline }
+        notice = Notice(message: text, receipt: receipt, sendDeadline: deadline)
         #if os(iOS)
         if UIAccessibility.isVoiceOverRunning {
             UIAccessibility.post(notification: .announcement, argument: receipt == nil ? text : text + ". Undo available.")
@@ -2866,7 +2898,9 @@ extension Workspace {
         let time = Duration.seconds(remaining)
         let overlap = undoEntries.contains { $0.send != nil }
         sendNumber = overlap ? sendNumber + 1 : 1
-        let title = scheduled ? "Scheduled" : "Sending…"
+        let title = intent == .sendAndDone
+            ? (scheduled ? "Scheduled · Done after sending" : "Sending, then Done")
+            : (scheduled ? "Scheduled" : "Sending…")
         let label = overlap ? "\(title) #\(sendNumber)" : title
         let send = QueuedSend(account: session.account, ticket: item.ticket, draftId: item.draftId,
                               sender: session.sender, thread: session.replyThread, revision: session.draft.revision,

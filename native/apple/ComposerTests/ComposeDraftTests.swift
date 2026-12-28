@@ -14,9 +14,17 @@ final class ComposeDraftTests: XCTestCase {
         var draft = ComposeDraft(id: "d", accountId: "work", threadId: "thread", to: "a@b.co")
         XCTAssertTrue(ComposerSendIntent.sendAndDone.isAvailable(for: draft, isForward: false))
         XCTAssertFalse(ComposerSendIntent.sendAndDone.isAvailable(for: draft, isForward: true))
+        XCTAssertEqual(ComposerSendIntent.sendAndDone.title(for: draft), "Send & Done")
         draft.sendAt = now.unixSeconds
-        XCTAssertFalse(ComposerSendIntent.sendAndDone.isAvailable(for: draft, isForward: false))
+        XCTAssertTrue(ComposerSendIntent.sendAndDone.isAvailable(for: draft, isForward: false))
+        XCTAssertFalse(ComposerSendIntent.sendAndDone.isAvailable(for: draft, isForward: true))
         XCTAssertTrue(ComposerSendIntent.send.isAvailable(for: draft, isForward: false))
+        XCTAssertEqual(ComposerSendIntent.send.title(for: draft), "Schedule")
+        let confirmation = ComposerSendConfirmation(draft: draft, intent: .sendAndDone)
+        XCTAssertEqual(confirmation.action, "Schedule & Done")
+        XCTAssertFalse(confirmation.approves(draft, intent: .send))
+        draft.sendAt = now.unixSeconds + 60
+        XCTAssertFalse(confirmation.approves(draft, intent: .sendAndDone))
         draft.sendAt = nil
         draft.threadId = nil
         XCTAssertFalse(ComposerSendIntent.sendAndDone.isAvailable(for: draft, isForward: false))

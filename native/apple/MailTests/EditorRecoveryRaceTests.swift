@@ -249,12 +249,12 @@ final class EditorRecoveryRaceTests: XCTestCase {
         XCTAssertNil(ordinary?.acknowledgeMissing)
     }
 
-    func testSendAndDoneRejectsNewForwardAndScheduledDraftsBeforeQueue() async throws {
+    func testSendAndDoneRejectsNewAndForwardedDraftsAndKeepsReplySchedule() async throws {
         let (base, _) = try await reply()
-        for (thread, forward, scheduled) in [(nil as String?, false, false), (nil, true, false), (base.replyThread, false, true)] {
+        for (forward, scheduled) in [(false, false), (false, true), (true, false), (true, true)] {
             var draft = base.draft
             draft.body = "Ready"
-            draft.threadId = thread
+            draft.threadId = nil
             draft.sendAt = scheduled ? Date.now.addingTimeInterval(3600).unixSeconds : nil
             let editor = EditorSession(engine: base.engine, draft: draft, account: base.account,
                                        sender: base.sender, existing: false, isForward: forward)
@@ -267,6 +267,9 @@ final class EditorRecoveryRaceTests: XCTestCase {
         let scheduled = try await refuse(base, code: "storage", acknowledging: false, expecting: "storage")
         XCTAssertEqual(scheduled?.op, "queue")
         XCTAssertEqual(scheduled?.draft?.sendAt, base.draft.sendAt)
+        let done = try await refuse(base, intent: .sendAndDone, code: "storage", acknowledging: false, expecting: "storage")
+        XCTAssertEqual(done?.op, "queueAndDone")
+        XCTAssertEqual(done?.draft?.sendAt, base.draft.sendAt)
     }
 
     func testMissingDraftIsSentOnlyAfterApprovalOfTheExactRevision() async throws {

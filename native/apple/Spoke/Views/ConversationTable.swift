@@ -992,7 +992,8 @@ private final class InboxRow: NSView {
             count += 1
             tool.isEnabled = entry.enabled && command.available(row, in: entry.model)
             tool.toolTip = command == .archive ? "Done (Archive)  E" : label
-            tool.configure(symbol: command.icon(row), label: label, tint: NSColor(MailColor.ink)) {
+            let symbol = command == .archive ? "checkmark.circle" : command.icon(row)
+            tool.configure(symbol: symbol, label: label, tint: NSColor(MailColor.ink)) {
                 command.run(row, in: entry.model)
             }
         }

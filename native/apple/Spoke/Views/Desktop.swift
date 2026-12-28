@@ -124,7 +124,7 @@ struct DesktopMail: View {
     @State private var activatingSearch = false
 
     var body: some View {
-        let reading = !split && model.readerPresented && model.selectedRow != nil
+        let reading = !split && model.drawsReader && model.selectedRow != nil
         let replying = model.editor?.replyThread != nil
         GeometryReader { layout in
             // Preserve the user's wide layout when a smaller window needs the room for the message.

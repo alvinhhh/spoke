@@ -21,6 +21,32 @@ final class ReaderActionContextTests: XCTestCase {
         try XCTUnwrap(ReaderActionContext(key: key, messages: [message], account: account)).showsReplyAll
     }
 
+    @MainActor
+    func testPaletteUsesTheLatestVisibleRecipientsAndBothReplyRoutes() {
+        let mail = Workspace()
+        mail.accounts = [account]
+        mail.selection = key
+        mail.messages = [message(cc: ["team@example.test"], bcc: ["hidden@example.test"])]
+        let direct = MailCommand.palette(in: mail)
+        XCTAssertTrue(direct.contains(.reply))
+        XCTAssertTrue(direct.contains(.replyFrom))
+        XCTAssertTrue(direct.contains(.forward))
+        XCTAssertFalse(direct.contains(.replyAll))
+        XCTAssertFalse(direct.contains(.replyAllFrom))
+        XCTAssertFalse(direct.contains(.undo))
+
+        mail.messages.append(message("group", cc: ["other@example.test"]))
+        let group = MailCommand.palette(in: mail)
+        XCTAssertTrue(group.contains(.replyAll))
+        XCTAssertTrue(group.contains(.replyAllFrom))
+        mail.messages.append(message("direct"))
+        XCTAssertEqual(MailCommand.palette(in: mail), direct)
+        mail.selection = MailKey(accountId: "personal", threadId: "quote")
+        let other = MailCommand.palette(in: mail)
+        XCTAssertFalse(other.contains(.reply))
+        XCTAssertFalse(other.contains(.forwardFrom))
+    }
+
     func testDirectReplyDoesNotOfferRedundantReplyAll() throws {
         XCTAssertFalse(try showsAll(message()))
         XCTAssertFalse(try showsAll(message(to: ["TEAM@example.test"], cc: ["ME@example.test"])))

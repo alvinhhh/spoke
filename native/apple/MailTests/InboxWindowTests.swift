@@ -2824,6 +2824,112 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertLessThanOrEqual(top + frame.height, clip.bounds.height + 0.5, "Clipped below", file: file, line: number)
     }
 
+    private func message(in view: NSView) -> MessageTextView? {
+        if let text = view as? MessageTextView { return text }
+        for child in view.subviews {
+            if let text = message(in: child) { return text }
+        }
+        return nil
+    }
+
+    func testSendAndDoneFromTheReadingPaneReturnsToMailAndUndoRestoresTheReply() async throws {
+        try await exerciseReplyShortcut(andDone: true)
+    }
+
+    func testCommandReturnSendsWithoutDoneAndOtherReturnCombinationsStayInTheEditor() async throws {
+        try await exerciseReplyShortcut(andDone: false)
+    }
+
+    func testScheduleAndDoneKeepsTheTimeWhenUndoRestoresTheReply() async throws {
+        try await exerciseReplyShortcut(andDone: true, scheduled: true)
+    }
+
+    private func exerciseReplyShortcut(andDone: Bool, scheduled: Bool = false) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        let suite = "Spoke.SendTests." + UUID().uuidString
+        let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { settings.removePersistentDomain(forName: suite) }
+        settings.set(true, forKey: "readerBesideList")
+        let root = NSHostingView(rootView: RootView().environment(mail).defaultAppStorage(settings))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1350, height: 805),
+                              styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.appearance = NSAppearance(named: .aqua)
+        window.contentView = root
+        window.orderForLayout()
+        defer { window.close() }
+        try await ready { mail.showsSplitReader }
+        mail.compose(.reply)
+        try await ready { mail.editor != nil && self.message(in: root) != nil }
+        let editor = try XCTUnwrap(mail.editor)
+        let view = try XCTUnwrap(message(in: root))
+        XCTAssertTrue(window.makeFirstResponder(view))
+        let reply = "Yes, please go ahead with the revised quote."
+        view.insertText(reply, replacementRange: NSRange(location: 0, length: 0))
+        try await ready { editor.draft.body.hasPrefix(reply) }
+        func pressReturn(_ modifiers: NSEvent.ModifierFlags, repeating: Bool = false) throws -> Bool {
+            let event = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: modifiers,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, characters: "\r", charactersIgnoringModifiers: "\r", isARepeat: repeating, keyCode: 36))
+            return window.performKeyEquivalent(with: event)
+        }
+        if !andDone {
+            XCTAssertFalse(try pressReturn(.command, repeating: true))
+            XCTAssertFalse(try pressReturn([.command, .option]))
+            XCTAssertFalse(try pressReturn([.command, .control]))
+            view.setMarkedText("確認", selectedRange: NSRange(location: 2, length: 0),
+                               replacementRange: NSRange(location: 0, length: 0))
+            XCTAssertTrue(view.hasMarkedText())
+            XCTAssertFalse(try pressReturn(.command))
+            XCTAssertFalse(try pressReturn([.command, .shift]))
+            view.insertText(reply, replacementRange: NSRange(location: 0, length: 2 + reply.utf16.count))
+            try await ready { !view.hasMarkedText() && editor.draft.body.hasPrefix(reply) }
+
+            XCTAssertFalse(try pressReturn([.command, .control, .shift]))
+            XCTAssertTrue(mail.editor === editor)
+            let unchanged: [MailQueue] = try await engine.call(.init(op: "outbox"))
+            XCTAssertTrue(unchanged.isEmpty)
+        }
+        if scheduled {
+            editor.draft.sendAt = Date.now.addingTimeInterval(3600).unixSeconds
+            editor.draft.revision += 1
+            try await editor.flush()
+            try await record(window, "scheduled-reply")
+        }
+        let snapshot = editor.draft
+        XCTAssertTrue(try pressReturn(andDone ? [.command, .shift] : .command))
+        try await ready(waitingFor: "Undo after submitting the reply") { mail.editor == nil && mail.canUndo }
+        let notice = try XCTUnwrap(mail.notice)
+        XCTAssertGreaterThan(try XCTUnwrap(notice.sendDeadline), ContinuousClock.now)
+        XCTAssertTrue(window.sheets.isEmpty)
+        if scheduled {
+            XCTAssertEqual(notice.message, "Scheduled · Done after sending")
+            let outbox: [MailQueue] = try await engine.call(.init(op: "outbox"))
+            XCTAssertEqual(outbox.map(\.due), [try XCTUnwrap(snapshot.sendAt)])
+        } else {
+            XCTAssertEqual(notice.message, andDone ? "Sending, then Done" : "Sending…")
+            if andDone { try await record(window, "send-undo") }
+        }
+        mail.undoLast(try XCTUnwrap(mail.notice?.receipt))
+        try await ready { mail.editor != nil && self.message(in: root) != nil }
+        let restored = try XCTUnwrap(mail.editor)
+        XCTAssertTrue(restored.draft.matchesWrite(snapshot))
+        XCTAssertEqual(restored.sender, editor.sender)
+        let pending: [MailQueue] = try await engine.call(.init(op: "outbox"))
+        XCTAssertTrue(pending.isEmpty)
+        restored.finish(discard: false, in: mail)
+        try await ready { mail.editor == nil && !mail.fetching }
+        await engine.shutdown()
+    }
+
     func testInlineReplyKeepsItsTextViewCaretAndUndoHistory() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -2845,14 +2951,6 @@ final class InboxWindowTests: XCTestCase {
         window.setContentSize(NSSize(width: 1216, height: 772))
         window.orderForLayout()
         defer { window.close() }
-        func message(in view: NSView) -> MessageTextView? {
-            if let text = view as? MessageTextView { return text }
-            for child in view.subviews {
-                if let text = message(in: child) { return text }
-            }
-            return nil
-        }
-
         mail.readSelection()
         mail.compose(.reply)
         try await ready { mail.editor != nil && message(in: root) != nil }

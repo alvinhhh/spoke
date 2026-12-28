@@ -18,6 +18,25 @@ final class CommandPaletteTests: XCTestCase {
         return (mail, monitor)
     }
 
+    func testPaletteFollowsTheReturnTargetAndOnlyOffersPossibleFilingActions() {
+        let (model, _) = inbox()
+        let inbox = MailCommand.palette(in: model)
+        XCTAssertTrue(inbox.contains(.open))
+        XCTAssertTrue(inbox.contains(.archive))
+        XCTAssertFalse(inbox.contains(.moveToInbox))
+        XCTAssertEqual(MailCommand.reply.shortcut(in: model), "R")
+        model.readerPresented = true
+        XCTAssertFalse(MailCommand.palette(in: model).contains(.open))
+        XCTAssertEqual(MailCommand.reply.shortcut(in: model), "↩ / R")
+        model.readerPresented = false
+        model.selection = nil
+        let empty = MailCommand.palette(in: model)
+        XCTAssertFalse(empty.contains(.archive))
+        XCTAssertFalse(empty.contains(.trash))
+        XCTAssertEqual(empty.first, .compose)
+        XCTAssertEqual(empty.count, Set(empty).count)
+    }
+
     func testLayoutSearchTogglesThePresentedPreferenceAndNamesTheNextAction() {
         let (model, _) = inbox()
         let cases: [(MailCommand, String)] = [

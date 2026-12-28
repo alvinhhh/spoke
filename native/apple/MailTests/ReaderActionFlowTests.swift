@@ -35,6 +35,56 @@ final class ReaderActionFlowTests: XCTestCase {
         try await ready { !mail.fetching && (mail.selection == nil || !mail.messages.isEmpty) }
     }
 
+    func testReaderPresentsCachedMailOnceAndEscapeCancelsPendingPresentation() async throws {
+        try await withInbox { mail, _ in
+            let current = try XCTUnwrap(mail.selection)
+            let messages = mail.messages
+            mail.readSelection()
+            XCTAssertTrue(mail.drawsReader)
+            XCTAssertTrue(mail.escapeInbox())
+
+            let next = try XCTUnwrap(mail.rows.first { $0.id != current }?.id)
+            let stale = try XCTUnwrap(mail.beginThreadRead(next, showMobile: false))
+            mail.readSelection()
+            XCTAssertTrue(mail.readerVisible)
+            XCTAssertFalse(mail.drawsReader)
+            XCTAssertNil(mail.contactVisit(for: next))
+            XCTAssertTrue(mail.escapeInbox())
+            mail.finishThreadRead(.failure(MailFailure(code: "storage")), for: next, generation: stale)
+            XCTAssertFalse(mail.readerPresented)
+
+            let active = try XCTUnwrap(mail.beginThreadRead(current, showMobile: false))
+            mail.readSelection()
+            mail.finishThreadRead(.failure(MailFailure(code: "storage")), for: next, generation: stale)
+            XCTAssertFalse(mail.drawsReader)
+            mail.finishThreadRead(.success(messages), for: current, generation: active)
+            XCTAssertTrue(mail.drawsReader)
+            XCTAssertEqual(mail.messages, messages)
+            XCTAssertNil(mail.threadFailure)
+        }
+    }
+
+    func testReaderDoesNotWaitForASlowReadOrHideAnError() async throws {
+        try await withInbox { mail, _ in
+            let next = try XCTUnwrap(mail.rows.first { $0.id != mail.selection }?.id)
+            let generation = try XCTUnwrap(mail.beginThreadRead(next, showMobile: false))
+            mail.readSelection()
+            XCTAssertFalse(mail.drawsReader)
+            try await ready { mail.drawsReader }
+            XCTAssertTrue(mail.messages.isEmpty)
+            mail.finishThreadRead(.failure(MailFailure(code: "storage")), for: next, generation: generation)
+            XCTAssertTrue(mail.drawsReader)
+            XCTAssertNotNil(mail.threadFailure)
+            XCTAssertTrue(mail.escapeInbox())
+
+            let retry = try XCTUnwrap(mail.beginThreadRead(next, showMobile: false))
+            mail.readSelection()
+            mail.finishThreadRead(.failure(MailFailure(code: "storage")), for: next, generation: retry)
+            XCTAssertTrue(mail.drawsReader)
+            XCTAssertNotNil(mail.threadFailure)
+        }
+    }
+
     func testMixedInboxSeparatesNewSendersFromTheReceivingMailbox() async throws {
         try await withInbox { mail, _ in
             let work = try XCTUnwrap(mail.accounts.first { $0.id == "work" })

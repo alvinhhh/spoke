@@ -13,6 +13,7 @@ struct InlineReplyLayout {
 
     /// Its sender and time can be read right above the reply.
     var headerVisible = true
+    var hasBackButton = false
     var showsOriginal: Bool { !expanded && headerVisible && originalSubject != nil }
 
     func canFold(_ draft: ComposeDraft) -> Bool {

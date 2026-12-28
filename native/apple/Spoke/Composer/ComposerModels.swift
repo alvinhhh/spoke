@@ -132,7 +132,12 @@ enum ComposerSendIntent: Equatable, Sendable {
     var operation: String { self == .sendAndDone ? "queueAndDone" : "queue" }
 
     func isAvailable(for draft: ComposeDraft, isForward: Bool) -> Bool {
-        self == .send || (!isForward && draft.threadId?.isEmpty == false && draft.sendAt == nil)
+        self == .send || (!isForward && draft.threadId?.isEmpty == false)
+    }
+
+    func title(for draft: ComposeDraft) -> String {
+        let action = draft.sendAt == nil ? "Send" : "Schedule"
+        return self == .sendAndDone ? action + " & Done" : action
     }
 }
 
@@ -140,6 +145,8 @@ enum ComposerSendIntent: Equatable, Sendable {
 struct ComposerSendConfirmation {
     let draft: ComposeDraft
     let intent: ComposerSendIntent
+
+    var action: String { intent.title(for: draft) }
 
     func approves(_ snapshot: ComposeDraft, intent: ComposerSendIntent) -> Bool {
         self.intent == intent && draft.matchesWrite(snapshot)

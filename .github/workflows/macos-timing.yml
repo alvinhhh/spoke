@@ -6,6 +6,10 @@ on:
     paths:
       - .github/workflows/macos-timing.yml
       - native/apple/Spoke/Benchmarks/**
+      - native/apple/Spoke/Mail/Workspace.swift
+      - native/apple/Spoke/Views/ConversationTable.swift
+      - native/apple/Spoke/Views/Desktop.swift
+      - native/apple/Spoke/Views/ReadingPane.swift
       - tools/benchmark-report.py
 permissions:
   contents: read

@@ -1,5 +1,26 @@
 import SwiftUI
 
+/// Uses the outbox's undo deadline, including when another notice briefly covers it.
+private struct SendUndoProgress: View {
+    let deadline: ContinuousClock.Instant
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        if !reduceMotion {
+            TimelineView(.periodic(from: .now, by: 0.2)) { _ in
+                let remaining = ContinuousClock.now.duration(to: deadline) / .seconds(10)
+                Capsule()
+                    .fill(MailColor.paper.opacity(0.65))
+                    .scaleEffect(x: min(1, max(0, remaining)), anchor: .leading)
+            }
+            .frame(height: 2)
+            .padding(.horizontal, 12)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+}
+
 struct RootView: View {
     #if os(iOS)
     @ScaledMetric(relativeTo: .callout) private var noticeClearance = MobileInboxMetrics.composeClearance
@@ -76,6 +97,9 @@ struct RootView: View {
                 .background { BenchmarkMarker(.notice(notice.id, model.rows.map(\.id))) }
                 #endif
                 .background(MailColor.ink, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .overlay(alignment: .bottom) {
+                    if let deadline = notice.sendDeadline { SendUndoProgress(deadline: deadline) }
+                }
                 .shadow(color: .black.opacity(0.17), radius: 12, y: 4)
                 .padding(.horizontal)
                 #if os(iOS)

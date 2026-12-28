@@ -148,6 +148,19 @@ enum MailCommand: String, CaseIterable, Identifiable {
         default: return true
         }
     }
+    @MainActor static func palette(in model: Workspace) -> [MailCommand] {
+        var commands = allCases.filter { $0 != .help && $0.available(in: model) }
+        #if os(macOS)
+        if model.activeKeys.count == 1 {
+            commands.removeAll { $0 == .compose }
+            // Keep Reply first even in Done, where archive isn't available.
+            let index = commands.firstIndex { $0 == .archive || $0 == .star } ?? commands.endIndex
+            commands.insert(.compose, at: index)
+        }
+        #endif
+        return commands
+    }
+
     @MainActor func run(in model: Workspace, visibility: Binding<Bool>? = nil) {
         guard available(in: model) else { return }
         switch self {
@@ -356,36 +369,23 @@ struct Palette: View {
             clearHover()
             search = value
             // A field editor can send Return before SwiftUI renders the new results.
-            selected = filtered.first { $0.available(in: model) }
+            selected = filtered.first
         })
     }
 
     private var filtered: [MailCommand] {
         let terms = search.split(whereSeparator: \.isWhitespace)
-        var commands = MailCommand.allCases
-        if !MailCommand.replyFrom.available(in: model) {
-            commands.removeAll { $0 == .replyFrom || $0 == .replyAllFrom || $0 == .forwardFrom }
-        }
-        if !MailCommand.followUpDone.available(in: model) {
-            commands.removeAll { $0 == .followUpDone || $0 == .followUpLater }
-        }
+        var commands = MailCommand.palette(in: model)
         #if os(macOS)
-        if model.readerVisible { commands.removeAll { $0 == .open } }
-        if model.readerPresented && !model.showsSplitReader { commands.removeAll { $0 == .mark } }
         if contact == nil { commands.removeAll { $0 == .contactSidebar } }
-        if model.activeKeys.count == 1 {
-            // Keep the order stable while a selected conversation is loading.
-            commands.removeAll { $0 == .compose }
-            commands.insert(.compose, at: commands.firstIndex(of: .archive) ?? commands.endIndex)
-        }
         #endif
-        if !terms.isEmpty {
+        if !terms.isEmpty, let index = commands.firstIndex(of: .trash) {
             // "Move" should offer filing before Move to Trash.
-            commands.removeAll { $0 == .trash }
+            commands.remove(at: index)
             commands.append(.trash)
         }
         return commands.filter {
-            $0 != .help && $0.matches(terms, in: model, isShown: visibility($0)?.wrappedValue)
+            $0.matches(terms, in: model, isShown: visibility($0)?.wrappedValue)
         }
     }
 
@@ -399,8 +399,7 @@ struct Palette: View {
 
     var body: some View {
         let matches = filtered
-        let enabled = matches.filter { $0.available(in: model) }
-        let active = selected.flatMap { enabled.contains($0) ? $0 : nil } ?? enabled.first
+        let active = selected.flatMap { matches.contains($0) ? $0 : nil } ?? matches.first
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "command").frame(width: 20).foregroundStyle(MailColor.secondary)
@@ -454,8 +453,10 @@ struct Palette: View {
                     }.padding(6)
                 }
                 .onChange(of: active) { if let active { scroll.scrollTo(active.id) } }
-                .onChange(of: matches) {
+                .onChange(of: matches, initial: true) {
+                    // A late message can add recipient choices above the current row.
                     clearHover()
+                    selected = active
                     if let active { scroll.scrollTo(active.id) }
                 }
             }
@@ -463,11 +464,6 @@ struct Palette: View {
         #if os(iOS)
         .onAppear { focused = true }
         #endif
-        .onChange(of: enabled, initial: true) {
-            // Loading a conversation can insert address choices above the current row.
-            clearHover()
-            selected = active
-        }
         #if os(macOS)
         .onExitCommand { model.sheet = nil }
         .frame(width: 492, height: min(425, max(112, (selectionLabel == nil ? 59 : 85) + CGFloat(matches.count) * 34)))
@@ -481,13 +477,12 @@ struct Palette: View {
 
     private func row(_ command: MailCommand, active: Bool) -> some View {
         let name = command.label(in: model, isShown: visibility(command)?.wrappedValue)
-        let enabled = command.available(in: model)
         return Button { run(command) } label: {
             HStack(spacing: 10) {
                 Image(systemName: command.spec.1).frame(width: 20)
-                    .foregroundStyle(enabled && active ? MailColor.focus : MailColor.secondary)
+                    .foregroundStyle(active ? MailColor.focus : MailColor.secondary)
                     .accessibilityHidden(true)
-                Text(name).foregroundStyle(enabled ? MailColor.ink : MailColor.secondary)
+                Text(name).foregroundStyle(MailColor.ink)
                 Spacer(minLength: 6)
                 #if os(macOS)
                 let keys = command.shortcut(in: model)
@@ -501,20 +496,20 @@ struct Palette: View {
             .frame(minHeight: 46)
             #endif
             .contentShape(Rectangle())
-            .background(active && enabled ? MailColor.selected : .clear, in: RoundedRectangle(cornerRadius: 5))
+            .background(active ? MailColor.selected : .clear, in: RoundedRectangle(cornerRadius: 5))
         }
-        .buttonStyle(.plain).disabled(!enabled)
+        .buttonStyle(.plain)
         .id(command.id)
         .accessibilityLabel(name).accessibilityIdentifier("commands." + command.id)
-        .accessibilityAddTraits(active && enabled ? .isSelected : [])
+        .accessibilityAddTraits(active ? .isSelected : [])
         #if os(macOS)
         .help(command.shortcutHelp(name, in: model))
-        .background(hover.command == command && enabled && !active ? MailColor.secondary.opacity(0.07) : .clear,
+        .background(hover.command == command && !active ? MailColor.secondary.opacity(0.07) : .clear,
                     in: RoundedRectangle(cornerRadius: 5))
         .onContinuousHover { phase in
             // Scrolling changes row-local coordinates even when the mouse hasn't moved.
             if case .active = phase {
-                if enabled && hover.command != command {
+                if hover.command != command {
                     hover.enter(command, at: NSEvent.mouseLocation)
                 }
             } else {
@@ -526,7 +521,7 @@ struct Palette: View {
 
     private func advance(_ delta: Int) {
         clearHover()
-        let enabled = filtered.filter { $0.available(in: model) }
+        let enabled = filtered
         guard !enabled.isEmpty else { return }
         let index = selected.flatMap { enabled.firstIndex(of: $0) } ?? 0
         let next = enabled[(index + delta + enabled.count) % enabled.count]

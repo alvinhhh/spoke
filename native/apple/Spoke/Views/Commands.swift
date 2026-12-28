@@ -90,6 +90,12 @@ enum MailCommand: String, CaseIterable, Identifiable {
 
     @MainActor func matches(_ terms: [Substring], in model: Workspace, isShown: Bool? = nil) -> Bool {
         guard !terms.isEmpty else { return true }
+        // With a conversation selected, a bare filing command must never
+        // navigate away or complete a follow-up when filing is unavailable.
+        if terms.count == 1, model.selection != nil || !model.marked.isEmpty {
+            let term = terms[0].lowercased()
+            if term == "done" || term == "archive" { return self == .archive }
+        }
         let name = label(in: model, isShown: isShown)
         if self == .read {
             // Searching for “mark read” must not offer “Mark as unread”.
@@ -106,7 +112,7 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .clearSelection: aliases = "Deselect all cancel selection"
         #endif
         case .archive: aliases = "Archive"
-        case .done: aliases = "Archive"
+        case .done: aliases = "Archived"
         case .moveToInbox: aliases = "Restore"
         case .trash: aliases = "Delete"
         case .settings: aliases = "Preferences"
@@ -375,10 +381,24 @@ struct PaletteHover {
 }
 #endif
 
+enum PaletteSelection {
+    case initial
+    case selected(MailCommand?)
+
+    // Only opening the palette or editing the query picks a default.
+    // A refresh may remove the Return target, but cannot substitute another.
+    func active(in matches: [MailCommand]) -> MailCommand? {
+        switch self {
+        case .initial: return matches.first
+        case .selected(let command): return command.flatMap { matches.contains($0) ? $0 : nil }
+        }
+    }
+}
+
 struct Palette: View {
     @Environment(Workspace.self) private var model
     @State private var search = ""
-    @State private var selected: MailCommand?
+    @State private var selection = PaletteSelection.initial
     #if os(macOS)
     @State private var hover = PaletteHover()
     @AppStorage("readerBesideList") private var split = false
@@ -414,7 +434,7 @@ struct Palette: View {
             clearHover()
             search = value
             // A field editor can send Return before SwiftUI renders the new results.
-            selected = filtered.first
+            selection = .selected(filtered.first)
         })
     }
 
@@ -445,7 +465,7 @@ struct Palette: View {
 
     var body: some View {
         let matches = filtered
-        let active = selected.flatMap { matches.contains($0) ? $0 : nil } ?? matches.first
+        let active = selection.active(in: matches)
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "command").frame(width: 20).foregroundStyle(MailColor.secondary)
@@ -503,7 +523,7 @@ struct Palette: View {
                 .onChange(of: matches, initial: true) {
                     // A late message can add recipient choices above the current row.
                     clearHover()
-                    selected = active
+                    selection = .selected(active)
                     if let active { scroll.scrollTo(active.id) }
                 }
             }
@@ -570,14 +590,15 @@ struct Palette: View {
         clearHover()
         let enabled = filtered
         guard !enabled.isEmpty else { return }
-        let index = selected.flatMap { enabled.firstIndex(of: $0) } ?? 0
+        let current = selection.active(in: enabled)
+        let index = current.flatMap { enabled.firstIndex(of: $0) } ?? (delta > 0 ? -1 : 0)
         let next = enabled[(index + delta + enabled.count) % enabled.count]
-        selected = next
+        selection = .selected(next)
         AccessibilityNotification.Announcement(next.label(in: model, isShown: visibility(next)?.wrappedValue)).post()
     }
 
     private func submit() {
-        guard let selected else { return }
+        guard case .selected(let selected?) = selection else { return }
         run(selected)
     }
 

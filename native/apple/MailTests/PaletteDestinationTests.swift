@@ -4,6 +4,68 @@ import XCTest
 
 @MainActor
 final class PaletteDestinationTests: XCTestCase {
+    private func matches(_ query: String, in mail: Workspace) -> [MailCommand] {
+        let terms = query.split(whereSeparator: \.isWhitespace)
+        return MailCommand.palette(in: mail).filter { $0.matches(terms, in: mail) }
+    }
+
+    func testBareDoneAndArchiveNeverFallThroughWhenNewMailBlocksFiling() throws {
+        let mail = Workspace()
+        let row = MailRow(accountId: "work", threadId: "quote", sender: "Maya", subject: "Estimate",
+                          preview: "", at: 2, unread: true, starred: false, count: 2,
+                          hasAttachments: false, category: "", reason: "", folder: "inbox")
+        mail.rows = [row]
+        mail.selection = row.id
+        mail.readerPresented = true
+        let messages = [1, 2].map { index in
+            MailMessage(id: "m\(index)", accountId: "work", threadId: "quote", internetId: "",
+                        inReplyTo: "", references: [], from: "maya@example.test", senderName: "Maya",
+                        subject: "Estimate", body: "", revision: "1", to: ["me@example.test"],
+                        cc: [], at: Int64(index), attachments: [], labels: [], unread: index == 2,
+                        starred: false, folder: "inbox")
+        }
+        mail.messages = [messages[0]]
+        for query in ["Done", "Archive"] {
+            XCTAssertEqual(matches(query, in: mail), [.archive])
+        }
+        let generation = try XCTUnwrap(mail.beginThreadRead(row.id, showMobile: false))
+        mail.finishThreadRead(.success(messages), for: row.id, generation: generation)
+        XCTAssertTrue(mail.hasNewMessage)
+        for query in [" Done ", "aRCHIVE"] {
+            XCTAssertEqual(matches(query, in: mail), [], query)
+        }
+        XCTAssertFalse(MailCommand.followUpDone.matches(["done"], in: mail))
+        XCTAssertTrue(MailCommand.followUpDone.matches(["follow-up", "done"], in: mail))
+        for query in ["Go to Done", "Go to Archive", "Archived"] {
+            XCTAssertEqual(matches(query, in: mail), [.done], query)
+        }
+    }
+
+    func testDoneSearchDistinguishesDraftsAndMarkedMailFromBrowsing() {
+        let mail = Workspace()
+        let key = MailKey(accountId: "work", threadId: "quote")
+        for query in ["Done", "Archive"] {
+            mail.selection = key
+            mail.sheet = .drafts
+            XCTAssertEqual(matches(query, in: mail), [])
+            XCTAssertEqual(matches("Go to Done", in: mail), [.done])
+            mail.sheet = nil
+            mail.selection = nil
+            mail.marked = [key]
+            XCTAssertEqual(matches(query, in: mail), [])
+            mail.clearMarks()
+            XCTAssertEqual(matches(query, in: mail), [.done])
+        }
+    }
+
+    func testPaletteRefreshCannotSubstituteAnotherReturnTarget() {
+        let selection = PaletteSelection.selected(.archive)
+        XCTAssertEqual(selection.active(in: [.reply, .archive, .done]), .archive)
+        XCTAssertNil(selection.active(in: [.followUpDone, .done]))
+        XCTAssertNil(PaletteSelection.selected(nil).active(in: [.done]))
+        XCTAssertEqual(PaletteSelection.initial.active(in: [.done]), .done)
+    }
+
     func testInboxMembershipDecodesMissingNullAndExplicitValuesIndependentlyOfNewestFolder() throws {
         let base = MailRow(accountId: "work", threadId: "quote", sender: "Maya", subject: "Estimate",
                            preview: "", at: 1, unread: true, starred: false, count: 2,

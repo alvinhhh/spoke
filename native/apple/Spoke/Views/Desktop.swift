@@ -3,6 +3,10 @@ import SwiftUI
 
 #if SPOKE_TEST_HOST
 // Offscreen windows have no accessibility tree. Report the rendered hit areas to the mouse tests.
+extension EnvironmentValues {
+    @Entry var sheetControlBounds: (@MainActor @Sendable ([String: CGRect]) -> Void)?
+}
+
 struct DesktopControlBounds: PreferenceKey {
     static let defaultValue: [String: CGRect] = [:]
     static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {

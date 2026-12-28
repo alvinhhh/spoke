@@ -2930,6 +2930,12 @@ final class InboxWindowTests: XCTestCase {
     }
 
     private final class InboxTestWindow: NSWindow {
+        // A small host display otherwise caps the offscreen window at the visible desktop height.
+        var usesFixtureSize = false
+        override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+            usesFixtureSize ? frameRect : super.constrainFrameRect(frameRect, to: screen)
+        }
+
         var pointer: NSPoint?
 
         func movePointer(in scroll: NSScrollView, to point: NSPoint) throws {
@@ -3415,8 +3421,11 @@ final class InboxWindowTests: XCTestCase {
         defer { settings.removePersistentDomain(forName: suite) }
         settings.set(true, forKey: "readerBesideList")
         var controls = [String: CGRect]()
+        var sheetControls = [String: CGRect]()
+        let observeSheet: @MainActor @Sendable ([String: CGRect]) -> Void = { sheetControls = $0 }
         let observe: @MainActor ([String: CGRect]) -> Void = { controls = $0 }
         let root = NSHostingView(rootView: RootView().environment(mail).defaultAppStorage(settings)
+            .environment(\.sheetControlBounds, observeSheet)
             .coordinateSpace(name: "contentWindow")
             .ignoresSafeArea(.container, edges: .top)
             .onPreferenceChange(DesktopControlBounds.self) { frames in
@@ -3574,6 +3583,22 @@ final class InboxWindowTests: XCTestCase {
             if !andDone && path == .notice { try await record(sheet, "scheduled-outbox") }
             let content = try XCTUnwrap(sheet.contentView)
             XCTAssertLessThan(content.bounds.height, 320)
+            // Date and time formats can move these controls to another row.
+            func clickOutbox(_ name: String) async throws {
+                let id = "outbox." + name
+                var last: CGRect?
+                try await ready(waitingFor: "Visible " + id) {
+                    content.layoutSubtreeIfNeeded()
+                    guard let button = sheetControls[id], !button.isEmpty, content.bounds.contains(button) else {
+                        last = nil
+                        return false
+                    }
+                    defer { last = button }
+                    return last == button
+                }
+                let button = try XCTUnwrap(last)
+                try sheet.clickContent(button.midX, button.midY)
+            }
             if path == .reader {
                 func visiblePicker(_ view: NSView) -> NSDatePicker? {
                     if let picker = view as? NSDatePicker, !picker.visibleRect.isEmpty { return picker }
@@ -3591,9 +3616,7 @@ final class InboxWindowTests: XCTestCase {
                     let value = TimeSheet.minute(try XCTUnwrap(mail.outbox.first).date)
                     XCTAssertEqual(TimeSheet.minute(picker.dateValue), value)
                     let chosen = try XCTUnwrap(Calendar.current.date(byAdding: component, value: 1, to: value))
-                    let row = picker.convert(picker.bounds, to: content)
-                    let y = content.isFlipped ? row.midY : content.bounds.height - row.midY
-                    try sheet.clickContent(content.bounds.width - (component == .day ? 45 : 108), y)
+                    try await clickOutbox(component == .day ? "day" : "hour")
                     try await ready(waitingFor: "An adjustment changes only the time picker") {
                         visiblePicker(content)?.dateValue == chosen
                     }
@@ -3605,14 +3628,14 @@ final class InboxWindowTests: XCTestCase {
                 try await ready(waitingFor: "Change time opens the picker in one click") { visiblePicker(content) != nil }
                 if !andDone { try await record(sheet, "change-time") }
                 _ = try await advance(by: .day)
-                try sheet.clickContent(content.bounds.width - 144, content.bounds.height - 70) // Keep current time
+                try await clickOutbox("keepTime")
                 try await ready(waitingFor: "Outbox without editing") { visiblePicker(content) == nil }
                 if !andDone { try await record(sheet, "reply-outbox") }
-                try sheet.clickContent(content.bounds.width - 158, content.bounds.height - 68) // Change time
+                try await clickOutbox("changeTime")
                 let original = try XCTUnwrap(mail.outbox.first)
                 let chosen = try await advance(by: .hour)
                 if !andDone { try await record(sheet, "adjust-send-time") }
-                try sheet.clickContent(content.bounds.width - 45, content.bounds.height - 70) // Save
+                try await clickOutbox("saveTime")
                 try await ready(waitingFor: "Save replaces the queued time without opening another editor") {
                     visiblePicker(content) == nil && mail.outbox.first?.due == chosen.unixSeconds
                 }
@@ -3634,7 +3657,7 @@ final class InboxWindowTests: XCTestCase {
                 await engine.shutdown()
                 return
             }
-            try sheet.clickContent(content.bounds.width - 62, content.bounds.height - 68) // Cancel and edit
+            try await clickOutbox("cancelSend")
         } else if path == .buttons {
             try await click("send.undo")
         } else if path == .undo {
@@ -3734,6 +3757,7 @@ final class InboxWindowTests: XCTestCase {
         window.titlebarAppearsTransparent = true
         window.pointer = .zero
         window.contentView = root
+        window.usesFixtureSize = true
         window.setContentSize(NSSize(width: 1216, height: 750))
         window.orderForLayout()
         defer { window.close() }
@@ -3743,6 +3767,7 @@ final class InboxWindowTests: XCTestCase {
             root.layoutSubtreeIfNeeded()
             return controls["reply.showFiles"] != nil && self.message(in: root) != nil
         }
+        XCTAssertEqual(root.bounds.size, NSSize(width: 1216, height: 750))
         let editor = try XCTUnwrap(message(in: root))
         let caret = editor.selectedRange()
         XCTAssertNil(controls["reply.files"])
@@ -3765,9 +3790,9 @@ final class InboxWindowTests: XCTestCase {
         try toggle()
         try await ready { controls["reply.files"] == nil && controls["reply.continue"] == nil }
         window.setContentSize(NSSize(width: 1040, height: 620))
-        try await ready { controls["reply.continue"] != nil }
+        try await ready { root.bounds.height == 620 && controls["reply.continue"] != nil }
         window.setContentSize(NSSize(width: 1216, height: 750))
-        try await ready { controls["reply.continue"] == nil }
+        try await ready { root.bounds.height == 750 && controls["reply.continue"] == nil }
         XCTAssertTrue(editor === message(in: root))
         XCTAssertEqual(editor.selectedRange(), caret)
     }

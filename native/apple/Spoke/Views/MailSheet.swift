@@ -61,7 +61,20 @@ struct SheetFrame<Content: View>: View {
     }
 }
 
+private extension View {
+    func outboxIdentifier(_ name: String) -> some View {
+        #if os(macOS)
+        desktopIdentifier("outbox." + name)
+        #else
+        accessibilityIdentifier("outbox." + name)
+        #endif
+    }
+}
+
 struct MailSheet: View {
+    #if os(macOS) && SPOKE_TEST_HOST
+    @Environment(\.sheetControlBounds) private var sheetControlBounds
+    #endif
     @Environment(Workspace.self) private var model
     let screen: Workspace.Screen
     @State private var date = TimeSheet.minute(Date(timeIntervalSinceNow: 3600))
@@ -83,7 +96,14 @@ struct MailSheet: View {
         case .drafts: SheetFrame("Drafts", done: close) { DraftList() }
         case .threadDrafts: ThreadDraftSheet()
         case .related: SheetFrame("Conversation", done: close) { RelatedConversation().id(model.relatedRefresh) }
-        case .outbox: queue
+        case .outbox:
+            queue
+                #if os(macOS) && SPOKE_TEST_HOST
+                .coordinateSpace(name: "contentWindow")
+                .onPreferenceChange(DesktopControlBounds.self) { frames in
+                    MainActor.assumeIsolated { sheetControlBounds?(frames) }
+                }
+                #endif
         case .snooze: snooze
         case .followUp: FollowUpTime()
         case .chooseFrom: chooseFrom
@@ -338,7 +358,7 @@ struct MailSheet: View {
             .buttonStyle(.borderless)
             #endif
             .disabled(busyTicket != nil || editingTime != nil)
-            .accessibilityIdentifier("outbox.changeTime")
+            .outboxIdentifier("changeTime")
         }
     }
 
@@ -368,6 +388,7 @@ struct MailSheet: View {
             }
             .accessibilityLabel(name)
             .accessibilityValue(next.composerText)
+            .outboxIdentifier(unit == .day ? "day" : "hour")
             .help(Text(verbatim: next.composerText))
         }
     }
@@ -397,6 +418,7 @@ struct MailSheet: View {
             HStack(spacing: 12) {
                 Spacer(minLength: 0)
                 Button("Keep current time") { editingTime = nil }
+                    .outboxIdentifier("keepTime")
                     .buttonStyle(ComposerToolStyle()).foregroundStyle(MailColor.read).touchTarget()
                 Button("Save") {
                     guard busyTicket == nil, editingTime == item, model.visibleOutbox.contains(item),
@@ -426,7 +448,7 @@ struct MailSheet: View {
                 .buttonStyle(DeliveryButtonStyle())
                 .disabled(TimeSheet.replacement(for: item.date, selection: date) == nil)
                 .keyboardShortcut(.defaultAction)
-                .accessibilityIdentifier("outbox.saveTime")
+                .outboxIdentifier("saveTime")
             }
         }
         .disabled(busyTicket != nil)
@@ -454,6 +476,7 @@ struct MailSheet: View {
         .disabled(busyTicket != nil || editingTime != nil)
         .help("Return to Drafts and open for editing")
         .accessibilityHint("Returns the message to Drafts and opens it for editing")
+        .outboxIdentifier("cancelSend")
     }
 
     private var snooze: some View {

@@ -2,7 +2,7 @@
 
 Incoming remote images remain blocked. Sending a read receipt is never automatic. An outgoing receipt request adds a standard Disposition-Notification-To header. The recipient or their mail software may decline. Requesting a receipt needs no service.
 
-Both options start off. On Mac, open **Settings → Delivery** and choose a mailbox to set its defaults. For one message, use **More → Delivery options** in the composer.
+Both options start off. On Mac, open **Settings → Tracking** and choose a mailbox to set its defaults. For one message, use **More → Delivery options** in the composer.
 
 Image tracking requires a separate [image service](open-service.md). Adding or replacing its address leaves tracking off until you enable it. You can save the address for individual messages. Changing services removes tracked images from queued mail and clears saved image choices on drafts. It leaves their receipt requests alone.
 

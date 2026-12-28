@@ -59,6 +59,24 @@ final class PaletteDestinationTests: XCTestCase {
         XCTAssertFalse(MailCommand.archive.available(in: mail))
     }
 
+    func testUnreadInboxFiltersWithinTheCurrentAccountAndClearsBackToInbox() {
+        for scope in ["personal", nil] {
+            let mail = Workspace()
+            mail.navigate(.sent, account: scope, search: "old search")
+            mail.readerPresented = true
+            XCTAssertTrue(MailCommand.unreadInbox.matches(["unread", "inbox"], in: mail))
+            MailCommand.unreadInbox.run(in: mail)
+            XCTAssertEqual(mail.folder, .unreadInbox)
+            XCTAssertEqual(mail.query, "")
+            XCTAssertEqual(mail.accountId, scope)
+            XCTAssertFalse(mail.readerPresented)
+            XCTAssertTrue(mail.escapeInbox())
+            XCTAssertEqual(mail.query, "")
+            XCTAssertEqual(mail.folder, .inbox)
+            XCTAssertEqual(mail.accountId, scope)
+        }
+    }
+
     func testGoToCommandsLeaveSearchInTheSameMailboxWithoutActingOnTheSelection() throws {
         let destinations: [(String, MailCommand, MailView)] = [
             ("Go to Inbox", .inbox, .inbox),

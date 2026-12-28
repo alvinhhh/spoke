@@ -75,6 +75,9 @@ struct MailSheet: View {
         case .commands: Palette()
         case .folders: SheetFrame("Mailboxes", done: close) { Sidebar(isModal: true).modifier(InboxCountSource()) }
         case .options, .accounts: SettingsPane()
+        #if os(macOS)
+        case .shortcuts: SettingsPane()
+        #endif
         case .firstServer, .servers: ServerSetup(existing: model.serverAccount)
         case .connect: SheetFrame("Add account", done: close) { ConnectionPane() }
         case .drafts: SheetFrame("Drafts", done: close) { DraftList() }
@@ -137,7 +140,9 @@ struct MailSheet: View {
         }
         #endif
     }
-    @State private var cancelling: String?
+    @State private var busyTicket: String?
+    @State private var editingTime: MailQueue?
+    @State private var timeProblem: String?
     @State private var queueFailed = false
 
     private func refreshQueue() async {
@@ -151,7 +156,7 @@ struct MailSheet: View {
         let height = model.visibleOutbox.prefix(4).reduce(CGFloat(100)) { height, item in
             height + (item.state == "uncertain" ? 174 : 115)
         }
-        return min(height, 535)
+        return min(height + (editingTime == nil ? 0 : 80), 535)
     }
 
     private var queue: some View {
@@ -176,13 +181,19 @@ struct MailSheet: View {
                 .scrollContentBackground(.hidden)
                 .background(MailColor.paper)
                 if model.visibleOutbox.contains(where: { $0.state == "queued" }) {
-                    Text("Spoke sends from this device when it’s awake and online.")
+                    Text("This device must be awake and online to send.")
                         .font(.callout).foregroundStyle(MailColor.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 19).padding(.vertical, 12)
                 }
             }
         }.task { await refreshQueue() }
+            .onChange(of: model.visibleOutbox) {
+                if let item = editingTime, !model.visibleOutbox.contains(item) {
+                    editingTime = nil
+                    timeProblem = nil
+                }
+            }
             .mailPrompt("Move this message to Drafts?", isPresented: Binding(get: { uncertain != nil },
                 set: { if !$0 { uncertain = nil } }), titleVisibility: .visible, presenting: uncertain) { item in
                 MailPromptAction("Move to Drafts") {
@@ -205,7 +216,7 @@ struct MailSheet: View {
                 }
                 Spacer(minLength: 0)
                 if item.state == "queued", item.doneAfterSend == true {
-                    Text("Done after sending").font(.callout).foregroundStyle(MailColor.secondary)
+                    Text("Move to Done after sending").font(.callout).foregroundStyle(MailColor.secondary)
                 } else if item.state == "sending" {
                     Text("Sending…").foregroundStyle(MailColor.secondary)
                 } else if item.state == "failed" {
@@ -220,16 +231,22 @@ struct MailSheet: View {
                     if issue.replied { Text("A recipient has already replied.").font(.callout) }
                     Button("Return to Drafts…") { uncertain = issue }.buttonStyle(.borderless)
                 }
+            } else if editingTime == item {
+                timeEditor(item)
             } else if item.state != "sending" {
                 ViewThatFits(in: .horizontal) {
                     HStack(spacing: 12) {
                         sendTime(item).fixedSize()
                         Spacer(minLength: 0)
+                        changeTime(item).fixedSize()
                         cancelSend(item).fixedSize()
                     }
                     VStack(alignment: .leading, spacing: 4) {
                         sendTime(item)
-                        cancelSend(item)
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 8) { changeTime(item).fixedSize(); cancelSend(item).fixedSize() }
+                            VStack(alignment: .leading, spacing: 0) { changeTime(item); cancelSend(item) }
+                        }
                     }
                 }
             }
@@ -239,31 +256,102 @@ struct MailSheet: View {
     @ViewBuilder
     private func sendTime(_ item: MailQueue) -> some View {
         if item.state != "failed" {
-            Label(item.date <= .now ? "Waiting to send · Due \(item.date.composerText)" : "Sends \(item.date.composerText)", systemImage: "clock")
-                .font(.callout).foregroundStyle(MailColor.read)
+            TimelineView(.periodic(from: .now, by: 60)) { context in
+                Label(item.date <= context.date ? "Waiting to send · Due \(item.deliveryTime)" : "Sends \(item.deliveryTime)", systemImage: "clock")
+                    .font(.callout).foregroundStyle(MailColor.read)
+            }
         }
+    }
+
+    @ViewBuilder
+    private func changeTime(_ item: MailQueue) -> some View {
+        if item.state == "queued" && !item.ticket.isEmpty {
+            Button {
+                timeProblem = nil
+                date = TimeSheet.minute(item.date > Date.now.addingTimeInterval(60) ? item.date : Date.now.addingTimeInterval(3600))
+                editingTime = item
+            } label: {
+                Text("Change time").fontWeight(.medium)
+                    .padding(.horizontal, 7).padding(.vertical, 5)
+                    .foregroundStyle(MailColor.ink).contentShape(Rectangle()).touchTarget()
+            }
+            #if os(macOS)
+            .buttonStyle(QuietButton())
+            #else
+            .buttonStyle(.borderless)
+            #endif
+            .disabled(busyTicket != nil || editingTime != nil)
+            .accessibilityIdentifier("outbox.changeTime")
+        }
+    }
+
+    private func timeEditor(_ item: MailQueue) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            DatePicker("Send at", selection: $date, displayedComponents: [.date, .hourAndMinute])
+                .datePickerStyle(.compact)
+                .onChange(of: date) { timeProblem = nil }
+            if let timeProblem {
+                Text(timeProblem).font(.callout).foregroundStyle(MailColor.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 12) {
+                Spacer(minLength: 0)
+                Button("Cancel") { editingTime = nil }
+                    .buttonStyle(.borderless).foregroundStyle(MailColor.secondary).touchTarget()
+                Button("Save") {
+                    guard busyTicket == nil, editingTime == item else { return }
+                    let chosen = TimeSheet.minute(date)
+                    guard chosen.unixSeconds >= Date.now.unixSeconds + 10 else {
+                        timeProblem = "Choose a later time."
+                        return
+                    }
+                    busyTicket = item.ticket
+                    Task {
+                        defer { busyTicket = nil }
+                        do {
+                            try await model.changeSendTime(item, to: chosen)
+                            editingTime = nil
+                        } catch let error as MailFailure where error.code == "invalid" {
+                            timeProblem = "Choose a future time before the follow-up."
+                        } catch is CancellationError {
+                            editingTime = nil
+                        } catch {
+                            guard model.sheet == .outbox, editingTime == item else { return }
+                            editingTime = nil
+                            model.show(error)
+                            await refreshQueue()
+                        }
+                    }
+                }
+                .buttonStyle(.borderedProminent).tint(ComposerStyle.accentFill)
+                .disabled(TimeSheet.minute(date).unixSeconds == item.due)
+                .keyboardShortcut(.defaultAction)
+                .accessibilityIdentifier("outbox.saveTime")
+            }
+        }
+        .disabled(busyTicket != nil)
     }
 
     private func cancelSend(_ item: MailQueue) -> some View {
         Button {
-            guard cancelling == nil else { return }
-            cancelling = item.ticket
+            guard busyTicket == nil else { return }
+            busyTicket = item.ticket
             Task {
-                defer { cancelling = nil }
+                defer { busyTicket = nil }
                 do { try await model.restore(item) }
                 catch { model.show(error) }
             }
         } label: {
-            Text(item.state == "failed" ? "Edit draft" : "Cancel and edit")
+            Text(item.state == "failed" ? "Edit draft" : "Cancel send")
                 .fontWeight(.medium).padding(.horizontal, 7).padding(.vertical, 5)
-                .foregroundStyle(MailColor.accent).contentShape(Rectangle()).touchTarget()
+                .foregroundStyle(MailColor.read).contentShape(Rectangle()).touchTarget()
         }
         #if os(macOS)
         .buttonStyle(QuietButton())
         #else
         .buttonStyle(.borderless)
         #endif
-        .disabled(cancelling != nil)
+        .disabled(busyTicket != nil || editingTime != nil)
         .help("Return to Drafts and open for editing")
         .accessibilityHint("Returns the message to Drafts and opens it for editing")
     }

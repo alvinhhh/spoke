@@ -259,6 +259,46 @@ final class SendUndoNavigationTests: XCTestCase {
         }
     }
 
+    func testMovingASendKeepsTheOtherTicketAndRestoresTheNewTime() async throws {
+        let (mail, engine) = try await inbox()
+        let due = Date.now.addingTimeInterval(3600).unixSeconds
+        let first = try await send("Proofs", from: mail, at: due)
+        let second = try await send("Proofs", from: mail, at: due + 600)
+        XCTAssertEqual(mail.outbox.map(\.ticket), [first.item.ticket, second.item.ticket])
+        try await settle(mail)
+        mail.sheet = .outbox
+        try await mail.loadSideLists()
+        let chosen = Date(timeIntervalSince1970: Double(due + 1800))
+        do {
+            try await mail.changeSendTime(first.item, to: Date.now.addingTimeInterval(-60))
+            XCTFail("Past time accepted")
+        } catch let error as MailFailure {
+            XCTAssertEqual(error.code, "invalid")
+        }
+        XCTAssertEqual(mail.outbox.map(\.ticket), [first.item.ticket, second.item.ticket])
+        try await mail.changeSendTime(first.item, to: chosen)
+        XCTAssertEqual(mail.outbox.map(\.due), [second.item.due, chosen.unixSeconds])
+        XCTAssertEqual(mail.outbox.first, second.item)
+        let moved = try XCTUnwrap(mail.outbox.last)
+        XCTAssertNotEqual(moved.ticket, first.item.ticket)
+        XCTAssertEqual(moved.draftId, first.item.draftId)
+        XCTAssertEqual(mail.notice?.receipt, second.receipt)
+        do {
+            try await mail.changeSendTime(first.item, to: chosen.addingTimeInterval(60))
+            XCTFail("Stale schedule accepted")
+        } catch let error as MailFailure {
+            XCTAssertEqual(error.code, "conflict")
+        }
+        try await mail.restore(moved)
+        mail.sheetDismissed()
+        let editor = try XCTUnwrap(mail.editor)
+        XCTAssertEqual(editor.id, first.item.draftId)
+        XCTAssertEqual(editor.draft.body, first.draft.body)
+        XCTAssertEqual(editor.draft.sendAt, chosen.unixSeconds)
+        let remaining: [MailQueue] = try await engine.call(.init(op: "outbox"))
+        XCTAssertEqual(remaining, [second.item])
+    }
+
     func testOutboxCanEditOneScheduleWithoutAnUndoReceipt() async throws {
         let (mail, engine) = try await inbox()
         let due = Date.now.addingTimeInterval(3600).unixSeconds

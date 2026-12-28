@@ -192,6 +192,11 @@ struct MailList: View {
                     if !model.query.isEmpty && !model.searchCoverageIncomplete {
                         Text("Check the filters or search all accounts.")
                     }
+                } actions: {
+                    if model.query.isEmpty && model.folder == .unreadInbox {
+                        Button("Show Inbox") { model.navigate(.inbox, account: model.accountId) }
+                            .buttonStyle(ComposerToolStyle()).touchTarget()
+                    }
                 }
             } else {
                 conversations

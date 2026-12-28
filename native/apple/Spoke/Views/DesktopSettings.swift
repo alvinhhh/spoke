@@ -2,7 +2,7 @@
 import SwiftUI
 
 enum SettingsPage: String, CaseIterable, Identifiable {
-    case general, mail, ai, delivery, accounts
+    case general, mail, ai, delivery, accounts, shortcuts
     var id: Self { self }
 
     var title: String {
@@ -10,7 +10,8 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .general: "General"
         case .mail: "Mail"
         case .ai: "AI"
-        case .delivery: "Delivery"
+        case .delivery: "Tracking"
+        case .shortcuts: "Shortcuts"
         case .accounts: "Accounts"
         }
     }
@@ -20,7 +21,8 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .general: "gearshape"
         case .mail: "envelope"
         case .ai: "sparkles"
-        case .delivery: "checkmark.message"
+        case .delivery: "envelope.open"
+        case .shortcuts: "keyboard"
         case .accounts: "person.crop.circle"
         }
     }
@@ -92,7 +94,9 @@ struct DesktopSettings: View {
                         .disabled(busy || editingDelivery)
                     ComposerRule()
                 }
-                if page == .delivery, let account, let engine = model.engine {
+                if page == .shortcuts {
+                    ShortcutSettings()
+                } else if page == .delivery, let account, let engine = model.engine {
                     DeliveryOptionsSheet(engine: engine, account: account, navigationLocked: $editingDelivery)
                         .id(account.id).disabled(busy)
                 } else {
@@ -113,6 +117,7 @@ struct DesktopSettings: View {
             guard accountId == nil else { return }
             (page, accountId) = SettingsPage.opening(model.accounts, offers: model.addressChanges,
                                                      preferred: model.currentAccount?.id, showAccounts: model.sheet == .accounts)
+            if model.sheet == .shortcuts && page == .general { page = .shortcuts }
         }
     }
 
@@ -121,7 +126,8 @@ struct DesktopSettings: View {
         case .general: GeneralSettings(activity: activity, busy: busy)
         case .mail: if let account { MailSettings(account: account, busy: busy).id(account.id) }
         case .ai: if let account { AssistantPage(account: account, busy: busy).id(account.id) }
-        case .delivery: Text("Select a connected account to edit delivery options.").foregroundStyle(MailColor.secondary)
+        case .delivery: Text("Choose an account to edit tracking.").foregroundStyle(MailColor.secondary)
+        case .shortcuts: EmptyView()
         case .accounts: accounts
         }
     }
@@ -357,6 +363,8 @@ private struct GeneralSettings: View {
     @AppStorage("compactList") private var compact = false
     @AppStorage("readerBesideList") private var split = false
     @AppStorage("showMailShortcuts") private var showShortcuts = false
+    @AppStorage("showMailboxSidebar") private var mailboxes = true
+    @FocusedValue(\.contactSidebar) private var contact
     let activity: OpenActivitySession
     let busy: Bool
     @State private var presentingNotices = false
@@ -373,7 +381,13 @@ private struct GeneralSettings: View {
             }
             VStack(spacing: 12) {
                 Toggle(isOn: $compact) { Text("Compact rows").frame(maxWidth: .infinity, alignment: .leading) }
-                Toggle(isOn: $showShortcuts) { Text("Show shortcut bar").frame(maxWidth: .infinity, alignment: .leading) }
+                Toggle(isOn: $mailboxes) { Text("Mailbox sidebar").frame(maxWidth: .infinity, alignment: .leading) }
+                    .accessibilityIdentifier("settings.mailboxes")
+                if let contact {
+                    Toggle(isOn: contact) { Text("Contact sidebar").frame(maxWidth: .infinity, alignment: .leading) }
+                        .accessibilityIdentifier("settings.contact")
+                }
+                Toggle(isOn: $showShortcuts) { Text("Shortcut bar").frame(maxWidth: .infinity, alignment: .leading) }
             }
             .toggleStyle(.switch).controlSize(.small).tint(MailColor.accent)
             // Delivery has the activity of a single account.

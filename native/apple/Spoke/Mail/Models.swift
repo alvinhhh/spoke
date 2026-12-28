@@ -280,6 +280,13 @@ struct MailQueue: Decodable, Equatable, Identifiable, Sendable {
         .init(op: "cancelSend", accountId: accountId, draftId: draftId, ticket: ticket)
     }
     var date: Date { Date(timeIntervalSince1970: Double(due)) }
+    var deliveryTime: String {
+        if Calendar.current.isDateInToday(date) { return date.formatted(date: .omitted, time: .shortened) }
+        if Calendar.current.isDate(date, equalTo: .now, toGranularity: .year) {
+            return date.formatted(.dateTime.month(.abbreviated).day().hour().minute())
+        }
+        return date.composerText
+    }
 }
 struct MailDraftRow: Decodable, Equatable, Identifiable, Sendable {
     let id, accountId, subject, to: String
@@ -413,10 +420,11 @@ struct MailFilters: Decodable, Sendable {
 
 enum MailView: String, Codable, CaseIterable, Identifiable, Sendable {
     // The engine's `followUps` view has every active follow-up. Its `reminders` view only has those due.
-    case inbox, starred, snoozed, sent, reminders = "followUps", all, archive, trash, important, needsReply, waiting, newsletters
+    case inbox, unreadInbox, starred, snoozed, sent, reminders = "followUps", all, archive, trash, important, needsReply, waiting, newsletters
     var id: String { rawValue }
     var title: String {
         switch self {
+        case .unreadInbox: return "Unread"
         case .all: return "All Mail"
         case .archive: return "Done"
         case .needsReply: return "Needs Reply"
@@ -427,6 +435,7 @@ enum MailView: String, Codable, CaseIterable, Identifiable, Sendable {
     var icon: String {
         switch self {
         case .inbox: return "tray"
+        case .unreadInbox: return "envelope.badge"
         case .starred: return "star"
         case .snoozed: return "clock"
         case .sent: return "paperplane"

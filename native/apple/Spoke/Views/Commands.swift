@@ -3,9 +3,9 @@ import SwiftUI
 
 enum MailCommand: String, CaseIterable, Identifiable {
     case compose, reply, replyAll, forward, replyFrom, replyAllFrom, forwardFrom, archive, star, read, snooze, followUpDone, followUpLater, trash, move, undo, search, next, previous, summarize, drafts, outbox, all, settings, help
-    case inbox, done, moveToInbox, sent, snoozed, starred, reminders
+    case inbox, done, moveToInbox, sent, snoozed, starred, reminders, unreadInbox
     #if os(macOS)
-    case open, mark, readingPane, mailboxSidebar, contactSidebar, accounts
+    case open, mark, readingPane, mailboxSidebar, contactSidebar, accounts, shortcuts
     #endif
     var id: String { rawValue }
     var spec: (String, String, String) {
@@ -34,6 +34,7 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .outbox: return ("Outbox", "tray.and.arrow.up", "G L")
         case .all: return ("All Mail", "tray.full", "G A")
         case .inbox: return ("Go to Inbox", MailView.inbox.icon, "G I")
+        case .unreadInbox: return ("Unread in Inbox", "envelope.badge", "")
         case .done: return ("Go to Done", MailView.archive.icon, "G E")
         case .moveToInbox: return ("Move to Inbox", MailView.inbox.icon, "")
         case .sent: return ("Go to Sent", MailView.sent.icon, "G T")
@@ -47,6 +48,7 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .mailboxSidebar: return ("Mailbox sidebar", "sidebar.left", "⌘B")
         case .contactSidebar: return ("Contact sidebar", "sidebar.right", "⌘.")
         case .accounts: return ("Manage accounts", "person.crop.circle", "")
+        case .shortcuts: return ("Keyboard shortcuts", "keyboard", "")
         #endif
         case .settings: return ("Settings", "gearshape", "⌘,")
         case .help: return ("Commands and shortcuts", "command", "?")
@@ -97,6 +99,7 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .moveToInbox: aliases = "Restore"
         case .trash: aliases = "Delete"
         case .settings: aliases = "Preferences"
+        case .unreadInbox: aliases = "Show only filter"
         case .star: aliases = spec.0
         case .reminders: aliases = "Reminders follow ups"
         case .all, .drafts: aliases = "Go to"
@@ -106,6 +109,7 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .mailboxSidebar: aliases = "Left navigation folders mailboxes"
         case .contactSidebar: aliases = "Right contacts people details"
         case .accounts: aliases = "Add connect sign in settings mailboxes"
+        case .shortcuts: aliases = "Keys keybindings hotkeys cheat sheet"
         #endif
         default: aliases = ""
         }
@@ -201,6 +205,7 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .outbox: model.sheet = .outbox
         case .all: model.navigate(.all, account: model.accountId)
         case .inbox: model.navigate(.inbox, account: model.accountId)
+        case .unreadInbox: model.navigate(.unreadInbox, account: model.accountId)
         case .done: model.navigate(.archive, account: model.accountId)
         case .sent: model.navigate(.sent, account: model.accountId)
         case .starred: model.navigate(.starred, account: model.accountId)
@@ -213,6 +218,7 @@ enum MailCommand: String, CaseIterable, Identifiable {
             if !model.marked.insert(key).inserted { model.marked.remove(key) }
         case .readingPane, .mailboxSidebar, .contactSidebar: visibility?.wrappedValue.toggle()
         case .accounts: model.sheet = .accounts
+        case .shortcuts: model.sheet = .shortcuts
         #endif
         case .settings: model.sheet = .options
         case .help: model.sheet = .commands
@@ -221,7 +227,7 @@ enum MailCommand: String, CaseIterable, Identifiable {
 }
 
 #if os(macOS)
-private struct CommandKey: View {
+struct CommandKey: View {
     let text: String
     init(_ text: String) { self.text = text }
 

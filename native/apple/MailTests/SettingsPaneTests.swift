@@ -114,6 +114,37 @@ final class SettingsPaneTests: XCTestCase {
         XCTAssertNil(SettingsPage.account("two", in: []))
     }
 
+    func testShortcutListCoversInboxAndComposerBindingsWithoutNeedingAnOpenThread() {
+        let rows = ShortcutGuide.results(for: "").flatMap(\.rows)
+        for command in MailCommand.allCases where !command.spec.2.isEmpty {
+            XCTAssertTrue(rows.contains { $0.title == command.spec.0 && $0.keys.contains(command.spec.2) },
+                          command.spec.0)
+        }
+        for command in ComposerCommand.allCases {
+            XCTAssertTrue(rows.contains { $0.title == command.title && $0.keys.contains(command.shortcutText) },
+                          command.title)
+        }
+        let workspace = Workspace()
+        XCTAssertTrue(MailCommand.palette(in: workspace).contains(.shortcuts))
+        XCTAssertTrue(MailCommand.shortcuts.matches(["keyboard", "shortcuts"], in: workspace))
+        MailCommand.shortcuts.run(in: workspace)
+        XCTAssertEqual(workspace.sheet, .shortcuts)
+        XCTAssertTrue(workspace.sheet?.isSettings == true)
+    }
+
+    func testFindingShortcutsByActionAliasAndKeyNames() {
+        func matches(_ query: String) -> [String] { ShortcutGuide.results(for: query).flatMap(\.rows).map(\.title) }
+        XCTAssertEqual(matches("reply enter"), ["Reply"])
+        XCTAssertEqual(matches("cmd + shift + return"), ["Send & Done"])
+        XCTAssertEqual(matches("⌘K"), ["Commands and shortcuts"])
+        XCTAssertEqual(matches("g d"), ["Drafts"])
+        XCTAssertEqual(matches("archive"), ["Done"])
+        XCTAssertEqual(matches("G then L"), ["Outbox"])
+        XCTAssertEqual(matches("sidebar").count, 2)
+        XCTAssertTrue(matches("no command with this name").isEmpty)
+        XCTAssertEqual(ShortcutGuide.Row.name("⇧⌘↩"), "Shift Command Return")
+    }
+
     func testArrowKeysVisitEveryPageAndStopAtTheEnds() {
         var page = SettingsPage.general
         var visited = [page]

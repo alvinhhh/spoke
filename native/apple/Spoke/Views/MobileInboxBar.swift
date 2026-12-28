@@ -130,6 +130,18 @@ private struct MobileInboxTitle: View {
             }
             Spacer(minLength: 0)
             InboxActivity()
+            if (model.folder == .inbox || model.folder == .unreadInbox) && !model.selecting && model.marked.isEmpty {
+                let filtered = model.folder == .unreadInbox
+                Button {
+                    model.navigate(filtered ? .inbox : .unreadInbox, account: model.accountId)
+                } label: {
+                    Image(systemName: filtered ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+                        .foregroundStyle(filtered ? MailColor.accent : MailColor.ink).touchTarget()
+                }
+                .buttonStyle(.plain).hoverEffect(.highlight)
+                .accessibilityLabel(filtered ? "Show all inbox mail" : "Show unread mail")
+                .accessibilityIdentifier("mail.unread")
+            }
             if !model.outbox.isEmpty {
                 Button { model.sheet = .outbox } label: {
                     Label("\(model.outbox.count)", systemImage: "tray.and.arrow.up")

@@ -176,6 +176,11 @@ struct DesktopMail: View {
                                 .frame(width: besideList ? min(readerWidth, columns.center) : columns.center)
                         }
                     }
+                    .overlay(alignment: .bottom) {
+                        // Follow the actual divider so the notice never obscures another row.
+                        let besideList = split && columns.center >= DesktopColumns.sideBySide && readerWidth >= 440
+                        MailNotice().padding(.leading, besideList ? max(0, columns.center - readerWidth) : 0)
+                    }
                     if contact.wrappedValue {
                         ContactSidebar { contact.wrappedValue = false }
                             .frame(width: columns.right)
@@ -222,7 +227,7 @@ struct DesktopMail: View {
     }
 
     @ViewBuilder private var sidebarControls: some View {
-        icon("Commands and shortcuts  ? / ⌘K", "command") { model.sheet = .commands }
+        icon("Commands and keyboard shortcuts  ? / ⌘K", "command") { model.sheet = .commands }
         mailboxToggle
     }
 
@@ -278,13 +283,13 @@ struct DesktopMail: View {
         }
     }
 
-    private static let splits: [MailView] = [.inbox, .important, .needsReply, .waiting, .newsletters]
+    private static let splits: [MailView] = [.inbox, .unreadInbox, .important, .needsReply, .waiting, .newsletters]
 
     private var inboxMenu: some View {
         Menu {
             ForEach(Self.splits) { folder in
                 Button {
-                    if model.folder != folder { model.navigate(folder, account: model.accountId) }
+                    if model.folder != folder || !model.query.isEmpty { model.navigate(folder, account: model.accountId) }
                 } label: {
                     let unread = counts?.label(in: folder).map { "  " + $0 } ?? ""
                     let title = folder.title + unread

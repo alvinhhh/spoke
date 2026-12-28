@@ -174,9 +174,30 @@ struct MailboxSidebar: View {
 
     // MARK: Mailboxes
 
-    private func mailbox(_ view: MailView) -> some View {
-        row(view.title, icon: view.icon, selected: isCurrent(view), count: counts?.label(in: view)) { open(view) }
-            .accessibilityIdentifier("sidebar." + view.rawValue)
+    @ViewBuilder private func mailbox(_ view: MailView) -> some View {
+        let count = counts?.label(in: view)
+        if view == .inbox, !rail, let count {
+            let filtered = model.folder == .unreadInbox && model.query.isEmpty
+            ZStack(alignment: .trailing) {
+                row(view.title, icon: view.icon, selected: isCurrent(view) || filtered) { open(view) }
+                    .accessibilityIdentifier("sidebar.inbox")
+                Button {
+                    endSearchEditing()
+                    if filtered { open(.inbox) } else { MailCommand.unreadInbox.run(in: model) }
+                } label: {
+                    Text(verbatim: count).monospacedDigit().font(.system(size: 11, weight: filtered ? .semibold : .regular))
+                        .foregroundStyle(filtered ? MailColor.accent : MailColor.secondary)
+                        .frame(minWidth: 32, minHeight: 27).contentShape(Rectangle())
+                }
+                .buttonStyle(QuietButton())
+                .help(filtered ? "Show all inbox mail" : "Show unread mail")
+                .accessibilityLabel(filtered ? "Show all inbox mail" : "Show unread mail")
+                .accessibilityValue(Text(verbatim: count)).accessibilityIdentifier("sidebar.unread")
+            }
+        } else {
+            row(view.title, icon: view.icon, selected: isCurrent(view), count: count) { open(view) }
+                .accessibilityIdentifier("sidebar." + view.rawValue)
+        }
     }
 
     private var outbox: some View {
@@ -197,7 +218,7 @@ struct MailboxSidebar: View {
         guard model.query.isEmpty else { return false }
         if view == .inbox {
             // The filters above the list belong to Inbox.
-            return [.inbox, .important, .needsReply, .waiting, .newsletters].contains(model.folder)
+            return [.inbox, .unreadInbox, .important, .needsReply, .waiting, .newsletters].contains(model.folder)
         }
         return model.folder == view
     }

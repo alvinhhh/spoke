@@ -972,6 +972,32 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testUnreadInboxSkipsDoneAndSurvivesSearchUntilCleared() async throws {
+        try await withInbox { mail, _ in
+            mail.navigate(.inbox, account: "work")
+            try await settle(mail)
+            let expected = mail.rows.filter(\.unread).map(\.id)
+            let archived = try XCTUnwrap(expected.first)
+            mail.perform(.archive, label: "Done", on: [archived])
+            try await settle(mail)
+            MailCommand.unreadInbox.run(in: mail)
+            try await settle(mail)
+            XCTAssertEqual(mail.folder, .unreadInbox)
+            XCTAssertEqual(mail.rows.map(\.id), Array(expected.dropFirst()))
+            mail.search("is:unread")
+            try await settle(mail)
+            XCTAssertTrue(mail.rows.contains { $0.id == archived })
+            mail.search("")
+            try await settle(mail)
+            XCTAssertEqual(mail.rows.map(\.id), Array(expected.dropFirst()))
+            MailCommand.inbox.run(in: mail)
+            try await settle(mail)
+            XCTAssertEqual(mail.accountId, "work")
+            XCTAssertEqual(mail.folder, .inbox)
+            XCTAssertTrue(mail.rows.contains { !$0.unread })
+        }
+    }
+
     func testCancelSearchReturnsToTheVisibleThreadUnlessTheMailboxChanged() async throws {
         try await withInbox { mail, _ in
             mail.firstVisible = renewal

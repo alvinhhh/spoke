@@ -67,7 +67,11 @@ fi
 if [ "${SPOKE_CALLBACK_PROBE:-0}" = 1 ]; then
   derived="../../target/apple-probe-$config"
 fi
-args=(-project Spoke.xcodeproj -derivedDataPath "$derived" -configuration "$config" -quiet -jobs "${SPOKE_BUILD_JOBS:-2}" SPOKE_RUST_PROFILE="${SPOKE_RUST_PROFILE:-release}")
+args=(-project Spoke.xcodeproj -derivedDataPath "$derived" -configuration "$config" -jobs "${SPOKE_BUILD_JOBS:-2}" SPOKE_RUST_PROFILE="${SPOKE_RUST_PROFILE:-release}")
+# Keep hosted test names in the log even if the test host stops responding.
+if [[ -z "$test_target" || "${GITHUB_ACTIONS:-}" != true || "$spec" != project.yml ]]; then
+  args+=(-quiet)
+fi
 if [ "${SPOKE_BENCHMARK:-0}" = 1 ]; then
   lib="../../target/benchmark-rust"
   case "$platform" in

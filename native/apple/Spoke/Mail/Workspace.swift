@@ -14,7 +14,15 @@ final class Workspace {
     enum Screen: String, Identifiable {
         case folders, commands, options, accounts, autoLabels, related, drafts, threadDrafts, outbox, chooseFrom, snooze, followUp, label, saved, ai, connect, firstServer, servers
         var id: String { rawValue }
-        var isSettings: Bool { self == .options || self == .accounts }
+        #if os(macOS)
+        case shortcuts
+        #endif
+        var isSettings: Bool {
+            #if os(macOS)
+            if self == .shortcuts { return true }
+            #endif
+            return self == .options || self == .accounts
+        }
     }
     var engine: MailEngine? {
         didSet {
@@ -253,6 +261,9 @@ final class Workspace {
     var remoteLimited: Bool { providerSearch == .partial || providerSearch == .interrupted }
     var searchCoverageIncomplete: Bool { incomplete || offline || providerSearch != .idle }
     var emptyListTitle: String {
+        if query.isEmpty && folder == .unreadInbox {
+            return incomplete || offline ? "No unread mail here on this device" : "No unread mail in Inbox"
+        }
         if query.isEmpty { return "No conversations" }
         if onlinePages.isEmpty { return "No local matches" }
         return searchCoverageIncomplete ? "No matches on this device" : "No matches"
@@ -432,6 +443,8 @@ final class Workspace {
             readerPresented = false
         } else if !query.isEmpty {
             search("")
+        } else if folder == .unreadInbox {
+            navigate(.inbox, account: accountId)
         } else {
             return false
         }
@@ -1425,7 +1438,7 @@ final class Workspace {
         let wasReading = readerPresented
         var advanced: MailKey?
         #if os(macOS)
-        if advance, !stale, folder == .inbox, query.isEmpty, let anchor, let index {
+        if advance, !stale, folder == .inbox || folder == .unreadInbox, query.isEmpty, let anchor, let index {
             guard departing.insert(anchor).inserted else { return }
             advanced = anchor
             readerPresented = false
@@ -2023,7 +2036,7 @@ extension Workspace {
             if allowRefresh && (due || Date().timeIntervalSince(lastRefresh) > 60) && syncTask == nil {
                 lastRefresh = Date()
                 refresh()
-                if !requestedPage, folder == .reminders || folder == .snoozed || folder == .inbox {
+                if !requestedPage, folder == .reminders || folder == .snoozed || folder == .inbox || folder == .unreadInbox {
                     refreshVisiblePage()
                 }
             }
@@ -2351,6 +2364,14 @@ extension Workspace {
         scopeReplyList(to: account)
         outboxThread = key
         sheet = .outbox
+    }
+
+    func pendingReplies(to key: MailKey) -> [MailQueue] {
+        outbox.filter { item in
+            guard item.state == "queued", item.belongs(to: key) else { return false }
+            // The undo banner already covers an immediate send during its grace period.
+            return !undoEntries.contains { $0.send?.ticket == item.ticket && $0.send?.scheduled == false }
+        }
     }
 
     func canOpenThreadDraft(_ key: MailKey) -> Bool {
@@ -2792,6 +2813,31 @@ extension Workspace {
         try await present(d)
     }
 
+    func changeSendTime(_ item: MailQueue, to date: Date) async throws {
+        guard let engine, sheet == .outbox, !removingAccount, !changingAddress,
+              item.state == "queued", !item.ticket.isEmpty, visibleOutbox.contains(item),
+              listAccount == nil || listAccount == item.accountId,
+              accounts.contains(where: { $0.id == item.accountId }) else { throw MailFailure(code: "conflict") }
+        let request = MailRequest(op: "rescheduleSend", accountId: item.accountId, draftId: item.draftId,
+                                  until: date.unixSeconds, ticket: item.ticket)
+        let updated: MailQueue = try await engine.call(request, lane: .write)
+        guard self.engine === engine else { throw CancellationError() }
+        guard updated.accountId == item.accountId, updated.draftId == item.draftId,
+              updated.due == date.unixSeconds, updated.state == "queued",
+              updated.threadId == item.threadId, updated.doneAfterSend == item.doneAfterSend,
+              !updated.ticket.isEmpty, updated.ticket != item.ticket else { throw MailFailure(code: "conflict") }
+        #if os(macOS)
+        nextDeliveryCheck = min(nextDeliveryCheck, date)
+        #endif
+        forgetSends { $0.account.id == item.accountId && $0.ticket == item.ticket }
+        // Never reinsert a row removed by a newer refresh or a mailbox switch.
+        if let index = outbox.firstIndex(of: item) {
+            outbox[index] = updated
+            outbox.sort { $0.due < $1.due }
+        }
+        try? await loadSideLists()
+    }
+
     func restore(
         _ item: MailQueue,
         cancel: @MainActor (MailEngine, MailRequest) async throws -> ComposeDraft = { try await $0.call($1, lane: .write) }
@@ -2864,6 +2910,16 @@ extension Workspace {
 
     func hasOtherSend(for receipt: String) -> Bool { otherSend(for: receipt) != nil }
 
+    func sendSubject(for receipt: String) -> String? {
+        guard notice?.receipt == receipt,
+              let entry = undoEntries.last(where: { $0.id == receipt && $0.applies(to: accountId) }),
+              let send = entry.send, let account = accounts.first(where: { $0 == send.account }),
+              selection?.accountId != account.id || selection?.threadId != send.thread || hasOtherSend(for: receipt),
+              let item = outbox.first(where: { $0.ticket == send.ticket && $0.accountId == account.id }),
+              !item.subject.isEmpty else { return nil }
+        return item.subject
+    }
+
     func showOtherSend(for receipt: String) {
         guard sheet == nil, editor == nil, pendingEditor == nil,
               let entry = otherSend(for: receipt), let send = entry.send else { return }
@@ -2924,9 +2980,25 @@ extension Workspace {
         #endif
         closeEditor(session.id)
         guard accounts.contains(session.account), accountId == nil || accountId == item.accountId else { return }
+        // The write already returned the durable row. A pre-send overview can
+        // finish before closeEditor's refresh and temporarily hide it from Outbox.
+        if item.state == "queued", listAccount == nil || listAccount == item.accountId {
+            sideGeneration += 1
+            outbox.removeAll { $0.accountId == item.accountId && $0.draftId == item.draftId }
+            outbox.append(item)
+            outbox.sort { $0.due < $1.due }
+        }
         if intent == .sendAndDone {
             readerPresented = false
             mobileThread = false
+            // Keep the source thread until delivery is confirmed. Let the user
+            // start reading the next conversation during the undo window.
+            if showsSplitReader, item.state == "queued", item.doneAfterSend == true,
+               let key = selection, item.belongs(to: key), marked.isEmpty, !selecting,
+               let index = rows.firstIndex(where: { $0.id == key }),
+               let next = rows.dropFirst(index + 1).first(where: { !departing.contains($0.id) }) {
+                open(next.id)
+            }
         }
         let scheduled = session.draft.sendAt != nil
         let remaining = min(10, item.date.timeIntervalSince(now))
@@ -3000,6 +3072,10 @@ extension Workspace {
                     }
                     // Presenting can also stop without an error after a navigation.
                     reopened = editor?.id == draft.id || pendingEditor?.session.id == draft.id
+                    if reopened, showsSplitReader, let thread = draft.threadId {
+                        let origin = MailKey(accountId: draft.accountId, threadId: thread)
+                        if selection != origin { open(origin) }
+                    }
                 }
             } catch {
                 // The outcome below covers a refused cancellation and a draft that didn't reopen.

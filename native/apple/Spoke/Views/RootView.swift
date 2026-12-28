@@ -21,10 +21,89 @@ private struct SendUndoProgress: View {
     }
 }
 
-struct RootView: View {
+struct MailNotice: View {
     #if os(iOS)
     @ScaledMetric(relativeTo: .callout) private var noticeClearance = MobileInboxMetrics.composeClearance
     #endif
+    @Environment(Workspace.self) private var model
+
+    var body: some View {
+        if let notice = model.notice, model.editor == nil {
+            HStack(spacing: 14) {
+                if notice.sendDeadline != nil, let receipt = notice.receipt, model.hasOtherSend(for: receipt) {
+                    Button { model.showOtherSend(for: receipt) } label: {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.body.weight(.medium)).touchTarget()
+                    }
+                    .buttonStyle(.plain).accessibilityLabel("Show another send").help("Show another send")
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(notice.message)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if notice.sendDeadline != nil, let receipt = notice.receipt,
+                       let subject = model.sendSubject(for: receipt) {
+                        Text(verbatim: subject)
+                            .font(.caption).foregroundStyle(MailColor.paper.opacity(0.8))
+                            .lineLimit(1).truncationMode(.tail)
+                            .frame(maxWidth: 174, alignment: .leading)
+                    }
+                }
+                if notice.scheduled {
+                    Button {
+                        guard model.sheet == nil, model.notice?.id == notice.id else { return }
+                        model.sheet = .outbox
+                    } label: {
+                        Text("Outbox").underline().fixedSize().touchTarget()
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("send.outbox")
+                    .help("View scheduled mail")
+                }
+                if let receipt = notice.receipt {
+                    Button { model.undoLast(receipt) } label: {
+                        HStack(spacing: 6) {
+                            Text("Undo").fontWeight(.semibold)
+                            #if os(macOS)
+                            if model.undoShortcutTargets(receipt) && InboxShortcuts.Context(model) != nil {
+                                Text("Z").font(.system(size: 10, weight: .medium))
+                                    .frame(width: 17, height: 17)
+                                    .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(MailColor.paper.opacity(0.35)))
+                                    .accessibilityHidden(true)
+                            }
+                            #endif
+                        }.fixedSize().touchTarget()
+                    }.buttonStyle(.plain)
+                }
+                if notice.sendDeadline == nil {
+                    Button { model.notice = nil } label: {
+                        Image(systemName: "xmark").font(.caption.weight(.semibold))
+                            .foregroundStyle(MailColor.paper.opacity(0.82)).touchTarget()
+                    }.buttonStyle(.plain).accessibilityLabel("Dismiss").help("Dismiss")
+                }
+            }
+            .foregroundStyle(MailColor.paper)
+            .font(.body).padding(.horizontal, 14).padding(.vertical, 6)
+            .frame(minHeight: 42)
+            #if SPOKE_BENCHMARK
+            .background { BenchmarkMarker(.notice(notice.id, model.rows.map(\.id))) }
+            #endif
+            .background(MailColor.ink, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(alignment: .bottom) {
+                if let deadline = notice.sendDeadline { SendUndoProgress(deadline: deadline) }
+            }
+            .shadow(color: .black.opacity(0.17), radius: 12, y: 4)
+            .padding(.horizontal)
+            #if os(iOS)
+            .padding(.bottom, max(MobileInboxMetrics.composeClearance, noticeClearance))
+            #else
+            .padding(.bottom, 16)
+            #endif
+            .id(notice.id)
+        }
+    }
+}
+
+struct RootView: View {
     @Environment(Workspace.self) private var model
     private var presentedScreen: Binding<Workspace.Screen?> {
         Binding(get: {
@@ -66,69 +145,11 @@ struct RootView: View {
         .tint(ComposerStyle.accent)
         .background(ComposerStyle.surface)
         .overlay(alignment: .bottom) {
-            if let notice = model.notice, model.editor == nil {
-                HStack(spacing: 14) {
-                    if notice.sendDeadline != nil, let receipt = notice.receipt, model.hasOtherSend(for: receipt) {
-                        Button { model.showOtherSend(for: receipt) } label: {
-                            Image(systemName: "arrow.triangle.2.circlepath")
-                                .font(.body.weight(.medium)).touchTarget()
-                        }
-                        .buttonStyle(.plain).accessibilityLabel("Show another send").help("Show another send")
-                    }
-                    Text(notice.message)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if notice.scheduled {
-                        Button {
-                            guard model.sheet == nil, model.notice?.id == notice.id else { return }
-                            model.sheet = .outbox
-                        } label: {
-                            Text("Outbox").underline().fixedSize().touchTarget()
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("send.outbox")
-                        .help("View scheduled mail")
-                    }
-                    if let receipt = notice.receipt {
-                        Button { model.undoLast(receipt) } label: {
-                            HStack(spacing: 6) {
-                                Text("Undo").fontWeight(.semibold)
-                                #if os(macOS)
-                                if model.undoShortcutTargets(receipt) && InboxShortcuts.Context(model) != nil {
-                                    Text("Z").font(.system(size: 10, weight: .medium))
-                                        .frame(width: 17, height: 17)
-                                        .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(MailColor.paper.opacity(0.35)))
-                                        .accessibilityHidden(true)
-                                }
-                                #endif
-                            }.fixedSize().touchTarget()
-                        }.buttonStyle(.plain)
-                    }
-                    if notice.sendDeadline == nil {
-                        Button { model.notice = nil } label: {
-                            Image(systemName: "xmark").font(.caption.weight(.semibold))
-                                .foregroundStyle(MailColor.paper.opacity(0.82)).touchTarget()
-                        }.buttonStyle(.plain).accessibilityLabel("Dismiss").help("Dismiss")
-                    }
-                }
-                .foregroundStyle(MailColor.paper)
-                .font(.body).padding(.horizontal, 14).padding(.vertical, 6)
-                .frame(minHeight: 42)
-                #if SPOKE_BENCHMARK
-                .background { BenchmarkMarker(.notice(notice.id, model.rows.map(\.id))) }
-                #endif
-                .background(MailColor.ink, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                .overlay(alignment: .bottom) {
-                    if let deadline = notice.sendDeadline { SendUndoProgress(deadline: deadline) }
-                }
-                .shadow(color: .black.opacity(0.17), radius: 12, y: 4)
-                .padding(.horizontal)
-                #if os(iOS)
-                .padding(.bottom, max(MobileInboxMetrics.composeClearance, noticeClearance))
-                #else
-                .padding(.bottom, 16)
-                #endif
-                .id(notice.id)
-            }
+            #if os(macOS)
+            if model.accounts.isEmpty || model.loading || model.sheet == .firstServer { MailNotice() }
+            #else
+            MailNotice()
+            #endif
         }
         #if os(macOS)
         .allowsHitTesting(model.sheet != .commands)
@@ -500,7 +521,7 @@ struct Sidebar: View {
                         .padding(.bottom, 8)
                     }
                     header("Mail").padding(.bottom, 4)
-                    ForEach([MailView.inbox, .starred, .snoozed, .reminders]) { item in location(item) }
+                    ForEach([MailView.inbox, .unreadInbox, .starred, .snoozed, .reminders]) { item in location(item) }
                     nav("Drafts", icon: "doc", count: model.drafts.count) { model.sheet = .drafts }
                     nav("Outbox", icon: "tray.and.arrow.up", count: model.outbox.count) { model.sheet = .outbox }
                     ForEach([MailView.sent, .archive, .trash, .all]) { item in location(item) }

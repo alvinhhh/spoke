@@ -459,26 +459,38 @@ private struct PendingReply: View {
     let key: MailKey
 
     var body: some View {
-        let replies = model.outbox.filter { $0.state == "queued" && $0.belongs(to: key) }
+        let replies = model.pendingReplies(to: key)
         if let first = replies.first, model.editor == nil {
-            let title = replies.count == 1
-                ? "Reply in Outbox · \(first.date.composerText)" + (first.doneAfterSend == true ? " · Done after sending" : "")
-                : "\(replies.count) replies in Outbox"
             Button { model.showReplyOutbox(key) } label: {
-                HStack(spacing: 7) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Image(systemName: "clock")
-                    Text(title).multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
-                    Image(systemName: "chevron.right").font(.caption.weight(.medium))
+                    VStack(alignment: .leading, spacing: 3) {
+                        if replies.count == 1 {
+                            TimelineView(.periodic(from: .now, by: 60)) { context in
+                                Text(first.date <= context.date
+                                     ? "Reply waiting to send · Due \(first.deliveryTime)"
+                                     : "Reply scheduled for \(first.deliveryTime)")
+                            }
+                            if first.doneAfterSend == true {
+                                Text("Move to Done after sending").foregroundStyle(MailColor.secondary)
+                            }
+                        } else {
+                            Text("\(replies.count) replies in Outbox")
+                        }
+                    }.multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                    Text("Manage").fontWeight(.medium).foregroundStyle(MailColor.ink)
+                    Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
                 }
-                .font(.callout.weight(.medium)).foregroundStyle(MailColor.accent)
-                .padding(.vertical, 6).contentShape(Rectangle()).touchTarget()
+                .font(.callout).foregroundStyle(MailColor.read)
+                .padding(.vertical, 8).contentShape(Rectangle()).touchTarget()
             }
             #if os(macOS)
             .buttonStyle(QuietButton()).padding(.top, 6)
             #else
             .buttonStyle(.plain)
             #endif
-            .accessibilityIdentifier("reader.pendingReplies").help("View pending replies")
+            .accessibilityIdentifier("reader.pendingReplies").help("Manage pending replies in Outbox")
         }
     }
 }

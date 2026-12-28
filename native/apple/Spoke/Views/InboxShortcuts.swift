@@ -116,8 +116,12 @@ struct InboxShortcuts {
 
 extension MailCommand {
     @MainActor func shortcut(in model: Workspace) -> String {
+        shortcut(readerVisible: model.readerVisible)
+    }
+
+    func shortcut(readerVisible: Bool) -> String {
         switch self {
-        case .reply where model.readerVisible: return "↩ / R"
+        case .reply where readerVisible: return "↩ / R"
         case .replyAll: return "A / ⇧R"
         case .mark: return "X / Space"
         case .move: return "V / L"

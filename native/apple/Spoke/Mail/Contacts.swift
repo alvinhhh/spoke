@@ -5,11 +5,11 @@ struct ContactVisit: Equatable, Sendable {
     let account: MailAccount
     let key: MailKey
     let selection: UInt64
-    let readerVisible: Bool
-    let sender: String
-    let at: Int64
-    let count: Int
-    let messageVersion: UInt64
+    enum Source: Equatable, Sendable {
+        case row(readerVisible: Bool, sender: String, at: Int64, count: Int, version: UInt64)
+        case reply(ObjectIdentifier, ReplyTarget, address: String)
+    }
+    let source: Source
 }
 
 /// Only a temporary read failure for the exact same selection may leave
@@ -94,8 +94,13 @@ extension Workspace {
         guard let engine, let visit = contactVisit(for: key), !Task.isCancelled else { return nil }
         let request = MailRequest(op: "contactContext", accountId: key.accountId, threadId: key.threadId)
         guard var contact: MailContact = try await engine.extensionOptionalCall(request),
-              !Task.isCancelled, visit == contactVisit(for: key),
-              !readerVisible || contact.matchesReader(messages, account: visit.account, key: key) else { return nil }
+              !Task.isCancelled, visit == contactVisit(for: key) else { return nil }
+        switch visit.source {
+        case .reply(_, _, let address):
+            guard address.caseInsensitiveCompare(contact.email) == .orderedSame else { return nil }
+        case .row:
+            guard !readerVisible || contact.matchesReader(messages, account: visit.account, key: key) else { return nil }
+        }
         // The wire format scopes related IDs to the request. Keep that scope
         // even if a button outlives the selection that supplied its label.
         contact.visit = visit

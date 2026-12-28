@@ -130,6 +130,47 @@ final class ContactTests: XCTestCase {
         XCTAssertNil(absent)
     }
 
+    #if os(macOS)
+    func testReopeningAWorkReplyOverThePersonalInboxScopesTheSidebarToTheDraft() async throws {
+        let (mail, engine) = try await sample()
+        let personal = try XCTUnwrap(mail.rows.first { $0.accountId == "personal" && $0.sender.contains("Maya") }?.id)
+        mail.messages = try await engine.call(.init(op: "thread", accountId: quote.accountId, threadId: quote.threadId))
+        mail.compose(.reply)
+        try await settle(mail)
+        let reply = try XCTUnwrap(mail.editor)
+        XCTAssertEqual(reply.replyThread, quote.threadId)
+        mail.editor = nil
+        mail.selection = personal
+        mail.messages = try await engine.call(.init(op: "thread", accountId: personal.accountId, threadId: personal.threadId))
+        mail.readerPresented = true
+        let prior = try await mail.contactContext(personal)
+        let old = try XCTUnwrap(prior?.visit)
+        XCTAssertEqual(old.account.id, "personal")
+
+        // A saved reply opens on top of the previous selection, even when
+        // the original thread isn't in the current page of search results.
+        mail.rows.removeAll { $0.id == quote }
+        mail.editor = reply
+        XCTAssertNil(mail.contactVisit(for: personal))
+        XCTAssertFalse(mail.canActOnContact(old))
+        XCTAssertNil(mail.contactVisit(for: quote))
+        _ = try await reply.original()
+        let sidebar = try await mail.contactContext(quote)
+        let visit = try XCTUnwrap(sidebar?.visit)
+        XCTAssertEqual(visit.key, quote)
+        XCTAssertEqual(sidebar?.email, prior?.email)
+        XCTAssertEqual(visit.account.id, "work")
+        XCTAssertFalse(mail.canActOnContact(visit))
+        XCTAssertFalse(try XCTUnwrap(sidebar).recent.isEmpty)
+        XCTAssertTrue(try XCTUnwrap(sidebar).recent.allSatisfy { $0.visit == visit })
+        XCTAssertNil(mail.contactVisit(for: personal))
+        mail.editor = nil
+        XCTAssertNil(mail.contactVisit(for: quote))
+        XCTAssertEqual(mail.contactVisit(for: personal)?.account.id, "personal")
+        XCTAssertEqual(mail.selection, personal)
+    }
+    #endif
+
     func testContactLookupCannotReplaceTheReaderSenderBeforeTheSyncNotice() async throws {
         let (mail, engine) = try await sample()
         let rows: [MailMessage] = try await engine.call(.init(op: "thread", accountId: quote.accountId,

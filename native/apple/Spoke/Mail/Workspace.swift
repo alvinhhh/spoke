@@ -2571,14 +2571,26 @@ extension Workspace {
     }
 
     func contactVisit(for key: MailKey) -> ContactVisit? {
+        #if os(macOS)
+        // Drafts can open over an unrelated conversation, including one with
+        // the same correspondent. Wait for the draft's own message to load.
+        if let editor, let thread = editor.replyThread {
+            guard let engine, engine === editor.engine, !removingAccount, !changingAddress,
+                  editor.account.id == key.accountId, thread == key.threadId,
+                  accounts.contains(editor.account), !departing.contains(key),
+                  let target = editor.replyTarget, target.key == key,
+                  let address = editor.replyCorrespondent else { return nil }
+            return ContactVisit(store: ObjectIdentifier(engine), account: editor.account, key: key,
+                                selection: selectionVersion, source: .reply(ObjectIdentifier(editor), target, address: address))
+        }
+        #endif
         // The reader holds its position until the user reveals new mail.
         // A new participant must not become the compose target in the meantime.
         guard !readerVisible || (pendingRead != key && threadFailure == nil),
               let (engine, row, account) = contactSource(for: key) else { return nil }
         return ContactVisit(store: ObjectIdentifier(engine), account: account, key: key,
-                            selection: selectionVersion, readerVisible: readerVisible,
-                            sender: row.sender, at: row.at, count: row.count,
-                            messageVersion: messageVersion)
+                            selection: selectionVersion, source: .row(readerVisible: readerVisible,
+                                sender: row.sender, at: row.at, count: row.count, version: messageVersion))
     }
 
     // Once opened, a related thread has its own lifetime. Changes to the

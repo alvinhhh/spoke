@@ -136,6 +136,9 @@ final class EditorSession: Identifiable {
     private(set) var replyVersion: UInt64 = 0
     /// From the last `original()`. Nil until one succeeds, and again after one fails.
     private var pinnedTarget: ReplyTarget?
+    #if os(macOS)
+    private(set) var replyCorrespondent: String?
+    #endif
     var replyTarget: ReplyTarget? {
         guard let pin = pinnedTarget, draft.id == id, draft.accountId == pin.key.accountId,
               draft.threadId == pin.key.threadId else { return nil }
@@ -191,7 +194,7 @@ final class EditorSession: Identifiable {
             let result = try await readOriginal()
             // A read that began before a change must not replace a later one.
             guard version == replyVersion else { throw CancellationError() }
-            showTarget(ReplyTarget(result.message, newer: result.newer, earlier: result.earlier))
+            showTarget(ReplyTarget(result.message, newer: result.newer, earlier: result.earlier), original: result.message)
             return result
         } catch {
             if version == replyVersion, !Task.isCancelled, !(error is CancellationError) { showTarget(nil) }
@@ -213,8 +216,14 @@ final class EditorSession: Identifiable {
     }
     #endif
 
-    private func showTarget(_ target: ReplyTarget?) {
+    private func showTarget(_ target: ReplyTarget?, original: MailMessage? = nil) {
         if pinnedTarget != target { pinnedTarget = target }
+        #if os(macOS)
+        let address = target.flatMap { target in
+            original.flatMap { MailContact.readerAddress([$0], account: account, key: target.key) }
+        }
+        if replyCorrespondent != address { replyCorrespondent = address }
+        #endif
     }
 
     private func readOriginal() async throws -> ReplySource {

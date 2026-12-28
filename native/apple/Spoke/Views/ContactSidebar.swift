@@ -25,6 +25,33 @@ struct ContactSidebar: View {
     }
 
     var body: some View {
+        if let editor = model.editor, let thread = editor.replyThread {
+            // While writing, the underlying reader and its controls are inactive.
+            // Don't show its files, actions or contact beside a different draft.
+            let key = MailKey(accountId: editor.account.id, threadId: thread)
+            let visit = model.contactVisit(for: key)
+            ScrollView {
+                if let visit, let result, result.visit == visit, let contact = result.contact {
+                    VStack(alignment: .leading, spacing: 20) {
+                        identity(contact, visit: visit)
+                        if !contact.recent.isEmpty {
+                            recent(contact, visit: visit)
+                        }
+                    }
+                    .padding(.horizontal, 20).padding(.top, 76).padding(.bottom, 20)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .foregroundStyle(MailColor.ink)
+            .background(MailColor.sidebar)
+            .modifier(ContactLookup(visit: visit, retry: 0, result: $result))
+        } else {
+            selectionSidebar
+        }
+    }
+
+    @ViewBuilder private var selectionSidebar: some View {
         let row = model.marked.isEmpty && !model.selecting ? model.selectedRow : nil
         let visit = pane == .opens ? nil : row.flatMap { model.contactVisit(for: $0.id) }
         let scope = model.openActivityScope(accountId: model.accountId, revision: activity.revision)

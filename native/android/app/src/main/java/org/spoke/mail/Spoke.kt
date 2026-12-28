@@ -58,6 +58,8 @@ internal interface Host {
     fun now(): Long
     /** Seconds on a clock that no one can change. */
     fun elapsed(): Long
+    fun nowMillis(): Long = now() * 1000
+    fun elapsedMillis(): Long = elapsed() * 1000
 }
 
 internal class Spoke : Application(), Host {
@@ -145,8 +147,10 @@ internal class Spoke : Application(), Host {
         }
     }
 
-    override fun now() = System.currentTimeMillis() / 1000
-    override fun elapsed() = SystemClock.elapsedRealtime() / 1000
+    override fun nowMillis() = System.currentTimeMillis()
+    override fun elapsedMillis() = SystemClock.elapsedRealtime()
+    override fun now() = nowMillis() / 1000
+    override fun elapsed() = elapsedMillis() / 1000
 }
 
 private const val LOCAL_ALERTS = "follow-up-live"

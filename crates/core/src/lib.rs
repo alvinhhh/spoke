@@ -274,7 +274,7 @@ impl State {
             }
         }
         let receipt = spoke_store::random_id();
-        let mut n = 0;
+        let mut changed_keys = Vec::new();
         for (id, tids) in groups {
             let m = self.store.mailbox_mut(&id)?;
             let changed = match &operation {
@@ -283,7 +283,10 @@ impl State {
             };
             match changed.and_then(|_| m.check_undo(&receipt)) {
                 Ok(threads) => {
-                    n += threads.len();
+                    changed_keys.extend(threads.into_iter().map(|thread_id| ThreadKey {
+                        account_id: id.clone(),
+                        thread_id,
+                    }));
                     if (m.account.sample || m.account.provider == model::Provider::Pop3)
                         && matches!(
                             &operation,
@@ -311,10 +314,16 @@ impl State {
                 }
             }
         }
-        if n > 0 {
-            self.changed(keys)
+        let count = changed_keys.len();
+        let mut result = json!({"receipt":receipt,"changed":count});
+        if count > 0 {
+            // Only a partial batch needs to say which earlier Undo offers it supersedes.
+            if count != keys.len() {
+                result["changedKeys"] = json!(changed_keys);
+            }
+            self.changed(changed_keys)
         }
-        Ok(json!({"receipt":receipt,"changed":n}))
+        Ok(result)
     }
 }
 pub struct Engine {

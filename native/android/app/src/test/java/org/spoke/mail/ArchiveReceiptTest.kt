@@ -73,6 +73,7 @@ class ArchiveReceiptTest {
             main.release()
             runCurrent()
             assertSame(first, vm.notice)
+            assertEquals(if (secondFirst) "2 of 2" else "1 of 2", vm.mailActions.position(first))
             main.holding = false
             first.perform()
             runCurrent()
@@ -85,7 +86,7 @@ class ArchiveReceiptTest {
             first.perform()
             runCurrent()
             assertEquals(1, host.fake.operations("undo").size)
-            assertTrue(vm.finishArchiveNotice(next, performed = true))
+            assertTrue(vm.mailActions.finish(next, performed = true))
             runCurrent()
             assertTrue(host.fake.thread(waiting).all { it.folder == "inbox" })
             assertEquals(2, host.fake.operations("undo").size)
@@ -149,7 +150,7 @@ class ArchiveReceiptTest {
     }
 
     @Test fun onlyOverlappingMovesNeedNumbersAndStaleCompletionsCannotReenterTheQueue() {
-        val notices = ArchiveNotices { true }
+        val notices = MailActionNotices { true }
         val first = notices.submit()
         notices.complete(first, 1) {}
         val original = notices.current!!
@@ -186,7 +187,7 @@ class ArchiveReceiptTest {
             fixture.main.release()
             runCurrent()
             assertSame(send, vm.notice)
-            assertFalse(vm.finishArchiveNotice(send, performed = true))
+            assertFalse(vm.mailActions.finish(send, performed = true))
             vm.notice = null
             send.perform()
             assertTrue(canceled)
@@ -225,7 +226,7 @@ class ArchiveReceiptTest {
         vm.act(Target.One(weekend), Mutation.archive)
         runCurrent()
         val first = vm.notice!!
-        assertTrue(vm.finishArchiveNotice(first, performed = false))
+        assertTrue(vm.mailActions.finish(first, performed = false))
         assertEquals("Moved to Done · Action 2", vm.notice!!.text)
         first.perform()
         runCurrent()
@@ -235,5 +236,172 @@ class ArchiveReceiptTest {
         assertTrue(fixture.fake.thread(quote).all { it.folder == "archive" })
         assertTrue(fixture.fake.thread(weekend).all { it.folder == "inbox" })
         assertEquals(1, fixture.fake.operations("undo").size)
+    }
+
+    @Test fun twoRestoresCanBeUndoneInEitherOrderWithoutRetargetingTheButton() = runTest {
+        val fixture = open {
+            fake.messages.replaceAll { if (it.threadId in setOf("quote", "weekend")) it.copy(folder = "archive") else it }
+        }
+        val vm = fixture.vm
+        vm.choose(null, Folder.archive)
+        runCurrent()
+        vm.act(Target.One(quote), Mutation.move("inbox"))
+        runCurrent()
+        val first = vm.notice!!
+        assertEquals("Moved to Inbox", first.text)
+        vm.act(Target.One(weekend), Mutation.move("inbox"))
+        runCurrent()
+        assertSame(first, vm.notice)
+        assertEquals("1 of 2", vm.mailActions.position(first))
+        vm.mailActions.next(first)
+        val second = vm.notice!!
+        assertEquals("Moved to Inbox · Action 2", second.text)
+        assertEquals("2 of 2", vm.mailActions.position(second))
+        vm.mailActions.next(first)
+        first.perform()
+        runCurrent()
+        assertSame(second, vm.notice)
+        assertTrue(fixture.fake.operations("undo").isEmpty())
+        second.perform()
+        runCurrent()
+        assertSame(first, vm.notice)
+        assertNull(vm.mailActions.position(first))
+        assertTrue(fixture.fake.thread(weekend).all { it.folder == "archive" })
+        assertTrue(fixture.fake.thread(quote).all { it.folder == "inbox" })
+        first.perform()
+        runCurrent()
+        assertTrue(fixture.fake.thread(quote).all { it.folder == "archive" })
+        assertNull(vm.notice)
+    }
+
+    @Test fun menuDoneThenInboxOnlyOffersTheRestoreAndNeverResurrectsTheStaleReceipt() = runTest {
+        val fixture = open()
+        val vm = fixture.vm
+        vm.act(Target.One(quote), Mutation.move("archive"))
+        runCurrent()
+        val done = vm.notice!!
+        assertEquals("Moved to Done", done.text)
+        vm.choose("work", Folder.archive)
+        runCurrent()
+        vm.act(Target.One(quote), Mutation.move("inbox"))
+        runCurrent()
+        val restore = vm.notice!!
+        assertTrue(restore.text.startsWith("Moved to Inbox"))
+        assertNull(vm.mailActions.position(restore))
+        done.perform()
+        runCurrent()
+        assertSame(restore, vm.notice)
+        assertTrue(fixture.fake.operations("undo").isEmpty())
+        restore.perform()
+        runCurrent()
+        assertNull(vm.notice)
+        assertTrue(fixture.fake.thread(quote).all { it.folder == "archive" })
+    }
+
+    @Test fun switchingMailboxesHidesOtherReceiptsAndRejectsTheirDelayedClicks() = runTest {
+        val fixture = open()
+        val vm = fixture.vm
+        vm.act(Target.One(quote), Mutation.archive)
+        runCurrent()
+        val work = vm.notice!!
+        vm.act(Target.One(weekend), Mutation.archive)
+        runCurrent()
+        vm.narrow("personal")
+        runCurrent()
+        val personal = vm.notice!!
+        assertNotSame(work, personal)
+        assertNull(vm.mailActions.position(personal))
+        work.perform()
+        assertFalse(vm.mailActions.finish(work, performed = false))
+        runCurrent()
+        assertTrue(fixture.fake.operations("undo").isEmpty())
+        personal.perform()
+        runCurrent()
+        assertNull(vm.notice)
+        vm.narrow(null)
+        runCurrent()
+        assertSame(work, vm.notice)
+        assertTrue(fixture.fake.thread(weekend).all { it.folder == "inbox" })
+        assertTrue(fixture.fake.thread(quote).all { it.folder == "archive" })
+    }
+
+    @Test fun staleCompletionAfterDismissalCannotRestoreAnObsoleteUndo() {
+        val queue = MailActionNotices { true }
+        val first = queue.submit()
+        val next = queue.submit()
+        queue.complete(next, 1, listOf(quote), Folder.inbox, "Moved to Inbox") {}
+        assertTrue(queue.dismiss(queue.current!!))
+        queue.complete(first, 1, listOf(quote)) { fail("Stale Undo") }
+        assertNull(queue.current)
+    }
+
+    @Test fun partialBatchDoesNotRetireTheMiddleReceiptOrIncludeItsAccount() {
+        val last = ThreadKey("work", "launch")
+        var selected: String? = null
+        val queue = MailActionNotices(inScope = { selected == null || selected == it.accountId }) { true }
+        queue.complete(queue.submit(), 1, listOf(weekend)) {}
+        val prior = queue.current!!
+        val keys = listOf(quote, weekend, last)
+        val receipt = Receipt("batch", 2, listOf(quote, last))
+        queue.complete(queue.submit(), receipt.changed, receipt.affected(keys)) {}
+        assertEquals("1 of 2", queue.position(prior))
+        selected = "work"
+        val batch = queue.current!!
+        assertTrue(batch.text.startsWith("2 threads moved to Done"))
+        assertNull(queue.position(batch))
+        selected = "personal"
+        assertSame(prior, queue.current)
+    }
+
+    @Test fun newestDistinctActionTakesPriorityOverAnOlderUndo() = runTest {
+        val fixture = open()
+        val vm = fixture.vm
+        val starred = fixture.fake.thread(weekend).map { it.starred }
+        vm.act(Target.One(quote), Mutation.trash)
+        runCurrent()
+        val trash = vm.notice!!
+        vm.act(Target.One(weekend), Mutation.star(true))
+        runCurrent()
+        val latest = vm.notice!!
+        assertTrue(latest.text.startsWith("Starred"))
+        trash.perform()
+        assertTrue(fixture.fake.operations("undo").isEmpty())
+        latest.perform()
+        runCurrent()
+        assertEquals(starred, fixture.fake.thread(weekend).map { it.starred })
+        assertTrue(fixture.fake.thread(quote).all { it.folder == "trash" })
+        assertSame(trash, vm.notice)
+    }
+
+    @Test fun staleReceiptsExpireWhileHiddenEvenWhenTheMoveFinishesOffscreen() {
+        var elapsed = 10L
+        var selected: String? = "work"
+        val queue = MailActionNotices({ selected == it.accountId }, { elapsed }) { true }
+        queue.complete(queue.submit(), 1, listOf(quote)) { fail("Expired") }
+        val first = queue.current!!
+        val later = queue.submit()
+        selected = "personal"
+        queue.scopeChanged()
+        assertNull(queue.current)
+        queue.complete(later, 1, listOf(ThreadKey("work", "launch"))) { fail("Also expired") }
+        elapsed += 60_000
+        selected = "work"
+        queue.scopeChanged()
+        first.perform()
+        assertNull(queue.current)
+        queue.complete(queue.submit(), 1, listOf(quote)) {}
+        assertEquals("Moved to Done", queue.current!!.text)
+    }
+
+    @Test fun latestOfManyIdenticalMovesIsOneTapAway() {
+        val queue = MailActionNotices { true }
+        var restored = -1
+        repeat(5) { n -> queue.complete(queue.submit(), 1, listOf(ThreadKey("work", "thread-$n"))) { restored = n } }
+        val first = queue.current!!
+        assertEquals("1 of 5", queue.position(first))
+        queue.next(first)
+        assertEquals("5 of 5", queue.position(queue.current!!))
+        queue.current!!.perform()
+        assertEquals(4, restored)
     }
 }

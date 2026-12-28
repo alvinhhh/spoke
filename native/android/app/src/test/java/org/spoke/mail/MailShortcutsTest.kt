@@ -94,7 +94,7 @@ class MailShortcutsTest {
         assertSame(shown, vm.notice)
         assertTrue(vm.press(KEYCODE_Z))
         assertEquals(SnackbarResult.ActionPerformed, result.await())
-        assertTrue(vm.finishArchiveNotice(shown, true))
+        assertTrue(vm.mailActions.finish(shown, true))
         runCurrent()
         assertTrue(host.fake.thread(quote).all { it.folder == "inbox" })
         assertFalse(vm.press(KEYCODE_Z))

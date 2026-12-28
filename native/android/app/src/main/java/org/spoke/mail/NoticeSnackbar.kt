@@ -1,5 +1,6 @@
 package org.spoke.mail
 
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
@@ -20,39 +21,103 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 
 /** Submission numbers identify receipts without exposing connected-mail content. */
-internal class ArchiveNotices(private val isShowing: (Notice) -> Boolean) {
-    private class Offer(val plain: Notice, val named: Notice?, val eligible: () -> Boolean)
+internal class MailActionNotices(
+    private val inScope: (ThreadKey) -> Boolean = { true },
+    private val elapsed: () -> Long = { android.os.SystemClock.elapsedRealtime() },
+    private val isShowing: (Notice) -> Boolean,
+) {
+    private class Offer(
+        val number: Long,
+        val keys: Set<ThreadKey>,
+        val destination: Folder?,
+        val plain: Notice,
+        val named: Notice?,
+        val eligible: () -> Boolean,
+    ) {
+        var hiddenAt: Long? = null
+        val notice get() = if (named != null && eligible()) named else plain
+    }
+
     private var sequence = 0L
     private var groupStart = 0L
-    private val pending = mutableSetOf<Long>()
+    private val pending = mutableMapOf<Long, MutableSet<ThreadKey>>()
     private var offers by mutableStateOf(emptyList<Offer>())
-    val current: Notice? get() = offers.firstOrNull()?.let { if (it.eligible()) it.named ?: it.plain else it.plain }
+    private var selected by mutableStateOf<Long?>(null)
+    private val visible get() = offers.filter { it.keys.all(inScope) }
+    private fun List<Offer>.active() = firstOrNull { it.number == selected } ?: maxByOrNull { it.number }
+    val current: Notice? get() = visible.active()?.notice
+
+    // A mailbox switch cancels the snackbar's own timeout. Allow a quick return,
+    // but do not offer an old action on a later visit. Visible timing stays with TalkBack.
+    fun scopeChanged() {
+        val now = elapsed()
+        offers = offers.filter { offer ->
+            val hidden = offer.hiddenAt
+            if (hidden != null && now - hidden >= 60_000L) return@filter false
+            offer.hiddenAt = if (offer.keys.all(inScope)) null else hidden ?: now
+            true
+        }
+    }
 
     fun submit(): Long {
         if (pending.isEmpty() && offers.isEmpty()) groupStart = sequence
-        return (++sequence).also { pending += it }
+        return (++sequence).also { pending[it] = mutableSetOf() }
     }
 
-    fun complete(number: Long, count: Int, name: String? = null, eligible: () -> Boolean = { false }, undo: () -> Unit) {
-        if (!pending.remove(number) || count <= 0) return
-        val moved = if (count == 1) "Moved to Done" else "$count threads moved to Done"
-        // Only overlapping actions need a number. Never relabel an Undo already on screen.
-        val text = if (sequence == groupStart + 1) moved else "$moved · Action ${number - groupStart}"
-        fun restore(shown: Notice) { if (isShowing(shown) && dismiss(shown)) undo() }
-        lateinit var plain: Notice
-        plain = Notice(text, "Undo") { restore(plain) }
-        val named = name?.let {
-            lateinit var shown: Notice
-            shown = Notice("$text: $it", "Undo") { restore(shown) }
-            shown
+    fun complete(
+        number: Long, count: Int, keys: List<ThreadKey> = emptyList(), destination: Folder? = Folder.archive,
+        message: String = if (count == 1) "Moved to Done" else "$count threads moved to Done",
+        name: String? = null, eligible: () -> Boolean = { false }, undo: () -> Unit,
+    ) {
+        val superseded = pending.remove(number) ?: return
+        if (count <= 0) return
+        // A later change to any affected thread conflicts with the entire receipt.
+        // Its completion may reach the UI before the earlier one, even after dismissal.
+        val affected = keys.toSet()
+        for ((earlier, blocked) in pending) if (earlier < number) blocked += affected
+        val kept = offers.filterNot { it.number < number && it.keys.any(affected::contains) }
+        if (affected.any(superseded::contains)) {
+            offers = kept
+            return
         }
-        // Keep the current offer stable even when an earlier submission finishes later.
-        offers = offers + Offer(plain, named, eligible)
+        val text = if (sequence == groupStart + 1) message else "$message · Action ${number - groupStart}"
+        fun action(label: String): Notice {
+            lateinit var shown: Notice
+            shown = Notice(label, "Undo") { if (isShowing(shown) && dismiss(shown)) undo() }
+            return shown
+        }
+        val next = Offer(number, affected, destination, action(text), name?.let { action("$text: $it") }, eligible)
+        val previous = visible.active()
+        if (!affected.all(inScope)) next.hiddenAt = elapsed()
+        else if (previous != null && previous in kept) {
+            // Repeated moves can look identical with private previews. Pin the displayed
+            // target. A different action has its own label and becomes the new Undo.
+            selected = if (number < previous.number || destination != null && destination == previous.destination)
+                previous.number else number
+        }
+        // A slower first write must not make “Action 2” appear as “1 of 2”.
+        offers = (kept + next).sortedBy { it.number }
+    }
+
+    fun position(shown: Notice): String? {
+        val list = visible
+        if (list.size < 2) return null
+        val active = list.active()?.takeIf { it.notice === shown } ?: return null
+        return "${list.indexOf(active) + 1} of ${list.size}"
+    }
+
+    fun next(shown: Notice) {
+        val list = visible
+        if (list.size < 2 || !isShowing(shown)) return
+        val active = list.active()?.takeIf { it.notice === shown } ?: return
+        // Reach the latest of a burst in one tap, then walk back through the others.
+        selected = list[(list.indexOf(active) + list.size - 1) % list.size].number
     }
 
     fun dismiss(shown: Notice): Boolean {
-        if (current !== shown) return false
-        offers = offers.drop(1)
+        val active = visible.active()?.takeIf { it.notice === shown } ?: return false
+        offers = offers - active
+        selected = null
         return true
     }
 
@@ -64,7 +129,9 @@ internal class ArchiveNotices(private val isShowing: (Notice) -> Boolean) {
 }
 
 /** The wording and action belong to the same immutable notice as its undo receipt. */
-internal class NoticeVisuals(val notice: Notice, override val duration: SnackbarDuration) : SnackbarVisuals {
+internal class NoticeVisuals(
+    val notice: Notice, override val duration: SnackbarDuration, val actions: MailActionNotices? = null,
+) : SnackbarVisuals {
     override val message = notice.text
     override val actionLabel = notice.action
     override val withDismissAction = false
@@ -73,18 +140,27 @@ internal class NoticeVisuals(val notice: Notice, override val duration: Snackbar
 /** Shared by the existing page hosts; keep the Material host's timing, live region and focus behavior. */
 @Composable internal fun SnackbarHost(hostState: SnackbarHostState, modifier: Modifier = Modifier) {
     androidx.compose.material3.SnackbarHost(hostState, modifier) { data ->
-        val notice = (data.visuals as? NoticeVisuals)?.notice
+        val visuals = data.visuals as? NoticeVisuals
+        val notice = visuals?.notice
         val action = notice?.action
+        val actions = visuals?.actions
+        val position = if (notice != null) actions?.position(notice) else null
         if (notice == null || action == null) Snackbar(data)
         else Snackbar(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
             shape = MaterialTheme.shapes.medium,
-            actionOnNewLine = LocalDensity.current.fontScale >= 1.5f,
+            actionOnNewLine = position != null || LocalDensity.current.fontScale >= 1.5f,
             action = {
-                TextButton(onClick = data::performAction,
-                    colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.inversePrimary),
-                    modifier = Modifier.semantics { contentDescription = "$action: ${notice.text}" }) {
-                    Text(action)
+                val colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.inversePrimary)
+                Row {
+                    if (position != null) TextButton(
+                        onClick = { actions?.next(notice) }, colors = colors,
+                        modifier = Modifier.semantics { contentDescription = "Next action, $position" },
+                    ) { Text("$position ›") }
+                    TextButton(onClick = data::performAction, colors = colors,
+                        modifier = Modifier.semantics { contentDescription = "$action: ${notice.text}" }) {
+                        Text(action)
+                    }
                 }
             }
         ) { Text(notice.text) }

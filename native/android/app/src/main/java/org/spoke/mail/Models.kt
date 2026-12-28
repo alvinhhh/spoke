@@ -179,7 +179,10 @@ enum class Folder(val title: String) {
 enum class Group(val title: String) {
     important("Important"), needsReply("Needs reply"), waiting("Waiting"), newsletters("Newsletters"), other("Other")
 }
-@Serializable data class Receipt(val receipt: String, val changed: Int)
+@Serializable data class Receipt(val receipt: String, val changed: Int, val changedKeys: List<ThreadKey>? = null) {
+    // A full batch already has its keys. Only partial batches repeat them across the bridge.
+    fun affected(requested: List<ThreadKey>) = changedKeys ?: requested
+}
 @Serializable data class Outbox(
     val accountId: String, val draftId: String, val subject: String, val due: Long, val state: String, val ticket: String,
     val threadId: String? = null, val doneAfterSend: Boolean = false, val toPreview: String? = null,

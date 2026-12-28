@@ -77,7 +77,11 @@ public sealed record Row(string AccountId, string ThreadId, string Sender, strin
     public bool HasNewMessagesSince(Row previous) => At > previous.At || Count > previous.Count;
 }
 public sealed record MailPage(Row[] Rows, bool More, bool Incomplete, bool Offline, long Version);
-public sealed record Receipt([property: JsonPropertyName("receipt")] string ReceiptId, int Changed);
+public sealed record Receipt([property: JsonPropertyName("receipt")] string ReceiptId, int Changed)
+{
+    // Present for a partial batch, for example when another device filed a row first.
+    public ThreadKey[]? ChangedKeys { get; init; }
+}
 // ToPreview and FromPreview are for display in Outbox and the open conversation only.
 // Keep both out of notifications and identify a queued message by its account, draft and ticket.
 // FromPreview never picks a sender: Identity does.

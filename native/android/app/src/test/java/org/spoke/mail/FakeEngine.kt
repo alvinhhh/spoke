@@ -497,13 +497,16 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
         messages.removeAll(before); messages += after
         val moved = after.filter { it !in before }.map { it.key }.distinct()
         val left = before.zip(after).filter { (was, now) -> was.folder == "inbox" && now.folder != "inbox" }.map { (was) -> was.accountId }.distinct()
-        return receipt(keys, moved.size) { messages.removeAll(after); messages += before }
+        return receipt(moved, moved.size, moved.takeIf { it.size != requested.size }) {
+            messages.removeAll { it.key in moved }
+            messages += before.filter { it.key in moved }
+        }
             .also { organization.cleared(left, it.jsonObject.text("receipt")) }
     }
-    private fun receipt(keys: List<ThreadKey>, count: Int, revert: () -> Unit): JsonElement {
+    private fun receipt(keys: List<ThreadKey>, count: Int, changedKeys: List<ThreadKey>? = null, revert: () -> Unit): JsonElement {
         val id = "receipt-${++ids}"
         if (count > 0) { receipts[id] = keys to revert; changed(keys) }
-        return json(Receipt(id, count))
+        return json(Receipt(id, count, changedKeys))
     }
 
     private fun delivery(id: String) = issues[id] ?: DeliveryIssues(emptyList(), emptyList(), emptyList())

@@ -138,10 +138,10 @@ class MainActivity : ComponentActivity() {
             notice === vm.followUpUndo || notice === vm.sendUndo -> SnackbarDuration.Indefinite
             notice.action == null -> SnackbarDuration.Short
             else -> SnackbarDuration.Long
-        }))
+        }, vm.mailActions))
         if (vm.notice !== notice) return@LaunchedEffect
         if (vm.finishSendNotice(notice, result == SnackbarResult.ActionPerformed)) return@LaunchedEffect
-        if (vm.finishArchiveNotice(notice, result == SnackbarResult.ActionPerformed)) return@LaunchedEffect
+        if (vm.mailActions.finish(notice, result == SnackbarResult.ActionPerformed)) return@LaunchedEffect
         // A follow-up receipt is valid only while its original offer is still showing.
         if (notice !== vm.followUpUndo) vm.notice = null
         if (result == SnackbarResult.ActionPerformed) notice.perform()

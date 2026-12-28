@@ -3,6 +3,7 @@ package org.spoke.mail
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -10,6 +11,8 @@ import kotlinx.coroutines.launch
 
 internal fun Outbox.sameSend(other: Outbox) =
     accountId == other.accountId && draftId == other.draftId && ticket == other.ticket
+
+private val Outbox.dueMillis get() = TimeUnit.SECONDS.toMillis(due)
 
 /** Undo belongs to a particular enqueue, even when a draft is taken back and sent again. */
 internal class SendNotices(
@@ -19,12 +22,15 @@ internal class SendNotices(
     private val perform: (Notice) -> Unit,
 ) {
     private class Offer(
-        val number: Long, val owner: Account, val item: Outbox, val expires: Long, val notice: Notice,
-    )
+        val number: Long, val owner: Account, val item: Outbox, val expiresElapsedMillis: Long, val notice: Notice,
+    ) {
+        fun remainingMillis(host: Host) =
+            minOf(expiresElapsedMillis - host.elapsedMillis(), item.dueMillis - host.nowMillis())
+    }
     private var sequence = 0L
     private var offers by mutableStateOf(emptyList<Offer>())
     private val active get() = offers.firstOrNull {
-        scope.isActive && eligible(it.owner, it.item) && host.elapsed() < it.expires && host.now() < it.item.due
+        scope.isActive && eligible(it.owner, it.item) && it.remainingMillis(host) > 0
     }
     val current get() = active?.notice
     fun submit() = ++sequence
@@ -32,18 +38,30 @@ internal class SendNotices(
     fun complete(number: Long, owner: Account, item: Outbox, label: String, undoSend: UndoSend = UndoSend.Ten,
                  action: String = "Undo send") {
         if (item.accountId != owner.id || item.state != "queued" || item.ticket.isBlank()) return
-        // Scheduling a message for tomorrow must not pin its snackbar until tomorrow.
-        val seconds = minOf(undoSend.seconds.toLong(), item.due - host.now())
-        if (seconds <= 0) return
+        // Capture the shorter window on the elapsed clock so a wall clock rollback cannot extend it.
+        val elapsed = host.elapsedMillis()
+        val now = host.nowMillis()
+        if (item.dueMillis <= now) return
+        val window = minOf(undoSend.seconds * 1000L, item.dueMillis - now)
         fun sameDraft(offer: Offer) = offer.item.accountId == item.accountId && offer.item.draftId == item.draftId
         if (offers.any { sameDraft(it) && (it.number >= number || it.item.sameSend(item)) }) return
         lateinit var shown: Notice
         shown = Notice(if (number == 1L) label else "$label · #$number", action) { perform(shown) }
-        val offer = Offer(number, owner, item, host.elapsed() + seconds, shown)
+        val offer = Offer(number, owner, item, elapsed + window, shown)
         offers = (offers.filterNot(::sameDraft) + offer).sortedByDescending { it.number }
         scope.launch {
-            delay(seconds * 1000)
-            offers = offers - offer
+            // Android delays can pause in deep sleep, and wall time can jump while a delay runs.
+            var budget = window
+            while (offer in offers) {
+                val remaining = minOf(budget, offer.remainingMillis(host))
+                if (remaining <= 0) {
+                    offers = offers - offer
+                    break
+                }
+                val wait = minOf(remaining, 250L)
+                delay(wait)
+                budget -= wait
+            }
         }
     }
 

@@ -21,6 +21,7 @@ internal static class ChangeTests
         ("failed undo does not expose older history", FailedHistory), ("changes during undo keep its outcome", DuringUndo),
         ("stale undo buttons cannot claim a replacement", StaleHistory), ("conversation history stays in its mailbox", MailboxHistory),
         ("All accounts keeps both receipts until narrowing", UnifiedHistory),
+        ("Undo a partial batch only where mail changed", PartialBatch),
         ("mailbox switch invalidates pending undo history", MailboxSwitch), ("conversation success retires other reversals", ReversalBoundary),
         ("the same change pressed twice", Twice), ("undo from the notice of an earlier change", EarlierNotice),
         ("failure stays on screen", Visible), ("undo offered while a change waits", OtherOffer),
@@ -578,6 +579,25 @@ internal static class ChangeTests
         That(mixed.Matches(desk.Mail, null) && !mixed.Matches(desk.Mail, "w") && !mixed.Matches(desk.Mail, "h"),
             "A multi-account receipt cannot be partially undone from one mailbox");
         That(desk.Changes.ForgetOtherMailbox(desk.Mail, "w"), "Narrowing a multi-account history clears the entire receipt");
+    }
+
+    private static async Task PartialBatch()
+    {
+        await using var desk = new Desk();
+        ThreadKey[] submitted = [Thread("a"), new("h", "a"), Thread("b")];
+        ThreadKey[] moved = [submitted[0], submitted[2]];
+        var change = desk.Changes.Add(desk.Mail, submitted, "archived", false, archive: true, unified: true)!;
+        using var response = System.Text.Json.JsonDocument.Parse("""
+            {"receipt":"r-two","changed":2,"changedKeys":[{"accountId":"w","threadId":"a"},{"accountId":"w","threadId":"b"}]}
+            """);
+        int changed = await change.Write((_, _) => Task.FromResult(Wire.Read<Receipt>(response.RootElement)));
+        change.End();
+        That(changed == 2 && change.Matches(desk.Mail, "w") && !change.Matches(desk.Mail, "h"),
+            "The unchanged row in the other mailbox does not own this receipt");
+        That(!desk.Changes.ForgetOtherMailbox(desk.Mail, "w"), "Narrowing to Work keeps the two Work rows");
+        await desk.Undo();
+        That(desk.Stored.SequenceEqual(["undo r-two"]) && desk.Refreshes.Last().Restore?.SequenceEqual(moved) == true,
+            "Only the changed rows can be reselected after Undo");
     }
 
     private static async Task UnifiedHistory()

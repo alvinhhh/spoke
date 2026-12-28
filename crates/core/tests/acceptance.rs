@@ -687,3 +687,40 @@ fn search_shows_the_earlier_estimate_but_reply_stays_on_the_correction() {
     assert_eq!(envelope["accountId"], "work");
     assert_eq!(envelope["to"], "maya@paper.example");
 }
+
+#[test]
+fn partial_archive_receipt_excludes_unchanged_threads_across_accounts() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = sample(&dir);
+    let first = json!({"accountId":"work","threadId":"quote"});
+    let unchanged = json!({"accountId":"personal","threadId":"weekend"});
+    let last = json!({"accountId":"personal","threadId":"renewal"});
+    let archive = |keys: Value| {
+        run(
+            &app,
+            json!({"op":"mutate","keys":keys,"action":{"kind":"archive"}}),
+        )
+    };
+    let prior = archive(json!([unchanged]));
+    assert_eq!(prior["changed"], 1);
+    assert!(prior.get("changedKeys").is_none());
+    let keys = json!([first, unchanged, last]);
+    let partial = archive(keys.clone());
+    assert_eq!(partial["changed"], 2);
+    let affected = partial["changedKeys"].as_array().unwrap();
+    assert_eq!(affected.len(), 2);
+    assert!(affected.contains(&first) && affected.contains(&last));
+    let noop = archive(keys);
+    assert_eq!(noop["changed"], 0);
+    assert!(noop.get("changedKeys").is_none());
+    // The untouched middle entry still has a valid, independent receipt.
+    run(&app, json!({"op":"undo","receipt":prior["receipt"]}));
+    run(&app, json!({"op":"undo","receipt":partial["receipt"]}));
+    for key in [first, unchanged, last] {
+        let mail = run(
+            &app,
+            json!({"op":"thread","accountId":key["accountId"],"threadId":key["threadId"]}),
+        );
+        assert_eq!(mail[0]["folder"], "inbox");
+    }
+}

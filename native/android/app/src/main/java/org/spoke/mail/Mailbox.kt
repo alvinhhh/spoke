@@ -193,16 +193,18 @@ internal class Mailbox(
     var place by mutableStateOf(Place.Mail); private set
     private var beneath = Place.Mail
     private var otherNotice by mutableStateOf<Notice?>(null)
-    private val archiveNotices = ArchiveNotices { notice === it }
+    internal val mailActions = MailActionNotices(inScope = {
+        account(it.accountId) != null && (filter == null || filter == it.accountId)
+    }, elapsed = host::elapsedMillis) { notice === it }
     private val sendNotices = SendNotices(scope, host, eligible = { owner, item ->
         !removing && canChangeSend(item) && account(owner.id) == owner && (filter == null || filter == owner.id)
     }) { finishSendNotice(it, performed = true) }
     val sendUndo: Notice? get() = sendNotices.current
     var notice: Notice?
-        get() = otherNotice ?: sendUndo ?: archiveNotices.current
+        get() = otherNotice ?: sendUndo ?: mailActions.current
         set(value) {
             if (value != null || otherNotice != null) otherNotice = value
-            else sendUndo?.let(sendNotices::take) ?: archiveNotices.current?.let(archiveNotices::dismiss)
+            else sendUndo?.let(sendNotices::take) ?: mailActions.current?.let(mailActions::dismiss)
         }
     fun finishSendNotice(shown: Notice, performed: Boolean): Boolean {
         if (notice !== shown) return false
@@ -210,7 +212,6 @@ internal class Mailbox(
         if (performed) recover(item)
         return true
     }
-    fun finishArchiveNotice(shown: Notice, performed: Boolean) = archiveNotices.finish(shown, performed)
     /** An error code for a local problem that is not tied to one account. */
     var problem by mutableStateOf<String?>(null); private set
     val pairing by lazy { PairingSetup(host, engine.pairing, scope) { accounts } }
@@ -472,6 +473,7 @@ internal class Mailbox(
 
     private fun selectAccount(account: String?) {
         filter = account
+        mailActions.scopeChanged()
         checkSenderEdit()
         recentOpens.select(account, accounts)
         val current = followUpNotice ?: return
@@ -731,7 +733,7 @@ internal class Mailbox(
     fun act(target: Target, action: Mutation) {
         if ((action.kind == "archive" || action.kind == "move" && action.folder == "archive") && !canDone(target)) return
         val (one, many) = when (action.kind) {
-            "archive" -> "Done" to "done"
+            "archive" -> "Moved to Done" to "moved to Done"
             "trash" -> "Moved to Trash" to "moved to Trash"
             "move" -> Folder.valueOf(requireNotNull(action.folder)).title.let { "Moved to $it" to "moved to $it" }
             "read" -> if (action.value == true) "Marked read" to "marked read" else "Marked unread" to "marked unread"
@@ -742,7 +744,11 @@ internal class Mailbox(
         val moves = action.kind in setOf("archive", "trash", "move")
         perform(target, one, many, hides = moves && action.folder != Folder.inbox.name,
             closes = moves || (action.kind == "read" && action.value == false),
-            archive = action.kind == "archive",
+            destination = when {
+                action.kind == "archive" -> Folder.archive
+                action.kind == "move" -> Folder.valueOf(requireNotNull(action.folder))
+                else -> null
+            },
             preview = { row -> when (action.kind) {
                 "read" -> row.copy(unread = action.value == false)
                 "star" -> row.copy(starred = action.value == true)
@@ -780,12 +786,12 @@ internal class Mailbox(
         return bounded.takeIf { it.isNotBlank() }?.let { if (it.length <= 40) it else it.take(39) + "…" }
     }
 
-    private fun perform(target: Target, one: String, many: String, hides: Boolean, closes: Boolean, archive: Boolean = false,
+    private fun perform(target: Target, one: String, many: String, hides: Boolean, closes: Boolean, destination: Folder? = null,
                         preview: (Row) -> Row = { it }, run: suspend (List<ThreadKey>) -> Receipt) {
         val keys = keys(target)
         if (keys.isEmpty()) { notice = Notice("The selected mail is no longer in this list."); return }
-        val number = if (archive) archiveNotices.submit() else null
-        val namedKey = keys.singleOrNull()?.takeIf { archive }
+        val number = mailActions.submit()
+        val namedKey = keys.singleOrNull()?.takeIf { destination == Folder.archive }
         val name = namedKey?.let(::archiveName)
         if (target == Target.Selection) selected = null
         if (closes && opened in keys) closeThread()
@@ -805,10 +811,9 @@ internal class Mailbox(
             finally {
                 val done = receipt
                 val count = done?.changed ?: 0
-                if (number != null) {
-                    archiveNotices.complete(number, count,
-                        name = name.takeIf { count == keys.size }, eligible = { canNameArchive(namedKey) }) { done?.let(::undo) }
-                } else if (count > 0) notice = Notice(if (count == 1) one else "$count threads $many", "Undo") { done?.let(::undo) }
+                mailActions.complete(number, count, done?.affected(keys).orEmpty(), destination,
+                    message = if (count == 1) one else "$count threads $many",
+                    name = name.takeIf { count == keys.size }, eligible = { canNameArchive(namedKey) }) { done?.let(::undo) }
                 pendingEdits--
                 if (pendingEdits == 0) reload()
                 if (opened in keys) loadThread()
@@ -1160,8 +1165,8 @@ internal class Mailbox(
         val thread = opened?.takeIf { it.accountId == accountId && place != Place.Settings }
         cancelThreadDraft()
         labeling = Labeling(organizer, scope, account, thread, { notice = it }, { reload(); loadThread() },
-            archiveNotices::submit) { number, receipt, keys ->
-            archiveNotices.complete(number, receipt?.changed ?: 0) { receipt?.let(::undo) }
+            mailActions::submit) { number, receipt, keys ->
+            mailActions.complete(number, receipt?.changed ?: 0, receipt?.affected(keys).orEmpty()) { receipt?.let(::undo) }
             if (receipt == null || receipt.changed == 0) return@Labeling
             if (opened in keys) closeThread()
             reload(); records.refresh()

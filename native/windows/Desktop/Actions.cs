@@ -224,6 +224,7 @@ internal sealed partial class Workspace
     private void OfferChange(Receipt result, ThreadKey[] keys, string done)
     {
         if (closing) return;
+        keys = result.ChangedKeys ?? keys;
         if (chosen != null && keys.Any(key => key.AccountId != chosen))
         {
             if (done == "archived") done = "marked done";
@@ -288,7 +289,7 @@ internal sealed partial class Workspace
             }
             return;
         }
-        if (acting) return;
+        if (acting && step != null) return;
         if (step is not Reversal(var run, var until, var completion, var retryMessage) || step != last || !MatchesMailbox(step) || until <= Now)
         {
             if (step != null && step == last) last = null;

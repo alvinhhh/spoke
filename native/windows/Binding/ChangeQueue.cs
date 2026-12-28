@@ -187,7 +187,7 @@ public abstract class QueuedWrite
 
 public sealed class ConversationChange : QueuedWrite, IUndoStep
 {
-    private readonly ThreadKey[] keys;
+    private ThreadKey[] keys;
     private readonly string name;
     private IUndoStep? earlier;
     private bool pending;
@@ -290,6 +290,7 @@ public sealed class ConversationChange : QueuedWrite, IUndoStep
         var result = await write(Store, keys);
         if (result.Changed == 0) return 0;
         Receipt = result.ReceiptId;
+        keys = result.ChangedKeys ?? keys;
         KeepHistory();
         return result.Changed;
     }

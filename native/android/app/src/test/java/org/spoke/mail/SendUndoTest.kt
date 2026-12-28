@@ -597,4 +597,29 @@ class SendUndoTest {
         assertEquals(host.fake.outbox.values.toList(), vm.outbox)
         assertEquals("Send time changed", vm.notice?.text)
     }
+
+    @Test fun filingAndStarringMailKeepImmediateAndScheduledSendActionsAvailable() = runTest {
+        for (scheduled in listOf(false, true)) {
+            val host = testHost()
+            val vm = open(host)
+            val draft = prepare(vm, "Print run", due = if (scheduled) NOW + 3600 else null)
+            vm.send()
+            runCurrent()
+            val send = requireNotNull(vm.sendUndo)
+            assertEquals(if (scheduled) "Cancel and edit" else "Undo send", send.action)
+            val quote = Target.One(ThreadKey("work", "quote"))
+            vm.act(quote, Mutation.archive)
+            runCurrent()
+            vm.act(quote, Mutation.move("inbox"))
+            runCurrent()
+            vm.act(Target.One(ThreadKey("personal", "weekend")), Mutation.star(true))
+            runCurrent()
+            assertSame(send, vm.notice)
+            assertTrue(vm.finishSendNotice(send, performed = true))
+            runCurrent()
+            assertEquals(draft.id, vm.editor!!.draft.id)
+            assertEquals(1, host.fake.operations("cancelSend").size)
+            assertTrue(host.fake.operations("undo").isEmpty())
+        }
+    }
 }

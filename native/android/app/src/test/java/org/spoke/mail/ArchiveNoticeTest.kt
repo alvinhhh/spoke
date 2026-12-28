@@ -265,4 +265,18 @@ class ArchiveNoticeTest {
         assertTrue(latestKeys.all { key -> fake.thread(key).all { it.folder == "inbox" } })
         assertEquals(2, fake.operations("undo").size)
     }
+
+    @Test fun nextActionReachesTheSecondUndoBeforeTheFirstExpires() {
+        start(preview = InboxPreview.None)
+        archive(quote)
+        archive(weekend)
+        rule.onNodeWithContentDescription("Next action, 1 of 2").assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        rule.onNodeWithContentDescription("Next action, 2 of 2").assertIsDisplayed()
+        undo("Moved to Done · Action 2").assertIsDisplayed().performClick()
+        rule.waitForIdle()
+        assertTrue(fake.thread(weekend).all { it.folder == "inbox" })
+        assertTrue(fake.thread(quote).all { it.folder == "archive" })
+        undo("Moved to Done").assertIsDisplayed()
+    }
 }

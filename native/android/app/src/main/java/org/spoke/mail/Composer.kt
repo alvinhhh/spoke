@@ -225,8 +225,11 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     }
     val suggestion = if (draft.threadId == null) "Suggest text" else "Suggest reply"
     val delivery = if (draft.sendAt != null) "Schedule" else "Send"
-    val attachBelow = editor.assist == Assist.Closed && editor.pairedWriter == null &&
-        editor.writer == null && editor.deviceWriter == null && measureAttachmentSpace(width, suggestion, delivery)
+    val later = if (editor.recoveryPending) null else draft.sendAt?.let { clock.sent(it, vm.minute) } ?: "Send later"
+    val done = if (editor.canSendAndDone && !editor.recoveryPending) "$delivery & Done" else null
+    val showDelivery = editor.assist == Assist.Closed && editor.pairedWriter == null &&
+        editor.writer == null && editor.deviceWriter == null
+    val layout = if (showDelivery) measureComposerActions(width, suggestion, delivery, later, done) else null
     @Composable fun Attach() {
         Action(Symbols.Attach, "Attach files", enabled = enabled) { files.launch(arrayOf("*/*")) }
     }
@@ -255,12 +258,8 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
                     (editor.previousSender ?: editor.from).takeIf { senderAway && it.isNotEmpty() },
                     status.takeIf { statusInBar }, draft.revision > 0)
             }, actions = {
-                if (!attachBelow) Attach()
+                if (layout != ComposerLayout.WithAttachment) Attach()
                 Overflow(listOfNotNull(
-                    if (editor.canSendAndDone && !editor.recoveryPending) Item("$delivery & Done",
-                        editor.canStartWriting && !editor.tracking.loading && !editor.emptyReply) {
-                        withSettledText { send(andDone = true) }
-                    } else null,
                     if (draft.threadId != null) Item("Review conversation") { reading = ReplyView.Conversation } else null,
                     if (draft.threadId != null) Item("Show original") { reading = ReplyView.Original } else null,
                     if (editor.canWriteOnDevice && editor.canStartWriting)
@@ -269,7 +268,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
                         Item("Write with paired computer") { withSettledText(editor::askComputer) } else null,
                     if (editor.canUseEndpoint && editor.canStartWriting)
                         Item("Write with endpoint") { withSettledText(editor::startWriting) } else null,
-                    if (!editor.recoveryPending) Item(if (draft.sendAt == null) "Send later" else "Change send time") { scheduling = true } else null,
+                    if (!showDelivery && later != null) Item(if (draft.sendAt == null) "Send later" else "Change send time") { scheduling = true } else null,
                     if (!editor.recoveryPending) Item(if (draft.remindAt == null) "Remind me if no one replies" else "Change reminder") { reminding = true } else null,
                     Item("Insert snippet") { withSettledText { inserting = true } },
                     *(if (editor.recoveryPending) emptyArray() else trackingItems(editor.tracking)),
@@ -283,7 +282,8 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
         // A callable reference to a local function can compare equal even
         // when it captures an older draft. Bind each action to this revision.
         val settle = remember(editor, draft) { { action: () -> Unit -> withSettledText(action) } }
-        ComposerActions(vm, editor, suggestion, delivery, { if (attachBelow) Attach() }, settle) { send() }
+        ComposerActions(vm, editor, suggestion, delivery, later, done, layout, { Attach() }, settle,
+            { scheduling = true }) { andDone -> send(andDone = andDone) }
     }, snackbarHost = { SnackbarHost(messages) }) { padding ->
         Column(Modifier.fillMaxSize().padding(padding).verticalScroll(scroll)) {
             if (!statusInBar && status.isNotEmpty()) Text(status,
@@ -331,8 +331,10 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     editor.writer?.let { EndpointComposer(editor, it, clock) }
     editor.pairedWriter?.let { PairingComposer(editor, it, clock, vm.now(), editor::stopWriting) }
     val note = "Mail leaves from this device. It can be late if the device is offline or Android delays it."
-    if (scheduling && !editor.recoveryPending) TimeSheet("Send later", laterTimes(clock.at(vm.now())), vm.now(), { scheduling = false },
-        draft.sendAt?.let { "Remove send time" to { editor.edit { copy(sendAt = null) } } }, note) { editor.edit { copy(sendAt = it) } }
+    if (scheduling && !editor.recoveryPending) TimeSheet(if (draft.sendAt == null) "Send later" else "Change send time",
+        laterTimes(clock.at(vm.now())), vm.now(), { scheduling = false },
+        draft.sendAt?.let { "Remove send time" to { editor.edit { copy(sendAt = null) } } }, note,
+        current = draft.sendAt) { editor.edit { copy(sendAt = it) } }
     if (reminding && !editor.recoveryPending) TimeSheet("Remind me if no one replies", reminderTimes(clock.at(draft.sendAt ?: vm.now())), vm.now(), { reminding = false },
         draft.remindAt?.let { "Remove reminder" to { editor.edit { copy(remindAt = null) } } },
         "A reply cancels the reminder after the next sync.") { editor.edit { copy(remindAt = it) } }
@@ -795,26 +797,37 @@ private enum class ReplyView(val title: String) { Conversation("Conversation on 
 
 private fun PaddingValues.horizontal() = calculateLeftPadding(LayoutDirection.Ltr) + calculateRightPadding(LayoutDirection.Ltr)
 
-@Composable private fun measureAttachmentSpace(width: Dp, suggestion: String, delivery: String): Boolean {
+internal enum class ComposerLayout { WithAttachment, Inline, Stacked }
+
+private val ActionPadding = PaddingValues(8.dp)
+
+@Composable private fun measureComposerActions(width: Dp, suggestion: String, delivery: String, later: String?, done: String?): ComposerLayout {
     val measurer = rememberTextMeasurer()
     val style = MaterialTheme.typography.labelLarge
     val density = LocalDensity.current
     fun label(text: String) = with(density) { measurer.measure(text, style, softWrap = false).size.width.toDp() }
     val available = width - WindowInsets.navigationBars.asPaddingValues().horizontal()
-    return attachmentFits(available, label(suggestion), label(delivery))
+    return composerLayout(available, label(suggestion), label(delivery), later?.let(::label), done?.let(::label))
 }
 
-/** Keep Attach in the top bar if it would push Send onto another line. */
-internal fun attachmentFits(available: Dp, suggestion: Dp, delivery: Dp): Boolean {
-    fun button(label: Dp, padding: PaddingValues) = (label + padding.horizontal()).coerceAtLeast(ButtonDefaults.MinWidth)
-    // ActionBar's 12 dp insets plus MainButton's extra insets total two page margins.
-    return available >= Edge * 2 + 48.dp + 8.dp +
-        button(suggestion, ButtonDefaults.TextButtonContentPadding) + button(delivery, ButtonDefaults.ContentPadding)
+/** Move Attach up first, then give the send time and primary action their own row. */
+internal fun composerLayout(available: Dp, suggestion: Dp, delivery: Dp, later: Dp?, done: Dp?): ComposerLayout {
+    fun button(label: Dp, padding: PaddingValues = ActionPadding) =
+        (label + padding.horizontal()).coerceAtLeast(ButtonDefaults.MinWidth)
+    // ActionBar starts at 12 dp. The filled button ends at the page margin.
+    val actions = 12.dp + Edge + button(suggestion) + (done?.let { button(it) } ?: 0.dp) +
+        (later?.let { button(it) + 8.dp } ?: 0.dp) + button(delivery, ButtonDefaults.ContentPadding)
+    return when {
+        available >= actions + 48.dp + 8.dp -> ComposerLayout.WithAttachment
+        available >= actions -> ComposerLayout.Inline
+        else -> ComposerLayout.Stacked
+    }
 }
 
 /** One filled button at a time: whatever moves this message forward. */
 @Composable private fun ComposerActions(vm: Mailbox, editor: Editor, suggestion: String, delivery: String,
-                                        attach: @Composable () -> Unit, settle: (() -> Unit) -> Unit, send: () -> Unit) {
+                                        later: String?, done: String?, layout: ComposerLayout?, attach: @Composable () -> Unit,
+                                        settle: (() -> Unit) -> Unit, schedule: () -> Unit, send: (Boolean) -> Unit) {
     editor.pairedWriter?.let {
         PairingBar(it, editor::stopWriting)
         return
@@ -830,25 +843,42 @@ internal fun attachmentFits(available: Dp, suggestion: Dp, delivery: Dp): Boolea
     val focus = LocalFocusManager.current
     val account = editor.account
     fun suggest() = settle { focus.clearFocus(); editor.suggest() }
-    // Keep Send aligned to the text edge even when the actions wrap.
     val edge = Modifier.padding(horizontal = Edge - 12.dp)
     ActionBar(Arrangement.SpaceBetween) {
         when (editor.assist) {
             Assist.Closed -> {
-                HStack(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    attach()
-                    TextButton(enabled = editor.canStartWriting, onClick = {
-                        settle { if (account.id in vm.assisted) editor.ask() else allow = true }
-                    }) { Text(suggestion) }
-                }
+                val stacked = layout == ComposerLayout.Stacked
+                val row = if (stacked) Modifier.fillMaxWidth() else Modifier
                 val emptyReply = editor.emptyReply
+                val canSend = editor.canStartWriting && !editor.tracking.loading && !emptyReply
                 val identity = listOf(vm.listAccountName(account.id), editor.from)
                     .filter(String::isNotBlank).distinct().joinToString(", ")
-                MainButton(delivery, edge.semantics {
+                val sender = Modifier.semantics {
                     if (emptyReply) stateDescription = EMPTY_REPLY
                     else if (identity.isNotEmpty()) stateDescription = "From $identity"
-                },
-                    editor.canStartWriting && !editor.tracking.loading && !emptyReply) { settle(send) }
+                }
+                HStack(row, horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    if (layout == ComposerLayout.WithAttachment) {
+                        attach()
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    val secondary = if (stacked && done != null) Modifier.weight(1f, fill = false) else Modifier
+                    TextButton(modifier = secondary, contentPadding = ActionPadding, enabled = editor.canStartWriting, onClick = {
+                        settle { if (account.id in vm.assisted) editor.ask() else allow = true }
+                    }) { Text(suggestion) }
+                    if (done != null) TextButton(modifier = secondary.then(sender), contentPadding = ActionPadding,
+                        enabled = canSend, onClick = { settle { send(true) } }) { Text(done) }
+                }
+                HStack(row.padding(end = Edge - 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    if (later != null) TextButton(modifier = Modifier.weight(1f, fill = false).semantics {
+                        if (editor.draft.sendAt != null) {
+                            contentDescription = "Change send time"
+                            stateDescription = later
+                        }
+                    }, contentPadding = ActionPadding, enabled = !editor.busy, onClick = schedule) { Text(later) }
+                    MainButton(delivery, sender, canSend) { settle { send(false) } }
+                }
             }
             Assist.Asking -> {
                 TextButton(onClick = editor::dismiss) { Text("Cancel") }

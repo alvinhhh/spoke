@@ -1,7 +1,9 @@
 package org.spoke.mail
 
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import kotlinx.serialization.json.*
@@ -29,7 +31,6 @@ class ComposerSendAndDoneScreenTest {
     }
     @After fun stop() { if (::activity.isInitialized) activity.close() }
     private fun tap(text: String) = rule.onNode(hasText(text) and hasClickAction()).performClick()
-    private fun more() = rule.onNodeWithContentDescription("More").performClick()
     private fun message() = rule.onNode(hasContentDescription("Message") and hasSetTextAction())
     private fun reply(body: String) {
         start()
@@ -38,10 +39,9 @@ class ComposerSendAndDoneScreenTest {
         message().performTextReplacement(body)
     }
 
-    @Test fun overflowActionKeepsItsIntentThroughReviewMissingRetryAndRotation() {
+    @Test fun toolbarActionKeepsItsIntentThroughReviewMissingRetryAndRotation() {
         reply("See attached.")
-        more()
-        rule.onNodeWithText("Send & Done").assertHasClickAction().performClick()
+        rule.onNodeWithText("Send & Done").assertIsDisplayed().assertHasClickAction().performClick()
         rule.onNodeWithText("Check before sending").assertIsDisplayed()
         assertTrue(fake.operations("queueAndDone").isEmpty())
         fake.failures["queueAndDone"] = "draftMissing"
@@ -66,13 +66,16 @@ class ComposerSendAndDoneScreenTest {
 
     @Test fun schedulingTheReplyChangesBothActionsAndTheConfirmation() {
         reply("See attached.")
-        val due = host.now() + 3600
-        activity.onActivity {
-            val editor = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!.editor!!
-            editor.edit { copy(sendAt = due) }
-        }
-        rule.onNodeWithText("Schedule").assertHasClickAction()
-        more()
+        val due = laterTimes(java.time.Instant.ofEpochSecond(host.now()).atZone(java.time.ZoneId.systemDefault()))
+            .single { it.title == "Tomorrow morning" }.at
+        rule.onNodeWithText("Send later").assertIsDisplayed().performClick()
+        rule.onNode(hasText("Send later") and isHeading()).assertIsDisplayed()
+        tap("Tomorrow morning")
+        rule.onNodeWithText("Schedule").assertIsDisplayed().assertHasClickAction()
+        val change = rule.onNodeWithContentDescription("Change send time").assertIsDisplayed().assertHasClickAction()
+        val displayedTime = change.fetchSemanticsNode().config[SemanticsProperties.Text].single().text
+        assertTrue(displayedTime.isNotBlank())
+        change.assert(hasStateDescription(displayedTime))
         rule.onNodeWithText("Send & Done").assertDoesNotExist()
         tap("Schedule & Done")
         rule.onNodeWithText("Send & Done anyway").assertDoesNotExist()
@@ -84,7 +87,7 @@ class ComposerSendAndDoneScreenTest {
 
     @Test fun keepingEditingThenNormalSendDoesNotReuseDone() {
         reply("See attached.")
-        more(); tap("Send & Done")
+        tap("Send & Done")
         tap("Keep editing")
         rule.onNodeWithText("Check before sending").assertDoesNotExist()
         activity.onActivity {
@@ -99,7 +102,7 @@ class ComposerSendAndDoneScreenTest {
 
     @Test fun editingWhileReviewIsPendingRetiresItsActionAndConsent() {
         reply("See attached.")
-        more(); tap("Send & Done")
+        tap("Send & Done")
         activity.onActivity {
             val editor = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!.editor!!
             editor.edit { copy(body = "Please confirm the corrected price.") }
@@ -112,11 +115,27 @@ class ComposerSendAndDoneScreenTest {
         assertTrue(fake.operations("queueAndDone").isEmpty())
     }
 
-    @Test fun newMessageHasNoSendAndDoneAlternative() {
+    @Config(qualifiers = "w320dp-h640dp-420dpi")
+    @Test fun narrowComposerKeepsTheTimeBesideSendAndCanClearItWithoutSending() {
         start()
         rule.onNodeWithContentDescription("Compose").performClick()
         tap("alex@northwind.example")
-        more()
         rule.onNodeWithText("Send & Done").assertDoesNotExist()
+        val later = rule.onNodeWithText("Send later").assertIsDisplayed()
+        val send = rule.onNodeWithText("Send").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val time = later.getUnclippedBoundsInRoot()
+        assertTrue(time.right <= send.left && time.bottom > send.top && time.top < send.bottom)
+        val target = later.fetchSemanticsNode().touchBoundsInRoot
+        val minimum = with(rule.density) { 48.dp.toPx() } - 1
+        assertTrue(target.width >= minimum && target.height >= minimum)
+        later.performClick()
+        tap("Tomorrow morning")
+        rule.onNodeWithText("Schedule").assertIsDisplayed()
+        rule.onNodeWithContentDescription("Change send time").assertIsDisplayed().performClick()
+        rule.onNode(hasText("Change send time") and isHeading()).assertIsDisplayed()
+        rule.onNode(hasText("Remove send time") and hasClickAction()).performScrollTo().performClick()
+        rule.onNodeWithText("Send later").assertIsDisplayed()
+        rule.onNodeWithText("Send").assertIsDisplayed()
+        assertTrue(fake.operations("queue").isEmpty() && fake.operations("queueAndDone").isEmpty())
     }
 }

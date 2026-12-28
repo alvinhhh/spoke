@@ -35,6 +35,14 @@ internal static class PaletteTests
         foreach (var query in new[] { "go to reminders", "reminder", "follow ups", "followup", "follow-ups" })
             That(PaletteSearch.Matches("Go to Follow-ups", query), query);
         That(!PaletteSearch.Matches("Done with reminder", "go to reminders"), "navigation does not complete a reminder");
+        foreach (var name in new[] { "Send later…", "Change send time…" })
+        {
+            foreach (var query in new[] { "send later", "schedule sending", "Schedule" })
+                That(PaletteSearch.Matches(name, query), name + " should match " + query);
+            That(!PaletteSearch.Matches(name, "go to scheduled"), "Outbox navigation must not edit the draft");
+        }
+        That(!PaletteSearch.Matches("Send this draft", "send later") &&
+            PaletteSearch.Matches("Remind me if nobody replies…", "follow-up"), "Delivery commands stay distinct");
         foreach (var query in new[] { "Outbox", "Scheduled", "Scheduled mail", "Send later", "Go to scheduled" })
             That(PaletteSearch.Matches("Go to Outbox", query), query);
         That(!PaletteSearch.Matches("Go to Outbox projects", "scheduled"), "literal folder name");

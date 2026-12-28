@@ -22,6 +22,8 @@ public static class PaletteSearch
             "Show shortcut bar" or "Hide shortcut bar" => "layout",
             "Go to Follow-ups" => "reminders followups",
             "Go to Outbox" => "scheduled mail send later",
+            "Send later…" or "Change send time…" => "schedule sending send later",
+            "Remind me if nobody replies…" => "follow-up followup reminder",
             _ => ""
         };
         if (aliases.Length == 0) return name.Contains(query, StringComparison.CurrentCultureIgnoreCase);

@@ -55,6 +55,7 @@ $edit = [SpokeTestWindow]::Edit
 $row = [SpokeTestWindow]::ListItem
 $list = [SpokeTestWindow]::List
 $subject = 'Revised quote for the print run'
+$schedule = 'Schedule sending' + [char]0x2026
 # The list adds the number of messages. The mailbox tells the work account from the personal one.
 $quote = [string[]] ("$subject (2)", 'Mailbox alex@northwind.example')
 $weekend = [string[]] ('Saturday at the ceramics studio', 'Mailbox alex@harbor.example')
@@ -631,11 +632,17 @@ function Assert-WorkReply([string] $DraftSubject, [string] $DraftBody) {
         $script:ui.Shows($button, 'Hide original') -and $script:ui.Shows($button, 'Show conversation') -and
             $script:ui.Shows($button, 'Add Cc and Bcc')
     }
+    # Both stay in the toolbar. Schedule is named in full even when it shows only its icon.
+    Wait-Until 'Schedule sending and More send options beside Send' $StepSeconds {
+        $script:ui.Shows($button, $schedule) -and $script:ui.Shows($button, 'More send options')
+    }
     # The signature has this name too, but only inside the message field.
     Wait-Until 'the name beside the sending address' $StepSeconds { $script:ui.Shows($text, 'Alex Chen') }
     Wait-Until 'the work mailbox beside the sending address' $StepSeconds { $script:ui.Shows($text, 'Mailbox Work') }
     if (-not $DraftSubject) {
-        Wait-Until 'Send disabled for a signature alone' $StepSeconds { $script:ui.Disabled('Send') }
+        Wait-Until 'Send and Send & Done disabled for a signature alone' $StepSeconds {
+            $script:ui.Disabled('Send') -and $script:ui.Disabled('More send options')
+        }
     }
 
     # The editor loads more after it opens, which can move its fields. The picture waits until they stay in place.
@@ -657,6 +664,19 @@ function Assert-WorkReply([string] $DraftSubject, [string] $DraftBody) {
         if ($top[1] + $top[3] -gt $bottom[1] + 1) { throw 'From, To, Subject and Message must use separate lines.' }
     }
     Wait-Until 'the original above the editor, with no overlap' $StepSeconds { $script:ui.ReplyBelow('Message being answered') }
+}
+
+# Cancel leaves the untouched reply without a time and returns to its text.
+function Test-ScheduleButton {
+    Wait-Until 'the button that schedules the reply' $StepSeconds { $script:ui.Press($schedule) }
+    Wait-Until 'the date and time to send at' $StepSeconds {
+        $script:ui.Shows($button, 'Set') -and $script:ui.Shows($button, 'Cancel')
+    }
+    Wait-Until 'Cancel in the time dialog' $StepSeconds { $script:ui.Press('Cancel') }
+    Wait-Until 'the focused reply, still without a send time' $StepSeconds {
+        $script:ui.Absent($button, 'Set') -and $script:ui.Shows($button, $schedule) -and $script:ui.Disabled('Send') -and
+            $script:ui.Writes('alex@northwind.example', 'maya@paper.example', "Re: $subject")
+    }
 }
 
 function Test-ReplySources {
@@ -1219,6 +1239,8 @@ try {
 
     Open-Reply
     Write-Output 'Passed: Reply opens a message from the work address to Maya.'
+    Test-ScheduleButton
+    Write-Output 'Passed: Schedule sending opens beside Send, and Cancel returns to the reply without a time.'
     Test-ReplySources
     Write-Output 'Passed: the conversation opens straight from the reply with both quotes, Ctrl+Shift+O opens the original and Esc returns to the work reply.'
     Close-Reply

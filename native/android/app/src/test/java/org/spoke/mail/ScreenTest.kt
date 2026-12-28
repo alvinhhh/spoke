@@ -1761,11 +1761,11 @@ class ScreenTest {
         val suggest = rule.onNode(hasText("Suggest reply") and hasClickAction()).assertIsDisplayed().getUnclippedBoundsInRoot()
         val send = rule.onNode(hasText("Send") and hasClickAction()).assertIsDisplayed().getUnclippedBoundsInRoot()
         val page = rule.onAllNodes(isRoot()).onFirst().getUnclippedBoundsInRoot()
-        if (send.top >= suggest.bottom) send.left.assertIsEqualTo(Edge, "wrapped send left edge", 1.dp)
-        else {
-            assertTrue(suggest.right <= send.left)
-            send.right.assertIsEqualTo(page.right - Edge, "send right edge", 1.dp)
-        }
+        val later = rule.onNodeWithText("Send later").assertIsDisplayed().getUnclippedBoundsInRoot()
+        val done = rule.onNodeWithText("Send & Done").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue(suggest.right <= done.left && done.bottom <= later.top)
+        assertTrue(later.right <= send.left && later.bottom > send.top && later.top < send.bottom)
+        send.right.assertIsEqualTo(page.right - Edge, "send right edge", 1.dp)
         field("Subject").getUnclippedBoundsInRoot().right.assertIsEqualTo(page.right - Edge, "right edge", 1.dp)
     }
 

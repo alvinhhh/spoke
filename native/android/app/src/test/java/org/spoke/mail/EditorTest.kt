@@ -134,13 +134,14 @@ class EditorTest {
         assertTrue(host.fake.operations("replySource").isEmpty())
     }
 
-    @Test fun attachMovesDownOnlyWhenBothButtonLabelsFitBesideIt() {
-        // Suggest reply and Send on a phone, in a narrow pane and at larger font sizes.
-        assertTrue(attachmentFits(411.dp, 84.dp, 87.dp))
-        assertFalse(attachmentFits(320.dp, 84.dp, 87.dp))
-        assertTrue(attachmentFits(320.dp, 84.dp, 32.dp))
-        assertFalse(attachmentFits(411.dp, 150.dp, 160.dp))
-        assertTrue(attachmentFits(600.dp, 150.dp, 160.dp))
+    @Test fun composerMovesAttachUpBeforeWrappingTheSendControlsTogether() {
+        fun layout(width: Int, done: Int? = null) = composerLayout(width.dp, 84.dp, 32.dp, 65.dp, done?.dp)
+        assertEquals(ComposerLayout.WithAttachment, layout(411))
+        assertEquals(ComposerLayout.Inline, layout(320))
+        assertEquals(ComposerLayout.Inline, layout(411, 81))
+        assertEquals(ComposerLayout.Stacked, layout(320, 81))
+        assertEquals(ComposerLayout.Stacked, composerLayout(411.dp, 150.dp, 160.dp, 130.dp, null))
+        assertEquals(ComposerLayout.WithAttachment, composerLayout(720.dp, 150.dp, 160.dp, 130.dp, null))
     }
 
     @Test fun conversationActionUsesOnlyTheNonDraftMailInTheCurrentWindow() = runTest {

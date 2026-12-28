@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Markup;
 using Microsoft.UI.Xaml.Media;
 using Windows.Storage.Pickers;
@@ -163,7 +164,7 @@ internal sealed partial class Workspace
         form.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         form.ColumnDefinitions.Add(new());
         form.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        for (int i = 0; i < 10; i++) form.RowDefinitions.Add(new() { Height = i == 6 ? new(1, GridUnitType.Star) : GridLength.Auto });
+        for (int i = 0; i < 11; i++) form.RowDefinitions.Add(new() { Height = i == 6 ? new(1, GridUnitType.Star) : GridLength.Auto });
         // Fields stay flat under the pointer and while typing. The line below a field shows the focus.
         var clear = new SolidColorBrush(Colors.Transparent);
         form.Resources["TextControlBackgroundPointerOver"] = clear;
@@ -377,7 +378,7 @@ internal sealed partial class Workspace
         form.SizeChanged += (_, e) =>
         {
             double width = (e.NewSize.Width + 2 * gutter) / display.TextScaleFactor;
-            sendKeys.Visibility = backKey.Visibility = Shown(width >= 620);
+            backKey.Visibility = Shown(width >= 620);
             backText.Visibility = Shown(width >= 440);
             bool small = width < 500;
             if (small != (copies.Content is FontIcon)) copies.Content = small ? Theme.Icon("") : "Cc, Bcc";
@@ -393,15 +394,28 @@ internal sealed partial class Workspace
         foreach (var item in form.Children.OfType<FrameworkElement>())
             if (Grid.GetRow(item) is > 1 and not 6)
                 item.Margin = new(item.Margin.Left, item.Margin.Top + 4, item.Margin.Right, item.Margin.Bottom);
-        AppBarButton untimed = null!;
+        AppBarButton untimed = null!, schedule = null!;
+        bool scheduleLabelled = false;
         void ShowDetails()
         {
             ShowFiles(session, files);
+            ShowTimes();
+        }
+        void ShowTimes()
+        {
             var now = session.Current;
             untimed.Visibility = Shown(now.SendAt != null || now.RemindAt != null);
+            // With room the button shows the send time itself. Its spoken name has the time at any width.
+            var time = now.SendAt is long at ? When(at) : null;
+            var action = time == null ? "Schedule sending…" : "Change send time…";
+            schedule.Label = scheduleLabelled && time != null ? time : action;
+            (schedule.LabelPosition, schedule.Width) = scheduleLabelled
+                ? (CommandBarLabelPosition.Default, double.NaN) : (CommandBarLabelPosition.Collapsed, 44);
+            AutomationProperties.SetName(schedule, time == null ? action : $"Change send time, {time}");
+            ToolTipService.SetToolTip(schedule, time == null ? "Choose when to send this message" : $"Change send time ({time})");
             SetNote(timing, string.Join(' ', new[]
             {
-                now.SendAt is long leaves ? $"Sends {When(leaves)}." : null, now.RemindAt is long due ? $"Reminds you {When(due)} if nobody replies." : null,
+                time != null && !scheduleLabelled ? $"Sends {time}." : null, now.RemindAt is long due ? $"Reminds you {When(due)} if nobody replies." : null,
                 now.SendAt != null || now.RemindAt != null ? "Spoke must be open and online." : null
             }.OfType<string>()));
         }
@@ -467,12 +481,11 @@ internal sealed partial class Workspace
             session.Edit(d => d with { SendAt = null, RemindAt = null });
             ShowDetails();
         }));
-        var sendDone = Command(session.SendLabel(true), "\uE8FB", "Ctrl+Shift+Enter", SendAndDone);
-        Fill(bar, [Command("Attach files", "\uE723", "", Attach)],
+        var attach = Command("Attach files", "\uE723", "", Attach);
+        schedule = Command("Schedule sending…", "\uE787", "", ScheduleSending);
+        Fill(bar, [attach, schedule],
         [
-            sendDone,
-            Command("Schedule sending…", "\uE787", "", () => Schedule("Send at", (d, at) => d with { SendAt = at })),
-            Command("Remind me if nobody replies…", "\uEA8F", "", () => Schedule("Remind me at", (d, at) => d with { RemindAt = at })), untimed,
+            Command("Remind me if nobody replies…", "\uEA8F", "", ScheduleReminder), untimed,
             Command("Read receipt and tracked image", "\uE9D5", "", Do(showChoices)),
             Command("Insert a snippet…", "\uE70B", "Ctrl+Shift+K", InsertSnippet), Command("Suggest text…", "\uE8D2", "", Suggest),
             Command("Discard draft", "\uE74D", "", Discard)
@@ -505,11 +518,46 @@ internal sealed partial class Workspace
         send.Padding = new(12, 2, 12, 2);
         Name(send, sendText.Text, "Ctrl+Enter");
         var face = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        foreach (var part in new FrameworkElement[]
-            { Theme.Icon("\uE724"), sendText, sendKeys }) face.Children.Add(part);
+        var sendIcon = Theme.Icon("\uE724");
+        foreach (var part in new FrameworkElement[] { sendIcon, sendText, sendKeys }) face.Children.Add(part);
         send.Content = face;
+        // Only a reply has a conversation to file. The arrow joins Send, so both ways to send are in one place.
+        var sendDone = Choice(session.SendLabel(true), () =>
+        {
+            // The flyout is outside the editor. Return focus before checking for a direct reply.
+            if (composer?.Session != session) return Task.CompletedTask;
+            body.Focus(FocusState.Programmatic);
+            return SendAndDone();
+        }, "Ctrl+Shift+Enter");
+        var sendMenu = new MenuFlyout { Placement = FlyoutPlacementMode.TopEdgeAlignedRight };
+        sendMenu.Items.Add(sendDone);
+        var arrow = Theme.Icon("\uE70D");
+        arrow.FontSize = 10;
+        var sendMore = new Button
+        {
+            Content = arrow, Flyout = sendMenu, Style = Theme.Get<Style>("AccentButtonStyle"),
+            Resources = (ResourceDictionary)XamlReader.Load(SendXaml), Width = 28, MinHeight = 0, Padding = new(0), CornerRadius = new(0, 4, 4, 0)
+        };
+        send.SizeChanged += (_, e) => sendMore.Height = e.NewSize.Height;
+        var sendSlot = new AppBarElementContainer
+        {
+            Content = send, IsTabStop = false, Margin = new(4, 0, 4, 0), VerticalAlignment = VerticalAlignment.Center
+        };
+        var sendMoreSlot = new AppBarElementContainer
+        {
+            Content = sendMore, IsTabStop = false, Margin = new(1, 0, 4, 0), VerticalAlignment = VerticalAlignment.Center
+        };
+        void NameSendOptions()
+        {
+            sendDone.Text = session.SendLabel(true);
+            var help = sendDone.Text + " moves the conversation to Done after the reply is sent.";
+            Name(sendMore, "More send options", "");
+            ToolTipService.SetToolTip(sendMore, help);
+            foreach (var item in new Control[] { sendMore, sendDone }) AutomationProperties.SetHelpText(item, help);
+        }
+        NameSendOptions();
         // An untouched reply has nothing to send. Keep the reason on the message box too, because a disabled button takes no focus.
-        bool? wasEmpty = null;
+        bool? wasEmpty = null, wasJoined = null;
         void AllowSend()
         {
             HintClose();
@@ -517,11 +565,17 @@ internal sealed partial class Workspace
             {
                 sendText.Text = session.SendLabel();
                 Name(send, sendText.Text, "Ctrl+Enter");
-                sendDone.Label = session.SendLabel(true);
+                NameSendOptions();
             }
-            bool empty = session.Current.IsEmptyReply(account.Signature);
-            sendDone.Visibility = Shown(session.CanSendAndDone);
-            sendDone.IsEnabled = !empty && session.CanSendAndDone;
+            bool empty = session.Current.IsEmptyReply(account.Signature), joined = session.CanSendAndDone;
+            sendMore.IsEnabled = sendDone.IsEnabled = !empty && joined;
+            if (wasJoined != joined)
+            {
+                wasJoined = joined;
+                sendMoreSlot.Visibility = Shown(joined);
+                send.CornerRadius = joined ? new(4, 0, 0, 4) : new(4);
+                sendSlot.Margin = new(4, 0, joined ? 0 : 4, 0);
+            }
             if (!empty && state.Text == NothingToSend) state.Text = session.Dirty ? "Saving…" : SavedState(session);
             // During recovery the parent disables all controls, including Send.
             if (wasEmpty == empty) return;
@@ -534,11 +588,43 @@ internal sealed partial class Workspace
         session.Copied += AllowSend;
         // An accepted suggestion is stored first and then shown, without counting as an edit.
         body.TextChanged += (_, _) => AllowSend();
-        bar.PrimaryCommands.Add(new AppBarElementContainer
-        {
-            Content = send, IsTabStop = false, Margin = new(4, 0, 4, 0), VerticalAlignment = VerticalAlignment.Center
-        });
+        bar.PrimaryCommands.Add(sendSlot);
+        bar.PrimaryCommands.Add(sendMoreSlot);
         ShowDetails();
+        // Schedule and Send stay in the bar at every width. Labels go first, then the saved state gets a line of its own,
+        // and in the narrowest window Attach joins the menu.
+        form.SizeChanged += (_, e) =>
+        {
+            double width = (e.NewSize.Width + 2 * gutter) / display.TextScaleFactor;
+            sendKeys.Visibility = Shown(width >= 720);
+            sendIcon.Visibility = Shown(width >= 480);
+            bool showTime = width >= 620;
+            if (scheduleLabelled != showTime)
+            {
+                scheduleLabelled = showTime;
+                ShowTimes();
+            }
+            bool below = width < 480;
+            if (below != form.Children.Contains(state))
+            {
+                (below ? status : form).Children.Remove(state);
+                if (below) Place(form, state, 10, 0, 3);
+                else Place(status, state, 0, 1);
+                state.Margin = new(0, below ? 4 : 0, 0, 0);
+                status.ColumnSpacing = below ? 0 : 8;
+            }
+            bool tight = width < 360;
+            if (tight == bar.PrimaryCommands.Contains(attach))
+            {
+                bool focused = HasFocus(attach);
+                if (tight) bar.PrimaryCommands.Remove(attach);
+                else bar.SecondaryCommands.Remove(attach);
+                attach.Width = tight ? double.NaN : 44;
+                if (tight) bar.SecondaryCommands.Insert(0, attach);
+                else bar.PrimaryCommands.Insert(0, attach);
+                if (focused) body.Focus(FocusState.Programmatic);
+            }
+        };
 
         // The message box takes the free height and scrolls itself. The pane scrolls only when the window is too small for the form.
         var layout = new Grid();
@@ -1415,10 +1501,24 @@ internal sealed partial class Workspace
         return null;
     }
 
-    private async Task Schedule(string title, Func<Draft, long, Draft> set)
+    private Task ScheduleSending() =>
+        Schedule("Send at", d => d.SendAt, (d, at) => d with { SendAt = at });
+
+    private Task ScheduleReminder() =>
+        Schedule("Remind me at", d => d.RemindAt, (d, at) => d with { RemindAt = at });
+
+    private async Task Schedule(string title, Func<Draft, long?> get, Func<Draft, long, Draft> set)
     {
-        if (composer is not Editing open || await ChooseTime(title) is not long at) return;
-        open.Session.Edit(d => set(d, at));
-        open.ShowDetails();
+        if (composer is not Editing open || open.Submitting || dialog != null) return;
+        var draft = open.Session.Current;
+        var chosen = await ChooseTime(title, get(draft));
+        if (closing || finishing || composer != open || open.Submitting || open.Session.DiscardPending ||
+            open.Session.Current.Id != draft.Id) return;
+        if (chosen is long at)
+        {
+            open.Session.Edit(d => set(d, at));
+            open.ShowDetails();
+        }
+        open.Body.Focus(FocusState.Programmatic);
     }
 }

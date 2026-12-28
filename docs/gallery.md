@@ -91,7 +91,7 @@ Press **C** to compose. In **All accounts**, choose the sending address first. S
 
 ## Replies
 
-Press **Enter** or **Return** in the reader to reply from the address that received the message. On Mac, the arrow beside **Send** opens **Send & Done**.
+Press **Enter** or **Return** in the reader to reply from the address that received the message. On Mac and Windows, the arrow beside **Send** opens **Send & Done**.
 
 <p align="center">
   <a href="../.github/readme/mac-reply-history.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@aab735ce187f19b75acb99fcc5d8cbd3fabd105f/.github/readme/mac-reply-history.png" width="49%" alt="A Work reply below both price quotes"></a>

@@ -90,7 +90,7 @@ Press <kbd>Enter</kbd> to open a conversation. Press it again to reply. In the e
 
 **Done** moves a conversation out of the inbox. You can still search for it or press **Z** to bring it back.
 
-On Mac, click the arrow next to **Send** for **Send & Done**. It files the conversation after the reply goes out. Pick a time first for **Schedule & Done**. New replies stay in the inbox. [Undo send](docs/gallery.md#undo-send) reopens the draft. To move a scheduled send, choose [Outbox → Change time](docs/gallery.md#scheduled-mail).
+On Mac and Windows, click the arrow next to **Send** for **Send & Done**. On Android, tap **Send & Done** in the reply toolbar. It files the conversation after the reply goes out. Pick a time first for **Schedule & Done**. New replies stay in the inbox. [Undo send](docs/gallery.md#undo-send) reopens the draft. To move a scheduled send, choose [Outbox → Change time](docs/gallery.md#scheduled-mail).
 
 ## Development
 

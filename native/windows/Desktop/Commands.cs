@@ -400,6 +400,8 @@ internal sealed partial class Workspace
             var open = composer;
             commands.Insert(2, ("Add Cc", "Ctrl+Shift+C", Do(() => open.AddCopies(false))));
             commands.Insert(3, ("Add Bcc", "Ctrl+Shift+B", Do(() => open.AddCopies(true))));
+            commands.Insert(4, (open.Session.Current.SendAt == null ? "Send later…" : "Change send time…", "", ScheduleSending));
+            commands.Insert(5, ("Remind me if nobody replies…", "", ScheduleReminder));
             if (composer.Session.Current.ThreadId != null)
             {
                 commands.Insert(1, ("Show original", "Ctrl+Shift+O", ShowOriginal));

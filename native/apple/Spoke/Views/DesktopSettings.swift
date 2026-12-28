@@ -10,7 +10,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .general: "General"
         case .mail: "Mail"
         case .ai: "AI"
-        case .delivery: "Delivery"
+        case .delivery: "Tracking"
         case .accounts: "Accounts"
         }
     }
@@ -20,7 +20,7 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         case .general: "gearshape"
         case .mail: "envelope"
         case .ai: "sparkles"
-        case .delivery: "paperplane"
+        case .delivery: "eye"
         case .accounts: "person.crop.circle"
         }
     }
@@ -79,8 +79,8 @@ struct DesktopSettings: View {
                     Text(page.title).font(.title3.bold()).accessibilityAddTraits(.isHeader)
                     Spacer(minLength: 8)
                     Button("Done") { model.sheet = nil }
-                        .buttonStyle(.borderless).foregroundStyle(MailColor.ink)
-                        .keyboardShortcut(escape).touchTarget()
+                        .buttonStyle(ComposerToolStyle()).fontWeight(.medium)
+                        .foregroundStyle(MailColor.ink).keyboardShortcut(escape).touchTarget()
                 }.padding(.horizontal, 24).frame(height: 54)
                 ComposerRule()
                 if page.needsAccount, let account {
@@ -120,8 +120,14 @@ struct DesktopSettings: View {
             VStack(alignment: .leading, spacing: 2) {
                 ForEach(model.accounts) { item in
                     Button { accountId = item.id } label: {
-                        AccountSummary(account: item).padding(.vertical, 7)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+                        HStack(spacing: 10) {
+                            AccountSummary(account: item)
+                            Spacer(minLength: 0)
+                            if item.id == account?.id {
+                                Image(systemName: "checkmark").fontWeight(.semibold)
+                                    .foregroundStyle(MailColor.accent).accessibilityHidden(true)
+                            }
+                        }.padding(.vertical, 9)
                     }
                     .buttonStyle(SettingsChoiceStyle(selected: item.id == account?.id))
                     .padding(.horizontal, -9)
@@ -147,7 +153,7 @@ private struct SettingsColumn: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text("Settings").font(.headline).foregroundStyle(MailColor.secondary)
+            Text("Settings").font(.title3.bold()).foregroundStyle(MailColor.ink)
                 .accessibilityAddTraits(.isHeader)
                 .padding(.horizontal, 9).frame(height: 54)
             ForEach(SettingsPage.allCases) { item in row(item) }
@@ -188,7 +194,7 @@ private struct SettingsColumn: View {
                     Image(systemName: "exclamationmark.triangle.fill").imageScale(.small)
                         .foregroundStyle(MailColor.flag).accessibilityHidden(true)
                 }
-            }.frame(height: 31)
+            }.frame(height: 34)
         }
         .buttonStyle(SettingsChoiceStyle(selected: selected, focused: focused))
         .accessibilityAddTraits(selected ? [.isSelected] : [])
@@ -197,7 +203,6 @@ private struct SettingsColumn: View {
     }
 }
 
-/// One of several choices. The teal mark matches the inbox row that has the keyboard.
 private struct SettingsChoiceStyle: ButtonStyle {
     let selected: Bool
     var focused = false
@@ -207,9 +212,10 @@ private struct SettingsChoiceStyle: ButtonStyle {
             .padding(.horizontal, 9)
             .contentShape(Rectangle())
             .background(selected ? MailColor.selected : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-            .overlay(alignment: .leading) {
-                if selected {
-                    Capsule().fill(MailColor.focus.opacity(focused ? 1 : 0.6)).frame(width: 3, height: 16)
+            .overlay {
+                if selected && focused {
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(MailColor.focus.opacity(0.62), lineWidth: 1)
                 }
             }
             .pointerHighlight(isPressed: configuration.isPressed)
@@ -292,8 +298,8 @@ private struct SettingsRowStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         let destructive = configuration.role == .destructive
         configuration.label
-            .labelStyle(SettingsLabelStyle(tint: destructive ? .red : MailColor.muted))
-            .foregroundStyle(destructive ? Color.red : MailColor.ink)
+            .labelStyle(SettingsLabelStyle(tint: destructive ? MailColor.danger : MailColor.muted))
+            .foregroundStyle(destructive ? MailColor.danger : MailColor.ink)
             .frame(maxWidth: .infinity, minHeight: 31, alignment: .leading)
             .padding(.horizontal, 9)
             .contentShape(Rectangle())
@@ -337,15 +343,17 @@ private struct GeneralSettings: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
-            SettingsGroup("Inbox") {
-                VStack(alignment: .leading, spacing: 12) {
-                    Toggle(isOn: $compact) { Text("Compact rows").frame(maxWidth: .infinity, alignment: .leading) }
-                    Toggle(isOn: $split) { Text("Reading pane").frame(maxWidth: .infinity, alignment: .leading) }
-                    Toggle(isOn: $showShortcuts) { Text("Shortcut bar").frame(maxWidth: .infinity, alignment: .leading) }
-                }
-                .toggleStyle(.switch).controlSize(.small)
-                .frame(maxWidth: 360, alignment: .leading).padding(.vertical, 5)
+            SettingsGroup("Inbox layout") {
+                HStack(spacing: 16) {
+                    InboxLayoutChoice(split: false, selection: $split)
+                    InboxLayoutChoice(split: true, selection: $split)
+                }.padding(.top, 6)
             }
+            VStack(spacing: 12) {
+                Toggle(isOn: $compact) { Text("Compact rows").frame(maxWidth: .infinity, alignment: .leading) }
+                Toggle(isOn: $showShortcuts) { Text("Show shortcut bar").frame(maxWidth: .infinity, alignment: .leading) }
+            }
+            .toggleStyle(.switch).controlSize(.small).tint(MailColor.accent)
             // Delivery has the activity of a single account.
             if model.accountId == nil,
                activity.visible(in: model.openActivityScope(accountId: nil, revision: activity.revision)) {
@@ -358,13 +366,12 @@ private struct GeneralSettings: View {
                     SettingsRow(PairingSettings.menuTitle, symbol: "iphone") { presentingPairing = true }
                 }
             }
-            SettingsGroup("Help") {
-                Link(destination: HelpPages.privacy) { Label("Privacy", systemImage: "hand.raised") }
-                    .buttonStyle(SettingsRowStyle())
-                Link(destination: HelpPages.support) { Label("Support", systemImage: "questionmark.circle") }
-                    .buttonStyle(SettingsRowStyle())
-                SettingsRow("Third-party notices", symbol: "doc.text") { presentingNotices = true }
+            ComposerRule()
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 20) { helpLinks }.fixedSize()
+                VStack(alignment: .leading, spacing: 10) { helpLinks }
             }
+            .buttonStyle(ComposerToolStyle()).font(.callout).foregroundStyle(MailColor.secondary)
         }
         .disabled(busy)
         .sheet(isPresented: $presentingNotices) { Notices() }
@@ -372,6 +379,85 @@ private struct GeneralSettings: View {
         .sheet(isPresented: $presentingPairing) {
             if let pairing = model.pairing { PairingSettings(center: pairing, accounts: model.accounts) }
         }
+    }
+
+    @ViewBuilder private var helpLinks: some View {
+        Link("Privacy", destination: HelpPages.privacy)
+        Link("Support", destination: HelpPages.support)
+        Button("Third-party notices") { presentingNotices = true }
+    }
+}
+
+private struct InboxLayoutChoice: View {
+    let split: Bool
+    @Binding var selection: Bool
+    @State private var hovering = false
+
+    private var selected: Bool { split == selection }
+    private var title: String { split ? "Reading pane" : "List" }
+
+    var body: some View {
+        Button { selection = split } label: {
+            VStack(spacing: 9) {
+                preview
+                    .frame(height: 92)
+                    .background(MailColor.raised)
+                    .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .strokeBorder(selected ? MailColor.focus : hovering ? MailColor.secondary : MailColor.line,
+                                          lineWidth: selected ? 1.5 : 1)
+                    }
+                    .accessibilityHidden(true)
+                HStack(spacing: 6) {
+                    Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                        .foregroundStyle(selected ? MailColor.accent : MailColor.secondary)
+                    Text(title).fontWeight(selected ? .medium : .regular).foregroundStyle(MailColor.ink)
+                }
+            }.contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering = $0 }
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+        .accessibilityIdentifier(split ? "settings.pane" : "settings.list")
+    }
+
+    private var preview: some View {
+        HStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(0..<4, id: \.self) { index in
+                    stroke(0.3).frame(maxWidth: index == 2 ? 15 : 21)
+                }
+                Spacer(minLength: 0)
+            }.padding(9).frame(maxWidth: 40).background(MailColor.field)
+            VStack(spacing: 0) {
+                ForEach(0..<4, id: \.self) { index in
+                    HStack(spacing: 5) {
+                        Circle().fill(index < 2 ? MailColor.unread : .clear).frame(width: 4, height: 4)
+                        VStack(alignment: .leading, spacing: 3) {
+                            stroke(index < 2 ? 0.48 : 0.28).frame(maxWidth: index == 2 ? 28 : 38)
+                            stroke(0.13).padding(.trailing, index.isMultiple(of: 2) ? 3 : 10)
+                        }
+                    }.padding(.horizontal, 6).frame(maxHeight: .infinity)
+                        .background(split && index == 0 ? MailColor.selected : .clear)
+                }
+            }.frame(maxWidth: .infinity).padding(.vertical, 4)
+            if split {
+                ComposerRule(axis: .vertical)
+                VStack(alignment: .leading, spacing: 5) {
+                    stroke(0.48).padding(.trailing, 9).padding(.bottom, 5)
+                    stroke(0.2)
+                    stroke(0.2)
+                    stroke(0.2).padding(.trailing, 16)
+                    Spacer(minLength: 0)
+                }.padding(9).frame(maxWidth: .infinity)
+            }
+        }
+    }
+
+    private func stroke(_ opacity: Double) -> some View {
+        Capsule().fill(MailColor.ink.opacity(opacity)).frame(height: 3)
     }
 }
 
@@ -494,18 +580,27 @@ private struct AccountDetails: View {
         VStack(alignment: .leading, spacing: 24) {
             SettingsGroup(account.settingsName) {
                 attention
-                SettingsRow("Mail settings for " + account.shortName, symbol: "envelope", action: openMail).names(account)
+                Button(action: openMail) {
+                    HStack {
+                        Label("Mail preferences", systemImage: "envelope")
+                        Spacer()
+                        Image(systemName: "chevron.right").font(.caption)
+                            .foregroundStyle(MailColor.secondary).accessibilityHidden(true)
+                    }
+                }.buttonStyle(SettingsRowStyle()).names(account)
                 if !account.sample {
-                    SettingsRow("Sign in again", symbol: "arrow.clockwise") {
+                    SettingsRow(account.provider.isStandard ? "Reconnect with app password…" : "Sign in again",
+                                symbol: "arrow.clockwise") {
                         model.signIn(account.provider, existing: account)
                     }.names(account)
                     access
                 }
             }
+            ComposerRule()
             VStack(alignment: .leading, spacing: 4) {
-                SettingsRow("Remove account…", symbol: "trash", role: .destructive) { removing = account }
+                SettingsRow("Remove " + account.shortName + "…", symbol: "trash", role: .destructive) { removing = account }
                     .names(account)
-                Text("Removing \(account.email) from this device also deletes local drafts, queued mail and scheduled mail.")
+                Text("Deletes local drafts and unsent mail, including scheduled messages.")
                     .mailAddressLayout().font(.callout).foregroundStyle(MailColor.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }

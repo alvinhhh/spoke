@@ -34,12 +34,12 @@ enum InboxPreview {
 
 /// Identical margins keep the original in place when Reply opens.
 enum ConversationPage {
-    static let textWidth: CGFloat = 708
+    static let textWidth: CGFloat = 648
     static let inset: CGFloat = 24
     static let margin: CGFloat = 20
     static let width = textWidth + 2 * inset
     static let top: CGFloat = 24
-    static let subjectSize: CGFloat = 21
+    static let subjectSize: CGFloat = 23
 }
 
 /// The list clock sits at the trailing edge. All offsets except the outer
@@ -109,6 +109,7 @@ struct ConversationLine {
         let time: String
         let account: String?
         var showTools, showCheckbox: Bool
+        var showFiling = false
         var graphAccount = false
         var due = false
     }
@@ -369,7 +370,12 @@ struct ConversationLine {
             }
 
             let columns = content.columns
-            let senderFont = row.unread ? Self.strong : Self.subject
+            if row.unread && !content.showCheckbox {
+                let x = (columns.sender - 6) / 2
+                NSColor(MailColor.unread).setFill()
+                NSBezierPath(ovalIn: NSRect(x: x, y: center - 3, width: 6, height: 6)).fill()
+            }
+            let senderFont = row.unread ? Self.strong : Self.medium
             let senderX = columns.sender
             var senderWidth = columns.senderWidth + columns.accountWidth
             if let account = content.account, columns.accountWidth > 0 {
@@ -393,10 +399,11 @@ struct ConversationLine {
             // Inline matches trim their leading context to fit. Give them a
             // stable width so the matched word never moves on pointer entry.
             let reserve = searching && !compare && columns.fitsActions(in: bounds.width)
-            let right = columns.textEnd(in: bounds.width, starred: row.starred,
+            let restingWidth = bounds.width - (content.showFiling ? InboxListColumns.toolWidth : 0)
+            let right = columns.textEnd(in: reserve ? bounds.width : restingWidth, starred: row.starred,
                                         attachment: row.hasAttachments, tools: reserve)
             if !content.showTools {
-                let time = columns.time(in: bounds.width)
+                let time = columns.time(in: restingWidth)
                 text(content.time, time, columns.clock.width, ClockColumn.timeFont,
                      content.due ? Self.ink : Self.muted, Self.right)
                 var edge = time - 6
@@ -435,7 +442,7 @@ struct ConversationLine {
             }
             let available = right - start
             let subject = row.subject.isEmpty ? "(No subject)" : row.subject
-            let subjectFont = row.unread ? Self.medium : Self.subject
+            let subjectFont = row.unread ? Self.strong : Self.subject
             let subjectRoom = searching && !compare ? min(available, max(72, available * 0.38)) : available
             text(subject, start, subjectRoom, subjectFont, color)
             if !compare && (searching || !row.preview.isEmpty) && available > 0 {

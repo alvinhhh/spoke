@@ -226,9 +226,213 @@ class ScreenTest {
         val bounds = list.getBoundsInRoot()
         assertTrue(compose.bottom < bounds.bottom && compose.left > (bounds.left + bounds.right) / 2)
         val first = rule.onNode(hasText("Mail 1") and hasClickAction()).getBoundsInRoot()
-        assertTrue(first.bottom - first.top in 86.dp..92.dp)
+        val height = first.bottom - first.top
+        assertTrue("Unexpected inbox row height $height", height in 84.dp..88.dp)
         list.performScrollToIndex(rows.size) // One heading, then the conversations.
         assertTrue(row("Mail 14").assertIsDisplayed().getBoundsInRoot().bottom <= compose.top)
+    }
+
+    /** Enough mail from both accounts to scroll, with the largest text on a small phone. */
+    private fun startSmallAndLarge() {
+        RuntimeEnvironment.setFontScale(2f)
+        start {
+            fake.install()
+            val templates = listOf("work", "personal").map { id -> fake.messages.first { it.accountId == id && it.folder == "inbox" } }
+            fake.messages.clear()
+            fake.messages += (10..29).map { number ->
+                templates[number % 2].copy(id = "m$number", threadId = "t$number", subject = "Order $number",
+                    body = "Details of order $number", at = NOW - number, folder = "inbox")
+            }
+        }
+    }
+    private fun SemanticsNodeInteraction.place() = assertIsDisplayed().getBoundsInRoot()
+
+    @Config(qualifiers = "w320dp-h640dp-420dpi")
+    @Test fun undoingFromTheReaderKeepsThePlaceInTheUnifiedInboxOnASmallPhoneWithLargeText() {
+        startSmallAndLarge()
+        rule.onNode(hasScrollToIndexAction()).performScrollToIndex(10) // One heading, then the mail from Order 10.
+        val above = row("Order 19").assert(hasText("Personal")).place()
+        val place = row("Order 20").assert(hasText("Work")).place()
+
+        row("Order 20").performClick()
+        shown("Details of order 20")
+        touch("Back")
+        assertEquals(above, row("Order 19").place())
+        assertEquals(place, row("Order 20").place())
+
+        row("Order 20").performClick()
+        touch("Move to Trash")
+        assertEquals(listOf("trash" to listOf("t20")), mutations())
+        row("Order 20").assertDoesNotExist()
+        assertEquals(above, row("Order 19").place())
+        rule.onNode(hasText("Undo") and hasClickAction()).assertIsDisplayed().performClick()
+        assertEquals(1, fake.operations("undo").size)
+        assertEquals(above, row("Order 19").place())
+        assertEquals(place, row("Order 20").place())
+    }
+
+    /** The list's exact position. A row that is partly scrolled away still has one. */
+    private fun SemanticsNodeInteraction.top() = getUnclippedBoundsInRoot().top
+    private val mailList get() = rule.onNode(hasScrollToIndexAction())
+    /** Puts Order 19 first and partly above the list, so a lost offset is noticed as well as a lost row. */
+    private fun scrollIntoOrder19() {
+        mailList.performScrollToIndex(10) // One heading, then the mail from Order 10.
+        mailList.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 30f) }
+        rule.waitForIdle()
+        assertTrue(row("Order 19").top() < mailList.getBoundsInRoot().top)
+    }
+    private fun trashFromReader(subject: String) { row(subject).performClick(); touch("Move to Trash"); row(subject).assertDoesNotExist() }
+    private fun undo() = rule.onAllNodes(hasText("Undo") and hasClickAction()).onFirst().performClick()
+
+    private fun checkUndoOfTheFirstVisibleRow(remove: () -> Unit) {
+        startSmallAndLarge()
+        scrollIntoOrder19()
+        val first = row("Order 19").top()
+        val second = row("Order 20").top()
+        remove()
+        row("Order 19").assertDoesNotExist()
+        undo()
+        assertEquals(1, fake.operations("undo").size)
+        assertEquals(first, row("Order 19").top())
+        assertEquals(second, row("Order 20").top())
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-420dpi")
+    @Test fun undoingTrashFromTheReaderRestoresTheFirstVisibleRowOnASmallPhoneWithLargeText() =
+        checkUndoOfTheFirstVisibleRow { trashFromReader("Order 19") }
+
+    @Config(qualifiers = "w320dp-h640dp-420dpi")
+    @Test fun undoingASwipeRestoresTheFirstVisibleRowOnASmallPhoneWithLargeText() =
+        checkUndoOfTheFirstVisibleRow { row("Order 19").performTouchInput { swipeLeft() }; rule.waitForIdle() }
+
+    @Test fun undoingTrashFromTheReaderRestoresTheFirstVisibleRow() =
+        checkUndoOfTheFirstVisibleRow { trashFromReader("Order 19") }
+
+    @Test fun undoingASwipeRestoresTheFirstVisibleRow() =
+        checkUndoOfTheFirstVisibleRow { row("Order 19").performTouchInput { swipeLeft() }; rule.waitForIdle() }
+
+    @Config(qualifiers = "w1000dp-h640dp-420dpi")
+    @Test fun undoingBesideTheReaderRestoresTheFirstVisibleRow() =
+        checkUndoOfTheFirstVisibleRow { trashFromReader("Order 19") }
+
+    @Test fun undoingAfterReadingAnotherThreadRestoresTheFirstVisibleRow() {
+        startSmallAndLarge()
+        scrollIntoOrder19()
+        val place = row("Order 19").top()
+        trashFromReader("Order 19")
+        row("Order 21").performClick()
+        undo()
+        touch("Back")
+        assertEquals(place, row("Order 19").top())
+    }
+
+    @Test fun undoingSeveralSwipesRestoresEachFirstVisibleRow() {
+        startSmallAndLarge()
+        scrollIntoOrder19()
+        val place = row("Order 19").top()
+        row("Order 19").performTouchInput { swipeLeft() }; rule.waitForIdle()
+        row("Order 20").performTouchInput { swipeLeft() }; rule.waitForIdle()
+        row("Order 21").assertIsDisplayed()
+        undo()
+        assertEquals(place, row("Order 19").top())
+        undo()
+        assertEquals(2, fake.operations("undo").size)
+        assertEquals(place, row("Order 19").top())
+        assertTrue(row("Order 20").top() > place)
+    }
+
+    /** The shorter list moves down to fill the window, so another row than the next one takes the place. */
+    @Test fun undoingAtTheEndOfTheListRestoresTheExactPlace() {
+        startSmallAndLarge()
+        mailList.performScrollToIndex(20)
+        val first = (10..29).first { number -> rule.onAllNodes(hasText("Order $number") and hasClickAction()).fetchSemanticsNodes().isNotEmpty() &&
+            row("Order $number").getUnclippedBoundsInRoot().bottom > mailList.getBoundsInRoot().top }
+        val place = row("Order $first").top()
+        val last = row("Order 29").top()
+        trashFromReader("Order $first")
+        undo()
+        assertEquals(place, row("Order $first").top())
+        assertEquals(last, row("Order 29").top())
+    }
+
+    @Test fun undoingTellsApartTheSameThreadInTwoAccounts() {
+        startSmallAndLarge()
+        rule.runOnUiThread {
+            fake.messages.replaceAll { if (it.subject == "Order 20") it.copy(threadId = "t19") else it }
+            fake.changed(emptyList())
+        }
+        idle(3000)
+        scrollIntoOrder19()
+        val place = row("Order 19").assert(hasText("Personal")).top()
+        val next = row("Order 20").assert(hasText("Work")).top()
+        trashFromReader("Order 19")
+        row("Order 20").assertIsDisplayed()
+        undo()
+        assertEquals(place, row("Order 19").top())
+        assertEquals(next, row("Order 20").top())
+    }
+
+    @Test fun undoingDoesNotMoveAListThatWasScrolledSince() {
+        startSmallAndLarge()
+        scrollIntoOrder19()
+        trashFromReader("Order 19")
+        mailList.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 10f) }
+        rule.waitForIdle()
+        val place = row("Order 20").top()
+        undo()
+        assertEquals(1, fake.operations("undo").size)
+        assertEquals(place, row("Order 20").top())
+    }
+
+    @Test fun undoingDoesNotMoveAnotherMailbox() {
+        startSmallAndLarge()
+        scrollIntoOrder19()
+        trashFromReader("Order 19")
+        tap("Inbox"); tap("alex@harbor.example")
+        val place = row("Order 11").place()
+        undo()
+        assertEquals(1, fake.operations("undo").size)
+        assertEquals(place, row("Order 11").place())
+        tap("Inbox"); tap("All accounts")
+        row("Order 10").assertIsDisplayed()
+    }
+
+    private fun arrive(number: Int, thread: String = "new$number") {
+        rule.runOnUiThread {
+            fake.messages += fake.messages.first().copy(id = "new$number", threadId = thread, subject = "Order $number", at = NOW - number)
+            fake.changed(emptyList())
+        }
+        idle(3000)
+    }
+
+    @Test fun undoingAfterNewMailArrivedStillRestoresTheFirstVisibleRow() {
+        startSmallAndLarge()
+        scrollIntoOrder19()
+        val place = row("Order 19").top()
+        val next = row("Order 20").top()
+        trashFromReader("Order 19")
+        val shifted = row("Order 20").top()
+        arrive(5)
+        assertEquals(shifted, row("Order 20").top())
+        undo()
+        assertEquals(place, row("Order 19").top())
+        assertEquals(next, row("Order 20").top())
+    }
+
+    /** A thread that comes back higher up because of a new message is not the row that was here. */
+    @Test fun aRemovedThreadThatReturnsWithNewMailDoesNotMoveTheList() {
+        startSmallAndLarge()
+        scrollIntoOrder19()
+        trashFromReader("Order 19")
+        val place = row("Order 20").top()
+        rule.runOnUiThread {
+            fake.messages.replaceAll { if (it.threadId == "t19") it.copy(folder = "inbox", at = NOW - 1) else it }
+            fake.changed(emptyList())
+        }
+        idle(3000)
+        assertEquals(place, row("Order 20").top())
+        mailList.performScrollToIndex(0)
+        row("Order 19").assertIsDisplayed()
     }
 
     @Test fun searchAndSelectionReplaceTheFloatingComposeAction() {
@@ -248,6 +452,17 @@ class ScreenTest {
         compose.assertDoesNotExist()
         back()
         compose.assertIsDisplayed()
+    }
+
+    @Config(qualifiers = "w1000dp-h700dp-land-240dpi")
+    @Test fun doneActionAndDoneFolderAreDistinctOnTheIconRail() {
+        start()
+        quote.performTouchInput { longClick() }
+        touch("Done")
+        quote.assertDoesNotExist()
+        touch("Done folder")
+        quote.assertIsDisplayed()
+        assertEquals(listOf("archive" to listOf("quote")), mutations())
     }
 
     @Test fun longPressSelectsAndActionsReachExactlyThatMail() {
@@ -1212,6 +1427,25 @@ class ScreenTest {
         tap("Delete and remove")
         assertEquals(listOf("personal"), fake.accounts.map { it.id })
         shown("alex@northwind.example removed")
+    }
+
+    @Config(qualifiers = "w1280dp-h800dp-land-mdpi")
+    @Test fun tabletComposeStaysClearOfMessagesAndKeepsTheSenderPicker() {
+        start()
+        val compose = rule.onNodeWithContentDescription("Compose").assertIsDisplayed()
+            .assertHeightIsAtLeast(48.dp).assertWidthIsAtLeast(48.dp)
+        assertTrue(compose.getBoundsInRoot().bottom <= quote.getBoundsInRoot().top)
+        compose.performClick()
+        shown("Send from")
+        tap("alex@harbor.example")
+        shown("alex@harbor.example")
+        back()
+        quote.assertIsDisplayed()
+        touch("Search")
+        compose.assertDoesNotExist()
+        back()
+        quote.performTouchInput { longClick() }
+        compose.assertDoesNotExist()
     }
 
     @Config(qualifiers = "w1280dp-h800dp-land-mdpi")

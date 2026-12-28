@@ -2,7 +2,6 @@ using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 using Microsoft.UI.Input;
-using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
@@ -724,7 +723,8 @@ internal sealed partial class Workspace
         return true;
     }
 
-    private bool ShowRowMailbox(ListViewItem item, Entry row) => accounts.Length > 1 && AccountId == null &&
+    private bool MultipleMailboxes => accounts.Length > 1 && AccountId == null;
+    private bool ShowRowMailbox(ListViewItem item, Entry row) => MultipleMailboxes &&
         (sharedNames == null || item.IsSelected || Equals(hover?.Item, item) || sharedNames.Contains(row.From));
 
     private void UpdateMailbox(ListViewItem item, Entry row)
@@ -738,7 +738,7 @@ internal sealed partial class Workspace
     // Only the unified inbox suppresses labels. Search keeps them on every result.
     private void IndexMailboxes(IEnumerable<Entry> rows)
     {
-        var next = accounts.Length > 1 && AccountId == null && place == Inbox && Query.Length == 0
+        var next = MultipleMailboxes && place == Inbox && Query.Length == 0
             ? Mailboxes.SharedNames(rows.Select(r => (r.From, r.Key.Account))) : null;
         if (next == null ? sharedNames == null : sharedNames?.SetEquals(next) == true) return;
         sharedNames = next;
@@ -863,8 +863,11 @@ internal sealed partial class Workspace
         private double scale, inset;
         private bool? compact, bold, files, starred, showMailbox, showPreview;
 
-        public RowParts(Grid cell, SizeChangedEventHandler resized, Func<Grid, Button> makeDone)
+        private readonly Style readText, unreadText;
+
+        public RowParts(Grid cell, SizeChangedEventHandler resized, Func<Grid, Button> makeDone, ResourceDictionary styles)
         {
+            (readText, unreadText) = ((Style)styles["RowTextStyle"], (Style)styles["RowUnreadStyle"]);
             TextBlock Text(string name) => (TextBlock)cell.FindName(name);
             from = Text("From");
             unreadMark = (UIElement)cell.FindName("UnreadMark");
@@ -911,8 +914,15 @@ internal sealed partial class Workspace
             if (preview == null || end == null || slot == null || cell.ActualWidth <= 0 || scale <= 0) return;
             double width = cell.ActualWidth - cell.ColumnDefinitions[0].Width.Value - cell.ColumnSpacing;
             bool narrow = width < 390 * scale;
+            double label = Math.Min(accountWidth, (narrow ? 64 : 120) * scale);
+            time.MinWidth = 56 * scale;
+            double indicators = ((starred == true ? 20 : 0) + (files == true ? 20 : 0)) * scale;
+            // Leave room for a short sender beside the account, icons, time and Done.
+            // Use the same space whether the account is visible or waiting for hover.
+            double senderRoom = width - label - indicators - time.MinWidth - 2 * cell.ColumnSpacing - end.Margin.Right;
             // Reminders and scheduled messages can include a date as well as a time.
-            bool separate = width < 235 * scale || (narrow && time.Text.Length > 10);
+            bool small = width < 235 * scale || (narrow && time.Text.Length > 10);
+            bool separate = small || senderRoom < 76 * scale;
             int header = separate ? 1 : 0;
             Grid.SetColumnSpan(from, separate ? 3 : 1);
             Grid.SetColumn(mailbox, separate ? 1 : 2);
@@ -921,19 +931,18 @@ internal sealed partial class Workspace
             Grid.SetRow(end, header);
             Grid.SetRow(slot, header);
             Grid.SetRow(Done, header);
-            mailbox.Width = separate ? double.NaN : Math.Min(accountWidth, (narrow ? 64 : 120) * scale);
+            cell.ColumnDefinitions[2].MinWidth = separate ? 0 : label;
+            mailbox.Width = separate ? double.NaN : label;
             // Reserve the hover targets in the column, leaving the icons and time right-aligned.
             cell.ColumnDefinitions[3].MinWidth = narrow ? 72 : Math.Max(128, 100 * scale);
-            time.MinWidth = 56 * scale;
             // A horizontal StackPanel measures its children at infinite width.
             // Let a long local date wrap before it pushes the account out of view.
             time.TextWrapping = separate ? TextWrapping.Wrap : TextWrapping.NoWrap;
-            double reserved = (showMailbox == true ? 44 : 0) + (starred == true ? 20 : 0) + (files == true ? 20 : 0);
-            time.MaxWidth = separate ? Math.Max(time.MinWidth, width - 52 - reserved * scale) : double.PositiveInfinity;
+            double reserved = (label > 0 ? 44 * scale : 0) + indicators;
+            time.MaxWidth = separate ? Math.Max(time.MinWidth, width - 52 - reserved) : double.PositiveInfinity;
 
-            // Keep ordinary mail to two lines. Drafts need their excerpt even
-            // when a long subject fills the second line.
-            bool ownLine = draft || separate;
+            // Moving the metadata alone shouldn't also add a line for the excerpt.
+            bool ownLine = draft || small;
             double start = ownLine ? 0 : Math.Ceiling(subject.ActualWidth) + 16;
             bool show = showDetail && (ownLine || subject.ActualWidth > 0 && width - start >= 104 * scale);
             if (show)
@@ -942,7 +951,7 @@ internal sealed partial class Workspace
                 preview.Margin = new(start, ownLine ? 2 : 4, 0, 0);
             }
             if (showPreview != show) { preview.Visibility = Shown(show); showPreview = show; }
-            bool hasExtraLine = (ownLine && show) || match?.Visibility == Visibility.Visible;
+            bool hasExtraLine = separate || (ownLine && show) || match?.Visibility == Visibility.Visible;
             double space = compact == true ? 4 : hasExtraLine ? 7 : 10;
             if (space != inset)
             {
@@ -1046,7 +1055,7 @@ internal sealed partial class Workspace
             actions.Margin = new(actions.Margin.Left, actions.Margin.Top, reserve, actions.Margin.Bottom);
             if (bold != entry.Unread)
             {
-                from.FontWeight = subject.FontWeight = entry.Unread ? FontWeights.SemiBold : FontWeights.Normal;
+                from.Style = subject.Style = entry.Unread ? unreadText : readText;
                 unreadMark.Visibility = Shown(entry.Unread);
                 bold = entry.Unread;
             }
@@ -1116,10 +1125,11 @@ internal sealed partial class Workspace
 
         if (!rowParts.TryGetValue(cell, out var parts))
         {
-            parts = new RowParts(cell, StackResized, RowDone);
+            parts = new RowParts(cell, StackResized, RowDone, list.Resources);
             rowParts.Add(cell, parts);
         }
-        parts.Bind(cell, entry, compactLabels.GetValueOrDefault(entry.Key.Account, email ?? ""), labelWidth,
+        double accountSpace = MultipleMailboxes ? labelWidth : 0;
+        parts.Bind(cell, entry, compactLabels.GetValueOrDefault(entry.Key.Account, email ?? ""), accountSpace,
             ShowRowMailbox(item, entry), look.Compact, display.TextScaleFactor, matchTemplate, CanFinish([entry]));
         if (Equals(hover?.Cell, cell)) SizeActions(cell);
     }

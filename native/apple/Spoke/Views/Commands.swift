@@ -207,6 +207,21 @@ enum MailCommand: String, CaseIterable, Identifiable {
 }
 
 #if os(macOS)
+private struct CommandKey: View {
+    let text: String
+    init(_ text: String) { self.text = text }
+
+    var body: some View {
+        Text(verbatim: text)
+            .font(.system(size: 11, weight: .medium, design: .monospaced))
+            .foregroundStyle(MailColor.muted)
+            .padding(.horizontal, 5).frame(minWidth: 21, minHeight: 19)
+            .background(MailColor.raised, in: RoundedRectangle(cornerRadius: 5))
+            .overlay(RoundedRectangle(cornerRadius: 5).strokeBorder(MailColor.ink.opacity(0.14)))
+            .fixedSize().accessibilityHidden(true)
+    }
+}
+
 struct KeyMonitor: NSViewRepresentable {
     let model: Workspace
     let suspended: Bool
@@ -393,10 +408,6 @@ struct Palette: View {
                 #if os(macOS)
                 PaletteInput(search: query, advance: advance, submit: submit, close: { model.sheet = nil })
                     .frame(minHeight: 24)
-                if search.isEmpty {
-                    Text("? / ⌘K").font(.system(size: 12, design: .monospaced)).foregroundStyle(MailColor.secondary)
-                        .help("Commands and shortcuts")
-                }
                 #else
                 TextField("Search commands", text: query).textFieldStyle(.plain)
                     .focused($focused).font(.title3).accessibilityIdentifier("commands.search")
@@ -411,9 +422,10 @@ struct Palette: View {
                     .autocorrectionDisabled().textInputAutocapitalization(.never)
                 #endif
                 #if os(macOS)
-                Button("esc") { model.sheet = nil }
-                    .font(.system(size: 12, design: .monospaced)).foregroundStyle(MailColor.secondary)
-                    .buttonStyle(.plain).keyboardShortcut(.cancelAction)
+                Button { model.sheet = nil } label: {
+                    CommandKey("esc").padding(3)
+                }
+                    .buttonStyle(QuietButton()).keyboardShortcut(.cancelAction)
                     .accessibilityLabel("Close commands")
                 #else
                 Button("Close") { model.sheet = nil }.frame(minHeight: 44)
@@ -458,7 +470,7 @@ struct Palette: View {
         }
         #if os(macOS)
         .onExitCommand { model.sheet = nil }
-        .frame(width: 492, height: min(433, max(112, (selectionLabel == nil ? 59 : 85) + CGFloat(matches.count) * 29)))
+        .frame(width: 492, height: min(425, max(112, (selectionLabel == nil ? 59 : 85) + CGFloat(matches.count) * 34)))
         .foregroundStyle(MailColor.ink)
         .background(MailColor.paper, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -472,20 +484,19 @@ struct Palette: View {
         let enabled = command.available(in: model)
         return Button { run(command) } label: {
             HStack(spacing: 10) {
-                #if os(iOS)
                 Image(systemName: command.spec.1).frame(width: 20)
                     .foregroundStyle(enabled && active ? MailColor.focus : MailColor.secondary)
-                #endif
+                    .accessibilityHidden(true)
                 Text(name).foregroundStyle(enabled ? MailColor.ink : MailColor.secondary)
                 Spacer(minLength: 6)
                 #if os(macOS)
-                Text(command.shortcut(in: model)).font(.system(size: 12, design: .monospaced)).foregroundStyle(MailColor.secondary)
+                let keys = command.shortcut(in: model)
+                if !keys.isEmpty { CommandKey(keys) }
                 #endif
             }
             .padding(.horizontal, 10)
             #if os(macOS)
-            .padding(.leading, 30)
-            .frame(height: 29)
+            .frame(height: 34)
             #else
             .frame(minHeight: 46)
             #endif

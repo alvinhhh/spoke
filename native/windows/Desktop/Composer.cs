@@ -4,10 +4,8 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Data;
 using Microsoft.UI.Xaml.Markup;
 using Microsoft.UI.Xaml.Media;
-using Microsoft.UI.Xaml.Shapes;
 using Windows.Storage.Pickers;
 
 namespace Spoke.Desktop;
@@ -154,8 +152,10 @@ internal sealed partial class Workspace
         if (!Current() || !await Leave(Current, copying) || store != mail) return;
         var account = Owner(draft.AccountId);
 
-        // Leave room for both the message being answered and the new text.
-        var form = new Grid { ColumnSpacing = 12, Padding = new(16, 4, 16, draft.ThreadId != null ? 4 : 16) };
+        // Use the form padding for the reply border to preserve text width in narrow windows.
+        bool card = draft.ThreadId != null;
+        double gutter = card ? CardGutter : 0;
+        var form = new Grid { ColumnSpacing = 12, Padding = new(16 - gutter, 4, 16 - gutter, card ? 4 : 16) };
         form.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         form.ColumnDefinitions.Add(new());
         form.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
@@ -195,7 +195,7 @@ internal sealed partial class Workspace
         if (SenderName(session, account) is { Length: > 0 } known)
         {
             var name = Theme.Text(known);
-            (name.FontWeight, name.TextWrapping) = (FontWeights.SemiBold, TextWrapping.Wrap);
+            (name.FontWeight, name.TextWrapping) = (card ? FontWeights.Normal : FontWeights.SemiBold, TextWrapping.Wrap);
             from.Children.Insert(0, name);
         }
         if (accounts.Length > 1 && labels.TryGetValue(account.Id, out var label) &&
@@ -336,7 +336,10 @@ internal sealed partial class Workspace
         if (draft.ThreadId != null)
         {
             to.BorderThickness = subject.BorderThickness = new(0, 0, 0, 1);
-            subject.FontSize = 17;
+            to.FontWeight = FontWeights.SemiBold;
+            subject.FontSize = 15;
+            // The edge of the card shows this focus instead of a line across it.
+            body.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(0);
         }
         void Copies(bool show)
         {
@@ -347,7 +350,7 @@ internal sealed partial class Workspace
         Copies(draft.Cc.Length + draft.Bcc.Length > 0);
         form.SizeChanged += (_, e) =>
         {
-            double width = e.NewSize.Width / display.TextScaleFactor;
+            double width = (e.NewSize.Width + 2 * gutter) / display.TextScaleFactor;
             sendKeys.Visibility = backKey.Visibility = Shown(width >= 620);
             backText.Visibility = Shown(width >= 440);
             bool small = width < 500;
@@ -414,6 +417,18 @@ internal sealed partial class Workspace
             autosave.Start();
         };
         var bar = Toolbar();
+        if (card)
+        {
+            bar.Margin = new(0, 0, 0, 2);
+            // With room to spare the text stands further in, and the toolbar moves along with it.
+            form.SizeChanged += (_, e) =>
+            {
+                double inner = (e.NewSize.Width + 2 * gutter) / display.TextScaleFactor >= PageWidth ? 20 : 16 - gutter;
+                if (form.Padding.Left == inner) return;
+                form.Padding = new(inner, 4, inner, 4);
+                bar.Margin = new(inner - 12, 0, inner - 12, 2);
+            };
+        }
         // Let longer failure messages wrap beside the close button.
         var status = new Grid { ColumnSpacing = 8 };
         status.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
@@ -458,10 +473,9 @@ internal sealed partial class Workspace
                 : "Draft changed elsewhere. You’re editing a separate copy.", InfoBarSeverity.Warning);
         };
         const string sendLabel = "Send";
-        // The one accented button here. A command bar has none of its own, so it carries a standard one.
         var send = Action(sendLabel, Send);
         send.Style = Theme.Get<Style>("AccentButtonStyle");
-        send.Resources = (ResourceDictionary)XamlReader.Load(DisabledSendXaml);
+        send.Resources = (ResourceDictionary)XamlReader.Load(SendXaml);
         send.Padding = new(12, 2, 12, 2);
         Name(send, sendLabel, "Ctrl+Enter");
         var face = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
@@ -500,7 +514,22 @@ internal sealed partial class Workspace
         layout.RowDefinitions.Add(new());
         layout.RowDefinitions.Add(new() { Height = GridLength.Auto });
         InfoBar progress = DialogNote(), fileProgress = DialogNote();
-        Place(layout, Column(0, progress, fileProgress), 0);
+        var notes = Column(0, progress, fileProgress);
+        if (card)
+        {
+            // Padding counts toward the height that FitOriginal measures. A margin around the layout would not.
+            layout.Padding = new(gutter, 4, gutter, 8);
+            notes.Margin = new(8, 6, 8, 0);
+            var surface = (Grid)XamlReader.Load(ReplyCardXaml);
+            // A prepared reply adds a row and goes first among the children, so the card spans any rows and stays behind.
+            Grid.SetRowSpan(surface, 10);
+            Canvas.SetZIndex(surface, -1);
+            layout.Children.Add(surface);
+            var ring = surface.Children[1];
+            body.GotFocus += (_, _) => ring.Opacity = 1;
+            body.LostFocus += (_, _) => ring.Opacity = 0;
+        }
+        Place(layout, notes, 0);
         Place(layout, form, 1);
         Place(layout, bar, 2);
         var pane = new ScrollViewer { Content = layout };
@@ -534,20 +563,37 @@ internal sealed partial class Workspace
     private static string SavedState(DraftSession session) => session.SavedInStore ? "Draft saved"
         : session.Stored && !session.Dirty ? "Save not confirmed" : "";
 
-    // The standard disabled accent button is white on pale gray in the light theme, which is hard to read and still looks filled.
-    // An outline with quieter text can't be taken for the button that sends. High Contrast uses its own color for disabled text.
-    private const string DisabledSendXaml = """
+    // Disabled Send has an outline. High Contrast uses the system colors for both states.
+    private const string SendXaml = """
         <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
           <ResourceDictionary.ThemeDictionaries>
             <ResourceDictionary x:Key="Light">
+              <SolidColorBrush x:Key="AccentButtonBackground" Color="#202125" />
+              <SolidColorBrush x:Key="AccentButtonBackgroundPointerOver" Color="#36373C" />
+              <SolidColorBrush x:Key="AccentButtonBackgroundPressed" Color="#45474E" />
               <SolidColorBrush x:Key="AccentButtonBackgroundDisabled" Color="Transparent" />
+              <SolidColorBrush x:Key="AccentButtonForeground" Color="#FFFFFF" />
+              <SolidColorBrush x:Key="AccentButtonForegroundPointerOver" Color="#FFFFFF" />
+              <SolidColorBrush x:Key="AccentButtonForegroundPressed" Color="#FFFFFF" />
               <SolidColorBrush x:Key="AccentButtonForegroundDisabled" Color="#9E000000" />
+              <SolidColorBrush x:Key="AccentButtonBorderBrush" Color="Transparent" />
+              <SolidColorBrush x:Key="AccentButtonBorderBrushPointerOver" Color="Transparent" />
+              <SolidColorBrush x:Key="AccentButtonBorderBrushPressed" Color="Transparent" />
               <SolidColorBrush x:Key="AccentButtonBorderBrushDisabled" Color="#37000000" />
             </ResourceDictionary>
             <ResourceDictionary x:Key="Dark">
+              <SolidColorBrush x:Key="AccentButtonBackground" Color="#F4F4F5" />
+              <SolidColorBrush x:Key="AccentButtonBackgroundPointerOver" Color="#E1E2E5" />
+              <SolidColorBrush x:Key="AccentButtonBackgroundPressed" Color="#D0D1D5" />
               <SolidColorBrush x:Key="AccentButtonBackgroundDisabled" Color="Transparent" />
+              <SolidColorBrush x:Key="AccentButtonForeground" Color="#202125" />
+              <SolidColorBrush x:Key="AccentButtonForegroundPointerOver" Color="#202125" />
+              <SolidColorBrush x:Key="AccentButtonForegroundPressed" Color="#202125" />
               <SolidColorBrush x:Key="AccentButtonForegroundDisabled" Color="#C5FFFFFF" />
+              <SolidColorBrush x:Key="AccentButtonBorderBrush" Color="Transparent" />
+              <SolidColorBrush x:Key="AccentButtonBorderBrushPointerOver" Color="Transparent" />
+              <SolidColorBrush x:Key="AccentButtonBorderBrushPressed" Color="Transparent" />
               <SolidColorBrush x:Key="AccentButtonBorderBrushDisabled" Color="#37FFFFFF" />
             </ResourceDictionary>
             <ResourceDictionary x:Key="HighContrast">
@@ -557,6 +603,43 @@ internal sealed partial class Workspace
             </ResourceDictionary>
           </ResourceDictionary.ThemeDictionaries>
         </ResourceDictionary>
+        """;
+
+    // The space between the card of a reply and the sides of the editor.
+    private const double CardGutter = 4;
+
+    // The surface of a reply, in the colors of Theme.Raised, and over it a stronger edge while the message has the focus.
+    // The brushes belong to the parent, because an element can't look up its own resources while it is being read.
+    private const string ReplyCardXaml = """
+        <Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" IsHitTestVisible="False">
+          <Grid.Resources>
+            <ResourceDictionary>
+              <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Light">
+                  <Thickness x:Key="ReplyFocusThickness">1</Thickness>
+                  <SolidColorBrush x:Key="ReplyBrush" Color="#FFFFFF" />
+                  <SolidColorBrush x:Key="ReplyEdgeBrush" Color="#20202125" />
+                  <SolidColorBrush x:Key="ReplyFocusBrush" Color="#99686B74" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Dark">
+                  <Thickness x:Key="ReplyFocusThickness">1</Thickness>
+                  <SolidColorBrush x:Key="ReplyBrush" Color="#292A2E" />
+                  <SolidColorBrush x:Key="ReplyEdgeBrush" Color="#20F4F4F5" />
+                  <SolidColorBrush x:Key="ReplyFocusBrush" Color="#99A4A6AF" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="HighContrast">
+                  <Thickness x:Key="ReplyFocusThickness">2</Thickness>
+                  <SolidColorBrush x:Key="ReplyBrush" Color="{ThemeResource SystemColorWindowColor}" />
+                  <SolidColorBrush x:Key="ReplyEdgeBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+                  <SolidColorBrush x:Key="ReplyFocusBrush" Color="{ThemeResource SystemColorHighlightColor}" />
+                </ResourceDictionary>
+              </ResourceDictionary.ThemeDictionaries>
+            </ResourceDictionary>
+          </Grid.Resources>
+          <Border CornerRadius="10" BorderThickness="1" Background="{ThemeResource ReplyBrush}" BorderBrush="{ThemeResource ReplyEdgeBrush}" />
+          <Border CornerRadius="10" BorderThickness="{ThemeResource ReplyFocusThickness}" BorderBrush="{ThemeResource ReplyFocusBrush}" Opacity="0" />
+        </Grid>
         """;
 
     // The message text in each state of its box. Written and Untouched are the WinUI primary and secondary text colors.
@@ -786,23 +869,19 @@ internal sealed partial class Workspace
     {
         double scale = display.TextScaleFactor;
         bool open = composer != null;
-        if (composer != null) composer.Layout.MaxWidth = PageWidth * scale + 32;
+        if (composer != null) composer.Layout.MaxWidth = PageWidth * scale + (composer.Layout.Padding.Left > 0 ? 48 : 32);
         commands.Visibility = Shown(!open);
         composeRow.Height = open ? new(1, GridUnitType.Star) : new(0);
         // The message above a draft takes only the height it needs. FitOriginal sets the most it may have.
         readingRow.Height = open ? GridLength.Auto : new(1, GridUnitType.Star);
         // Padding would cut off scrolled text, and here every line counts.
         reading.Padding = open ? new(16, 0, 16, 0) : new(16, 12, 16, 32);
-        // Text that is cut off by scrolling still ends clear of the line above the draft.
+        // Text that is cut off by scrolling still ends clear of the draft.
         reading.Margin = new(0, 0, 0, open ? OriginalGap : 0);
         // With two areas to write and read in, the frame shows which one the keys move.
         reading.UseSystemFocusVisuals = open || panes;
-        if (open && edge.GetBindingExpression(Shape.FillProperty) == null)
-        {
-            edge.SetBinding(Shape.FillProperty, new Binding
-                { Source = reading, Path = new(nameof(Control.Foreground)) });
-            edge.Opacity = 0.16;
-        }
+        // The card of the reply already marks where it begins.
+        edge.Opacity = 0;
         if (open) { FitOriginal(); return; }
         (reading.Visibility, edge.Visibility, reading.MaxHeight) = (Visibility.Visible, Visibility.Collapsed, double.PositiveInfinity);
     }

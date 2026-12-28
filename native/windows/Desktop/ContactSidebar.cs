@@ -39,15 +39,14 @@ internal sealed partial class Workspace
 
     private FrameworkElement MakeContextSidebar(Action collapse)
     {
-        var panel = new Grid { Style = Theme.Get<Style>("WindowStyle") };
+        var panel = new Grid { Style = Theme.Get<Style>("SidebarStyle") };
         panel.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         panel.ColumnDefinitions.Add(new());
-        panel.RowDefinitions.Add(new() { Height = GridLength.Auto });
         panel.RowDefinitions.Add(new() { Height = GridLength.Auto });
         panel.RowDefinitions.Add(new());
         AutomationProperties.SetName(panel, "Contact and history");
         var edge = new Rectangle { Style = Theme.Get<Style>("LineStyle"), Height = double.NaN, Width = 1 };
-        Grid.SetRowSpan(edge, 3);
+        Grid.SetRowSpan(edge, 2);
         Place(panel, edge, 0);
 
         var header = new Grid { MinHeight = 48, Padding = new(8, 0, 16, 0), ColumnSpacing = 6 };
@@ -66,9 +65,8 @@ internal sealed partial class Workspace
         Place(header, hide, 0);
         Place(header, contextTabs, 0, 1);
         Place(panel, header, 0, 1);
-        Place(panel, new Rectangle { Style = Theme.Get<Style>("LineStyle") }, 1, 1);
-        Place(panel, contactScroll, 2, 1);
-        Place(panel, opensScroll, 2, 1);
+        Place(panel, contactScroll, 1, 1);
+        Place(panel, opensScroll, 1, 1);
 
         // Ctrl+arrow can move focus without changing selection. Keep that row
         // while the person tabs into the sidebar to act on it.
@@ -153,13 +151,9 @@ internal sealed partial class Workspace
         CloseContactPreview();
         contactVisit = null;
         if (contactScroll.VerticalOffset > 0) contactScroll.ChangeView(null, 0, null, true);
-        if (row == null)
-        {
-            contactScroll.Content = visible && composer == null ? ContactNote("Select a conversation to see contact details.") : null;
-            return;
-        }
-        contactVisit = new(mail, work.Token, results.Generation, row, speaker) { PresentedEmail = presentedEmail };
         contactScroll.Content = null;
+        if (row == null) return;
+        contactVisit = new(mail, work.Token, results.Generation, row, speaker) { PresentedEmail = presentedEmail };
         InvalidateContactContext();
     }
 
@@ -201,6 +195,8 @@ internal sealed partial class Workspace
             visit.Profile = null;
             visit.Reminders = null;
             var retry = Action("Try again", Do(() => { if (OnContact(visit)) InvalidateContactContext(); }), quiet: true);
+            // Its label lines up with the note.
+            retry.Margin = new(7, 0, 0, 0);
             contactScroll.Content = Column(6, ContactNote("Couldn’t load contact details."), retry);
         }
         finally { contactReads.Finish(source); }
@@ -229,16 +225,22 @@ internal sealed partial class Workspace
 
     private void DrawContact(ContactVisit visit)
     {
-        var content = Column(20);
-        content.Margin = new(10, 16, 10, 24);
+        var content = Column(16);
+        content.Margin = new(10, 8, 10, 24);
+        void AddSection(UIElement section)
+        {
+            if (content.Children.Count > 0)
+                content.Children.Add(new Rectangle { Style = Theme.Get<Style>("LineStyle"), Margin = new(8, 0, 8, 0) });
+            content.Children.Add(section);
+        }
         var mailbox = compactLabels.GetValueOrDefault(visit.Row.AccountId, Owner(visit.Row.AccountId).Email);
         if (visit.Profile is { } profile)
         {
             content.Children.Add(ContactIdentity(visit, profile));
         }
-        else
+        else if (visit.Reminders is not { Length: > 0 })
         {
-            var empty = Theme.Text("No contact address for this conversation.", Theme.Secondary);
+            var empty = Theme.Text("No contact address", Theme.Secondary);
             empty.Margin = new(8, 0, 8, 0);
             empty.TextWrapping = TextWrapping.Wrap;
             content.Children.Add(empty);
@@ -248,7 +250,6 @@ internal sealed partial class Workspace
         visit.Editable = rows is [{ Thread: ThreadKey key }] && key == visit.Row.Key;
         if (visit.Reminders is { Length: > 0 } reminders)
         {
-            content.Children.Add(new Rectangle { Style = Theme.Get<Style>("LineStyle"), Margin = new(8, 0, 8, 0) });
             var section = ContactSection("Follow-ups");
             foreach (var reminder in reminders) section.Children.Add(ContactReminder(visit, reminder));
             if (!visit.Editable)
@@ -258,13 +259,13 @@ internal sealed partial class Workspace
                     CloseSidebarOverlays();
                     return OpenReminders(visit.Row.AccountId);
                 }, quiet: true));
-            content.Children.Add(section);
+            AddSection(section);
         }
         if (visit.Profile is { Recent.Length: > 0 } sender)
         {
             var history = ContactSection("Recent in " + mailbox);
             foreach (var item in sender.Recent) history.Children.Add(ContactHistoryRow(visit, item));
-            content.Children.Add(history);
+            AddSection(history);
         }
         contactScroll.Content = content;
     }
@@ -284,52 +285,46 @@ internal sealed partial class Workspace
         var words = (hasName ? name : profile.Email).Split(' ', StringSplitOptions.RemoveEmptyEntries);
         string initial = StringInfo.GetNextTextElement(words[0]);
         if (words.Length > 1) initial += StringInfo.GetNextTextElement(words[^1]);
-        var avatar = new PersonPicture { Initials = initial.ToUpperInvariant(), Width = 32, Height = 32,
-            Margin = new(8, 2, 2, 0), VerticalAlignment = VerticalAlignment.Top };
+        var avatar = new PersonPicture
+        {
+            Initials = initial.ToUpperInvariant(), Width = 56, Height = 56, Margin = new(0, 0, 0, 10),
+            HorizontalAlignment = HorizontalAlignment.Center, Resources = Theme.Portrait(profile.Email)
+        };
         AutomationProperties.SetAccessibilityView(avatar, AccessibilityView.Raw);
         var label = Theme.Text(hasName ? name : profile.Email, Theme.Strong);
-        label.FontSize = hasName ? 15 : 14;
+        label.FontSize = hasName ? 16 : 14;
         label.MaxLines = hasName ? 2 : 3;
-        label.TextWrapping = TextWrapping.Wrap;
-        label.TextTrimming = TextTrimming.CharacterEllipsis;
         var identity = Column(2, label);
-        identity.Margin = new(8, 0, 8, 0);
-        identity.VerticalAlignment = hasName ? VerticalAlignment.Top : VerticalAlignment.Center;
         if (hasName)
         {
             var address = Theme.Text(profile.Email, Theme.Secondary);
-            address.TextTrimming = TextTrimming.CharacterEllipsis;
-            address.TextWrapping = TextWrapping.Wrap;
             address.MaxLines = 3;
             identity.Children.Add(address);
         }
+        foreach (var line in identity.Children.OfType<TextBlock>())
+        {
+            line.TextAlignment = TextAlignment.Center;
+            line.TextWrapping = TextWrapping.Wrap;
+            line.TextTrimming = TextTrimming.CharacterEllipsis;
+        }
         ToolTipService.SetToolTip(identity, hasName ? name + "\n" + profile.Email : profile.Email);
-        var person = new Grid { RowSpacing = 4 };
-        person.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        person.ColumnDefinitions.Add(new());
-        person.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        person.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        Place(person, avatar, 0);
-        Place(person, identity, 0, 1);
-        // Give narrow overlays the full text column before wrapping the actions.
-        double initialsWidth = avatar.Width + avatar.Margin.Left + avatar.Margin.Right;
-        person.SizeChanged += (_, e) =>
-            avatar.Visibility = Shown(e.NewSize.Width - initialsWidth >= 164 * display.TextScaleFactor);
 
-        var compose = Action("Compose", () => ComposeContact(visit, profile), quiet: true);
+        var compose = Action("Compose", () => ComposeContact(visit, profile));
+        compose.Resources = Theme.Raised();
         StyleContactButton(compose);
-        compose.HorizontalAlignment = compose.HorizontalContentAlignment = HorizontalAlignment.Stretch;
-        compose.Padding = new(7, 4, 4, 4);
+        compose.Padding = new(11, 4, 13, 4);
         var write = Theme.Text("New message");
         write.FontSize = 13;
-        write.FontWeight = FontWeights.SemiBold;
         write.TextWrapping = TextWrapping.Wrap;
         write.MaxLines = 2;
         write.TextTrimming = TextTrimming.CharacterEllipsis;
-        var action = new Grid { ColumnSpacing = 7 };
+        write.VerticalAlignment = VerticalAlignment.Center;
+        var pencil = Theme.Icon("\uE70F");
+        pencil.FontSize = 14;
+        var action = new Grid { ColumnSpacing = 8 };
         action.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         action.ColumnDefinitions.Add(new());
-        Place(action, Theme.Icon("\uE70F"), 0);
+        Place(action, pencil, 0);
         Place(action, write, 0, 1);
         compose.Content = action;
         Name(compose, "Compose to " + profile.Email, "");
@@ -339,6 +334,7 @@ internal sealed partial class Workspace
         var copy = IconButton("\uE8C8", "Copy email address");
         StyleContactButton(copy);
         copy.Width = copy.Height = 34;
+        ((FontIcon)copy.Content).FontSize = 14;
         copy.Click += (_, _) =>
         {
             if (!OnContact(visit) || visit.Profile != profile) return;
@@ -355,12 +351,14 @@ internal sealed partial class Workspace
             catch (Exception) { }
             Notify("Couldn’t copy the email address.", InfoBarSeverity.Error);
         };
-        var actions = new Grid { ColumnSpacing = 4 };
+        // Centered as a pair. The label wraps before the copy button leaves a narrow pane.
+        var actions = new Grid { ColumnSpacing = 4, Margin = new(0, 12, 0, 0), HorizontalAlignment = HorizontalAlignment.Center };
         actions.ColumnDefinitions.Add(new());
         actions.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         Place(actions, compose, 0);
         Place(actions, copy, 0, 1);
-        Place(person, actions, 1, 1);
+        var person = Column(0, avatar, identity, actions);
+        person.Margin = new(8, 0, 8, 4);
         return person;
     }
 

@@ -312,8 +312,7 @@ struct ReadingPane: View {
                     }
                     #if os(macOS)
                     if !split && !model.hasNewMessage {
-                        Rectangle().fill(MailColor.line).frame(height: 0.5).padding(.top, 16)
-                        ReplyTools(row: row).padding(.top, 7)
+                        ReplyTools(row: row).padding(.top, 24)
                     }
                     #endif
                 }
@@ -519,10 +518,17 @@ struct ReaderControls: View {
         HStack(spacing: 6) {
             #if os(macOS)
             ReaderDoneButton(row: row)
-            Button { model.presentFiling(for: row.id) } label: { icon("folder") }
-                .buttonStyle(QuietButton()).help("Move or label  V / L")
-                .accessibilityLabel("Move or label").accessibilityIdentifier("reader.file")
-                .disabled(model.working || model.selection != row.id)
+            Button { model.presentFiling(for: row.id) } label: {
+                ViewThatFits(in: .horizontal) {
+                    Label("Move", systemImage: "folder")
+                        .labelStyle(.titleAndIcon).font(.system(size: 13, weight: .medium))
+                        .padding(.horizontal, 8).frame(minHeight: 28).fixedSize()
+                    icon("folder")
+                }.contentShape(Rectangle())
+            }
+            .buttonStyle(QuietButton()).help("Move or label  V / L")
+            .accessibilityLabel("Move or label").accessibilityIdentifier("reader.file")
+            .disabled(model.working || model.selection != row.id)
             tool("Snooze", "clock", .snooze)
             #endif
             if !besideList {
@@ -688,9 +694,7 @@ struct ReplyTools: View {
     }
 
     private func reply(account: MailAccount?, horizontal: Bool) -> some View {
-        let label = model.accounts.count > 1 ? MailAccount.inboxLabels(model.accounts)[row.accountId] : nil
-        return action(.reply, title: row.replyLabel + (label.map { " · " + $0 } ?? ""),
-                      account: account, horizontal: horizontal)
+        action(.reply, title: row.replyLabel, account: account, horizontal: horizontal)
     }
 
     @ViewBuilder
@@ -708,7 +712,7 @@ struct ReplyTools: View {
                     .labelStyle(.titleAndIcon)
                     .fixedSize(horizontal: horizontal, vertical: true)
                 #if os(macOS)
-                if besideList {
+                if horizontal {
                     Text(command == .reply && model.readerVisible ? "↩" : command.spec.2)
                         .font(.system(size: 11, weight: .regular))
                         .foregroundStyle(MailColor.secondary)
@@ -718,15 +722,14 @@ struct ReplyTools: View {
             }
             .frame(maxWidth: horizontal ? nil : .infinity, alignment: .leading)
             #if os(macOS)
-            .font(.system(size: 13, weight: .medium))
-            .frame(minHeight: 32)
-            .padding(.horizontal, besideList ? 10 : 9)
+            .font(.system(size: 13, weight: command == .reply ? .semibold : .medium))
+            .frame(minHeight: 33)
+            .padding(.horizontal, 11)
+            .background(command == .reply ? MailColor.field : .clear, in: RoundedRectangle(cornerRadius: 8))
             .overlay {
-                if besideList && command == .reply {
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .strokeBorder(MailColor.muted.opacity(0.38), lineWidth: 1)
-                        .allowsHitTesting(false)
-                }
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(MailColor.ink.opacity(0.15), lineWidth: 0.75)
+                    .allowsHitTesting(false)
             }
             #else
             .padding(.horizontal, 9).padding(.vertical, 5).frame(minHeight: 44)
@@ -933,21 +936,21 @@ struct MessageCard: View {
 
     private var senderTitle: some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(verbatim: record.sender).font(.body.weight(.semibold))
-                .foregroundStyle(MailColor.ink)
+            Text(verbatim: record.sender).foregroundStyle(MailColor.ink)
                 #if os(macOS)
+                .font(.system(size: 14, weight: .semibold))
                 .lineLimit(2).layoutPriority(1)
                 #else
+                .font(.body.weight(.semibold))
                 .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
                 #endif
             #if os(macOS)
-            if record.sender != record.from {
-                Text(verbatim: record.from).mailAddressLayout().font(.callout)
-                    .lineLimit(1).truncationMode(.middle)
-            }
-            #endif
+            Image(systemName: showDetails ? "chevron.up" : "chevron.down")
+                .font(.system(size: 9, weight: .medium))
+            #else
             Image(systemName: showDetails ? "info.circle.fill" : "info.circle")
                 .font(.subheadline)
+            #endif
         }
     }
 
@@ -955,11 +958,18 @@ struct MessageCard: View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             #if os(macOS)
             foldMessage
+            ContactPortrait(name: record.sender, address: record.from, size: 34)
+                .alignmentGuide(.firstTextBaseline) { $0.height * 0.46 }
             #endif
             Button { showDetails.toggle() } label: {
                 VStack(alignment: .leading, spacing: 2) {
                     senderTitle
-                    #if os(iOS)
+                    #if os(macOS)
+                    if !showDetails, !record.from.isEmpty, record.sender != record.from {
+                        Text(verbatim: record.from).mailAddressLayout().font(.callout)
+                            .lineLimit(1).truncationMode(.middle)
+                    }
+                    #else
                     if !showDetails, !record.from.isEmpty, record.sender != record.from {
                         Text(verbatim: record.from).mailAddressLayout()
                             .font(.footnote).multilineTextAlignment(.leading)
@@ -989,14 +999,22 @@ struct MessageCard: View {
                 let count = record.attachments.count
                 let name = count == 1 ? "1 attachment" : "\(count) attachments"
                 Button(action: showFiles) {
-                    HStack(spacing: 3) {
+                    HStack(spacing: 4) {
                         Image(systemName: "paperclip")
-                        Text(verbatim: String(count))
+                        if count == 1, let file = record.attachments.first, !file.name.isEmpty {
+                            Text(verbatim: file.name).lineLimit(1).truncationMode(.middle).frame(maxWidth: 130)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            Text(verbatim: String(count)).fixedSize()
+                        }
                     }
-                    .font(.callout.weight(.medium)).foregroundStyle(MailColor.secondary)
-                    .padding(.horizontal, 4).frame(minHeight: 22).fixedSize().contentShape(Rectangle())
+                    .font(.callout.weight(.medium)).foregroundStyle(MailColor.read)
+                    .padding(.horizontal, 6).frame(minHeight: 24)
+                    .background(MailColor.field, in: RoundedRectangle(cornerRadius: 6))
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(QuietButton()).help("Show \(name)")
+                .accessibilityValue(Text(verbatim: count == 1 ? record.attachments.first?.name ?? "" : ""))
                 .accessibilityLabel("Show \(name) from \(record.sender)")
                 .accessibilityIdentifier("reply.showFiles")
             }
@@ -1225,6 +1243,10 @@ struct MessageAttachments: View {
         let name = HStack(spacing: 9) {
             Image(systemName: canPreview ? "doc.text.magnifyingglass" : "doc")
                 .foregroundStyle(MailColor.secondary)
+                #if os(macOS)
+                .font(.system(size: 18)).frame(width: 23, height: 30)
+                #endif
+                .accessibilityHidden(true)
             let label = Text(verbatim: metadata.name).multilineTextAlignment(.leading)
                 .lineLimit(2).truncationMode(.middle).foregroundStyle(MailColor.read)
             #if os(iOS)
@@ -1245,9 +1267,11 @@ struct MessageAttachments: View {
                 }
             }
             #else
-            label
-            if let file {
-                Text(file.displaySize).font(.caption).foregroundStyle(MailColor.secondary).fixedSize()
+            VStack(alignment: .leading, spacing: 2) {
+                label.foregroundStyle(MailColor.ink)
+                if let file {
+                    Text(file.displaySize).font(.caption).foregroundStyle(MailColor.secondary).fixedSize()
+                }
             }
             #endif
         }
@@ -1268,12 +1292,19 @@ struct MessageAttachments: View {
             }
             if file != nil {
                 Button { open(index, previewing: false) } label: {
+                    #if os(macOS)
+                    Image(systemName: "arrow.down.to.line").font(.system(size: 14, weight: .medium))
+                        .foregroundStyle(MailColor.ink).frame(width: 32, height: 32)
+                        .contentShape(Rectangle())
+                    #else
                     Text("Save").fontWeight(.semibold).foregroundStyle(MailColor.ink)
                         .fixedSize().touchTarget().contentShape(Rectangle())
+                    #endif
                 }
                 .accessibilityLabel(Text(verbatim: "Save " + metadata.name))
                 .accessibilityHint("Save attachment to a location you choose")
                 #if os(macOS)
+                .help("Save attachment…")
                 .focused($fileFocus, equals: .save(index))
                 .accessibilityFocused($spokenFile, equals: .save(index))
                 #endif
@@ -1293,12 +1324,15 @@ struct MessageAttachments: View {
                 #endif
             }
         }
-        .buttonStyle(.plain).font(.callout.weight(.medium))
+        .font(.callout.weight(.medium))
         #if os(iOS)
-        .padding(.horizontal, 12).padding(.vertical, 2)
+        .buttonStyle(.plain).padding(.horizontal, 12).padding(.vertical, 2)
         .background(MailColor.field, in: RoundedRectangle(cornerRadius: 10))
         #else
-        .frame(minHeight: 32)
+        .buttonStyle(QuietButton())
+        .padding(.leading, 10).padding(.trailing, 6).padding(.vertical, 7)
+        .background(MailColor.sidebar, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(MailColor.line))
         #endif
     }
 

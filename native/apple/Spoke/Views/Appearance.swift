@@ -1,31 +1,33 @@
 import SwiftUI
 
 enum MailColor {
-    static let paper = adaptive(0xFFFFFF, 0x16191D)
-    static let ink = adaptive(0x202630, 0xF1F4F7)
-    static let read = adaptive(0x3D4854, 0xD0D7DD)
-    static let secondary = adaptive(0x626D79, 0xA6B1BC)
-    static let muted = adaptive(0x576574, 0xB5C0CA)
-    static let accent = adaptive(0x12665F, 0x87D8C9)
-    static let accentInk = adaptive(0xFFFFFF, 0x102F2E)
-    static let wash = adaptive(0xE4F1EF, 0x203F3E)
+    static let paper = adaptive(0xFFFFFF, 0x202124)
+    static let ink = adaptive(0x202125, 0xF4F4F5)
+    static let read = adaptive(0x45474E, 0xD0D1D5)
+    static let secondary = adaptive(0x686B74, 0xA4A6AF)
+    static let muted = adaptive(0x5C6069, 0xB6B8C1)
+    static let accent = adaptive(0xB53C22, 0xFFA38B)
+    static let accentInk = adaptive(0xFFFFFF, 0x36170F)
+    static let wash = adaptive(0xFCEDE7, 0x4B3430)
     static let focus = accent
-    static let work = adaptive(0x3C646E, 0x9ACCD2)
-    static let personal = adaptive(0x65597C, 0xC9BCE7)
-    static let field = adaptive(0xEFF3F6, 0x252B31)
-    static let fieldHint = adaptive(0x5B6978, 0xABB6C1)
-    static let sidebar = adaptive(0xF6F8FA, 0x1C2025)
-    static let inboxSelection = wash
+    static let work = adaptive(0x336277, 0x98CDE2)
+    static let personal = adaptive(0x765184, 0xD1B5EA)
+    static let field = adaptive(0xF2F3F5, 0x303136)
+    static let fieldHint = adaptive(0x60636B, 0xAFB1BA)
+    static let sidebar = adaptive(0xF7F7F8, 0x18191C)
+    static let raised = adaptive(0xFFFFFF, 0x292A2E)
+    static let inboxSelection = adaptive(0xEDEEF2, 0x383A41)
+    static let unread = adaptive(0xE35333, 0xFF8769)
     static let searchHighlight = adaptive(0xF7E6AF, 0x684E1D)
-    static let selected = wash
+    static let selected = inboxSelection
+    static let inboxHover = adaptive(0xF6F6F7, 0x2A2B30)
+    static let inboxPressed = adaptive(0xE9EAED, 0x36373C)
     #if os(macOS)
     static let danger = adaptive(0xA5222B, 0xFFA29D)
-    static let inboxHover = adaptive(0xF3F5F7, 0x22282E)
-    static let inboxPressed = adaptive(0xE7ECF0, 0x303840)
-    static let inboxSelectedHover = adaptive(0xDAEBE8, 0x284946)
-    static let inboxSelectedPressed = adaptive(0xCEE3DF, 0x315651)
+    static let inboxSelectedHover = adaptive(0xE7E8EE, 0x41434B)
+    static let inboxSelectedPressed = adaptive(0xDCDDDF, 0x494C54)
     #endif
-    static let line = adaptive(0xE4E9EE, 0x343B44)
+    static let line = adaptive(0xE5E5E8, 0x38393F)
     static let flag = adaptive(0xB47610, 0xEEC069)
 
     #if os(iOS)
@@ -35,7 +37,7 @@ enum MailColor {
     ]
     #endif
 
-    private static func adaptive(_ day: UInt32, _ night: UInt32) -> Color {
+    fileprivate static func adaptive(_ day: UInt32, _ night: UInt32) -> Color {
         func component(_ n: UInt32, _ shift: Int) -> CGFloat { CGFloat((n >> shift) & 255) / 255 }
         #if os(macOS)
         return Color(nsColor: NSColor(name: nil) { appearance in
@@ -48,6 +50,44 @@ enum MailColor {
             return UIColor(red: component(c, 16), green: component(c, 8), blue: component(c, 0), alpha: 1)
         })
         #endif
+    }
+}
+
+/// The same address gets the same color in the thread and the contact pane.
+struct ContactPortrait: View {
+    let name: String
+    let address: String
+    let size: CGFloat
+
+    private static let colors: [(Color, Color)] = [
+        (MailColor.adaptive(0xF9E2D6, 0x51342C), MailColor.adaptive(0x883F21, 0xFFC5A6)),
+        (MailColor.adaptive(0xDFE8FA, 0x293951), MailColor.adaptive(0x345589, 0xB8D2FF)),
+        (MailColor.adaptive(0xE8E2F7, 0x423651), MailColor.adaptive(0x63498E, 0xDDC7FF)),
+        (MailColor.adaptive(0xDCEFE7, 0x23423D), MailColor.adaptive(0x276452, 0xAAE4CD)),
+        (MailColor.adaptive(0xF8DFE6, 0x513040), MailColor.adaptive(0x923953, 0xF9BBD1))
+    ]
+
+    static func initials(_ name: String, address: String) -> String {
+        let words = name.split(whereSeparator: \.isWhitespace)
+        guard let first = words.first, !name.contains("@") else {
+            return String(address.prefix(1)).uppercased()
+        }
+        let last = words.dropFirst().last.map { String($0.prefix(1)) } ?? ""
+        return (String(first.prefix(1)) + last).uppercased()
+    }
+
+    var body: some View {
+        let index = (address.isEmpty ? name : address).lowercased().utf8.reduce(0) {
+            ($0 * 31 + Int($1)) % Self.colors.count
+        }
+        let colors = Self.colors[index]
+        Text(verbatim: Self.initials(name, address: address))
+            .font(.system(size: size * 0.37, weight: .semibold, design: .rounded))
+            .lineLimit(1).minimumScaleFactor(0.6)
+            .foregroundStyle(colors.1).padding(.horizontal, size * 0.12)
+            .frame(width: size, height: size)
+            .background(colors.0, in: Circle())
+            .accessibilityHidden(true)
     }
 }
 

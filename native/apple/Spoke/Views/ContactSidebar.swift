@@ -54,7 +54,7 @@ struct ContactSidebar: View {
                                 } else if result.contact == nil {
                                     Text("No contact for this conversation.").foregroundStyle(MailColor.secondary)
                                 }
-                                if let contact = result.contact {
+                                if let contact = result.contact, !contact.recent.isEmpty {
                                     recent(contact, visit: visit).disabled(result.failed)
                                 }
                             } else {
@@ -81,7 +81,7 @@ struct ContactSidebar: View {
         }
         .foregroundStyle(MailColor.ink)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(MailColor.sidebar.opacity(0.6))
+        .background(MailColor.sidebar)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Conversation sidebar")
         .modifier(ContactLookup(visit: pane == .contact ? visit : nil, retry: retry, result: $result))
@@ -106,8 +106,8 @@ struct ContactSidebar: View {
                 Button { pane = item } label: {
                     Image(systemName: item.icon)
                         .frame(width: 29, height: 27)
-                        .foregroundStyle(active ? MailColor.ink : MailColor.muted)
-                        .background(active ? MailColor.inboxSelection : .clear, in: RoundedRectangle(cornerRadius: 6))
+                        .foregroundStyle(active ? MailColor.accent : MailColor.muted)
+                        .background(active ? MailColor.wash : .clear, in: RoundedRectangle(cornerRadius: 6))
                         .contentShape(Rectangle())
                 }
                 .accessibilityLabel(item.rawValue).help(item == .opens ? "Recent opens" : item.rawValue)
@@ -142,51 +142,50 @@ struct ContactSidebar: View {
 
     private func identity(_ contact: MailContact, visit: ContactVisit) -> some View {
         let account = visit.account
-        let color = account.color
         let isNamed = !contact.name.isEmpty && contact.name != contact.email
-        let monogram = (isNamed ? contact.name : contact.email).split(whereSeparator: \.isWhitespace)
-            .prefix(2).compactMap(\.first).map(String.init).joined().uppercased()
-        return VStack(alignment: .leading, spacing: 2) {
-            HStack(alignment: .top, spacing: 10) {
-                Text(verbatim: monogram).font(.system(size: 14, weight: .medium))
-                    .frame(width: 36, height: 36).foregroundStyle(color)
-                    .background(color.opacity(0.10), in: Circle())
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 3) {
-                    if isNamed {
-                        Text(verbatim: contact.name).font(.system(size: 15, weight: .semibold))
-                            .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
-                    }
-                    Button {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(contact.email, forType: .string)
-                        model.announce("Email address copied")
-                    } label: {
-                        Text(verbatim: contact.email).mailAddressLayout().lineLimit(2).truncationMode(.middle)
-                            .multilineTextAlignment(.leading)
-                            .font(.system(size: 12, weight: isNamed ? .regular : .medium))
-                            .foregroundStyle(isNamed ? MailColor.muted : MailColor.ink)
-                    }
-                    .buttonStyle(.plain).help("Copy " + contact.email)
-                    .accessibilityLabel("Copy email address, " + contact.email)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
+        return VStack(spacing: 0) {
+            ContactPortrait(name: contact.name, address: contact.email, size: 58)
+                .padding(.bottom, 12)
+            if isNamed {
+                Text(verbatim: contact.name).font(.system(size: 16, weight: .semibold))
+                    .lineLimit(2).truncationMode(.middle).textSelection(.enabled)
+                    .padding(.bottom, 2)
             }
+            Button {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(contact.email, forType: .string)
+                model.announce("Email address copied")
+            } label: {
+                Text(verbatim: contact.email).mailAddressLayout().lineLimit(2).truncationMode(.middle)
+                    .font(.system(size: 12.5, weight: isNamed ? .regular : .medium))
+                    .foregroundStyle(isNamed ? MailColor.muted : MailColor.ink)
+                    .padding(.vertical, 3).padding(.horizontal, 5)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(QuietButton()).help("Copy " + contact.email)
+            .accessibilityLabel("Copy email address, " + contact.email)
             if model.editor?.replyThread == nil {
                 Button { model.writeTo(contact, for: visit.key) } label: {
-                    HStack(alignment: .firstTextBaseline, spacing: 5) {
-                        Image(systemName: "square.and.pencil").font(.system(size: 12))
+                    HStack(spacing: 6) {
+                        Image(systemName: "envelope")
                         Text("New message")
-                            .multilineTextAlignment(.leading)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }.font(.system(size: 12, weight: .medium)).foregroundStyle(MailColor.read)
-                        .padding(.vertical, 7).padding(.horizontal, 4).contentShape(Rectangle())
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .padding(.horizontal, 13).frame(minHeight: 30)
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(QuietButton()).help("New message from " + account.email).padding(.leading, 42)
+                .buttonStyle(QuietButton())
+                .background(MailColor.raised, in: RoundedRectangle(cornerRadius: 8))
+                .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(MailColor.ink.opacity(0.13), lineWidth: 0.75).allowsHitTesting(false) }
+                .help("New message from " + account.email)
                 .accessibilityLabel("New message to \(contact.email) from \(account.email)")
                 .accessibilityIdentifier("contact.compose").disabled(model.working)
+                .padding(.top, 12)
             }
         }
+        .multilineTextAlignment(.center)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity)
     }
 
     private func section(_ name: String) -> some View {
@@ -198,14 +197,11 @@ struct ContactSidebar: View {
         VStack(alignment: .leading, spacing: 4) {
             let account = visit.account
             let label = MailAccount.inboxLabels(model.accounts)[account.id] ?? account.shortName
+            Rectangle().fill(MailColor.line).frame(height: 1).padding(.bottom, 13)
             section("Recent in " + label)
                 .lineLimit(1).truncationMode(.middle).help(account.email)
                 .accessibilityLabel("Recent conversations in " + account.inboxAccessibilityName)
                 .padding(.bottom, 3)
-            if contact.recent.isEmpty {
-                Text("No other conversations in this mailbox.").font(.system(size: 13))
-                    .foregroundStyle(MailColor.secondary).fixedSize(horizontal: false, vertical: true)
-            }
             ForEach(contact.recent) { thread in
                 Button {
                     model.openRelated(thread, for: visit.key)
@@ -218,7 +214,7 @@ struct ContactSidebar: View {
                         Text(Date(unixSeconds: thread.at), format: .dateTime.month(.abbreviated).day())
                             .font(.system(size: 11)).foregroundStyle(MailColor.secondary).fixedSize()
                     }
-                    .padding(.vertical, 6).padding(.horizontal, 6).contentShape(Rectangle())
+                    .padding(.vertical, 8).padding(.horizontal, 6).contentShape(Rectangle())
                 }
                 .buttonStyle(QuietButton()).disabled(model.working)
                 .padding(.horizontal, -6).help(thread.subject)

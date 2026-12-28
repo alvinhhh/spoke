@@ -52,7 +52,8 @@ class RecentOpensScreenTest {
 
     @Test fun opensIsHiddenWithoutTrackingInBothWideAndPhoneLayouts() {
         start(enabled = false)
-        rule.onNode(hasText("Contact") and isHeading()).assertIsDisplayed()
+        rule.onNode(hasText("Contact") and isHeading()).assertDoesNotExist()
+        rule.onNodeWithText("No contact selected").assertDoesNotExist()
         button("Opens").assertDoesNotExist()
         assertTrue(refreshed().isEmpty())
         resize(411)

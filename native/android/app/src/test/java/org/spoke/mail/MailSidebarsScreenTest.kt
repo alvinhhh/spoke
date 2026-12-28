@@ -95,7 +95,7 @@ class MailSidebarsScreenTest {
 
     @Test fun foldersAndRailChangeTheListWithoutReplacingTheReaderSpace() {
         start()
-        contact.assertIsDisplayed()
+        contact.assertDoesNotExist()
         button("Inbox").assertIsSelected()
         button("Drafts").performClick()
         button("Drafts").assertIsSelected()
@@ -129,6 +129,7 @@ class MailSidebarsScreenTest {
         }
         back()
         rule.onNodeWithText("No message selected").assertIsDisplayed()
+        contact.assertDoesNotExist()
         row.assertIsDisplayed()
     }
 }

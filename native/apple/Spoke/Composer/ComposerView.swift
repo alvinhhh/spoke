@@ -318,7 +318,11 @@ private struct ComposerContent: View {
             .ignoresSafeArea(.container, edges: .top)
             #endif
         }
+        #if os(macOS)
+        .background(inline == nil ? ComposerStyle.surface : MailColor.raised)
+        #else
         .background(ComposerStyle.surface)
+        #endif
         .tint(tint)
         .background { shortcuts }
     }
@@ -1302,7 +1306,7 @@ private struct ComposerContent: View {
         if let sendAt = draft.sendAt {
             ComposerNotice(
                 symbol: "clock",
-                text: "Set to send \(Date(unixSeconds: sendAt).composerText) from this device."
+                text: "Send time · \(Date(unixSeconds: sendAt).composerText). Choose Schedule to confirm."
             ) {
                 Button("Change") { sheet = .sendLater }
                 Button("Remove") { edit { $0.sendAt = nil } }.accessibilityLabel("Remove send time")
@@ -1311,7 +1315,7 @@ private struct ComposerContent: View {
         if let remindAt = draft.remindAt {
             ComposerNotice(
                 symbol: "bell",
-                text: "Reminder on this device \(Date(unixSeconds: remindAt).composerText) if nobody replies."
+                text: "Remind me \(Date(unixSeconds: remindAt).composerText) if there’s no reply."
             ) {
                 Button("Change") { sheet = .remind }
                 Button("Remove") { edit { $0.remindAt = nil } }.accessibilityLabel("Remove reminder")
@@ -2190,9 +2194,9 @@ private struct DesktopSendButtonStyle: ButtonStyle {
             .font(.system(size: 13, weight: .semibold))
             .padding(.horizontal, 13)
             .frame(minHeight: 31)
-            .foregroundStyle(enabled ? MailColor.accentInk : MailColor.fieldHint)
+            .foregroundStyle(enabled ? MailColor.paper : MailColor.fieldHint)
             .background {
-                shape.fill(enabled ? MailColor.accent : MailColor.field)
+                shape.fill(enabled ? MailColor.ink : MailColor.field)
                     .overlay { if enabled { shape.fill(feedback) } }
             }
             .contentShape(shape)

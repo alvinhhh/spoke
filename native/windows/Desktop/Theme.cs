@@ -1,8 +1,10 @@
+using System.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Markup;
+using Microsoft.UI.Xaml.Media;
 
 namespace Spoke.Desktop;
 
@@ -15,46 +17,72 @@ internal static class Theme
                             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
           <ResourceDictionary.ThemeDictionaries>
             <ResourceDictionary x:Key="Light">
-              <Color x:Key="SystemAccentColor">#12665F</Color>
-              <Color x:Key="SystemAccentColorDark1">#105B55</Color>
-              <Color x:Key="SystemAccentColorDark2">#0E504B</Color>
-              <Color x:Key="SystemAccentColorDark3">#093F3B</Color>
-              <Color x:Key="SystemAccentColorLight1">#40938A</Color>
-              <Color x:Key="SystemAccentColorLight2">#90C6BF</Color>
-              <Color x:Key="SystemAccentColorLight3">#E4F1EF</Color>
+              <Color x:Key="SystemAccentColor">#B53C22</Color>
+              <Color x:Key="SystemAccentColorDark1">#A5351D</Color>
+              <Color x:Key="SystemAccentColorDark2">#8E2C17</Color>
+              <Color x:Key="SystemAccentColorDark3">#6B200F</Color>
+              <Color x:Key="SystemAccentColorLight1">#C75A42</Color>
+              <Color x:Key="SystemAccentColorLight2">#E9A694</Color>
+              <Color x:Key="SystemAccentColorLight3">#FCEDE7</Color>
               <SolidColorBrush x:Key="CanvasBrush" Color="#FFFFFF" />
-              <SolidColorBrush x:Key="SidebarBrush" Color="#F6F8FA" />
-              <SolidColorBrush x:Key="InkBrush" Color="#202630" />
-              <SolidColorBrush x:Key="MutedBrush" Color="#626D79" />
+              <SolidColorBrush x:Key="SidebarBrush" Color="#F7F7F8" />
+              <SolidColorBrush x:Key="InkBrush" Color="#202125" />
+              <SolidColorBrush x:Key="MutedBrush" Color="#646770" />
+              <SolidColorBrush x:Key="LineBrush" Color="#E5E5E8" />
               <SolidColorBrush x:Key="StarBrush" Color="#AC6800" />
-              <SolidColorBrush x:Key="AccentBrush" Color="#12665F" />
+              <SolidColorBrush x:Key="AccentBrush" Color="#B53C22" />
+              <SolidColorBrush x:Key="UnreadBrush" Color="#E35333" />
+              <!-- A red underline would read as an invalid field. -->
+              <LinearGradientBrush x:Key="TextControlBorderBrushFocused" MappingMode="Absolute" StartPoint="0,0" EndPoint="0,2">
+                <LinearGradientBrush.RelativeTransform>
+                  <ScaleTransform ScaleY="-1" CenterY="0.5" />
+                </LinearGradientBrush.RelativeTransform>
+                <GradientStop Offset="1" Color="#45474E" />
+                <GradientStop Offset="1" Color="#0F000000" />
+              </LinearGradientBrush>
             </ResourceDictionary>
             <ResourceDictionary x:Key="Dark">
-              <Color x:Key="SystemAccentColor">#74D4C8</Color>
-              <Color x:Key="SystemAccentColorDark1">#50B7A9</Color>
-              <Color x:Key="SystemAccentColorDark2">#328D83</Color>
-              <Color x:Key="SystemAccentColorDark3">#226C65</Color>
-              <Color x:Key="SystemAccentColorLight1">#96E1D7</Color>
-              <Color x:Key="SystemAccentColorLight2">#BCECE6</Color>
-              <Color x:Key="SystemAccentColorLight3">#D9F6F2</Color>
-              <SolidColorBrush x:Key="CanvasBrush" Color="#15191F" />
-              <SolidColorBrush x:Key="SidebarBrush" Color="#1B2129" />
-              <SolidColorBrush x:Key="InkBrush" Color="#EDF1F6" />
-              <SolidColorBrush x:Key="MutedBrush" Color="#AAB6C3" />
+              <!-- Selected text is white on the base color. Filled buttons put black on Light2. -->
+              <Color x:Key="SystemAccentColor">#BF4F35</Color>
+              <Color x:Key="SystemAccentColorDark1">#A9442C</Color>
+              <Color x:Key="SystemAccentColorDark2">#8A3521</Color>
+              <Color x:Key="SystemAccentColorDark3">#6B2818</Color>
+              <Color x:Key="SystemAccentColorLight1">#E87A5F</Color>
+              <Color x:Key="SystemAccentColorLight2">#FFA38B</Color>
+              <Color x:Key="SystemAccentColorLight3">#FFC2B1</Color>
+              <SolidColorBrush x:Key="CanvasBrush" Color="#202124" />
+              <SolidColorBrush x:Key="SidebarBrush" Color="#18191C" />
+              <SolidColorBrush x:Key="InkBrush" Color="#F4F4F5" />
+              <SolidColorBrush x:Key="MutedBrush" Color="#A4A6AF" />
+              <SolidColorBrush x:Key="LineBrush" Color="#38393F" />
               <SolidColorBrush x:Key="StarBrush" Color="#EEC069" />
-              <SolidColorBrush x:Key="AccentBrush" Color="#74D4C8" />
+              <SolidColorBrush x:Key="AccentBrush" Color="#FFA38B" />
+              <SolidColorBrush x:Key="UnreadBrush" Color="#FF8769" />
+              <!-- A red underline would read as an invalid field. -->
+              <LinearGradientBrush x:Key="TextControlBorderBrushFocused" MappingMode="Absolute" StartPoint="0,0" EndPoint="0,2">
+                <LinearGradientBrush.RelativeTransform>
+                  <ScaleTransform ScaleY="-1" CenterY="0.5" />
+                </LinearGradientBrush.RelativeTransform>
+                <GradientStop Offset="1" Color="#D0D1D5" />
+                <GradientStop Offset="1" Color="#12FFFFFF" />
+              </LinearGradientBrush>
             </ResourceDictionary>
             <ResourceDictionary x:Key="HighContrast">
               <SolidColorBrush x:Key="CanvasBrush" Color="{ThemeResource SystemColorWindowColor}" />
               <SolidColorBrush x:Key="InkBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
               <SolidColorBrush x:Key="SidebarBrush" Color="{ThemeResource SystemColorWindowColor}" />
               <SolidColorBrush x:Key="MutedBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+              <SolidColorBrush x:Key="LineBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
               <SolidColorBrush x:Key="AccentBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+              <SolidColorBrush x:Key="UnreadBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
               <SolidColorBrush x:Key="StarBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
             </ResourceDictionary>
           </ResourceDictionary.ThemeDictionaries>
           <Style x:Key="WindowStyle" TargetType="Grid">
             <Setter Property="Background" Value="{ThemeResource CanvasBrush}" />
+          </Style>
+          <Style x:Key="SidebarStyle" TargetType="Grid">
+            <Setter Property="Background" Value="{ThemeResource SidebarBrush}" />
           </Style>
           <Style x:Key="InkTextStyle" TargetType="TextBlock" BasedOn="{StaticResource BodyStrongTextBlockStyle}">
             <Setter Property="Foreground" Value="{ThemeResource InkBrush}" />
@@ -64,7 +92,7 @@ internal static class Theme
           </Style>
           <Style x:Key="LineStyle" TargetType="Rectangle">
             <Setter Property="Height" Value="1" />
-            <Setter Property="Fill" Value="{ThemeResource DividerStrokeColorDefaultBrush}" />
+            <Setter Property="Fill" Value="{ThemeResource LineBrush}" />
           </Style>
           <Style x:Key="FieldStyle" TargetType="TextBox" BasedOn="{StaticResource DefaultTextBoxStyle}">
             <Setter Property="Background" Value="Transparent" />
@@ -80,7 +108,7 @@ internal static class Theme
               <Setter.Value>
                 <ControlTemplate TargetType="Thumb">
                   <Grid Background="Transparent">
-                    <Rectangle Width="1" HorizontalAlignment="Center" Fill="{ThemeResource DividerStrokeColorDefaultBrush}" />
+                    <Rectangle Width="1" HorizontalAlignment="Center" Fill="{ThemeResource LineBrush}" />
                   </Grid>
                 </ControlTemplate>
               </Setter.Value>
@@ -100,31 +128,34 @@ internal static class Theme
               <Thickness x:Key="RowFocusOuter">2</Thickness>
               <Thickness x:Key="RowFocusInner">0</Thickness>
               <x:Boolean x:Key="ListViewItemSelectionIndicatorVisualEnabled">False</x:Boolean>
-              <SolidColorBrush x:Key="RowMutedBrush" Color="#596572" />
-              <SolidColorBrush x:Key="ListViewItemFocusVisualPrimaryBrush" Color="#12665F" />
-              <SolidColorBrush x:Key="ListViewItemBackgroundPointerOver" Color="#F2F5F7" />
-              <SolidColorBrush x:Key="ListViewItemBackgroundPressed" Color="#E7ECF0" />
-              <SolidColorBrush x:Key="ListViewItemBackgroundSelected" Color="#E4F1EF" />
-              <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPointerOver" Color="#DBEDE9" />
-              <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPressed" Color="#D1E6E2" />
+              <SolidColorBrush x:Key="RowMutedBrush" Color="#5C6069" />
+              <SolidColorBrush x:Key="RowReadBrush" Color="#45474E" />
+              <SolidColorBrush x:Key="ListViewItemFocusVisualPrimaryBrush" Color="#686B74" />
+              <SolidColorBrush x:Key="ListViewItemBackgroundPointerOver" Color="#F6F6F7" />
+              <SolidColorBrush x:Key="ListViewItemBackgroundPressed" Color="#E9EAED" />
+              <SolidColorBrush x:Key="ListViewItemBackgroundSelected" Color="#EDEEF2" />
+              <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPointerOver" Color="#E7E8EE" />
+              <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPressed" Color="#DCDDDF" />
             </ResourceDictionary>
             <ResourceDictionary x:Key="Dark">
               <Thickness x:Key="RowFocusOuter">2</Thickness>
               <Thickness x:Key="RowFocusInner">0</Thickness>
               <x:Boolean x:Key="ListViewItemSelectionIndicatorVisualEnabled">False</x:Boolean>
-              <SolidColorBrush x:Key="RowMutedBrush" Color="#AAB6C3" />
-              <SolidColorBrush x:Key="ListViewItemFocusVisualPrimaryBrush" Color="#74D4C8" />
-              <SolidColorBrush x:Key="ListViewItemBackgroundPointerOver" Color="#212830" />
-              <SolidColorBrush x:Key="ListViewItemBackgroundPressed" Color="#2A333D" />
-              <SolidColorBrush x:Key="ListViewItemBackgroundSelected" Color="#203B3B" />
-              <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPointerOver" Color="#254342" />
-              <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPressed" Color="#2A4A48" />
+              <SolidColorBrush x:Key="RowMutedBrush" Color="#B6B8C1" />
+              <SolidColorBrush x:Key="RowReadBrush" Color="#D0D1D5" />
+              <SolidColorBrush x:Key="ListViewItemFocusVisualPrimaryBrush" Color="#A4A6AF" />
+              <SolidColorBrush x:Key="ListViewItemBackgroundPointerOver" Color="#2A2B30" />
+              <SolidColorBrush x:Key="ListViewItemBackgroundPressed" Color="#36373C" />
+              <SolidColorBrush x:Key="ListViewItemBackgroundSelected" Color="#383A41" />
+              <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPointerOver" Color="#41434B" />
+              <SolidColorBrush x:Key="ListViewItemBackgroundSelectedPressed" Color="#494C54" />
             </ResourceDictionary>
             <ResourceDictionary x:Key="HighContrast">
               <Thickness x:Key="RowFocusOuter">2</Thickness>
               <Thickness x:Key="RowFocusInner">1</Thickness>
               <x:Boolean x:Key="ListViewItemSelectionIndicatorVisualEnabled">True</x:Boolean>
               <SolidColorBrush x:Key="RowMutedBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
+              <SolidColorBrush x:Key="RowReadBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
               <SolidColorBrush x:Key="ListViewItemFocusVisualPrimaryBrush" Color="{ThemeResource SystemColorWindowTextColor}" />
               <SolidColorBrush x:Key="ListViewItemFocusVisualSecondaryBrush" Color="{ThemeResource SystemColorWindowColor}" />
               <SolidColorBrush x:Key="ListViewItemBackgroundPointerOver" Color="{ThemeResource SystemColorWindowColor}" />
@@ -153,10 +184,15 @@ internal static class Theme
             <Setter Property="FocusVisualMargin" Value="2,1" />
           </Style>
           <Style x:Key="RowTextStyle" TargetType="TextBlock" BasedOn="{StaticResource BodyTextBlockStyle}">
-            <Setter Property="Foreground" Value="{ThemeResource InkBrush}" />
+            <Setter Property="Foreground" Value="{ThemeResource RowReadBrush}" />
+            <Setter Property="FontWeight" Value="Normal" />
             <Setter Property="FontSize" Value="14" />
             <Setter Property="TextWrapping" Value="NoWrap" />
             <Setter Property="VerticalAlignment" Value="Center" />
+          </Style>
+          <Style x:Key="RowUnreadStyle" TargetType="TextBlock" BasedOn="{StaticResource RowTextStyle}">
+            <Setter Property="Foreground" Value="{ThemeResource InkBrush}" />
+            <Setter Property="FontWeight" Value="SemiBold" />
           </Style>
           <Style x:Key="RowNoteStyle" TargetType="TextBlock" BasedOn="{StaticResource SecondaryTextStyle}">
             <Setter Property="Foreground" Value="{ThemeResource RowMutedBrush}" />
@@ -209,7 +245,7 @@ internal static class Theme
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="Auto" MinWidth="128" />
               </Grid.ColumnDefinitions>
-              <Ellipse x:Name="UnreadMark" Width="6" Height="6" Fill="{ThemeResource ListViewItemFocusVisualPrimaryBrush}"
+              <Ellipse x:Name="UnreadMark" Width="6" Height="6" Fill="{ThemeResource UnreadBrush}"
                        VerticalAlignment="Center" Visibility="Collapsed" IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw" />
               <TextBlock x:Name="From" Grid.Column="1" Margin="0,0,6,0" TextTrimming="CharacterEllipsis" Style="{StaticResource RowTextStyle}" />
               <TextBlock x:Name="Mailbox" Grid.Column="3" TextAlignment="Right"
@@ -236,7 +272,7 @@ internal static class Theme
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
               </Grid.RowDefinitions>
-              <Ellipse x:Name="UnreadMark" Width="6" Height="6" Fill="{ThemeResource ListViewItemFocusVisualPrimaryBrush}"
+              <Ellipse x:Name="UnreadMark" Width="6" Height="6" Fill="{ThemeResource UnreadBrush}"
                        VerticalAlignment="Center" Visibility="Collapsed" IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw" />
               <TextBlock x:Name="From" Grid.Column="1" Margin="0,0,6,0" TextTrimming="CharacterEllipsis" Style="{StaticResource RowTextStyle}" />
               <TextBlock x:Name="Mailbox" Grid.Column="3" TextAlignment="Right"
@@ -267,7 +303,7 @@ internal static class Theme
                 <RowDefinition Height="Auto" />
                 <RowDefinition Height="Auto" />
               </Grid.RowDefinitions>
-              <Ellipse x:Name="UnreadMark" Width="6" Height="6" Fill="{ThemeResource ListViewItemFocusVisualPrimaryBrush}"
+              <Ellipse x:Name="UnreadMark" Width="6" Height="6" Fill="{ThemeResource UnreadBrush}"
                        VerticalAlignment="Center" Visibility="Collapsed" IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw" />
               <TextBlock x:Name="From" Grid.Column="1" TextTrimming="CharacterEllipsis" Style="{StaticResource RowTextStyle}" />
               <TextBlock x:Name="Mailbox" Grid.Column="2" TextAlignment="Right"
@@ -295,24 +331,58 @@ internal static class Theme
           <ResourceDictionary.ThemeDictionaries>
             <ResourceDictionary x:Key="Light">
               <SolidColorBrush x:Key="ButtonBackground" Color="Transparent" />
-              <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#F2F5F7" />
-              <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#E7ECF0" />
-              <SolidColorBrush x:Key="ButtonBorderBrush" Color="#54626D79" />
-              <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="#99626D79" />
-              <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="#99626D79" />
+              <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#F6F6F7" />
+              <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#E9EAED" />
+              <SolidColorBrush x:Key="ButtonBorderBrush" Color="#54686B74" />
+              <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="#99686B74" />
+              <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="#99686B74" />
             </ResourceDictionary>
             <ResourceDictionary x:Key="Dark">
               <SolidColorBrush x:Key="ButtonBackground" Color="Transparent" />
-              <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#212830" />
-              <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#2A333D" />
-              <SolidColorBrush x:Key="ButtonBorderBrush" Color="#54AAB6C3" />
-              <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="#99AAB6C3" />
-              <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="#99AAB6C3" />
+              <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#2A2B30" />
+              <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#36373C" />
+              <SolidColorBrush x:Key="ButtonBorderBrush" Color="#54A4A6AF" />
+              <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="#99A4A6AF" />
+              <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="#99A4A6AF" />
             </ResourceDictionary>
             <ResourceDictionary x:Key="HighContrast" />
           </ResourceDictionary.ThemeDictionaries>
         </ResourceDictionary>
         """;
+
+    // A quiet surface that stands on a sidebar, for writing a message. High Contrast keeps the whole system button.
+    private const string RaisedXaml = """
+        <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                            xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+          <ResourceDictionary.ThemeDictionaries>
+            <ResourceDictionary x:Key="Light">
+              <SolidColorBrush x:Key="ButtonBackground" Color="#FFFFFF" />
+              <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#F1F1F3" />
+              <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#E9EAED" />
+              <SolidColorBrush x:Key="ButtonBorderBrush" Color="#20202125" />
+              <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="#3D202125" />
+              <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="#3D202125" />
+            </ResourceDictionary>
+            <ResourceDictionary x:Key="Dark">
+              <SolidColorBrush x:Key="ButtonBackground" Color="#292A2E" />
+              <SolidColorBrush x:Key="ButtonBackgroundPointerOver" Color="#303136" />
+              <SolidColorBrush x:Key="ButtonBackgroundPressed" Color="#36373C" />
+              <SolidColorBrush x:Key="ButtonBorderBrush" Color="#20F4F4F5" />
+              <SolidColorBrush x:Key="ButtonBorderBrushPointerOver" Color="#3DF4F4F5" />
+              <SolidColorBrush x:Key="ButtonBorderBrushPressed" Color="#3DF4F4F5" />
+            </ResourceDictionary>
+            <ResourceDictionary x:Key="HighContrast" />
+          </ResourceDictionary.ThemeDictionaries>
+        </ResourceDictionary>
+        """;
+
+    // Fill and initials for light, then for dark. The Mac uses the same pairs in the same order.
+    private static readonly (uint Fill, uint Ink, uint DarkFill, uint DarkInk)[] Portraits =
+    [
+        (0xF9E2D6, 0x883F21, 0x51342C, 0xFFC5A6), (0xDFE8FA, 0x345589, 0x293951, 0xB8D2FF),
+        (0xE8E2F7, 0x63498E, 0x423651, 0xDDC7FF), (0xDCEFE7, 0x276452, 0x23423D, 0xAAE4CD),
+        (0xF8DFE6, 0x923953, 0x513040, 0xF9BBD1)
+    ];
 
     public const string Body = "BodyTextBlockStyle", Strong = "BodyStrongTextBlockStyle", Heading = "SubtitleTextBlockStyle",
         Secondary = "SecondaryTextStyle", Subtle = "SubtleButtonStyle";
@@ -328,6 +398,29 @@ internal static class Theme
 
     // Each button needs a dictionary of its own.
     public static ResourceDictionary Outline() => (ResourceDictionary)XamlReader.Load(OutlineXaml);
+
+    public static ResourceDictionary Raised() => (ResourceDictionary)XamlReader.Load(RaisedXaml);
+
+    // Colors for a PersonPicture. An address keeps its color, and High Contrast the system's.
+    public static ResourceDictionary Portrait(string address)
+    {
+        int index = 0;
+        foreach (byte next in Encoding.UTF8.GetBytes(address.ToLowerInvariant())) index = (index * 31 + next) % Portraits.Length;
+        var (fill, ink, darkFill, darkInk) = Portraits[index];
+        var colors = new ResourceDictionary();
+        colors.ThemeDictionaries["Light"] = Pair(fill, ink);
+        colors.ThemeDictionaries["Dark"] = Pair(darkFill, darkInk);
+        colors.ThemeDictionaries["HighContrast"] = new ResourceDictionary();
+        return colors;
+
+        static ResourceDictionary Pair(uint fill, uint ink) => new()
+        {
+            ["PersonPictureEllipseFillThemeBrush"] = Brush(fill), ["PersonPictureEllipseFillStrokeBrush"] = Brush(fill),
+            ["PersonPictureForegroundThemeBrush"] = Brush(ink)
+        };
+        static SolidColorBrush Brush(uint rgb) =>
+            new(Windows.UI.Color.FromArgb(255, (byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb));
+    }
 
     public static T Get<T>(string key) => (T)Application.Current.Resources[key];
 

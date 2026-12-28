@@ -57,6 +57,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.flow.collect
@@ -579,6 +580,24 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
     }.toAnnotatedString()
 }
 
+@Composable private fun SenderLine(message: Message, label: String?, time: String, expanded: Boolean) {
+    val type = MaterialTheme.typography
+    val quiet = MaterialTheme.colorScheme.onSurfaceVariant
+    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+        Text(message.sender, Modifier.padding(end = 12.dp).alignByBaseline(), style = type.titleMedium,
+            fontWeight = if (message.unread) FontWeight.SemiBold else FontWeight.Medium)
+        FlowRow(Modifier.alignByBaseline(), horizontalArrangement = Arrangement.spacedBy(8.dp),
+            itemVerticalAlignment = Alignment.CenterVertically) {
+            if (label != null) Text(label, Modifier.alignByBaseline(), MaterialTheme.colorScheme.primary, style = type.labelMedium)
+            else if (message.unread) Text("Unread", Modifier.alignByBaseline(), LocalPalette.current.unread, style = type.labelMedium)
+            HStack(Modifier.alignByBaseline(), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
+                Text(time, Modifier.weight(1f, fill = false), quiet, style = type.bodySmall.copy(fontFeatureSettings = "tnum"))
+                Disclosure(expanded)
+            }
+        }
+    }
+}
+
 @Composable private fun MessageView(vm: Mailbox, visit: ThreadVisit?, message: Message, clock: Clock, open: Boolean, label: String?, hit: SearchHighlight?,
                                     reveal: Boolean, onRevealed: () -> Unit) {
     var showBody by rememberSaveable(message.id) { mutableStateOf(open) }
@@ -598,30 +617,29 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
         onRevealed()
     }
     Column(Modifier.fillMaxWidth().padding(bottom = if (expanded) 12.dp else 0.dp)) {
-        Column(Modifier.fillMaxWidth().threadTarget(onClickLabel = if (expanded) "Collapse" else "Expand") { showBody = !expanded }
+        BoxWithConstraints(Modifier.fillMaxWidth().threadTarget(onClickLabel = if (expanded) "Collapse" else "Expand") { showBody = !expanded }
             .semantics {
                 val state = if (expanded) "Expanded" else "Collapsed"
                 stateDescription = if (message.unread && label != null) "Unread, $state" else state
             }
-            .heightIn(min = 48.dp).padding(horizontal = Edge, vertical = 12.dp)) {
-            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                Text(message.sender, Modifier.padding(end = 12.dp).alignByBaseline(), style = type.titleMedium,
-                    fontWeight = if (message.unread) FontWeight.Bold else null)
-                FlowRow(Modifier.alignByBaseline(), horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
-                    if (message.unread && label == null) Text("Unread", Modifier.alignByBaseline(), LocalPalette.current.unread, style = type.labelMedium)
-                    if (label != null) Text(label, Modifier.alignByBaseline(), MaterialTheme.colorScheme.primary, style = type.labelMedium)
-                    HStack(Modifier.alignByBaseline(), Arrangement.spacedBy(8.dp), Alignment.CenterVertically) {
-                        Text(clock.sent(message.at, vm.minute), Modifier.weight(1f, fill = false), quiet, style = type.bodySmall)
-                        Disclosure(expanded)
+            .heightIn(min = 48.dp).padding(horizontal = Edge, vertical = 14.dp)) {
+            val scale = LocalDensity.current.fontScale
+            // Keep the full text width for addresses on narrow panes and at larger sizes.
+            val showInitial = scale < 1.3f && maxWidth >= 312.dp * scale
+            HStack(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (showInitial) SenderInitial(message.sender, Modifier.padding(top = 2.dp).size(40.dp))
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    SenderLine(message, label, clock.sent(message.at, vm.minute), expanded)
+                    if (expanded) {
+                        val style = if (showInitial) type.bodyMedium.copy(fontSize = 13.sp, lineHeight = 18.sp) else type.bodyMedium
+                        Text(message.route(), color = quiet, style = style)
+                    } else HStack(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                        val preview = remember(text) { text.take(400).replace(Regex("\\s+"), " ").trim() }
+                        Rest(if (partial) "This message could not be read completely." else preview, type.bodyMedium, color = quiet,
+                            lines = if (scale >= 1.5f) 2 else 1)
+                        if (message.attachments.isNotEmpty()) Icon(Symbols.Attach, "Has files", Modifier.size(16.dp), tint = quiet)
                     }
                 }
-            }
-            if (expanded) Text(message.route(), color = quiet, style = type.bodyMedium)
-            else HStack(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                val preview = remember(text) { text.take(400).replace(Regex("\\s+"), " ").trim() }
-                Rest(if (partial) "This message could not be read completely." else preview, type.bodyMedium, color = quiet,
-                    lines = if (LocalDensity.current.fontScale >= 1.5f) 2 else 1)
-                if (message.attachments.isNotEmpty()) Icon(Symbols.Attach, "Has files", Modifier.size(16.dp), tint = quiet)
             }
         }
         if (expanded) {

@@ -22,7 +22,7 @@ struct MailboxSidebar: View {
     var body: some View {
         VStack(spacing: 0) {
             accounts
-                .padding(.bottom, 8)
+                .padding(.bottom, 12)
             compose
                 .padding(.bottom, 16)
 
@@ -42,10 +42,10 @@ struct MailboxSidebar: View {
             .accessibilityIdentifier("sidebar.settings")
             .padding(.vertical, 8)
         }
-        .padding(.horizontal, 8)
+        .padding(.horizontal, rail ? 8 : 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .disabled(!ready)
-        .opacity(model.editor == nil ? 1 : 0.5)
+        .opacity(model.editor == nil ? 1 : 0.76)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Mailboxes")
     }
@@ -55,26 +55,38 @@ struct MailboxSidebar: View {
             MailCommand.compose.run(in: model)
         } label: {
             HStack(spacing: 9) {
-                Image(systemName: "pencil").font(.system(size: 16, weight: .medium)).frame(width: 18)
+                Image(systemName: "square.and.pencil").font(.system(size: 14, weight: .medium)).frame(width: 18)
                 if !rail {
                     Text(MailCommand.compose.spec.0).font(.system(size: 13, weight: .semibold))
                     Spacer(minLength: 0)
+                    Text("C").font(.system(size: 11, weight: .medium)).foregroundStyle(MailColor.secondary)
+                        .frame(width: 18, height: 18)
+                        .background(MailColor.field, in: RoundedRectangle(cornerRadius: 4))
+                        .accessibilityHidden(true)
                 }
             }
-            .padding(.horizontal, rail ? 0 : 9)
+            .padding(.horizontal, rail ? 0 : 10)
             .frame(maxWidth: .infinity, minHeight: 36)
-            .foregroundStyle(MailColor.accentInk)
+            .foregroundStyle(MailColor.ink)
             .contentShape(Rectangle())
         }
-        .buttonStyle(SidebarButton(radius: 9, filled: true))
-        .background(MailColor.accent, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .buttonStyle(SidebarButton(radius: 9))
+        .background {
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(MailColor.raised)
+                .shadow(color: .black.opacity(0.06), radius: 2, y: 1)
+                .overlay {
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(MailColor.ink.opacity(0.12), lineWidth: 0.75)
+                }
+        }
         .help("New message  C")
         .accessibilityLabel("Compose")
         .accessibilityIdentifier("sidebar.compose")
     }
 
     private var destinations: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 10) {
             VStack(spacing: 0) {
                 mailbox(.inbox)
                 mailbox(.starred)
@@ -82,6 +94,7 @@ struct MailboxSidebar: View {
                 mailbox(.reminders)
                 mailbox(.archive)
             }
+            Rectangle().fill(MailColor.line).frame(height: 1).padding(.horizontal, 9)
             VStack(spacing: 0) {
                 row(MailCommand.drafts.spec.0, icon: MailCommand.drafts.spec.1, count: draftCount) {
                     MailCommand.drafts.run(in: model)
@@ -124,12 +137,17 @@ struct MailboxSidebar: View {
             line(label, active: true) {
                 if let account = model.selectedAccount, let mark = MailAccount.inboxMarks(model.accounts)[account.id] {
                     Text(verbatim: mark).font(.system(size: 11, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(account.color)
+                        .foregroundStyle(account.color).frame(width: 22, height: 22)
+                        .background(account.color.opacity(0.13), in: Circle())
                 } else {
-                    symbol(model.selectedAccount == nil ? "square.stack" : "person.crop.circle")
+                    if model.selectedAccount == nil {
+                        Emblem().frame(width: 22, height: 22).accessibilityHidden(true)
+                    } else {
+                        symbol("person.crop.circle")
+                    }
                 }
             } trailing: {
-                Image(systemName: "chevron.down")
+                Image(systemName: "chevron.up.chevron.down")
                     .font(.system(size: 10, weight: .medium)).foregroundStyle(MailColor.muted)
             }
             .accessibilityElement(children: .combine)
@@ -293,7 +311,7 @@ struct MailboxSidebar: View {
         HStack(spacing: 9) {
             mark().frame(width: 18)
             if !rail {
-                Text(verbatim: title).font(.system(size: 13, weight: active ? .medium : .regular))
+                Text(verbatim: title).font(.system(size: 13, weight: active ? .semibold : .regular))
                     .foregroundStyle(active ? MailColor.ink : MailColor.read)
                     .lineLimit(1).truncationMode(.middle)
                 Spacer(minLength: 0)
@@ -306,25 +324,23 @@ struct MailboxSidebar: View {
 
     private func symbol(_ name: String, active: Bool = false) -> some View {
         Image(systemName: name).font(.system(size: 13))
-            .foregroundStyle(active ? MailColor.ink : MailColor.muted)
+            .foregroundStyle(active ? MailColor.accent : MailColor.muted)
     }
 }
 
 private struct SidebarButton: ButtonStyle {
     var selected = false
     var radius: CGFloat = 7
-    var filled = false
 
     func makeBody(configuration: Configuration) -> some View {
         Face(label: configuration.label, pressed: configuration.isPressed,
-             selected: selected, radius: radius, filled: filled)
+             selected: selected, radius: radius)
     }
 
     private struct Face: View {
         let label: ButtonStyleConfiguration.Label
         let pressed, selected: Bool
         let radius: CGFloat
-        let filled: Bool
         @Environment(\.isEnabled) private var enabled
         @Environment(\.colorSchemeContrast) private var contrast
         @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -335,29 +351,19 @@ private struct SidebarButton: ButtonStyle {
 
         // Keep the current mailbox stronger than a neighboring row's hover.
         private var shade: Double {
-            let base = selected ? 0.065 : hovering ? 0.025 : 0
+            let base = selected ? 0.075 : hovering ? 0.045 : 0
             let feedback = pressing ? 0.06 : selected && hovering ? 0.015 : 0
             return (base + feedback) * (contrast == .increased ? 1.75 : 1)
         }
 
-        private var fill: Color {
-            if filled {
-                if pressing { return .black.opacity(contrast == .increased ? 0.24 : 0.16) }
-                if hovering { return .white.opacity(contrast == .increased ? 0.18 : 0.09) }
-                return .clear
-            }
-            return .primary.opacity(shade)
-        }
-
         private var border: Color {
             guard contrast == .increased else { return .clear }
-            if filled { return .white.opacity(pressing ? 0.8 : hovering ? 0.65 : 0.45) }
             return .primary.opacity(selected ? 0.5 : pressing ? 0.4 : hovering ? 0.25 : 0)
         }
 
         var body: some View {
             let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-            label.background(fill, in: shape)
+            label.background(MailColor.ink.opacity(shade), in: shape)
                 .overlay {
                     shape.strokeBorder(border, lineWidth: selected ? 1.5 : 1)
                         .allowsHitTesting(false)

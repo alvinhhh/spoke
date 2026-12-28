@@ -29,12 +29,10 @@ struct AccountSummary: View {
     let account: MailAccount
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Circle().fill(account.color).frame(width: 7, height: 7)
-                .alignmentGuide(.firstTextBaseline) { $0[.bottom] + 2 }
-                .accessibilityHidden(true)
+        HStack(spacing: 11) {
+            ContactPortrait(name: account.shortName, address: account.email, size: 34)
             VStack(alignment: .leading, spacing: 3) {
-                Text(verbatim: account.shortName).mailAddressLayout().foregroundStyle(MailColor.ink)
+                Text(verbatim: account.shortName).mailAddressLayout().fontWeight(.medium).foregroundStyle(MailColor.ink)
                 Text(verbatim: account.sample ? "Sample · \(account.email)" : account.provider.title)
                     .mailAddressLayout().font(.callout).foregroundStyle(MailColor.secondary)
                 if let message = AccountAttention.summary(for: account, offer: model.addressChanges[account.id],

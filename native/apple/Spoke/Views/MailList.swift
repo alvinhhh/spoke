@@ -728,8 +728,14 @@ struct ConversationLabel: View, Equatable {
             #else
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    Text(row.listName).font(.body.weight(row.unread ? .semibold : .regular))
+                    Text(row.listName).font(.body.weight(row.unread ? .semibold : .medium))
                         .lineLimit(large ? nil : 1).truncationMode(.tail)
+                        .overlay(alignment: .leading) {
+                            if row.unread {
+                                Circle().fill(MailColor.unread).frame(width: 6, height: 6)
+                                    .offset(x: -11).accessibilityHidden(true)
+                            }
+                        }
                     if row.count > 1 {
                         Text("\(row.count)").monospacedDigit().font(.caption.weight(.medium)).foregroundStyle(MailColor.secondary)
                     }

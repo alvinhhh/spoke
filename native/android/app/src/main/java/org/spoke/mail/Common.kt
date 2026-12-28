@@ -56,7 +56,7 @@ internal val Edge = 24.dp
 /** Reuses the control's hover interactions without recomposing its row content. */
 @Composable internal fun Modifier.rowHover(interactions: MutableInteractionSource): Modifier {
     val hovered = interactions.collectIsHoveredAsState()
-    val wash = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.08f)
+    val wash = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.04f)
     return drawBehind { if (hovered.value) drawRect(wash) }
 }
 
@@ -137,11 +137,11 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
     }
     val gap = Arrangement.spacedBy(6.dp)
     val mail = vm.place == Place.Mail
-    val height = if (!mail) 56.dp else if (previewLines == 0) 68.dp else 88.dp
-    BoxWithConstraints(entry.fillMaxWidth().heightIn(min = height).padding(vertical = if (mail) 12.dp else 6.dp),
+    val height = if (!mail) 56.dp else if (previewLines == 0) 64.dp else 84.dp
+    BoxWithConstraints(entry.fillMaxWidth().heightIn(min = height).padding(vertical = if (mail) 10.dp else 6.dp),
         contentAlignment = Alignment.CenterStart) {
         // Measure the text column after reserving the sender initial or checkbox.
-        val stack = mail && (fontScale >= 1.3f || maxWidth < 256.dp || '@' in account)
+        val stack = mail && (fontScale >= 1.3f || maxWidth < 228.dp * fontScale || '@' in account)
         val lines = if (stack || fontScale >= 1.5f) 2 else 1
         val timeStyle = type.bodySmall.copy(fontFeatureSettings = "tnum", fontWeight = if (unread) FontWeight.Medium else FontWeight.Normal)
         val senderStyle = type.titleMedium.copy(lineHeight = if (mail) 22.sp else type.titleMedium.lineHeight,

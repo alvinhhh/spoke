@@ -71,6 +71,7 @@ class MainActivity : ComponentActivity() {
 @Composable private fun Window(vm: Mailbox) {
     val messages = remember { SnackbarHostState() }
     val mail = rememberLazyListState()
+    val held = remember(mail) { HeldPlace(mail) }
     val setup = vm.setup
     val editor = vm.editor
     val opened = vm.opened
@@ -98,7 +99,7 @@ class MainActivity : ComponentActivity() {
                         VerticalDivider()
                     }
                     if (split || opened == null) {
-                        ListPane(vm, mail, messages, split, layout.list?.let { Modifier.width(it) } ?: page,
+                        ListPane(vm, mail, held, messages, split, layout.list?.let { Modifier.width(it) } ?: page,
                             choose = if (layout.navigation == null) choose else null)
                     }
                     if (split) VerticalDivider()
@@ -115,7 +116,7 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
-                    if (layout.contact != null) {
+                    if (layout.contact != null && (opened != null || vm.recentOpens.enabled)) {
                         VerticalDivider()
                         ContactPane(vm, Modifier.width(layout.contact).fillMaxHeight())
                     }

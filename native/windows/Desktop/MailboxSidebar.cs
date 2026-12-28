@@ -19,67 +19,71 @@ internal sealed partial class Workspace
     private const string MailboxStyles = """
         <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
                             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-          <Style x:Key="Sidebar" TargetType="Grid">
-            <Setter Property="Background" Value="{ThemeResource SidebarBrush}" />
+          <ResourceDictionary.ThemeDictionaries>
+            <ResourceDictionary x:Key="Light">
+              <SolidColorBrush x:Key="SelectionFill" Color="#11081144" />
+              <SolidColorBrush x:Key="SelectionEdge" Color="Transparent" />
+              <x:Double x:Key="SelectionStroke">0</x:Double>
+              <SolidColorBrush x:Key="KeyFill" Color="#F2F3F5" />
+              <x:Double x:Key="KeyOpacity">0.7</x:Double>
+            </ResourceDictionary>
+            <ResourceDictionary x:Key="Dark">
+              <SolidColorBrush x:Key="SelectionFill" Color="#17E1E1FF" />
+              <SolidColorBrush x:Key="SelectionEdge" Color="Transparent" />
+              <x:Double x:Key="SelectionStroke">0</x:Double>
+              <SolidColorBrush x:Key="KeyFill" Color="#383A41" />
+              <x:Double x:Key="KeyOpacity">0.7</x:Double>
+            </ResourceDictionary>
+            <!-- An outline keeps the label readable in every contrast theme. -->
+            <ResourceDictionary x:Key="HighContrast">
+              <SolidColorBrush x:Key="SelectionFill" Color="Transparent" />
+              <SolidColorBrush x:Key="SelectionEdge" Color="{ThemeResource SystemColorWindowTextColor}" />
+              <x:Double x:Key="SelectionStroke">2</x:Double>
+              <SolidColorBrush x:Key="KeyFill" Color="Transparent" />
+              <x:Double x:Key="KeyOpacity">1</x:Double>
+            </ResourceDictionary>
+          </ResourceDictionary.ThemeDictionaries>
+          <Style x:Key="Selection" TargetType="Rectangle">
+            <Setter Property="Fill" Value="{ThemeResource SelectionFill}" />
+            <Setter Property="Stroke" Value="{ThemeResource SelectionEdge}" />
+            <Setter Property="StrokeThickness" Value="{ThemeResource SelectionStroke}" />
+            <Setter Property="RadiusX" Value="6" />
+            <Setter Property="RadiusY" Value="6" />
           </Style>
           <Style x:Key="MailboxIcon" TargetType="FontIcon">
             <Setter Property="Foreground" Value="{ThemeResource MutedBrush}" />
           </Style>
-          <Style x:Key="Compose" TargetType="Button" BasedOn="{StaticResource AccentButtonStyle}">
-            <Setter Property="CornerRadius" Value="9" />
+          <Style x:Key="CurrentIcon" TargetType="FontIcon">
+            <Setter Property="Foreground" Value="{ThemeResource AccentBrush}" />
+          </Style>
+          <Style x:Key="Compose" TargetType="Button" BasedOn="{StaticResource DefaultButtonStyle}">
+            <Setter Property="CornerRadius" Value="8" />
+          </Style>
+          <Style x:Key="KeyCap" TargetType="Border">
+            <Setter Property="Background" Value="{ThemeResource KeyFill}" />
+            <Setter Property="CornerRadius" Value="4" />
+            <Setter Property="MinWidth" Value="18" />
+            <Setter Property="Padding" Value="4,1,4,1" />
+          </Style>
+          <!-- Takes the button's own color, which changes under the pointer in High Contrast. -->
+          <Style x:Key="KeyText" TargetType="TextBlock" BasedOn="{StaticResource CaptionTextBlockStyle}">
+            <Setter Property="FontSize" Value="11" />
+            <Setter Property="LineHeight" Value="14" />
+            <Setter Property="Opacity" Value="{ThemeResource KeyOpacity}" />
+            <Setter Property="HorizontalAlignment" Value="Center" />
+            <Setter Property="AutomationProperties.AccessibilityView" Value="Raw" />
           </Style>
         </ResourceDictionary>
         """;
 
-    // Give Compose its own theme resources. A dictionary already owned by the
-    // sidebar cannot be assigned to a second WinUI element.
-    private const string ComposeResources = """
-        <ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-                            xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
-          <ResourceDictionary.ThemeDictionaries>
-            <ResourceDictionary x:Key="Light">
-              <SolidColorBrush x:Key="AccentButtonBackground" Color="#12665F" />
-              <SolidColorBrush x:Key="AccentButtonBackgroundPointerOver" Color="#105B55" />
-              <SolidColorBrush x:Key="AccentButtonBackgroundPressed" Color="#0E504B" />
-              <SolidColorBrush x:Key="AccentButtonForeground" Color="#FFFFFF" />
-              <SolidColorBrush x:Key="AccentButtonForegroundPointerOver" Color="#FFFFFF" />
-              <SolidColorBrush x:Key="AccentButtonForegroundPressed" Color="#FFFFFF" />
-              <SolidColorBrush x:Key="AccentButtonBorderBrush" Color="#12665F" />
-              <SolidColorBrush x:Key="AccentButtonBorderBrushPointerOver" Color="#105B55" />
-              <SolidColorBrush x:Key="AccentButtonBorderBrushPressed" Color="#0E504B" />
-            </ResourceDictionary>
-            <ResourceDictionary x:Key="Dark">
-              <SolidColorBrush x:Key="AccentButtonBackground" Color="#74D4C8" />
-              <SolidColorBrush x:Key="AccentButtonBackgroundPointerOver" Color="#96E1D7" />
-              <SolidColorBrush x:Key="AccentButtonBackgroundPressed" Color="#50B7A9" />
-              <SolidColorBrush x:Key="AccentButtonForeground" Color="#093F3B" />
-              <SolidColorBrush x:Key="AccentButtonForegroundPointerOver" Color="#093F3B" />
-              <SolidColorBrush x:Key="AccentButtonForegroundPressed" Color="#093F3B" />
-              <SolidColorBrush x:Key="AccentButtonBorderBrush" Color="#74D4C8" />
-              <SolidColorBrush x:Key="AccentButtonBorderBrushPointerOver" Color="#96E1D7" />
-              <SolidColorBrush x:Key="AccentButtonBorderBrushPressed" Color="#50B7A9" />
-            </ResourceDictionary>
-            <ResourceDictionary x:Key="HighContrast">
-              <SolidColorBrush x:Key="AccentButtonBackground" Color="{ThemeResource SystemColorButtonFaceColor}" />
-              <SolidColorBrush x:Key="AccentButtonBackgroundPointerOver" Color="{ThemeResource SystemColorHighlightColor}" />
-              <SolidColorBrush x:Key="AccentButtonBackgroundPressed" Color="{ThemeResource SystemColorHighlightColor}" />
-              <SolidColorBrush x:Key="AccentButtonForeground" Color="{ThemeResource SystemColorButtonTextColor}" />
-              <SolidColorBrush x:Key="AccentButtonForegroundPointerOver" Color="{ThemeResource SystemColorHighlightTextColor}" />
-              <SolidColorBrush x:Key="AccentButtonForegroundPressed" Color="{ThemeResource SystemColorHighlightTextColor}" />
-              <SolidColorBrush x:Key="AccentButtonBorderBrush" Color="{ThemeResource SystemColorButtonTextColor}" />
-              <SolidColorBrush x:Key="AccentButtonBorderBrushPointerOver" Color="{ThemeResource SystemColorHighlightTextColor}" />
-              <SolidColorBrush x:Key="AccentButtonBorderBrushPressed" Color="{ThemeResource SystemColorHighlightTextColor}" />
-            </ResourceDictionary>
-          </ResourceDictionary.ThemeDictionaries>
-        </ResourceDictionary>
-        """;
-
-    private sealed record MailboxLink(Button Button, TextBlock Label, FontIcon Icon, Rectangle Selection, TextBlock? Suffix)
+    private sealed record MailboxLink(Button Button, TextBlock Label, FontIcon Icon, Rectangle Selection, TextBlock? Suffix,
+        Style RestingIcon, Style CurrentIcon)
     {
         public void Mark(bool current)
         {
             if (Selection.Visibility == Shown(current)) return;
             Selection.Visibility = Shown(current);
+            Icon.Style = current ? CurrentIcon : RestingIcon;
             Label.FontWeight = current ? FontWeights.SemiBold : FontWeights.Normal;
             AutomationProperties.SetItemStatus(Button, current ? "Selected" : "");
         }
@@ -88,7 +92,7 @@ internal sealed partial class Workspace
     private FrameworkElement MakeMailboxSidebar()
     {
         var styles = (ResourceDictionary)XamlReader.Load(MailboxStyles);
-        var sidebar = new Grid { Resources = styles, Style = (Style)styles["Sidebar"] };
+        var sidebar = new Grid { Resources = styles, Style = Theme.Get<Style>("SidebarStyle") };
         AutomationProperties.SetName(sidebar, "Mailboxes and folders");
         AutomationProperties.SetLandmarkType(sidebar, AutomationLandmarkType.Navigation);
         sidebar.RowDefinitions.Add(new() { Height = GridLength.Auto });
@@ -112,12 +116,16 @@ internal sealed partial class Workspace
         Place(head, accountSwitcher.Button, 0);
         Place(head, collapse, 0, 1);
 
-        var composeLink = Link("Compose", "\uE70F", () => Compose(ComposeMode.New), compose: true);
+        var key = new Border
+        {
+            Style = (Style)styles["KeyCap"], Child = new TextBlock { Text = "C", Style = (Style)styles["KeyText"] }
+        };
+        var composeLink = Link("Compose", "\uE70F", () => Compose(ComposeMode.New), key, compose: true);
         Name(composeLink.Button, "Compose", "C");
-        composeLink.Button.MinHeight = 38;
+        composeLink.Button.MinHeight = 36;
         composeLink.Label.FontWeight = FontWeights.SemiBold;
         var header = Column(8, head, composeLink.Button);
-        header.Margin = new(8, 6, 8, 16);
+        header.Margin = new(8, 6, 8, 14);
         Place(sidebar, header, 0);
 
         var primary = Column(0);
@@ -144,7 +152,7 @@ internal sealed partial class Workspace
         // Background sends can change the badge without navigating to another folder.
         outboxCount.RegisterPropertyChangedCallback(TextBlock.TextProperty, (_, _) => RefreshFolderLinks());
         RefreshFolderLinks();
-        var links = Column(16, primary, sending);
+        var links = Column(10, primary, new Rectangle { Style = Theme.Get<Style>("LineStyle"), Margin = new(9, 0, 9, 0) }, sending);
         links.Margin = new(8, 0, 8, 8);
         mailboxView.RegisterPropertyChangedCallback(SplitView.IsPaneOpenProperty, (_, _) => RefreshInboxCounts());
         Place(sidebar, new ScrollViewer { Content = links }, 1);
@@ -161,7 +169,7 @@ internal sealed partial class Workspace
         Place(sidebar, rule, 0);
         return sidebar;
 
-        MailboxLink Link(string label, string glyph, Func<Task> run, TextBlock? suffix = null, bool compose = false)
+        MailboxLink Link(string label, string glyph, Func<Task> run, FrameworkElement? suffix = null, bool compose = false)
         {
             var button = Action("", () =>
             {
@@ -174,22 +182,22 @@ internal sealed partial class Workspace
         MailboxLink MailboxRow(Button button, string label, string glyph, FrameworkElement? suffix = null, bool compose = false)
         {
             button.Style = compose ? (Style)styles["Compose"] : Theme.Get<Style>(Theme.Subtle);
-            if (compose) button.Resources = (ResourceDictionary)XamlReader.Load(ComposeResources);
+            if (compose) button.Resources = Theme.Raised();
             button.HorizontalAlignment = button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
             button.Padding = new(0);
-            button.MinHeight = 34;
+            button.MinHeight = 32;
             AutomationProperties.SetName(button, label);
             // Leave room for the collapse control alongside the account switcher.
             var content = new Grid
             {
-                ColumnSpacing = compose ? 10 : button.Flyout == null ? 9 : 6,
-                Padding = compose ? new(10, 7, 10, 7) : new(9, 4, button.Flyout == null ? 9 : 4, 4)
+                ColumnSpacing = button.Flyout == null ? 9 : 6,
+                Padding = compose ? new(9, 5, 8, 5) : new(9, 4, button.Flyout == null ? 9 : 4, 4)
             };
             content.ColumnDefinitions.Add(new() { Width = new(16) });
             content.ColumnDefinitions.Add(new());
             var icon = Theme.Icon(glyph);
             if (!compose) icon.Style = (Style)styles["MailboxIcon"];
-            icon.FontSize = compose ? 16 : 14;
+            icon.FontSize = 14;
             var name = Theme.Text(label);
             name.TextTrimming = TextTrimming.CharacterEllipsis;
             name.TextWrapping = TextWrapping.NoWrap;
@@ -204,11 +212,11 @@ internal sealed partial class Workspace
             }
             var selection = new Rectangle
             {
-                Style = Theme.Get<Style>("LineStyle"), Height = double.NaN, RadiusX = 7, RadiusY = 7,
-                Visibility = Visibility.Collapsed
+                Style = (Style)styles["Selection"], Visibility = Visibility.Collapsed
             };
             button.Content = new Grid { Children = { selection, content } };
-            return new(button, name, icon, selection, suffix as TextBlock);
+            return new(button, name, icon, selection, suffix as TextBlock,
+                (Style)styles["MailboxIcon"], (Style)styles["CurrentIcon"]);
         }
     }
 

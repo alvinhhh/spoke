@@ -76,6 +76,22 @@ final class ServerRoutingTests: XCTestCase {
         XCTAssertEqual(value, offer.settings)
     }
 
+    func testManualSetupNeedsBothServerNamesBeforeContinuing() async throws {
+        let route: MailSettingsResult = try await engine.call(.init(op: "mailSettings", email: "ada@custom.example"))
+        var settings = try XCTUnwrap(route.settings)
+        XCTAssertFalse(settings.hasServerNames)
+        settings.incomingHost = "imap.custom.example"
+        settings.smtpHost = "\n   "
+        XCTAssertFalse(settings.hasServerNames)
+        settings.smtpHost = "smtp.custom.example"
+        XCTAssertTrue(settings.hasServerNames)
+        settings.incomingHost = ""
+        XCTAssertFalse(settings.hasServerNames)
+        settings.incomingHost = "https://imap.custom.example"
+        XCTAssertTrue(settings.hasServerNames)
+        XCTAssertEqual(settings.firstProblem?.field, .host(incoming: true))
+    }
+
     func testUnknownDomainsAndProviderSignInNeverSuggestAPasswordDestination() async throws {
         for email in ["ada@other.web.de", "ada@gmail.com", "ada@outlook.com"] {
             let route: MailSettingsResult = try await engine.call(.init(op: "mailSettings", email: email))

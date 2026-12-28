@@ -1650,6 +1650,8 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertNotEqual(firstReceipt, secondReceipt)
         XCTAssertNotEqual(first.message, second.message)
         XCTAssertEqual(mail.undo, [firstReceipt, secondReceipt])
+        XCTAssertFalse(mail.undoShortcutTargets(firstReceipt))
+        XCTAssertTrue(mail.undoShortcutTargets(secondReceipt))
         XCTAssertEqual(Set(mail.rows.map(\.id)), original.subtracting([firstKey, secondKey]))
         for text in privateText where !text.isEmpty {
             XCTAssertFalse(first.message.localizedCaseInsensitiveContains(text))
@@ -2496,6 +2498,13 @@ final class InboxWindowTests: XCTestCase {
         let scroll = try XCTUnwrap(first.enclosingScrollView)
         XCTAssertEqual(first.content?.showTools, false)
         XCTAssertEqual(first.content?.showCheckbox, false)
+        XCTAssertEqual(first.content?.showFiling, true)
+        let donePoint = row.convert(NSPoint(x: button.frame.maxX - 0.5 * InboxListColumns.toolWidth,
+                                            y: row.bounds.midY), to: nil)
+        let done = try XCTUnwrap(content.hitTest(content.superview?.convert(donePoint, from: nil) ?? donePoint) as? NSButton)
+        XCTAssertEqual(done.accessibilityLabel(), "Done")
+        try window.movePointer(in: scroll, to: donePoint)
+        XCTAssertTrue(try actionUnderPointer() === done)
         window.pointer = row.convert(NSPoint(x: button.frame.maxX - 2.5 * InboxListColumns.toolWidth,
                                              y: row.bounds.midY), to: nil)
         try window.movePointer(in: scroll, to: XCTUnwrap(window.pointer))
@@ -2523,6 +2532,8 @@ final class InboxWindowTests: XCTestCase {
         try window.movePointer(in: scroll, to: NSPoint(x: -10, y: -10))
         XCTAssertEqual(next.content?.showTools, false)
         XCTAssertEqual(next.content?.showCheckbox, false)
+        XCTAssertEqual(next.content?.showFiling, true)
+        XCTAssertEqual(first.content?.showFiling, false)
         XCTAssertEqual(next.content?.row.starred, true)
         XCTAssertEqual(mail.selection, rows[1].id)
     }
@@ -2709,7 +2720,11 @@ final class InboxWindowTests: XCTestCase {
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.appearance = NSAppearance(named: .aqua)
-        let root = NSHostingView(rootView: RootView().environment(mail))
+        let suite = "Spoke.ReplyTests." + UUID().uuidString
+        let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { settings.removePersistentDomain(forName: suite) }
+        settings.set(false, forKey: "readerBesideList")
+        let root = NSHostingView(rootView: RootView().environment(mail).defaultAppStorage(settings))
         window.contentView = root
         window.setContentSize(NSSize(width: 1216, height: 772))
         window.orderForLayout()
@@ -2739,6 +2754,17 @@ final class InboxWindowTests: XCTestCase {
         let caret = NSRange(location: 12, length: 0)
         view.setSelectedRange(caret)
         try await record(window, "reply")
+        window.setContentSize(NSSize(width: 1350, height: 805))
+        settings.set(true, forKey: "readerBesideList")
+        try await ready { mail.showsSplitReader && view.convert(view.bounds, to: nil).minX > 480 }
+        try await record(window, "reply-split")
+        XCTAssertTrue(view === message(in: root))
+        XCTAssertTrue(window.firstResponder === view)
+        XCTAssertEqual(view.selectedRange(), caret)
+        XCTAssertEqual(window.sheets.count, 0)
+        settings.set(false, forKey: "readerBesideList")
+        window.setContentSize(NSSize(width: 1216, height: 772))
+        try await ready { !mail.showsSplitReader && view.convert(view.bounds, to: nil).minX < 480 }
         let target = try await session.original()
         XCTAssertEqual(target.earlier, 1)
         session.expandedHistory = ReplyBoundary(target.message)
@@ -3054,7 +3080,7 @@ final class InboxWindowTests: XCTestCase {
         defer { window.close() }
         func typeAndContinue(_ value: String) throws {
             let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
-            XCTAssertFalse(editor.delegate is NSSecureTextField)
+            guard !(editor.delegate is NSSecureTextField) else { throw MailFailure(code: "unexpected-password-field") }
             editor.insertText(value, replacementRange: NSRange(location: 0, length: editor.string.utf16.count))
             editor.doCommand(by: #selector(NSResponder.insertNewline(_:)))
         }
@@ -3084,6 +3110,11 @@ final class InboxWindowTests: XCTestCase {
         try await record(window, "server-fields")
         XCTAssertEqual((window.firstResponder as? NSTextView)?.string, "")
         XCTAssertFalse((window.firstResponder as? NSTextView)?.delegate is NSSecureTextField)
+        try typeAndContinue("imap.custom.example")
+        try await ready { (window.firstResponder as? NSTextView)?.string == "" }
+        try typeAndContinue("smtp.custom.example")
+        try await ready { (window.firstResponder as? NSTextView)?.delegate is NSSecureTextField }
+        try await record(window, "server-password")
         XCTAssertNil(window.attachedSheet)
         XCTAssertTrue(mail.accounts.isEmpty)
         await engine.shutdown()
@@ -3120,6 +3151,20 @@ final class InboxWindowTests: XCTestCase {
         mail.sheet = .commands
         try await record(window, "commands")
         mail.sheet = nil
+        let beforeDone = mail.rows.map(\.id)
+        let doneKey = try XCTUnwrap(mail.selection)
+        mail.perform(.archive, label: "Done")
+        try await ready { !mail.fetching && mail.notice?.receipt != nil && mail.rows.count == beforeDone.count - 1 }
+        XCTAssertFalse(mail.rows.contains { $0.id == doneKey })
+        let receipt = try XCTUnwrap(mail.notice?.receipt)
+        XCTAssertTrue(mail.undoShortcutTargets(receipt))
+        try await record(window, "done")
+        mail.undoLast(receipt)
+        try await ready { !mail.fetching && mail.rows.map(\.id) == beforeDone && !mail.undoShortcutTargets(receipt) }
+        mail.notice = nil
+        mail.open(doneKey)
+        mail.readerPresented = false
+        try await ready { mail.messages.last?.threadId == doneKey.threadId }
 
         // Keep the window preferences for this check separate from the app.
         let storeName = "Spoke.ReaderTests." + UUID().uuidString

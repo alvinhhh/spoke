@@ -252,11 +252,16 @@ class RulesTest {
         fun contrast(a: Color, b: Color) = listOf(a.luminance(), b.luminance()).sortedDescending().let { (x, y) -> (x + 0.05f) / (y + 0.05f) }
         for ((palette, least) in listOf(LightPalette to 4.5f, DarkPalette to 4.5f, LightContrastPalette to 7f, DarkContrastPalette to 7f)) with(palette.colors) {
             assertTrue(contrast(onSurface, surface.matchBackground()) >= least)
+            for (initial in 'A'..'Z') {
+                val tone = palette.senderTint(initial.toString())
+                assertTrue(contrast(tone.ink, tone.fill) >= least)
+            }
             // Pages, sheets, menus and dialogs. The last one marks selected rows.
             for (surface in listOf(surface, surfaceContainerLow, surfaceContainer, surfaceContainerHigh, secondaryContainer)) {
                 for (text in listOf(onSurface, onSurfaceVariant, primary, error, palette.unread,
                         palette.accountInk(Provider.graph), palette.accountInk(Provider.gmail))) assertTrue(contrast(text, surface) >= least)
                 assertTrue(contrast(palette.star, surface) >= 3f)
+                assertTrue(contrast(palette.unreadMarker, surface) >= 3f)
                 assertTrue(contrast(outline, surface) >= 3f)
             }
             for ((text, fill) in listOf(onPrimary to primary, onSecondary to secondary, onSecondaryContainer to secondaryContainer, onSurface to surfaceContainerHighest,

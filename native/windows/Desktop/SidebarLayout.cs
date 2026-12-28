@@ -2,6 +2,7 @@ using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Shapes;
 
 namespace Spoke.Desktop;
 
@@ -11,6 +12,8 @@ internal sealed partial class Workspace
     private const string ShowContextPane = "Show context sidebar", HideContext = "Hide context sidebar";
     private readonly SplitView mailboxView = new(), contextView = new() { PanePlacement = SplitViewPanePlacement.Right };
     private readonly StackPanel sidebarButtons = new() { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Left };
+    // Carry each sidebar up beside the caption buttons, so it reads as one column.
+    private readonly Grid mailboxTop = SidebarTop(HorizontalAlignment.Left), contextTop = SidebarTop(HorizontalAlignment.Right);
     private Button showMailboxes = null!, showContext = null!;
     // Other appearance changes can still call SaveLook while sample mail is open.
     // Keep sample sidebar choices out of that snapshot.
@@ -18,7 +21,8 @@ internal sealed partial class Workspace
     private Appearance SidebarLook => sample ? sampleSidebars : look;
 
     private bool MailboxInline => mailboxView.IsPaneOpen && mailboxView.DisplayMode == SplitViewDisplayMode.Inline;
-    private bool HasInlineSidebar => MailboxInline || contextView.IsPaneOpen && contextView.DisplayMode == SplitViewDisplayMode.Inline;
+    private bool ContextInline => contextView.IsPaneOpen && contextView.DisplayMode == SplitViewDisplayMode.Inline;
+    private bool HasInlineSidebar => MailboxInline || ContextInline;
     private static bool IsOverlay(SplitView view) => view.IsPaneOpen && view.DisplayMode == SplitViewDisplayMode.Overlay;
     private bool OverlayOpen => IsOverlay(mailboxView) || IsOverlay(contextView);
 
@@ -45,6 +49,9 @@ internal sealed partial class Workspace
         contextView.Content = split;
         mailboxView.Content = contextView;
         desk.Children.Add(mailboxView);
+        // Below the drag region, which stays on top of them.
+        root.Children.Insert(0, mailboxTop);
+        root.Children.Insert(1, contextTop);
 
         showMailboxes = IconButton("\uE700", ShowMailboxPane, "Ctrl+B");
         showContext = IconButton("\uE8A0", ShowContextPane, "Ctrl+.");
@@ -66,6 +73,19 @@ internal sealed partial class Workspace
         });
     }
 
+    private static Grid SidebarTop(HorizontalAlignment side) => new()
+    {
+        Style = Theme.Get<Style>("SidebarStyle"), HorizontalAlignment = side, IsHitTestVisible = false, Visibility = Visibility.Collapsed,
+        Children =
+        {
+            new Rectangle
+            {
+                Style = Theme.Get<Style>("LineStyle"), Width = 1, Height = double.NaN,
+                HorizontalAlignment = side == HorizontalAlignment.Left ? HorizontalAlignment.Right : HorizontalAlignment.Left
+            }
+        }
+    };
+
     private void UpdateSidebarButtons()
     {
         bool active = stage.Children.Contains(desk) && MailShown;
@@ -75,6 +95,14 @@ internal sealed partial class Workspace
         double width = (showMailboxes.Visibility == Visibility.Visible ? showMailboxes.Width : 0)
             + (showContext.Visibility == Visibility.Visible ? showContext.Width : 0);
         titleBar.Margin = new(width, 0, 0, 0);
+        Extend(mailboxTop, mailboxView, MailboxInline);
+        Extend(contextTop, contextView, ContextInline);
+
+        void Extend(Grid top, SplitView view, bool inline)
+        {
+            top.Width = view.OpenPaneLength;
+            top.Visibility = Shown(active && inline);
+        }
     }
 
     private void RefreshVisibleContext()

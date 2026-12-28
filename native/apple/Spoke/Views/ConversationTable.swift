@@ -732,7 +732,7 @@ private struct DayHeading: View, Equatable {
                 .foregroundStyle(MailColor.secondary)
                 .lineLimit(1).layoutPriority(1)
                 .accessibilityAddTraits(.isHeader)
-            Spacer(minLength: 0)
+            Rectangle().fill(MailColor.line).frame(height: 0.5).accessibilityHidden(true)
         }
         .padding(.top, 5)
         .padding(.leading, leading).padding(.trailing, trailing)
@@ -779,10 +779,10 @@ private struct TableEntry {
         return flags.joined(separator: ", ")
     }
 
-    func line(tools: Bool, checkbox: Bool) -> ConversationLine {
+    func line(tools: Bool, checkbox: Bool, filing: Bool) -> ConversationLine {
         ConversationLine(content: .init(row: row, columns: columns, time: row.listDate.formatted(columns.clock.format),
                                         account: accountMark, showTools: tools, showCheckbox: checkbox,
-                                        graphAccount: account?.provider == .graph, due: due),
+                                        showFiling: filing, graphAccount: account?.provider == .graph, due: due),
                          title: rowTitle, status: rowStatus, help: account?.inboxAccessibilityName ?? row.sender,
                          selected: selected, marked: marked, open: open, mark: mark,
                          run: { $0.run(row, in: model) },
@@ -954,18 +954,15 @@ private final class InboxRow: NSView {
         guard let entry else { return }
         needsDisplay = true
         let row = entry.row
-        // Keyboard selection leaves the time, star and attachment in place.
-        let tools = hover && !entry.selecting && entry.columns.fitsActions(in: button.frame.width)
+        let fits = !entry.selecting && entry.columns.fitsActions(in: button.frame.width)
+        let tools = hover && fits
+        let filing = entry.selected && fits && entry.filingCommand != nil
         let checkbox = (hover || entry.marked || entry.selecting) && button.frame.width >= InboxListColumns.checkboxWidth
         if rebind {
-            button.show(entry.line(tools: tools, checkbox: checkbox))
+            button.show(entry.line(tools: tools, checkbox: checkbox, filing: filing))
         } else {
             button.line.showControls(tools: tools, checkbox: checkbox)
         }
-        if !tools {
-            while controls.count > (checkbox ? 1 : 0) { controls.removeLast().removeFromSuperview() }
-        }
-        guard checkbox else { return }
         let extra = row.searchMatch?.showsLatest(in: row) == true ? InboxLayout.comparisonHeight : 0
         let height = bounds.height - extra
         func control(_ index: Int, frame: NSRect) -> InboxActionButton {
@@ -980,31 +977,41 @@ private final class InboxRow: NSView {
             view.frame = frame
             return view
         }
-        let check = control(0, frame: NSRect(x: button.frame.minX, y: extra,
-                                             width: InboxListColumns.checkboxWidth, height: height))
-        check.configure(symbol: entry.marked ? "checkmark.square.fill" : "square",
-                        label: (entry.marked ? "Deselect " : "Select ") + row.listName,
-                        tint: NSColor(entry.marked ? MailColor.focus : MailColor.secondary), run: entry.mark)
-        guard tools else { return }
-        let start = button.frame.minX + entry.columns.hoverActions(in: button.frame.width).lowerBound
+        // Keep the selected row's Done button in the same hit region through
+        // pointer entry and exit. Only the other controls come and go on hover.
         let width = InboxListColumns.toolWidth
-        var actions: [(SwipeCommand, String)] = [
-            (.read, row.unread ? "Mark read" : "Mark unread"),
-            (.star, row.starred ? "Remove star" : "Star"),
-            (.snooze, "Snooze")
-        ]
-        if let command = entry.filingCommand { actions.append((command, command.title)) }
-        while controls.count > actions.count + 1 { controls.removeLast().removeFromSuperview() }
-        for (index, item) in actions.enumerated() {
-            let (command, label) = item
-            let rect = NSRect(x: start + CGFloat(index) * width, y: extra + floor((height - 27) / 2),
+        let start = button.frame.maxX - InboxListColumns.toolsWidth
+        var count = 0
+        defer {
+            while controls.count > count { controls.removeLast().removeFromSuperview() }
+        }
+        func action(_ command: SwipeCommand, _ label: String, slot: Int) {
+            let rect = NSRect(x: start + CGFloat(slot) * width, y: extra + floor((height - 27) / 2),
                               width: width, height: 27)
-            let tool = control(index + 1, frame: rect)
+            let tool = control(count, frame: rect)
+            count += 1
             tool.isEnabled = entry.enabled && command.available(row, in: entry.model)
             tool.toolTip = command == .archive ? "Done (Archive)  E" : label
             tool.configure(symbol: command.icon(row), label: label, tint: NSColor(MailColor.ink)) {
                 command.run(row, in: entry.model)
             }
+        }
+        if (tools || filing), let command = entry.filingCommand {
+            action(command, command.title, slot: 3)
+        }
+        if checkbox {
+            let check = control(count, frame: NSRect(x: button.frame.minX, y: extra,
+                                                     width: InboxListColumns.checkboxWidth, height: height))
+            count += 1
+            check.toolTip = nil
+            check.configure(symbol: entry.marked ? "checkmark.square.fill" : "square",
+                            label: (entry.marked ? "Deselect " : "Select ") + row.listName,
+                            tint: NSColor(entry.marked ? MailColor.focus : MailColor.secondary), run: entry.mark)
+        }
+        if tools {
+            action(.read, row.unread ? "Mark read" : "Mark unread", slot: 0)
+            action(.star, row.starred ? "Remove star" : "Star", slot: 1)
+            action(.snooze, "Snooze", slot: 2)
         }
     }
 
@@ -1013,14 +1020,14 @@ private final class InboxRow: NSView {
         let highlight = bounds.insetBy(dx: min(10, entry.columns.leading), dy: 1)
         let path = NSBezierPath(roundedRect: highlight, xRadius: 8, yRadius: 8)
         if entry.selected || entry.marked {
-            NSColor(MailColor.inboxSelection).setFill()
+            NSColor(hover ? MailColor.inboxSelectedHover : MailColor.inboxSelection).setFill()
         } else {
-            NSColor.labelColor.withAlphaComponent(0.055).setFill()
+            NSColor(MailColor.inboxHover).setFill()
         }
         path.fill()
-        if entry.selected && entry.focused {
+        if entry.selected && entry.focused && (!entry.row.unread || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast) {
             NSColor(MailColor.accent).setFill()
-            let mark = NSRect(x: highlight.minX, y: bounds.midY - 8, width: 3, height: 16)
+            let mark = NSRect(x: highlight.minX, y: bounds.midY - 7, width: 2, height: 14)
             NSBezierPath(roundedRect: mark, xRadius: 1.5, yRadius: 1.5).fill()
         }
     }

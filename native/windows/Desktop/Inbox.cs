@@ -42,7 +42,7 @@ internal sealed partial class Workspace
     private readonly ScrollViewer settings = new() { Visibility = Visibility.Collapsed, IsTabStop = true };
     private readonly TextBlock heading = Theme.Text("Inbox", Theme.Heading), mailboxNote = Theme.Text("", Theme.Secondary);
     private readonly TextBlock chooserScope = Theme.Text("", Theme.Secondary);
-    private readonly TextBlock commandsKey = Theme.Text("Ctrl+K", Theme.Secondary);
+    private readonly TextBlock commandsKey = Theme.Text("Ctrl+K", "CaptionTextBlockStyle");
     private readonly MenuFlyout folders = new() { Placement = FlyoutPlacementMode.BottomEdgeAlignedLeft };
     private readonly CommandBar tools = Toolbar();
     private Button menu = null!, outbox = null!, shortcuts = null!;
@@ -161,7 +161,7 @@ internal sealed partial class Workspace
         Name(menu, "Folders", "G");
         shortcuts = Action("", Palette, quiet: true);
         var command = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        command.Children.Add(Theme.Text("Commands"));
+        command.Children.Add(Theme.Text("Commands", "CaptionTextBlockStyle"));
         command.Children.Add(commandsKey);
         shortcuts.Content = command;
         Name(shortcuts, "Commands and shortcuts", "Ctrl+K");

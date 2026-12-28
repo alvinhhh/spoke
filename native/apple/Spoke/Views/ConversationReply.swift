@@ -20,6 +20,10 @@ extension EditorSession.ReplySource {
 struct ConversationReply: View {
     let session: EditorSession
     let thread: String
+    var besideList = false
+    var navigationInset: CGFloat = 10
+    @Environment(Workspace.self) private var model
+    @Environment(\.colorSchemeContrast) private var contrast
     private var expanded: Bool { session.expandedReply }
     @State private var source: EditorSession.ReplySource?
     @State private var failure: ReplyReadFailure?
@@ -40,7 +44,8 @@ struct ConversationReply: View {
             let available = max(0, area.size.height - top - 16)
             let editor = expanded ? available : Self.editorHeight(in: available, comparing: comparing)
             let original = max(0, available - editor)
-            let inset = ConversationPage.inset
+            let inset: CGFloat = besideList ? 16 : ConversationPage.inset
+            let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
             VStack(spacing: 0) {
                 if !expanded {
                     ReplyOriginal(session: session, inset: inset, compact: original < 260, source: source,
@@ -48,7 +53,6 @@ struct ConversationReply: View {
                         .frame(maxHeight: original)
                         .fixedSize(horizontal: false, vertical: true)
                         .clipped()
-                    Rectangle().fill(MailColor.line).frame(height: 1).padding(.horizontal, inset)
                 }
                 ComposeHost(session: session)
                     .environment(\.inlineReply, InlineReplyLayout(expanded: expanded, leading: inset,
@@ -57,17 +61,37 @@ struct ConversationReply: View {
                         session.expandedReply.toggle()
                     })
                     .frame(height: editor)
+                    .clipShape(shape)
+                    .overlay {
+                        shape.strokeBorder(MailColor.ink.opacity(contrast == .increased ? 0.48 : 0.15), lineWidth: 1)
+                            .allowsHitTesting(false)
+                    }
+                    .shadow(color: .black.opacity(0.065), radius: 8, y: 3)
             }
-            .frame(maxWidth: expanded ? 920 : ConversationPage.width)
-            .background(MailColor.paper)
-            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay { RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(MailColor.line, lineWidth: 0.75).allowsHitTesting(false) }
-            .shadow(color: .black.opacity(0.055), radius: 10, y: 3)
-            .padding(.horizontal, ConversationPage.margin)
+            .frame(maxWidth: expanded ? 920 : besideList ? 640 + 2 * inset : ConversationPage.width)
+            .padding(.horizontal, besideList ? 8 : ConversationPage.margin)
             .padding(.top, top)
             .frame(width: area.size.width, height: area.size.height, alignment: .top)
+            .overlay(alignment: .topLeading) {
+                if !expanded && top == DesktopColumns.bar {
+                    Button { session.finish(discard: false, in: model) } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
+                            Text("Back").font(.system(size: 13, weight: .medium))
+                        }
+                        .foregroundStyle(MailColor.read)
+                        .padding(.horizontal, 8).frame(height: 28).contentShape(Rectangle())
+                    }
+                    .buttonStyle(QuietButton())
+                    .accessibilityLabel("Back and keep draft")
+                    .help("Back and keep draft  Esc")
+                    .accessibilityIdentifier("reply.back")
+                    .frame(height: top)
+                    .padding(.leading, besideList ? 14 : navigationInset)
+                }
+            }
         }
-        .background(MailColor.sidebar)
+        .background(MailColor.paper)
         .accessibilityAddTraits(.isModal)
         .task(id: [session.replyVersion, retry]) {
             failure = nil
@@ -149,7 +173,8 @@ private struct ReplyOriginal: View {
         let padding: CGFloat = compact ? 16 : 24
         // Measure the whole reader. The paging control takes space from the
         // scroll view and would otherwise keep itself visible after a resize.
-        let canPage = nextPage != nil && readerHeight > 0 && (contentHeight ?? 0) > readerHeight + padding + 1
+        let overflows = readerHeight > 0 && (contentHeight ?? 0) > readerHeight + padding + 1
+        let canPage = nextPage != nil && overflows
         return ScrollView {
             VStack(alignment: .leading, spacing: compact ? 6 : (session.expandedHistory == nil ? 17 : 10)) {
                 if let source {
@@ -167,7 +192,7 @@ private struct ReplyOriginal: View {
                             }
                         }
                     } else {
-                        ConversationHeading(subject: record.subject, account: session.account, message: record)
+                        ConversationHeading(subject: record.subject, account: nil, message: record)
                         if source.earlier > 0 && preview == nil {
                             earlier(source, expanded: expanded, preview: nil)
                         }
@@ -185,10 +210,10 @@ private struct ReplyOriginal: View {
                         MessageCard(record: record, showsAttachments: false,
                                     identifyLatest: (expanded || preview != nil) && source.newer == 0,
                                     identifyEarlier: source.newer > 0, replyTarget: true,
-                                    showFiles: {
+                                    showFiles: overflows ? {
                                         scroll.scrollTo("reply.files", anchor: .top)
                                         fileFocus &+= 1
-                                    })
+                                    } : nil)
                             .accessibilityIdentifier("reply.original")
                             .onGeometryChange(for: ReplyBoundary?.self) { message in
                                 guard let viewport = message.bounds(of: .scrollView),
@@ -213,7 +238,7 @@ private struct ReplyOriginal: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, inset)
-            .padding(.top, compact ? 14 : ConversationPage.top)
+            .padding(.top, compact ? 10 : ConversationPage.top)
             .padding(.bottom, padding)
             .id("reply.content")
             .onGeometryChange(for: CGFloat.self) { ceil($0.size.height) } action: { contentHeight = $0 }

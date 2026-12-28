@@ -479,6 +479,10 @@ final class Workspace {
         guard let entry = nextUndo(nil) else { return false }
         return canRequestUndo(entry)
     }
+    func undoShortcutTargets(_ receipt: String) -> Bool {
+        guard let entry = nextUndo(nil), entry.id == receipt else { return false }
+        return canRequestUndo(entry)
+    }
     private var undoing = Set<UUID>()
     @ObservationIgnored private var editTask: Task<Void, Never>?
     var hasPendingEdits: Bool { editTask != nil }

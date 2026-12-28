@@ -212,10 +212,10 @@ internal fun contactInitials(label: String): String {
                 val name = info.name.trim().takeUnless { it.isBlank() || it.equals(info.email, ignoreCase = true) }
                 HStack(header.fillMaxWidth(), Arrangement.spacedBy(12.dp), Alignment.CenterVertically) {
                     if (dismiss != null && LocalDensity.current.fontScale < 1.3f) {
-                        val ink = LocalPalette.current.accountInk(source.owner.provider)
-                        Box(Modifier.size(40.dp).background(ink.copy(alpha = 0.12f), CircleShape).clearAndSetSemantics {},
+                        val tone = LocalPalette.current.senderTint(name ?: info.email)
+                        Box(Modifier.size(40.dp).background(tone.fill, CircleShape).clearAndSetSemantics {},
                             contentAlignment = Alignment.Center) {
-                            Text(remember(name, info.email) { contactInitials(name ?: info.email) }, color = ink,
+                            Text(remember(name, info.email) { contactInitials(name ?: info.email) }, color = tone.ink,
                                 style = type.titleSmall, maxLines = 1)
                         }
                     }

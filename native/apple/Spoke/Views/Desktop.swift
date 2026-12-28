@@ -119,6 +119,7 @@ struct DesktopMail: View {
     @AppStorage("showContactInNarrowSplit") private var narrowContact = false
     @State private var narrowReplyContact = false
     @State private var mailboxMenu = false
+    @State private var readerWidth: CGFloat = 0
     @FocusState private var searching: Bool
     @State private var activatingSearch = false
 
@@ -147,6 +148,7 @@ struct DesktopMail: View {
                         }
                         .frame(width: columns.left)
                         .background(MailColor.sidebar)
+                        .overlay(alignment: .trailing) { sidebarEdge }
                         .padding(.top, columns.rail ? DesktopColumns.bar : 0)
                         .disabled(replying)
                     }
@@ -159,12 +161,19 @@ struct DesktopMail: View {
                     }
                     .frame(width: columns.center)
                     .disabled(replying)
-                    .opacity(replying ? 0 : 1)
                     .accessibilityHidden(replying)
-                    .overlay {
+                    .overlay(alignment: .trailing) {
                         if let session = model.editor, let thread = session.replyThread {
-                            ConversationReply(session: session, thread: thread)
+                            // Keep one editor alive as a divider moves or the window
+                            // narrows. A resumed draft can belong to a different thread.
+                            let besideList = split && columns.center >= DesktopColumns.sideBySide
+                                && !session.expandedReply && readerWidth >= 440
+                                && model.selection?.accountId == session.account.id
+                                && model.selection?.threadId == thread
+                            ConversationReply(session: session, thread: thread, besideList: besideList,
+                                              navigationInset: columns.navigationInset)
                                 .id(session.id)
+                                .frame(width: besideList ? min(readerWidth, columns.center) : columns.center)
                         }
                     }
                     if contact.wrappedValue {
@@ -244,6 +253,7 @@ struct DesktopMail: View {
                         ReadingPane()
                     }
                     .frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { readerWidth = $0 }
                     .ignoresSafeArea(.container, edges: .top)
                 }
             } else {
@@ -380,7 +390,7 @@ struct DesktopMail: View {
                 .keyboardShortcut(model.editor == nil ? KeyboardShortcut(.escape, modifiers: []) : nil)
                 .help("Back  Esc")
             } else if inboxViews && width >= 410 {
-                inboxMenu.padding(.leading, 10)
+                inboxMenu.padding(.leading, min(22, max(10, floor(columns.center * 0.01) + 10)))
             } else {
                 mailboxPicker(includesAccounts: false)
                 if !mailboxes && !hasSearch && (model.accounts.count > 1 || model.selectedAccount != nil) {

@@ -21,6 +21,7 @@ import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -30,6 +31,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -47,15 +49,75 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private val ListEdge = 18.dp
+private val ListEdge = 16.dp
 private val ComposeSize = 56.dp
-private val InitialSize = 38.dp
+private val InitialSize = 40.dp
 
 internal val Row.listSender: String get() = followUp?.recipient?.takeIf { it.isNotBlank() } ?: sender
 
-/** Mail, drafts or the outbox, under the one heading that leads to all of them. [mail] keeps its position while a thread is open. */
+private val Row.itemKey: Any get() = arrayListOf(accountId, threadId)
+private fun sectionKey(title: String): Any = "section $title"
+
+/** Keep the first visible thread in view when Undo puts it back above its replacement. */
+internal class HeldPlace(private val list: LazyListState) {
+    private data class Spot(val key: Any, val offset: Int)
+
+    // Retain only the bordering keys per removal, never a copy of the entire mailbox per swipe.
+    private class Gap(val spot: Spot, val previous: Any?, val following: Any?) {
+        var settled: Spot? = null
+
+        fun isFilled(places: Map<Any, Int>): Boolean {
+            val place = places[spot.key] ?: return false
+            // New mail in the same thread can bring it back in a different position.
+            following?.let { places[it] }?.let { return it == place + 1 }
+            return previous?.let { places[it] } == place - 1
+        }
+    }
+    private var listing: Any? = null
+    private var items = emptyList<Any>()
+    /** Oldest first. Each one settled where the next one was removed. */
+    private val gaps = mutableListOf<Gap>()
+
+    private fun spot() = list.layoutInfo.visibleItemsInfo.find { it.index == list.firstVisibleItemIndex }
+        ?.let { Spot(it.key, list.firstVisibleItemScrollOffset) }
+
+    /** Call before the list lays out [next], which follows [lead] other items. Returns whether it went back to a row. */
+    fun update(listing: Any, next: List<Any>, lead: Int): Boolean {
+        val before = items
+        val sameList = this.listing == listing
+        this.listing = listing
+        items = next
+        if (!sameList || next.isEmpty()) { gaps.clear(); return false }
+        if (before == next) return false
+        val spot = spot() ?: return false
+        if (gaps.lastOrNull()?.let { (it.settled ?: it.spot) != spot } == true) gaps.clear()
+        if (gaps.isEmpty() && spot.key in next) return false
+        val places = HashMap<Any, Int>(next.size * 2)
+        next.forEachIndexed { index, key -> places[key] = index }
+        val filled = gaps.indexOfFirst { it.isFilled(places) }
+        if (filled >= 0) {
+            val back = gaps[filled].spot
+            gaps.subList(filled, gaps.size).clear()
+            list.requestScrollToItem(lead + places.getValue(back.key), back.offset)
+            return true
+        }
+        if (spot.key !in places) {
+            val index = before.indexOf(spot.key)
+            if (index < 0) return false
+            val previous = (index - 1 downTo 0).firstOrNull { before[it] in places }
+            val following = (index + 1..before.lastIndex).firstOrNull { before[it] in places }
+            gaps += Gap(spot, previous?.let { before[it] }, following?.let { before[it] })
+        }
+        return false
+    }
+
+    /** Call after each layout. */
+    fun laidOut() { gaps.lastOrNull()?.let { if (it.settled == null) it.settled = spot() } }
+}
+
+/** Mail, drafts or the outbox, under the one heading that leads to all of them. [mail] and [held] keep its position while a thread is open. */
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable internal fun ListPane(vm: Mailbox, mail: LazyListState, messages: SnackbarHostState, split: Boolean,
+@Composable internal fun ListPane(vm: Mailbox, mail: LazyListState, held: HeldPlace, messages: SnackbarHostState, split: Boolean,
                                   modifier: Modifier, choose: (() -> Unit)?) {
     val clock = rememberClock()
     val selecting = vm.selected != null
@@ -69,24 +131,27 @@ internal val Row.listSender: String get() = followUp?.recipient?.takeIf { it.isN
     }
     val showCompose = !selecting && !vm.searching
     var choosingSender by remember(vm, showCompose, vm.place) { mutableStateOf(false) }
-    val listPadding = PaddingValues(bottom = if (showCompose) ComposeSize + 32.dp else 0.dp)
+    val floatingCompose = showCompose && !split
+    val listPadding = PaddingValues(bottom = if (floatingCompose) ComposeSize + 32.dp else 0.dp)
     val listPane = if (split) modifier.semantics { paneTitle = "Message list" } else modifier
     Scaffold(listPane, topBar = {
         Bar(list.canScrollBackward && !starting, 0.dp) {
             if (selecting) SelectionTitle(vm)
             else Column(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)).padding(top = 8.dp)) {
-                if (vm.searching) SearchField(vm, filters) else ListTitle(vm, choose)
+                if (vm.searching) SearchField(vm, filters) else ListTitle(vm, choose) {
+                    if (split) ComposeButton(vm, choosingSender, floating = false) { choosingSender = it }
+                }
             }
         }
     }, bottomBar = {
         if (selecting) SelectionActions(vm)
     }, floatingActionButton = {
-        if (showCompose) ComposeButton(vm, choosingSender) { choosingSender = it }
+        if (floatingCompose) ComposeButton(vm, choosingSender, floating = true) { choosingSender = it }
     }, snackbarHost = { SnackbarHost(messages) }) { padding ->
         PullToRefreshBox(vm.sync.refreshing, vm::refresh,
             Modifier.padding(padding).consumeWindowInsets(padding).imePadding().fillMaxSize()) {
             if (starting) SearchStart(vm, filters)
-            else if (vm.place == Place.Mail) Rows(vm, list, clock, split, listPadding, messages, choosingSender) { choosingSender = true }
+            else if (vm.place == Place.Mail) Rows(vm, list, held, clock, split, listPadding, messages, choosingSender) { choosingSender = true }
             else LazyColumn(Modifier.fillMaxSize(), list, contentPadding = listPadding) {
                 if (vm.place == Place.Drafts) drafts(vm, clock) else outbox(vm, clock)
             }
@@ -98,19 +163,22 @@ internal val Row.listSender: String get() = followUp?.recipient?.takeIf { it.isN
     if (filters.label) LabelSearch(vm) { filters.label = false }
 }
 
-@Composable private fun Rows(vm: Mailbox, list: LazyListState, clock: Clock, split: Boolean, listPadding: PaddingValues,
-                             messages: SnackbarHostState, choosingSender: Boolean, chooseSender: () -> Unit) {
+@Composable private fun Rows(vm: Mailbox, list: LazyListState, held: HeldPlace, clock: Clock, split: Boolean,
+                             listPadding: PaddingValues, messages: SnackbarHostState, choosingSender: Boolean, chooseSender: () -> Unit) {
     val rows = vm.page?.rows.orEmpty()
     val now = vm.minute
     val sections = remember(rows, clock, now) { rows.groupBy { it.followUp?.section(now) ?: clock.place(it.at, now).first } }
+    val items = remember(sections) { sections.flatMap { (title, group) -> listOf(sectionKey(title)) + group.map { it.itemKey } } }
+    val notes = vm.notes()
+    val lead = (if (notes.isNotEmpty()) 1 else 0) + if (vm.terms.isNotEmpty()) 1 else 0
+    val listing = vm.listing
     // Someone at the top sees new mail arrive. Someone further down keeps their place.
     val first = rows.firstOrNull()?.key
     val previous = remember { arrayOf(first) }
     SideEffect {
-        if (previous[0] != first && !list.canScrollBackward) list.requestScrollToItem(0)
+        if (!held.update(listing, items, lead) && previous[0] != first && !list.canScrollBackward) list.requestScrollToItem(0)
         previous[0] = first
     }
-    val notes = vm.notes()
     val focus = LocalFocusManager.current
     var cursor by remember(vm.listing, vm.opened, vm.selected != null) { mutableStateOf<ThreadKey?>(null) }
     if (!vm.searching && vm.selected == null && !choosingSender) {
@@ -137,16 +205,21 @@ internal val Row.listSender: String get() = followUp?.recipient?.takeIf { it.isN
             true
         }
     }
-    LazyColumn(Modifier.fillMaxSize(), list, contentPadding = listPadding) {
+    val placed = Modifier.layout { measurable, constraints ->
+        val placeable = measurable.measure(constraints)
+        Snapshot.withoutReadObservation { held.laidOut() }
+        layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+    }
+    LazyColumn(placed.fillMaxSize(), list, contentPadding = listPadding) {
         if (notes.isNotEmpty()) item("notes") { Notes(notes) }
         if (vm.terms.isNotEmpty()) item("search") { SearchTools(vm) }
         // Keep keyed rows stable. Sliding neighbors would obscure a message restored by Undo.
         sections.entries.forEachIndexed { index, (title, group) ->
-            item("section $title", "section") {
-                Text(title, Modifier.padding(horizontal = ListEdge).padding(top = if (index == 0) 2.dp else 12.dp, bottom = 2.dp)
+            item(sectionKey(title), "section") {
+                Text(title, Modifier.padding(horizontal = ListEdge).padding(top = if (index == 0) 4.dp else 16.dp, bottom = 4.dp)
                     .semantics { heading() }, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            items(group, { arrayListOf(it.accountId, it.threadId) }, { "row" }) { row ->
+            items(group, { it.itemKey }, { "row" }) { row ->
                 MailRow(vm, row, clock, split && row.key == vm.opened, Modifier,
                     highlighted = vm.opened == null && row.key == cursor, onFocus = { cursor = row.key })
             }
@@ -218,10 +291,10 @@ private fun LazyListScope.end(vm: Mailbox) {
 // Heading
 
 @Composable private fun MailSearchBar(content: @Composable RowScope.() -> Unit) =
-    HStack(Modifier.fillMaxWidth().padding(horizontal = 14.dp).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
-        .heightIn(min = 50.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically, content = content)
+    HStack(Modifier.fillMaxWidth().padding(horizontal = ListEdge).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
+        .heightIn(min = 52.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically, content = content)
 
-@Composable private fun ListTitle(vm: Mailbox, choose: (() -> Unit)?) {
+@Composable private fun ListTitle(vm: Mailbox, choose: (() -> Unit)?, compose: @Composable () -> Unit) {
     val mail = vm.place == Place.Mail
     val colors = MaterialTheme.colorScheme
     val current = vm.accounts.singleOrNull()?.id ?: vm.filter
@@ -234,7 +307,7 @@ private fun LazyListScope.end(vm: Mailbox) {
         MailSearchBar {
             if (choose != null) Action(Icons.Outlined.Menu, "Mailboxes", onClick = choose)
             Box(Modifier.weight(1f).clickable(role = Role.Button, onClick = vm::openSearch)
-                .semantics { contentDescription = "Search" }.heightIn(min = 50.dp), contentAlignment = Alignment.CenterStart) {
+                .semantics { contentDescription = "Search" }.heightIn(min = 52.dp), contentAlignment = Alignment.CenterStart) {
                 HStack(verticalAlignment = Alignment.CenterVertically) {
                     if (choose == null) Icon(Icons.Outlined.Search, null, Modifier.padding(horizontal = 12.dp).size(22.dp), colors.onSurfaceVariant)
                     Text("Search mail", Modifier.padding(horizontal = 4.dp), colors.onSurfaceVariant,
@@ -244,8 +317,8 @@ private fun LazyListScope.end(vm: Mailbox) {
             AccountSwitch(vm, current, name)
         }
     }
-    HStack(Modifier.fillMaxWidth().padding(start = if (mail || choose == null) ListEdge else 6.dp, end = 6.dp)
-        .heightIn(min = 54.dp), verticalAlignment = Alignment.CenterVertically) {
+    HStack(Modifier.fillMaxWidth().padding(start = if (mail || choose == null) ListEdge else 8.dp, end = 8.dp)
+        .heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
         if (!mail && choose != null) Action(Icons.Outlined.Menu, "Mailboxes", onClick = choose)
         val title = if (choose == null) Modifier else Modifier.clip(MaterialTheme.shapes.small)
             .clickable(onClickLabel = "Choose an account or mailbox", role = Role.Button, onClick = choose)
@@ -265,6 +338,7 @@ private fun LazyListScope.end(vm: Mailbox) {
             }
         }
         if (!mail) AccountSwitch(vm, current, name)
+        compose()
         Overflow(listOfNotNull(if (mail) Item("Select", action = vm::startSelecting) else null, Item("Refresh", action = vm::refresh),
             if (mail) Item("Message preview") { preview = true } else null,
             if (mail) keyboardHelpItem() else null,
@@ -327,9 +401,9 @@ private fun LazyListScope.end(vm: Mailbox) {
             contentDescription = action
             stateDescription = name
         }) {
-            if (current == null) Icon(Icons.Outlined.AccountCircle, null, Modifier.size(30.dp), colors.primary)
-            else Box(Modifier.size(30.dp).background(colors.primary, CircleShape), contentAlignment = Alignment.Center) {
-                Initial(name, colors.onPrimary)
+            if (current == null) Icon(Icons.Outlined.AccountCircle, null, Modifier.size(30.dp), colors.onSurfaceVariant)
+            else Box(Modifier.size(30.dp).background(colors.secondary, CircleShape), contentAlignment = Alignment.Center) {
+                Initial(name, colors.onSecondary)
             }
         }
     }
@@ -346,14 +420,24 @@ private fun LazyListScope.end(vm: Mailbox) {
     }, "Add account") { SignInOptions(vm, LocalActivity.current) }
 }
 
-@Composable private fun ComposeButton(vm: Mailbox, choosing: Boolean, setChoosing: (Boolean) -> Unit) {
+@Composable private fun ComposeButton(vm: Mailbox, choosing: Boolean, floating: Boolean, setChoosing: (Boolean) -> Unit) {
     val colors = MaterialTheme.colorScheme
+    val create = { vm.newMessage { setChoosing(true) } }
     Box {
-        FloatingActionButton(
-            onClick = { vm.newMessage { setChoosing(true) } },
-            modifier = Modifier.size(ComposeSize), containerColor = colors.primary, contentColor = colors.onPrimary,
-            elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 3.dp),
-        ) { Icon(Icons.Outlined.Edit, "Compose") }
+        if (floating) {
+            FloatingActionButton(
+                onClick = create,
+                modifier = Modifier.size(ComposeSize), containerColor = colors.secondary, contentColor = colors.onSecondary,
+                elevation = FloatingActionButtonDefaults.elevation(defaultElevation = 3.dp),
+            ) { Icon(Icons.Outlined.Edit, "Compose") }
+        } else Hint("Compose") {
+            IconButton(onClick = create, modifier = Modifier.size(48.dp)) {
+                Box(Modifier.size(36.dp).background(colors.secondary, MaterialTheme.shapes.medium),
+                    contentAlignment = Alignment.Center) {
+                    Icon(Icons.Outlined.Edit, "Compose", Modifier.size(20.dp), tint = colors.onSecondary)
+                }
+            }
+        }
         DropdownMenu(choosing, { setChoosing(false) }) {
             Heading("Send from", Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
             vm.accounts.forEach { account ->
@@ -470,7 +554,8 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
         enableDismissFromEndToStart = allowed(settings.left) != Swipe.Off, gesturesEnabled = !selecting,
         onDismiss = { value -> vm.swipe(row, swipe(value)); scope.launch { state.reset() } },
         backgroundContent = { SwipeHint(row, swipe(state.dismissDirection), state.dismissDirection == SwipeToDismissBoxValue.StartToEnd) }) {
-        HStack(Modifier.fillMaxWidth().background(if (chosen || (open || highlighted) && !selecting) colors.secondaryContainer else colors.surface)
+        val fill = if (chosen || (open || highlighted) && !selecting) colors.secondaryContainer else colors.surface
+        HStack(Modifier.fillMaxWidth().background(fill)
             .onFocusChanged { focused = it.isFocused; if (focused) onFocus() }
             .rowHover(interactions).combinedClickable(interactionSource = interactions, indication = LocalIndication.current,
             onClickLabel = if (selecting) toggleLabel else "Open", onLongClickLabel = toggleLabel, onLongClick = { vm.toggle(row.key) },
@@ -500,14 +585,17 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
                     CustomAccessibilityAction(if (row.unread) "Mark read" else "Mark unread") { vm.act(target, Mutation.read(row.unread)); true },
                     CustomAccessibilityAction(if (row.starred) "Remove star" else "Star") { vm.act(target, Mutation.star(!row.starred)); true },
                 )
-            }.padding(horizontal = ListEdge), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            }.padding(start = ListEdge, end = 8.dp)) {
             val item = row.followUp
             val sender = row.listSender
-            Box(Modifier.padding(top = 14.dp).size(InitialSize), contentAlignment = Alignment.Center) {
+            Box(Modifier.padding(top = 12.dp, end = 12.dp).size(InitialSize), contentAlignment = Alignment.Center) {
                 if (selecting) Checkbox(chosen, onCheckedChange = null)
-                else Box(Modifier.fillMaxSize().background(LocalPalette.current.senderTint(sender), CircleShape),
-                    contentAlignment = Alignment.Center) {
-                    Initial(sender, colors.onSurfaceVariant)
+                else {
+                    SenderInitial(sender, Modifier.fillMaxSize())
+                    if (row.unread) {
+                        Spacer(Modifier.align(Alignment.TopEnd).size(12.dp).background(fill, CircleShape)
+                            .padding(2.dp).background(LocalPalette.current.unreadMarker, CircleShape))
+                    }
                 }
             }
             val time = if (item == null) clock.place(row.at, now).second else ""
@@ -524,8 +612,17 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
                     latestTime = item == null && row.labelsLatest(match))
                 if (item != null) FollowUpLine(vm, row.key, item, clock, inList = true)
             }
-            InboxRowDone(vm, row, Modifier.align(Alignment.CenterVertically))
+            CompositionLocalProvider(LocalContentColor provides colors.onSurfaceVariant) {
+                InboxRowDone(vm, row, Modifier.align(Alignment.CenterVertically).padding(start = 4.dp))
+            }
         }
+    }
+}
+
+@Composable internal fun SenderInitial(name: String, modifier: Modifier) {
+    val tone = LocalPalette.current.senderTint(name)
+    Box(modifier.background(tone.fill, CircleShape), contentAlignment = Alignment.Center) {
+        Initial(name, tone.ink)
     }
 }
 

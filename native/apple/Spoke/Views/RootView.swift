@@ -46,21 +46,37 @@ struct RootView: View {
         .background(ComposerStyle.surface)
         .overlay(alignment: .bottom) {
             if let notice = model.notice, model.editor == nil {
-                HStack(spacing: 16) {
+                HStack(spacing: 14) {
                     Text(notice.message)
+                        .fixedSize(horizontal: false, vertical: true)
                     if let receipt = notice.receipt {
-                        Button { model.undoLast(receipt) } label: { Text("Undo").bold().touchTarget() }.buttonStyle(.plain)
+                        Button { model.undoLast(receipt) } label: {
+                            HStack(spacing: 6) {
+                                Text("Undo").fontWeight(.semibold)
+                                #if os(macOS)
+                                if model.undoShortcutTargets(receipt) && InboxShortcuts.Context(model) != nil {
+                                    Text("Z").font(.system(size: 10, weight: .medium))
+                                        .frame(width: 17, height: 17)
+                                        .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(MailColor.paper.opacity(0.35)))
+                                        .accessibilityHidden(true)
+                                }
+                                #endif
+                            }.fixedSize().touchTarget()
+                        }.buttonStyle(.plain)
                     }
-                    Button { model.notice = nil } label: { Image(systemName: "xmark").touchTarget() }
-                        .buttonStyle(.plain).accessibilityLabel("Dismiss")
+                    Button { model.notice = nil } label: {
+                        Image(systemName: "xmark").font(.caption.weight(.semibold))
+                            .foregroundStyle(MailColor.paper.opacity(0.82)).touchTarget()
+                    }.buttonStyle(.plain).accessibilityLabel("Dismiss").help("Dismiss")
                 }
-                .font(.callout).padding(.horizontal, 16).padding(.vertical, 12)
+                .foregroundStyle(MailColor.paper)
+                .font(.body).padding(.horizontal, 14).padding(.vertical, 6)
+                .frame(minHeight: 42)
                 #if SPOKE_BENCHMARK
                 .background { BenchmarkMarker(.notice(notice.id, model.rows.map(\.id))) }
                 #endif
-                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 13))
-                .overlay(RoundedRectangle(cornerRadius: 13).stroke(.secondary.opacity(0.18)))
-                .shadow(color: .black.opacity(0.10), radius: 10, y: 2)
+                .background(MailColor.ink, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+                .shadow(color: .black.opacity(0.17), radius: 12, y: 4)
                 .padding(.horizontal)
                 #if os(iOS)
                 .padding(.bottom, max(MobileInboxMetrics.composeClearance, noticeClearance))
@@ -212,7 +228,8 @@ struct ConnectionPane: View {
                     connect(provider)
                 }.accessibilityIdentifier("sign-in-\(provider.rawValue)")
             }
-            option(choices.isEmpty ? "IMAP or POP3" : "Other email account", icon: Image(systemName: "envelope")) {
+            option(choices.isEmpty ? "IMAP or POP3" : "Other email account",
+                   icon: Image(systemName: "envelope"), secondary: !choices.isEmpty) {
                 connect(.imap)
             }.accessibilityIdentifier("other-account")
                 .help("IMAP or POP3 with SMTP")
@@ -239,7 +256,7 @@ struct ConnectionPane: View {
         }
     }
 
-    private func option(_ title: String, icon: Image, pending: Bool = false,
+    private func option(_ title: String, icon: Image, pending: Bool = false, secondary: Bool = false,
                         action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 10) {
@@ -248,7 +265,13 @@ struct ConnectionPane: View {
                 Text(pending ? "Signing in…" : title).fontWeight(.medium)
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity)
-                Color.clear.frame(width: 20, height: 1)
+                if secondary {
+                    Image(systemName: "chevron.right").font(.caption.weight(.medium))
+                        .foregroundStyle(MailColor.secondary).frame(width: 20)
+                        .accessibilityHidden(true)
+                } else {
+                    Color.clear.frame(width: 20, height: 1)
+                }
             }
             #if os(macOS)
             .font(.system(size: 15))
@@ -258,7 +281,7 @@ struct ConnectionPane: View {
             .padding(.vertical, 10).padding(.horizontal, 14)
             .frame(maxWidth: .infinity, minHeight: 46)
             .contentShape(Rectangle())
-        }.buttonStyle(SignInStyle())
+        }.buttonStyle(SignInStyle(secondary: secondary))
     }
 }
 
@@ -273,6 +296,7 @@ struct SignInHeading: View {
 
 struct SignInStyle: ButtonStyle {
     var primary = false
+    var secondary = false
     @Environment(\.isEnabled) private var enabled
     @Environment(\.colorSchemeContrast) private var contrast
     @State private var hovering = false
@@ -280,17 +304,18 @@ struct SignInStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
         let active = hovering && enabled
-        let surface = primary ? (enabled ? MailColor.accent : MailColor.field)
-            : configuration.isPressed ? MailColor.line : active ? MailColor.field : Color.clear
+        let surface = primary ? (enabled ? MailColor.ink : MailColor.field)
+            : configuration.isPressed ? MailColor.inboxPressed : active ? MailColor.inboxHover
+            : secondary ? MailColor.sidebar : MailColor.raised
         configuration.label
-            .foregroundStyle(!enabled ? MailColor.secondary : primary ? MailColor.accentInk : MailColor.ink)
+            .foregroundStyle(!enabled ? MailColor.secondary : primary ? MailColor.paper : MailColor.ink)
             .background(surface, in: shape)
             .overlay {
-                if !primary || contrast == .increased {
+                if (!primary && !secondary) || contrast == .increased || (secondary && active) {
                     shape.strokeBorder(MailColor.secondary.opacity(contrast == .increased ? 0.85 : active ? 0.6 : 0.33))
                 }
                 if primary && enabled {
-                    shape.fill(MailColor.accentInk.opacity(configuration.isPressed ? 0.18 : active ? 0.09 : 0))
+                    shape.fill(MailColor.paper.opacity(configuration.isPressed ? 0.18 : active ? 0.09 : 0))
                 }
             }
             .onHover { hovering = $0 }

@@ -70,7 +70,9 @@ internal fun mailLayout(width: Dp): MailLayout {
         }
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(bottom = 8.dp)) {
             @Composable fun FolderLink(folder: Folder, icon: ImageVector? = null) {
-                SidebarLink(folder.title, icon, rail, vm.place == Place.Mail && vm.folder == folder && !vm.searching,
+                // In the icon rail, distinguish navigating to Done from filing the current selection.
+                val title = if (rail && folder == Folder.archive) "Done folder" else folder.title
+                SidebarLink(title, icon, rail, vm.place == Place.Mail && vm.folder == folder && !vm.searching,
                     unread = counts?.forFolder(folder),
                     partialInbox = rail && folder == Folder.inbox && counts?.incomplete == true) {
                     vm.choose(vm.filter, folder)
@@ -115,7 +117,7 @@ internal fun mailLayout(width: Dp): MailLayout {
 
 @Composable internal fun UnreadCount(count: InboxCount) {
     Text(count.label(rail = false), Modifier.clearAndSetSemantics { stateDescription = count.description },
-        color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelMedium,
+        color = LocalPalette.current.unread, style = MaterialTheme.typography.labelMedium,
         maxLines = 1)
 }
 
@@ -143,7 +145,8 @@ internal fun mailLayout(width: Dp): MailLayout {
                 Icon(requireNotNull(icon), name, Modifier.size(20.dp), tint = ink)
                 if (unread != null || partialInbox) {
                     Text(unread?.label(rail = true) ?: "*", Modifier.clearAndSetSemantics {},
-                        color = ink, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+                        color = if (unread != null) LocalPalette.current.unread else ink,
+                        style = MaterialTheme.typography.labelSmall, maxLines = 1)
                 }
             }
         }

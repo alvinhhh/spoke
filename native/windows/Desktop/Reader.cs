@@ -42,6 +42,8 @@ internal sealed partial class Workspace
     private Entry? shown;
     private bool ReaderMatchesSelection => shown != null && list.SelectedItems.Count == 1 && Selected?.Key == shown.Key;
     private DateTime readerDate = DateTime.Today;
+    private readonly ReaderVisit viewed = new();
+    private Task viewedWrite = Task.CompletedTask;
 
     private void BuildReader()
     {
@@ -307,6 +309,7 @@ internal sealed partial class Workspace
     private async Task OpenEntry(Entry row)
     {
         LeaveConfirmation();
+        viewed.Open(row.Thread);
         bool open = composer is Editing editing
             ? row.Source is DraftRow && (editing.Session.Current.AccountId, editing.Session.Current.Id) == row.Key
             : panes && ReaderMatchesSelection && shown?.Key == row.Key;
@@ -324,6 +327,7 @@ internal sealed partial class Workspace
         // A full-page reader acts on the loaded messages, whose flags may
         // already differ from the row that opened them.
         if (!panes) UpdateCommands();
+        MarkViewed();
         if (composer != null) Enter(composer.Body);
         else
         {
@@ -349,6 +353,34 @@ internal sealed partial class Workspace
         }
     }
 
+    // Marks what the person opened as read, without a notice or an Undo step.
+    private void MarkViewed()
+    {
+        if (!MailShown || !(panes || detail) || shown?.Thread is not ThreadKey key || !ReadingThread(mail, key)) return;
+        var messages = viewed.Take(key);
+        if (messages.Length == 0 || !look.MarkReadWhenOpened) return;
+        var store = mail;
+        viewed.Keep(key, results.Generation);
+        // U means unread from here on. The refresh corrects this if nothing was marked.
+        shown = shown with { Unread = false };
+        UpdateCommands();
+        var write = Store();
+        viewedWrite = viewedWrite.IsCompleted ? write : Task.WhenAll(viewedWrite, write);
+        _ = Run(async () =>
+        {
+            await write;
+            // A later edit refreshes the list itself.
+            await pages.RefreshWhenIdle(() => !closing && store == mail && !changes.Busy, () => Load(reread: shown?.Thread == key));
+        });
+
+        async Task Store()
+        {
+            // A failure leaves the mail unread and doesn't interrupt reading.
+            try { await store.MarkViewedRead(key, messages); }
+            catch (Exception) { viewed.Release([key]); }
+        }
+    }
+
     private void ClearReader()
     {
         shown = null;
@@ -367,6 +399,7 @@ internal sealed partial class Workspace
     {
         if (!await Leave())
         {
+            viewed.Cancel();
             if (panes) Quietly(() => list.SelectedItem = Rows.FirstOrDefault(r => r.Key == shown?.Key));
             return false;
         }
@@ -390,10 +423,16 @@ internal sealed partial class Workspace
             {
                 Message[] reusable = same ? [.. reader.Children.OfType<Letter>().Where(l => l.Fold == null).Select(l => l.Message)] : [];
                 // Start the local read before dismantling the old XAML tree.
-                opening = Messages(requested, reusable, source.Token);
+                // An open conversation can be marked while it is read again. A new visit has nothing to mark yet and doesn't wait.
+                opening = same ? ReaderVisit.Fresh(() => viewedWrite, () => Messages(requested, reusable, source.Token), source.Token)
+                    : Messages(requested, reusable, source.Token);
             }
             if (same) followUpReads.Cancel();
-            else ClearReader();
+            else
+            {
+                ClearReader();
+                viewed.Start(entry?.Thread);
+            }
             shown = entry;
             readerRow = null;
             if (panes || detail) UpdateCommands();
@@ -436,6 +475,7 @@ internal sealed partial class Workspace
                 replyAllThread = newest >= 0 && (messages[newest].CanReplyAll ??
                     messages[newest].To.Length + messages[newest].Cc.Length > 1) ? key : null;
                 ShowThread(messages, newest, Note(entry), prepared: loaded);
+                viewed.Loaded(key, messages);
                 if (messages.Length > 0) QueueReaderFollowUps(key);
                 else readerFollowUps = null;
                 if (panes || detail) UpdateCommands();
@@ -444,6 +484,8 @@ internal sealed partial class Workspace
                     if (entry.Match?.Earlier == true) UnfoldMatch();
                     if (!deferStart && (panes || detail)) ShowStart();
                 }
+                // From the list, OpenEntry does this once the page is up.
+                MarkViewed();
             }
             return threads.Active(source);
         }
@@ -453,6 +495,11 @@ internal sealed partial class Workspace
         {
             shown = null;
             await Load();
+            throw;
+        }
+        catch
+        {
+            viewed.Cancel();
             throw;
         }
         finally

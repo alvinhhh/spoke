@@ -215,6 +215,9 @@ public sealed partial class Mail : IAsyncDisposable
     }
     public Task<Receipt> Mutate(ThreadKey[] keys, Mutation action) =>
         Call<Receipt>(new { op = "mutate", keys, action }, lane: edits);
+    // Opening a conversation marks what it showed. Drafts, newer mail and versions that weren't on screen stay as they are.
+    public Task<Receipt> MarkViewedRead(ThreadKey key, ViewedMessage[] messages) =>
+        Call<Receipt>(new { op = "markViewedRead", key.AccountId, key.ThreadId, messages }, lane: edits);
     public Task<Receipt> Snooze(ThreadKey[] keys, long until) =>
         Call<Receipt>(new { op = "snooze", keys, until }, lane: edits);
     public Task Undo(string receipt) => Call<Unit>(new { op = "undo", receipt }, lane: edits);

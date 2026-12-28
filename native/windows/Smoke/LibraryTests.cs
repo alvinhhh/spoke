@@ -25,6 +25,7 @@ internal static class LibraryTests
     public static readonly (string Name, string Op, Func<Task> Run)[] Newer =
     [
         ("unread inbox membership", "unreadInbox", UnreadInbox),
+        ("opened mail in the sample inbox", "markViewedRead", ReaderVisitTests.Native),
         ("model setup and preview in sample mail", "inferenceEndpoint", EndpointTests.Native),
         ("mail providers by address", "mailSettings", Providers),
         ("search matches in sample mail", "searchMatch", Matches),

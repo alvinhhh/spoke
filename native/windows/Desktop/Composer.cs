@@ -1067,6 +1067,8 @@ internal sealed partial class Workspace
     // Back to where the message was started: the conversation it answers, or the list.
     private async Task Finish(Entry? origin, string? message = null, bool reload = true)
     {
+        // Coming back from a draft is not a new visit to the conversation.
+        viewed.Cancel();
         if (!panes && origin != null)
         {
             if (await Read(origin))

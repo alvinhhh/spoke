@@ -57,8 +57,13 @@ internal sealed partial class Workspace
     private Task Trash(Entry[] rows) => rows.Length > 0 && rows.All(r => r.Source is DraftRow) ? Discard([.. rows.Select(r => (DraftRow)r.Source)])
         : Change(rows, "moved to trash", (store, keys) => store.Mutate(keys, Mutation.Trash), leaves: true);
     private Task ToInbox() => ToInbox(Targets);
-    private Task ToInbox(Entry[] rows) => Change(rows, "moved to the inbox", (store, keys) => store.Mutate(keys, Mutation.MoveTo("inbox")),
-        leaves: place.View == View.Archive && Query == "");
+    private Task ToInbox(Entry[] rows)
+    {
+        // A kept row would still say that it is outside the inbox.
+        viewed.Release([.. rows.Select(r => r.Thread).OfType<ThreadKey>()]);
+        return Change(rows, "moved to the inbox", (store, keys) => store.Mutate(keys, Mutation.MoveTo("inbox")),
+            leaves: place.View == View.Archive && Query == "");
+    }
 
     private static string StarLabel(Entry[] rows) => rows.Length > 0 && rows.All(r => r.Starred) ? "Remove star" : "Star";
     private Task ToggleStar() => ToggleStar(Targets);
@@ -73,6 +78,7 @@ internal sealed partial class Workspace
     private Task ToggleRead(Entry[] rows)
     {
         bool read = rows.Any(r => r.Unread);
+        viewed.Settle([.. rows.Select(r => r.Thread).OfType<ThreadKey>()]);
         return Change(rows, read ? "marked as read" : "marked as unread", (store, keys) => store.Mutate(keys, Mutation.Read(read)));
     }
 
@@ -147,6 +153,7 @@ internal sealed partial class Workspace
         if (closing || alone || store != mail || (archive && !CanFinish(rows)) || keys.Any(key => chosen != null && key.AccountId != chosen) ||
             changes.Add(store, keys, done, reread: !leaves, archive: archive, unified: chosen == null) is not ConversationChange change) return;
         archived = null;
+        if (leaves) viewed.Release(keys);
         await InTurn(change, async () =>
         {
             CancellationTokenSource? hold = null;

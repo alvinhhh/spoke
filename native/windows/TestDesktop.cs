@@ -13,7 +13,7 @@ public sealed class SpokeTestWindow
     // UI Automation control types.
     public const int Button = 50000, CheckBox = 50002, Edit = 50004, Hyperlink = 50005, ListItem = 50007, List = 50008, Text = 50020, Thumb = 50027;
 
-    private const int BoundingRectangle = 30001, ControlType = 30003, Name = 30005, IsEnabled = 30010, IsOffscreen = 30022;
+    private const int BoundingRectangle = 30001, ControlType = 30003, Name = 30005, IsEnabled = 30010, IsOffscreen = 30022, ItemStatus = 30026;
     private const int HasKeyboardFocus = 30008, AutomationId = 30011, HasValue = 30043, Value = 30045, ExpandCollapseState = 30070, IsSelected = 30079;
     private const int InvokePattern = 10000, ValuePattern = 10002, ExpandCollapsePattern = 10005, Descendants = 4;
 
@@ -306,19 +306,28 @@ public sealed class SpokeTestWindow
                     if (place != null && place == settled && AtPointer(next, point)
                         && Equals(next.GetCurrentPropertyValue(IsEnabled), true) && clock.ElapsedMilliseconds < limit - 50)
                     {
+                        var previous = next.GetCurrentPropertyValue(ItemStatus) as string;
                         long pressed = 0;
-                        bool held = false;
-                        var target = next;
-                        if (!LeftClick(delegate
-                        {
-                            pressed = clock.ElapsedMilliseconds;
-                            // A button that moves away before the release would not be clicked at all.
-                            // Try keeps a failed lookup from sending a third press.
-                            held = Try(delegate { return AtPointer(target, point); });
-                        })) return true;
+                        if (!LeftClick(delegate { pressed = clock.ElapsedMilliseconds; })) return true;
                         if (pressed > limit) throw new System.IO.IOException("The second press came after the double-click time.");
-                        SecondDoneLanded = held;
-                        Problem = held ? null : "The next Done button moved during the second press.";
+                        // WinUI can report the list item itself for a hit on the icon.
+                        // Require the next button's actual pointer Click, including release.
+                        while (clock.ElapsedMilliseconds < limit + 750)
+                        {
+                            if (Try(delegate
+                            {
+                                var target = DoneButton(second);
+                                var stamp = target == null ? null : target.GetCurrentPropertyValue(ItemStatus) as string;
+                                return !string.IsNullOrEmpty(stamp) && stamp != previous;
+                            }))
+                            {
+                                SecondDoneLanded = true;
+                                Problem = null;
+                                break;
+                            }
+                            Thread.Sleep(15);
+                        }
+                        if (!SecondDoneLanded) Problem = "The next Done button did not receive the second click.";
                         return true;
                     }
                     settled = place;
@@ -378,20 +387,11 @@ public sealed class SpokeTestWindow
             && point.Y > place[1] && point.Y < place[1] + place[3] - 1;
     }
 
-    // Bounds alone can describe a covered button, so also ask what is at the point.
     private bool AtPointer(IUIAutomationElement button, Spot point)
     {
         Spot pointer;
-        if (!GetCursorPos(out pointer) || pointer.X != point.X || pointer.Y != point.Y) return false;
-        if (GetForegroundWindow() != window || !Covers(point) || !Contains(button, point)) return false;
-        var hit = automation.ElementFromPoint(point);
-        if (hit == null) return false;
-        if (automation.CompareElements(hit, button)) return true;
-        // The hit can be the icon inside the button.
-        var icons = button.FindAll(Descendants, automation.CreatePropertyCondition(ControlType, Text));
-        for (int i = 0, count = icons == null ? 0 : icons.GetLength(); i < count; i++)
-            if (automation.CompareElements(hit, icons.GetElement(i))) return true;
-        return false;
+        return GetCursorPos(out pointer) && pointer.X == point.X && pointer.Y == point.Y
+            && GetForegroundWindow() == window && Covers(point) && Contains(button, point);
     }
 
     // False only if the button never went down. It is always released.
@@ -1272,10 +1272,10 @@ public sealed class SpokeTestWindow
     [ComImport, Guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     private interface IUIAutomation
     {
-        [return: MarshalAs(UnmanagedType.Bool)] bool CompareElements(IUIAutomationElement first, IUIAutomationElement second);
+        void Skip1();
         void Skip2(); void Skip3();
         IUIAutomationElement ElementFromHandle(IntPtr window);
-        IUIAutomationElement ElementFromPoint(Spot point);
+        void Skip5();
         void Skip6(); void Skip7(); void Skip8(); void Skip9(); void Skip10(); void Skip11(); void Skip12();
         void Skip13(); void Skip14(); void Skip15(); void Skip16(); void Skip17(); void Skip18(); void Skip19(); void Skip20();
         IUIAutomationCondition CreatePropertyCondition(int property, [MarshalAs(UnmanagedType.Struct)] object value);

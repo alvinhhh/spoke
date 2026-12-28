@@ -386,6 +386,10 @@ internal sealed partial class Workspace : Window
         try
         {
             look = await Task.Run(vault.LoadAppearance);
+#if SPOKE_BENCHMARK
+            // The timings compare reading alone. A write and refresh after each open would be other work and change the fixture.
+            look = look with { MarkReadWhenOpened = false };
+#endif
             await Open();
         }
         catch (Exception e) when (e is OperationCanceledException or ObjectDisposedException) { }
@@ -423,6 +427,7 @@ internal sealed partial class Workspace : Window
             // A cancelled sign-in may still be removing the account from the old store.
             await EndSignIn();
             if (previousAlerts != null) await previousAlerts.DrainWrites();
+            await viewedWrite;
             await previous.DisposeAsync();
         }
         await Home();
@@ -605,7 +610,7 @@ internal sealed partial class Workspace : Window
         NetworkChange.NetworkAvailabilityChanged -= Reconnected;
         Stop();
         // A sign-in that already reached the engine either finishes or removes its account first.
-        foreach (var task in new[] { opening, signing, modelChange, pairingWindow, appearanceWrite })
+        foreach (var task in new[] { opening, signing, modelChange, pairingWindow, appearanceWrite, viewedWrite })
             try { await task; } catch (Exception) { }
         // An in-flight switch may have installed another store while shutdown waited.
         alerts?.Stop();

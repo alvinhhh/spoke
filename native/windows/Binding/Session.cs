@@ -202,6 +202,7 @@ public sealed record Appearance(bool ReadingPane = false, double ListShare = 0.3
 {
     public bool ShowMailboxes { get; init; } = true;
     public bool ShowContext { get; init; } = true;
+    public bool MarkReadWhenOpened { get; init; } = true;
 
     // How long a message sent now waits for Undo. Anything else in the file counts as the default.
     public const int DefaultUndoSeconds = 10;

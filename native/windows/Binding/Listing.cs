@@ -207,6 +207,19 @@ public sealed class ResultGroups<T> : ObservableCollection<T>
 
 public static class Listing
 {
+    // Puts back a row that a refresh left out, next to a former neighbor.
+    public static void Keep<T, TKey>(List<T> page, IReadOnlyList<T> before, int at, T row, Func<T, TKey> key) where TKey : notnull
+    {
+        var places = new Dictionary<TKey, int>();
+        for (int i = 0; i < page.Count; i++) places.TryAdd(key(page[i]), i);
+        if (places.ContainsKey(key(row))) return;
+        for (int i = at + 1; i < before.Count; i++)
+            if (places.TryGetValue(key(before[i]), out int next)) { page.Insert(next, row); return; }
+        for (int i = at - 1; i >= 0; i--)
+            if (places.TryGetValue(key(before[i]), out int previous)) { page.Insert(previous + 1, row); return; }
+        page.Add(row);
+    }
+
     // Keep the same reading position unless a shorter viewport would clip the row.
     public static double VisibleTop(double top, double rowHeight, double viewport) =>
         Math.Clamp(top, 0, Math.Max(0, viewport - rowHeight));

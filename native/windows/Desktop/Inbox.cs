@@ -426,6 +426,7 @@ internal sealed partial class Workspace
         ArrangeComposer();
         RefreshVisibleContext();
         if (panes && !before && composer == null && mail != null) _ = Run(() => Load(reread: true));
+        DropViewedRow();
     }
 
     // The list fills its pane, so the wheel and the scroll bar work across the window. Its padding centers the rows.
@@ -567,6 +568,7 @@ internal sealed partial class Workspace
     {
         draftReads.Cancel();
         threads.Cancel();
+        viewed.Cancel();
         bool returning = !panes && detail && SameReaderLayout;
         if (returning)
         {
@@ -576,6 +578,7 @@ internal sealed partial class Workspace
             ArrangeList();
         }
         else ShowDetail(false);
+        DropViewedRow();
         // Returning from a reply can replace the original entry during the reload.
         if (Selected == null && shown != null && Rows.FirstOrDefault(row => row.Key == shown.Key) is Entry current)
             Quietly(() => Choose(current));

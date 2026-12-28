@@ -50,6 +50,11 @@ internal sealed partial class Workspace
         page.Children.Add(Connections());
         page.Children.Add(Column(12, Theme.Text("View", Theme.Strong),
             Toggle("Reading pane beside the list", look.ReadingPane, on => Restyle(look with { ReadingPane = on }), "Shown when the window is wide enough."),
+            Toggle("Mark as read when opened", look.MarkReadWhenOpened, on =>
+            {
+                look = look with { MarkReadWhenOpened = on };
+                return SaveLook();
+            }),
             Toggle("Compact list", look.Compact, on => Restyle(look with { Compact = on })),
             Toggle("Keyboard shortcuts below the list", look.ShowShortcuts, on => Restyle(look with { ShowShortcuts = on })),
             Setting("Keyboard shortcuts", "Ctrl+K or ? in the message list",

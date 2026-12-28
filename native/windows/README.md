@@ -118,7 +118,9 @@ Press E or click **Done** to archive a conversation and move to the next one. Pr
 | F5, F6 | Refresh, next area of the window |
 | Ctrl+K or ? | All commands with their keys |
 
-Hide the shortcuts below the inbox with the close button. To restore them, open **Settings → View → Keyboard shortcuts below the list**. Opening a message does not mark it as read.
+Hide the shortcuts below the inbox with the close button. To restore them, open **Settings → View → Keyboard shortcuts below the list**.
+
+Opening a conversation marks its loaded messages as read. With the reading pane on, a click, J, K or the arrow keys open it. Mail that arrives while you read stays unread, and so does anything you mark unread with U. To turn this off, open **Settings → View → Mark as read when opened**.
 
 ## Rules worth knowing
 

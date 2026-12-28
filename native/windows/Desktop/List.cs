@@ -118,9 +118,7 @@ internal sealed partial class Workspace
         get
         {
             if (!panes && detail) return shown is Entry open ? [open] : [];
-            var rows = list.SelectedItems.OfType<Entry>().ToArray();
-            if (panes && rows is [var row]) rows[0] = CurrentFlags(row);
-            return rows;
+            return [.. list.SelectedItems.OfType<Entry>().Select(CurrentFlags)];
         }
     }
     private ThreadKey? Conversation => Targets is [{ Thread: ThreadKey key }] ? key : null;
@@ -228,13 +226,24 @@ internal sealed partial class Workspace
             draftReads.Cancel();
             results.SelectionChanged(cleared: list.SelectedItems.Count == 0);
             UpdateCommands();
-            if (panes) await Run(() => Read(Selected));
+            if (!panes) return;
+            // The arrow keys open what they reach. Any other selection only shows it.
+            if (list.SelectedItems.Count == 1 && !Down(VirtualKey.Control) && !Down(VirtualKey.Shift) &&
+                (Down(VirtualKey.Up) || Down(VirtualKey.Down) || Down(VirtualKey.Home) || Down(VirtualKey.End) ||
+                 Down(VirtualKey.PageUp) || Down(VirtualKey.PageDown))) viewed.Open(Selected?.Thread);
+            await Run(() => Read(Selected));
         };
         list.ItemClick += async (_, e) =>
         {
             // With Ctrl or Shift a click only selects. Beside a reading pane any click selects, and a draft also opens for writing.
-            if (e.ClickedItem is Entry row && (!panes || row.Source is DraftRow) && !Down(VirtualKey.Control) && !Down(VirtualKey.Shift))
-                await Run(() => OpenEntry(row));
+            if (e.ClickedItem is not Entry row || Down(VirtualKey.Control) || Down(VirtualKey.Shift)) return;
+            if (!panes || row.Source is DraftRow) await Run(() => OpenEntry(row));
+            else
+            {
+                // The selection can load it before or after this event.
+                viewed.Open(row.Thread);
+                MarkViewed();
+            }
         };
         list.ContextRequested += ShowRowMenu;
 
@@ -483,7 +492,11 @@ internal sealed partial class Workspace
         SetNote(providerNote, "");
         // Reload can add a mailbox while a message from another account is open.
         bool keepOpen = !reset && mailboxChanged && detail && !panes && shown is Entry entry && Scope.Any(a => a.Id == entry.Key.Account);
-        if (!keepOpen) threads.Cancel();
+        if (!keepOpen)
+        {
+            threads.Cancel();
+            viewed.Cancel();
+        }
         if (!keepOpen && composer == null)
         {
             shown = null;
@@ -533,7 +546,11 @@ internal sealed partial class Workspace
             mailboxNote.Text = sample ? scope + " · Sample mail" : address;
             UpdateMailboxScope();
             if (MailShown) Title = current.Name + " - Spoke";
-            if (today != DateTime.Today) archived = null;
+            if (today != DateTime.Today)
+            {
+                archived = null;
+                viewed.Release(); // Its heading is out of date.
+            }
             today = DateTime.Today;
             // New server hits can sort above the selection. Keep the rows already in view.
             int offset = append ? nextOffset : 0, count = append ? 50 : Math.Max(50, nextOffset + added);
@@ -542,7 +559,8 @@ internal sealed partial class Workspace
                 ? new SelectionWindow(list.SelectedItems.OfType<Entry>().Select(entry => entry.Source).OfType<Row>(),
                     current.Kind == Kind.Reminders)
                 : null;
-            var (entries, older, page) = await Fetch(current, query, count, offset, source.Token, follow, selectionWindow);
+            var (entries, older, page) = await ReaderVisit.Fresh(() => viewedWrite,
+                () => Fetch(current, query, count, offset, source.Token, follow, selectionWindow), source.Token);
             if (!Current()) return false;
             if (page != null) RefreshInboxCounts(page.Version);
             nextOffset = offset + entries.Count;
@@ -550,6 +568,7 @@ internal sealed partial class Workspace
             // refresh an open conversation or invalidate a prepared reply.
             int known = append ? Rows.Count() : 0;
             restore = results.RestoreSelection(selection, restore);
+            if (!append && restore == null) KeepViewedRow(entries);
             if (append || restore != null) endPositioning?.Invoke();
             bool inboxRefresh = !replaced && !append && !panes && !detail && current == Inbox && query.Length == 0;
 #if SPOKE_BENCHMARK
@@ -614,6 +633,28 @@ internal sealed partial class Workspace
             throw;
         }
         finally { pages.Finish(source); }
+    }
+
+    private bool ListsUnread => Query == "" ? place == UnreadInbox : SearchFilters.Parse(Query).Unread;
+
+    // Without its row, the pane would move on to the next conversation, and J and K would start from the wrong place.
+    private void KeepViewedRow(List<Entry> page)
+    {
+        if (!panes && !detail || !ListsUnread) return;
+        var rows = Rows.ToArray();
+        int at = Array.FindIndex(rows, row => viewed.Keeps(row.Thread, results.Generation));
+        if (at < 0 || !list.SelectedItems.Contains(rows[at])) return;
+        Listing.Keep(page, rows, at, CurrentFlags(rows[at]) with { Unread = false }, row => row.Key);
+    }
+
+    // Takes the kept row out once its conversation closes. One that still says unread is waiting for its own refresh.
+    private void DropViewedRow()
+    {
+        if (panes || detail || viewed.Close(results.Generation) is not ThreadKey key || !ListsUnread ||
+            !results.Matches(mail, accounts, AccountId, Query) || !Rows.Any(row => row.Thread == key && !row.Unread)) return;
+        Merge(Rows.Where(row => row.Thread != key).ToArray());
+        if (coverageResult is var (current, page)) ShowCoverage(current.Kind, page);
+        UpdateCommands();
     }
 
     private async Task<(List<Entry> Entries, bool Older, MailPage? Page)> Fetch(Location current, string query, int count, int offset,
@@ -839,8 +880,10 @@ internal sealed partial class Workspace
     // undo snapshot and subsequent refresh use the same path as any selection.
     private bool RemoveFocusedRow(Entry row)
     {
-        if (panes || detail || list.SelectedItems.Count != 1 ||
-            !ReferenceEquals(Selected, row) || !ReferenceEquals(FocusedRow, row)) return false;
+        // The command can hold the reader's copy of the selected row.
+        if (panes || detail || list.SelectedItems.Count != 1 || Selected is not Entry selected ||
+            !ReferenceEquals(CurrentFlags(selected), CurrentFlags(row)) || !ReferenceEquals(FocusedRow, selected)) return false;
+        row = selected;
         var day = days.FirstOrDefault(group => group.Name == row.Heading);
         if (day == null) return false;
         int at = day.IndexOf(row);
@@ -1362,8 +1405,16 @@ internal sealed partial class Workspace
             uint dpi = (uint)Math.Round(96 * scale);
             var press = new RowDoneClicks.Press(point.Timestamp, point.Position.X * scale, point.Position.Y * scale);
             const int SM_CXDOUBLECLK = 36, SM_CYDOUBLECLK = 37;
-            button.Pressed = () => current() is { Length: 1 } rows && doneClicks.Accept(press, GetDoubleClickTime(),
-                GetSystemMetricsForDpi(SM_CXDOUBLECLK, dpi), GetSystemMetricsForDpi(SM_CYDOUBLECLK, dpi)) ? rows : [];
+            button.Pressed = () =>
+            {
+                if (current() is not { Length: 1 } rows) return [];
+#if SPOKE_SAMPLE
+                // The desktop test needs to distinguish a suppressed click from one that missed the button.
+                AutomationProperties.SetItemStatus(button, press.Microseconds.ToString(CultureInfo.InvariantCulture));
+#endif
+                return doneClicks.Accept(press, GetDoubleClickTime(), GetSystemMetricsForDpi(SM_CXDOUBLECLK, dpi),
+                    GetSystemMetricsForDpi(SM_CYDOUBLECLK, dpi)) ? rows : [];
+            };
         }), true);
         button.AddHandler(UIElement.PointerCanceledEvent, new PointerEventHandler((_, _) => button.Pressed = null), true);
         button.Click += async (_, _) =>

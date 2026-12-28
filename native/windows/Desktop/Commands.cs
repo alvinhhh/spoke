@@ -326,6 +326,7 @@ internal sealed partial class Workspace
             if (rows[next].Key != shown?.Key) await OpenEntry(rows[next]);
             return;
         }
+        if (panes && rows[next].Key != Selected?.Key) viewed.Open(rows[next].Thread);
         Choose(rows[next]);
         FocusList();
     }

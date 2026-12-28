@@ -370,13 +370,20 @@ internal sealed partial class Workspace
             var star = await app.mail.Mutate([key], Mutation.Star(!row.Starred));
             var read = await app.mail.Mutate([key], Mutation.Read(row.Unread));
             await app.OpenEntry(row);
-            if (app.Targets is not [var target] || target.Thread != key || target.Starred == row.Starred ||
-                target.Unread == row.Unread || app.star.Label != StarLabel([target]) || app.unread.Label != ReadLabel([target]))
-                throw new BenchmarkStop("The reader commands used stale list flags.");
+            CheckTarget("The reader commands used stale list flags.");
             CheckInlineReplies();
             app.Return();
+            // Esc and then U, before the list refreshes.
+            CheckTarget("Returning to the list brought back its stale flags.");
             await app.mail.Undo(read.ReceiptId);
             await app.mail.Undo(star.ReceiptId);
+
+            void CheckTarget(string problem)
+            {
+                if (app.Targets is not [var target] || target.Thread != key || target.Starred == row.Starred ||
+                    target.Unread == row.Unread || app.star.Label != StarLabel([target]) || app.unread.Label != ReadLabel([target]))
+                    throw new BenchmarkStop(problem);
+            }
         }
 
         private void CheckInlineReplies()

@@ -167,6 +167,14 @@ public sealed class ResultGroups<T> : ObservableCollection<T>
 
 public static class Listing
 {
+    // The scroll offset that returns a row to its place in the viewport.
+    // Null if it is there already, or as close as the ends of the list allow.
+    public static double? Offset(double offset, double scrollable, double top, double expected)
+    {
+        double target = Math.Clamp(offset + top - expected, 0, Math.Max(0, scrollable));
+        return Math.Abs(target - offset) < 0.5 ? null : target;
+    }
+
     // Removes, moves in and replaces only what differs, so a list keeps its selection, focus and scroll position.
     // Keys must be unique in next.
     public static void Update<T, TKey>(IList<T> shown, IReadOnlyList<T> next, Func<T, TKey> key, Func<T, T, bool> same) where TKey : notnull

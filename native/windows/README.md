@@ -88,19 +88,25 @@ On pushes to `main`, the `windows-sample` artifact keeps images of the test app 
 
 The inbox is one list under date headings. A click or Enter opens a conversation in its place. Esc, Alt+Left or the back button of the mouse returns. In a window that is wide enough, P shows the message beside the list instead.
 
-You can press E several times in a row. The selection advances after each archive. Z undoes the last action even if the app is still saving it. Switching stores and quitting normally both wait for pending edits.
+Press E or click **Done** to archive a conversation and move to the next one. Press Z to undo, even while the change is saving. Find archived conversations in **Done** or search for them. To put one back, choose **Move to Inbox**.
 
 | Keys | Action |
 |---|---|
 | J, K | Next, previous |
-| E, Delete | Archive, trash |
+| Enter | Open the selected conversation, then reply in the reader |
+| E, Delete | Done, trash |
+| V or L | Move or label |
 | H | Snooze until a chosen time |
 | S, U | Star, read or unread |
 | R, A, F, C | Reply, reply all, forward, new message |
-| Z | Undo |
-| G | Folders and mailboxes |
+| Z or Ctrl+Z | Undo the last mailbox action or reopen a queued message |
+| G then I, E or A | Inbox, Done or All mail |
+| G then T, D or L | Sent, Drafts or Outbox |
+| G then S, H or G | Starred, Reminders or folders |
 | / | Search |
 | Ctrl+Enter | Send |
+| Ctrl+Shift+Enter | Send & Done for a reply |
+| Ctrl+, | Settings |
 | Ctrl+Shift+K | Insert a snippet |
 | Ctrl+Shift+H | Compare messages above a reply or return to the draft. In a small window, open the conversation in a dialog. |
 | Ctrl+Shift+O | Show the original message during a reply |
@@ -116,7 +122,7 @@ Hide the shortcuts below the inbox with the close button. To restore them, open 
 - **Search.** Typing searches the mail on this device. Enter also asks Google or Microsoft. IMAP and POP3 mailboxes are searched on this device only. `after:` and `before:` take UTC days, such as `after:2026-12-24`.
 - **Drafts.** Every edit is saved, encrypted. If a draft changed or disappeared elsewhere in the meantime, the edits continue as a separate draft. A draft that is missing at the provider is uploaded again only on request.
 - **Auto-label rules.** In Settings, choose **Manage** for a mailbox. Start from a suggestion or a new rule. Preview works before you save. Only selected messages receive the local label. To label newly synced mail, check **Label newly synced mail** and save. **Undo applied labels** lists earlier batches. In a conversation, **Label** → **Local labels and exceptions** removes or restores a label on one message.
-- **Sender cleanup.** Open it in Settings or from a conversation. Check the exact sender, preview eligible conversations, select rows and choose **Review archive**. Only **Archive** in the confirmation changes mail. Use Undo or Z to restore it.
+- **Sender cleanup.** Open it in Settings or from a conversation. Check the exact sender, preview eligible conversations, select rows and choose **Review selection**. Confirm with **Mark done**. Use Undo or Z to restore it.
 - **Inbox achievements.** Open the mailbox’s entry in Settings to turn tracking on or off or erase progress. Sample mail starts with tracking on. The engine counts the entire mailbox, regardless of search filters. Windows remembers which connected mailboxes opted in with a DPAPI-protected flag.
 - **Snippets.** Each mailbox has its own list, which the engine keeps encrypted with its mail. The editor and Settings open the same dialog. Inserting puts plain text at the cursor, and Ctrl+Z takes it back. Deleting can be undone in the dialog and for a moment after it is closed.
 - **IMAP and POP3.** **Connect another provider** looks up the address in the engine's own list. Google and Microsoft addresses continue in the browser, other known providers have their servers filled in, and for the rest the user enters them. Before anything connects, a dialog names both servers with username, port and encryption, and only its **Connect** button sends the app password. Other servers make another mailbox, so changing them means removing the mailbox first. Drafts stay on this device. With POP3 every other change does too.
@@ -130,7 +136,7 @@ Hide the shortcuts below the inbox with the close button. To restore them, open 
 
 ## Check on Windows
 
-1. Choose **Try sample inbox**. Go through the list with J, K, Enter and Esc. Hover over a row, right-click it, and select several rows with Ctrl or Shift. Archive and press Z.
+1. Choose **Try sample inbox**. Go through the list with J, K, Enter and Esc. Hover over a row, right-click it, and select several rows with Ctrl or Shift. Click **Done**, then press Z.
 2. Resize from full screen to the narrowest width, with Windows text size at 100% and 200%. Turn on the reading pane, drag its edge and move the edge with the arrow keys.
 3. Compare light, dark and a contrast theme. Use Narrator on the list, a message, the editor and the notices.
 4. Press R. Check that letters type text. Attach a file, schedule the message, press Esc and restart the app. The draft keeps its file and time. Send it and take it back in the Outbox.

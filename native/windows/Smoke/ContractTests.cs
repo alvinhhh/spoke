@@ -18,7 +18,8 @@ internal static class ContractTests
         ("opening a draft in its conversation", ThreadDrafts), ("choosing a conversation draft", ThreadDraftChoice),
         ("confirming saved draft recipients", ThreadDraftApproval), ("leaving a pending draft", ThreadDraftCanceled),
         ("mailbox overview and account boundaries", Overview), ("inbox preview by usable width", InboxWidths),
-        ("grouped result pages", GroupedPages), ("list updates in place", InPlace), ("mailbox labels", Labels),
+        ("grouped result pages", GroupedPages), ("list updates in place", InPlace), ("row place after Done and Undo", RowPlace),
+        ("mailbox labels", Labels),
         ("sync progress without focus", SyncProgress), ("sync back-off", SyncBackOff), ("provider rate limit", RateLimit),
         ("sync overlap and cancellation", SyncOverlap), ("sign-in canceled after connect", ConnectRace),
         ("Google sign-in ends its session", GoogleSession), ("provider access pages", ProviderAccessPages),
@@ -736,6 +737,20 @@ internal static class ContractTests
         That(groups.Count == 0 && events is [(NotifyCollectionChangedAction.Reset, 0)], "Editing immediately empties the bound view");
         Update(("Today", 3));
         That(groups is [("Today", 3)] && events.Count == 2, "A new query can reuse a heading without its old rows");
+        return Task.CompletedTask;
+    }
+
+    // A late scroll after Done or Undo must not carry the row away.
+    private static Task RowPlace()
+    {
+        That(Listing.Offset(326, 2000, 12, 218) == 120, "A row that went up by 206 comes back down");
+        That(Listing.Offset(0, 2000, 218, 12) == 206, "A row that went down comes back up");
+        That(Listing.Offset(120, 2000, 218, 218) == null && Listing.Offset(120, 2000, 218.3, 218) == null,
+            "A row in its place does not scroll the list");
+        That(Listing.Offset(50, 2000, 12, 218) == 0 && Listing.Offset(0, 2000, 12, 218) == null,
+            "The start of the list is the limit");
+        That(Listing.Offset(1950, 2000, 218, 12) == 2000 && Listing.Offset(2000, 2000, 218, 12) == null &&
+            Listing.Offset(0, 0, 218, 12) == null, "The end of the list is the limit");
         return Task.CompletedTask;
     }
 

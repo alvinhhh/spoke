@@ -297,6 +297,49 @@ internal sealed partial class Workspace
         if (!list.IsLoaded || Rows.FirstOrDefault() is not Entry first) return;
         var before = results.Position(listInput);
         list.UpdateLayout();
+        HoldPosition(() => before == results.Position(listInput) && Rows.FirstOrDefault()?.Key == first.Key &&
+            (FocusedRow is not Entry focus || focus.Key == first.Key),
+            viewer => viewer.VerticalOffset > 0 ? 0 : null, now: true);
+    }
+
+    // Where a row is within the list. Null if it has no current container.
+    private double? RowTop(Entry row, bool visible = false)
+    {
+        if (list.ContainerFromItem(row) is not ListViewItem { IsLoaded: true, Visibility: Visibility.Visible } item ||
+            !ReferenceEquals(list.ItemFromContainer(item), row)) return null;
+        double top = item.TransformToVisual(list).TransformPoint(default).Y;
+        return !visible || top >= 0 && top + item.ActualHeight <= list.ActualHeight ? top : null;
+    }
+
+    // Done and Undo put a neighbor in the same place. A scroll that WinUI
+    // queued around the edit can arrive after the first frame and move it away.
+    // Any key, press, touch or new selection ends this at once.
+    private void HoldRow(Entry row, double top)
+    {
+        endPositioning?.Invoke();
+        var key = row.Key;
+        var before = (windowInput, results.Position(listInput));
+        double? Correction(ScrollViewer viewer)
+        {
+            // Never measure between an edit and its layout.
+            list.UpdateLayout();
+            if (Rows.FirstOrDefault(r => r.Key == key) is not Entry current) return null;
+            if (RowTop(current) is not double found)
+            {
+                list.ScrollIntoView(current);
+                list.UpdateLayout();
+                if (RowTop(current) is not double realized) return null;
+                found = realized;
+            }
+            return Listing.Offset(viewer.VerticalOffset, viewer.ScrollableHeight, found, top);
+        }
+        // The first frame lays out the edit, so there is nothing to measure yet.
+        HoldPosition(() => before == (windowInput, results.Position(listInput)) && !panes && Selected?.Key == key &&
+            (FocusedRow is not Entry focus || focus.Key == key), Correction, now: false);
+    }
+
+    private void HoldPosition(Func<bool> current, Func<ScrollViewer, double?> correction, bool now)
+    {
         if (ListScroller(list) is not ScrollViewer viewer) return;
         var expiry = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(500) };
         bool queued = false, done = false;
@@ -308,9 +351,11 @@ internal sealed partial class Workspace
             endPositioning = null;
             CompositionTarget.Rendered -= FirstFrame;
             viewer.ViewChanged -= Moved;
+            viewer.DirectManipulationStarted -= Touched;
             expiry.Stop();
             expiry.Tick -= Expired;
         }
+        void Touched(object? sender, object args) => Stop();
         void Expired(object? sender, object args)
         {
             // The final offset may have arrived on the tick that ends this layout.
@@ -321,20 +366,18 @@ internal sealed partial class Workspace
         {
             queued = false;
             if (done) return;
-            if (closing || before != results.Position(listInput) || !MailShown || dialog != null ||
-                listPane.Visibility != Visibility.Visible || !list.IsLoaded || Rows.FirstOrDefault()?.Key != first.Key ||
-                FocusedRow is Entry focus && focus.Key != first.Key)
+            if (closing || !MailShown || dialog != null || listPane.Visibility != Visibility.Visible || !list.IsLoaded || !current())
             {
                 Stop();
                 return;
             }
-            if (viewer.VerticalOffset > 0) viewer.ChangeView(null, 0, null, true);
+            // A layout forced by the correction can end this through an event.
+            if (correction(viewer) is double offset && !done) viewer.ChangeView(null, offset, null, true);
         }
         void Moved(object? sender, ScrollViewerViewChangedEventArgs e)
         {
             // Don't scroll recursively from a ViewChanged callback.
-            if (!queued && !e.IsIntermediate && viewer.VerticalOffset > 0)
-                queued = DispatcherQueue.TryEnqueue(Position);
+            if (!queued && !e.IsIntermediate) queued = DispatcherQueue.TryEnqueue(Position);
         }
         void FirstFrame(object? sender, object args)
         {
@@ -343,10 +386,11 @@ internal sealed partial class Workspace
         }
         endPositioning = Stop;
         viewer.ViewChanged += Moved;
+        viewer.DirectManipulationStarted += Touched;
         CompositionTarget.Rendered += FirstFrame;
         expiry.Tick += Expired;
         expiry.Start();
-        Position();
+        if (now) Position();
     }
 
     private void Clear(bool replaceView) => Quietly(() =>
@@ -701,13 +745,27 @@ internal sealed partial class Workspace
         int at = day.IndexOf(row);
         if (at < 0 || at + 1 >= day.Count || !ReferenceEquals(day[at], row)) return false;
         var next = day[at + 1];
+        // Two quick presses can come before a frame. Measure the current rows.
+        list.UpdateLayout();
+        double? top = RowTop(row, visible: true);
+        // Only a fully visible neighbor can take the focus without a scroll.
+        bool ready = top != null && RowTop(next, visible: true) != null;
         Quietly(() =>
         {
+            // Removing the focused container can make WinUI pick another
+            // control, such as the Done button of any realized row, and scroll
+            // to it. Move the selection and focus on before the row leaves.
+            if (ready)
+            {
+                Choose(next);
+                (list.ContainerFromItem(next) as ListViewItem)?.Focus(listFocus);
+            }
             day.RemoveAt(at);
             if (sharedNames?.Contains(row.From) == true) IndexMailboxes(Rows);
             if (list.SelectedItems.Count != 1 || !ReferenceEquals(Selected, next)) Choose(next);
         });
         if (!ReferenceEquals(FocusedRow, next)) FocusList(next, tryRealized: true);
+        if (top is double y) HoldRow(next, y);
         return true;
     }
 

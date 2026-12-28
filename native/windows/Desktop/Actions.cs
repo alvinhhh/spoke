@@ -325,6 +325,12 @@ internal sealed partial class Workspace
             try
             {
                 bool focused = FocusedRow != null;
+                // Within a day the restored row takes the place of its successor.
+                list.UpdateLayout();
+                int at = Array.IndexOf(back, cached.Row);
+                double? top = at >= 0 && at + 1 < back.Length && Selected is Entry successor &&
+                    back[at + 1].Key == successor.Key && successor.Heading == cached.Row.Heading
+                    ? RowTop(successor, visible: true) : null;
                 // Undo explicitly focuses the restored row. Do not make an
                 // intermediate stop on the previously selected row.
                 Merge(back, [cached.Row.Thread!], keepFocus: false);
@@ -333,6 +339,7 @@ internal sealed partial class Workspace
 #endif
                 if (focused) FocusList(cached.Row, tryRealized: true);
                 else list.ScrollIntoView(cached.Row);
+                if (top is double y) HoldRow(cached.Row, y);
                 UpdateCommands();
             }
             finally

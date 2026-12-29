@@ -7,6 +7,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.text.AnnotatedString
 import java.util.Base64
 import java.util.WeakHashMap
@@ -54,6 +55,9 @@ internal fun Message.visiblePictures(content: AnnotatedString, folded: Boolean):
 
 internal enum class ImageAccess { Blocked, Once, Normal }
 
+internal fun Set<Int>.visibleImageGrants(visible: List<IndexedValue<ReaderPicture>>) =
+    intersect(visible.map { it.index })
+
 /** Without an answer from the engine, remote pictures stay blocked unless someone asks for them once. */
 internal fun ReaderPicture.access(policy: ImagePolicy?, once: Boolean) = when {
     !remote || policy?.automatic == true -> ImageAccess.Normal
@@ -70,7 +74,9 @@ private class ImageRevocations {
 private val revocations = WeakHashMap<Engine, MutableMap<String, ImageRevocations>>()
 
 /** One settings dialog or one visit. Late replies cannot change the next account's policy. */
-internal class ImagePreferences(private val engine: Engine, val owner: Account, val current: () -> Boolean) {
+internal class ImagePreferences(
+    private val engine: Engine, val owner: Account, private val visit: ThreadVisit? = null, val current: () -> Boolean,
+) {
     private val revoked = synchronized(revocations) {
         revocations.getOrPut(engine) { mutableMapOf() }.getOrPut(owner.id) { ImageRevocations() }
     }
@@ -88,6 +94,7 @@ internal class ImagePreferences(private val engine: Engine, val owner: Account, 
     var changes by mutableIntStateOf(0)
         private set
     private fun Message.policyKey() = pictures?.let { Triple(id, it.version, folder) }
+    fun arrivedLater(message: Message) = visit != null && !visit.openedWith(message)
 
     fun policy(message: Message): ImagePolicy? {
         if (message.accountId != owner.id || revoking) return null
@@ -99,7 +106,7 @@ internal class ImagePreferences(private val engine: Engine, val owner: Account, 
     suspend fun check(message: Message, reading: () -> Boolean): Boolean {
         val key = message.policyKey() ?: return true
         fun open() = current() && reading()
-        if (owner.sample || message.accountId != owner.id || !open() || revoking) return true
+        if (owner.sample || message.accountId != owner.id || arrivedLater(message) || !open() || revoking) return true
         val asked = changes
         val version = revocation
         val policy = try { engine.imagePolicy(message) } catch (_: MailError) { null }
@@ -150,7 +157,14 @@ internal class ImagePreferences(private val engine: Engine, val owner: Account, 
             (!item.remote || !owner.sample && !revoking && version == revocation) &&
             access != ImageAccess.Blocked && item.access(policy(message), access == ImageAccess.Once) == access
         if (!eligible()) return null
-        val data = try { engine.readerImage(message, index, access == ImageAccess.Once) } catch (_: MailError) { return null }
+        val data = try {
+            engine.readerImage(message, index, access == ImageAccess.Once) {
+                // The reader queue can outlive the screen. Read the visit, viewport and policy
+                // together from a fresh read-only snapshot on the worker just before dispatch.
+                val snapshot = Snapshot.takeSnapshot()
+                try { snapshot.enter { eligible() } } finally { snapshot.dispose() }
+            }
+        } catch (_: MailError) { return null }
         if (!eligible()) return null
         // Cancellation can discard the return value on dispatch back to the reader.
         // Recycle only unpublished pixels. Compose may still be drawing a released row.

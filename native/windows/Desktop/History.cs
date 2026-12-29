@@ -220,6 +220,7 @@ internal sealed partial class Workspace
         fold.Click += (_, _) =>
         {
             fold.Expanded = !fold.Expanded;
+            if (fold.Expanded) viewed.Include(new(row.Message.AccountId, row.Message.ThreadId), row.Message);
             Draw(row);
         };
         Draw(row);

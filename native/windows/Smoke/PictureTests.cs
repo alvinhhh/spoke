@@ -22,7 +22,9 @@ internal static class PictureTests
         ("refused reader images", Refused),
         ("canceled reader image", Canceled),
         ("finding images in older mail", Older),
-        ("remote images wait for an opened message", Opened)
+        ("remote images wait for an opened message", Opened),
+        ("remote images of mail that arrives later", Late),
+        ("remote images wait for the window", Inactive)
     ];
 
     public static readonly (string Name, string Op, Func<Task> Run) Newer = ("reader image settings in sample mail", "readerImages", Native);
@@ -377,6 +379,83 @@ internal static class PictureTests
         That(visit.Reads(one), "Opened, then shown");
         visit.Cancel();
         That(!visit.Reads(one), "Leaving ends it");
+        return Task.CompletedTask;
+    }
+
+    private static Task Late()
+    {
+        ThreadKey key = new("a", "t"), other = new("a", "2");
+        Message first = Read(Layout((0, "", true))), late = first with { Id = "late" }, last = first with { Id = "last" };
+        ReaderImagePolicy allowed = new(true, false);
+        var request = new PictureRequest();
+        var visit = new ReaderVisit();
+        bool Loads(Message message) => request.Loads(allowed, visit.Reads(key) && visit.Includes(key, message));
+
+        visit.Open(key);
+        visit.Start(key);
+        That(!Loads(first), "Nothing before the conversation has loaded");
+        visit.Loaded(key, [first]);
+        That(Loads(first), "What was opened loads");
+        var changed = first with { Pictures = first.Pictures! with { Version = "replacement" } };
+        visit.Loaded(key, [changed]);
+        That(!Loads(changed), "A replacement cannot load new URLs with the old ID");
+        That(!Loads(first with { AccountId = "b" }), "An identical ID and version cannot cross accounts");
+        visit.Include(key, first);
+        That(!Loads(changed), "A stale expansion does not include the replacement");
+        visit.Loaded(key, [first, late]);
+        That(Loads(first) && !Loads(late), "Mail that arrives later waits, and the opened message stays allowed");
+        visit.Loaded(key, [first, late]);
+        That(!Loads(late), "Another refresh does not open it");
+        visit.Open(other);
+        That(!visit.Includes(key, late), "Neither does opening another conversation");
+        visit.Open(key);
+        That(Loads(first) && Loads(late), "Opening the conversation again does");
+
+        visit.Loaded(key, [first, late, last]);
+        visit.Include(key, late);
+        That(!Loads(last), "Unfolding one message includes no other");
+        visit.Include(other, last);
+        visit.Include(other);
+        That(!Loads(last), "Nor does a choice in another conversation");
+        visit.Include(key, last);
+        That(Loads(last), "Unfolding it does");
+
+        // The list selected this one by itself.
+        visit = new();
+        visit.Start(key);
+        visit.Loaded(key, [first]);
+        visit.Loaded(key, [first, late]);
+        visit.Include(key);
+        That(!visit.Reads(key) && !Loads(first) && !Loads(late), "A quiet selection stays blocked, also after showing its new message");
+        visit.Open(key);
+        That(Loads(first) && Loads(late), "Opening it includes everything on screen");
+
+        // A full page keeps its own record of the opened conversation while a reply is written.
+        visit.Loaded(key, [first, late, last]);
+        visit.Cancel();
+        That(visit.Includes(key, first) && !visit.Includes(key, last), "A page that stays open gains nothing");
+        visit.Start(key);
+        That(!visit.Includes(key, first), "A new visit starts empty");
+        visit.Loaded(key, [first, late, last]);
+        That(visit.Includes(key, last), "Coming back to the page shows all of it");
+        visit.Start(other);
+        That(!visit.Includes(key, first) && !visit.Includes(other, first), "The next conversation inherits nothing");
+        return Task.CompletedTask;
+    }
+
+    private static Task Inactive()
+    {
+        ReaderImagePolicy blocked = new(false, false), allowed = new(true, false);
+        var request = new PictureRequest();
+        That(!request.Sends(allowed, opened: true, active: false) && request.Sends(allowed, opened: true, active: true),
+            "An opened message waits for the window and then continues");
+        That(!request.Sends(allowed, opened: false, active: true) && !request.Sends(blocked, opened: true, active: true),
+            "Coming back opens and allows nothing");
+        request.AskOnce();
+        That(!request.Sends(blocked, opened: false, active: false) && request.Sends(blocked, opened: false, active: true),
+            "Images asked for once wait too, without another click");
+        request.End();
+        That(!request.Sends(blocked, opened: false, active: true), "Unless the person left the message in the meantime");
         return Task.CompletedTask;
     }
 

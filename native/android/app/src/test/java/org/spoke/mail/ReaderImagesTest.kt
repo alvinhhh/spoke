@@ -1,11 +1,14 @@
 package org.spoke.mail
 
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
@@ -62,6 +65,18 @@ class ReaderImagesTest {
         }
         assertEquals(ImageAccess.Normal, remote.access(allowed, false))
         assertEquals(ImageAccess.Normal, remote.access(allowed, true))
+    }
+
+    @Test fun foldingDropsOnlyOneTimeGrantsInTheHiddenQuote() {
+        val mail = illustrated.copy(pictures = pictures.copy(items = listOf(remote.copy(offset = 9), remote)))
+        val content = AnnotatedString(mail.body)
+        val expanded = mail.visiblePictures(content, false)
+        val once = expanded.map { it.index }.toSet()
+        val remaining = once.visibleImageGrants(mail.visiblePictures(content.subSequence(0, 5), true))
+        assertEquals(setOf(1), remaining)
+        val reopened = mail.visiblePictures(content, false)
+        assertEquals(listOf(ImageAccess.Once, ImageAccess.Blocked),
+            reopened.map { (index, image) -> image.access(blocked, index in remaining) })
     }
 
     @Test fun remoteImagesStayBlockedWithoutAnAnswerAndInSpamOrTrash() {
@@ -144,6 +159,73 @@ class ReaderImagesTest {
         }
     }
     private fun FakeEngine.actions() = operations("readerImages").map { it.getValue("action").jsonPrimitive.content }
+
+    @Test fun leavingWhileQueuedOnTheEnginePreventsDispatchEvenBeforeCancellation() = runTest {
+        val fake = FakeEngine()
+        val engine = Engine(fake, 1, StandardTestDispatcher(testScheduler))
+        policy(fake, allowed = true, onceOnly = false)
+        val current = mutableStateOf(true)
+        val inView = mutableStateOf(true)
+        val reader = ImagePreferences(engine, owner) { current.value }
+        reader.check(illustrated) { true }
+        val automatic = async(start = CoroutineStart.UNDISPATCHED) {
+            reader.load(illustrated, 1, ImageAccess.Normal) { inView.value }
+        }
+        assertFalse(automatic.isCompleted)
+        inView.value = false
+        assertNull(automatic.await())
+
+        inView.value = true
+        policy(fake, allowed = false, onceOnly = false)
+        reader.check(illustrated) { true }
+        val once = async(start = CoroutineStart.UNDISPATCHED) {
+            reader.load(illustrated, 1, ImageAccess.Once) { inView.value }
+        }
+        assertFalse(once.isCompleted)
+        current.value = false
+        assertNull(once.await())
+        assertEquals(listOf("policy", "policy"), fake.actions())
+        engine.close()
+    }
+
+    @Test fun aVisibleArrivalRequiresATapUntilTheThreadIsReopened() = runBlocking {
+        val fake = FakeEngine()
+        val engine = Engine(fake, 1)
+        policy(fake, allowed = true, onceOnly = false)
+        val key = ThreadKey(owner.id, illustrated.threadId)
+        val later = illustrated.copy(id = "later")
+        val thread = listOf(illustrated, later)
+        val visit = ThreadVisit(key, false, null)
+        visit.checkNewMessages(listOf(illustrated))
+        visit.checkNewMessages(thread)
+        visit.acknowledgeMessages(setOf(later.id))
+        visit.checkNewMessages(thread)
+        val reader = ImagePreferences(engine, owner, visit) { true }
+        assertFalse(reader.arrivedLater(illustrated))
+        val replacement = illustrated.copy(pictures = pictures.copy(version = "changed"))
+        visit.checkNewMessages(listOf(replacement, later))
+        assertTrue(reader.arrivedLater(replacement))
+        assertTrue(reader.check(replacement) { true })
+        assertNull(reader.policy(replacement))
+        assertNull(reader.load(replacement, 1, ImageAccess.Normal) { true })
+        assertTrue(reader.arrivedLater(later))
+        assertTrue(reader.check(later) { true })
+        assertNull(reader.policy(later))
+        assertNull(reader.load(later, 1, ImageAccess.Normal) { true })
+        assertTrue(fake.actions().isEmpty())
+        reader.load(later, 1, ImageAccess.Once) { true }
+        assertEquals(JsonPrimitive(true), fake.operations("readerImages").single()["once"])
+
+        val next = ThreadVisit(key, false, null)
+        next.checkNewMessages(thread)
+        val reopened = ImagePreferences(engine, owner, next) { true }
+        assertFalse(reopened.arrivedLater(later))
+        assertTrue(reopened.check(later) { true })
+        reopened.load(later, 1, ImageAccess.Normal) { true }
+        assertEquals(listOf("load", "policy", "load"), fake.actions())
+        assertEquals(JsonPrimitive(false), fake.operations("readerImages").last()["once"])
+        engine.close()
+    }
 
     @Test fun accountAndSenderListsNeverGrantAMessageAccess() = runBlocking {
         val fake = FakeEngine()

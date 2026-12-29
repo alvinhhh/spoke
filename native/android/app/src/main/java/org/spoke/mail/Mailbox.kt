@@ -117,6 +117,7 @@ internal class Removal(val account: Account, val unsent: Boolean)
 internal class ThreadVisit(val key: ThreadKey, val fromSearch: Boolean, match: SearchMatch?) {
     var hit by mutableStateOf(match?.takeIf { fromSearch && it.folder != "drafts" }); private set
     val matchId get() = hit?.messageId
+    private var openingPictures: Map<String, String>? = null
     private var knownMessages: Set<String>? = null
     private var unseenMessages by mutableStateOf(emptySet<String>())
     val hasNewMessage get() = unseenMessages.isNotEmpty()
@@ -125,12 +126,25 @@ internal class ThreadVisit(val key: ThreadKey, val fromSearch: Boolean, match: S
     /** The initial load is already being opened; later delivered IDs wait for the reader viewport. */
     fun checkNewMessages(messages: List<Message>) {
         val delivered = messages.filterNot { it.folder == "drafts" }.mapTo(mutableSetOf()) { it.id }
+        if (openingPictures == null) {
+            openingPictures = buildMap {
+                for (message in messages) {
+                    if (message.accountId == key.accountId && message.threadId == key.threadId && message.folder != "drafts") {
+                        message.pictures?.let { put(message.id, it.version) }
+                    }
+                }
+            }
+        }
         knownMessages?.let { unseenMessages = (unseenMessages + (delivered - it)).intersect(delivered) }
         knownMessages = delivered
         loadedMessageCount = messages.size
     }
 
     fun acknowledgeMessages(visible: Set<String>) { unseenMessages = unseenMessages - visible }
+
+    // A new arrival can scroll into view by itself. Acknowledging it must not authorize remote images.
+    fun openedWith(message: Message) = message.accountId == key.accountId && message.threadId == key.threadId &&
+        message.pictures != null && openingPictures?.get(message.id) == message.pictures.version
 
     fun clearMatch() { hit = null }
     fun checkMatch(messages: List<Message>) {
@@ -265,7 +279,7 @@ internal class Mailbox(
         catch (e: Exception) { notice = Notice(e.description()) }
     }
 
-    fun imagePreferences(owner: Account, source: ThreadVisit? = null) = ImagePreferences(engine, owner) {
+    fun imagePreferences(owner: Account, source: ThreadVisit? = null) = ImagePreferences(engine, owner, source) {
         scope.isActive && !removing && account(owner.id) == owner && owner.sample == sample &&
             if (source == null) place == Place.Settings
             else visible && place == Place.Mail && visit === source && source.key.accountId == owner.id &&

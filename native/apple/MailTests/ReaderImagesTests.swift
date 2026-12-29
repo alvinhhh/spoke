@@ -3,6 +3,20 @@ import XCTest
 @testable import Spoke
 
 final class ReaderImagesTests: XCTestCase {
+    func testOnlyVisibleMessageBodiesCanStartRemoteRequests() {
+        let body = CGSize(width: 320, height: 200)
+        func visible(_ y: CGFloat) -> Bool {
+            ReaderImagePolicy.onScreen(size: body, viewport: CGRect(x: 0, y: y, width: 340, height: 600))
+        }
+        XCTAssertFalse(ReaderImagePolicy.onScreen(size: body, viewport: nil))
+        XCTAssertFalse(ReaderImagePolicy.onScreen(size: .zero, viewport: .infinite))
+        XCTAssertFalse(visible(-600))
+        XCTAssertTrue(visible(-599))
+        XCTAssertTrue(visible(0))
+        XCTAssertTrue(visible(199))
+        XCTAssertFalse(visible(200))
+    }
+
     private func raster(width: Int, height: Int) throws -> Data {
         let bitmap = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,

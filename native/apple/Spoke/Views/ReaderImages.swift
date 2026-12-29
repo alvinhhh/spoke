@@ -11,6 +11,12 @@ struct ReaderImageSettings: Decodable, Equatable, Sendable {
 struct ReaderImagePolicy: Decodable, Equatable, Sendable {
     let allowed: Bool
     let onceOnly: Bool
+
+    static func onScreen(size: CGSize, viewport: CGRect?) -> Bool {
+        guard let viewport else { return false }
+        let visible = CGRect(origin: .zero, size: size).intersection(viewport)
+        return !visible.isNull && visible.width > 0 && visible.height > 0
+    }
 }
 
 struct ReaderImageRequest: Encodable, Sendable {
@@ -106,12 +112,17 @@ struct ReaderPicture: Equatable, Sendable {
 
 struct MessagePictures: View {
     @Environment(Workspace.self) private var model
+    @Environment(\.scenePhase) private var phase
+    #if os(macOS)
+    @Environment(\.appearsActive) private var windowActive
+    #endif
     let record: MailMessage
     let layout: PictureLayout
     let destinations: [LinkDestination]
     let searchHit: NSRange?
     @State private var pictures: [ReaderPicture] = []
     @State private var width: CGFloat = 0
+    @State private var onScreen = false
     @State private var policy: ReaderImagePolicy?
     @State private var once: Workspace.ImageScope?
     @State private var loadedScope: Workspace.ImageScope?
@@ -123,6 +134,7 @@ struct MessagePictures: View {
     private struct Visit: Equatable {
         let selected: Bool
         let opened: Bool
+        let visible: Bool
         let version: String
         let scope: Workspace.ImageScope
         let once: Bool
@@ -132,8 +144,13 @@ struct MessagePictures: View {
     private var visit: Visit {
         let key = MailKey(accountId: record.accountId, threadId: record.threadId)
         let scope = model.imageScope(for: key)
-        return Visit(selected: model.readerImagesVisible && model.selection == key, opened: model.imageVisit == key,
-                     version: layout.version, scope: scope, once: once == scope, attempt: attempt)
+        #if os(macOS)
+        let active = phase == .active && windowActive
+        #else
+        let active = phase == .active
+        #endif
+        return Visit(selected: model.readerImagesVisible && model.selection == key, opened: model.openedImages(in: record),
+                     visible: active && onScreen, version: layout.version, scope: scope, once: once == scope, attempt: attempt)
     }
 
     var body: some View {
@@ -181,6 +198,9 @@ struct MessagePictures: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .onGeometryChange(for: CGFloat.self) { floor($0.size.width) } action: { width = $0 }
         }
+        .onGeometryChange(for: Bool.self) { area in
+            ReaderImagePolicy.onScreen(size: area.size, viewport: area.bounds(of: .scrollView))
+        } action: { onScreen = $0 }
         .task(id: key) { await load(key) }
         .onDisappear {
             once = nil
@@ -202,7 +222,7 @@ struct MessagePictures: View {
             do {
                 let _: ReaderImageSettings = try await engine.extensionCall(request, lane: .write)
                 if model.engine === engine {
-                    model.allowVisibleImages(in: scope)
+                    model.allowVisibleImages(in: scope, message: record)
                     model.readerImageChanges[record.accountId, default: 0] &+= 1
                 }
             } catch {
@@ -238,10 +258,12 @@ struct MessagePictures: View {
         }
         let remote = key.once || (key.opened && policy?.allowed == true)
         if !remote { pictures.removeAll { $0.item.remote } }
+        // Scrolling away stops new network requests without dropping an image
+        // we already have. Scrolling back must not fetch it a second time.
         let loaded = Set(pictures.map(\.index))
         // Display embedded files before waiting for any network response.
         let items = layout.items.prefix(64).enumerated().filter {
-            !loaded.contains($0.offset) && (!$0.element.remote || remote)
+            !loaded.contains($0.offset) && (!$0.element.remote || (remote && key.visible))
         }.sorted { !$0.element.remote && $1.element.remote }
         guard !items.isEmpty else { return }
         loading = true

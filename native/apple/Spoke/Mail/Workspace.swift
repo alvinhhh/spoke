@@ -36,6 +36,8 @@ final class Workspace {
     var readerImageChanges: [String: UInt64] = [:]
     private(set) var imageVisit: MailKey?
     private var imageVisitID: UInt64 = 0
+    private var openedPictures: [String: String] = [:]
+    @ObservationIgnored private var awaitingPictures: ImageScope?
 
     struct ImageScope: Equatable {
         let key: MailKey
@@ -57,10 +59,32 @@ final class Workspace {
         return true
     }
 
-    func allowVisibleImages(in scope: ImageScope) {
+    func openedImages(in message: MailMessage) -> Bool {
+        guard let version = message.pictures?.version,
+              imageVisit == MailKey(accountId: message.accountId, threadId: message.threadId) else { return false }
+        return openedPictures[message.id] == version
+    }
+
+    func allowVisibleImages(in scope: ImageScope, message: MailMessage? = nil) {
         guard readerImagesVisible, selection == scope.key,
               scope == imageScope(for: scope.key) else { return }
+        if let message {
+            guard message.accountId == scope.key.accountId, message.threadId == scope.key.threadId,
+                  let version = message.pictures?.version,
+                  messages.contains(where: { $0.id == message.id && $0.pictures?.version == version }) else { return }
+            imageVisit = scope.key
+            openedPictures[message.id] = version
+            return
+        }
         imageVisit = scope.key
+        // A background refresh can insert older mail or replace an existing
+        // body. Only the images present at the time of the open are eligible.
+        awaitingPictures = messages.isEmpty ? scope : nil
+        var versions: [String: String] = [:]
+        for item in messages where item.accountId == scope.key.accountId && item.threadId == scope.key.threadId {
+            if let layout = item.pictures { versions[item.id] = layout.version }
+        }
+        if versions != openedPictures { openedPictures = versions }
     }
     var engine: MailEngine? {
         didSet {
@@ -1458,6 +1482,10 @@ final class Workspace {
         releaseReaderFrame()
         #endif
         defer {
+            if let scope = awaitingPictures, scope.key == key {
+                awaitingPictures = nil
+                if threadFailure == nil, !messages.isEmpty { allowVisibleImages(in: scope) }
+            }
             if refreshAfterRead == key {
                 refreshAfterRead = nil
                 open(key)
@@ -1618,6 +1646,8 @@ final class Workspace {
     private func resetReadVisit() {
         imageVisitID &+= 1
         imageVisit = nil
+        awaitingPictures = nil
+        if !openedPictures.isEmpty { openedPictures.removeAll() }
         readVisitGeneration = nil
         readInFilter = nil
     }

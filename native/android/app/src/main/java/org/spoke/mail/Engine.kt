@@ -99,7 +99,7 @@ internal class Engine internal constructor(
 
     // Cancellation can arrive while a worker is blocked in JNI. close waits for both
     // that call and any concurrent cancellation that already acquired a read lock.
-    private suspend fun invoke(payload: String): JsonElement = suspendCancellableCoroutine { cont ->
+    private suspend fun invoke(payload: String, eligible: (() -> Boolean)? = null): JsonElement = suspendCancellableCoroutine { cont ->
         val id = sequence.incrementAndGet()
         cont.invokeOnCancellation {
             cancels.launch {
@@ -109,6 +109,7 @@ internal class Engine internal constructor(
         try {
             val response = lifetime.read {
                 checkOpen()
+                if (eligible?.invoke() == false) throw MailError("conflict")
                 if (!cont.isActive) return@read null
                 bridge.call(handle, id, payload)
             } ?: return@suspendCancellableCoroutine
@@ -124,14 +125,15 @@ internal class Engine internal constructor(
     }
 
     private suspend inline fun <reified T> request(
-        op: String, lane: Mutex? = null, crossinline fields: JsonObjectBuilder.() -> Unit = {},
+        op: String, lane: Mutex? = null, noinline eligible: (() -> Boolean)? = null,
+        crossinline fields: JsonObjectBuilder.() -> Unit = {},
     ): T {
         val execute: suspend () -> T = {
             withContext(if (lane == null) readers else io) {
                 checkOpen()
                 // A draft carries its files. One failed allocation must not take the app down with it.
                 try {
-                    val data = invoke(buildJsonObject { put("op", op); fields() }.toString())
+                    val data = invoke(buildJsonObject { put("op", op); fields() }.toString(), eligible)
                     checkOpen()
                     if (T::class == Unit::class) Unit as T else codec.decodeFromJsonElement<T>(data)
                 } catch (_: OutOfMemoryError) { throw MailError("memory") }
@@ -194,14 +196,15 @@ internal class Engine internal constructor(
     suspend fun removeImageSender(accountId: String, sender: String) = request<ImageSettings>("readerImages", edits) {
         account(accountId); put("action", "removeSender"); put("sender", sender)
     }
-    suspend fun readerImage(message: Message, index: Int, once: Boolean) = request<ImageData>("readerImages") {
-        val pictures = message.pictures ?: throw MailError("conflict")
-        val item = pictures.items.getOrNull(index) ?: throw MailError("conflict")
-        if (pictures.version.isBlank() || once && !item.remote) throw MailError("conflict")
-        account(message.accountId); put("action", "load")
-        put("messageId", message.id); put("version", pictures.version)
-        put("index", index); put("once", once)
-    }
+    suspend fun readerImage(message: Message, index: Int, once: Boolean, eligible: (() -> Boolean)? = null) =
+        request<ImageData>("readerImages", eligible = eligible) {
+            val pictures = message.pictures ?: throw MailError("conflict")
+            val item = pictures.items.getOrNull(index) ?: throw MailError("conflict")
+            if (pictures.version.isBlank() || once && !item.remote) throw MailError("conflict")
+            account(message.accountId); put("action", "load")
+            put("messageId", message.id); put("version", pictures.version)
+            put("index", index); put("once", once)
+        }
 
     private fun JsonObjectBuilder.file(message: Message, index: Int, info: AttachmentInfo) {
         account(message.accountId); put("messageId", message.id); put("index", index); put("fileVersion", info.version)

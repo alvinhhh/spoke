@@ -11,18 +11,41 @@ public sealed class ReaderVisit
     private Message[]? loaded;
     private bool settled;
     private (ThreadKey Key, long List)? kept;
+    // A replacement can keep the message ID while changing every image URL.
+    private HashSet<(string Id, string Version)>? current, included;
 
     // Can come before or after Start.
-    public void Open(ThreadKey? key) => opened = read = key;
+    public void Open(ThreadKey? key)
+    {
+        opened = read = key;
+        if (key != null) Include(key);
+    }
     public void Cancel() => opened = read = null;
 
     // Whether the person opened what the reader shows. This lasts for the whole visit.
     public bool Reads(ThreadKey key) => thread == key && read == key;
 
+    // Mail that a refresh adds is left out until the person opens the conversation again or asks for that mail.
+    public bool Includes(ThreadKey key, Message message) =>
+        thread == key && message.AccountId == key.AccountId && message.ThreadId == key.ThreadId &&
+        message.Pictures is { } layout && included?.Contains((message.Id, layout.Version)) == true;
+    public void Include(ThreadKey key)
+    {
+        if (thread == key && current != null) included = [.. current];
+    }
+    public void Include(ThreadKey key, Message message)
+    {
+        if (thread != key || message.AccountId != key.AccountId || message.ThreadId != key.ThreadId ||
+            message.Pictures is not { } layout) return;
+        var entry = (message.Id, layout.Version);
+        if (current?.Contains(entry) == true) included?.Add(entry);
+    }
+
     // The reader begins a visit.
     public void Start(ThreadKey? key)
     {
         (thread, loaded, settled) = (key, null, false);
+        current = included = null;
         if (opened != key) opened = null;
         if (read != key) read = null;
     }
@@ -30,7 +53,15 @@ public sealed class ReaderVisit
     // Also called after each refresh.
     public void Loaded(ThreadKey key, Message[] messages)
     {
-        if (thread == key && !settled) loaded = messages;
+        if (thread == key)
+        {
+            if (!settled) loaded = messages;
+            current = [];
+            foreach (var message in messages)
+                if (message.AccountId == key.AccountId && message.ThreadId == key.ThreadId && message.Pictures is { } layout)
+                    current.Add((message.Id, layout.Version));
+            included ??= [.. current];
+        }
         if (messages.Length == 0) Release([key]);
     }
 

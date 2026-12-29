@@ -1,3 +1,4 @@
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
@@ -19,6 +20,7 @@ internal sealed partial class Workspace
     private readonly PictureBudget pictureMemory = new(96L * 1024 * 1024);
     // The last conversation with pictures that the person opened.
     private ThreadKey? picturesOpened;
+    private bool windowActive, picturesActive;
 
     // Belongs to one full view of a message, and goes away with it.
     private sealed class LetterPictures(MessagePictures layout)
@@ -122,12 +124,26 @@ internal sealed partial class Workspace
 
     // Beside the list, a message can be shown only because its neighbor left. Nothing remote may load for that, not even when a
     // narrower window then turns it into a page. A page the person did open stays open while they write a reply.
+    // Mail that arrives in an open conversation waits too.
     private bool OpenedByPerson(Letter row)
     {
         var key = new ThreadKey(row.Message.AccountId, row.Message.ThreadId);
         if (viewed.Reads(key)) picturesOpened = key;
         else if (panes) picturesOpened = null;
-        return picturesOpened == key;
+        return picturesOpened == key && viewed.Includes(key, row.Message);
+    }
+
+    // Nothing remote is requested while the person can't be reading. Attached pictures still appear.
+    private bool PicturesActive => windowActive && !closed &&
+        AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Minimized };
+
+    // Coming back continues with what is still missing.
+    private void UpdatePicturesActive()
+    {
+        bool active = PicturesActive;
+        if (active == picturesActive) return;
+        picturesActive = active;
+        if (active) RefreshPictures();
     }
 
     private void WatchPictures()
@@ -144,6 +160,13 @@ internal sealed partial class Workspace
         }
         split.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, Changed);
         readerPane.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, Changed);
+        Activated += (_, e) =>
+        {
+            windowActive = e.WindowActivationState != WindowActivationState.Deactivated;
+            UpdatePicturesActive();
+        };
+        // A window can be activated before it is no longer minimized.
+        AppWindow.Changed += (_, _) => UpdatePicturesActive();
     }
 
     private void RefreshPictures()
@@ -234,7 +257,7 @@ internal sealed partial class Workspace
                     if (!Current()) return;
                 }
                 // A click during this pass counts for the next one.
-                bool once = set.Request.Once, remote = set.Request.Loads(set.Policy, OpenedByPerson(row));
+                bool once = set.Request.Once, remote = set.Request.Sends(set.Policy, OpenedByPerson(row), PicturesActive);
                 if (!set.Request.Keeps(set.Policy))
                     foreach (var slot in set.Slots.Where(slot => slot.Item.Remote)) slot.Clear(pictureMemory);
                 var waiting = Enumerable.Range(0, set.Slots.Length).Where(i => set.Slots[i] is { Waiting: true } slot &&
@@ -282,6 +305,8 @@ internal sealed partial class Workspace
                 try
                 {
                     if (!Current() || set.Stale) return;
+                    // The person can have left the window while this one waited. It stays blocked until they come back.
+                    if (slot.Item.Remote && !set.Request.Sends(set.Policy, OpenedByPerson(row), PicturesActive)) return;
                     var data = await store.LoadReaderImage(row.Message, index, once, ct);
                     if (!Current()) return;
                     var (bitmap, fit) = await DecodePicture(data, root.XamlRoot?.RasterizationScale ?? 1, ct);

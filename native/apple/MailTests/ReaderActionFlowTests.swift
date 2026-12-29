@@ -163,20 +163,66 @@ final class ReaderActionFlowTests: XCTestCase {
         }
     }
 
+    func testOnlyOpenedMessagesAndImageVersionsCanLoadAutomatically() async throws {
+        try await withInbox { mail, _ in
+            mail.search("800")
+            try await ready { !mail.fetching && mail.messages.last?.id == "q2" }
+            let key = try XCTUnwrap(mail.selection)
+            var earlier = try XCTUnwrap(mail.messages.first { $0.id == "q1" })
+            var latest = try XCTUnwrap(mail.messages.last)
+            let remote = PictureLayout.Item(offset: 0, alt: "Order", remote: true)
+            earlier.pictures = PictureLayout(version: "first", sender: nil, items: [remote])
+            latest.pictures = PictureLayout(version: "original", sender: nil, items: [remote])
+            mail.messages = [latest]
+            mail.markReadOnOpen = false
+            mail.readSelection()
+            XCTAssertTrue(mail.openedImages(in: latest))
+
+            // Backfill inserted a message. A second refresh changed the body in place.
+            let backfill = try XCTUnwrap(mail.beginThreadRead(key, showMobile: false))
+            mail.finishThreadRead(.success([earlier, latest]), for: key, generation: backfill)
+            XCTAssertFalse(mail.openedImages(in: earlier))
+            XCTAssertTrue(mail.openedImages(in: latest))
+            var replacement = latest
+            replacement.pictures = PictureLayout(version: "updated", sender: nil, items: [remote])
+            let update = try XCTUnwrap(mail.beginThreadRead(key, showMobile: false))
+            mail.finishThreadRead(.success([earlier, replacement]), for: key, generation: update)
+            XCTAssertFalse(mail.openedImages(in: replacement))
+            let scope = mail.imageScope(for: key)
+            mail.allowVisibleImages(in: scope, message: latest)
+            XCTAssertFalse(mail.openedImages(in: replacement))
+            mail.allowVisibleImages(in: scope, message: earlier)
+            XCTAssertTrue(mail.openedImages(in: earlier))
+            XCTAssertFalse(mail.openedImages(in: replacement))
+            mail.readSelection()
+            XCTAssertTrue(mail.openedImages(in: replacement))
+            mail.readerPresented = false
+            XCTAssertFalse(mail.openedImages(in: earlier))
+            XCTAssertFalse(mail.openedImages(in: replacement))
+        }
+    }
+
     func testCompactImageVisitWaitsForPresentationAndFollowsTheRequestedThreadOnly() async throws {
         try await withInbox { mail, _ in
             let key = try XCTUnwrap(mail.selection)
-            let messages = mail.messages
+            var messages = mail.messages
+            XCTAssertFalse(messages.isEmpty)
+            guard !messages.isEmpty else { return }
+            messages[0].pictures = PictureLayout(version: "first", sender: nil,
+                                                 items: [.init(offset: 0, alt: "Order", remote: true)])
             mail.messages = []
             let first = try XCTUnwrap(mail.beginThreadRead(key, showMobile: true))
             let refreshed = try XCTUnwrap(mail.beginThreadRead(key, showMobile: false))
             mail.finishThreadRead(.success(messages), for: key, generation: first)
             XCTAssertNil(mail.imageVisit)
+            XCTAssertFalse(mail.openedImages(in: messages[0]))
             XCTAssertFalse(mail.mobileThread)
             mail.finishThreadRead(.success(messages), for: key, generation: refreshed)
             XCTAssertTrue(mail.mobileThread)
             XCTAssertEqual(mail.imageVisit, key)
+            XCTAssertTrue(mail.openedImages(in: messages[0]))
             mail.leaveReader()
+            XCTAssertFalse(mail.openedImages(in: messages[0]))
             let cancelled = try XCTUnwrap(mail.beginThreadRead(key, showMobile: true))
             mail.leaveReader()
             mail.finishThreadRead(.success(messages), for: key, generation: cancelled)

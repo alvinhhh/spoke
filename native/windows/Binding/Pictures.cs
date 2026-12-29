@@ -66,6 +66,8 @@ public sealed class PictureRequest
     public void End() => Once = lasting = false;
 
     public bool Loads(ReaderImagePolicy? policy, bool opened) => Once || policy?.LoadsByItself == true && (lasting || opened);
+    // Checked again right before each remote request. A request waits while the person is in another window.
+    public bool Sends(ReaderImagePolicy? policy, bool opened, bool active) => active && Loads(policy, opened);
     // A failed policy read can keep displayed images but cannot authorize a new fetch.
     public bool Keeps(ReaderImagePolicy? policy) => Once || policy is not { LoadsByItself: false };
 }

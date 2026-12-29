@@ -83,35 +83,25 @@ private const val ImageDisclosure = "Remote images can reveal when you open a me
     val active = prefs.current() && reading()
     val version = prefs.revocation
     var once by remember(version, message.folder) { mutableStateOf<Set<Int>>(emptySet()) }
+    // Folding removes the image rows and their pixels. Drop just those one-time permissions too.
+    if (folded && once.isNotEmpty()) SideEffect { once = once.visibleImageGrants(visible) }
+    val later = prefs.arrivedLater(message)
     val policy = prefs.policy(message)
     var unchecked by remember(version) { mutableStateOf(false) }
     var attempt by remember { mutableIntStateOf(0) }
-    var choosing by remember(version) { mutableStateOf(false) }
     val currentReading by rememberUpdatedState(reading)
     // Only an open message on screen asks, and again if it changes, such as when it is marked read.
     // Embedded pictures need no permission.
-    if (active && !prefs.owner.sample && !prefs.revoking && visible.any { it.value.remote }) {
+    if (active && !later && !prefs.owner.sample && !prefs.revoking && visible.any { it.value.remote }) {
         LaunchedEffect(message, prefs.changes, version, attempt) {
             unchecked = !prefs.check(message) { currentReading() }
         }
     }
     val blocked = visible.filter { (index, image) -> image.access(policy, index in once) == ImageAccess.Blocked }
     val scope = rememberCoroutineScope()
-    if (choosing && active && policy?.onceOnly == false && !sender.isNullOrBlank()) {
-        val dismiss = { choosing = false }
-        AlertDialog(onDismissRequest = dismiss, title = { Text("Always load from $sender?") }, text = {
-            Text("Applies to mail from this address, but only for the image sites in this message. " +
-                "Images from any other site stay blocked.\n\n$ImageDisclosure")
-        }, confirmButton = {
-            TextButton(enabled = !prefs.busy, onClick = {
-                choosing = false
-                scope.launch { if (currentReading()) prefs.allow(message) }
-            }) { Text("Always load") }
-        }, dismissButton = { TextButton(onClick = dismiss) { Text("Cancel") } })
-    }
     Column(Modifier.padding(horizontal = Edge).padding(top = 4.dp, bottom = 12.dp)) {
         // Wait for the answer, so choices never flash above images that are already allowed.
-        if (blocked.isNotEmpty() && !prefs.owner.sample && (policy != null || unchecked)) {
+        if (blocked.isNotEmpty() && !prefs.owner.sample && (later || policy != null || unchecked)) {
             Text(ImageDisclosure, color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
             if (policy?.onceOnly == true) Text("Images in Spam and Trash never load automatically.",
                 color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
@@ -121,13 +111,25 @@ private const val ImageDisclosure = "Remote images can reveal when you open a me
                 TextButton(enabled = active, onClick = {
                     if (prefs.current() && reading()) once = once + blocked.map { it.index }
                 }) { Text("Load images once") }
-                if (policy?.onceOnly == false) {
-                    if (!sender.isNullOrBlank()) TextButton(enabled = active && !prefs.busy, onClick = { choosing = true }) {
-                        Text("Always load from $sender")
+                if (policy?.onceOnly == false) Box {
+                    var choosing by remember(version, active) { mutableStateOf(false) }
+                    TextButton(enabled = active && !prefs.busy, onClick = { choosing = true }) { Text("Always load…") }
+                    DropdownMenu(expanded = choosing, onDismissRequest = { choosing = false }) {
+                        if (!sender.isNullOrBlank()) DropdownMenuItem(enabled = !prefs.busy, text = {
+                            Text("Always load from $sender\nOnly images from sites in this message")
+                        }, onClick = {
+                            choosing = false
+                            scope.launch { if (currentReading()) prefs.allow(message) }
+                        })
+                        DropdownMenuItem(enabled = !prefs.busy, text = {
+                            Text("Always load in this account\nAll senders in ${prefs.owner.email} except Spam and Trash")
+                        }, onClick = {
+                            choosing = false
+                            scope.launch {
+                                if (currentReading() && prefs.policy(message)?.onceOnly == false) prefs.setAlways(true)
+                            }
+                        })
                     }
-                    TextButton(enabled = active && !prefs.busy, onClick = {
-                        scope.launch { if (reading()) prefs.setAlways(true) }
-                    }) { Text("Always load in this account") }
                 }
             }
         }

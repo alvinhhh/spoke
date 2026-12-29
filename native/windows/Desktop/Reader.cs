@@ -85,6 +85,8 @@ internal sealed partial class Workspace
         {
             ShowNewest();
             readerHasNewMessage = false;
+            if (shown?.Thread is ThreadKey key) viewed.Include(key);
+            RefreshPictures();
             UpdateCommands();
             return Task.CompletedTask;
         });

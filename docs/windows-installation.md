@@ -1,8 +1,39 @@
 # Windows installation
 
+## Direct download
+
+On x64 Windows 10 build 19041 or later, close Spoke and run `Spoke-Setup.exe`. Setup installs for the current user under `%LOCALAPPDATA%\Programs\Spoke\App` and creates Start menu and desktop shortcuts. It does not request administrator rights. Open **Spoke** from either shortcut.
+
+Run a newer setup file to update, or rerun the same version to repair. Setup stages a complete replacement before switching folders. If a shortcut with the same name points elsewhere, move it first. To remove the app and its shortcuts, close Spoke and choose **Settings → Apps → Installed apps → Spoke → Uninstall**. Accounts and local mail stay in `%LOCALAPPDATA%\SpokeMail`.
+
+For the portable build, extract the entire `Spoke-win-x64.zip` to a new folder and open `SpokeMail.exe`. Keep the runtime, engine, handoff executable and resources together. The portable build uses the same local profile as the installed app. Moving or deleting the extracted files leaves that profile on the PC. The separate development archive is `Spoke-win-x64-development.zip`.
+
+### Build and verify the direct downloads
+
+Use PowerShell 7.4+, NSIS 3.13 and 7-Zip with NSIS support. Start with the ZIP produced by `native/windows/build.ps1 -Distribution` after its dependency and notice checks. Use the matching release engine with `spoke-handoff.exe` next to it. The two client IDs are public registration values. The stable version must match the app assembly and dependency manifest.
+
+```powershell
+$direct = './native/windows/installer/direct'
+$archive = './native/windows/Desktop/bin/package/Spoke-win-x64.zip'
+$output = './dist/windows-1.0.0'
+& "$direct/test.ps1"
+& "$direct/pack.ps1" -Archive $archive -Output $output -Version 1.0.0 `
+    -Library ./target/x86_64-pc-windows-msvc/release/spoke.dll `
+    -GoogleClientId $env:GOOGLE_CLIENT_ID -MicrosoftClientId $env:MICROSOFT_CLIENT_ID
+& "$direct/verify.ps1" -Archive $archive -Output $output
+```
+
+Choose a new output directory. The packager writes an **unsigned** `Spoke-Setup.exe` and a byte-for-byte copy of `Spoke-win-x64.zip`. Verification extracts the installer without running it, checks the setup and uninstall manifests and versions, then compares the removal inventory and every payload hash with the original ZIP. These checks do not establish publisher trust.
+
+Pass `-MakeNSIS` to the packager or `-SevenZip` to the verifier if the tools are outside PATH. On macOS and Linux the [NSIS 3.13 bundle](https://github.com/electron-userland/electron-builder-binaries/releases/download/nsis%402.0.4/nsis-bundle-3.13.tar.gz) contains the `nsis-bundle/makensis` wrapper. Verify archive SHA-256 `c18e9ad9684cf4c5bbd7b768cbf1b056d40771d7bd9ae1b513346452decf89d2` before extracting. For an isolated compile and extraction test, run `test.ps1 -Archive <registered-zip>` with both tool paths. This test derives its references from the input and discards its outputs.
+
+Before release, test on a clean x64 Windows desktop as a standard user with a disposable profile. Check both shortcuts, repair, an upgrade that drops an obsolete file, refusal of an older build, and an update while Spoke is open. Confirm that uninstall removes the shortcuts and Installed apps entry and preserves the test profile. Reinstall and verify that the profile opens. Check the portable build separately.
+
+## MSIX installation
+
 For a signed x64 MSIX, open the file in App Installer, check the publisher and select **Install**. Launch **Spoke** from Start. An update needs the same package identity and a higher version. Use **Settings → Apps → Installed apps** to uninstall. Back up any local-only data first.
 
-The portable development build is `Spoke-win-x64-development.zip`. Distribution builds use `Spoke-win-x64.zip`. Extract the whole archive to a new folder and open `SpokeMail.exe`. Keep the runtime, engine, handoff executable and resources together. Test migration separately before switching an existing profile between ZIP and MSIX installations.
+Test migration separately before switching an existing profile between direct downloads and MSIX installations.
 
 ## Build an unsigned MSIX
 
@@ -46,7 +77,7 @@ The manifest requests full trust for the desktop app and access to the Windows A
 
 The unsigned result is for signing or submission. Before release, test the signed package on a clean Windows desktop without development tools or a separately installed Windows App Runtime. Check Start activation, WinUI styles, account sign-in, mail sync, handoff, restart, update with account retention and uninstall. Use test accounts and verify where the packaged app stores data. Packaging checks alone cannot establish these behaviors.
 
-## Direct distribution
+## Sign an MSIX for direct distribution
 
 Set `Publisher` to the exact subject of the trusted signing certificate, including `CN=`. On the authorized signing system, sign a copy with the approved signing service or [SignTool](https://learn.microsoft.com/en-us/windows/msix/package/sign-msix-package-guide). Use SHA-256 for the package digest and the RFC 3161 timestamp. Verify the signed copy with `signtool verify /pa /v <signed.msix>` and check the signer, timestamp and exit code before distribution. Keep the private key on the signing system. A locally trusted test certificate is suitable only for test devices.
 

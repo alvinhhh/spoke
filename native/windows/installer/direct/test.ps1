@@ -1,0 +1,110 @@
+#Requires -Version 7.4
+[CmdletBinding()]
+param(
+    [string] $Archive,
+    [switch] $Install,
+    [string] $MakeNSIS = 'makensis',
+    [string] $SevenZip = $(if ($IsWindows) { '7z' } else { '7zz' })
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'package.ps1')
+if ($Install -and !$Archive) { throw 'The installation test needs a distribution ZIP.' }
+
+function Assert-Rejected([scriptblock] $Action, [string] $Expected) {
+    try { & $Action }
+    catch {
+        if ($_.Exception.Message -notlike "*$Expected*") { throw }
+        return
+    }
+    throw "Expected rejection mentioning $Expected."
+}
+
+foreach ($version in '1.0.0', '1.65535.65535') { Assert-DirectVersion $version }
+foreach ($version in '0.1.1', '2.0.0', '1.01.0', '1.65536.1', '1.0.0.0', '1.0.0-preview', '1.2.3/other') {
+    Assert-Rejected { Assert-DirectVersion $version } 'stable'
+}
+$source = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'setup.nsi') -Raw
+if ($source -match '(?i)RMDir\s+/r|Delete\s+"[^"]*[*?]|HKLM|SpokeMail\\|RequestExecutionLevel\s+(admin|highest)') {
+    throw 'Unsafe removal scope or machine-wide setup operation.'
+}
+
+$temp = [IO.Directory]::CreateTempSubdirectory('spoke-direct-test-')
+try {
+    $dir = $temp.FullName
+    $fixture = Join-Path $dir 'Spoke-win-x64.zip'
+    $stage = Join-Path $dir 'stage'
+    $pack = Join-Path $PSScriptRoot 'pack.ps1'
+    $argsForBuild = @{
+        Archive = $fixture
+        Version = '1.0.0'
+        Library = (Join-Path $stage 'spoke.dll')
+        GoogleClientId = '000000000000-test.apps.googleusercontent.com'
+        MicrosoftClientId = '11111111-1111-4111-8111-111111111111'
+        Output = $dir
+        MakeNSIS = $MakeNSIS
+    }
+    Assert-Rejected { & $pack @argsForBuild } 'Refusing to replace'
+    $argsForBuild.Output = Join-Path $dir 'test output'
+    $bad = $argsForBuild.Clone()
+    $bad.Archive = Join-Path $dir 'Spoke-win-x64-development.zip'
+    Assert-Rejected { & $pack @bad } 'audited distribution'
+    $bad = $argsForBuild.Clone()
+    $bad.GoogleClientId = 'unregistered'
+    Assert-Rejected { & $pack @bad } 'Invalid Google'
+
+    foreach ($path in 'CON.dll', 'fr/com1.dll', '../other.dll', 'other.dll:secret', 'fr\image.png',
+            'file*.png', 'Spoke*.dll', 'odd$.dll', 'a=b.dll', 'APP.dll', 'app.dll/x.dll', 'FR/two.dll',
+            'link.dll', 'SpokeProbe.dll', 'other.exe', 'x.pfx', 'payload.ini', 'Uninstall.exe', 'profile.sqlite') {
+        $zip = [IO.Compression.ZipFile]::Open($fixture, 'Create')
+        try {
+            [void]$zip.CreateEntry('app.dll')
+            [void]$zip.CreateEntry('fr/one.dll')
+            $entry = $zip.CreateEntry($path)
+            if ($path -eq 'link.dll') { $entry.ExternalAttributes = 0xa1ff0000 }
+        } finally { $zip.Dispose() }
+        Assert-Rejected { Expand-DirectArchive $fixture $stage } 'ZIP'
+        if (Test-Path -LiteralPath $stage) { throw 'Extracted a rejected ZIP.' }
+        Remove-Item -LiteralPath $fixture
+    }
+    $zip = [IO.Compression.ZipFile]::Open($fixture, 'Create')
+    try {
+        foreach ($path in 'fr/one.dll', 'fr/two.dll', 'SpokeMail.deps.json') {
+            $writer = [IO.StreamWriter]::new($zip.CreateEntry($path).Open())
+            try { $writer.Write('{"runtimeTarget":{"name":"net11/win-x64"},"libraries":{"SpokeMail/1.0.1":{}}}') }
+            finally { $writer.Dispose() }
+        }
+    } finally { $zip.Dispose() }
+    if ((Expand-DirectArchive $fixture $stage) -ne 1) { throw 'Wrong installed size.' }
+    $inventory = Get-Content -LiteralPath (Join-Path $dir 'payload.ini')
+    if (($inventory -join ',') -cne '[Spoke.x64.v1],Managed=1,[Files],fr\=1,fr\one.dll=1,fr\two.dll=1,SpokeMail.deps.json=1') {
+        throw 'Wrong removal inventory.'
+    }
+    Assert-Rejected { & $pack @argsForBuild } 'Expected SpokeMail/1.0.0'
+    if (Test-Path -LiteralPath $argsForBuild.Output) { throw 'Published a rejected build.' }
+    Write-Output 'Direct installer version, registration, ZIP, inventory and output tests passed.'
+
+    if ($Archive) {
+        # The integration test takes its references from its input, so it can
+        # exercise the compiler offline. Release builds use independent inputs.
+        $reference = Join-Path $dir 'reference'
+        [void](Expand-DirectArchive $Archive $reference)
+        $assembly = Join-Path $reference 'SpokeMail.dll'
+        $ids = Read-SpokeRegistration $assembly
+        $argsForBuild.GoogleClientId = $ids.GoogleClientId
+        $argsForBuild.MicrosoftClientId = $ids.MicrosoftClientId
+        $argsForBuild.Library = Join-Path $reference 'spoke.dll'
+        $argsForBuild.Version = [Diagnostics.FileVersionInfo]::GetVersionInfo($assembly).ProductVersion.Split('+')[0]
+        Copy-Item -LiteralPath $Archive -Destination $fixture -Force
+        & $pack @argsForBuild | Out-Null
+        $verify = Join-Path $PSScriptRoot 'verify.ps1'
+        & $verify -Archive $Archive -Output $argsForBuild.Output -SevenZip $SevenZip
+        if ($Install) {
+            & (Join-Path $PSScriptRoot 'test-install.ps1') -Setup (Join-Path $argsForBuild.Output 'Spoke-Setup.exe') -Reference $reference
+        }
+        Assert-Rejected { & $pack @argsForBuild } 'Refusing to replace'
+        $portable = Join-Path $argsForBuild.Output 'Spoke-win-x64.zip'
+        [IO.File]::AppendAllText($portable, 'changed')
+        Assert-Rejected { & $verify -Archive $Archive -Output $argsForBuild.Output -SevenZip $SevenZip } 'portable ZIP changed'
+    }
+} finally { $temp.Delete($true) }

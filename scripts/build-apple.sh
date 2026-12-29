@@ -176,4 +176,8 @@ if [ "$spec" = registered.yml ] && [ "$platform" != test ]; then
   if [[ -z "$archive" ]]; then app="$derived/Build/Products/$config$suffix/Spoke.app"; fi
   python3 ../../scripts/apple_registration.py "$platform" "$config" "$app"
   python3 ../../scripts/check_msal.py "$derived/SourcePackages" --platform "$platform" --app "$app"
+  if [[ -n "$archive" ]]; then
+    python3 ../../scripts/apple_symbols.py "$platform" "$archive" \
+      ${SPOKE_MSAL_SYMBOLS:+--source "$SPOKE_MSAL_SYMBOLS"}
+  fi
 fi

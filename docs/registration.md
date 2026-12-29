@@ -215,6 +215,10 @@ SPOKE_ARCHIVE_PATH="$out/iOS.xcarchive" scripts/build-apple.sh ios Release
 python3 scripts/apple_export.py ios "$out/iOS.xcarchive" "$out/iOS"
 ```
 
+Each archive includes MSAL crash symbols. The build downloads the matching [Microsoft symbol ZIP](https://github.com/AzureAD/microsoft-authentication-library-for-objc/releases/tag/2.19.2) and checks its SHA-256 and framework UUIDs. For an offline build, point `SPOKE_MSAL_SYMBOLS` at an absolute directory containing `MSAL-iOS.framework.dSYM.zip` or `MSAL-macOS.framework.dSYM.zip`. If the download failed after Xcode created the archive, run `python3 scripts/apple_symbols.py ios "$out/iOS.xcarchive" --source "$SPOKE_MSAL_SYMBOLS"` before export. The symbols stay in the archive, outside the app.
+
+For each new App Store Connect upload, increment `CURRENT_PROJECT_VERSION` in [project.yml](../native/apple/project.yml) before archiving. The export preserves that build number.
+
 If Xcode needs to register bundle IDs or request profiles, the team owner can enable `SPOKE_ALLOW_PROVISIONING=1` for archive creation and pass `--allow-provisioning` to the export command. Both can change the developer account. Without these switches, supply the profiles in advance.
 
 The export checks client IDs, callbacks, signatures, certificates, entitlements and provisioning profiles. For a direct Mac download choose a DMG or ZIP. Run these steps with the Mac environment above. The commands that submit a file to Apple require authorization from the team.

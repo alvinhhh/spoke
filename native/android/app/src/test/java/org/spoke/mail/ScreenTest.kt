@@ -2036,6 +2036,18 @@ class ScreenTest {
         assertTrue(fake.operations("connect").isEmpty())
     }
 
+    @Test fun aBrokenBackgroundSchedulerDoesNotBlockOpeningMail() {
+        start {
+            fake.install(sample = false)
+            settings = Settings(sample = false)
+            backgroundUnavailable = true
+        }
+        quote.assertIsDisplayed()
+        shown("Keep Spoke open")
+        quote.performClick()
+        rule.onNode(hasText("Reply") and hasClickAction()).assertIsDisplayed()
+    }
+
     @Test fun switcherOffersRegistrationWithoutMixingSampleAndRealMail() {
         start { fake.install(sample = false); settings = Settings(sample = false) }
         rule.onNodeWithContentDescription("Switch account").assert(hasStateDescription("All accounts")).performClick()

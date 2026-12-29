@@ -1311,6 +1311,33 @@ class MailboxTest {
         assertNull(vm.trouble("work", "old"))
     }
 
+    @Test fun aFailedOverviewRecoversWithoutAnotherEditOrVersionChange() = runTest {
+        for (newVersion in listOf(false, true)) {
+            val host = testHost()
+            val vm = open(host)
+            val visible = launch { vm.foreground() }
+            runCurrent()
+            val queued = Outbox("work", "later", "Scheduled", NOW + 100, "queued", "send-1")
+            host.fake.outbox["later"] = queued
+            host.fake.failures["mailboxOverview"] = "storage"
+            if (newVersion) {
+                host.fake.changed(emptyList())
+                advanceTimeBy(2500)
+            } else host.engine.outboxEdited.emit("work")
+            runCurrent()
+            assertEquals("storage", vm.boxProblem)
+            assertTrue(vm.outbox.isEmpty())
+            val reads = host.fake.operations("mailboxOverview").size
+
+            host.fake.failures.remove("mailboxOverview")
+            advanceTimeBy(2500); runCurrent()
+            assertEquals(reads + 1, host.fake.operations("mailboxOverview").size)
+            assertNull(vm.boxProblem)
+            assertEquals(listOf(queued), vm.outbox)
+            visible.cancelAndJoin()
+        }
+    }
+
     @Test fun aChangeDuringADraftReadIsNotLostOrRepeatedForEachPage() = runTest {
         val io = GatedDispatcher()
         val host = TestHost(backgroundScope, io) { 0 }

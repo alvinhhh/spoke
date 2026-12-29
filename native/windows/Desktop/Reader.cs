@@ -1403,11 +1403,12 @@ internal sealed partial class Workspace
     {
         var store = mail;
         var editor = composer;
-        var draft = await outboxEdits.Cancel(store, item, verify);
-        if (store != mail) return;
-        RetireSendTicket(item);
-        if (closing) return;
-        await Rewrite(store, editor, draft, here == null ? null : (item, here));
+        await outboxEdits.Cancel(store, item, verify, async draft =>
+        {
+            if (store != mail) return;
+            RetireSendTicket(item);
+            if (!closing) await Rewrite(store, editor, draft, here == null ? null : (item, here));
+        });
     }
 
     private void SendUnchanged(Mail store, Outgoing item, bool move)
@@ -1467,13 +1468,14 @@ internal sealed partial class Workspace
             Notify("The delivery state of this message just changed.");
             return;
         }
-        if (!await outboxEdits.Abandon(store, item, send.InternetId, async () =>
+        await outboxEdits.Abandon(store, item, send.InternetId, async () =>
             await Ask("Edit this message again?", "The provider may already have delivered it. Check Sent first. Sending it again can deliver a second copy.",
-                "Edit again", safe: false) && store == mail && ReferenceEquals(composer, editor))) return;
-        if (store != mail) return;
-        RetireSendTicket(item);
-        if (closing) return;
-        await Rewrite(store, editor, await store.OpenDraft(item.AccountId, item.DraftId));
+                "Edit again", safe: false) && store == mail && ReferenceEquals(composer, editor), async () =>
+        {
+            if (store != mail) return;
+            RetireSendTicket(item);
+            if (!closing) await Rewrite(store, editor, await store.OpenDraft(item.AccountId, item.DraftId));
+        });
     }
 
     private async Task Rewrite(Mail store, Editing? editor, Draft draft, (Outgoing Item, Func<bool> Here)? reply = null)

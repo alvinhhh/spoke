@@ -20,6 +20,8 @@ internal static class SendUndoTests
         ("close waits for Undo or Cancel and edit behind an earlier local write", CloseDuringCancellation),
         ("keeping the window open explains where a withdrawn message went", KeepOpenAfterCancellation),
         ("an attachment keeps the editor open without losing another message’s withdrawal", CloseDuringFileChoice),
+        ("close during draft reopening remembers the completed withdrawal", CloseDuringReopen),
+        ("a failed file read while close waits keeps the draft open", FileFailureDuringClose),
         ("close respects the confirmed send time and the imminent send prompt", CloseDuringReschedule),
         ("close waits for the withdrawal receipt without waiting for sync", CloseDuringRecovery),
         ("close checks all accepted Outbox changes and ignores a dismissed picker", CloseWithSeveralEdits),
@@ -354,6 +356,61 @@ internal static class SendUndoTests
         picker.SetResult([]);
         await adding;
         That(!editor.Attaching && OnlyCancels(engine, 1), "Cancel files leaves the withdrawal alone");
+    }
+
+    private static async Task CloseDuringReopen()
+    {
+        foreach (var op in new[] { "undo", "cancel", "abandon" })
+        {
+            var engine = new Recorder(new Script().On("cancelSend", _ => Letter).On("abandon", _ => new { }));
+            await using var mail = new Mail(engine);
+            var edits = new OutboxEdits();
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var resume = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task Show() { entered.SetResult(); return resume.Task; }
+            Task edit = op switch
+            {
+                "undo" => edits.Undo(new(mail, Queued, Letter, () => Start), _ => Show()),
+                "cancel" => edits.Cancel(mail, Queued, reopen: _ => Show()),
+                _ => edits.Abandon(mail, Queued with { State = "uncertain" }, "message", () => Task.FromResult(true), Show)
+            };
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            That(!edits.Busy, "Account changes do not wait on the editor");
+            var settle = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            OutboxEdits.Receipt result = default;
+            var close = edits.CanClose(() => settle.Task, () => Task.FromResult(false), receipt => result = receipt);
+            resume.SetResult();
+            await edit;
+            settle.SetResult();
+            That(!await close && result == new OutboxEdits.Receipt(Drafts: 1), op + " is visible after Keep open");
+            That(await edits.CanClose(() => Task.CompletedTask, () => Task.FromResult(true), receipt => result = receipt)
+                && result == default, "The next close has no stale draft");
+            That(op == "abandon" ? engine.Calls.Length == 1 && engine.Calls[0].Op == "abandon" : OnlyCancels(engine, 1), "Only one withdrawal");
+        }
+    }
+
+    private static async Task FileFailureDuringClose()
+    {
+        foreach (var fails in new[] { true, false })
+        {
+            var engine = new Recorder(new Script().On("cancelSend", _ => Letter));
+            await using var mail = new Mail(engine);
+            var editor = new DraftSession(mail, Letter with { Id = "d2" }, "kim@work.example", stored: true);
+            var picker = new TaskCompletionSource<IncomingFile[]>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var files = editor.AddFiles(() => picker.Task);
+            var edits = new OutboxEdits();
+            var confirm = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var cancel = edits.Cancel(mail, Queued, () => confirm.Task);
+            OutboxEdits.Receipt result = default;
+            var close = edits.CanClose(() => Task.CompletedTask, () => editor.FlushForClose(() => true, files),
+                receipt => result = receipt);
+            picker.SetResult(fails ? [new("broken.txt", "text/plain", _ => Task.FromResult(1L), _ => throw new IOException())] : []);
+            That(((await files).Failure != null) == fails && !editor.Attaching, "The file picker has finished");
+            confirm.SetResult(true);
+            That((await cancel).Matches(Letter) && await close != fails && result.Drafts == 1,
+                "A failed attachment blocks exit, a dismissed picker does not");
+            That(await editor.FlushForClose(() => true), "The user can close after seeing the failure");
+        }
     }
 
     private static async Task CloseDuringCancellation()

@@ -19,6 +19,7 @@ internal sealed partial class Workspace
         InfoBar FileProgress, Grid Sources, Border SourceFile, Action<bool> AddCopies)
     {
         public TextBox? LastField { get; set; }
+        public Task<AddedFiles>? AddingFiles { get; set; }
         public TextBox EditingField => LastField is { IsLoaded: true, Visibility: Visibility.Visible, IsEnabled: true } active
             ? active : Body;
         // The message above the draft, whether the window has room for it, and whether someone hid it.
@@ -1307,9 +1308,20 @@ internal sealed partial class Workspace
         var store = undo.Store;
         var editor = composer;
         if (closing || store != mail) throw new OperationCanceledException();
-        Draft draft;
-        try { draft = await outboxEdits.Undo(undo); }
-        catch (Exception e) when (e is not (OperationCanceledException or ObjectDisposedException))
+        bool withdrawn = false;
+        async Task ReopenDraft(Draft draft)
+        {
+            withdrawn = true;
+            if (store != mail) return;
+            RetireSendTicket(undo.Item);
+            if (closing) return;
+            // The send reports a failed refresh itself.
+            try { await refresh; }
+            catch (Exception e) when (e is not ObjectDisposedException) { }
+            await Rewrite(store, editor, draft);
+        }
+        try { await outboxEdits.Undo(undo, ReopenDraft); }
+        catch (Exception e) when (!withdrawn && e is not (OperationCanceledException or ObjectDisposedException))
         {
             if (closing || store != mail) throw new OperationCanceledException();
             // Retry names the same ticket, so it can't reach a later send of this draft.
@@ -1318,11 +1330,6 @@ internal sealed partial class Workspace
                 "Open Outbox", () => OpenSendingOutbox(store, undo.Item.AccountId));
             throw new OperationCanceledException();
         }
-        if (closing || store != mail) throw new OperationCanceledException();
-        // The send reports a failed refresh itself.
-        try { await refresh; }
-        catch (Exception e) when (e is not ObjectDisposedException) { }
-        await Rewrite(store, editor, draft);
     }
 
     private async Task OpenSendingOutbox(Mail store, string account)
@@ -1469,6 +1476,7 @@ internal sealed partial class Workspace
     {
         bool inside = HasFocus(open.FileProgress);
         open.FileProgress.IsOpen = false;
+        open.FileProgress.IsClosable = false;
         return inside;
     }
 
@@ -1491,13 +1499,18 @@ internal sealed partial class Workspace
             if (bar.IsOpen) bar.Message = text;
             else Say(bar, text, action: Action("Cancel", "Cancel adding files", Do(() => session.CancelAttaching(batch))));
         }
-        var pending = session.AddFiles(PickFiles, Reading);
+        var pending = open.AddingFiles = session.AddFiles(PickFiles, Reading);
         var owner = session.FileBatch;
         AddedFiles added;
         try { added = await pending; }
-        catch (Exception) when (!Here(owner)) { return; }
+        catch (Exception e)
+        {
+            if (composer != open || session.FileBatch != owner) return;
+            added = new([], e);
+        }
         finally
         {
+            if (open.AddingFiles == pending) open.AddingFiles = null;
             if (composer == open && session.FileBatch == owner)
             {
                 bool inside = ClearFileProgress(open);
@@ -1505,10 +1518,21 @@ internal sealed partial class Workspace
                 if (inside && !closing) Enter(open.Body);
             }
         }
-        if (!Here(owner) || added.Missing is not { Length: > 0 } missing) return;
-        var result = missing is [var file] ? $"{file.Name} wasn’t added." : $"{missing.Length} files weren’t added.";
-        if (added.Failure is Exception e) Notify($"{result} {Explain(e)}", InfoBarSeverity.Error);
-        else Notify(result);
+        if (composer != open || session.FileBatch != owner) return;
+        if (added.Missing.Length == 0 && added.Failure == null) return;
+        var result = added.Missing switch
+        {
+            [] => "Couldn’t choose files.",
+            [var file] => $"{file.Name} wasn’t added.",
+            _ => $"{added.Missing.Length} files weren’t added."
+        };
+        if (added.Failure is Exception failure)
+        {
+            bar.IsClosable = true;
+            Say(bar, $"{result} {Explain(failure)}", InfoBarSeverity.Error);
+            bar.StartBringIntoView();
+        }
+        else if (!closing) Notify(result);
     }
 
     private async Task<IncomingFile[]> PickFiles()

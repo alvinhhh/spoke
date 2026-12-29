@@ -20,6 +20,7 @@ internal sealed class OutboxEdits
     }
 
     private readonly HashSet<Task<Receipt>> pending = [];
+    private int reopening;
     public bool Busy => pending.Count != 0;
 
     // Capture before dismissing dialogs or waiting for other edits. A refusal during either
@@ -34,25 +35,29 @@ internal sealed class OutboxEdits
 
     public async Task<bool> CanClose(Func<Task> settle, Func<Task<bool>> ready, Action<Receipt> onEdits)
     {
+        // A withdrawal can already be committed while the editor waits on the sender
+        // or a refreshed list. Include it without making shutdown wait for the UI.
+        var opening = reopening;
         var edits = Drain();
         await settle();
         var result = await edits;
         // While closing, normal continuations skip reopening the editor.
         // Keep the receipt in case the user cancels a later close prompt.
-        onEdits(result);
+        onEdits(result with { Drafts = result.Drafts + opening });
         return result.Issue == null && await ready();
     }
 
-    private async Task<T> Track<T>(Func<Task<T>> edit, Func<Exception, string> problem, Func<T, Receipt>? success = null)
+    private async Task<T> Track<T>(Func<Task<T>> edit, Func<Exception, string> problem, Func<T, Receipt>? success = null,
+        Func<T, Task>? reopen = null)
     {
         var result = new TaskCompletionSource<Receipt>(TaskCreationOptions.RunContinuationsAsynchronously);
         pending.Add(result.Task);
         Receipt receipt = default;
+        T value;
         try
         {
-            var value = await edit();
+            value = await edit();
             if (success != null) receipt = success(value);
-            return value;
         }
         catch (Exception e)
         {
@@ -64,18 +69,26 @@ internal sealed class OutboxEdits
             pending.Remove(result.Task);
             result.SetResult(receipt);
         }
+        if (receipt.Drafts != 0 && reopen != null)
+        {
+            reopening += receipt.Drafts;
+            try { await reopen(value); }
+            finally { reopening -= receipt.Drafts; }
+        }
+        return value;
     }
 
     public static string UndoIssue(SendUndo undo) => undo.Late ? "Too late to undo. Check Outbox and Sent."
         : "Undo status unknown. Check Drafts, Outbox and Sent before sending again.";
 
-    public Task<Draft> Undo(SendUndo undo) => Track(undo.Withdraw, _ => UndoIssue(undo), _ => new(Drafts: 1));
+    public Task<Draft> Undo(SendUndo undo, Func<Draft, Task>? reopen = null) =>
+        Track(undo.Withdraw, _ => UndoIssue(undo), _ => new(Drafts: 1), reopen);
 
-    public Task<Draft> Cancel(Mail store, Outgoing item, Func<Task<bool>>? verify = null) => Track(async () =>
+    public Task<Draft> Cancel(Mail store, Outgoing item, Func<Task<bool>>? verify = null, Func<Draft, Task>? reopen = null) => Track(async () =>
     {
         if (verify != null && !await verify()) throw new MailException("conflict");
         return await store.CancelSend(item);
-    }, _ => "Couldn’t confirm cancellation. Check Drafts, Outbox and Sent.", _ => new(Drafts: 1));
+    }, _ => "Couldn’t confirm cancellation. Check Drafts, Outbox and Sent.", _ => new(Drafts: 1), reopen);
 
     public static string TimeIssue(Exception e) => e switch
     {
@@ -92,12 +105,13 @@ internal sealed class OutboxEdits
             return await store.RescheduleSend(item, at);
         }, TimeIssue, moved => new(TimeChanged: moved != null));
 
-    public Task<bool> Abandon(Mail store, Outgoing item, string internetId, Func<Task<bool>> confirm) => Track(async () =>
+    public Task<bool> Abandon(Mail store, Outgoing item, string internetId, Func<Task<bool>> confirm, Func<Task>? reopen = null) => Track(async () =>
     {
         if (!await confirm()) return false;
         await store.Abandon(item.AccountId, item.DraftId, internetId);
         return true;
-    }, _ => "Couldn’t confirm the return to Drafts. Check Drafts, Outbox and Sent.", changed => new(Drafts: changed ? 1 : 0));
+    }, _ => "Couldn’t confirm the return to Drafts. Check Drafts, Outbox and Sent.", changed => new(Drafts: changed ? 1 : 0),
+        reopen == null ? null : _ => reopen());
 
     public Task Retry(Mail store, string account) => Track(async () =>
     {

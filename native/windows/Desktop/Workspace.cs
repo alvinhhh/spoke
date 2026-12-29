@@ -583,6 +583,7 @@ internal sealed partial class Workspace : Window
         closing = true;
         endPositioning?.Invoke();
         var editor = composer;
+        var files = editor?.AddingFiles;
         bool editable = editor?.Pane.IsEnabled == true;
         if (editor != null) editor.Pane.IsEnabled = false;
         timer.Stop();
@@ -596,7 +597,7 @@ internal sealed partial class Workspace : Window
         OutboxEdits.Receipt receipt = default;
         try
         {
-            leave = await outboxEdits.CanClose(FinishEdits, ReadyToClose, result => receipt = result);
+            leave = await outboxEdits.CanClose(FinishEdits, () => ReadyToClose(editor, files), result => receipt = result);
         }
         catch (Exception e)
         {
@@ -649,7 +650,7 @@ internal sealed partial class Workspace : Window
         Close();
     }
 
-    private async Task<bool> ReadyToClose()
+    private async Task<bool> ReadyToClose(Editing? editor, Task<AddedFiles>? files)
     {
         if (composer is Editing open)
         {
@@ -661,7 +662,8 @@ internal sealed partial class Workspace : Window
                     if (!await Ask("Close before confirming discard?", "The draft may still appear in Drafts.",
                         "Close anyway", "Keep open", safe: false)) return false;
                 }
-                else if (!await open.Session.FlushForClose(() => composer == open && !finishing)) return false;
+                else if (!await open.Session.FlushForClose(() => composer == open && !finishing,
+                    ReferenceEquals(open, editor) ? files : null)) return false;
             }
             catch (Exception e) when (e is not ObjectDisposedException)
             {

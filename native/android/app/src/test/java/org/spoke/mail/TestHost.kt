@@ -68,6 +68,7 @@ internal open class TestHost(
     val google = FakeSignIn()
     val microsoft = FakeSignIn()
     val scheduled = mutableListOf<Long?>()
+    var backgroundUnavailable = false
     var settings = Settings(sample = true)
     override val auth = Authorization(ledger, mapOf(Provider.gmail to google, Provider.graph to microsoft), scope, io)
     override val resolver: ContentResolver get() = error("No files in this test")
@@ -77,8 +78,11 @@ internal open class TestHost(
     }
     override suspend fun settings() = settings
     override fun save(settings: Settings) { this.settings = settings }
-    override fun schedule(sample: Boolean, due: Long?) { scheduled += due }
-    override fun unschedule(sample: Boolean) {}
+    override fun schedule(sample: Boolean, due: Long?) {
+        check(!backgroundUnavailable)
+        scheduled += due
+    }
+    override fun unschedule(sample: Boolean) { check(!backgroundUnavailable) }
     override fun now() = NOW + clock()
     override fun elapsed() = 1000 + clock()
 }

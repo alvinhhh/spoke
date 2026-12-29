@@ -722,6 +722,106 @@ class SendUndoTest {
         }
     }
 
+    @Test fun aCommittedRetryWakesDeliveryAndRefreshesTheReplacementEvenIfTheReplyIsLost() = runTest {
+        for (lost in listOf(false, true)) {
+            val store = HeldStore()
+            val host = TestHost(backgroundScope, store) { 0 }
+            val window = CoroutineScope(backgroundScope.coroutineContext + Job())
+            val vm = open(host, window)
+            if (lost) host.fake.loseReply += "retry"
+            store.holding = true
+            vm.retry("work"); runCurrent()
+            store.holding = false
+            val next = open(host)
+            assertTrue(next.outbox.isEmpty())
+            val reads = host.fake.operations("mailboxOverview").size
+
+            // Run the store call, then close before its result reaches the window.
+            store.release()
+            assertEquals(JsonPrimitive("work"), host.fake.operations("retry").single()["accountId"])
+            // FakeEngine records Retry but leaves its effect on delivery to the test.
+            val queued = Outbox("work", "again", "Retry", NOW, "queued", "send-1")
+            host.fake.outbox["again"] = queued
+            window.cancel(); runCurrent()
+            assertEquals(listOf(NOW), host.scheduled)
+            assertEquals(reads + 1, host.fake.operations("mailboxOverview").size)
+            assertEquals(listOf(queued), next.outbox)
+            assertEquals(1, host.fake.operations("retry").size)
+            assertTrue(host.fake.operations("queue").isEmpty())
+            assertNull(vm.notice)
+            assertNull(next.notice)
+        }
+    }
+
+    private fun TestScope.withoutBackgroundWork() = testHost().apply { backgroundUnavailable = true }
+
+    @Test fun aFailedWakeCannotHideUndoOrLeaveAQueuedMessageOpenForEditing() = runTest {
+        val host = withoutBackgroundWork()
+        val vm = open(host)
+        val draft = prepare(vm, "Wake unavailable")
+        vm.send(); runCurrent()
+        assertNull(vm.editor)
+        val undo = requireNotNull(vm.sendUndo)
+        assertSame(undo, vm.notice)
+        assertEquals(draft.id, vm.outbox.single().draftId)
+        undo.perform(); runCurrent()
+        assertEquals(draft, vm.editor?.draft)
+        assertTrue(vm.outbox.isEmpty())
+        assertEquals(1, host.fake.operations("queue").size)
+        assertEquals(1, host.fake.operations("cancelSend").size)
+    }
+
+    @Test fun aFailedWakeStillRefreshesTheOutboxAfterRetry() = runTest {
+        val host = withoutBackgroundWork()
+        val vm = open(host)
+        val queued = Outbox("work", "again", "Retry", NOW, "queued", "send-1")
+        host.fake.outbox["again"] = queued
+        vm.retry("work"); runCurrent()
+        assertEquals(listOf(queued), vm.outbox)
+        assertEquals(1, host.fake.operations("retry").size)
+        assertEquals("Keep Spoke open. Background updates are unavailable.", vm.notice?.text)
+        vm.notice = null
+        assertNull(vm.notice)
+    }
+
+    @Test fun aFailedWakeDoesNotLeaveTheOriginalSendTimeOrUndoTicketActive() = runTest {
+        val host = withoutBackgroundWork()
+        val vm = open(host)
+        prepare(vm, "Later", due = NOW + 3600)
+        vm.send(); runCurrent()
+        val old = vm.outbox.single()
+        val undo = requireNotNull(vm.sendUndo)
+        assertSame(undo, vm.notice)
+        vm.reschedule(old, NOW + 7200); runCurrent()
+        undo.perform(); runCurrent()
+        val moved = vm.outbox.single()
+        assertEquals(NOW + 7200, moved.due)
+        assertNotEquals(old.ticket, moved.ticket)
+        assertTrue(host.fake.operations("cancelSend").isEmpty())
+        assertNull(vm.editor)
+    }
+
+    @Test fun retryIgnoresStaleAndDuplicateTapsAndWakesOnceAfterALostReply() = runTest {
+        val host = testHost()
+        val window = CoroutineScope(backgroundScope.coroutineContext + Job())
+        val vm = open(host, window)
+        vm.retry("unknown")
+        vm.narrow("work")
+        vm.retry("personal")
+        runCurrent()
+        assertTrue(host.fake.operations("retry").isEmpty())
+        val reads = host.fake.operations("mailboxOverview").size
+        host.fake.loseReply += "retry"
+        vm.retry("work"); vm.retry("work"); runCurrent()
+        assertEquals(listOf(NOW), host.scheduled)
+        assertEquals(reads + 1, host.fake.operations("mailboxOverview").size)
+        assertEquals(MailError("storage").description, vm.notice?.text)
+        window.cancel()
+        vm.retry("work"); runCurrent()
+        assertEquals(JsonPrimitive("work"), host.fake.operations("retry").single()["accountId"])
+        assertEquals(listOf(NOW), host.scheduled)
+    }
+
     @Test fun aSendCallbackFromAClosedWindowCannotSubmitTheDraft() = runTest {
         val host = testHost()
         val window = CoroutineScope(backgroundScope.coroutineContext + Job())

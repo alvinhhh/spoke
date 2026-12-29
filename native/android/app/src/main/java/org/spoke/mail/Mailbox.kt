@@ -22,6 +22,17 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 
+// WorkManager can be unavailable after a change is already saved. Keep
+// foreground mail and Undo independent of background scheduling.
+private inline fun backgroundUpdate(action: () -> Unit): Notice? = try {
+    action()
+    null
+} catch (e: CancellationException) {
+    throw e
+} catch (_: RuntimeException) {
+    Notice("Keep Spoke open. Background updates are unavailable.")
+}
+
 /** Reopens the same store after account changes or a failed launch. */
 internal class Shell(private val host: Host, initialTap: ReminderTap? = null, unavailable: Boolean = false) : ViewModel() {
     companion object {
@@ -56,11 +67,11 @@ internal class Shell(private val host: Host, initialTap: ReminderTap? = null, un
         scope.launch {
             try {
                 val settings = host.settings()
-                if (!settings.sample) host.unschedule(true)
+                val cleanup = if (settings.sample) null else backgroundUpdate { host.unschedule(true) }
                 val engine = host.engine(settings.sample)
                 val accounts = engine.accountsForStore(settings.sample)
                 host.save(settings)
-                if (accounts.isNotEmpty()) host.schedule(settings.sample)
+                val scheduling = if (accounts.isEmpty()) null else backgroundUpdate { host.schedule(settings.sample) }
                 // Resolve before publishing a window or reading the combined inbox.
                 var reminderAccount: String? = null
                 while (pendingTap != null) {
@@ -76,7 +87,7 @@ internal class Shell(private val host: Host, initialTap: ReminderTap? = null, un
                 }
                 mailbox = Mailbox(host, engine, scope, settings, accounts, reminderAccount, ::open).also {
                     if (returnToSettings && reminderAccount == null) it.show(Place.Settings)
-                    it.notice = notice
+                    it.notice = notice ?: scheduling ?: cleanup
                 }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { problem = e.description() }
@@ -212,6 +223,7 @@ internal class Mailbox(
     var place by mutableStateOf(Place.Mail); private set
     private var beneath = Place.Mail
     private var otherNotice by mutableStateOf<Notice?>(null)
+    private var backgroundNotice by mutableStateOf<Notice?>(null)
     private val backInInbox = Notice("Back in Inbox")
     private fun inMailScope(key: ThreadKey) =
         account(key.accountId) != null && (filter == null || filter == key.accountId)
@@ -221,10 +233,12 @@ internal class Mailbox(
     }) { finishSendNotice(it, performed = true) }
     val sendUndo: Notice? get() = sendNotices.current
     var notice: Notice?
-        get() = otherNotice ?: sendUndo ?: mailActions.current
+        get() = otherNotice ?: sendUndo ?: mailActions.current ?: backgroundNotice
         set(value) {
             if (value != null || otherNotice != null) otherNotice = value
-            else sendUndo?.let(sendNotices::take) ?: mailActions.current?.let(mailActions::dismiss)
+            else if (sendUndo != null) sendUndo?.let(sendNotices::take)
+            else if (mailActions.current != null) mailActions.current?.let(mailActions::dismiss)
+            else backgroundNotice = null
         }
     fun finishSendNotice(shown: Notice, performed: Boolean): Boolean {
         if (notice !== shown) return false
@@ -331,6 +345,9 @@ internal class Mailbox(
                     }
                     loadBoxes()
                     watchedVersion = changes.version
+                } else if (boxProblem != null) {
+                    // The last read may have missed the first queued message.
+                    if (boxes?.isActive != true) loadBoxes()
                 } else if (outbox.isNotEmpty()) {
                     // Waiting for a scheduled send needn't reread every draft excerpt.
                     val view = draftView
@@ -806,7 +823,7 @@ internal class Mailbox(
     fun snooze(target: Target, until: Long, label: String) {
         if (until <= now()) { notice = Notice("Choose a future time."); return }
         perform(target, "Snoozed until $label", "snoozed until $label", hides = true, closes = true) { engine.snooze(it, until) }
-        host.schedule(sample, until)
+        scheduleWake(until)
     }
     fun swipe(row: Row, swipe: Swipe) {
         if (selected != null) return
@@ -1214,7 +1231,7 @@ internal class Mailbox(
                             staleFollowUpRows += key
                         if (opened == key) followUps = followUps.filterNot { it.draftId == item.draftId }
                         val deadline = if (undo == null) due else item.due
-                        if (deadline != null && deadline > now()) host.schedule(sample, deadline)
+                        if (deadline != null && deadline > now()) scheduleWake(deadline)
                         if (undo == null) offerFollowUpUndo(key, item, due, result.receipt)
                     }
                 }
@@ -1851,7 +1868,7 @@ internal class Mailbox(
         }, unconfirmed = unknown@{
             // A lost reply can hide a committed send. Wake the worker without queuing again.
             expectSend(current.account.id, sendAt ?: (now() + undoSend.seconds))
-            if (reminder != null) host.schedule(sample, reminder)
+            if (reminder != null) scheduleWake(reminder)
             if (notifyReplacement(current.account.id)) return@unknown
             if (editor === current) closed() else refreshBoxes()
             notice = Notice("Send status unknown. Check Outbox and Sent before sending again.", "Open Outbox") {
@@ -1860,7 +1877,7 @@ internal class Mailbox(
         }) { item ->
             if (item.state == "queued") {
                 expectSend(item.accountId, item.due)
-                if (reminder != null) host.schedule(sample, reminder)
+                if (reminder != null) scheduleWake(reminder)
             }
             if (notifyReplacement(item.accountId)) return@send
             if (item.state == "submitted") {
@@ -1881,9 +1898,12 @@ internal class Mailbox(
             }
         }
     }
+    private fun scheduleWake(due: Long? = null) {
+        backgroundUpdate { host.schedule(sample, due) }?.let { backgroundNotice = it }
+    }
     private fun expectSend(accountId: String, due: Long) {
-        host.schedule(sample, due)
         if (!sample) sync.expect(accountId, due)
+        scheduleWake(due)
     }
     private var takeBackVersion = 0L
     private var changingSends by mutableStateOf(emptySet<Outbox>())
@@ -1987,7 +2007,26 @@ internal class Mailbox(
         takeBack(send.accountId, "The message is in Drafts.") { engine.abandon(send) }
     }
     fun dismissLostEdits(accountId: String) = work { engine.dismissLostEdits(accountId); sync.reread(accountId) }
-    fun retry(accountId: String) = work { engine.retry(accountId); expectSend(accountId, now()) }
+    private val retrying = mutableSetOf<String>()
+    fun retry(accountId: String) {
+        val owner = account(accountId) ?: return
+        fun current() = scope.isActive && !removing && account(accountId) == owner &&
+            (filter == null || filter == accountId)
+        if (!current() || !retrying.add(accountId)) return
+        val previous = notice
+        work(host.scope) {
+            try {
+                engine.retry(accountId)
+            } catch (e: MailError) {
+                if (current() && notice === previous && previous?.action == null) notice = Notice(e.description)
+            } finally {
+                retrying -= accountId
+                // A lost reply can hide a committed retry. Never repeat the edit.
+                try { expectSend(accountId, now()) }
+                finally { refreshAfterSendEdit(accountId) }
+            }
+        }
+    }
 
     fun allowSuggestions(accountId: String, allow: Boolean, current: () -> Boolean = { true },
                          onAllowed: () -> Unit = {}) = work {
@@ -2036,7 +2075,7 @@ internal class Mailbox(
         refreshingAccounts = true
         try {
             accounts = engine.accountsForStore(sample)
-            host.schedule(false)
+            scheduleWake()
             choose(account.id, Folder.inbox); loadSearches()
             sync.refresh()
         } catch (e: CancellationException) { throw e }

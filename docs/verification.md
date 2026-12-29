@@ -1,6 +1,6 @@
 # Verification matrix
 
-29 December 2026. The five private packages use [a45f4060](https://github.com/alvinhhh/spoke/tree/a45f406071155ed94648dd73fd8a892179a3c3c5). Gmail sign-in and inbox import worked on an earlier Mac build. Outlook sign-in was also confirmed on Mac. Both providers still need to be checked on the packaged builds.
+29 December 2026. The five private packages use [0e5bc19d](https://github.com/alvinhhh/spoke/tree/0e5bc19d781ccf26030f42cb0f40c3e2c2690c4b). Gmail sign-in and inbox import worked on an earlier Mac build. Outlook sign-in was also confirmed on Mac. Both providers still need to be checked on the packaged builds.
 
 | Platform | Package | Verified | Still to test |
 |---|---|---|---|
@@ -11,18 +11,18 @@
 
 ## Native tests
 
-The [native jobs](https://github.com/alvinhhh/spoke/actions/runs/52584953792) used synthetic mail on a45f4060. The installation tests used test registrations. Windows CI builds the engine with MSVC.
+The [native jobs](https://github.com/alvinhhh/spoke/actions/runs/52593876676) used synthetic mail on 0e5bc19d. The installation tests used test registrations. Windows CI builds the engine with MSVC.
 
-- **Mac** — [1,090 tests](https://github.com/alvinhhh/spoke/actions/runs/52584953792/job/162711304445) passed. Return, the command palette and the reply button open the same editor. Tests cover keyboard focus, sender selection, draft recovery and rapid clicks on Done.
-- **iOS** — [85 tests](https://github.com/alvinhhh/spoke/actions/runs/52584953792/job/162711304375) passed in the simulator. The [background save test](../native/apple/MobileTests/InboxFlowTests.swift) adds a Cc address while importing a file. After a restart, Reply asks for recipient review before opening the draft. The test checks the attachment, recipients and final text.
-- **Android** — 1,219 release unit tests and lint passed locally. The [hosted emulator](https://github.com/alvinhhh/spoke/actions/runs/52584953422/job/162711302431) passed 16 distinct tests, including recovery after process termination. On a separate emulator, an earlier signed APK offered to add a Google account when none were on the device.
-- **Windows** — The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52584953792/job/162711304545) passed 412 contract tests and two runs of 460 native tests. The desktop walkthrough covered manual server setup, selecting and clearing multiple messages, Reply, Done and Undo. MSIX registration, installation, repair, downgrade protection and removal passed.
+- **Mac** — [1,090 tests](https://github.com/alvinhhh/spoke/actions/runs/52593876676/job/162742084316) passed. Return, the command palette and the reply button open the same editor. Tests cover keyboard focus, sender selection, draft recovery and rapid clicks on Done.
+- **iOS** — [85 tests](https://github.com/alvinhhh/spoke/actions/runs/52593876676/job/162742085076) passed in the simulator. The [background save test](../native/apple/MobileTests/InboxFlowTests.swift) adds a Cc address while importing a file. After a restart, Reply asks for recipient review before opening the draft. The test checks the attachment, recipients and final text.
+- **Android** — 1,223 release unit tests and lint passed locally. The [hosted emulator](https://github.com/alvinhhh/spoke/actions/runs/52593876627/job/162742083342) passed 16 distinct tests, including recovery after process termination. On a separate emulator, an earlier signed APK offered to add a Google account when none were on the device.
+- **Windows** — The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52593876676/job/162742084663) passed 414 contract tests and two runs of 462 native tests. The desktop walkthrough covered manual server setup, selecting and clearing multiple messages, Reply, Done and Undo. MSIX registration, installation, repair, downgrade protection and removal passed.
 
 The [Windows contact tests](../native/windows/Smoke/ContactTests.cs) cover two contact refreshes during a click on **New message**, with both immediate and delayed cancellation. The composer waits for the current address. Switching tabs cancels the click without an error.
 
-With the window recovery changes, 1,223 Android unit tests and lint passed. On Mac, 414 Windows contract tests and 462 tests against the native engine passed.
+After the fixes below, 1,230 Android release tests and lint passed locally. On Mac, 416 Windows contract tests and 464 tests against the native engine passed.
 
-On [Windows](../native/windows/Smoke/SendUndoTests.cs), closing waits for pending Outbox changes. If the user chooses **Keep open**, the window reports a successful withdrawal or explains which changes failed. On [Android](../native/android/app/src/test/java/org/spoke/mail/SendUndoTest.kt), a replacement window refreshes Drafts and Outbox after the original window closes during a send, a time change or a cancellation. The tests cover a lost confirmation after the change has been saved.
+On [Windows](../native/windows/Smoke/SendUndoTests.cs), closing waits for pending Outbox changes. If the user chooses **Keep open**, the window reports a withdrawal even while the editor is still opening. If a file import fails during shutdown, the editor stays open with the error. On [Android](../native/android/app/src/test/java/org/spoke/mail/SendUndoTest.kt), a replacement window refreshes Drafts and Outbox after the original window closes during a send, a time change, a cancellation or a retry. The [startup test](../native/android/app/src/test/java/org/spoke/mail/ScreenTest.kt) opens a thread when background scheduling fails. A separate test checks that Undo still works after the queue accepts a message.
 
 A Windows token refresh used to overwrite a newer sign-in. The regression test failed before the fix. It covers sign-in during refresh, overlapping refreshes, cancellation and removal using synthetic credentials.
 
@@ -34,7 +34,7 @@ On Mac, selecting Maya’s Work quote and then her Personal invitation changed t
 
 - [Attachment selection](../crates/store/tests/cache.rs) checks the file before saving, even after replacement with the same name and size. The Mac save panel exported the 23-byte quote unchanged. The iPhone simulator and Android emulator showed the same file size and receiving account.
 
-On Linux, [1,700 Rust tests](https://github.com/alvinhhh/spoke/actions/runs/52584953792/job/162711303815), formatting and Clippy passed. Two of the four excluded tests ran separately against [GreenMail](build.md#test-mail-delivery) over TLS. The others cover live sign-in discovery and a subprocess used by the pairing test. One of 69 packaging checks still expected the previous Windows retry handler. After updating that check, all 69 passed locally, along with 9 benchmark report tests.
+On Linux, [1,700 Rust tests](https://github.com/alvinhhh/spoke/actions/runs/52593876676/job/162742085048), formatting and Clippy passed. Two of the four excluded tests ran separately against [GreenMail](build.md#test-mail-delivery) over TLS. The others cover live sign-in discovery and a subprocess used by the pairing test. All 69 packaging checks and 9 benchmark report tests passed.
 
 A [Gmail history test](../crates/core/src/online/tests/throttle.rs) interrupts a message download twice across a restart. Spoke keeps the headers visible and imports the next message. It retries the missing body later. The test uses a local provider fixture.
 

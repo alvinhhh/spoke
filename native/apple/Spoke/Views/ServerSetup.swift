@@ -97,9 +97,8 @@ struct ServerSetup: View {
                     }.disabled(busy)
                     actions
                 }
-                .frame(maxWidth: addressStep ? 316 : 398)
-                .padding(.horizontal, 24).padding(.vertical, addressStep ? 24 : 16)
-                .frame(maxWidth: .infinity, minHeight: bounds.size.height)
+                .modifier(SignInPresentation(viewport: bounds.size, firstAccount: firstAccount && addressStep,
+                                             width: addressStep ? 328 : 398, verticalPadding: addressStep ? 24 : 16))
             }
             .scrollBounceBehavior(.basedOnSize)
             #if os(iOS)

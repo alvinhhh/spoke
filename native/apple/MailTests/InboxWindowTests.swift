@@ -4476,6 +4476,56 @@ final class InboxWindowTests: XCTestCase {
         }
     }
 
+    func testSignInKeepsChoicesVisibleWhenTheKeyboardOrLargeTextLeavesLessRoom() {
+        let normal = CGSize(width: 328, height: 240)
+        let tall = CGSize(width: 300, height: 530)
+        for (width, height, form) in [(1180, 730, normal), (580, 580, normal), (390, 780, normal),
+                                      (390, 385, normal), (355, 580, tall), (355, 440, tall)] {
+            let window = CGSize(width: width, height: height)
+            let page = SignInPresentation.Arrangement(viewport: window, controls: form, verticalPadding: 24, illustrate: true)
+            XCTAssertTrue(CGRect(origin: .zero, size: page.size).contains(page.form))
+            XCTAssertGreaterThanOrEqual(page.form.minY, 24)
+            XCTAssertEqual(page.size.height, max(window.height, form.height + 48))
+            XCTAssertEqual(page.form.size, form)
+            if width > 900 {
+                XCTAssertGreaterThan(page.letter.width, 300)
+                XCTAssertLessThan(page.letter.maxX, page.form.minX)
+            } else if height >= 580 && form == normal {
+                XCTAssertGreaterThan(page.letter.width, 128)
+                XCTAssertLessThan(page.letter.maxY, page.form.minY)
+            } else {
+                XCTAssertTrue(page.letter.isEmpty)
+            }
+        }
+    }
+
+    func testFirstRunWithBothProviders() async throws {
+        guard MailRun.testHost, !MailRun.usesCredentials else { throw MailFailure(code: "denied") }
+        XCTAssertNotNil(NSImage(named: "WelcomeLetter"))
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = Workspace()
+        let engine = try await MailEngine.open(directory: directory, key: secret)
+        mail.engine = engine
+        mail.loading = false
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1120, height: 698),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.orderForLayout()
+        let routes = ConnectionRoutes { _ in true }
+        for (name, width, height, dark) in [("connect-wide", 1120, 698, false), ("connect-wide-dark", 960, 600, true),
+                                             ("connect-small", 390, 595, false), ("connect-short", 520, 310, true)] {
+            window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            try await capture(ConnectionPane(testRoutes: routes).environment(mail)
+                .tint(ComposerStyle.accent).background(ComposerStyle.surface)
+                .environment(\.colorScheme, dark ? .dark : .light), window, name, CGFloat(width), CGFloat(height))
+        }
+        XCTAssertTrue(mail.accounts.isEmpty)
+        await engine.shutdown()
+    }
+
     func testOtherAccountOpensAtTheEmailField() async throws {
         guard MailRun.testHost, !MailRun.usesCredentials else { throw MailFailure(code: "denied") }
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

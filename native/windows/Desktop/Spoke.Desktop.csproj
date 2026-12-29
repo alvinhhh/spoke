@@ -41,7 +41,8 @@
     <PackageReference Include="Microsoft.Identity.Client" Version="4.94.0" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="11.0.1" />
     <ProjectReference Include="../Binding/Spoke.Binding.csproj" />
-    <EmbeddedResource Include="../../../assets/icon.svg" LogicalName="Spoke.icon.svg" />
+    <!-- The picture on the first page. -->
+    <EmbeddedResource Include="../Resources/WelcomeLetter.png" LogicalName="Spoke.WelcomeLetter.png" />
     <!-- The providers' own marks, as published. See Art in Setup.cs. -->
     <EmbeddedResource Include="../Resources/GoogleSignIn.png" LogicalName="Spoke.GoogleSignIn.png" />
     <EmbeddedResource Include="../Resources/Microsoft.svg" LogicalName="Spoke.Microsoft.svg" />

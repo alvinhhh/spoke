@@ -6,6 +6,7 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
+import androidx.compose.ui.unit.width
 import androidx.test.core.app.ActivityScenario
 import kotlinx.coroutines.awaitCancellation
 import org.junit.After
@@ -42,7 +43,11 @@ class WelcomeScreenTest {
 
     @Test fun welcomeOffersOnlyTheThreeAccountChoices() {
         start()
+        val letter = rule.onNodeWithTag("welcome-letter").assertIsDisplayed()
+            .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.ContentDescription)).getBoundsInRoot()
         val title = heading("Spoke").assertIsDisplayed().getBoundsInRoot()
+        assertTrue(letter.width in 180.dp..235.dp && letter.bottom < title.top)
+        (letter.left + letter.right).assertIsEqualTo(title.left + title.right, "centered illustration", 2.dp)
         rule.onNodeWithText("Add account").assertDoesNotExist()
         rule.onNodeWithText(access).assertDoesNotExist()
         val places = choices.map { button(it).assertIsDisplayed().getBoundsInRoot() }
@@ -119,9 +124,25 @@ class WelcomeScreenTest {
         assertTrue(host.fake.operations("sample").isEmpty())
     }
 
+    @Config(qualifiers = "w1024dp-h768dp-land-320dpi")
+    @Test fun tabletCentersTheHeadingAndChoicesBesideTheLetter() {
+        start()
+        val letter = rule.onNodeWithTag("welcome-letter").assertIsDisplayed().getBoundsInRoot()
+        val title = heading("Spoke").assertIsDisplayed().getBoundsInRoot()
+        val buttons = choices.map { button(it).assertIsDisplayed().getBoundsInRoot() }
+        assertTrue(letter.width in 300.dp..400.dp)
+        assertTrue(title.bottom < buttons.first().top)
+        for (place in buttons) {
+            assertTrue(place.width in 316.dp..344.dp && place.left > letter.right)
+            (title.left + title.right).assertIsEqualTo(place.left + place.right, "centered heading", 2.dp)
+        }
+        (letter.top + letter.bottom).assertIsEqualTo(title.top + buttons.last().bottom, "aligned columns", 2.dp)
+    }
+
     @Config(qualifiers = "w800dp-h360dp-land-420dpi")
     @Test fun phoneOnItsSideShowsTheChoicesBesideTheIntroduction() {
         start()
+        rule.onNodeWithTag("welcome-letter").assertDoesNotExist()
         val title = heading("Spoke").assertIsDisplayed().getBoundsInRoot()
         rule.onNodeWithText(access).assertDoesNotExist()
         for (choice in choices) {
@@ -135,6 +156,7 @@ class WelcomeScreenTest {
     @Test fun everyChoiceStaysReachableInTheDarkAtTheLargestTextSize() {
         RuntimeEnvironment.setFontScale(2f)
         start()
+        rule.onNodeWithTag("welcome-letter").assertDoesNotExist()
         rule.onNodeWithText(access).assertDoesNotExist()
         val google = button("Sign in with Google").getUnclippedBoundsInRoot()
         val microsoft = button("Sign in with Microsoft").getUnclippedBoundsInRoot()

@@ -26,22 +26,23 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
@@ -452,13 +453,13 @@ private fun Mailbox.signIns() = listOf(Provider.gmail, Provider.graph).filter { 
 // First run
 
 @Composable private fun Wordmark() {
-    Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Box(Modifier.size(64.dp).clip(MaterialTheme.shapes.large)) {
-            Image(painterResource(R.drawable.icon_background), contentDescription = null, modifier = Modifier.fillMaxSize())
-            Image(painterResource(R.drawable.icon_foreground), contentDescription = null, modifier = Modifier.fillMaxSize().scale(1.45f))
-        }
-        Text("Spoke", Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineMedium)
-    }
+    Text("Spoke", Modifier.semantics { heading() }, style = MaterialTheme.typography.displaySmall,
+        fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+}
+
+@Composable private fun WelcomeLetter(size: Dp) {
+    Image(painterResource(R.drawable.welcome_letter), contentDescription = null,
+        modifier = Modifier.size(size).testTag("welcome-letter"))
 }
 
 @Composable private fun ConnectionButton(text: String, modifier: Modifier = Modifier, enabled: Boolean = true,
@@ -510,15 +511,32 @@ private fun Mailbox.signIns() = listOf(Provider.gmail, Provider.graph).filter { 
     Scaffold(modifier, snackbarHost = { SnackbarHost(messages) }) { padding ->
         BoxWithConstraints(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
             val page = Modifier.verticalScroll(rememberScrollState()).heightIn(min = maxHeight).padding(horizontal = Edge, vertical = 16.dp)
+            val largeText = LocalDensity.current.fontScale >= 1.3f
+            val short = maxHeight < 480.dp
             val spacing = Arrangement.spacedBy(24.dp, Alignment.CenterVertically)
-            // Keep all the choices together on a short phone. Larger type gets the full width.
-            if (maxWidth >= 560.dp && maxHeight < 480.dp && LocalDensity.current.fontScale < 1.3f) {
-                HStack(page.fillMaxWidth(), Arrangement.spacedBy(24.dp), Alignment.CenterVertically) {
-                    Box(Modifier.weight(1f), contentAlignment = Alignment.Center) { Wordmark() }
-                    Box(Modifier.weight(1.25f)) { WelcomeChoices(vm) }
+            if (!largeText && short && maxWidth >= 560.dp) {
+                // Keep all three choices in view on a landscape phone.
+                HStack(page, Arrangement.spacedBy(32.dp), Alignment.CenterVertically) {
+                    Wordmark()
+                    Box(Modifier.widthIn(max = 344.dp)) { WelcomeChoices(vm) }
+                }
+            } else if (!largeText && !short && maxWidth >= 720.dp) {
+                val gap = (maxWidth * 0.06f).coerceIn(40.dp, 72.dp)
+                val available = maxWidth - Edge * 2 - gap
+                val choices = minOf(344.dp, available - 300.dp)
+                val letter = minOf(400.dp, available - choices, maxHeight - 96.dp)
+                HStack(page, Arrangement.spacedBy(gap), Alignment.CenterVertically) {
+                    WelcomeLetter(letter)
+                    Column(Modifier.width(choices), spacing, Alignment.CenterHorizontally) {
+                        Wordmark()
+                        WelcomeChoices(vm)
+                    }
                 }
             } else {
-                Column(Modifier.widthIn(max = 316.dp + Edge * 2).then(page), spacing, Alignment.CenterHorizontally) {
+                val width = if (largeText) 440.dp else 344.dp
+                val letter = minOf(232.dp, maxWidth * 0.56f, maxHeight * 0.32f, maxHeight - 360.dp)
+                Column(Modifier.widthIn(max = width + Edge * 2).then(page), spacing, Alignment.CenterHorizontally) {
+                    if (!largeText && !short) WelcomeLetter(letter)
                     Wordmark()
                     WelcomeChoices(vm)
                 }

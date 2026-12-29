@@ -327,9 +327,7 @@ struct ConnectionPane: View {
                     }
                 }
                 .multilineTextAlignment(.center)
-                .frame(maxWidth: 316)
-                .padding(24)
-                .frame(maxWidth: .infinity, minHeight: bounds.size.height)
+                .modifier(SignInPresentation(viewport: bounds.size, firstAccount: model.accounts.isEmpty))
             }.scrollBounceBehavior(.basedOnSize)
         }
         .onChange(of: model.failure, initial: true) {
@@ -407,12 +405,86 @@ struct ConnectionPane: View {
     }
 }
 
+/// Measure the actual controls first. Resizing the window or showing the keyboard
+/// moves just the illustration, without replacing the focused fields.
+struct SignInPresentation: ViewModifier {
+    let viewport: CGSize
+    let firstAccount: Bool
+    var width: CGFloat = 328
+    var verticalPadding: CGFloat = 24
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    func body(content: Content) -> some View {
+        let illustrate = firstAccount && !typeSize.isAccessibilitySize
+        Layout(viewport: viewport, width: typeSize.isAccessibilitySize ? max(420, width) : width,
+               verticalPadding: verticalPadding, illustrate: illustrate) {
+            if illustrate {
+                Image("WelcomeLetter").resizable().scaledToFit()
+                    .accessibilityHidden(true).allowsHitTesting(false)
+            }
+            content
+        }
+    }
+
+    struct Arrangement: Equatable {
+        let letter: CGRect
+        let form: CGRect
+        let size: CGSize
+
+        init(viewport: CGSize, controls: CGSize, verticalPadding: CGFloat, illustrate: Bool) {
+            let height = max(viewport.height, controls.height + 2 * verticalPadding)
+            size = CGSize(width: viewport.width, height: height)
+            let gap = min(80, max(44, viewport.width * 0.065))
+            let wide = min(400, viewport.width * 0.37, viewport.height - 80, viewport.width - controls.width - gap - 64)
+            let above = min(240, viewport.width * 0.56, viewport.height * 0.36,
+                            viewport.height - controls.height - 2 * verticalPadding - 24)
+            if illustrate && wide >= 268 && height == viewport.height {
+                let left = (viewport.width - wide - controls.width - gap) / 2
+                letter = CGRect(x: left, y: (height - wide) / 2, width: wide, height: wide)
+                form = CGRect(origin: CGPoint(x: left + wide + gap, y: (height - controls.height) / 2), size: controls)
+            } else {
+                let side = illustrate && above >= 128 ? above : 0
+                let step = side > 0 ? side + 24 : 0
+                let top = (height - step - controls.height) / 2
+                letter = CGRect(x: (viewport.width - side) / 2, y: top, width: side, height: side)
+                form = CGRect(origin: CGPoint(x: (viewport.width - controls.width) / 2, y: top + step), size: controls)
+            }
+        }
+    }
+
+    private struct Layout: SwiftUI.Layout {
+        let viewport: CGSize
+        let width: CGFloat
+        let verticalPadding: CGFloat
+        let illustrate: Bool
+
+        private func arrangement(_ form: LayoutSubview) -> Arrangement {
+            let proposed = min(width, max(0, viewport.width - 48))
+            let measured = form.sizeThatFits(.init(width: proposed, height: nil))
+            return Arrangement(viewport: viewport, controls: measured, verticalPadding: verticalPadding, illustrate: illustrate)
+        }
+
+        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+            guard let form = subviews.last else { return viewport }
+            return arrangement(form).size
+        }
+
+        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+            guard let form = subviews.last else { return }
+            let layout = arrangement(form)
+            func place(_ view: LayoutSubview, in rect: CGRect) {
+                view.place(at: CGPoint(x: bounds.minX + rect.midX, y: bounds.minY + rect.midY),
+                           anchor: .center, proposal: .init(rect.size))
+            }
+            if illustrate { place(subviews[0], in: layout.letter) }
+            place(form, in: layout.form)
+        }
+    }
+}
+
 struct SignInHeading: View {
     var body: some View {
-        VStack(spacing: 10) {
-            Emblem().frame(width: 64, height: 64).accessibilityHidden(true)
-            Text("Spoke").font(.largeTitle.weight(.semibold)).accessibilityAddTraits(.isHeader)
-        }
+        Text("Spoke").font(.largeTitle.bold()).tracking(-0.7).accessibilityAddTraits(.isHeader)
     }
 }
 

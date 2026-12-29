@@ -98,7 +98,7 @@ class MainActivity : ComponentActivity() {
         when {
             vm.removing -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Waiting("Removing the account") }
             setup != null -> key(setup) { SetupPage(vm, setup, messages, page) }
-            vm.accounts.isEmpty() -> Welcome(vm, messages, page)
+            vm.accounts.isEmpty() -> Welcome(vm, messages)
             editor != null -> key(editor) { Composer(vm, editor, messages, page) }
             vm.place == Place.Settings -> SettingsPage(vm, messages, page)
             labeling != null -> LabelsPage(vm, labeling, messages, page)

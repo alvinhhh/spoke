@@ -11,11 +11,11 @@ namespace Spoke.Desktop;
 internal sealed partial class Workspace
 {
     private const string MailAccess = "Spoke reads, organizes and sends mail, and keeps a copy on this device.";
-    private const double SetupWidth = 400, SignInWidth = 316;
+    private const double SetupWidth = 400, SignInWidth = 328, LetterWidth = 400;
     // Lines up the label of a button without a visible edge with the text above it.
     private static readonly Thickness QuietEdge = new(-12, 0, 0, 0);
 
-    private void StartPage(string name, StackPanel page, double width = SetupWidth)
+    private ScrollViewer StartPage(string name, StackPanel page, double width = SetupWidth)
     {
         timer.Stop();
         page.MaxWidth = width * display.TextScaleFactor;
@@ -32,6 +32,7 @@ internal sealed partial class Workspace
         Title = "Spoke";
         // As in Settings, the page takes the focus as a whole. Tab goes on to its first action.
         Enter(view);
+        return view;
     }
 
     private void Recover(Exception problem)
@@ -71,7 +72,7 @@ internal sealed partial class Workspace
                     image.Source = picture;
                 }
             }
-            // Its place stays empty. The label beside it says the same.
+            // Its place stays empty. No page depends on a picture to be understood.
             catch (Exception) { }
         }
     }
@@ -146,6 +147,40 @@ internal sealed partial class Workspace
 
         var name = Theme.Text("Spoke", Theme.Heading);
         (name.FontSize, name.FontWeight, name.TextAlignment) = (28, FontWeights.SemiBold, TextAlignment.Center);
-        StartPage("Sign in", Column(30, Column(10, Art("icon.svg", 64), name), connect, waiting), SignInWidth);
+        var choices = Column(30, name, connect);
+        var form = Column(30, choices, waiting);
+        form.VerticalAlignment = VerticalAlignment.Center;
+        var letter = Art("WelcomeLetter.png", LetterWidth);
+        letter.Visibility = Visibility.Collapsed;
+        var page = Column(0, letter, form);
+        var view = StartPage("Sign in", page, double.PositiveInfinity);
+        page.HorizontalAlignment = HorizontalAlignment.Center;
+        view.SizeChanged += (_, _) => Fit();
+        choices.SizeChanged += (_, _) => Fit();
+        Fit();
+
+        // The letter gets only the room the choices leave. It stands beside them, then above them, then not at all.
+        void Fit()
+        {
+            double scale = display.TextScaleFactor;
+            double width = view.ActualWidth - page.Margin.Left - page.Margin.Right;
+            double height = view.ActualHeight - page.Margin.Top - page.Margin.Bottom;
+            if (width <= 0 || height <= 0) return;
+            // The same in every arrangement, so moving the letter never changes the height measured here.
+            form.Width = Math.Min(SignInWidth * scale, width);
+            // Room for the progress is always kept. The letter must not move or leave when a sign-in starts.
+            double needed = choices.ActualHeight + 90 * scale;
+            double gap = Math.Clamp(view.ActualWidth * 0.06, 50, 80);
+            double beside = Math.Min(Math.Min(LetterWidth, view.ActualWidth * 0.36), Math.Min(height, width - form.Width - gap));
+            double above = Math.Min(Math.Min(240, width), height - needed - 20);
+            bool side = beside >= 300 && needed <= height;
+            double size = side ? beside : above;
+            // Any smaller, the letter is only clutter.
+            bool shown = choices.ActualHeight > 0 && size >= 140;
+            letter.Visibility = Shown(shown);
+            if (shown) letter.Width = letter.Height = size;
+            page.Orientation = side ? Orientation.Horizontal : Orientation.Vertical;
+            page.Spacing = side ? gap : 20;
+        }
     }
 }

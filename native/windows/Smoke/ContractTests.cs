@@ -32,6 +32,7 @@ internal static class ContractTests
         ("Google sign-in ends its session", GoogleSession), ("provider access pages", ProviderAccessPages),
         ("edits during a slow removal", SlowRemoval),
         ("interrupted mailbox removal", InterruptedRemoval), ("removal and sign-in", RemoveAndSignIn),
+        ("reconnect during a token refresh", ReconnectDuringRefresh),
         ("compose sender and thread", ComposeRules), ("saved reply continued or replaced", SavedReplies),
         ("saved reply after a sender choice", SavedReplySender), ("saved reply that is gone or foreign", SavedReplyRefused),
         ("another reply in the conversation", OtherReplies), ("another reply that is unknown or foreign", OtherReplyRefused),
@@ -1596,6 +1597,46 @@ internal static class ContractTests
         await mail.RemoveConnected(Work, vault, () => closed = mail.DisposeAsync().AsTask(), () => Task.CompletedTask);
         await closed!.WaitAsync(TimeSpan.FromSeconds(10));
         That(vault.Load(Work.Id) is [5], "A closing store defers cleanup to the next exclusive open");
+    });
+
+    // A token refresh reads the old credential and can finish after the user has signed in again.
+    private static Task ReconnectDuringRefresh() => StandIn.WithVault(async (_, vault) =>
+    {
+        foreach (var account in new[] { Work, Home })
+        {
+            var other = account == Work ? Home : Work;
+            var chosen = account;
+            await using var mail = new Mail(new Script().On("accounts", _ => new[] { Work, Home })
+                .On("connect", _ => chosen == account ? account : throw new MailException("wrongAccount")));
+            Task<Account> SignIn(byte value) => Connection.Commit(mail, account.Kind!.Value, "token", account.Id,
+                id => vault.Save(id, [value], default), default);
+            vault.Save(account.Id, [1], default);
+            vault.Save(other.Id, [9], default);
+
+            chosen = other;
+            await Fails("wrongAccount", () => SignIn(2));
+            That(vault.Load(account.Id) is [1] && vault.Load(other.Id) is [9], "Choosing another identity changes no sign-in");
+
+            var refreshing = vault.Load(account.Id);
+            chosen = account;
+            await SignIn(2);
+            byte[] stale = [3];
+            var renewed = vault.Renew(account.Id, refreshing, stale, default);
+            That(vault.Load(account.Id) is [2] && !renewed && stale is [0], "A late refresh does not replace the new sign-in");
+            That(vault.Renew(account.Id, [2], [4], default) && vault.Renew(account.Id, [4], [5], default) &&
+                vault.Load(account.Id) is [5] && vault.Load(other.Id) is [9], "Later refreshes renew only their own sign-in");
+            That(!vault.Renew(account.Id, [2], [7], default) && vault.Load(account.Id) is [5],
+                "Overlapping refreshes cannot roll back a rotated credential");
+
+            using var stop = new CancellationTokenSource();
+            stop.Cancel();
+            byte[] canceled = [6];
+            await Canceled(Task.Run(() => vault.Renew(account.Id, [5], canceled, stop.Token)));
+            That(vault.Load(account.Id) is [5] && canceled is [0], "A canceled refresh stores nothing");
+            vault.Forget(account.Id);
+            That(!vault.Renew(account.Id, [5], [6], default), "A late refresh does not restore a removed sign-in");
+            await Fails("unauthorized", () => Task.FromResult(vault.Load(account.Id)));
+        }
     });
 
     private static async Task ComposeRules()

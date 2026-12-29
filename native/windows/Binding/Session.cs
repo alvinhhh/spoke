@@ -63,7 +63,39 @@ public sealed class Vault(string root, Func<byte[], byte[], byte[]> protect, Fun
         }
     }
 
-    public byte[] Load(string id) => File.Exists(Credential(id)) ? Read(Credential(id)) : throw new MailException("unauthorized");
+    // A browser sign-in or another refresh may have finished while the provider was responding.
+    public bool Renew(string id, ReadOnlySpan<byte> previous, byte[] bytes, CancellationToken ct)
+    {
+        lock (credentials)
+        {
+            byte[]? current = null;
+            try
+            {
+                ct.ThrowIfCancellationRequested();
+                var path = Credential(id);
+                if (!File.Exists(path)) return false;
+                current = Read(path);
+                if (!CryptographicOperations.FixedTimeEquals(current, previous)) return false;
+                ct.ThrowIfCancellationRequested();
+                Write(path, bytes, true);
+                return true;
+            }
+            finally
+            {
+                CryptographicOperations.ZeroMemory(current);
+                CryptographicOperations.ZeroMemory(bytes);
+            }
+        }
+    }
+
+    public byte[] Load(string id)
+    {
+        lock (credentials)
+        {
+            var path = Credential(id);
+            return File.Exists(path) ? Read(path) : throw new MailException("unauthorized");
+        }
+    }
 
     public void Forget(string id)
     {

@@ -87,12 +87,15 @@ internal sealed class Accounts(Mail mail, Vault vault)
     {
         if (account.Sample || account.Kind is not Provider provider) throw new MailException("wrongAccount");
         if (!Configured(provider)) throw new MailException("unavailable");
-        var credential = await Task.Run(() => vault.Load(account.Id), ct);
+        var credential = await Task.Run(() => vault.Load(account.Id), ct).ConfigureAwait(false);
         try
         {
             if (provider == Provider.Graph) return await Mapped(() => MicrosoftSilent(account, credential, ct));
-            var tokens = await mail.GoogleRefresh(Google, Encoding.UTF8.GetString(credential), ct);
-            if (!string.IsNullOrEmpty(tokens.RefreshToken)) vault.Save(account.Id, Encoding.UTF8.GetBytes(tokens.RefreshToken), ct);
+            var refresh = Encoding.UTF8.GetString(credential);
+            var tokens = await mail.GoogleRefresh(Google, refresh, ct).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            if (!string.IsNullOrEmpty(tokens.RefreshToken) && tokens.RefreshToken != refresh)
+                vault.Renew(account.Id, credential, Encoding.UTF8.GetBytes(tokens.RefreshToken), ct);
             return tokens.AccessToken;
         }
         finally { CryptographicOperations.ZeroMemory(credential); }
@@ -101,15 +104,27 @@ internal sealed class Accounts(Mail mail, Vault vault)
     private async Task<string> MicrosoftSilent(Account account, byte[] cache, CancellationToken ct)
     {
         var app = Microsoft();
-        app.UserTokenCache.SetBeforeAccess(args => args.TokenCache.DeserializeMsalV3(cache));
+        // MSAL can read and update its cache more than once in a request.
+        var stored = cache;
+        app.UserTokenCache.SetBeforeAccess(args => args.TokenCache.DeserializeMsalV3(stored));
         app.UserTokenCache.SetAfterAccess(args =>
         {
-            if (args.HasStateChanged && !ct.IsCancellationRequested) vault.Save(account.Id, args.TokenCache.SerializeMsalV3(), ct);
+            if (!args.HasStateChanged || ct.IsCancellationRequested) return;
+            var next = args.TokenCache.SerializeMsalV3();
+            try
+            {
+                if (vault.Renew(account.Id, stored, [.. next], ct)) (stored, next) = (next, stored);
+            }
+            finally { CryptographicOperations.ZeroMemory(next); }
         });
-        var user = (await app.GetAccountsAsync()).SingleOrDefault() ?? throw new MailException("unauthorized");
-        var result = await app.AcquireTokenSilent(Connection.GraphScopes, user).ExecuteAsync(ct);
-        ct.ThrowIfCancellationRequested();
-        return result.AccessToken;
+        try
+        {
+            var user = (await app.GetAccountsAsync()).SingleOrDefault() ?? throw new MailException("unauthorized");
+            var result = await app.AcquireTokenSilent(Connection.GraphScopes, user).ExecuteAsync(ct);
+            ct.ThrowIfCancellationRequested();
+            return result.AccessToken;
+        }
+        finally { CryptographicOperations.ZeroMemory(stored); }
     }
 
     private static async Task<T> Mapped<T>(Func<Task<T>> request)

@@ -330,7 +330,7 @@ internal sealed partial class Workspace
     // Done and Undo put a neighbor in the same place. A scroll that WinUI
     // queued around the edit can arrive after the first frame and move it away.
     // Any key, press, touch or new selection ends this at once.
-    private void HoldRow(Entry row, double top)
+    private void HoldRow(Entry row, double top, bool restoreFocus = false)
     {
         endPositioning?.Invoke();
         var key = row.Key;
@@ -340,6 +340,10 @@ internal sealed partial class Workspace
             // Never measure between an edit and its layout.
             list.UpdateLayout();
             if (Rows.FirstOrDefault(r => r.Key == key) is not Entry current) return null;
+            // The first frame or a resize for the Undo notice can put keyboard
+            // focus back on the successor while the restored row stays selected.
+            if (restoreFocus && FocusedRow is Entry focused && focused.Key != key)
+                FocusList(current, tryRealized: true);
             if (RowTop(current) is not double found)
             {
                 list.ScrollIntoView(current);
@@ -354,7 +358,8 @@ internal sealed partial class Workspace
         }
         // The first frame lays out the edit, so there is nothing to measure yet.
         HoldPosition(() => before == (windowInput, results.Position(listInput)) && !panes && Selected?.Key == key &&
-            (FocusedRow is not Entry focus || focus.Key == key), Correction, now: false);
+            (restoreFocus ? list.SelectedItems.Count == 1 : FocusedRow is not Entry focus || focus.Key == key),
+            Correction, now: false);
     }
 
     private void HoldPosition(Func<bool> current, Func<ScrollViewer, double?> correction, bool now)

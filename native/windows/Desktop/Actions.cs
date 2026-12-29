@@ -373,9 +373,10 @@ internal sealed partial class Workspace
 #if SPOKE_BENCHMARK
                 benchmark.Restored();
 #endif
-                if (focused) FocusList(cached.Row, tryRealized: true);
+                // Reinsertion can rebind the successor's container during layout.
+                if (focused) FocusList(cached.Row);
                 else list.ScrollIntoView(cached.Row);
-                if (top is double y) HoldRow(cached.Row, y);
+                if (top is double y) HoldRow(cached.Row, y, restoreFocus: focused);
                 UpdateCommands();
             }
             finally

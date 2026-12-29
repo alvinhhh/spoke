@@ -1351,8 +1351,18 @@ function Test-ArchiveAndUndo([switch] $Twice) {
         # The earlier receipt may not exist when the keys enqueue. Its notice and Undo
         # must be offered again before another Z can claim it.
         Wait-Until 'the personal message restored with the work archive available to undo' $StepSeconds {
-            $script:ui.RowSelected($weekend) -and $script:ui.RowAbsent($quote) -and $script:ui.FocusedQuote($false, $weekend) -and
+            $script:ui.RowSelected($weekend) -and $script:ui.RowAbsent($quote) -and
                 $script:ui.Shows($text, 'Undone. Done 1: Conversation marked done.') -and $script:ui.Shows($button, 'Undo')
+        }
+        # The two Maya rows share an address. The restored row, keyboard and
+        # sidebar must agree on Personal even after the Undo bar resizes the list.
+        Wait-Until 'keyboard focus and contact history on the restored Personal row' $StepSeconds {
+            ($script:ui.Shows($button, 'Show context sidebar') -or
+                ($script:ui.Shows($button, 'Compose to maya@paper.example') -and
+                 $script:ui.Shows($text, 'Recent in Personal'))) -and
+                $script:ui.RowSelected($weekend) -and $script:ui.RowAbsent($quote) -and
+                $script:ui.Shows($text, 'Undone. Done 1: Conversation marked done.') -and $script:ui.Shows($button, 'Undo') -and
+                $script:ui.FocusedQuote($false, $weekend)
         }
     } else {
         # The original list could look right even if no key was handled.

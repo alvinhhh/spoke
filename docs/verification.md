@@ -32,7 +32,7 @@ On Mac, selecting Maya’s Work quote and then her Personal invitation changed t
 
 - [Attachment selection](../crates/store/tests/cache.rs) checks the file before saving, even after replacement with the same name and size. The Mac save panel exported the 23-byte quote unchanged. The iPhone simulator and Android emulator showed the same file size and receiving account.
 
-On Linux, [1,700 Rust tests](https://github.com/alvinhhh/spoke/actions/runs/52599451263/job/162742085048), formatting and Clippy passed. Two of the four excluded tests ran separately against [GreenMail](build.md#test-mail-delivery) over TLS. The others cover live sign-in discovery and a subprocess used by the pairing test. All 69 packaging checks and 9 benchmark report tests passed.
+On Linux, [1,700 Rust tests](https://github.com/alvinhhh/spoke/actions/runs/52606785412/job/162786438802), formatting and Clippy passed. Two of the four excluded tests ran separately against [GreenMail](build.md#test-mail-delivery) over TLS. The others cover live sign-in discovery and a subprocess used by the pairing test. All 69 packaging checks and 9 benchmark report tests passed.
 
 A [Gmail history test](../crates/core/src/online/tests/throttle.rs) interrupts a message download twice across a restart. Spoke keeps the headers visible and imports the next message. It retries the missing body later. The test uses a local provider fixture.
 
@@ -176,6 +176,7 @@ The [Windows benchmark](windows-benchmark.md#windows-desktop-runs) used 50,000 m
 
 | Build | Four-message thread | Done | Undo | Submitted search | Typed search |
 |---|---:|---:|---:|---:|---:|
+| [fb50e278](https://github.com/alvinhhh/spoke/actions/runs/52606785464/job/162786438435) | 26.7–92.9 | 92.2 | 89.1 | 158.0 | 166.0 |
 | [f81c9eaa](https://github.com/alvinhhh/spoke/actions/runs/52599451731/job/162763886941) | 30.6–78.7 | 94.5 | 82.9 | 144.3 | 162.1 |
 | [0e5bc19d](https://github.com/alvinhhh/spoke/actions/runs/52593876615/job/162742083191) | 64.9–115.7 | 93.0 | 87.3 | 156.1 | 177.5 |
 | [a45f4060](https://github.com/alvinhhh/spoke/actions/runs/52584953590/job/162713632476) | 24.9–94.9 | 94.8 | 81.9 | 119.8 | 155.1 |
@@ -183,9 +184,11 @@ The [Windows benchmark](windows-benchmark.md#windows-desktop-runs) used 50,000 m
 | [2c22af19](https://github.com/alvinhhh/spoke/actions/runs/52573503150/job/162672793938) | 49.5–98.2 | 94.0 | 85.6 | 126.6 | 164.4 |
 | [7a66157e](https://github.com/alvinhhh/spoke/actions/runs/52566547825/job/162651138857) | 28.7–94.9 | 95.1 | 82.8 | 128.4 | 167.6 |
 
-On f81c9eaa two intervals crossed the 100 ms target. The 120-message thread took 34.9–116.6 ms during sync and the four-message thread took 45.5–106.7 ms at idle. Other thread sizes, Done, Undo and search met their targets in both runs.
+On fb50e278, three p95 intervals crossed 100 ms. The 120-message thread took 38.6–101.3 ms at idle and 34.2–103.4 ms during sync. The 12-message thread took 68.0–125.5 ms during sync. Done, Undo and search met their targets in both runs.
 
-For the 120-message thread during sync, rendering through frame submission took 24.0 ms at p95. The time from submission to the first matching screen capture was 85.1 ms at p95. These percentiles describe different stages and cannot be added. The Windows runner uses a virtual display.
+Splitting those 24 opens of the 12-message thread by mailbox showed a miss on Personal (100.3–164.0 ms) and an inconclusive result on Work (68.0–113.6 ms). Each mailbox had 12 observations, so its p95 is the slowest open. The engine took under 1 ms at p95 in both.
+
+On f81c9eaa the 120-message thread took 34.9–116.6 ms during sync and the four-message thread took 45.5–106.7 ms at idle. For the longer thread, rendering through frame submission took 24.0 ms at p95. The time from submission to the first matching screen capture was 85.1 ms at p95. These percentiles describe different stages and cannot be added. The Windows runner uses a virtual display.
 
 <details>
 <summary>Earlier Windows runs</summary>

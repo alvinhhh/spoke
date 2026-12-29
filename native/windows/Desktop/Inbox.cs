@@ -629,11 +629,16 @@ internal sealed partial class Workspace
         {
             if (closing || position != (windowInput, results.Position(listInput)) || dialog != null || !MailShown ||
                 listPane.Visibility != Visibility.Visible || !Equals(root.XamlRoot, host) ||
-                !Equals(oldFocus, FocusManager.GetFocusedElement(host)) || FocusedRow != null) return;
+                !Equals(oldFocus, FocusManager.GetFocusedElement(host))) return;
+            // The same container can now hold a different row. Only repair a
+            // mismatch for the single selection this gesture was focusing.
+            if (FocusedRow is Entry focused && (focused.Key == entry.Key ||
+                list.SelectedItems.Count != 1 || Selected?.Key != entry.Key)) return;
             if (Rows.FirstOrDefault(r => r.Key == entry.Key) is not Entry rowToFocus) return;
             list.ScrollIntoView(rowToFocus);
             list.UpdateLayout();
-            (list.ContainerFromItem(rowToFocus) as ListViewItem)?.Focus(listFocus);
+            if (list.ContainerFromItem(rowToFocus) is ListViewItem item &&
+                list.ItemFromContainer(item) is Entry bound && bound.Key == entry.Key) item.Focus(listFocus);
         });
     }
 

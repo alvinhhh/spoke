@@ -2685,8 +2685,8 @@ extension Workspace {
 
     // The visible Outbox belongs to the selected mailbox. A message queued
     // before switching mailboxes still has to go out when Undo expires.
-    func dueForDelivery(at now: Date) async throws -> Set<String> {
-        guard let engine, syncTask == nil, !removingAccount, !changingAddress else { return [] }
+    func dueForDelivery(at now: Date, duringRefresh: Bool = false) async throws -> Set<String> {
+        guard let engine, duringRefresh || syncTask == nil, !removingAccount, !changingAddress else { return [] }
         let interval = nextDeliveryCheck.timeIntervalSince(now)
         guard interval <= 0 || interval > 60 else { return [] }
         // Bound retries on failure. A new send can bring the deadline forward
@@ -2694,7 +2694,7 @@ extension Workspace {
         nextDeliveryCheck = now.addingTimeInterval(60)
         let schedule: [String: Int64] = try await engine.call(.init(op: "deliverySchedule"))
         guard engine === self.engine, !Task.isCancelled else { return [] }
-        guard syncTask == nil, !removingAccount, !changingAddress else {
+        guard duringRefresh || syncTask == nil, !removingAccount, !changingAddress else {
             nextDeliveryCheck = .distantPast
             return []
         }
@@ -2718,6 +2718,13 @@ extension Workspace {
         refresh(background: background, only: due)
     }
 
+    // A mailbox can finish reading or pause for quota before its send is due.
+    // Check the outbox between pages, while this refresh owns the sync slot.
+    func refreshBatch(_ pending: [MailAccount], active: [MailAccount], at now: Date) async -> [MailAccount] {
+        guard let due = try? await dueForDelivery(at: now, duringRefresh: true), !due.isEmpty else { return pending }
+        return active.filter { due.contains($0.id) } + pending.filter { !due.contains($0.id) }
+    }
+
     func refresh(background: Bool = false, only requested: Set<String>? = nil, except paused: Set<String> = []) {
         guard let engine, !removingAccount, !changingAddress else { return }
         if pullingForAlerts {
@@ -2727,22 +2734,27 @@ extension Workspace {
             return
         }
         guard syncTask == nil else { return }
-        let active = accounts.filter { !$0.sample && (requested?.contains($0.id) ?? true) && !paused.contains($0.id) }
-        guard !active.isEmpty else { return }
+        // A provider hold can expire mid-import. The store includes that hold in
+        // the send deadline, so exclude paused accounts only from the first pass.
+        let active = accounts.filter { !$0.sample && (requested?.contains($0.id) ?? true) }
+        let initial = active.filter { !paused.contains($0.id) }
+        guard !initial.isEmpty else { return }
         // Starting a refresh does not consume a future send deadline.
         if requested == nil { lastRefresh = Date() }
         syncing = true
         syncTask = Task {
             defer { syncTask = nil; syncing = false }
-            var todo = active
+            var todo = initial
             // An outbox wake needs a foreground send budget but only one page.
             // A recovering mailbox also reads one, so it can't hold up a send in another.
             let singlePass = background || requested != nil
             for _ in 0..<(singlePass ? 1 : 12) {
+                if Task.isCancelled { return }
+                if !singlePass { todo = await refreshBatch(todo, active: active, at: .now) }
                 var next = [MailAccount]()
                 for account in todo {
                     if Task.isCancelled { return }
-                    guard accounts.contains(where: { $0.id == account.id }) else { continue }
+                    guard isCurrent(account) else { continue }
                     let started = Date.now
                     do {
                         alerts?.beginChecking(account.id)

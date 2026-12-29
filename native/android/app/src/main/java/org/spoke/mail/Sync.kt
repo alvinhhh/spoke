@@ -73,8 +73,15 @@ internal class Sync(
         launch { engine.windows.collect { hurry() } }
         try {
             while (true) {
-                for (account in connected) if (turn(account.id).next <= host.elapsed()) {
-                    alerts.syncPass(account.id) { pass(account) }
+                // Reserve active passes and give each mailbox at most one priority turn per sweep.
+                val reserved = mutableSetOf<String>()
+                for (account in connected) {
+                    if (account.id in reserved || turn(account.id).next > host.elapsed()) continue
+                    deliverDue(reserved)
+                    if (account.id in reserved || connected.none { it.id == account.id }) continue
+                    reserved += account.id
+                    alerts.syncPass(account.id) { pass(account, reserved) }
+                    reserved -= account.id
                 }
                 refreshing = false
                 val next = connected.minOfOrNull { turn(it.id).next - host.elapsed() } ?: IDLE
@@ -83,23 +90,43 @@ internal class Sync(
         } finally { refreshing = false }
     }
 
-    private suspend fun pass(account: Account) {
+    private suspend fun deliverDue(reserved: MutableSet<String>) {
+        while (true) {
+            val now = host.elapsed()
+            val wall = host.now()
+            val account = connected.firstOrNull {
+                val turn = turn(it.id)
+                it.id !in reserved && turn.next <= now &&
+                    (turn.mail.any { deadline -> deadline <= now } ||
+                        (health[it.id]?.status?.nextSendAt ?: Long.MAX_VALUE) <= wall)
+            } ?: return
+            reserved += account.id
+            alerts.syncPass(account.id) { pass(account, reserved) }
+        }
+    }
+
+    private suspend fun pass(account: Account, reserved: MutableSet<String>) {
         val turn = turn(account.id)
         turn.requested = false
         val started = host.elapsed()
         var problem: String? = null
         var result: SyncResult? = null
-        try {
-            for (page in 1..PAGES) {
+        for (page in 1..PAGES) {
+            if (page > 1) {
+                deliverDue(reserved)
+                if (connected.none { it.id == account.id }) return
+            }
+            try {
                 // Mail can go out or a draft can be refused before the rest of the sync fails.
                 val part = try { host.auth.refresh(engine, account) } finally { changed() }
                 result = part
                 if (!part.more) break
-            }
-        } catch (e: CancellationException) { throw e }
-        catch (e: Exception) { problem = e.code }
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) { problem = e.code; break }
+        }
         if (connected.none { it.id == account.id }) return
         val status = try { engine.status(account.id) } catch (_: MailError) { null }
+        if (connected.none { it.id == account.id }) return
         turn.failures = if (problem == null || turn.requested) 0 else turn.failures + 1
         val now = host.elapsed()
         val wall = host.now()

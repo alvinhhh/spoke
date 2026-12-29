@@ -164,6 +164,54 @@ final class SendUndoNavigationTests: XCTestCase {
         XCTAssertEqual(mail.accountId, "personal")
     }
 
+    func testSendRejoinsAnImportOnlyWhenDueEvenAfterItsMailboxPaused() async throws {
+        let (mail, _) = try await inbox()
+        let personal = try XCTUnwrap(mail.accounts.first { $0.id == "personal" })
+        let work = try XCTUnwrap(mail.accounts.first { $0.id == "work" })
+        let sent = try await send("Review", from: mail, at: Date.now.unixSeconds + 120)
+        let active = [personal, work]
+        let due = sent.item.date
+        let pause = ProviderResult(more: false, changed: 0, incomplete: true, outgoingError: nil,
+                                   resumeAt: due.unixSeconds + 30)
+        mail.syncSucceeded(work, pause, now: due.addingTimeInterval(-10))
+        let early = await mail.refreshBatch([personal], active: active, at: due.addingTimeInterval(-1))
+        XCTAssertEqual(early, [personal])
+        let onTime = await mail.refreshBatch([personal], active: active, at: due)
+        XCTAssertEqual(onTime, [work, personal])
+        let again = await mail.refreshBatch([personal], active: active, at: due.addingTimeInterval(1))
+        XCTAssertEqual(again, [personal])
+    }
+
+    func testDueSenderAlreadyImportingGetsOneTurnAndFailedSenderWaits() async throws {
+        let (mail, _) = try await inbox()
+        let personal = try XCTUnwrap(mail.accounts.first { $0.id == "personal" })
+        let work = try XCTUnwrap(mail.accounts.first { $0.id == "work" })
+        let at = Date.now.unixSeconds + 120
+        let sent = try await send("Review", from: mail, at: at)
+        _ = try await send("Flight", from: mail, at: at, accountId: "personal")
+        let active = [personal, work]
+        let due = sent.item.date
+        mail.deliveryPullFailed("personal", started: due)
+        let batch = await mail.refreshBatch(active, active: active, at: due)
+        XCTAssertEqual(batch, [work, personal])
+        let held = await mail.refreshBatch([work], active: active, at: due.addingTimeInterval(59))
+        XCTAssertEqual(held, [work])
+        let retry = await mail.refreshBatch([work], active: active, at: due.addingTimeInterval(60))
+        XCTAssertEqual(retry, [personal, work])
+    }
+
+    func testUndoWhileImportingClearsThePrioritySend() async throws {
+        let (mail, engine) = try await inbox()
+        let personal = try XCTUnwrap(mail.accounts.first { $0.id == "personal" })
+        let sent = try await send("Cancel", from: mail, at: Date.now.unixSeconds + 120)
+        let due = sent.item.date
+        let before = await mail.refreshBatch([personal], active: mail.accounts, at: due.addingTimeInterval(-1))
+        XCTAssertEqual(before, [personal])
+        let _: ComposeDraft = try await engine.call(sent.item.cancellation, lane: .write)
+        let after = await mail.refreshBatch([personal], active: mail.accounts, at: due)
+        XCTAssertEqual(after, [personal])
+    }
+
     func testAPullThatFailedBeforeTheSendWasDueDoesNotPostponeIt() async throws {
         let (mail, _) = try await inbox()
         let now = Date.now

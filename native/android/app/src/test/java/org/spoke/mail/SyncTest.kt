@@ -3,6 +3,7 @@ package org.spoke.mail
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.currentTime
@@ -41,6 +42,38 @@ class SyncTest {
         val visible = launch { sync.run() }
         advance(30)
         assertEquals(listOf(0L, 0L, 0L, 5L, 5L, 5L, 10L), starts)
+        visible.cancelAndJoin()
+    }
+
+    @Test fun deliveriesRunBetweenImportPagesWithoutRestartingTheImport() = runTest {
+        var seconds = 0L
+        val host = TestHost(backgroundScope, StandardTestDispatcher(testScheduler)) { seconds }
+        val work = account.copy(id = "work", email = "work@example.org")
+        val other = account.copy(id = "other", email = "other@example.org")
+        host.fake.accounts += listOf(work, account, other)
+        // The first mailbox discovers its deadline from status. The last has a new send.
+        host.fake.outbox["saved"] = Outbox("work", "saved", "Proof", NOW + 4, "queued", "a")
+        host.fake.outbox["new"] = Outbox("other", "new", "Proof", NOW + 3, "queued", "b")
+        val sync = Sync(host, host.engine, { host.fake.accounts }) {}
+        sync.expect("other", NOW + 3)
+        val calls = mutableListOf<Pair<String, Long>>()
+        host.fake.sync = { id ->
+            calls += id to seconds
+            if (id == account.id) {
+                seconds += 4
+                SyncResult(more = true, changed = 1)
+            } else {
+                host.fake.outbox.values.find { it.accountId == id && it.due <= host.now() }
+                    ?.let { host.fake.outbox -= it.draftId }
+                SyncResult(false, 0)
+            }
+        }
+        val visible = launch { sync.run() }
+        runCurrent()
+        assertEquals(listOf("work" to 0L, "home" to 0L, "work" to 4L, "other" to 4L,
+            "home" to 4L, "home" to 8L), calls)
+        assertTrue(host.fake.outbox.isEmpty())
+        assertEquals(4, host.fake.operations("status").size)
         visible.cancelAndJoin()
     }
 

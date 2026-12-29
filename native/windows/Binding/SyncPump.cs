@@ -79,12 +79,16 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         Running = true;
         try
         {
-            // Read one set of eligible deadlines only when the regular pull is not due.
+            var connected = accounts.Where(a => !a.Sample).ToArray();
+            // Share the schedule across mailboxes. Refresh it after a slow page
+            // in case someone queued a message while the request was in flight.
             Dictionary<string, long>? schedule = null;
+            var read = clock.GetUtcNow();
             async Task<bool> MailDue(string id, DateTimeOffset at)
             {
-                if (schedule == null)
+                if (schedule == null || at - read >= Soon)
                 {
+                    read = at;
                     try { schedule = await mail.DeliverySchedule(); }
                     // A failed early wake must not skip another mailbox's regular sync.
                     catch (MailException) { schedule = []; }
@@ -93,9 +97,31 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                 return schedule.TryGetValue(id, out var due) && due <= at.ToUnixTimeSeconds();
             }
 
-            foreach (var id in lanes.Keys.Except(accounts.Select(a => a.Id)).ToArray()) lanes.Remove(id);
-            foreach (var account in accounts.Where(a => !a.Sample))
+            // Give each mailbox one priority turn so simultaneous imports can't
+            // keep interrupting one another.
+            HashSet<string> advanced = [];
+            async Task<Account[]> Waiting(Account pulling)
             {
+                var now = clock.GetUtcNow();
+                // Skip the first schedule read on quick imports.
+                if (schedule == null && now - read < Soon) return [];
+                List<Account> due = [];
+                foreach (var other in connected)
+                {
+                    if (other.Id == pulling.Id || advanced.Contains(other.Id)) continue;
+                    // A provider pause and the wait after a failure hold here as on the mailbox's own turn.
+                    if (lanes.TryGetValue(other.Id, out var theirs) &&
+                        (now < theirs.Blocked || (now < theirs.Next && now < theirs.Retry))) continue;
+                    if (await MailDue(other.Id, now) && advanced.Add(other.Id)) due.Add(other);
+                }
+                return [.. due];
+            }
+
+            foreach (var id in lanes.Keys.Except(accounts.Select(a => a.Id)).ToArray()) lanes.Remove(id);
+            var order = connected.ToList();
+            for (int turn = 0; turn < order.Count; turn++)
+            {
+                var account = order[turn];
                 ct.ThrowIfCancellationRequested();
                 if (!lanes.TryGetValue(account.Id, out var lane)) lanes[account.Id] = lane = new();
                 var now = clock.GetUtcNow();
@@ -106,14 +132,17 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                 lane.Requested = false;
                 lane.Pulling = true;
                 lane.Completed = 0;
+                Account[] ahead;
                 try
                 {
                     Started?.Invoke();
-                    await Pull(account, lane, changed, ct);
+                    ahead = await Pull(account, lane, changed, () => Waiting(account), ct);
                     lane.LastAttempt = clock.GetUtcNow();
                     lane.Completed = ++revision;
                 }
                 finally { lane.Pulling = false; }
+                // Due mail goes next, even where its mailbox had its turn. The others keep their order.
+                if (ahead.Length > 0) order = [.. order.Take(turn + 1), .. ahead, .. order.Skip(turn + 1).Except(ahead)];
             }
         }
         finally { Running = false; }
@@ -198,16 +227,21 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         finally { mail.accountChanges.Release(); }
     }
 
-    private async Task Pull(Account account, Lane lane, Func<Task> changed, CancellationToken ct)
+    // Returns the mailboxes with due mail that this pull stopped for. It continues soon, like any pull with more to read.
+    private async Task<Account[]> Pull(Account account, Lane lane, Func<Task> changed, Func<Task<Account[]>> waiting,
+        CancellationToken ct)
     {
         string? problem = null;
         string? outgoing = null;
         long? resumeAt = null;
         bool more = true;
-        try
+        Account[] ahead = [];
+        string? token = null;
+        for (int page = 0; more && problem == null && page < Pages; page++)
         {
-            string? token = null;
-            for (int page = 0; more && page < Pages; page++)
+            // A schedule lookup failure must not count as a failure of this mailbox.
+            if (page > 0 && (ahead = await waiting()).Length > 0) break;
+            try
             {
                 var result = account.Standard
                     ? await StandardPage(account, ct)
@@ -220,11 +254,11 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                 lane.Incomplete = result.Incomplete;
                 if (result.Changed > 0 || coverageChanged) await changed();
             }
-        }
-        // An individual token or engine operation can be canceled independently of the window.
-        catch (Exception e) when (e is not ObjectDisposedException && !(e is OperationCanceledException && ct.IsCancellationRequested))
-        {
-            problem = (e as MailException)?.Code ?? "unavailable";
+            // An individual token or engine operation can be canceled independently of the window.
+            catch (Exception e) when (e is not ObjectDisposedException && !(e is OperationCanceledException && ct.IsCancellationRequested))
+            {
+                problem = (e as MailException)?.Code ?? "unavailable";
+            }
         }
         var now = clock.GetUtcNow();
         lane.Problem = problem ?? outgoing;
@@ -243,6 +277,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         await Pause(account.Id, lane, problem == "rateLimited", now);
         // A short provider pause can end before the ordinary failure backoff.
         if (lane.Blocked > now) lane.Next = lane.Blocked;
+        return ahead;
     }
 
     private async Task Pause(string accountId, Lane lane, bool limited, DateTimeOffset now)

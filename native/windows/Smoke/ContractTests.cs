@@ -27,6 +27,7 @@ internal static class ContractTests
         ("mailbox labels", Labels),
         ("sync progress without focus", SyncProgress), ("sync back-off", SyncBackOff), ("provider rate limit", RateLimit),
         ("Gmail read budget", SyncReadBudget), ("one delivery schedule per tick", SyncDeliverySchedule),
+        ("due mail during a long import", SyncDueDuringImport),
         ("reconnect during sync", SyncReconnect), ("per-account sync cancellation", SyncAccountCancellation),
         ("sync overlap and cancellation", SyncOverlap), ("sign-in canceled after connect", ConnectRace),
         ("Google sign-in ends its session", GoogleSession), ("provider access pages", ProviderAccessPages),
@@ -1290,6 +1291,81 @@ internal static class ContractTests
         await provider.Tick(0, [Work]);
         That(await provider.Tick(10, [Work, Home]) == "h" && provider.Schedules == 1,
             "A missing schedule leaves the next account's regular refresh intact");
+    }
+
+    // One mailbox imports over slow pages. The clock moves inside each of its requests, as it would on a slow line.
+    private static async Task SyncDueDuringImport()
+    {
+        var provider = new Provider();
+        provider.Pump.Interval = TimeSpan.FromMinutes(5);
+        long page = 20;
+        Action sending = () => { };
+        provider.Sync = id =>
+        {
+            if (id != "w") return new(false, 0);
+            provider.Clock.Now += page;
+            sending();
+            return new(true, 1);
+        };
+        That(await provider.Tick(0) == "w w w h", "With nothing due the import keeps its three pages");
+        provider.Outbox.Add(new("h", "d1", "Quote", provider.Clock.Now + 30, "queued"));
+        That(await provider.Tick(5) == "w w h" && provider.Outbox.Count == 0,
+            "The request in flight finishes, then due mail leaves ahead of the older pages");
+        That(await provider.Tick(5) == "w w w", "The import continues soon and the sent mailbox is not pulled again");
+
+        // The mailbox that is up to date comes first, so its empty answer is already known when the import starts.
+        sending = () =>
+        {
+            sending = () => { };
+            provider.Outbox.Add(new("h", "d2", "Proof", provider.Clock.Now, "queued"));
+        };
+        int asked = provider.Schedules;
+        That(await provider.Tick(5, [Home, Work]) == "w h" && provider.Outbox.Count == 0 && provider.Schedules == asked + 2,
+            "An earlier empty answer is not trusted across a slow page, even after that mailbox had its turn");
+
+        page = 0;
+        provider.Outbox.Add(new("h", "d3", "Later", provider.Clock.Now + 600, "queued"));
+        asked = provider.Schedules;
+        That(await provider.Tick(5) == "w w w" && provider.Outbox.Count == 1 && provider.Schedules == asked + 1,
+            "Quick pages ask nothing in between");
+
+        var paused = new Provider { Sync = _ => throw new MailException("rateLimited"), RetryAfter = Start + 300 };
+        await paused.Tick(0, [Home]);
+        paused.RetryAfter = null;
+        paused.Outbox.Add(new("h", "d1", "Quote", Start, "queued"));
+        paused.Sync = _ => { paused.Clock.Now += 20; return new(true, 1); };
+        That(await paused.Tick(10) == "w w w" && paused.Outbox.Count == 1 && paused.Schedules == 0,
+            "A provider pause is no reason to interrupt the import, or to ask");
+
+        var failing = new Provider { Sync = _ => throw new MailException("offline") };
+        await failing.Tick(0, [Home]);
+        failing.Outbox.Add(new("h", "d1", "Quote", Start, "queued"));
+        failing.Sync = id =>
+        {
+            if (id != "w") return new(false, 0);
+            failing.Clock.Now += 6;
+            return new(true, 1);
+        };
+        That(await failing.Tick(10) == "w w w" && failing.Outbox.Count == 1 && failing.Schedules == 0,
+            "Nor is the wait after a failure");
+        That(await failing.Tick(5) == "w h" && failing.Outbox.Count == 0, "The retry comes on time, one page into the import");
+
+        // Both import, and each has mail that falls due while the other reads.
+        var both = new Provider();
+        both.Outbox.Add(new("h", "d1", "Quote", Start, "queued"));
+        bool queued = false;
+        both.Sync = id =>
+        {
+            both.Clock.Now += 6;
+            if (id == "h" && !queued)
+            {
+                queued = true;
+                both.Outbox.Add(new("w", "d2", "Proof", both.Clock.Now, "queued"));
+            }
+            return new(true, 1);
+        };
+        That(await both.Tick(0) == "w h w w w" && both.Outbox.Count == 0,
+            "Two imports hand over once each, so the run ends and neither message waits for a whole import");
     }
 
     private static async Task SyncReconnect()

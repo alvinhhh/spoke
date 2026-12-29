@@ -52,7 +52,7 @@ Var Retries
   System::Call 'kernel32::GetFileAttributesW(w "${PATH}") i.r0'
   ${If} $0 <> -1
     IntOp $0 $0 & 0x410 ; directory, but not a reparse point
-    ${If} $0 != 0x10
+    ${If} $0 <> 0x10
       !insertmacro Stop "Expected an ordinary folder at ${PATH}."
     ${EndIf}
   ${EndIf}

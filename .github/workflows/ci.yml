@@ -155,18 +155,6 @@ jobs:
         id: windows_build
       - name: Verify Windows dependencies against the published files
         run: ./native/windows/verify-package.ps1
-      - name: Test the per-user installer and portable ZIP
-        timeout-minutes: 15
-        shell: pwsh
-        run: |
-          $bundle = Join-Path $env:RUNNER_TEMP 'nsis.tar.gz'
-          Invoke-WebRequest 'https://github.com/electron-userland/electron-builder-binaries/releases/download/nsis%402.0.4/nsis-bundle-3.13.tar.gz' -OutFile $bundle
-          if ((Get-FileHash $bundle).Hash -ne 'c18e9ad9684cf4c5bbd7b768cbf1b056d40771d7bd9ae1b513346452decf89d2') { throw 'NSIS checksum mismatch.' }
-          tar -xzf $bundle -C $env:RUNNER_TEMP
-          if ($LASTEXITCODE) { throw 'NSIS extraction failed.' }
-          $env:NSISDIR = Join-Path $env:RUNNER_TEMP 'nsis-bundle/windows'
-          ./native/windows/build.ps1 -Distribution -GoogleClientId '000000000000-test.apps.googleusercontent.com' -MicrosoftClientId '11111111-1111-4111-8111-111111111111'
-          ./native/windows/installer/direct/test.ps1 -Archive ./native/windows/Desktop/bin/package/Spoke-win-x64.zip -MakeNSIS "$env:NSISDIR/makensis.exe" -Install
       - name: Build the isolated desktop test client
         id: windows_fixture
         run: ./native/windows/build.ps1 -SampleApp
@@ -217,8 +205,22 @@ jobs:
         if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
       - run: ./native/windows/installer/test.ps1
         if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
-      - run: ./native/windows/installer/test-registration.ps1 -Library ./target/x86_64-pc-windows-msvc/release/spoke.dll
+      - name: Test registration, MSIX, the per-user installer and portable ZIP
         if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
+        timeout-minutes: 15
+        shell: pwsh
+        run: |
+          $bundle = Join-Path $env:RUNNER_TEMP 'nsis.tar.gz'
+          Invoke-WebRequest 'https://github.com/electron-userland/electron-builder-binaries/releases/download/nsis%402.0.4/nsis-bundle-3.13.tar.gz' -OutFile $bundle
+          if ((Get-FileHash $bundle).Hash -ne 'c18e9ad9684cf4c5bbd7b768cbf1b056d40771d7bd9ae1b513346452decf89d2') { throw 'NSIS checksum mismatch.' }
+          tar -xzf $bundle -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE) { throw 'NSIS extraction failed.' }
+          $env:NSISDIR = Join-Path $env:RUNNER_TEMP 'nsis-bundle/windows'
+
+          ./native/windows/installer/test-registration.ps1 -Library ./target/x86_64-pc-windows-msvc/release/spoke.dll -CheckArchive {
+            param($zip)
+            ./native/windows/installer/direct/test.ps1 -Archive $zip -MakeNSIS "$env:NSISDIR/makensis.exe" -Install
+          }
       - name: Check keyboard and screen timing on a small synthetic mailbox
         if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
         run: ./native/windows/benchmark.ps1 run -Smoke -Launches 1

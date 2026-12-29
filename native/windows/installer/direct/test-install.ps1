@@ -25,10 +25,11 @@ function Assert-Absent([string[]] $Paths) {
     }
 }
 function Invoke-Installer([string] $File, [int] $Status = 0, [string] $Arguments = '/S') {
+    $call = "test-install.ps1:$($MyInvocation.ScriptLineNumber)"
     $process = Start-Process -FilePath $File -ArgumentList $Arguments -PassThru
     $null = $process.Handle
-    if (!$process.WaitForExit(150000)) { throw "Timeout waiting for $File." }
-    if ($process.ExitCode -ne $Status) { throw "Expected $Status from $File, got $($process.ExitCode)." }
+    if (!$process.WaitForExit(150000)) { throw "$call timed out waiting for $File." }
+    if ($process.ExitCode -ne $Status) { throw "$call expected $Status from $File, got $($process.ExitCode)." }
 }
 function Assert-Installed {
     if ((Get-FileHash -LiteralPath $exe).Hash -ne $expected) { throw 'Wrong installed executable.' }
@@ -61,7 +62,11 @@ try {
     Invoke-Installer $Setup 0 "/S /D=$unrelated"
     Assert-Absent @($unrelated)
     Assert-Installed
+    Assert-Payload
 
+    # Exercise an ordinary existing installation before testing refusal paths.
+    Invoke-Installer $Setup
+    Assert-Installed
     Assert-Payload
     $extra = Join-Path $app 'keep.txt'
     [IO.File]::WriteAllText($extra, 'unrelated')

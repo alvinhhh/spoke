@@ -1,7 +1,11 @@
 #Requires -Version 7.4
 # Build a distribution candidate with fictional registrations. Never sign or upload it.
 [CmdletBinding()]
-param([Parameter(Mandatory)] [string] $Library, [string] $HostLibrary)
+param(
+    [Parameter(Mandatory)] [string] $Library,
+    [string] $HostLibrary,
+    [scriptblock] $CheckArchive
+)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $build = Join-Path $PSScriptRoot '../build.ps1'
@@ -51,6 +55,7 @@ try {
     Assert-Rejected { & $pack @identity @wrong -DryRun } 'Unexpected Microsoft client ID'
     & $pack @identity @registration -DryRun:(!$IsWindows)
     if ($IsWindows -and -not (Test-Path -LiteralPath $msix)) { throw 'Missing test MSIX.' }
+    if ($CheckArchive) { & $CheckArchive $archive }
 
     # A rejected replacement must not leave the preceding ZIP at the release path.
     Assert-Rejected { & $build -Library $Library -Distribution } 'Both public OAuth client IDs'

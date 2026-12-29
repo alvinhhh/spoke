@@ -944,6 +944,16 @@ final class InboxFlowTests: XCTestCase {
 
     func testPendingReaderCannotReopenAfterLeavingOrSwitching() async throws {
         try await withInbox { mail, _ in
+            mail.open(renewal, showMobile: true)
+            XCTAssertEqual(TabletShortcut.resolve("\u{1b}", in: mail), .back)
+            TabletShortcut.resolve("\u{1b}", in: mail)?.run(in: mail)
+            try await settle(mail)
+            try await Task.sleep(for: .milliseconds(35))
+            XCTAssertFalse(mail.mobileThread)
+            XCTAssertNil(mail.selection)
+            XCTAssertTrue(mail.messages.isEmpty)
+            XCTAssertNil(TabletShortcut.resolve("e", in: mail))
+
             mail.open(quote, showMobile: true)
             mail.mobileThread = false
             try await settle(mail)

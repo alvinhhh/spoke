@@ -293,6 +293,7 @@ struct DesktopMail: View {
     private var searching: Bool { activatingSearch && !editingSender }
     @State private var editingSender = false
     @State private var activity = OpenActivitySession()
+    @State private var folderKeys = FolderKeyGuide()
 
     var body: some View {
         let drafts = model.sheet == .drafts
@@ -395,7 +396,10 @@ struct DesktopMail: View {
             .onChange(of: mode, initial: true) { model.contactLayout = mode }
         }
         .background(MailColor.paper)
-        .background(KeyMonitor(model: model, suspended: mailboxMenu || activatingSearch))
+        .background(KeyMonitor(model: model, suspended: mailboxMenu || activatingSearch, guide: folderKeys))
+        .overlay(alignment: .bottom) {
+            FolderKeyBar(guide: folderKeys).allowsHitTesting(false)
+        }
         .ignoresSafeArea(.container, edges: .top)
         .onChange(of: model.searchFocus) {
             if model.searchFocus {
@@ -831,6 +835,46 @@ struct DesktopInbox: NSViewRepresentable {
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSHostingView<Content>, context: Context) -> CGSize? {
         proposal.replacingUnspecifiedDimensions()
+    }
+}
+
+private struct FolderKeyBar: View {
+    let guide: FolderKeyGuide
+    private static let primary: [MailCommand] = [.inbox, .done, .drafts, .sent]
+    private static let other: [MailCommand] = [.all, .starred, .reminders, .outbox]
+
+    var body: some View {
+        if guide.visible {
+            ViewThatFits(in: .horizontal) {
+                row(Self.primary + Self.other)
+                VStack(spacing: 6) {
+                    row(Self.primary)
+                    row(Self.other)
+                }
+            }
+            .padding(.horizontal, 12).padding(.vertical, 8)
+            .frame(maxWidth: .infinity)
+            .background(MailColor.paper)
+            .overlay(alignment: .top) { Rectangle().fill(MailColor.line).frame(height: 0.5) }
+            .accessibilityElement(children: .combine)
+            .desktopIdentifier("shortcuts.folders")
+        }
+    }
+
+    private func row(_ commands: [MailCommand]) -> some View {
+        HStack(spacing: 15) {
+            ForEach(commands) { command in
+                let (label, _, keys) = command.spec
+                let suffix = String(keys.suffix(1))
+                let title = String(label.trimmingPrefix("Go to "))
+                HStack(spacing: 5) {
+                    CommandKey(suffix)
+                    Text(title).font(.system(size: 12)).foregroundStyle(MailColor.read)
+                }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("\(title), \(suffix)")
+            }
+        }.fixedSize()
     }
 }
 

@@ -1,3 +1,5 @@
+import Foundation
+
 /// A folder shortcut belongs to the conversation and control where G was pressed.
 @MainActor
 struct FolderShortcut {
@@ -28,6 +30,11 @@ struct FolderShortcut {
 
     enum Result { case destination(MailCommand), consume, cancelled, other }
     private var prefix: (visit: Visit?, focus: ObjectIdentifier?, start: TimeInterval)?
+    private static let timeout: TimeInterval = 1.25
+    var deadline: TimeInterval? {
+        guard let prefix, prefix.visit != nil else { return nil }
+        return prefix.start + Self.timeout
+    }
     private static let destinations: [String: MailCommand] = Dictionary(uniqueKeysWithValues: MailCommand.allCases.compactMap { command in
         let key = command.spec.2
         return key.hasPrefix("G ") ? (String(key.dropFirst(2)), command) : nil
@@ -48,7 +55,7 @@ struct FolderShortcut {
             return .consume
         }
         defer { clear() }
-        guard let prefix, (0..<1.25).contains(time - prefix.start) else { return .other }
+        guard let prefix, (0..<Self.timeout).contains(time - prefix.start) else { return .other }
         guard prefix.visit == visit, prefix.focus == focus else {
             return Self.destinations[key] == nil ? .other : .cancelled
         }
@@ -74,6 +81,7 @@ struct InboxShortcuts {
     }
 
     private var navigation = FolderShortcut()
+    var folderDeadline: TimeInterval? { navigation.deadline }
     private static let bindings: [String: MailCommand] = Dictionary(uniqueKeysWithValues: MailCommand.allCases.compactMap { command in
         let key = command.spec.2
         return key.count == 1 ? (key, command) : nil

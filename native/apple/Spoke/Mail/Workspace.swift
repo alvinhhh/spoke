@@ -460,7 +460,8 @@ final class Workspace {
         prepareReplies()
     }
 
-    #if os(iOS)
+    // Escape may arrive before the first frame of a compact reader.
+    var openingMobileReader: Bool { mobileThread || readerDelay != nil }
 
     // A completed back gesture releases the command target. A cancelled
     // gesture and a change of size class both keep the live selection.
@@ -474,6 +475,7 @@ final class Workspace {
         sourceID = nil
     }
 
+    #if os(iOS)
     func selectConversation(_ key: MailKey, besideList: Bool) {
         if besideList { readerRequest &+= 1 }
         open(key, showMobile: !besideList)

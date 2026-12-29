@@ -49,12 +49,67 @@ final class TabletShortcutTests: XCTestCase {
         XCTAssertEqual(TabletShortcut.resolve("a", in: mail), .command(.replyAll))
         XCTAssertFalse(mail.canUndo)
         XCTAssertNil(TabletShortcut.resolve("z", in: mail))
-        for key in ["", "x", "g", " ", "\t", "\u{1b}"] { XCTAssertNil(TabletShortcut.resolve(key, in: mail)) }
+        for key in ["", "g", "\t", "\u{1b}"] { XCTAssertNil(TabletShortcut.resolve(key, in: mail)) }
     }
 
     private let mailKeys: [(String, MailCommand)] = [
-        ("s", .star), ("u", .read), ("h", .snooze), ("v", .move), ("l", .move)
+        ("e", .archive), ("s", .star), ("u", .read), ("h", .snooze), ("v", .move), ("l", .move)
     ]
+
+    func testSplitSelectionFollowsTheVisibleListAndEscapePreservesTheReader() throws {
+        let mail = inbox()
+        let selected = try XCTUnwrap(mail.selection)
+        mail.rows.append(MailRow(accountId: "work", threadId: "later", sender: "Lee", subject: "Plans",
+                                 preview: "", at: 2, unread: true, starred: false, count: 1,
+                                 hasAttachments: false, category: "", reason: "", folder: "inbox"))
+        for key in ["x", " "] {
+            XCTAssertEqual(TabletShortcut.resolve(key, in: mail), .command(.mark))
+            TabletShortcut.resolve(key, in: mail)?.run(in: mail)
+            XCTAssertEqual(mail.marked, [selected])
+            TabletShortcut.resolve(key, in: mail)?.run(in: mail)
+            XCTAssertTrue(mail.marked.isEmpty)
+        }
+        var keys = TabletShortcutSequence()
+        XCTAssertEqual(keys.resolve("a", modifiers: .command, at: 1, in: mail), .run(.command(.selectLoaded)))
+        TabletShortcut.resolve("a", modifiers: .command, in: mail)?.run(in: mail)
+        XCTAssertEqual(mail.marked, Set(mail.rows.map(\.id)))
+        XCTAssertTrue(mail.selecting)
+        XCTAssertEqual(keys.resolve("g", at: 2, in: mail), .consume)
+        XCTAssertEqual(keys.resolve("\u{1b}", at: 2.1, in: mail), .consume)
+        XCTAssertEqual(keys.resolve("\u{1b}", at: 2.2, in: mail), .run(.command(.clearSelection)))
+        TabletShortcut.resolve("\u{1b}", in: mail)?.run(in: mail)
+        XCTAssertFalse(mail.selecting)
+        XCTAssertTrue(mail.marked.isEmpty)
+        XCTAssertEqual(mail.selection, selected)
+        XCTAssertEqual(TabletShortcut.resolve("\r", in: mail), .command(.reply))
+    }
+
+    func testCompactReaderOwnsEscapeAndCannotSelectRowsBehindIt() {
+        let mail = inbox(split: false)
+        XCTAssertNil(TabletShortcut.resolve("x", in: mail))
+        XCTAssertNil(TabletShortcut.resolve(" ", in: mail))
+        XCTAssertEqual(TabletShortcut.resolve("a", modifiers: .command, in: mail), .command(.selectLoaded))
+        mail.mobileThread = true
+        XCTAssertNil(TabletShortcut.resolve("a", modifiers: .command, in: mail))
+        XCTAssertNil(TabletShortcut.resolve("x", in: mail))
+        XCTAssertNil(TabletShortcut.resolve("\u{1b}", focused: true, in: mail))
+        XCTAssertEqual(TabletShortcut.resolve("\u{1b}", in: mail), .back)
+        TabletShortcut.resolve("\u{1b}", in: mail)?.run(in: mail)
+        XCTAssertFalse(mail.mobileThread)
+        XCTAssertNil(mail.selection)
+        XCTAssertTrue(mail.messages.isEmpty)
+        XCTAssertNil(TabletShortcut.resolve("e", in: mail))
+    }
+
+    func testSelectionKeysLeaveFocusedControlsAndAccountChangesAlone() {
+        let mail = inbox()
+        for key in ["x", " ", "\u{1b}"] {
+            XCTAssertNil(TabletShortcut.resolve(key, focused: true, in: mail))
+        }
+        XCTAssertNil(TabletShortcut.resolve("a", modifiers: .command, focused: true, in: mail))
+        mail.accountId = "personal"
+        XCTAssertNil(TabletShortcut.resolve("e", in: mail))
+    }
 
     func testListSplitAndFullWidthReaderCommands() {
         for (split, reading) in [(false, false), (true, false), (false, true)] {
@@ -157,6 +212,7 @@ final class TabletShortcutTests: XCTestCase {
         let mail = inbox()
         for modifiers in [.command, .shift, .option, .control, [.command, .shift]] as [EventModifiers] {
             for key in ["\r", "r", "a", "e", "z", "j", "s", "u", "h", "v", "l", "c", "/"] {
+                if key == "a" && modifiers == .command { continue }
                 XCTAssertNil(TabletShortcut.resolve(key, modifiers: modifiers, in: mail))
             }
             if modifiers != .command { XCTAssertNil(TabletShortcut.resolve("f", modifiers: modifiers, in: mail)) }
@@ -197,6 +253,17 @@ final class TabletShortcutTests: XCTestCase {
         XCTAssertNil(TabletShortcut.resolve("e", in: mail))
         mail.marked = []
         XCTAssertEqual(TabletShortcut.resolve("e", in: mail), .command(.archive))
+    }
+
+    func testSimultaneousGoToDoneKeysNeverFileTheSelection() {
+        let mail = inbox()
+        for pair in [["e", "G"], ["g", "E"]] {
+            var keys = TabletShortcutSequence()
+            let ordered = pair.map { (1.0, $0) }.sorted { TabletShortcutSequence.precedes($0, $1) }
+            let actions = ordered.map { keys.resolve($0.1, at: $0.0, in: mail) }
+            XCTAssertEqual(actions, [.consume, .run(.command(.done))])
+        }
+        XCTAssertTrue(TabletShortcutSequence.precedes((1, "e"), (1.1, "g")))
     }
 
     func testGoToVisitsFoldersInTheCurrentAccountAndNeverFiles() {

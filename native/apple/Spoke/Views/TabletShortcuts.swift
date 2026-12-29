@@ -2,7 +2,7 @@ import SwiftUI
 
 /// One hardware key press in the iPad inbox or reader.
 enum TabletShortcut: Equatable {
-    case open, command(MailCommand)
+    case open, back, command(MailCommand)
 
     @MainActor static func ready(_ model: Workspace) -> Bool {
         model.connected && model.failure == nil && model.editor == nil && model.pendingEditor == nil &&
@@ -40,12 +40,24 @@ enum TabletShortcut: Equatable {
         let modifiers = modifiers.intersection([.command, .control, .option, .shift])
         if modifiers == .command && key == "k" { return .command(.help) }
         let marking = model.selecting || !model.marked.isEmpty
+        if !focused && modifiers == .command {
+            if key == "a", !model.openingMobileReader, model.canSelectLoaded { return .command(.selectLoaded) }
+            if key == "z", model.canUndo { return .command(.undo) }
+        }
         if (modifiers == .command && key == "f") || (modifiers.isEmpty && key == "/" && !focused) {
             return marking ? nil : .command(.search)
         }
         guard modifiers.isEmpty else { return nil }
         let command: MailCommand
         switch key {
+        case "\u{1b}":
+            guard !focused else { return nil }
+            if model.openingMobileReader { return .back }
+            if marking { return .command(.clearSelection) }
+            return nil
+        case "x", " ":
+            guard !focused, model.showsSplitReader, !model.openingMobileReader else { return nil }
+            command = .mark
         case "\r":
             guard !focused else { return nil }
             if !model.readerVisible { return model.selectedRow != nil && !marking ? .open : nil }
@@ -73,7 +85,7 @@ enum TabletShortcut: Equatable {
         default: return nil
         }
         switch command {
-        case .star, .read, .snooze, .move:
+        case .archive, .star, .read, .snooze, .move:
             guard canActOnMail(model) else { return nil }
         default: break
         }
@@ -83,6 +95,8 @@ enum TabletShortcut: Equatable {
     @MainActor func run(in model: Workspace) {
         switch self {
         case .open: model.readSelection()
+        case .back:
+            if model.openingMobileReader { model.leaveReader() }
         case .command(.move) where model.readerVisible && !model.selecting && model.marked.isEmpty:
             // A conversation can stay in the reader after it leaves the Unread list.
             model.presentFiling(for: model.selection)
@@ -107,6 +121,13 @@ struct TabletShortcutSequence {
 
     mutating func cancel() { navigation.cancel() }
     mutating func invalidate(unless visit: FolderShortcut.Visit?) { navigation.invalidate(unless: visit) }
+
+    // UIKit batches simultaneous keys in a Set. If G and E have the same
+    // timestamp, opening Done is safe. Filing the current message isn't.
+    static func precedes(_ a: (TimeInterval, String), _ b: (TimeInterval, String)) -> Bool {
+        if a.0 != b.0 { return a.0 < b.0 }
+        return a.1.lowercased() == "g" && b.1.lowercased() != "g"
+    }
 
     /// `focus` is the control that has keyboard navigation, if any.
     @MainActor mutating func resolve(_ key: String, modifiers: EventModifiers = [], focus: ObjectIdentifier? = nil,
@@ -243,8 +264,10 @@ final class TabletKeyView: UIView {
     }
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        // Fast typing can deliver G and its second key together, in no set order.
-        let ordered = presses.sorted { $0.timestamp < $1.timestamp }
+        let ordered = presses.sorted {
+            TabletShortcutSequence.precedes(($0.timestamp, $0.key?.charactersIgnoringModifiers ?? ""),
+                                            ($1.timestamp, $1.key?.charactersIgnoringModifiers ?? ""))
+        }
         let unhandled = Set(ordered.filter { !handle($0) })
         if !unhandled.isEmpty { super.pressesBegan(unhandled, with: event) }
     }
@@ -255,14 +278,22 @@ final class TabletKeyView: UIView {
             return false
         }
         guard let key = press.key else { return false }
-        let enter = key.keyCode == .keyboardReturnOrEnter || key.keyCode == .keypadEnter
+        let focus = focusedControl
+        let input: String
+        switch key.keyCode {
+        case .keyboardReturnOrEnter, .keypadEnter: input = "\r"
+        case .keyboardEscape: input = "\u{1b}"
+        case .keyboardDownArrow, .keyboardUpArrow:
+            guard focus == nil else { sequence.cancel(); return false }
+            input = key.keyCode == .keyboardDownArrow ? "j" : "k"
+        default: input = key.charactersIgnoringModifiers
+        }
         var modifiers: EventModifiers = []
         if key.modifierFlags.contains(.command) { modifiers.insert(.command) }
         if key.modifierFlags.contains(.control) { modifiers.insert(.control) }
         if key.modifierFlags.contains(.alternate) { modifiers.insert(.option) }
         if key.modifierFlags.contains(.shift) { modifiers.insert(.shift) }
-        switch sequence.resolve(enter ? "\r" : key.charactersIgnoringModifiers, modifiers: modifiers,
-                                focus: focusedControl, at: press.timestamp, in: model) {
+        switch sequence.resolve(input, modifiers: modifiers, focus: focus, at: press.timestamp, in: model) {
         case .run(let shortcut):
             shortcut.run(in: model)
             return true

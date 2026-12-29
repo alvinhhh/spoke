@@ -5,7 +5,11 @@ enum MailCommand: String, CaseIterable, Identifiable {
     case compose, reply, replyAll, forward, replyFrom, replyAllFrom, forwardFrom, archive, star, read, snooze, followUpDone, followUpLater, trash, move, undo, search, next, previous, summarize, drafts, outbox, all, settings, help
     case inbox, done, moveToInbox, sent, snoozed, starred, reminders, unreadInbox
     #if os(macOS)
-    case open, mark, selectLoaded, clearSelection, readingPane, mailboxSidebar, contactSidebar, accounts, shortcuts
+    case open
+    #endif
+    case mark, selectLoaded, clearSelection
+    #if os(macOS)
+    case readingPane, mailboxSidebar, contactSidebar, accounts, shortcuts
     #endif
     var id: String { rawValue }
     var spec: (String, String, String) {
@@ -43,9 +47,11 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .reminders: return ("Go to Follow-ups", MailView.reminders.icon, "G H")
         #if os(macOS)
         case .open: return ("Open conversation", "envelope.open", "↩")
+        #endif
         case .mark: return ("Select conversation", "checkmark.square", "X")
         case .selectLoaded: return ("Select all", "checklist", "⌘A")
         case .clearSelection: return ("Clear selection", "xmark", "Esc")
+        #if os(macOS)
         case .readingPane: return ("Reading pane", "rectangle.split.2x1", "⌥⌘2")
         case .mailboxSidebar: return ("Mailbox sidebar", "sidebar.left", "⌘B")
         case .contactSidebar: return ("Contact sidebar", "sidebar.right", "⌘.")
@@ -73,11 +79,9 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .reply: return model.selectedRow?.replyLabel ?? spec.0
         case .replyAll: return model.selectedRow?.replyAllLabel ?? spec.0
         case .forward: return model.selectedRow?.forwardLabel ?? spec.0
-        #if os(macOS)
         case .mark:
             return model.selection.map { model.marked.contains($0) } == true ? "Deselect conversation" : spec.0
         case .selectLoaded: return model.selectLoadedTitle
-        #endif
         case .star:
             let rows = targets(model)
             return rows.isEmpty || rows.contains(where: { !$0.starred }) ? "Star" : "Remove star"
@@ -107,10 +111,8 @@ enum MailCommand: String, CaseIterable, Identifiable {
         let aliases: String
         switch self {
         case .compose: aliases = "New message"
-        #if os(macOS)
         case .selectLoaded: aliases = "Select all loaded conversations"
         case .clearSelection: aliases = "Deselect all cancel selection"
-        #endif
         case .archive: aliases = "Archive"
         case .done:
             let namesMailbox = terms.contains { ["done", "archive", "archived"].contains($0.lowercased()) }
@@ -179,10 +181,13 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .next, .previous: return !model.rows.isEmpty
         #if os(macOS)
         case .open: return !model.readerVisible && !model.selecting && model.marked.isEmpty && model.selectedRow != nil
-        case .mark: return (model.showsSplitReader || !model.readerPresented) && model.selectedRow != nil
-        case .selectLoaded: return model.canSelectLoaded
-        case .clearSelection: return model.selecting || !model.marked.isEmpty
         #endif
+        case .mark:
+            guard model.showsSplitReader || !model.readerPresented, !model.mobileThread,
+                  let key = model.selectedRow?.id else { return false }
+            return model.rows.contains { $0.id == key }
+        case .selectLoaded: return model.canSelectLoaded
+        case .clearSelection: return !model.mobileThread && (model.selecting || !model.marked.isEmpty)
         default: return true
         }
     }
@@ -257,11 +262,16 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .reminders: model.navigate(.reminders, account: model.accountId)
         #if os(macOS)
         case .open: model.readSelection()
+        #endif
         case .mark:
             guard let key = model.selection else { return }
             model.toggleMark(key)
+            #if os(iOS)
+            model.selecting = !model.marked.isEmpty
+            #endif
         case .selectLoaded: model.selectLoaded()
         case .clearSelection: model.clearMarks()
+        #if os(macOS)
         case .readingPane, .mailboxSidebar, .contactSidebar: visibility?.wrappedValue.toggle()
         case .accounts: model.sheet = .accounts
         case .shortcuts: model.sheet = .shortcuts
@@ -288,14 +298,43 @@ struct CommandKey: View {
     }
 }
 
+@MainActor @Observable
+final class FolderKeyGuide {
+    private(set) var visible = false
+    @ObservationIgnored private var timer: Task<Void, Never>?
+    @ObservationIgnored private(set) var deadline: TimeInterval?
+
+    func update(until end: TimeInterval?) {
+        guard deadline != end else { return }
+        deadline = end
+        timer?.cancel()
+        // Key events and systemUptime share a clock. Typing G E quickly
+        // should never flash the guide or extend the shortcut's deadline.
+        timer = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            guard let end else { self?.visible = false; return }
+            do {
+                try await Task.sleep(for: .milliseconds(180))
+                let remaining = end - ProcessInfo.processInfo.systemUptime
+                guard remaining > 0 else { self?.visible = false; return }
+                self?.visible = true
+                try await Task.sleep(for: .seconds(remaining))
+                self?.visible = false
+            } catch {}
+        }
+    }
+}
+
 struct KeyMonitor: NSViewRepresentable {
     let model: Workspace
     let suspended: Bool
     private let inbox: FolderShortcut.Visit?
+    private let guide: FolderKeyGuide?
 
-    init(model: Workspace, suspended: Bool = false) {
+    init(model: Workspace, suspended: Bool = false, guide: FolderKeyGuide? = nil) {
         self.model = model
         self.suspended = suspended
+        self.guide = guide
         // Observe transitions even when no keystroke occurs while a sheet or field is active.
         inbox = suspended ? nil : InboxShortcuts.context(model)
     }
@@ -304,6 +343,7 @@ struct KeyMonitor: NSViewRepresentable {
         private static let resets = [NSWindow.didResignKeyNotification, NSWindow.willBeginSheetNotification]
         private var monitor: Any?
         private var shortcuts = InboxShortcuts()
+        private weak var guide: FolderKeyGuide?
         var model: Workspace?
         var suspended = false
 
@@ -320,23 +360,31 @@ struct KeyMonitor: NSViewRepresentable {
                 guard let self else { return event }
                 guard event.type == .keyDown, let window = self.window, window.isKeyWindow,
                       window.attachedSheet == nil, NSApp.modalWindow == nil, event.window == window else {
-                    self.shortcuts.reset()
+                    self.reset()
                     return event
                 }
                 return self.handle(event, firstResponder: window.firstResponder)
             }
         }
 
-        @objc private func windowChanged(_ notification: Notification) { shortcuts.reset() }
+        @objc private func windowChanged(_ notification: Notification) { reset() }
+
+        private func reset() {
+            shortcuts.reset()
+            guide?.update(until: nil)
+        }
 
         func update(_ view: KeyMonitor) {
             model = view.model
             suspended = view.suspended
+            guide = view.guide
             shortcuts.invalidate(unless: view.inbox)
+            guide?.update(until: shortcuts.folderDeadline)
         }
 
         func handle(_ event: NSEvent, firstResponder: NSResponder?) -> NSEvent? {
-            guard let model else { shortcuts.reset(); return event }
+            guard let model else { reset(); return event }
+            defer { guide?.update(until: shortcuts.folderDeadline) }
             switch shortcuts.resolve(event, in: model, firstResponder: firstResponder, suspended: suspended) {
             case .command(let command):
                 command.run(in: model)
@@ -348,7 +396,7 @@ struct KeyMonitor: NSViewRepresentable {
         }
 
         func remove() {
-            shortcuts.reset()
+            reset()
             for name in Self.resets { NotificationCenter.default.removeObserver(self, name: name, object: nil) }
             if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
         }

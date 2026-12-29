@@ -4643,6 +4643,24 @@ final class InboxWindowTests: XCTestCase {
             try await record(window, "inbox-\(name)")
             if name == "light" {
                 let key = try XCTUnwrap(mail.selection)
+                func monitor(in view: NSView) -> KeyMonitor.Events? {
+                    if let events = view as? KeyMonitor.Events { return events }
+                    for child in view.subviews {
+                        if let found = monitor(in: child) { return found }
+                    }
+                    return nil
+                }
+                let keys = try XCTUnwrap(monitor(in: controller.view))
+                let focus = window.firstResponder
+                let g = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                    context: nil, characters: "g", charactersIgnoringModifiers: "g", isARepeat: false, keyCode: 5))
+                XCTAssertNil(keys.handle(g, firstResponder: focus))
+                try await ready(waitingFor: "Folder keys") { controls["shortcuts.folders"] != nil }
+                try await record(window, "folder-keys")
+                XCTAssertTrue(focus === window.firstResponder)
+                try await ready(waitingFor: "Folder keys to expire") { controls["shortcuts.folders"] == nil }
+                XCTAssertEqual(mail.selection, key)
                 try await ready(waitingFor: "Selected conversation and Select all button") {
                     controller.view.layoutSubtreeIfNeeded()
                     return self.line(for: key, in: controller.view)?.content?.showFiling == true &&

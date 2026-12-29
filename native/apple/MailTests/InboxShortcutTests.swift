@@ -170,6 +170,24 @@ final class InboxShortcutTests: XCTestCase {
         }
     }
 
+    func testFolderGuideCancelsOnFastKeysAndLostContext() async throws {
+        let mail = inbox(), guide = FolderKeyGuide()
+        let monitor = KeyMonitor.Events()
+        monitor.update(KeyMonitor(model: mail, guide: guide))
+        let time = ProcessInfo.processInfo.systemUptime
+        XCTAssertNil(monitor.handle(try key("g", at: time), firstResponder: nil))
+        XCTAssertNotNil(guide.deadline)
+        XCTAssertFalse(guide.visible)
+        XCTAssertNil(monitor.handle(try key("e", at: time + 0.05), firstResponder: nil))
+        XCTAssertEqual(mail.folder, .archive)
+        XCTAssertNil(guide.deadline)
+        XCTAssertNil(monitor.handle(try key("g", at: time + 0.1), firstResponder: nil))
+        monitor.update(KeyMonitor(model: mail, suspended: true, guide: guide))
+        XCTAssertNil(guide.deadline)
+        try await Task.sleep(for: .milliseconds(220))
+        XCTAssertFalse(guide.visible)
+    }
+
     func testPrefixExpiresAndEscapeCancelsOnlyTheSequence() throws {
         let mail = inbox()
         let monitor = KeyMonitor.Events()

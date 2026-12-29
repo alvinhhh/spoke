@@ -79,8 +79,9 @@ Press <kbd>Enter</kbd> to open a conversation. Press it again to reply. In the e
 | Reply in the reader | Enter or R |
 | Reply all, forward | A / F |
 | Add Cc or Bcc | ⌘ Shift C or B on Mac · Ctrl Shift C or B on Windows and Android |
-| Select loaded conversations (up to 500) | ⌘ A on Mac · Ctrl A on Windows |
-| Clear selection | Esc on Mac · Ctrl Shift A on Windows |
+| Select a conversation | X or Space on Mac and in iPad split view |
+| Select loaded conversations (up to 500) | ⌘ A on Mac and iPad · Ctrl A on Windows |
+| Clear selection | Esc on Mac and iPad · Ctrl Shift A on Windows |
 | Done (archive) | E |
 | Star or remove star | S |
 | Mark read or unread | U |

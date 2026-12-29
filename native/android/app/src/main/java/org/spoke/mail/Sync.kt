@@ -67,6 +67,18 @@ internal class Sync(
         wake.trySend(Unit)
     }
 
+    private class Sweep(val saved: Map<String, Long>) {
+        val reserved = mutableSetOf<String>()
+    }
+
+    // On startup we can reach the second page of one mailbox before we've
+    // checked the others. Read their saved deadlines in one call.
+    private suspend fun savedDeadlines(): Map<String, Long> {
+        val active = connected
+        if (active.size < 2 || active.all { it.id in health }) return emptyMap()
+        return try { engine.deliverySchedule() } catch (_: MailError) { emptyMap() }
+    }
+
     suspend fun run() = coroutineScope {
         turns.values.forEach { if (it.failures == 0) it.due = 0 }
         // The network can be back long before a pause after failures ends.
@@ -74,14 +86,14 @@ internal class Sync(
         try {
             while (true) {
                 // Reserve active passes and give each mailbox at most one priority turn per sweep.
-                val reserved = mutableSetOf<String>()
+                val sweep = Sweep(savedDeadlines())
                 for (account in connected) {
-                    if (account.id in reserved || turn(account.id).next > host.elapsed()) continue
-                    deliverDue(reserved)
-                    if (account.id in reserved || connected.none { it.id == account.id }) continue
-                    reserved += account.id
-                    alerts.syncPass(account.id) { pass(account, reserved) }
-                    reserved -= account.id
+                    if (account.id in sweep.reserved || turn(account.id).next > host.elapsed()) continue
+                    deliverDue(sweep)
+                    if (account.id in sweep.reserved || connected.none { it.id == account.id }) continue
+                    sweep.reserved += account.id
+                    alerts.syncPass(account.id) { pass(account, sweep) }
+                    sweep.reserved -= account.id
                 }
                 refreshing = false
                 val next = connected.minOfOrNull { turn(it.id).next - host.elapsed() } ?: IDLE
@@ -90,22 +102,22 @@ internal class Sync(
         } finally { refreshing = false }
     }
 
-    private suspend fun deliverDue(reserved: MutableSet<String>) {
+    private suspend fun deliverDue(sweep: Sweep) {
         while (true) {
             val now = host.elapsed()
             val wall = host.now()
             val account = connected.firstOrNull {
                 val turn = turn(it.id)
-                it.id !in reserved && turn.next <= now &&
-                    (turn.mail.any { deadline -> deadline <= now } ||
-                        (health[it.id]?.status?.nextSendAt ?: Long.MAX_VALUE) <= wall)
+                val nextSend = if (it.id in health) health[it.id]?.status?.nextSendAt else sweep.saved[it.id]
+                it.id !in sweep.reserved && turn.next <= now &&
+                    (turn.mail.any { deadline -> deadline <= now } || (nextSend != null && nextSend <= wall))
             } ?: return
-            reserved += account.id
-            alerts.syncPass(account.id) { pass(account, reserved) }
+            sweep.reserved += account.id
+            alerts.syncPass(account.id) { pass(account, sweep) }
         }
     }
 
-    private suspend fun pass(account: Account, reserved: MutableSet<String>) {
+    private suspend fun pass(account: Account, sweep: Sweep) {
         val turn = turn(account.id)
         turn.requested = false
         val started = host.elapsed()
@@ -113,7 +125,7 @@ internal class Sync(
         var result: SyncResult? = null
         for (page in 1..PAGES) {
             if (page > 1) {
-                deliverDue(reserved)
+                deliverDue(sweep)
                 if (connected.none { it.id == account.id }) return
             }
             try {

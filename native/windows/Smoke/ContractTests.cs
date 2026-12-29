@@ -1296,6 +1296,31 @@ internal static class ContractTests
     // One mailbox imports over slow pages. The clock moves inside each of its requests, as it would on a slow line.
     private static async Task SyncDueDuringImport()
     {
+        var cold = new Provider();
+        cold.Outbox.Add(new("h", "scheduled", "Proof", Start + 3, "queued"));
+        cold.Sync = id =>
+        {
+            if (id != "w") return new(false, 0);
+            cold.Clock.Now += 4;
+            return new(true, 1);
+        };
+        That(await cold.Tick(0) == "w h" && cold.Outbox.Count == 0 && cold.Schedules == 1,
+            "After a restart a saved send in the last mailbox gets the next turn as soon as it is due");
+
+        var overlapping = new Provider();
+        var third = Home with { Id = "t", Email = "sam@other.example" };
+        overlapping.Outbox.Add(new("h", "d1", "Proof", Start + 3, "queued"));
+        overlapping.Outbox.Add(new("t", "d2", "Photos", Start + 3, "queued"));
+        overlapping.Sync = id =>
+        {
+            overlapping.Clock.Now += 6;
+            return new(id != "t", 1);
+        };
+        That(await overlapping.Tick(0, [Work, Home, third]) == "w h t" && overlapping.Outbox.Count == 0,
+            "Each mailbox with mail due gets a turn before either import takes a second page");
+        overlapping.Sync = _ => new(false, 0);
+        That(await overlapping.Tick(5, [Work, Home, third]) == "w h", "Both interrupted imports resume");
+
         var provider = new Provider();
         provider.Pump.Interval = TimeSpan.FromMinutes(5);
         long page = 20;

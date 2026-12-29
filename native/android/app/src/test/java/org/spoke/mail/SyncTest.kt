@@ -77,6 +77,51 @@ class SyncTest {
         visible.cancelAndJoin()
     }
 
+    @Test fun coldStartFindsASavedSendBeforeImportingTheNextPage() = runTest {
+        var seconds = 0L
+        val host = TestHost(backgroundScope, StandardTestDispatcher(testScheduler)) { seconds }
+        val work = account.copy(id = "work", email = "work@example.org")
+        host.fake.accounts += listOf(account, work)
+        host.fake.outbox["saved"] = Outbox("work", "saved", "Proof", NOW + 3, "queued", "a")
+        val calls = mutableListOf<Pair<String, Long>>()
+        host.fake.sync = { id ->
+            calls += id to seconds
+            if (id == account.id) {
+                seconds += 4
+                SyncResult(more = true, changed = 1)
+            } else {
+                if (host.now() >= NOW + 3) host.fake.outbox -= "saved"
+                SyncResult(false, 0)
+            }
+        }
+        // No UI send event or status in this process. The queue is in the last mailbox.
+        val sync = Sync(host, host.engine, { host.fake.accounts }) {}
+        val visible = launch { sync.run() }
+        runCurrent()
+        assertEquals(listOf("home" to 0L, "work" to 4L, "home" to 4L, "home" to 8L), calls)
+        assertTrue(host.fake.outbox.isEmpty())
+        assertEquals(1, host.fake.operations("deliverySchedule").size)
+        assertEquals(2, host.fake.operations("status").size)
+        visible.cancelAndJoin()
+    }
+
+    @Test fun missingSavedScheduleDoesNotStopStartupOrDelayNormalChecks() = runTest {
+        val host = testHost()
+        val work = account.copy(id = "work", email = "work@example.org")
+        host.fake.accounts += listOf(account, work)
+        host.fake.failures["deliverySchedule"] = "storage"
+        val calls = mutableListOf<String>()
+        host.fake.sync = { id -> calls += id; SyncResult(false, 0) }
+        val sync = Sync(host, host.engine, { host.fake.accounts }) {}
+        val visible = launch { sync.run() }
+        runCurrent()
+        assertEquals(listOf("home", "work"), calls)
+        advance(60)
+        assertEquals(listOf("home", "work", "home", "work"), calls)
+        assertEquals(1, host.fake.operations("deliverySchedule").size)
+        visible.cancelAndJoin()
+    }
+
     @Test fun localReadPauseStaysIncompleteUntilThisMailboxResumes() = runTest {
         val host = testHost()
         val other = account.copy(id = "work", email = "work@example.org")

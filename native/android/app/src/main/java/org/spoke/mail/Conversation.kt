@@ -103,8 +103,8 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
     // Kept here, because rows can still be on screen when the thread has just been closed.
     val thread = vm.messages
     val draftOnly = vm.draftOnlySubject
-    val starred = row?.starred ?: thread.any { it.starred }
-    val unread = vm.readerUnread(row)
+    val actions = ReaderActions(vm, key, account)
+    val starred = actions.starred
     val latest = latestIndex(thread)
     val delivered = thread.getOrNull(latest)?.takeUnless { it.folder == "drafts" }
     val visit = vm.visit
@@ -165,12 +165,12 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                     list.requestScrollToItem(firstMessage + destination - if (unfold) 0 else hidden)
                     backToMatch = !backToMatch
                 }
-                ConversationDone(vm, key, compact = earlier)
-                if (!earlier) Action(Icons.Outlined.Delete, "Move to Trash") { vm.act(target, Mutation.trash) }
-                Overflow(listOfNotNull(
-                    if (earlier) Item("Move to Trash") { vm.act(target, Mutation.trash) } else null,
-                    Item(if (unread) "Mark read" else "Mark unread") { vm.act(target, Mutation.read(unread)) },
-                    Item(if (starred) "Remove star" else "Star") { vm.act(target, Mutation.star(!starred)) },
+                ConversationDone(vm, key, compact = earlier, current = actions::current)
+                if (!earlier) Action(Icons.Outlined.Delete, "Move to Trash") { actions.act(Mutation.trash) }
+                Overflow((listOfNotNull(
+                    if (earlier) Item("Move to Trash") { actions.act(Mutation.trash) } else null,
+                    Item(if (actions.unread) "Mark read" else "Mark unread", action = actions::toggleRead),
+                    Item(if (starred) "Remove star" else "Star", action = actions::toggleStar),
                     Item("Snooze") { more.snoozing = true },
                     if (!docked) Item("Contact") { if (vm.visit === visit) contact = true } else null,
                 ) + moveItems(vm, target) + labelItem(vm, listOf(account.id), more) + listOfNotNull(
@@ -195,11 +195,12 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                             vm.notice = Notice("Couldn’t open the share sheet. Select the text to copy instead.")
                         }
                     },
-                ))
+                )).map(actions::guard))
             })
         }
     }, bottomBar = {
-        if (draftOnly == null) ReplyBar(vm, account, delivered, replyLabels, visit?.takeIf { row?.hasDraft == true && it.key == key })
+        if (draftOnly == null) ReplyBar(vm, account, delivered, replyLabels, actions,
+            visit?.takeIf { row?.hasDraft == true && it.key == key })
     }, snackbarHost = { messages?.let { SnackbarHost(it) } }) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(padding), list, PaddingValues(bottom = 24.dp)) {
             item("subject") {
@@ -254,12 +255,12 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
     vm.threadDraftDialog?.takeIf { it.source.visit === visit && it.source.owner == account }?.let { dialog ->
         key(dialog) { ThreadDraftQuestion(vm, clock, dialog) }
     }
-    MoreDialogs(vm, target, more)
+    MoreDialogs(vm, target, more, valid = actions::current)
     if (contact && !docked && visit?.key == key) ContactSheet(vm) { contact = false }
     vm.contactPreview?.let { preview -> key(preview) { ContactPreviewSheet(vm, preview, clock) } }
     if (more.grouping && row != null) Choice("Group", listOf<Pair<Group?, String>>(null to "Automatic") + Group.entries.map { it to it.title },
-        Group.entries.find { it.name == row.category }, row.reason.ifBlank { null }?.let { "Now: $it" }, { more.grouping = false }) { vm.classify(key, it) }
-    if (allow) AllowSuggestions(vm, account, { allow = false }) { vm.summarize() }
+        Group.entries.find { it.name == row.category }, row.reason.ifBlank { null }?.let { "Now: $it" }, { more.grouping = false }) { if (actions.current()) vm.classify(key, it) }
+    if (allow) AllowSuggestions(vm, account, { allow = false }) { if (actions.current()) vm.summarize() }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -530,7 +531,8 @@ private class QueuedReplyLines(val recipient: String?, val sender: String?, val 
     }
 }
 
-@Composable private fun ReplyBar(vm: Mailbox, account: Account, latest: Message?, labels: ReplyLabels, draftVisit: ThreadVisit?) {
+@Composable private fun ReplyBar(vm: Mailbox, account: Account, latest: Message?, labels: ReplyLabels,
+                                  actions: ReaderActions, draftVisit: ThreadVisit?) {
     val quiet = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)
     val name = if (vm.accounts.size > 1) vm.listAccountName(account.id) else ""
     // An address or large text would crowd the button or be cut off, so the name gets a line of its own.
@@ -538,7 +540,7 @@ private class QueuedReplyLines(val recipient: String?, val sender: String?, val 
     ActionBar(Arrangement.spacedBy(8.dp)) {
         if (name.isNotEmpty() && !inside) Text("Account: $name", Modifier.fillMaxWidth().padding(horizontal = Edge - 12.dp),
             MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
-        FilledTonalButton(enabled = latest != null, onClick = { vm.compose(account.id, Mode.reply) },
+        FilledTonalButton(enabled = latest != null, onClick = { if (actions.current()) vm.compose(account.id, Mode.reply) },
             modifier = Modifier.padding(start = Edge - 12.dp).heightIn(min = 48.dp),
             contentPadding = PaddingValues(horizontal = 12.dp)) {
             Icon(Symbols.Reply, null, Modifier.size(18.dp)); Text(labels.reply, Modifier.padding(start = 8.dp))
@@ -548,12 +550,12 @@ private class QueuedReplyLines(val recipient: String?, val sender: String?, val 
             }
         }
         if (latest?.hasAdditionalReplyRecipients(account) == true) TextButton(colors = quiet,
-            modifier = Modifier.heightIn(min = 48.dp), onClick = { vm.compose(account.id, Mode.replyAll) }) {
+            modifier = Modifier.heightIn(min = 48.dp), onClick = { if (actions.current()) vm.compose(account.id, Mode.replyAll) }) {
             Icon(ReplyAllIcon, null, Modifier.size(18.dp))
             Text(labels.replyAll, Modifier.padding(start = 8.dp))
         }
         TextButton(colors = quiet, enabled = latest != null, modifier = Modifier.heightIn(min = 48.dp),
-            onClick = { vm.compose(account.id, Mode.forward) }) {
+            onClick = { if (actions.current()) vm.compose(account.id, Mode.forward) }) {
             Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.size(18.dp))
             Text(labels.forward, Modifier.padding(start = 8.dp))
         }

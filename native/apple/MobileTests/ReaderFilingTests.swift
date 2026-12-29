@@ -52,6 +52,36 @@ final class ReaderFilingTests: XCTestCase {
         return Dictionary(uniqueKeysWithValues: page.rows.map { ($0.id, $0) })
     }
 
+    func testReaderButtonsIgnoreThePreviousVisitAndActOnlyOnTheVisibleThread() async throws {
+        try await withInbox { mail, engine in
+            let before = try await storedRows(engine)
+            let row = try XCTUnwrap(mail.selectedRow)
+            let previous = ReaderActions(row, in: mail)
+            XCTAssertTrue(previous.enabled)
+            mail.presentFiling(for: row.id)
+            mail.leaveReader()
+            mail.open(reading, showMobile: true)
+            try await settle(mail)
+            XCTAssertTrue(mail.filingKeys.isEmpty)
+            mail.sheet = nil
+            XCTAssertFalse(previous.enabled)
+            previous.run(.snooze)
+            previous.run(.trash)
+            previous.compose(.reply)
+            try await settle(mail)
+            XCTAssertNil(mail.sheet)
+            XCTAssertNil(mail.editor)
+            XCTAssertTrue(mail.undo.isEmpty)
+            let current = ReaderActions(try XCTUnwrap(mail.selectedRow), in: mail)
+            current.run(.star)
+            try await settle(mail)
+            let after = try await storedRows(engine)
+            XCTAssertEqual(after[reading]?.starred, !row.starred)
+            XCTAssertEqual(after[other], before[other])
+            XCTAssertEqual(mail.marked, [other])
+        }
+    }
+
     func testReaderFilingSurvivesRefreshAndIgnoresCrossAccountMarks() async throws {
         try await withInbox { mail, engine in
             let before = try await storedRows(engine)

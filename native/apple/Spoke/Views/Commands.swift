@@ -233,7 +233,8 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .read:
             let read = Self.marksRead(in: model)
             model.perform(.read(read), label: read ? "Marked read" : "Marked unread")
-        case .snooze: model.snoozeKeys = model.activeKeys; model.sheet = .snooze
+        case .snooze:
+            model.presentSnooze(model.activeKeys, fromReader: model.readerVisible && model.marked.isEmpty)
         case .followUpDone: if let target = model.commandFollowUp { model.changeFollowUp(target) }
         case .followUpLater: if let target = model.commandFollowUp { model.chooseFollowUpTime(target) }
         case .trash: model.perform(.trash, label: "Moved to Trash")

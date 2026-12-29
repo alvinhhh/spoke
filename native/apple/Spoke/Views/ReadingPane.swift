@@ -739,32 +739,78 @@ private struct MessageTime: View {
     }
 }
 
+// A menu can outlive its presenting view. Bind its actions to one visit,
+// including when returning to the same conversation after closing the reader.
+@MainActor
+struct ReaderActions {
+    private let model: Workspace
+    private let visit: UInt64
+    private let key: MailKey
+    private let starred: Bool
+    private let unread: Bool
+
+    init(_ row: MailRow, in model: Workspace) {
+        self.model = model
+        visit = model.readerVisitID
+        key = row.id
+        starred = row.starred
+        unread = row.unread
+    }
+
+    var enabled: Bool {
+        model.readerVisible && model.readerVisitID == visit && model.selectedRow?.id == key
+            && !model.working && model.engine != nil && model.sheet == nil
+            && model.editor == nil && model.pendingEditor == nil && model.replyReview == nil
+    }
+
+    func run(_ command: SwipeCommand) {
+        guard enabled, let current = model.selectedRow else { return }
+        // Keep the intent of the displayed label if a refresh changed a flag.
+        if command == .star && current.starred != starred { return }
+        if command == .read && (current.unread != unread || unread && model.hasNewMessage) { return }
+        if command == .snooze { model.presentSnooze([key], fromReader: true) }
+        else { command.run(current, in: model) }
+    }
+
+    func compose(_ command: MailCommand) {
+        guard enabled else { return }
+        command.run(in: model)
+    }
+
+    func classify(_ category: String?) {
+        guard enabled else { return }
+        model.classify(category, key: key)
+    }
+}
+
 #if os(iOS)
 private struct ReaderFiling: View {
     @Environment(Workspace.self) private var model
     let row: MailRow
 
     var body: some View {
+        let actions = ReaderActions(row, in: model)
         HStack(spacing: 6) {
-            ReaderDoneButton(row: row)
-            Button { SwipeCommand.snooze.run(row, in: model) } label: {
+            ReaderDoneButton(row: row, actions: actions)
+            Button { actions.run(.snooze) } label: {
                 Label("Snooze", systemImage: "clock").labelStyle(.iconOnly).touchTarget()
             }
             .accessibilityLabel("Snooze").help("Snooze")
-            .disabled(model.working || model.selection != row.id)
         }
+        .disabled(!actions.enabled)
         .font(.body).foregroundStyle(MailColor.read).buttonStyle(.plain)
     }
 }
 #endif
 
-struct ReaderDoneButton: View {
+private struct ReaderDoneButton: View {
     @Environment(Workspace.self) private var model
     let row: MailRow
+    let actions: ReaderActions
 
     var body: some View {
         if let command = SwipeCommand.filing(row, in: model) {
-            Button { command.run(row, in: model) } label: {
+            Button { actions.run(command) } label: {
                 Label(command.title, systemImage: command.icon(row))
                     .labelStyle(.titleAndIcon)
                     .fixedSize(horizontal: false, vertical: true)
@@ -783,7 +829,7 @@ struct ReaderDoneButton: View {
             #endif
             .accessibilityIdentifier(command == .archive ? "reader.done" : "reader.moveToInbox")
             .accessibilityHint(command == .archive ? "Removes this conversation from Inbox. Undo is available." : "")
-            .disabled(model.working || model.engine == nil || model.selection != row.id || !command.available(row, in: model))
+            .disabled(!command.available(row, in: model))
         }
     }
 }
@@ -793,10 +839,11 @@ struct ReaderControls: View {
     let row: MailRow
     var besideList = false
     var body: some View {
+        let actions = ReaderActions(row, in: model)
         HStack(spacing: 6) {
             #if os(macOS)
-            ReaderDoneButton(row: row)
-            Button { model.presentFiling(for: row.id) } label: {
+            ReaderDoneButton(row: row, actions: actions)
+            Button { if actions.enabled { model.presentFiling(for: row.id) } } label: {
                 ViewThatFits(in: .horizontal) {
                     Label("Move", systemImage: "folder")
                         .labelStyle(.titleAndIcon).font(.system(size: 13, weight: .medium))
@@ -806,29 +853,29 @@ struct ReaderControls: View {
             }
             .buttonStyle(QuietButton()).help("Move or label  V / L")
             .accessibilityLabel("Move or label").accessibilityIdentifier("reader.file")
-            .disabled(model.working || model.selection != row.id)
-            tool("Snooze", "clock", .snooze)
+            tool("Snooze", "clock") { actions.run(.snooze) }
             #endif
             if !besideList {
-                tool(row.starred ? "Remove star" : "Star", row.starred ? "star.fill" : "star", .star)
+                tool(row.starred ? "Remove star" : "Star", row.starred ? "star.fill" : "star") { actions.run(.star) }
             }
             Menu {
                 #if os(macOS)
                 if besideList {
-                    Button(row.starred ? "Remove star" : "Star") { SwipeCommand.star.run(row, in: model) }
+                    Button(row.starred ? "Remove star" : "Star") { actions.run(.star) }
                     Divider()
                 }
                 #endif
-                Button(row.unread ? "Mark as read" : "Mark as unread") { SwipeCommand.read.run(row, in: model) }
+                Button(row.unread ? "Mark as read" : "Mark as unread") { actions.run(.read) }
                 if !row.isInInbox && SwipeCommand.filing(row, in: model) == nil {
-                    Button("Move to Inbox") { SwipeCommand.moveToInbox.run(row, in: model) }
+                    Button("Move to Inbox") { actions.run(.moveToInbox) }
                         .disabled(!SwipeCommand.moveToInbox.available(row, in: model))
                 }
                 #if os(iOS)
-                Button("Move or label") { model.presentFiling(for: row.id) }
+                Button("Move or label") { if actions.enabled { model.presentFiling(for: row.id) } }
                 #endif
                 Button("Auto-labels and cleanup…") {
-                    guard let snapshot = LabelContext(row: row, accounts: model.accounts, messages: model.messages) else { return }
+                    guard actions.enabled, let current = model.selectedRow,
+                          let snapshot = LabelContext(row: current, accounts: model.accounts, messages: model.messages) else { return }
                     model.labelContext = snapshot
                     model.sheet = .autoLabels
                 }.disabled(model.messages.isEmpty || model.selection != row.id)
@@ -836,10 +883,10 @@ struct ReaderControls: View {
                     Text(verbatim: row.reason)
                     Divider()
                     ForEach([MailView.important, .needsReply, .waiting, .newsletters]) { item in
-                        Button(item.title) { model.classify(item.rawValue, key: row.id) }
+                        Button(item.title) { actions.classify(item.rawValue) }
                     }
-                    Button("Other") { model.classify("other", key: row.id) }
-                    Button("Use automatic group") { model.classify(nil, key: row.id) }
+                    Button("Other") { actions.classify("other") }
+                    Button("Use automatic group") { actions.classify(nil) }
                 }
                 Divider()
                 if model.selection == row.id, let text = MailMessage.textForSharing(in: model.messages, key: row.id) {
@@ -847,16 +894,20 @@ struct ReaderControls: View {
                         Label("Share latest message", systemImage: "square.and.arrow.up")
                     }
                 }
-                Button("Summarize") { if model.selection == row.id { model.summarize() } }
+                Button("Summarize") { if actions.enabled && !model.summaryLoading { model.summarize() } }
                     .disabled(model.summaryLoading || model.messages.isEmpty || model.selection != row.id)
-                Button("AI settings") { model.setupAccount = row.accountId; model.sheet = .ai }
+                Button("AI settings") {
+                    guard actions.enabled else { return }
+                    model.setupAccount = row.accountId
+                    model.sheet = .ai
+                }
                 Divider()
-                Button("Move to Trash", role: .destructive) { SwipeCommand.trash.run(row, in: model) }
+                Button("Move to Trash", role: .destructive) { actions.run(.trash) }
             } label: { icon("ellipsis") }
             .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
             .accessibilityLabel("More actions")
-            .disabled(model.working || model.selection != row.id)
         }
+        .disabled(!actions.enabled)
         .foregroundStyle(MailColor.secondary)
         #if os(macOS)
         .tint(MailColor.secondary)
@@ -875,8 +926,8 @@ struct ReaderControls: View {
             #endif
             .contentShape(Rectangle())
     }
-    private func tool(_ name: String, _ symbol: String, _ command: SwipeCommand) -> some View {
-        Button { command.run(row, in: model) } label: { icon(symbol) }
+    private func tool(_ name: String, _ symbol: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { icon(symbol) }
             #if os(macOS)
             .buttonStyle(QuietButton())
             #else
@@ -990,7 +1041,8 @@ struct ReplyTools: View {
     }
 
     private func action(_ command: MailCommand, title: String, account: MailAccount?, horizontal: Bool) -> some View {
-        Button { command.run(in: model) } label: {
+        let actions = ReaderActions(row, in: model)
+        return Button { actions.compose(command) } label: {
             HStack(spacing: 7) {
                 Label(title, systemImage: command.spec.1)
                     .labelStyle(.titleAndIcon)

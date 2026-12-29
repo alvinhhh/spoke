@@ -265,6 +265,50 @@ class ConversationActionsScreenTest {
         assertEquals(Json.encodeToJsonElement(listOf(key)), archiveRequests().single()["keys"])
     }
 
+    @Test fun capturedToolbarMenuAndSnoozeTapsCannotOutliveTheirVisit() {
+        val twin = ThreadKey("personal", key.threadId)
+        start {
+            for (mail in thread(key)) {
+                deliver(mail.copy(unread = false, starred = false))
+                deliver(mail.copy(id = "twin-${mail.id}", accountId = twin.accountId, unread = false, starred = false))
+            }
+        }
+        val more = rule.onNode(hasContentDescription("More") and hasClickAction())
+        fun SemanticsNodeInteraction.tap() = fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+        val departures = listOf<Mailbox.() -> Unit>(
+            { closeThread() }, { closeThread(); open(key) }, { open(twin) }, { show(Place.Settings) },
+        )
+        for (leave in departures) {
+            rule.runOnIdle { vm.choose(null, Folder.inbox); vm.open(key) }
+            rule.waitForIdle()
+            val held = mutableListOf(done().tap(), button("Reply").tap(), button("Forward").tap(),
+                rule.onNode(hasContentDescription("Move to Trash") and hasClickAction()).tap())
+            more.performClick()
+            rule.waitForIdle()
+            for (label in listOf("Mark unread", "Star", "Move to Spam")) held += button(label).tap()
+            button("Snooze").performClick()
+            rule.waitForIdle()
+            held += button("Tomorrow morning").tap()
+            // Once before the next frame, and again after the old reader has gone.
+            rule.runOnIdle { vm.leave(); held.forEach { it() } }
+            rule.waitForIdle()
+            rule.runOnIdle { held.forEach { it() } }
+            rule.waitForIdle()
+            assertTrue(fake.operations("mutate").isEmpty())
+            assertTrue(fake.operations("snooze").isEmpty())
+            assertTrue(fake.operations("beginReply").isEmpty())
+            rule.runOnIdle { assertNull(vm.editor) }
+        }
+        rule.runOnIdle { vm.choose(null, Folder.inbox); vm.open(key) }
+        rule.waitForIdle()
+        more.performClick()
+        button("Star").performClick()
+        rule.waitForIdle()
+        assertEquals(Json.encodeToJsonElement(listOf(key)), fake.operations("mutate").single()["keys"])
+        assertTrue(fake.thread(key).any { it.starred })
+        assertTrue(fake.thread(twin).none { it.starred })
+    }
+
     @Test fun explicitNonInboxMembershipBlocksCapturedRowDoneAccessibilityAndSwipe() {
         start()
         val stale = rowDone().fetchSemanticsNode().config[SemanticsActions.OnClick].action!!

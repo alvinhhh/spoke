@@ -7,6 +7,7 @@ public sealed record ViewedMessage(string Id, string Revision);
 // Each visit counts once, so later mail and a manual choice stay as they are. UI thread only.
 public sealed class ReaderVisit
 {
+    private long visit;
     private ThreadKey? thread, opened, read;
     private Message[]? loaded;
     private bool settled;
@@ -20,7 +21,16 @@ public sealed class ReaderVisit
         opened = read = key;
         if (key != null) Include(key);
     }
-    public void Cancel() => opened = read = null;
+    public void Cancel()
+    {
+        visit++;
+        opened = read = null;
+    }
+
+    // A refresh can change the action a toggle promises without changing the thread.
+    public readonly record struct ActionTarget(long Visit, ThreadKey Thread, bool Unread, bool Starred);
+    public ActionTarget? Target(ThreadKey key, bool unread, bool starred) =>
+        thread == key ? new ActionTarget(visit, key, unread, starred) : null;
 
     // Whether the person opened what the reader shows. This lasts for the whole visit.
     public bool Reads(ThreadKey key) => thread == key && read == key;
@@ -44,6 +54,7 @@ public sealed class ReaderVisit
     // The reader begins a visit.
     public void Start(ThreadKey? key)
     {
+        visit++;
         (thread, loaded, settled) = (key, null, false);
         current = included = null;
         if (opened != key) opened = null;

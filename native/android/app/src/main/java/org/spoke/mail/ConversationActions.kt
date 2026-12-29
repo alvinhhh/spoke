@@ -59,12 +59,40 @@ internal val ReplyAllIcon: ImageVector by lazy {
     }
 }
 
-@Composable internal fun ConversationDone(vm: Mailbox, key: ThreadKey, compact: Boolean, modifier: Modifier = Modifier) {
+/** The open conversation as its toolbar shows it. A late tap or an open menu can outlive what was on screen. */
+internal class ReaderActions(private val vm: Mailbox, private val key: ThreadKey, private val owner: Account) {
+    private val target = Target.One(key)
+    private val visit = vm.visit
+    val starred = starredNow()
+    val unread = unreadNow()
+    private val seen = seenNow()
+
+    private fun row() = vm.page?.rows?.find { it.key == key }
+    private fun starredNow() = row()?.starred ?: vm.messages.any { it.starred }
+    private fun unreadNow() = vm.readerUnread(row())
+    private fun seenNow() = vm.readerFlags()?.seen
+
+    /** Reopening the same conversation is a new visit, so a tap from the last one cannot reach it. */
+    fun current() = visit != null && vm.visit === visit && visit.key == key && vm.account(owner.id) == owner &&
+        vm.place != Place.Settings && vm.editor == null && vm.setup == null && vm.labeling == null && !vm.removing
+
+    fun act(action: Mutation) { if (current()) vm.act(target, action) }
+    // The label named one direction. Refuse it once a refresh has changed the flag.
+    fun toggleStar() { if (starredNow() == starred) act(Mutation.star(!starred)) }
+    fun toggleRead() {
+        // Mail that arrived after the label was drawn must not be marked read with the rest.
+        if (unreadNow() != unread || unread && seen == true && seenNow() == false) return
+        act(Mutation.read(unread))
+    }
+    fun guard(item: Item) = Item(item.text, item.enabled) { if (current()) item.action() }
+}
+
+@Composable internal fun ConversationDone(vm: Mailbox, key: ThreadKey, compact: Boolean, modifier: Modifier = Modifier,
+                                          current: () -> Boolean) {
     val target = Target.One(key)
-    val visit = vm.visit
     if (vm.canDone(target)) {
         val done = {
-            if (vm.visit === visit && vm.opened == key && vm.canDone(target)) vm.act(target, Mutation.archive)
+            if (current() && vm.canDone(target)) vm.act(target, Mutation.archive)
         }
         if (compact || LocalDensity.current.fontScale >= 1.4f) {
             ThreadActionButton(restore = false, modifier = modifier, onClick = done)
@@ -77,7 +105,7 @@ internal val ReplyAllIcon: ImageVector by lazy {
             }
         }
     } else if (vm.canRestoreToInbox(key)) ThreadActionButton(restore = true, modifier = modifier) {
-        if (vm.visit === visit && vm.opened == key && vm.canRestoreToInbox(key)) vm.act(target, Mutation.move("inbox"))
+        if (current() && vm.canRestoreToInbox(key)) vm.act(target, Mutation.move("inbox"))
     }
 }
 

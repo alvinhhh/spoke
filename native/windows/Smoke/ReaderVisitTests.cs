@@ -8,6 +8,7 @@ internal static class ReaderVisitTests
     public static readonly (string Name, Func<Task> Run)[] All =
     [
         ("only opened mail is marked read", Opened), ("mail left alone by an opened conversation", LeftAlone),
+        ("delayed reader actions stay with their visit and flags", DelayedActions),
         ("a manual unread choice survives opening", Manual), ("read conversation kept beside an unread list", Kept),
         ("kept row stays in its own list", OneList), ("moving on from a kept row", MovingOn),
         ("page fetched before opened mail was marked", Overtaken), ("opened mail request", Request), ("mark as read setting", Setting)
@@ -26,6 +27,27 @@ internal static class ReaderVisitTests
         visit.Start(Key);
         visit.Loaded(Key, messages);
         return visit;
+    }
+
+    private static Task DelayedActions()
+    {
+        var visit = Shown(Item("a"));
+        var target = visit.Target(Key, unread: true, starred: false);
+        visit.Loaded(Key, [Item("a")]);
+        That(target != null && target == visit.Target(Key, true, false), "An unchanged refresh keeps the action");
+        That(target != visit.Target(Key, false, false) && target != visit.Target(Key, true, true),
+            "A refresh cannot reverse the promised read or star action");
+        var home = new ThreadKey("home", Key.ThreadId);
+        That(visit.Target(home, true, false) == null && visit.Target(Other, true, false) == null,
+            "The selection must match the shown conversation and account");
+        visit.Cancel();
+        That(target != visit.Target(Key, true, false), "Back can leave the same row selected");
+        var beforeSwitch = visit.Target(Key, true, false);
+        visit.Start(home);
+        That(beforeSwitch != visit.Target(home, true, false), "Identical thread IDs in different accounts are distinct");
+        visit.Start(Key);
+        That(beforeSwitch != visit.Target(Key, true, false), "Reopening the original conversation starts a new visit");
+        return Task.CompletedTask;
     }
 
     private static Task Opened()

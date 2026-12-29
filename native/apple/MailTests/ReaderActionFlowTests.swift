@@ -35,6 +35,105 @@ final class ReaderActionFlowTests: XCTestCase {
         try await ready { !mail.fetching && (mail.selection == nil || !mail.messages.isEmpty) }
     }
 
+    func testReaderMenuExpiresWhenClosingAndReopeningTheSameConversation() async throws {
+        try await withInbox { mail, _ in
+            mail.markReadOnOpen = false
+            mail.readSelection()
+            let row = try XCTUnwrap(mail.selectedRow)
+            let menu = ReaderActions(row, in: mail)
+            XCTAssertTrue(menu.enabled)
+            XCTAssertTrue(mail.escapeInbox())
+            XCTAssertFalse(menu.enabled)
+            mail.readSelection()
+            XCTAssertEqual(mail.selection, row.id)
+            XCTAssertFalse(menu.enabled)
+            for command in SwipeCommand.allCases { menu.run(command) }
+            for command in [MailCommand.reply, .replyAll, .forward] { menu.compose(command) }
+            try await ready { !mail.working }
+            try await settle(mail)
+            XCTAssertTrue(mail.undo.isEmpty)
+            XCTAssertTrue(mail.snoozeKeys.isEmpty)
+            XCTAssertNil(mail.sheet)
+            XCTAssertNil(mail.editor)
+            XCTAssertNil(mail.pendingEditor)
+            XCTAssertEqual(mail.selectedRow, row)
+
+            let reopened = ReaderActions(row, in: mail)
+            mail.working = true
+            reopened.run(.snooze)
+            XCTAssertNil(mail.sheet)
+            mail.working = false
+            reopened.run(.snooze)
+            XCTAssertEqual(mail.sheet, .snooze)
+            XCTAssertEqual(mail.snoozeKeys, [row.id])
+        }
+    }
+
+    func testSnoozePickerCannotFollowSelectionOrSubmitAgainAfterDismissal() async throws {
+        try await withInbox { mail, _ in
+            mail.markReadOnOpen = false
+            mail.showsSplitReader = true
+            let row = try XCTUnwrap(mail.selectedRow)
+            let next = try XCTUnwrap(mail.rows.first { $0.id != row.id })
+            let until = Date(timeIntervalSinceNow: 3600)
+            ReaderActions(row, in: mail).run(.snooze)
+            let original = try XCTUnwrap(mail.snoozeRequest)
+            mail.open(next.id)
+            mail.open(row.id)
+            try await settle(mail)
+            mail.confirmSnooze(original, until: until)
+            XCTAssertNil(mail.sheet)
+            XCTAssertTrue(mail.undo.isEmpty)
+
+            // A swipe in the list still owns its row, even beside a different reader.
+            SwipeCommand.snooze.run(next, in: mail)
+            let current = try XCTUnwrap(mail.snoozeRequest)
+            mail.confirmSnooze(original, until: until)
+            XCTAssertEqual(mail.snoozeRequest?.id, current.id)
+            XCTAssertEqual(mail.sheet, .snooze)
+            mail.confirmSnooze(current, until: until)
+            mail.confirmSnooze(current, until: until)
+            try await settle(mail)
+            XCTAssertNil(mail.snoozeRequest)
+            XCTAssertEqual(mail.undo.count, 1)
+            XCTAssertEqual(mail.selection, row.id)
+            XCTAssertFalse(mail.rows.contains { $0.id == next.id })
+        }
+    }
+
+    func testReaderMenuDoesNotReverseARefreshedFlagOrActOnAnotherAccount() async throws {
+        try await withInbox { mail, _ in
+            mail.markReadOnOpen = false
+            mail.showsSplitReader = true
+            let row = try XCTUnwrap(mail.selectedRow)
+            let index = try XCTUnwrap(mail.rows.firstIndex { $0.id == row.id })
+            let menu = ReaderActions(row, in: mail)
+            mail.rows[index].unread.toggle()
+            mail.rows[index].starred.toggle()
+            menu.run(.read)
+            menu.run(.star)
+            try await settle(mail)
+            XCTAssertTrue(mail.undo.isEmpty)
+            XCTAssertEqual(mail.selectedRow?.unread, !row.unread)
+            XCTAssertEqual(mail.selectedRow?.starred, !row.starred)
+
+            var other = row
+            other.accountId = row.accountId == "work" ? "personal" : "work"
+            mail.rows = [row, other]
+            mail.selection = other.id
+            XCTAssertFalse(menu.enabled)
+            menu.run(.trash)
+            menu.run(.snooze)
+            mail.selection = row.id
+            XCTAssertFalse(menu.enabled)
+            menu.run(.archive)
+            try await settle(mail)
+            XCTAssertNil(mail.sheet)
+            XCTAssertTrue(mail.undo.isEmpty)
+            XCTAssertEqual(mail.rows, [row, other])
+        }
+    }
+
     func testReaderPresentsCachedMailOnceAndEscapeCancelsPendingPresentation() async throws {
         try await withInbox { mail, _ in
             let current = try XCTUnwrap(mail.selection)

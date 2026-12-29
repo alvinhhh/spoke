@@ -44,37 +44,100 @@ internal sealed partial class Workspace
     private DateTime readerDate = DateTime.Today;
     private readonly ReaderVisit viewed = new();
     private Task viewedWrite = Task.CompletedTask;
+    private Func<bool>? overflowSelection;
+
+    private Func<bool> ToolbarSelection()
+    {
+        var rows = Targets;
+        if (rows.Length == 0 || rows.Length == 1 && ReaderTarget(rows) == null) return () => false;
+        var check = CheckSelection(rows, readerAction: true);
+        return () => MailShown && (panes || detail) && commands.Visibility == Visibility.Visible &&
+            readerPane.Visibility == Visibility.Visible && composer == null && check();
+    }
+
+    // Click runs inside release. A separate keyboard or automation invocation
+    // must not inherit a pointer press that left the button without clicking.
+    private sealed partial class ReaderCommandButton : AppBarButton
+    {
+        public Func<Func<bool>> Capture = null!;
+        private Func<bool>? pressed, space;
+        public Func<bool>? Releasing { get; private set; }
+
+        protected override void OnPointerPressed(PointerRoutedEventArgs e)
+        {
+            pressed = Capture();
+            base.OnPointerPressed(e);
+        }
+
+        protected override void OnPointerReleased(PointerRoutedEventArgs e)
+        {
+            Releasing = pressed ?? (() => false);
+            pressed = null;
+            try { base.OnPointerReleased(e); }
+            finally { Releasing = null; }
+        }
+
+        protected override void OnKeyDown(KeyRoutedEventArgs e)
+        {
+            if (e.Key == VirtualKey.Space && !e.KeyStatus.WasKeyDown) space = Capture();
+            base.OnKeyDown(e);
+        }
+
+        protected override void OnKeyUp(KeyRoutedEventArgs e)
+        {
+            if (e.Key == VirtualKey.Space) (Releasing, space) = (space, null);
+            try { base.OnKeyUp(e); }
+            finally { Releasing = null; }
+        }
+    }
+
+    private AppBarButton ReaderCommand(string label, string glyph, string keys, Func<Task> run, bool primary = false)
+    {
+        var button = new ReaderCommandButton
+        {
+            Label = label, Icon = Theme.Icon(glyph), KeyboardAcceleratorTextOverride = keys,
+            Capture = () => primary ? ToolbarSelection() : overflowSelection ?? ToolbarSelection()
+        };
+        button.Click += async (_, _) =>
+        {
+            var check = button.Releasing ?? button.Capture();
+            if (check()) await Run(run);
+        };
+        return button;
+    }
 
     private void BuildReader()
     {
         AutomationProperties.SetName(readerPane, "Message");
         AutomationProperties.SetLandmarkType(readerPane, AutomationLandmarkType.Main);
-        replyButton = Command("Reply", "\uE97A", "Enter or R", () => Compose(ComposeMode.Reply));
-        replyAll = Command("Reply all", "\uE8C2", "A", () => Compose(ComposeMode.ReplyAll));
+        replyButton = ReaderCommand("Reply", "\uE97A", "Enter or R", () => Compose(ComposeMode.Reply));
+        replyAll = ReaderCommand("Reply all", "\uE8C2", "A", () => Compose(ComposeMode.ReplyAll));
         openDraft = Command("Open draft", "\uE70F", "", OpenConversationDraft);
         AutomationProperties.SetName(openDraft, "Open draft");
         AutomationProperties.SetAutomationId(openDraft, "OpenConversationDraft");
-        var forward = Command("Forward", "\uEE35", "F", () => Compose(ComposeMode.Forward));
-        var replyFrom = Command("Reply from another address…", "\uE97A", "", () => Compose(ComposeMode.Reply, true));
-        var archive = doneConversation = Command("Done", "\uE73E", "E", Archive);
+        var forward = ReaderCommand("Forward", "\uEE35", "F", () => Compose(ComposeMode.Forward));
+        var replyFrom = ReaderCommand("Reply from another address…", "\uE97A", "", () => Compose(ComposeMode.Reply, true));
+        commands.Opened += (_, _) => overflowSelection = ToolbarSelection();
+        commands.Closed += (_, _) => overflowSelection = null;
+        var archive = doneConversation = ReaderCommand("Done", "\uE73E", "E", Archive, primary: true);
         AutomationProperties.SetAutomationId(archive, "DoneConversation");
         AutomationProperties.SetHelpText(archive, "Archive this conversation. Undo restores it.");
-        var trash = Command("Move to trash", "\uE74D", "Delete", Trash);
+        var trash = ReaderCommand("Move to trash", "\uE74D", "Delete", Trash);
         doneFollowUp = Command("Done with reminder", "\uE73E", "", FinishFollowUp);
         laterFollowUp = Choices("Later", "\uEA8F", LaterChoices);
         readerReminders = ReminderMenu();
-        star = Command("Star", "\uE734", "S", ToggleStar);
-        unread = Command("Mark as read", "\uE8C3", "U", ToggleRead);
+        star = ReaderCommand("Star", "\uE734", "S", ToggleStar);
+        unread = ReaderCommand("Mark as read", "\uE8C3", "U", ToggleRead);
         var snooze = Choices("Snooze", "\uE708", SnoozeChoices);
         snooze.KeyboardAcceleratorTextOverride = "H";
         var category = Choices("Category", "\uE8FD", CategoryChoices);
         var label = Choices("Label", "\uE8EC", LabelChoices);
-        var cleanup = Command("Sender cleanup…", "\uE8C6", "", CleanupSender);
-        var inbox = moveToInbox = Command("Move to Inbox", "\uE715", "", ToInbox);
+        var cleanup = ReaderCommand("Sender cleanup…", "\uE8C6", "", CleanupSender);
+        var inbox = moveToInbox = ReaderCommand("Move to Inbox", "\uE715", "", ToInbox, primary: true);
         AutomationProperties.SetAutomationId(inbox, "MoveConversationToInbox");
         AutomationProperties.SetName(inbox, "Move to Inbox");
         AutomationProperties.SetHelpText(inbox, "Move this conversation to Inbox. Undo restores it.");
-        var summarize = Command("Summarize", "\uE8D2", "", Summarize);
+        var summarize = ReaderCommand("Summarize", "\uE8D2", "", Summarize);
         undo = Command("Undo", "\uE7A7", "Z", Undo);
         // Keep the applicable mailbox action in the same primary position.
         ToolTipService.SetToolTip(archive, "Done");
@@ -146,7 +209,7 @@ internal sealed partial class Workspace
         flyout.Opening += (_, _) =>
         {
             flyout.Items.Clear();
-            foreach (var item in choices(ForRows(Targets))) flyout.Items.Add(item);
+            foreach (var item in choices(ForSelection(overflowSelection ?? ToolbarSelection()))) flyout.Items.Add(item);
         };
         flyout.Closed += (_, _) => flyout.Items.Clear();
         return new() { Label = label, Icon = Theme.Icon(glyph), Flyout = flyout };
@@ -206,7 +269,7 @@ internal sealed partial class Workspace
         {
             var store = mail;
             var thread = shown?.Thread;
-            var selection = CheckSelection(Targets);
+            var selection = CheckSelection(Targets, readerAction: true);
             return () => thread != null && store == mail && composer == null && MailShown &&
                 readerPane.Visibility == Visibility.Visible && shown?.Thread == thread && Conversation == thread &&
                 ActiveReplies?.Panel == panel && selection();

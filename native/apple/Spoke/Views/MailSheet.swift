@@ -480,6 +480,16 @@ struct MailSheet: View {
     }
 
     private var snooze: some View {
+        let request = model.snoozeRequest
+        func snoozeUntil(_ date: Date?) {
+            guard request?.id == model.snoozeRequest?.id else { return }
+            if let message = TimeSheet.timeProblem(for: date, now: Date()) {
+                snoozeProblem = message
+                AccessibilityNotification.Announcement(message).post()
+                return
+            }
+            model.confirmSnooze(request, until: date ?? Date(timeIntervalSince1970: 0))
+        }
         #if os(macOS)
         return SnoozeChoices(
             date: $date, problem: $snoozeProblem, returnsToInbox: model.folder == .snoozed,
@@ -509,15 +519,6 @@ struct MailSheet: View {
             }.formStyle(.grouped)
         }
         #endif
-    }
-    private func snoozeUntil(_ date: Date?) {
-        if let message = TimeSheet.timeProblem(for: date, now: Date()) {
-            snoozeProblem = message
-            AccessibilityNotification.Announcement(message).post()
-            return
-        }
-        model.snooze(to: date ?? Date(timeIntervalSince1970: 0), keys: model.snoozeKeys)
-        close()
     }
 
     private var move: some View {

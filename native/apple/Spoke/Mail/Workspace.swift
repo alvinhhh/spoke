@@ -35,7 +35,7 @@ final class Workspace {
     }
     var readerImageChanges: [String: UInt64] = [:]
     private(set) var imageVisit: MailKey?
-    private var imageVisitID: UInt64 = 0
+    private(set) var readerVisitID: UInt64 = 0
     private var openedPictures: [String: String] = [:]
     @ObservationIgnored private var awaitingPictures: ImageScope?
 
@@ -46,7 +46,7 @@ final class Workspace {
     }
 
     func imageScope(for key: MailKey) -> ImageScope {
-        .init(key: key, visit: imageVisitID, settings: readerImageChanges[key.accountId] ?? 0)
+        .init(key: key, visit: readerVisitID, settings: readerImageChanges[key.accountId] ?? 0)
     }
 
     var readerImagesVisible: Bool {
@@ -341,7 +341,8 @@ final class Workspace {
         if onlinePages.isEmpty { return "No local matches" }
         return searchCoverageIncomplete ? "No matches on this device" : "No matches"
     }
-    var snoozeKeys = [MailKey]()
+    private(set) var snoozeRequest: SnoozeRequest?
+    var snoozeKeys: [MailKey] { snoozeRequest?.keys ?? [] }
     var followUpTarget: FollowUpTarget?
     var threadFollowUps: ThreadFollowUps?
     /// Asks an open reader to read its follow-ups again.
@@ -406,6 +407,7 @@ final class Workspace {
             if sheet == nil { offerSendNotice() }
             if oldValue == .related { relatedThread = nil }
             if oldValue == .label { filing = nil }
+            if oldValue == .snooze { snoozeRequest = nil }
             if oldValue == .chooseFrom { senderChoices.removeAll() }
             guard oldValue == .drafts || oldValue == .outbox else { return }
             sideGeneration &+= 1
@@ -1652,7 +1654,7 @@ final class Workspace {
     }
 
     private func resetReadVisit() {
-        imageVisitID &+= 1
+        readerVisitID &+= 1
         imageVisit = nil
         awaitingPictures = nil
         if !openedPictures.isEmpty { openedPictures.removeAll() }
@@ -1727,7 +1729,7 @@ final class Workspace {
     // Commands from the list belong to the selection that opened the sheet.
     private struct Filing {
         let keys: [MailKey]
-        let fromReader: Bool
+        let readerVisit: UInt64?
         let scope: UInt64
     }
     private var filing: Filing?
@@ -1736,14 +1738,14 @@ final class Workspace {
         guard !working, reader == nil || reader == selection else { return }
         let keys = reader.map { [$0] } ?? activeKeys
         guard !keys.isEmpty else { return }
-        filing = Filing(keys: keys, fromReader: reader != nil, scope: scopeGeneration)
+        filing = Filing(keys: keys, readerVisit: reader == nil ? nil : readerVisitID, scope: scopeGeneration)
         sheet = .label
     }
 
     var filingKeys: [MailKey] {
         guard let filing, filing.scope == scopeGeneration, sheet == .label else { return [] }
-        if filing.fromReader {
-            guard selectedRow?.id == filing.keys.first else { return [] }
+        if let visit = filing.readerVisit {
+            guard visit == readerVisitID, selectedRow?.id == filing.keys.first else { return [] }
         } else {
             let targets = Set(filing.keys)
             guard targets == Set(activeKeys), targets.isSubset(of: rows.lazy.map(\.id)) else { return [] }
@@ -1784,6 +1786,30 @@ final class Workspace {
             if remaining.isEmpty { return true }
         }
         return false
+    }
+
+    struct SnoozeRequest {
+        let id = UUID()
+        fileprivate let keys: [MailKey]
+        fileprivate let scope: UInt64
+        fileprivate let readerVisit: UInt64?
+    }
+
+    func presentSnooze(_ keys: [MailKey], fromReader: Bool = false) {
+        guard !keys.isEmpty, sheet != .snooze else { return }
+        snoozeRequest = SnoozeRequest(keys: keys, scope: scopeGeneration, readerVisit: fromReader ? readerVisitID : nil)
+        sheet = .snooze
+    }
+
+    // A second tap from a dismissed picker must never submit the next request.
+    func confirmSnooze(_ request: SnoozeRequest?, until date: Date) {
+        guard let request, sheet == .snooze, snoozeRequest?.id == request.id else { return }
+        sheet = nil
+        guard request.scope == scopeGeneration else { return }
+        if let visit = request.readerVisit {
+            guard readerVisible, visit == readerVisitID, selectedRow?.id == request.keys.first else { return }
+        }
+        snooze(to: date, keys: request.keys)
     }
 
     func snooze(to date: Date, keys: [MailKey]? = nil) {

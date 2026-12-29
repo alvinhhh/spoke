@@ -53,7 +53,7 @@ enum SwipeCommand: String, CaseIterable, Identifiable {
         case .trash: model.perform(.trash, label: "Moved to Trash", on: [row.id])
         case .star: model.perform(.star(!row.starred), label: row.starred ? "Star removed" : "Starred", on: [row.id])
         case .read: model.perform(.read(row.unread), label: row.unread ? "Marked read" : "Marked unread", on: [row.id])
-        case .snooze: model.snoozeKeys = [row.id]; model.sheet = .snooze
+        case .snooze: model.presentSnooze([row.id])
         }
     }
 }

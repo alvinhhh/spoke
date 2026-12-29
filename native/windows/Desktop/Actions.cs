@@ -82,20 +82,29 @@ internal sealed partial class Workspace
         return Change(rows, read ? "marked as read" : "marked as unread", (store, keys) => store.Mutate(keys, Mutation.Read(read)));
     }
 
+    // Use the displayed flags, which can be newer than the list's copy.
+    private ReaderVisit.ActionTarget? ReaderTarget(Entry[] rows) =>
+        MailShown && (panes || detail) && readerPane.Visibility == Visibility.Visible && composer == null &&
+        rows is [{ Thread: ThreadKey thread } row] && shown?.Thread == thread
+            ? viewed.Target(thread, row.Unread, row.Starred) : null;
+
     // While a menu or time picker is open, sync can remove the highlighted
     // conversation and move selection to its neighbor. Never apply an action
     // chosen for the original row to that replacement.
-    private Func<bool> CheckSelection(Entry[] rows)
+    private Func<bool> CheckSelection(Entry[] rows, bool readerAction = false)
     {
         var origin = (mail, AccountId, place, Query);
         var editor = composer;
+        var target = readerAction ? ReaderTarget(rows) : null;
         static (string, string, ThreadKey?, long?, FollowUp?) Id(Entry item) =>
             (item.Key.Account, item.Key.Id, item.Thread, (item.Source as DraftRow)?.Revision, (item.Source as Row)?.FollowUp);
         var expected = rows.Select(Id).ToHashSet();
         return () =>
         {
             if (closing) return false;
-            if (origin == (mail, AccountId, place, Query) && editor == composer && expected.SetEquals(Targets.Select(Id))) return true;
+            var current = Targets;
+            if (origin == (mail, AccountId, place, Query) && editor == composer && expected.SetEquals(current.Select(Id)) &&
+                (target == null || target == ReaderTarget(current))) return true;
             Notify("The selection changed. Choose the message again.");
             return false;
         };
@@ -103,11 +112,10 @@ internal sealed partial class Workspace
 
     private delegate MenuFlyoutItem MenuChoice(string name, Func<Task> run, string keys = "");
 
-    private MenuChoice ForRows(Entry[] rows)
-    {
-        var check = CheckSelection(rows);
-        return (name, run, keys) => Choice(name, () => check() ? run() : Task.CompletedTask, keys);
-    }
+    private MenuChoice ForRows(Entry[] rows) => ForSelection(CheckSelection(rows, readerAction: true));
+
+    private MenuChoice ForSelection(Func<bool> check) =>
+        (name, run, keys) => Choice(name, () => check() ? run() : Task.CompletedTask, keys);
 
     // Menus cannot share their items, so each one gets its own.
     private MenuFlyoutItem[] SnoozeChoices(MenuChoice item) =>
@@ -132,7 +140,7 @@ internal sealed partial class Workspace
     {
         var rows = Targets;
         if (!rows.Any(row => row.Thread != null)) { Notify("Select a message first."); return; }
-        var check = CheckSelection(rows);
+        var check = CheckSelection(rows, readerAction: true);
         if (await ChooseTime("Snooze until") is long at && check()) await Snooze(rows, at);
     }
 

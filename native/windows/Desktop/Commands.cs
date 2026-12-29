@@ -297,7 +297,7 @@ internal sealed partial class Workspace
     {
         var rows = Targets;
         if (rows.Length == 0 || rows.Any(row => row.Thread == null)) return;
-        var check = CheckSelection(rows);
+        var check = CheckSelection(rows, readerAction: true);
         var options = new Dictionary<string, Func<Task>>();
         if (CanFinish(rows)) options.Add("Done", () => Archive(rows));
         if (rows.Any(row => row.Source is Row { InInbox: false })) options.Add("Move to Inbox", () => ToInbox(rows));
@@ -361,13 +361,21 @@ internal sealed partial class Workspace
     {
         var rows = Targets;
         var check = CheckSelection(rows);
+        var readerTarget = ReaderTarget(rows);
+        Func<Task> ReaderChoice(Func<Task> run) => () =>
+        {
+            if (readerTarget == null || readerTarget == ReaderTarget(Targets)) return run();
+            Notify("The conversation changed. Choose the message again.");
+            return Task.CompletedTask;
+        };
         var undoStep = last;
         bool readingNow = ReadingConversation, inReply = ReadingReply;
         var commands = new List<(string Name, string Keys, Func<Task> Run)>
         {
             ("New message", "C", () => Compose(ComposeMode.New)), ("New message from another address", "", () => Compose(ComposeMode.New, true)),
-            ("Move or label…", "V or L", MoveOrLabel), ("Move to trash", "Delete", Trash), (StarLabel(rows), "S", ToggleStar), (ReadLabel(rows), "U", ToggleRead),
-            ("Undo", "Z or Ctrl+Z", () => Undo(undoStep)), ("Snooze…", "H", SnoozeUntil), ("Add a label…", "", () => Label(true)), ("Remove a label…", "", () => Label(false)),
+            ("Move or label…", "V or L", ReaderChoice(MoveOrLabel)), ("Move to trash", "Delete", ReaderChoice(Trash)),
+            (StarLabel(rows), "S", ReaderChoice(ToggleStar)), (ReadLabel(rows), "U", ReaderChoice(ToggleRead)),
+            ("Undo", "Z or Ctrl+Z", () => Undo(undoStep)), ("Snooze…", "H", ReaderChoice(SnoozeUntil)), ("Add a label…", "", () => Label(true)), ("Remove a label…", "", () => Label(false)),
             ("Auto-label rules…", "", () => OpenTool(ShowRules)), ("Local labels and exceptions…", "", LocalLabels),
             ("Sender cleanup…", "", CleanupSender), ("Inbox achievements…", "", () => OpenTool(ShowAchievements)),
             ("Image loads and read receipts…", "", () => OpenTool(ShowTracking)), ("Tracked images…", "", () => OpenTool(ShowImages)),
@@ -389,18 +397,18 @@ internal sealed partial class Workspace
         if (!inReply && rows is [{ Thread: not null }])
         {
             commands.InsertRange(2, new (string Name, string Keys, Func<Task> Run)[] {
-                (ReplyLabel(rows, compact: false), readingNow ? "Enter or R" : "R", () => Compose(ComposeMode.Reply)),
-                ("Forward", "F", () => Compose(ComposeMode.Forward)),
-                ("Reply from another address…", "", () => Compose(ComposeMode.Reply, true)),
-                ("Forward from another address…", "", () => Compose(ComposeMode.Forward, true))
+                (ReplyLabel(rows, compact: false), readingNow ? "Enter or R" : "R", ReaderChoice(() => Compose(ComposeMode.Reply))),
+                ("Forward", "F", ReaderChoice(() => Compose(ComposeMode.Forward))),
+                ("Reply from another address…", "", ReaderChoice(() => Compose(ComposeMode.Reply, true))),
+                ("Forward from another address…", "", ReaderChoice(() => Compose(ComposeMode.Forward, true)))
             });
         }
-        if (CanFinish(rows)) commands.Insert(6, ("Done", "E", () => FileRows(Archive)));
-        if (rows.Any(row => row.Source is Row { InInbox: false })) commands.Insert(6, ("Move to Inbox", "", () => FileRows(ToInbox)));
+        if (CanFinish(rows)) commands.Insert(6, ("Done", "E", ReaderChoice(() => FileRows(Archive))));
+        if (rows.Any(row => row.Source is Row { InInbox: false })) commands.Insert(6, ("Move to Inbox", "", ReaderChoice(() => FileRows(ToInbox))));
         if (!inReply && rows is [{ Thread: ThreadKey thread }] && (!readingNow || replyAllThread == thread))
         {
-            commands.Insert(5, ("Reply all from another address…", "", () => ReplyToAll(true)));
-            commands.Insert(3, (ReplyLabel(rows, all: true, compact: false), "A or Shift+R", () => ReplyToAll()));
+            commands.Insert(5, ("Reply all from another address…", "", ReaderChoice(() => ReplyToAll(true))));
+            commands.Insert(3, (ReplyLabel(rows, all: true, compact: false), "A or Shift+R", ReaderChoice(() => ReplyToAll())));
         }
         // The palette takes keyboard focus. Selection can be empty after the
         // command, or span many rows, so keep the original cursor separately.

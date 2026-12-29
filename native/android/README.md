@@ -87,7 +87,7 @@ JVM tests need neither a device nor the engine. `FakeEngine` keeps the mail from
   -Pandroid.testInstrumentationRunnerArguments.class=org.spoke.mail.SampleSmokeTest,org.spoke.mail.RecoverySmokeTest,org.spoke.mail.VaultTest
 ```
 
-On Linux with KVM, run the same tests on a disposable [Gradle-managed device](https://developer.android.com/studio/test/managed-devices). Install the Android emulator and the API 35 x86_64 default system image first. The debug app uses `org.spoke.mail.devicecheck`, has no provider registrations and writes to `app/build/emulator`.
+On Linux with KVM, run the same tests on a disposable [Gradle-managed device](https://developer.android.com/studio/test/managed-devices). Install the Android emulator and the API 35 x86_64 default system image first. The tests reopen each encrypted store with a fresh lookup of its key. On this device they also check that WorkManager queues one network job per deadline and cancel it before it can run. The debug app uses `org.spoke.mail.devicecheck`, has no provider registrations and writes to `app/build/emulator`.
 
 ```sh
 rustup target add x86_64-linux-android

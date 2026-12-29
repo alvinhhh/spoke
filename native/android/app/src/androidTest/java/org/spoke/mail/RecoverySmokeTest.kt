@@ -1,14 +1,21 @@
 package org.spoke.mail
 
+import android.content.ContextWrapper
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.work.NetworkType
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import androidx.work.await
 import java.io.File
-import java.security.SecureRandom
 import java.util.Base64
 import java.util.UUID
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -16,12 +23,20 @@ import org.junit.runner.RunWith
 /** Reopen the same sample store through JNI without reseeding it or running delivery. */
 @RunWith(AndroidJUnit4::class)
 class RecoverySmokeTest {
-    private val directory = File(InstrumentationRegistry.getInstrumentation().targetContext.cacheDir, "recovery-" + UUID.randomUUID())
-    private val key = Base64.getEncoder().encodeToString(ByteArray(32).also { SecureRandom().nextBytes(it) })
+    private val app = InstrumentationRegistry.getInstrumentation().targetContext.applicationContext
+    private val directory = File(app.cacheDir, "recovery-" + UUID.randomUUID())
     private lateinit var engine: Engine
 
+    // Recreate the vault each time. Nothing in the test holds the database key across a restart.
+    private suspend fun openStore(): Engine {
+        val vault = Vault(object : ContextWrapper(app) {
+            override fun getNoBackupFilesDir() = directory
+        }, sample = true)
+        return openFixture(vault.store, vault.databaseKey())
+    }
+
     @Before fun open() = runBlocking {
-        engine = openFixture(directory, key)
+        engine = openStore()
         assertTrue(engine.accounts().isEmpty())
         val accounts = engine.sample()
         assertEquals(setOf("work", "personal"), accounts.map { it.id }.toSet())
@@ -30,7 +45,7 @@ class RecoverySmokeTest {
 
     private suspend fun reopen() {
         engine.close()
-        engine = openFixture(directory, key)
+        engine = openStore()
     }
 
     @After fun close() = runBlocking {
@@ -180,6 +195,40 @@ class RecoverySmokeTest {
         assertEquals(work, engine.outbox().single())
         engine.cancelSend(work)
         assertTrue(engine.deliverySchedule().isEmpty())
+    }
+
+    @Test fun restoredDeadlineEnqueuesOneNetworkWake() = runBlocking {
+        // WorkManager uses the application database. Only touch the isolated device test package.
+        assumeTrue(app.packageName == "org.spoke.mail.devicecheck")
+        val host = app as Spoke
+        val draft = engine.compose("work", Mode.reply, "quote")
+        val reply = engine.save(draft.copy(
+            body = "Friday works." + draft.body, sendAt = host.now() + 3600,
+            revision = draft.revision + 1,
+        ))
+        val queued = engine.queue(reply, engine.identity(reply))
+        reopen()
+        val due = engine.deliverySchedule().getValue("work")
+        assertEquals(queued.due, due)
+        val manager = WorkManager.getInstance(app)
+        val name = "mail-false-$due"
+        suspend fun pending() = withTimeout(10_000) {
+            manager.getWorkInfosForUniqueWorkFlow(name).first().filterNot { it.state.isFinished }
+        }
+        assertTrue(pending().isEmpty())
+        try {
+            host.keepDeliveryWake(due)
+            val first = pending().single()
+            assertEquals(WorkInfo.State.ENQUEUED, first.state)
+            assertEquals(NetworkType.CONNECTED, first.constraints.requiredNetworkType)
+            assertTrue(MailWorker::class.java.name in first.tags)
+            assertTrue(first.nextScheduleTimeMillis in due * 1000L..due * 1000L + 15_000)
+            host.keepDeliveryWake(due)
+            assertEquals(first.id, pending().single().id)
+        } finally {
+            manager.cancelUniqueWork(name).await()
+        }
+        assertTrue(pending().isEmpty())
     }
 
     @Test fun sameRecipientKeepsSeparateSendersAndRecoverableDrafts() = runBlocking {

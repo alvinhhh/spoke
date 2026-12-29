@@ -75,6 +75,8 @@ jobs:
                       passed.add(test.get("name"))
           required = {
               "deliveryDeadlinesSurviveReopenAndCancelIndependently",
+              "restoredDeadlineEnqueuesOneNetworkWake",
+              "appPasswordsAreEncryptedAndLeaveWithTheirMailbox",
               "undoWindowAndRecipientSurviveRescheduling",
               "pagedInboxUndoAndDraftReopen",
               "aSecretOnlyOpensForItsOwnMailbox",

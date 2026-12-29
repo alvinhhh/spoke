@@ -1592,7 +1592,7 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertEqual(mail.drafts.count, 100)
         try await mail.nextDrafts()
         XCTAssertEqual(mail.drafts.count, 200)
-        let second = try XCTUnwrap(mail.drafts.last)
+        let second = try XCTUnwrap(mail.drafts.dropFirst(100).last { $0.accountId == "work" })
         let edited = ComposeDraft(id: second.id, accountId: second.accountId, body: "Revised", revision: 2)
         try await engine.perform(.init(op: "save", draft: edited, expectedRevision: 1))
         try await mail.loadSideLists { _, _ in
@@ -1611,13 +1611,21 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertEqual(current.revision, 2)
         XCTAssertEqual(current.preview, "Revised")
 
-        try await engine.perform(.init(op: "discard", accountId: "work", draftId: ids[0]))
-        try await mail.loadSideLists()
+        // Drafts saved in the same second can appear in any creation order.
+        // Exercise the guarded edit itself, regardless of where it moved.
+        do {
+            try await engine.perform(.init(op: "discard", accountId: second.accountId, draftId: second.id))
+            XCTFail("An unversioned discard removed a newer edit")
+        } catch let failure as MailFailure {
+            XCTAssertEqual(failure.code, "conflict")
+        }
+        try await mail.discardListedDraft(current)
         let head: DraftPage = try await engine.call(.init(op: "draftRows", limit: 200, includePreview: true))
         let tail: DraftPage = try await engine.call(.init(op: "draftRows", offset: 200, includePreview: true))
         XCTAssertEqual(mail.drafts, head.rows + tail.rows)
         XCTAssertEqual(mail.drafts.count, 202)
-        XCTAssertFalse(mail.drafts.contains { $0.id == ids[0] })
+        XCTAssertFalse(mail.drafts.contains { $0.key == current.key })
+        XCTAssertEqual(Set(mail.drafts.map(\.id)), Set(ids).subtracting([current.id]))
         XCTAssertEqual(mail.drafts.filter { $0.accountId == "personal" }.map(\.id), [ids[202]])
         XCTAssertFalse(mail.moreDrafts)
         try await mail.loadSideLists { engine, request in

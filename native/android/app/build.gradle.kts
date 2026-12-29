@@ -20,6 +20,12 @@ val googleRegistered = providers.gradleProperty("spoke.googleRegistered").orNull
 val msClient = providers.gradleProperty("spoke.microsoftClientId").orNull.orEmpty()
 val msSignature = providers.gradleProperty("spoke.microsoftSignature").orNull.orEmpty()
 val distribution = providers.gradleProperty("spoke.distribution").orNull?.toBooleanStrict() ?: false
+val directTest = providers.gradleProperty("spoke.directTest").orNull?.toBooleanStrict() ?: false
+if (directTest) {
+    require(!distribution && !googleRegistered && msClient.isEmpty() && msSignature.isEmpty() && !probing && !benchmarking) {
+        "Use the isolated test package only for IMAP and POP builds without provider registrations."
+    }
+}
 if (probing) {
     require(!benchmarking && !distribution) { "The callback probe requires a separate debug build." }
     require(!googleRegistered && msClient.isEmpty() && msSignature.isEmpty()) {
@@ -43,7 +49,7 @@ android {
     compileSdk = 36
     buildToolsVersion = "36.0.0"
     defaultConfig {
-        applicationId = "org.spoke.mail"
+        applicationId = if (directTest) "org.spoke.mail.imaptest" else "org.spoke.mail"
         minSdk = 28
         targetSdk = 36
         // Raise the code with every release: major * 10000 + minor * 100 + patch.

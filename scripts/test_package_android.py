@@ -6,13 +6,17 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from zipfile import ZIP_STORED, ZipFile
 
 SCRIPT = Path(__file__).with_name("package-android.sh")
-ANDROID = Path(os.environ.get("ANDROID_HOME") or Path.home() / "Library/Android/sdk")
-JAVA = Path(os.environ.get("JAVA_HOME") or "/opt/homebrew/opt/openjdk@21")
+ANDROID = Path(os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or Path.home() / "Library/Android/sdk")
+java_home = os.environ.get("JAVA_HOME")
+if not java_home and sys.platform != "darwin" and shutil.which("javac"):
+    java_home = Path(shutil.which("javac")).resolve().parents[1]
+JAVA = Path(java_home or "/opt/homebrew/opt/openjdk@21")
 TOOLS = ANDROID / "build-tools/36.0.0"
 PLATFORM = ANDROID / "platforms/android-36/android.jar"
 READY = all(path.is_file() for path in (TOOLS / "aapt2", TOOLS / "lib/d8.jar", PLATFORM, JAVA / "bin/javac"))
@@ -48,7 +52,7 @@ class PackageAndroidTest(unittest.TestCase):
 
     @classmethod
     def make_apk(cls, name, google=False, client="", signature="", *, path=None, enabled=None,
-                 version="1.0.0", debug=False, abi="arm64-v8a"):
+                 version="1.0.0", code=10000, package=None, debug=False, abi="arm64-v8a"):
         folder = cls.shared / name
         source = folder / "org/spoke/mail/BuildConfig.java"
         source.parent.mkdir(parents=True)
@@ -62,9 +66,11 @@ public final class BuildConfig {{
   public static final String MS_SIGNATURE = "{signature}";
 }}''')
         enabled = bool(client) if enabled is None else enabled
+        if package is None:
+            package = "org.spoke.mail" if google or client else "org.spoke.mail.imaptest"
         manifest = folder / "AndroidManifest.xml"
         manifest.write_text(f'''<manifest xmlns:android="http://schemas.android.com/apk/res/android"
-  package="org.spoke.mail" android:versionCode="10000" android:versionName="{version}">
+  package="{package}" android:versionCode="{code}" android:versionName="{version}">
   <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="36" />
   <application android:debuggable="{str(debug).lower()}">
     <activity android:name="com.microsoft.identity.client.BrowserTabActivity"
@@ -141,7 +147,8 @@ public final class BuildConfig {{
     def test_test_key_is_only_for_builds_without_providers(self):
         self.assertIn("Do not distribute", self.package("test-sign", self.standard))
         apk = self.output / "Spoke-1.0.0-android-arm64-imap-pop-test.apk"
-        first = self.package("verify", apk)
+        self.package("verify", apk, error="does not have the requested providers")
+        first = self.package("verify-test", apk)
         self.package("test-sign", apk, error="Provide an unsigned APK")
         apk.unlink()
         checksum = apk.with_suffix(".apk.sha256")
@@ -151,10 +158,23 @@ public final class BuildConfig {{
         self.assertFalse(apk.exists())
         checksum.unlink()
         self.package("test-sign", self.standard)
-        self.assertNotEqual(first, self.package("verify", apk), "Each test build has its own key")
+        self.assertNotEqual(first, self.package("verify-test", apk), "Each test build has its own key")
         self.package("test-sign", self.registered, error="would break Google and Microsoft")
         self.package("sign", self.standard, **self.signing, error="Use test-sign")
-        self.package("verify", self.standard, error="no valid signature")
+        self.package("verify-test", self.standard, error="no valid signature")
+        other = self.make_apk("unsafe-test", package="org.spoke.mail")
+        self.package("test-sign", other, error="isolated IMAP/POP test package")
+
+    def test_update_keeps_signer_and_advances_version(self):
+        self.package("sign", self.registered, **self.signing)
+        old = self.output / "Spoke-1.0.0-android-arm64.apk"
+        update = self.make_apk("update", True, CLIENT, self.signature, version="1.0.1", code=10001)
+        self.package("sign", update, **self.signing)
+        new = self.output / "Spoke-1.0.1-android-arm64.apk"
+        self.package("verify", new, "--previous", old)
+        self.package("verify", old, "--previous", old, error="must increase")
+        self.package("verify", old, "--previous", new, error="must increase")
+        self.package("verify-test", new, error="does not have the requested providers")
 
     def test_rejects_unsuitable_packages(self):
         good = dict(google=True, client=CLIENT, signature=self.signature)
@@ -213,4 +233,6 @@ public final class BuildConfig {{
 
 
 if __name__ == "__main__":
+    if not READY or sys.version_info < (3, 11):
+        sys.exit("Install Python 3.11+, JDK 21, Android platform 36 and build-tools 36.0.0.")
     unittest.main()

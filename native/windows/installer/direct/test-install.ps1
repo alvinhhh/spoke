@@ -26,6 +26,7 @@ function Assert-Absent([string[]] $Paths) {
 }
 function Invoke-Installer([string] $File, [int] $Status = 0, [string] $Arguments = '/S') {
     $process = Start-Process -FilePath $File -ArgumentList $Arguments -PassThru
+    $null = $process.Handle
     if (!$process.WaitForExit(150000)) { throw "Timeout waiting for $File." }
     if ($process.ExitCode -ne $Status) { throw "Expected $Status from $File, got $($process.ExitCode)." }
 }
@@ -39,6 +40,16 @@ function Assert-Installed {
     }
     Assert-Absent @("$root\Incoming", "$root\Previous")
 }
+function Assert-Payload {
+    $files = @(Get-ChildItem -LiteralPath $Reference -File -Recurse -Force)
+    $installed = @(Get-ChildItem -LiteralPath $app -File -Recurse -Force)
+    if ($installed.Count -ne $files.Count + 2) { throw 'Unexpected installed file count.' }
+    foreach ($source in $files) {
+        $name = [IO.Path]::GetRelativePath($Reference, $source.FullName)
+        $actual = (Get-FileHash -LiteralPath (Join-Path $app $name)).Hash
+        if ($actual -ne (Get-FileHash -LiteralPath $source.FullName).Hash) { throw "Wrong payload at $name." }
+    }
+}
 Assert-Absent @($root, $profileDir, $start, $desktop, $registration)
 $shell = New-Object -ComObject WScript.Shell
 $work = [IO.Directory]::CreateTempSubdirectory('spoke-setup-')
@@ -51,6 +62,17 @@ try {
     Assert-Absent @($unrelated)
     Assert-Installed
 
+    Assert-Payload
+    $extra = Join-Path $app 'keep.txt'
+    [IO.File]::WriteAllText($extra, 'unrelated')
+    Invoke-Installer $Setup 2
+    $uninstaller = Join-Path $work.FullName 'Remove.exe'
+    Copy-Item -LiteralPath "$app\Uninstall.exe" -Destination $uninstaller
+    Invoke-Installer $uninstaller 2 "/S _?=$app"
+    if ([IO.File]::ReadAllText($extra) -cne 'unrelated') { throw 'Extra file changed.' }
+    Assert-Installed
+    [IO.File]::Delete($extra)
+    Assert-Payload
     $locked = [IO.File]::Open($exe, 'Open', 'Read', 'None')
     try { Invoke-Installer $Setup 2 } finally { $locked.Dispose() }
     Assert-Installed
@@ -61,8 +83,16 @@ try {
     # An interrupted update may leave the original payload in Previous.
     Set-ItemProperty -LiteralPath $registration -Name DisplayVersion -Value '0.9.0'
     [IO.Directory]::Move($app, "$root\Previous")
+    [void][IO.Directory]::CreateDirectory($app)
+    [void][IO.Directory]::CreateDirectory("$root\Incoming")
     Invoke-Installer $Setup
     Assert-Installed
+    # A marked, partial extraction and a stale previous version should both be recoverable.
+    foreach ($slot in 'Previous', 'Incoming') {
+        [void][IO.Directory]::CreateDirectory("$root\$slot")
+        Copy-Item -LiteralPath "$app\payload.ini" -Destination "$root\$slot"
+        Copy-Item -LiteralPath $exe -Destination "$root\$slot"
+    }
     [IO.File]::Delete($exe)
     Invoke-Installer $Setup
     Assert-Installed
@@ -71,10 +101,14 @@ try {
     $link.TargetPath = "$env:WINDIR\System32\notepad.exe"
     $link.Save()
     Invoke-Installer $Setup 2
-    # Run a copy so the setup directory is deletable, like NSIS's own temporary copy.
-    $uninstaller = Join-Path $work.FullName 'Remove.exe'
-    Copy-Item -LiteralPath "$app\Uninstall.exe" -Destination $uninstaller
-    Invoke-Installer $uninstaller 0 "/S _?=$app"
+    $quiet = (Get-ItemProperty -LiteralPath $registration).QuietUninstallString
+    if ($quiet -ne ('"{0}\Uninstall.exe" /S' -f $app)) { throw 'Wrong silent uninstall command.' }
+    # NSIS relaunches a temporary copy. Wait for it to remove the registry entry.
+    Invoke-Installer "$app\Uninstall.exe"
+    $deadline = [DateTime]::UtcNow.AddSeconds(90)
+    while ((Test-Path -LiteralPath $registration) -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 250
+    }
     Assert-Absent @($root, $start, $registration)
     if ($shell.CreateShortcut($desktop).TargetPath -ne $link.TargetPath) { throw 'Replacement shortcut changed.' }
     if ([IO.File]::ReadAllText($sentinel) -cne 'retained') { throw 'Mail profile changed.' }

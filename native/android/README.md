@@ -184,16 +184,21 @@ These are local checks. They cannot tell whether Google and Microsoft hold the s
 
 ### IMAP and POP3 test build
 
+For an update, compare the signed APK with the previous download. The command checks both signatures, requires the same certificate, and rejects equal or lower version codes.
+
+    scripts/package-android.sh verify new.apk --previous previous.apk
+
 To test release packaging before the registrations or release key exist, unset the three registration variables and run:
 
 ```sh
 scripts/package-android.sh build imap-pop
 scripts/package-android.sh test-sign dist/android/Spoke-1.0.0-android-arm64-imap-pop-unsigned.apk
+scripts/package-android.sh verify-test dist/android/Spoke-1.0.0-android-arm64-imap-pop-test.apk
 ```
 
-`Spoke-1.0.0-android-arm64-imap-pop-test.apk` offers no Google or Microsoft sign-in. Each run signs with a new key and discards it, so remove the installed app, including its saved mail, before installing another build. Do not distribute it. `sign` refuses this build and `test-sign` refuses a registered one.
+`Spoke-1.0.0-android-arm64-imap-pop-test.apk` offers no Google or Microsoft sign-in. It installs separately as `org.spoke.mail.imaptest`. Each test signing uses a throwaway key. Uninstall only the test package before installing another copy. Use synthetic accounts because uninstalling deletes its data. The release verifier refuses this package.
 
-`python3 -B scripts/test_package_android.py` tests the script with a synthetic APK and temporary keys. It skips without the Android SDK and JDK.
+Run `python3 -B scripts/test_package_android.py` to exercise signing and updates with synthetic APKs and temporary keys. This command requires JDK 21, Android platform 36, and Build Tools 36.0.0.
 
 ## Data and scheduling
 

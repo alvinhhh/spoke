@@ -9,9 +9,10 @@ Usage:
   scripts/package-android.sh build registered|imap-pop [--reuse-engine] [--offline]
   scripts/package-android.sh sign UNSIGNED_APK        registered builds, release key
   scripts/package-android.sh test-sign UNSIGNED_APK   IMAP/POP builds, discarded test key
-  scripts/package-android.sh verify APK
+  scripts/package-android.sh verify APK [--previous PREVIOUS_APK]
+  scripts/package-android.sh verify-test TEST_APK
 
-Set ANDROID_HOME and JAVA_HOME (JDK 21). SPOKE_ANDROID_OUTPUT replaces dist/android.
+Use Python 3.11+ and set ANDROID_HOME and JAVA_HOME (JDK 21). SPOKE_ANDROID_OUTPUT replaces dist/android.
 
 Public registration values:
   SPOKE_MICROSOFT_CLIENT_ID            Entra application ID (build; compared elsewhere if set)
@@ -36,6 +37,7 @@ absolute() { python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "
 command="$1"
 subject="$2"
 shift 2
+previous=""
 reuse=0
 offline=0
 case "$command" in
@@ -49,12 +51,19 @@ case "$command" in
       esac
       shift
     done ;;
-  sign|test-sign|verify)
+  sign|test-sign|verify|verify-test)
+    if [ "$command" = verify ] && [ $# -eq 2 ] && [ "$1" = "--previous" ]; then
+      [ -f "$2" ] || fail "No previous APK at $2"
+      previous="$(absolute "$2")"
+      shift 2
+    fi
     [ $# -eq 0 ] || usage
     [ -f "$subject" ] || fail "No APK at $subject"
     subject="$(absolute "$subject")" ;;
   *) usage ;;
 esac
+python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)' || fail "Use Python 3.11 or newer."
+ANDROID_HOME="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
 need ANDROID_HOME
 need JAVA_HOME
 output="$(absolute "${SPOKE_ANDROID_OUTPUT:-$(dirname "$0")/../dist/android}")"
@@ -112,7 +121,10 @@ inspect() { # apk [required providers]
   identity="$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<< "$badge")"
   code="$(sed -n "s/.* versionCode='\([^']*\)'.*/\1/p" <<< "$badge")"
   version="$(sed -n "s/.* versionName='\([^']*\)'.*/\1/p" <<< "$badge")"
-  [ "$identity" = org.spoke.mail ] || fail "Expected package org.spoke.mail."
+  case "$identity" in
+    org.spoke.mail|org.spoke.mail.imaptest) ;;
+    *) fail "Unexpected Android package name." ;;
+  esac
   [[ "$version" =~ ^([1-9][0-9]{0,5})\.(0|[1-9][0-9]?)\.(0|[1-9][0-9]?)$ ]] || fail "Expected a release version such as 1.0.0."
   [ "$code" = "$((BASH_REMATCH[1] * 10000 + BASH_REMATCH[2] * 100 + BASH_REMATCH[3]))" ] || fail "Version code does not match $version."
   if grep -q '^application-debuggable\|^testOnly' "$work/badging" \
@@ -122,6 +134,7 @@ inspect() { # apk [required providers]
   [ "$(grep '^native-code:' "$work/badging")" = "native-code: 'arm64-v8a'" ] || fail "Expected only arm64-v8a libraries."
   "$tools/zipalign" -c -P 16 4 "$apk" > /dev/null || fail "The APK is not aligned for 16 KiB pages."
 
+  version_code="$code"
   google="$(field GOOGLE_REGISTERED)"
   client="$(field MS_CLIENT)"
   signature="$(field MS_SIGNATURE)"
@@ -129,6 +142,7 @@ inspect() { # apk [required providers]
   address="$(callback scheme)://$(callback host)$(callback path)"
   if [ "$google" = true ] && [ -n "$client" ] && [ -n "$signature" ] && [ "$enabled" = true ]; then
     providers=registered
+    [ "$identity" = org.spoke.mail ] || fail "Expected package org.spoke.mail."
     [ "${2:-$providers}" = "$providers" ] || fail "The APK does not have the requested providers."
     [ "$address" = "msauth://org.spoke.mail/$signature" ] || fail "The Microsoft callback does not match the app's certificate setting."
     need SPOKE_ANDROID_GOOGLE_SHA1
@@ -138,6 +152,7 @@ inspect() { # apk [required providers]
     [ "${SPOKE_MICROSOFT_CLIENT_ID:-$client}" = "$client" ] || fail "The APK has another Microsoft client ID."
   elif [ "$google" = false ] && [ -z "$client$signature" ] && [ "$enabled" = false ]; then
     providers=imap-pop
+    [ "$identity" = org.spoke.mail.imaptest ] || fail "Use the isolated IMAP/POP test package."
     [ "${2:-$providers}" = "$providers" ] || fail "The APK does not have the requested providers."
   else
     fail "Provider settings are incomplete or inconsistent."
@@ -161,6 +176,8 @@ verify_signed() {
     esac
     [ "$(fingerprint "$digest")" = "$signature" ] ||
       fail "The signing certificate does not match the configured fingerprint."
+    signer_sha256="$(sed -n 's/.*certificate SHA-256 digest: //p' "$work/signer")"
+    [[ "$signer_sha256" =~ ^[[:xdigit:]]{64}$ ]] || fail "Missing signer digest."
     echo "Signer matches the configured Google fingerprint and Microsoft callback."
   else
     [ "$subject_name" = "CN=$test_name" ] || fail "An IMAP/POP test build must use the test key."
@@ -239,7 +256,7 @@ case "$command" in
       need SPOKE_ANDROID_GOOGLE_SHA1
       google="$(fingerprint "$SPOKE_ANDROID_GOOGLE_SHA1")"
       [ "$google" = "$SPOKE_ANDROID_MICROSOFT_SIGNATURE" ] || fail "Google and Microsoft are configured with different certificates."
-      options+=(-Pspoke.distribution=true -Pspoke.googleRegistered=true
+      options+=(-Pspoke.directTest=false -Pspoke.distribution=true -Pspoke.googleRegistered=true
         "-Pspoke.microsoftClientId=$SPOKE_MICROSOFT_CLIENT_ID"
         "-Pspoke.microsoftSignature=$SPOKE_ANDROID_MICROSOFT_SIGNATURE")
     else
@@ -248,7 +265,7 @@ case "$command" in
       done
       echo "Building without Google and Microsoft sign-in, for testing only."
       # Explicit empty values also override any gradle.properties.
-      options+=(-Pspoke.distribution=false -Pspoke.googleRegistered=false
+      options+=(-Pspoke.directTest=true -Pspoke.distribution=false -Pspoke.googleRegistered=false
         -Pspoke.microsoftClientId= -Pspoke.microsoftSignature=)
     fi
     [ "$offline" = 0 ] || options+=(--offline)
@@ -290,6 +307,19 @@ case "$command" in
     verify_signed "$work/signed.apk"
     publish "$work/signed.apk" "Spoke-$version-android-arm64-imap-pop-test.apk" ;;
   verify)
-    inspect "$subject"
+    if [ -n "$previous" ]; then
+      inspect "$previous" registered
+      verify_signed "$previous"
+      prior_code="$version_code"
+      prior_signer="$signer_sha256"
+    fi
+    inspect "$subject" registered
+    verify_signed "$subject"
+    if [ -n "$previous" ]; then
+      [ "$prior_signer" = "$signer_sha256" ] || fail "The APK signer changed."
+      [ "$version_code" -gt "$prior_code" ] || fail "The version code must increase for an update."
+    fi ;;
+  verify-test)
+    inspect "$subject" imap-pop
     verify_signed "$subject" ;;
 esac

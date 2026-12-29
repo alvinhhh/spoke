@@ -4,7 +4,7 @@
 
 On x64 Windows 10 build 19041 or later, close Spoke and run `Spoke-Setup.exe`. Setup installs for the current user under `%LOCALAPPDATA%\Programs\Spoke\App` and creates Start menu and desktop shortcuts. It does not request administrator rights. Open **Spoke** from either shortcut.
 
-Run a newer setup file to update, or rerun the same version to repair. Setup stages a complete replacement before switching folders. If a shortcut with the same name points elsewhere, move it first. To remove the app and its shortcuts, close Spoke and choose **Settings → Apps → Installed apps → Spoke → Uninstall**. Accounts and local mail stay in `%LOCALAPPDATA%\SpokeMail`.
+Run a newer setup file to update, or rerun the same version to repair. Setup stages a complete replacement before switching folders. If a shortcut with the same name points elsewhere, move it first. Keep personal files outside the App folder. Setup stops before replacing or removing a folder that contains extra files. To remove the app and its shortcuts, close Spoke and choose **Settings → Apps → Installed apps → Spoke → Uninstall**. Accounts and local mail stay in `%LOCALAPPDATA%\SpokeMail`.
 
 For the portable build, extract the entire `Spoke-win-x64.zip` to a new folder and open `SpokeMail.exe`. Keep the runtime, engine, handoff executable and resources together. The portable build uses the same local profile as the installed app. Moving or deleting the extracted files leaves that profile on the PC. The separate development archive is `Spoke-win-x64-development.zip`.
 

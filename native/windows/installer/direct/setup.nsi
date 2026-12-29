@@ -38,6 +38,9 @@ Var TargetPath
 Var PriorVersion
 Var CreatedStart
 Var CreatedDesktop
+Var InspectOnly
+Var Extra
+Var Retries
 
 !macro Stop TEXT
   MessageBox MB_OK|MB_ICONSTOP "${TEXT}" /SD IDOK
@@ -60,9 +63,36 @@ Var CreatedDesktop
   ${If} $0 <> -1
     ReadINIStr $1 "${PATH}\payload.ini" "Spoke.x64.v1" "Managed"
     ${If} $1 != "1"
-      !insertmacro Stop "Setup cannot replace an unrecognized folder at ${PATH}."
+      ; An interrupted extraction or a held working directory can leave an empty folder.
+      FindFirst $2 $3 "${PATH}\*"
+      ${While} $3 != ""
+        ${If} $3 != "."
+        ${AndIf} $3 != ".."
+          FindClose $2
+          !insertmacro Stop "Setup cannot replace an unrecognized folder at ${PATH}."
+        ${EndIf}
+        FindNext $2 $3
+      ${EndWhile}
+      FindClose $2
     ${EndIf}
   ${EndIf}
+!macroend
+
+!macro MoveTree FROM TO
+  StrCpy $Retries 20
+  ${Do}
+    ClearErrors
+    Rename "${FROM}" "${TO}"
+    ${IfNot} ${Errors}
+      ${ExitDo}
+    ${EndIf}
+    IntOp $Retries $Retries - 1
+    ${If} $Retries = 0
+      SetErrors
+      ${ExitDo}
+    ${EndIf}
+    Sleep 250
+  ${Loop}
 !macroend
 
 !macro Shared PREFIX INIT
@@ -94,9 +124,9 @@ Function ${INIT}
   ${EndIf}
 FunctionEnd
 
-; Use real directory entries for deletion. Never expand a wildcard or take
+; Use the same inventory for preflight and removal. Never expand a wildcard or take
 ; a delete path from the inventory. Do not descend into links or junctions.
-Function ${PREFIX}RemoveFiles
+Function ${PREFIX}VisitFiles
   FindFirst $0 $1 "$Tree\$Relative*"
   ${While} $1 != ""
     ${If} $1 != "."
@@ -110,17 +140,28 @@ Function ${PREFIX}RemoveFiles
           Push $1
           Push $Relative
           StrCpy $Relative "$Relative$1\"
-          Call ${PREFIX}RemoveFiles
+          Call ${PREFIX}VisitFiles
           Pop $Relative
           Pop $1
           Pop $0
-          RMDir "$Tree\$Relative$1"
+          ${If} $InspectOnly != 1
+            RMDir "$Tree\$Relative$1"
+          ${EndIf}
+        ${Else}
+          StrCpy $Extra 1
         ${EndIf}
       ${ElseIf} $2 = 0
         ReadINIStr $3 "$Tree\payload.ini" "Files" "$Relative$1"
         ${If} $3 == "1"
-          Delete "$Tree\$Relative$1"
+          ${If} $InspectOnly != 1
+            Delete "$Tree\$Relative$1"
+          ${EndIf}
+        ${ElseIf} "$Relative$1" != "payload.ini"
+        ${AndIf} "$Relative$1" != "Uninstall.exe"
+          StrCpy $Extra 1
         ${EndIf}
+      ${Else}
+        StrCpy $Extra 1
       ${EndIf}
     ${EndIf}
     FindNext $0 $1
@@ -129,9 +170,11 @@ Function ${PREFIX}RemoveFiles
 FunctionEnd
 
 Function ${PREFIX}CleanTree
-  IfFileExists "$Tree\payload.ini" 0 done
+  ; CheckOwned has already rejected any nonempty unmarked directory.
+  IfFileExists "$Tree\payload.ini" 0 empty
+  StrCpy $InspectOnly 0
   StrCpy $Relative ""
-  Call ${PREFIX}RemoveFiles
+  Call ${PREFIX}VisitFiles
   ; Keep the inventory and uninstaller available if a file was locked.
   FindFirst $0 $1 "$Tree\*"
   ${While} $1 != ""
@@ -140,7 +183,7 @@ Function ${PREFIX}CleanTree
     ${AndIf} $1 != "payload.ini"
     ${AndIf} $1 != "Uninstall.exe"
       FindClose $0
-      !insertmacro Stop "Close Spoke, move any extra files out of $Tree and try again."
+      Goto failed
     ${EndIf}
     FindNext $0 $1
   ${EndWhile}
@@ -149,10 +192,14 @@ Function ${PREFIX}CleanTree
   Delete "$Tree\Uninstall.exe"
   IfErrors failed
   Delete "$Tree\payload.ini"
-  RMDir "$Tree"
-  IfErrors failed done
+  IfErrors failed
+  empty:
+    ; A process may still hold an empty working directory. The app is gone.
+    RMDir "$Tree"
+    Goto done
   failed:
-    !insertmacro Stop "Cannot remove $Tree. Close Spoke and try again."
+    SetErrors
+    Return
   done:
   ClearErrors
 FunctionEnd
@@ -193,20 +240,36 @@ FunctionEnd
 
 !macro Prepare PREFIX
   SetOutPath "$TEMP"
+  RMDir "${APP}"
+  RMDir "$INSTDIR\Previous"
   ${IfNot} ${FileExists} "${APP}\*.*"
   ${AndIf} ${FileExists} "$INSTDIR\Previous\*.*"
     ClearErrors
-    Rename "$INSTDIR\Previous" "${APP}"
+    !insertmacro MoveTree "$INSTDIR\Previous" "${APP}"
     ${If} ${Errors}
       !insertmacro Stop "Cannot restore the previous installation. Close Spoke and try again."
     ${EndIf}
   ${EndIf}
   !insertmacro CheckClosed "SpokeMail.exe"
   !insertmacro CheckClosed "spoke-handoff.exe"
+  StrCpy $Tree "${APP}"
+  StrCpy $InspectOnly 1
+  StrCpy $Relative ""
+  StrCpy $Extra 0
+  Call ${PREFIX}VisitFiles
+  ${If} $Extra = 1
+    !insertmacro Stop "Move the extra files out of ${APP} and try again."
+  ${EndIf}
   StrCpy $Tree "$INSTDIR\Incoming"
   Call ${PREFIX}CleanTree
+  ${If} ${Errors}
+    !insertmacro Stop "Cannot clear $Tree. Close Spoke and check the folder."
+  ${EndIf}
   StrCpy $Tree "$INSTDIR\Previous"
   Call ${PREFIX}CleanTree
+  ${If} ${Errors}
+    !insertmacro Stop "Cannot clear $Tree. Close Spoke and check the folder."
+  ${EndIf}
 !macroend
 
 !macro CheckLink PATH
@@ -238,20 +301,29 @@ Section "Spoke"
   !insertmacro CheckLink "$DESKTOP\Spoke.lnk"
 
   ClearErrors
+  ; Finish the inventory before creating Incoming. A partial write must not
+  ; leave an unrecognized directory that prevents repair or uninstall.
+  SetOutPath "$INSTDIR"
+  GetTempFileName $4 "$INSTDIR"
+  IfErrors failed
+  File "/oname=$4" "payload.ini"
+  IfErrors failedInventory
   SetOutPath "$INSTDIR\Incoming"
-  File "payload.ini"
+  IfErrors failedInventory
+  !insertmacro MoveTree "$4" "$INSTDIR\Incoming\payload.ini"
+  IfErrors failedInventory
   File /r "payload\*"
   WriteUninstaller "$INSTDIR\Incoming\Uninstall.exe"
   SetOutPath "$INSTDIR"
   IfErrors failed
   ${If} ${FileExists} "${APP}\*.*"
-    Rename "${APP}" "$INSTDIR\Previous"
+    !insertmacro MoveTree "${APP}" "$INSTDIR\Previous"
     IfErrors failed
   ${EndIf}
-  Rename "$INSTDIR\Incoming" "${APP}"
+  !insertmacro MoveTree "$INSTDIR\Incoming" "${APP}"
   IfErrors restore
 
-  SetOutPath "${APP}"
+  SetOutPath "$PROFILE"
   ${IfNot} ${FileExists} "$SMPROGRAMS\Spoke.lnk"
     CreateShortcut "$SMPROGRAMS\Spoke.lnk" "${TARGET}"
     IfErrors rollback
@@ -274,8 +346,14 @@ Section "Spoke"
   WriteRegStr HKCU "${KEY}" "DisplayVersion" "${VERSION}"
   IfErrors rollback
   StrCpy $Tree "$INSTDIR\Previous"
+  ; The replacement is active. Retry locked files on the next setup run.
   Call CleanTree
+  ClearErrors
   Goto done
+
+  failedInventory:
+    Delete "$4"
+    Goto failed
 
   rollback:
     SetOutPath "$INSTDIR"
@@ -289,11 +367,14 @@ Section "Spoke"
       DeleteRegKey HKCU "${KEY}"
     ${EndIf}
     ClearErrors
-    Rename "${APP}" "$INSTDIR\Incoming"
+    !insertmacro MoveTree "${APP}" "$INSTDIR\Incoming"
     IfErrors failed
   restore:
     ${If} ${FileExists} "$INSTDIR\Previous\*.*"
-      Rename "$INSTDIR\Previous" "${APP}"
+      !insertmacro MoveTree "$INSTDIR\Previous" "${APP}"
+      ${If} ${Errors}
+        !insertmacro Stop "Close Spoke and run setup again to restore the previous installation."
+      ${EndIf}
     ${EndIf}
   failed:
     SetOutPath "$TEMP"
@@ -305,10 +386,13 @@ SectionEnd
 
 Section "Uninstall"
   !insertmacro Prepare "un."
-  !insertmacro DeleteLink "$SMPROGRAMS\Spoke.lnk"
-  !insertmacro DeleteLink "$DESKTOP\Spoke.lnk"
   StrCpy $Tree "${APP}"
   Call un.CleanTree
+  ${If} ${Errors}
+    !insertmacro Stop "Cannot remove $Tree. Close Spoke and try again."
+  ${EndIf}
+  !insertmacro DeleteLink "$SMPROGRAMS\Spoke.lnk"
+  !insertmacro DeleteLink "$DESKTOP\Spoke.lnk"
   RMDir "$INSTDIR"
   ClearErrors
   DeleteRegKey HKCU "${KEY}"

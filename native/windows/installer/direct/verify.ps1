@@ -57,7 +57,9 @@ try {
         }
     } finally { $zip.Dispose() }
 
-    $inventory = Get-Content -LiteralPath (Join-Path $folder 'payload.ini')
+    # Setup extracts to the temp file in $4 before moving it to Incoming\payload.ini.
+    # An offline NSIS reader sees the variable name, not its runtime value.
+    $inventory = Get-Content -LiteralPath (Join-Path $work.FullName '$4')
     if (($inventory[0..2] -join ',') -cne '[Spoke.x64.v1],Managed=1,[Files]' -or
         $inventory.Length -ne $keys.Count + 3 -or !$keys.SetEquals([string[]]$inventory[3..($inventory.Length - 1)])) {
         throw 'The removal inventory does not match the ZIP.'
@@ -65,7 +67,7 @@ try {
     $count = $expected.Count
     foreach ($file in Get-ChildItem -LiteralPath $work.FullName -File -Recurse -Force) {
         $path = [IO.Path]::GetRelativePath($work.FullName, $file.FullName).Replace('\','/')
-        if ($path -cin '$PLUGINSDIR/System.dll', 'Incoming/Uninstall.exe', 'Incoming/payload.ini') { continue }
+        if ($path -cin '$PLUGINSDIR/System.dll', 'Incoming/Uninstall.exe', '$4') { continue }
         $name = $path -creplace '^Incoming/', ''
         if (!$path.StartsWith('Incoming/') -or !$expected.ContainsKey($name) -or
             $expected[$name] -ne (Get-FileHash -LiteralPath $file.FullName).Hash) {

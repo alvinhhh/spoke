@@ -1,0 +1,37 @@
+export const releasesURL = 'https://api.github.com/repos/alvinhhh/spoke/releases?per_page=100';
+
+const files = [
+  ['macos', 'DMG', /^Spoke(?:-mac-arm64)?\.dmg$/],
+  ['macos', 'ZIP', /^Spoke-mac-arm64\.zip$/],
+  ['windows', 'Installer', /^Spoke-Setup\.exe$/],
+  ['windows', 'Portable ZIP', /^Spoke-win-x64\.zip$/],
+  ['android', 'APK', /^Spoke-\d+\.\d+\.\d+-android-arm64\.apk$/],
+];
+
+// The App Store distribution IPA is for App Store Connect, not direct installation.
+const appStore = /^\[App Store\]\((https:\/\/apps\.apple\.com\/(?:[a-z]{2}\/)?app\/(?:[a-z0-9-]+\/)?id\d{6,12})\)\s*$/m;
+
+export function selectDownloads(releases) {
+  if (!Array.isArray(releases)) throw new TypeError('Invalid release list');
+  const stable = releases.filter(r => r?.draft === false && r.prerelease === false &&
+    Number.isFinite(Date.parse(r.published_at)) && typeof r.tag_name === 'string' &&
+    /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(r.tag_name) && Array.isArray(r.assets))
+    .sort((a, b) => Date.parse(b.published_at) - Date.parse(a.published_at));
+
+  // Platforms can ship separately. Keep the installer and archive on the same version.
+  const result = {};
+  for (const {tag_name: tag, assets, body} of stable) {
+    const prefix = 'https://github.com/alvinhhh/spoke/releases/download/' + tag + '/';
+    for (const [platform, label, pattern] of files) {
+      if (result[platform] && result[platform].tag !== tag) continue;
+      const file = assets.find(a => a?.state === 'uploaded' && Number.isSafeInteger(a.size) &&
+        a.size > 0 && typeof a.name === 'string' && pattern.test(a.name) && a.browser_download_url === prefix + a.name);
+      if (!file) continue;
+      const entry = result[platform] ??= { tag, links: [] };
+      entry.links.push({ label, href: file.browser_download_url, size: file.size });
+    }
+    const store = typeof body === 'string' && body.match(appStore)?.[1];
+    if (!result.ios && store) result.ios = { tag, links: [{ label: 'App Store', href: store }] };
+  }
+  return result;
+}

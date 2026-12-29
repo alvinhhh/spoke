@@ -194,13 +194,28 @@ dialog img { display: block; margin: auto; max-width: 100%; max-height: calc(100
 dialog div { display: flex; align-items: center; justify-content: center; margin-top: 14px }
 .privacy { grid-template-columns: 1.2fr 1fr }
 .privacy p + p { margin-top: 20px }
-.build { grid-template-columns: 1.3fr 1fr }
+.build { grid-template-columns: 1fr 1.1fr }
 .build h2 { margin-top: 24px }
 .build p { margin-top: 19px }
 .build > div { position: relative; min-width: 0 }
-.build-links a { display: flex; align-items: center; height: 74px; gap: 18px; font-size: 1.25rem; font-weight: 520; border-bottom: 1px solid var(--line) }
-.build-links a:hover { color: var(--accent) }
-.build-links a .i-external { margin-left: auto }
+.build p:empty { display: none }
+.release-links, .packages, .build-links > div { display: flex; align-items: center; flex-wrap: wrap }
+.release-links { column-gap: 22px; row-gap: 0; margin-top: 12px }
+.release-links a { margin: 0 }
+#retry { color: var(--accent); min-height: 44px; font-weight: 540 }
+#retry:hover { background: none; text-decoration: underline }
+.build-links > div { gap: 10px 16px; min-height: 88px; padding: 16px 0; border-bottom: 1px solid var(--line) }
+.build-links > div > .icon { width: 23px; height: 23px }
+.system { font-size: 1.12rem; font-weight: 560; line-height: 1.35; overflow-wrap: anywhere }
+.system small { display: block; color: var(--muted); font-size: .85rem; font-weight: 440; margin-top: 3px }
+.system small:empty { display: none }
+.packages { gap: 8px; margin-left: auto }
+.packages a { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 44px; color: var(--muted); font-size: .94rem; font-weight: 510 }
+.packages a:hover { color: var(--ink) }
+.packages .package { background: #171719; color: var(--ink); border-radius: 10px; padding: 0 14px; border: 1px solid #343436 }
+.package:first-child { color: var(--accent) }
+.package:hover { background: #262629; border-color: #525256; transform: translateY(-1px) }
+.package .icon { width: 16px; height: 16px }
 .clone { background: #141416; border-radius: 11px; border: 1px solid var(--line); font-size: .85rem; display: flex; align-items: center; gap: 10px; padding: 5px 6px 5px 16px; width: fit-content; max-width: 100%; margin-top: 22px }
 .clone button { flex: none }
 .clone code { user-select: all; overflow-wrap: anywhere; font-family: ui-monospace, SFMono-Regular, Consolas, monospace }
@@ -242,7 +257,7 @@ footer .brand { font-size: 1rem }
   .demo p, .build p, .privacy p { max-width: 54ch }
   .sample { font-size: .98rem }
   .privacy h2 br { display: none }
-  .build-links { display: grid; grid-template-columns: 1fr 1fr; column-gap: 34px }
+  .build { gap: 24px }
   .accounts { padding-top: 40px }
   .screens.mobile { aspect-ratio: 1.54 }
   .side-shot.previous { left: 8% }
@@ -305,16 +320,22 @@ footer .brand { font-size: 1rem }
   .gallery-links { display: flex; justify-content: flex-end; margin-top: -43px }
   .gallery-links .text-link { margin: 0; font-size: .9rem }
   .build img { width: 54px; height: 54px }
-  .build-links { column-gap: 20px }
-  .build-links a { height: 66px; gap: 10px; font-size: 1rem }
+  .build-links > div { column-gap: 12px; min-height: 76px }
+  .packages a { font-size: .875rem }
+  .packages .package { padding-inline: 11px }
+  .release-links { font-size: .94rem; column-gap: 18px }
   .clone { font-size: .78rem; padding-left: 12px }
   footer.wrap { flex-wrap: wrap; row-gap: 8px }
   footer .brand { flex-basis: 100% }
   footer a:last-child { margin-left: auto }
 }
+@media (max-width: 490px) {
+  .packages:has(.package + .package) { width: 100% }
+  .packages .package { flex: auto }
+}
 @media (max-width: 390px) {
   .wrap { width: calc(100% - 32px) }
-  .nav .wrap { gap: 14px; font-size: .775rem }
+  .nav .wrap { gap: 12px; font-size: .775rem }
   .nav-source svg { display: none }
   .switcher button { gap: 4px }
   .switcher { font-size: .77rem }

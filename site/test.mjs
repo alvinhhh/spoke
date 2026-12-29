@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { chromium } from 'playwright-core';
 import { AxeBuilder } from '@axe-core/playwright';
+import { releasesURL, selectDownloads } from './src/releases.js';
 import { gallery } from './src/gallery.js';
 
 process.chdir(import.meta.dirname);
@@ -13,9 +14,27 @@ const errors = [];
 try {
   const context = await browser.newContext({ reducedMotion: 'reduce' });
   const policy = (await readFile('dist/_headers', 'utf8')).match(/Content-Security-Policy: (.*)/)[1];
-  // Keep the regular test offline. Block third-party requests in both modes.
+  let checks = 0;
+  let releaseList = [];
+  const build = {tag_name: 'v1.0.0', draft: false, prerelease: false, published_at: '2026-12-01T00:00:00Z',
+    body: '[App Store](https://apps.apple.com/us/app/spoke/id1234567890)',
+    assets: ['Spoke-mac-arm64.dmg', 'Spoke-mac-arm64.zip', 'Spoke-Setup.exe', 'Spoke-win-x64.zip',
+      'Spoke-1.0.0-android-arm64.apk'].map(name => ({ name, size: 25234932, state: 'uploaded',
+        browser_download_url: 'https://github.com/alvinhhh/spoke/releases/download/v1.0.0/' + name })) };
+  // Mock the one allowed GitHub request unless explicitly testing production.
   await context.route('**/*', async route => {
-    const {origin, pathname} = new URL(route.request().url());
+    const request = route.request();
+    if (request.url() === releasesURL) {
+      checks++;
+      const headers = await request.allHeaders();
+      if (request.method() !== 'GET' || headers.referer || headers.cookie || headers.authorization) {
+        errors.push('Unexpected release request credentials, method or referrer');
+        return route.abort();
+      }
+      if (live) return route.continue();
+      return route.fulfill({json: releaseList, headers: {'access-control-allow-origin': '*'}});
+    }
+    const {origin, pathname} = new URL(request.url());
     if (origin !== url) {
       errors.push('Unexpected external request: ' + origin);
       return route.abort();
@@ -118,6 +137,39 @@ try {
     await key('Escape');
     assert.ok(await $('dialog').isHidden());
   }
+  assert.equal(checks, 0, 'Downloads should be lazy');
+  const openDownloads = async () => {
+    const result = page.waitForResponse(releasesURL);
+    await click('nav [href="#downloads"]');
+    const response = await result;
+    await page.waitForFunction(() => !document.querySelector('#release-status').textContent.startsWith('Checking'));
+    return response;
+  };
+  const releaseResponse = await openDownloads();
+  if (live) {
+    assert.ok(releaseResponse.ok(), 'GitHub release list unavailable');
+    const expected = Object.values(selectDownloads(await releaseResponse.json())).flatMap(x => x.links.map(a => a.href));
+    assert.deepEqual((await $('.package').evaluateAll(nodes => nodes.map(a => a.href))).sort(), expected.sort());
+    assert.ok(await $('#retry').isHidden());
+  } else {
+    assert.equal(await $('.build-links a[href*="build.md"]').count(), 4);
+    assert.equal(await $('.package').count(), 0);
+    releaseList = {message: 'Unexpected response'};
+    await page.goto(url);
+    await openDownloads();
+    assert.equal(await $('.build-links a').count(), 4);
+    releaseList = [build];
+    await click('#retry');
+    await $('.package').first().waitFor();
+    assert.equal(await $('.package').count(), 6);
+    assert.equal(await $('[data-os="windows"] .package').last().getAttribute('href'), build.assets[3].browser_download_url);
+    assert.equal(await $('[data-os="android"] .package').getAttribute('href'), build.assets[4].browser_download_url);
+    assert.ok(await $('#retry').isHidden());
+  }
+  const before = checks;
+  await click('.actions [href="#downloads"]');
+  assert.equal(checks, before, 'Reopening Downloads should reuse the result');
+  console.log('Download links and request policy passed');
   await click('.clone button');
   assert.equal(await page.evaluate(() => window.copied), 'git clone https://github.com/alvinhhh/spoke.git');
   console.log('All 12 screenshots, full-screen navigation, and copy control passed');
@@ -127,7 +179,7 @@ try {
     for (const v of report.violations) errors.push([width,v.id,v.nodes.map(n=>[n.target,n.failureSummary])]);
   }
   assert.deepEqual(errors, []);
-  console.log('No page errors, third-party requests, or automated accessibility violations');
+  console.log('No page errors, unexpected requests, or automated accessibility violations');
 } finally {
   await browser.close();
 }

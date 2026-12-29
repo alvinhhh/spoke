@@ -1,4 +1,5 @@
 import { prepare, layout } from '@chenglou/pretext';
+import { releasesURL, selectDownloads } from './releases.js';
 import { gallery } from './gallery.js';
 
 const $ = selector => document.querySelector(selector);
@@ -284,3 +285,78 @@ $('.clone button').onclick = async () => {
   }
   timer = setTimeout(() => { note.textContent = ''; }, 2600);
 };
+
+// Only check GitHub when someone reaches Downloads. The guides work without JavaScript.
+const downloads = $('#downloads');
+const notice = $('#release-status');
+const retry = $('#retry');
+const platforms = $$('.build-links [data-os]').map(row => ({
+  id: row.dataset.os,
+  name: row.querySelector('.system').firstChild.textContent,
+  arch: row.querySelector('small').textContent,
+  detail: row.querySelector('small'),
+  actions: row.querySelector('.packages'),
+  guide: row.querySelector('a'),
+}));
+
+function renderDownloads(builds) {
+  for (const {id, name, arch, detail, actions, guide} of platforms) {
+    const build = builds[id];
+    detail.textContent = [arch, build?.tag].filter(Boolean).join(' · ');
+    if (!build) {
+      actions.replaceChildren(guide);
+      continue;
+    }
+    const links = build.links.map(({label, href, size}) => {
+      const link = document.createElement('a');
+      link.href = href;
+      link.className = 'package';
+      link.setAttribute('aria-label', size ? 'Download ' + name + ' ' + label : 'View Spoke on the App Store');
+      if (size) link.title = href.split('/').pop() + ' · ' + (size / 1e6).toFixed(1) + ' MB';
+      link.append(label, $(size ? '.actions .i-download' : '.release-links .i-external').cloneNode(true));
+      return link;
+    });
+    actions.replaceChildren(...links);
+  }
+}
+
+let nextCheck = 0;
+let checking = false;
+async function checkDownloads() {
+  if (checking || Date.now() < nextCheck) return;
+  checking = true;
+  retry.hidden = true;
+  notice.textContent = 'Checking GitHub Releases…';
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 7000);
+  try {
+    const response = await fetch(releasesURL, {
+      credentials: 'omit', referrerPolicy: 'no-referrer', redirect: 'error', signal: controller.signal,
+    });
+    if (!response.ok) throw new Error('Unable to load releases');
+    const builds = selectDownloads(await response.json());
+    renderDownloads(builds);
+    notice.textContent = Object.keys(builds).length ? '' : 'No public builds yet.';
+    nextCheck = Date.now() + 5 * 60_000;
+  } catch {
+    renderDownloads({});
+    notice.textContent = 'Couldn’t load downloads from GitHub.';
+    nextCheck = Date.now() + 60_000;
+    retry.hidden = false;
+  } finally {
+    clearTimeout(timeout);
+    checking = false;
+  }
+}
+retry.onclick = () => {
+  nextCheck = 0;
+  checkDownloads();
+};
+$$('a[href="#downloads"]').forEach(link => link.addEventListener('click', checkDownloads));
+if ('IntersectionObserver' in window) {
+  new IntersectionObserver(([entry]) => {
+    if (entry.isIntersecting) checkDownloads();
+  }).observe(downloads);
+} else {
+  checkDownloads();
+}

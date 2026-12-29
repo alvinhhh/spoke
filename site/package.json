@@ -4,7 +4,7 @@
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
-    "test": "npm run build && node test.mjs",
+    "test": "node --test releases.test.mjs && npm run build && node test.mjs",
     "test:live": "node test.mjs --live"
   },
   "engines": { "node": ">=22.12" },

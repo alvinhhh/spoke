@@ -28,7 +28,7 @@
     <nav class="wrap" aria-label="Main">
       <a class="brand" href="#top"><img src="/icon.svg" alt="" width="30" height="30">Spoke</a>
       <a href="#apps">Screenshots</a>
-      <a href="https://github.com/alvinhhh/spoke/tree/main/docs">Docs</a>
+      <a href="#downloads">Downloads</a>
       <a class="nav-source" href="https://github.com/alvinhhh/spoke">{{github}} GitHub {{external}}</a>
     </nav>
   </header>
@@ -48,7 +48,7 @@
           <p>Spoke is an <strong>open-source email client</strong> for macOS, Windows, iOS, and Android. It connects directly to your mail server.</p>
           <div class="actions">
             <a class="button primary" href="#inbox">{{inbox}} Try the inbox {{down}}</a>
-            <a class="button" href="#build">{{code}} Build from source</a>
+            <a class="button" href="#downloads">{{download}} Downloads</a>
             <a class="button" href="https://github.com/alvinhhh/spoke">{{github}} GitHub {{external}}</a>
           </div>
         </div>
@@ -135,24 +135,42 @@
         <a class="text-link" href="https://github.com/alvinhhh/spoke/blob/main/docs/privacy.md">How Spoke handles mail {{external}}</a>
       </div>
     </section>
-    <section id="build" class="wrap build" aria-labelledby="build-title">
-      <div>
+    <section id="downloads" class="wrap build" aria-labelledby="build-title">
+      <div id="build">
         <img src="/icon.svg" width="66" height="66" alt="">
-        <h2 id="build-title">Build Spoke<span>.</span></h2>
-        <p>Spoke is available from source. Choose your platform for setup instructions.</p>
+        <h2 id="build-title">Downloads<span>.</span></h2>
+        <p id="release-status" role="status"></p>
+        <div class="release-links">
+          <a class="text-link" href="https://github.com/alvinhhh/spoke/releases">Releases {{external}}</a>
+          <a class="text-link" href="https://github.com/alvinhhh/spoke/blob/main/docs/build.md">Build from source {{external}}</a>
+          <button id="retry" hidden>Try again</button>
+        </div>
         <div class="clone"><code>git clone https://github.com/alvinhhh/spoke.git</code><button title="Copy clone command" aria-label="Copy clone command">{{copy}}</button></div>
         <span class="copy-status" role="status"></span>
       </div>
       <div class="build-links">
-        <a href="https://github.com/alvinhhh/spoke/blob/main/docs/build.md#macos">{{apple}} macOS {{external}}</a>
-        <a href="https://github.com/alvinhhh/spoke/blob/main/docs/build.md#windows">{{windows}} Windows {{external}}</a>
-        <a href="https://github.com/alvinhhh/spoke/blob/main/docs/build.md#ios">{{apple}} iOS {{external}}</a>
-        <a href="https://github.com/alvinhhh/spoke/blob/main/docs/build.md#android">{{android}} Android {{external}}</a>
+        <div data-os="macos">
+          {{apple}}<div class="system">macOS<small>Apple silicon</small></div>
+          <div class="packages"><a aria-label="macOS build guide" href="https://github.com/alvinhhh/spoke/blob/main/docs/build.md#macos">Build guide {{external}}</a></div>
+        </div>
+        <div data-os="windows">
+          {{windows}}<div class="system">Windows<small>x64</small></div>
+          <div class="packages"><a aria-label="Windows build guide" href="https://github.com/alvinhhh/spoke/blob/main/docs/build.md#windows">Build guide {{external}}</a></div>
+        </div>
+        <div data-os="ios">
+          {{apple}}<div class="system">iOS<small></small></div>
+          <div class="packages"><a aria-label="iOS build guide" href="https://github.com/alvinhhh/spoke/blob/main/docs/build.md#ios">Build guide {{external}}</a></div>
+        </div>
+        <div data-os="android">
+          {{android}}<div class="system">Android<small>ARM64</small></div>
+          <div class="packages"><a aria-label="Android build guide" href="https://github.com/alvinhhh/spoke/blob/main/docs/build.md#android">Build guide {{external}}</a></div>
+        </div>
       </div>
     </section>
   </main>
   <footer class="wrap">
     <a class="brand" href="#top"><img src="/icon.svg" width="23" height="23" alt="">Spoke</a>
+    <a href="https://github.com/alvinhhh/spoke/tree/main/docs">Docs</a>
     <a href="https://github.com/alvinhhh/spoke/blob/main/docs/privacy.md">Privacy</a>
     <a href="https://github.com/alvinhhh/spoke/blob/main/docs/support.md">Support</a>
     <a href="/notices.txt">Licenses</a>

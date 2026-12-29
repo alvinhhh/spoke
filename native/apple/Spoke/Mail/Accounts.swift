@@ -318,8 +318,7 @@ final class AccountAccess {
         } catch { throw Self.failure(for: error) ?? error }
     }
 
-    // Google's system sheet owns its close button. Stop waiting immediately if
-    // the user leaves setup and discard any later grant from that sheet.
+    // An iOS system sheet may outlive setup. Never accept a grant after Cancel.
     private func googleConsent(_ client: String, hint: String?) async throws -> NativeToken {
         let presenter = try host.presenter()
         let (results, sender) = AsyncThrowingStream<NativeToken, Error>.makeStream()
@@ -662,6 +661,8 @@ private extension NativeIdentityError {
         switch self {
         case .cancelled: return CancellationError()
         case .signInTimeout: return MailFailure(code: "signInTimeout")
+        case .signInWindow: return MailFailure(code: "signInWindow")
+        case .signInBrowser: return MailFailure(code: "signInBrowser")
         case .interactionRequired: return MailFailure(code: "unauthorized")
         case .missingConsent: return MailFailure(code: "denied")
         case .wrongAccount: return MailFailure(code: "wrongAccount")

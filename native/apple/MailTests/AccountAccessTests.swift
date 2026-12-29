@@ -765,7 +765,41 @@ final class AccountAccessTests: XCTestCase {
         XCTAssertFalse(setup.isVisible)
     }
 
+    func testMicrosoftPresenterRejectsADetachedWindow() {
+        let setup = Self.hiddenWindow()
+        setup.contentView = nil
+        XCTAssertThrowsError(try NativeIdentity.microsoftPresenter(in: setup)) {
+            XCTAssertEqual(NativeIdentity.category(of: $0), .signInWindow)
+        }
+        XCTAssertFalse(setup.isVisible)
+    }
+
     // MARK: Signing in through the browser
+
+    func testGoogleOnlyAcceptsTheActiveTabAndExactRedirect() throws {
+        let scheme = "com.googleusercontent.apps.test"
+        let previous = GoogleReturn(scheme: scheme, state: "before")
+        let current = GoogleReturn(scheme: scheme, state: "current")
+        let base = scheme + ":/oauth2callback"
+        let late = try XCTUnwrap(URL(string: base + "?code=old&state=before"))
+        XCTAssertTrue(previous.accepts(late))
+        XCTAssertFalse(current.accepts(late))
+        for query in ["code=next&state=current&scope=openid", "state=current&error=access_denied",
+                      "state=current&code=abc%2F123&authuser=0", "state=current&code=next#"] {
+            XCTAssertTrue(current.accepts(try XCTUnwrap(URL(string: base + "?" + query))))
+        }
+        for request in [
+            base + "?code=1", base + "?state=current", base + "?state=current&code=",
+            base + "?state=current&state=before&code=1", base + "?state=current&%73tate=current&code=1",
+            base + "?state=current&code=1&code=2", base + "?state=current&code=1&error=denied",
+            base + "?state=current&code=1#extra", base + "/?state=current&code=1",
+            scheme + "://foreign/oauth2callback?state=current&code=1",
+            scheme + ":/%6Fauth2callback?state=current&code=1",
+            scheme + "-other:/oauth2callback?state=current&code=1",
+        ] {
+            XCTAssertFalse(current.accepts(try XCTUnwrap(URL(string: request))), request)
+        }
+    }
 
     func testCancellingABrowserSignInMakesRoomForTheNext() async throws {
         let access = try launch()
@@ -1647,7 +1681,8 @@ final class AccountAccessTests: XCTestCase {
         let failures: [(NativeIdentityError, String)] = [
             (.interactionRequired, "unauthorized"), (.missingConsent, "denied"), (.wrongAccount, "wrongAccount"), (.offline, "offline"),
             (.rateLimited, "rateLimited"), (.locked, "storage"), (.unavailable, "unavailable"), (.configuration, "registration"),
-            (.authenticationFailed, "internal"), (.signInTimeout, "signInTimeout"),
+            (.authenticationFailed, "internal"), (.signInTimeout, "signInTimeout"), (.signInWindow, "signInWindow"),
+            (.signInBrowser, "signInBrowser"),
         ]
         for (error, expected) in failures {
             desk.refusals = ["renew": error]

@@ -28,7 +28,7 @@ struct NativeToken: Sendable, CustomStringConvertible, CustomDebugStringConverti
 }
 
 enum NativeIdentityError: Error {
-    case unavailable, configuration, busy, cancelled, signInTimeout, interactionRequired
+    case unavailable, configuration, busy, cancelled, signInTimeout, signInWindow, signInBrowser, interactionRequired
     case missingConsent, wrongAccount, authenticationFailed
     case offline, rateLimited, locked
 }
@@ -57,12 +57,16 @@ final class NativeIdentity: IdentityProviding {
             )
         }
         #endif
+        #if os(macOS) && canImport(AppAuth) && canImport(GoogleSignIn)
+        return MacGoogle.handle(url)
+        #else
         #if canImport(GoogleSignIn)
         if let scheme = googleCallbackScheme, url.scheme?.lowercased() == scheme {
             return GIDSignIn.sharedInstance.handle(url)
         }
         #endif
         return false
+        #endif
     }
 
     private static func registered(_ scheme: String) -> Bool {
@@ -175,7 +179,7 @@ final class NativeIdentity: IdentityProviding {
         if let existing = window.contentViewController, existing.viewIfLoaded?.window === window {
             return (existing, {})
         }
-        guard let content = window.contentView else { throw MailFailure(code: "signInWindow") }
+        guard let content = window.contentView else { throw NativeIdentityError.signInWindow }
         let anchor = NSViewController()
         let view = NSView(frame: .zero)
         anchor.view = view
@@ -316,11 +320,14 @@ final class NativeIdentity: IdentityProviding {
 
     func signInGoogle(clientId: String, hint: String? = nil, presenting: IdentityPresenter) async throws -> NativeToken {
         #if canImport(GoogleSignIn)
-        guard Self.googleCallbackScheme == nil else { throw NativeIdentityError.busy }
         let scheme = clientId.split(separator: ".").reversed().joined(separator: ".").lowercased()
         guard clientId.hasSuffix(".apps.googleusercontent.com"), Self.registered(scheme) else {
             throw NativeIdentityError.configuration
         }
+        #if os(macOS) && canImport(AppAuth)
+        return try await MacGoogle.signIn(clientId: clientId, scheme: scheme, hint: hint, scope: Self.gmailScope)
+        #else
+        guard Self.googleCallbackScheme == nil else { throw NativeIdentityError.busy }
         Self.googleCallbackScheme = scheme
         defer { Self.googleCallbackScheme = nil }
         do {
@@ -335,6 +342,7 @@ final class NativeIdentity: IdentityProviding {
             guard let subject = result.user.userID else { throw NativeIdentityError.wrongAccount }
             return try googleToken(result.user, clientId: clientId, subject: subject)
         } catch { throw Self.category(of: error) }
+        #endif
         #else
         throw NativeIdentityError.unavailable
         #endif
@@ -342,6 +350,12 @@ final class NativeIdentity: IdentityProviding {
 
     func renewGoogle(clientId: String, subject: String, credential: Data, forceRefresh: Bool) async throws -> NativeToken {
         #if canImport(GoogleSignIn)
+        #if os(macOS) && canImport(AppAuth)
+        if credential.starts(with: MacGoogle.format) {
+            return try await MacGoogle.renew(clientId: clientId, subject: subject, credential: credential,
+                                              forceRefresh: forceRefresh, scope: Self.gmailScope)
+        }
+        #endif
         do {
             try Task.checkCancellation()
             guard let user = try? NSKeyedUnarchiver.unarchivedObject(

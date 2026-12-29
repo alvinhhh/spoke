@@ -660,6 +660,7 @@ struct MailFailure: LocalizedError, Equatable, Sendable {
         case "unavailable": return "That action is unavailable for this account."
         case "registration": return "This build isn’t configured for this provider. Install a build with sign-in enabled."
         case "signInWindow": return "Bring Spoke to the front and try signing in again."
+        case "signInBrowser": return "Couldn’t open the browser. Check your default browser and try again."
         case "googleAlreadyConnected": return "That Google account is already in Spoke. Choose another account or reconnect in Settings."
         case "googleWindow": return "Close the previous Google sign-in window and try again."
         case "signInTimeout": return "Sign-in timed out. Try again."

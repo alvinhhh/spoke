@@ -90,6 +90,7 @@ jobs:
           scripts/build-apple.sh test-simulator Debug
       - run: scripts/build-rust.sh ios && scripts/build-apple.sh ios Release
       - run: SPOKE_APPLE_SPEC=registered.yml scripts/build-apple.sh simulator Release
+      - run: scripts/test-mac-google.sh
       - name: Show failed Apple test assertions
         if: failure()
         run: |

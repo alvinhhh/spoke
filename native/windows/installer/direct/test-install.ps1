@@ -24,14 +24,29 @@ function Assert-Absent([string[]] $Paths) {
         if (Test-Path -LiteralPath $path) { throw "Expected no item at $path." }
     }
 }
+# The desktop walkthrough can leave a synthetic mail profile on this runner.
+# Compare names and contents without printing either in the build log.
+function Get-ProfileState {
+    $entries = Get-ChildItem -LiteralPath $profileDir -Recurse -Force | Sort-Object FullName
+    return (@(foreach ($entry in $entries) {
+        $name = [IO.Path]::GetRelativePath($profileDir, $entry.FullName)
+        if ($entry.PSIsContainer) { "directory $name" }
+        else { "$((Get-FileHash -LiteralPath $entry.FullName).Hash) $name" }
+    }) -join [char]0)
+}
+function Assert-Profile {
+    if ((Get-ProfileState) -cne $profileState) { throw 'Setup changed the mail profile.' }
+}
 function Invoke-Installer([string] $File, [int] $Status = 0, [string] $Arguments = '/S') {
     $call = "test-install.ps1:$($MyInvocation.ScriptLineNumber)"
+    Write-Output "$call $(Split-Path -Leaf $File) expecting exit code $Status"
     $process = Start-Process -FilePath $File -ArgumentList $Arguments -PassThru
     $null = $process.Handle
     if (!$process.WaitForExit(150000)) { throw "$call timed out waiting for $File." }
     if ($process.ExitCode -ne $Status) { throw "$call expected $Status from $File, got $($process.ExitCode)." }
 }
 function Assert-Installed {
+    Assert-Profile
     if ((Get-FileHash -LiteralPath $exe).Hash -ne $expected) { throw 'Wrong installed executable.' }
     $entry = Get-ItemProperty -LiteralPath $registration
     if ($entry.DisplayVersion -ne $version -or $entry.InstallLocation -ne $app -or
@@ -51,13 +66,16 @@ function Assert-Payload {
         if ($actual -ne (Get-FileHash -LiteralPath $source.FullName).Hash) { throw "Wrong payload at $name." }
     }
 }
-Assert-Absent @($root, $profileDir, $start, $desktop, $registration)
+Assert-Absent @($root, $start, $desktop, $registration)
+$createdProfile = !(Test-Path -LiteralPath $profileDir)
 $shell = New-Object -ComObject WScript.Shell
 $work = [IO.Directory]::CreateTempSubdirectory('spoke-setup-')
 try {
     [void][IO.Directory]::CreateDirectory($profileDir)
-    $sentinel = Join-Path $profileDir 'preserve.txt'
+    $sentinel = Join-Path $profileDir "$($work.Name).txt"
+    Assert-Absent @($sentinel)
     [IO.File]::WriteAllText($sentinel, 'retained')
+    $profileState = Get-ProfileState
     $unrelated = Join-Path $work.FullName 'unrelated'
     Invoke-Installer $Setup 0 "/S /D=$unrelated"
     Assert-Absent @($unrelated)
@@ -116,9 +134,9 @@ try {
     }
     Assert-Absent @($root, $start, $registration)
     if ($shell.CreateShortcut($desktop).TargetPath -ne $link.TargetPath) { throw 'Replacement shortcut changed.' }
-    if ([IO.File]::ReadAllText($sentinel) -cne 'retained') { throw 'Mail profile changed.' }
+    Assert-Profile
     [IO.File]::Delete($desktop)
     [IO.File]::Delete($sentinel)
-    [IO.Directory]::Delete($profileDir)
+    if ($createdProfile) { [IO.Directory]::Delete($profileDir) }
     Write-Output 'Install, lock protection, downgrade refusal, recovery, repair and uninstall passed.'
 } finally { $work.Delete($true) }

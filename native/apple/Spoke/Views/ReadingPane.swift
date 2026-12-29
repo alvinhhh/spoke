@@ -26,6 +26,7 @@ final class ReaderHistory {
     // A visit token guards deferred scrolls. Updating it on a normal open
     // should not redraw a thread whose messages are already folded.
     @ObservationIgnored private(set) var current: Arrival?
+    @ObservationIgnored private var pendingScroll: Task<Void, Never>?
     private var requested: Arrival?
     private(set) var comparingLatest = false
 
@@ -56,8 +57,60 @@ final class ReaderHistory {
         requested = Arrival(key: key, visit: model.selectionVersion, latest: last.id)
     }
 
+    // The scroll proxy belongs to one visit. A new destination, a new
+    // conversation or leaving the reader retires any jump still awaiting layout.
+    func cancelScroll(for arrival: Arrival) {
+        guard arrival == current else { return }
+        pendingScroll?.cancel()
+        pendingScroll = nil
+    }
+
+    private func isCurrent(_ arrival: Arrival, in model: Workspace) -> Bool {
+        current == arrival && model.selection == arrival.key && model.selectionVersion == arrival.visit
+    }
+
+    @discardableResult
+    func afterLayout(_ arrival: Arrival, in model: Workspace, initial: Bool = false,
+                     _ scroll: @escaping @MainActor () -> Void) -> Task<Void, Never>? {
+        // A split reader can mount before its parent sets showsSplitReader.
+        // Placing the initial hit doesn't change focus, even behind a reply.
+        guard isCurrent(arrival, in: model), initial || (model.readerVisible && model.editor == nil) else { return nil }
+        pendingScroll?.cancel()
+        pendingScroll = Task { @MainActor in
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            pendingScroll = nil
+            guard isCurrent(arrival, in: model), model.readerVisible, initial || model.editor == nil else { return }
+            scroll()
+        }
+        return pendingScroll
+    }
+
+    @discardableResult
+    func showSource(_ id: String, of summary: MailProposal, for arrival: Arrival, in model: Workspace,
+                    scroll: @escaping @MainActor () -> Void) -> Task<Void, Never>? {
+        func source() -> MailMessage? {
+            model.messages.first {
+                $0.id == id && $0.accountId == arrival.key.accountId && $0.threadId == arrival.key.threadId && $0.folder != "drafts"
+            }
+        }
+        guard isCurrent(arrival, in: model), model.readerVisible, model.editor == nil, model.summary == summary,
+              summary.sourceIds.contains(id), let revision = source()?.revision else { return nil }
+        model.sourceID = id
+        if model.messages.last(where: { $0.folder != "drafts" })?.id != id {
+            earlierOpen = true
+            expanded.insert(id)
+        }
+        return afterLayout(arrival, in: model) { [self] in
+            guard model.sourceID == id, model.summary == summary, source()?.revision == revision,
+                  model.messages.last(where: { $0.folder != "drafts" })?.id == id || (earlierOpen && expanded.contains(id)) else { return }
+            scroll()
+        }
+    }
+
     func arrive(_ next: Arrival) -> Bool {
         guard current != next else { return false }
+        if let current { cancelScroll(for: current) }
         current = next
         if comparingLatest { comparingLatest = false }
         if let requested, requested != next { self.requested = nil }
@@ -244,14 +297,8 @@ struct ReadingPane: View {
                     }
                     if let result = model.summary {
                         SummaryView(result: result) { ref in
-                            model.sourceID = ref
-                            if ref != visible.last?.id {
-                                history.earlierOpen = true
-                                history.expanded.insert(ref)
-                            }
-                            Task { @MainActor in
-                                await Task.yield()
-                                if model.selection == row.id { scroll.scrollTo(ref, anchor: .top) }
+                            history.showSource(ref, of: result, for: arrival, in: model) {
+                                scroll.scrollTo(ref, anchor: .top)
                             }
                         }.padding(.top, 22)
                     }
@@ -355,16 +402,14 @@ struct ReadingPane: View {
             .frame(maxHeight: split && measured?.page == arrival ? measured?.height : nil)
             #endif
             .id(arrival)
+                .onDisappear { history.cancelScroll(for: arrival) }
                 .onChange(of: arrival, initial: true) { _, next in
                     guard history.arrive(next) else { return }
                     if jumpFocus != nil { jumpFocus = nil }
                     guard let target = next.latest ?? next.match else { return }
                     // Leave the subject visible for a short, two-message exchange.
                     guard next.latest != nil || model.messages.first(where: { $0.folder != "drafts" })?.id != target else { return }
-                    Task { @MainActor in
-                        await Task.yield()
-                        guard model.selection == next.key, model.selectionVersion == next.visit,
-                              history.current == next else { return }
+                    history.afterLayout(next, in: model, initial: true) {
                         if next.latest != nil {
                             guard model.messages.last(where: { $0.folder != "drafts" })?.id == target else { return }
                         } else {
@@ -426,10 +471,8 @@ struct ReadingPane: View {
                 model.messages.last(where: { $0.folder != "drafts" })?.id == latest.id
             }
             guard isCurrent(), history.compare(arrival, latest: !back) else { return }
-            Task { @MainActor in
-                // Re-expand folded history and lay out the destination before scrolling.
-                await Task.yield()
-                guard isCurrent(), history.current == arrival, history.comparingLatest == !back,
+            history.afterLayout(arrival, in: model) {
+                guard isCurrent(), history.comparingLatest == !back,
                       !back || (history.earlierOpen && history.expanded.contains(match)) else { return }
                 scroll.scrollTo(target.id, anchor: .top)
                 jumpFocus = .init(arrival: arrival, message: target.id)

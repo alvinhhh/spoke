@@ -455,7 +455,6 @@ final class Workspace {
         waitingMessages = nil
         messages = latest
         summary = nil
-        sourceID = nil
         prepareReplies()
     }
 
@@ -471,7 +470,6 @@ final class Workspace {
         selection = nil
         messages = []
         summary = nil
-        sourceID = nil
     }
 
     #if os(iOS)
@@ -486,7 +484,11 @@ final class Workspace {
     var preparingMailboxes = Set<String>()
     var preparedReplies: [MailKey: MailProposal] = [:]
     @ObservationIgnored var preparationTask: Task<Void, Never>?
-    var summary: MailProposal?
+    var summary: MailProposal? {
+        didSet {
+            if sourceID != nil { sourceID = nil }
+        }
+    }
     var summaryLoading = false
     var serverAccount: MailAccount?
     var setupAccount: String?
@@ -1319,7 +1321,6 @@ final class Workspace {
                     selection = nil
                     messages = []
                     summary = nil
-                    sourceID = nil
                     mobileThread = false
                     readerPresented = false
                 }
@@ -1392,7 +1393,6 @@ final class Workspace {
         if selection != key {
             if !messages.isEmpty { messages = [] }
             summary = nil
-            sourceID = nil
             selection = key
         }
         pendingRead = key
@@ -1589,7 +1589,6 @@ final class Workspace {
         selection = nil
         messages = []
         summary = nil
-        sourceID = nil
         #if os(macOS)
         let remaining = navigableRows
         if !remaining.isEmpty { open(remaining[min(anchor.index, remaining.count - 1)].id) }
@@ -1746,7 +1745,6 @@ final class Workspace {
                 selection = nil
                 messages = []
                 summary = nil
-                sourceID = nil
             }
         }
         #endif

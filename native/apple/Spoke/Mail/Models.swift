@@ -401,7 +401,7 @@ struct MailStatus: Decodable, Sendable {
 struct WritingWarning: Decodable, Hashable, Sendable {
     let kind, text: String
 }
-struct MailProposal: Decodable, Sendable {
+struct MailProposal: Decodable, Equatable, Sendable {
     let warnings: [WritingWarning]?
     let text: String
     let message: String?

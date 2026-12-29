@@ -564,6 +564,96 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertFalse(history.arrive(next))
     }
 
+    func testSummaryLinksOnlyScrollToVisibleSourcesOnTheCurrentVisit() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        mail.showsSplitReader = true
+        mail.search("650")
+        try await ready { !mail.fetching && mail.messages.last?.id == "q2" }
+        let history = ReaderHistory()
+        let key = try XCTUnwrap(mail.selection)
+        let page = history.destination(key, visit: mail.selectionVersion, match: nil)
+        XCTAssertTrue(history.arrive(page))
+        let summary = MailProposal(warnings: nil, text: "Quote", message: nil, sourceIds: ["q1", "q2", "unknown"],
+                                   revision: 1, proposalId: nil, expiresAt: nil)
+        mail.summary = summary
+        var scrolled = [String]()
+        func jump(_ id: String) -> Task<Void, Never>? {
+            history.showSource(id, of: summary, for: page, in: mail) { scrolled.append(id) }
+        }
+        XCTAssertNil(jump("unknown"))
+        XCTAssertNil(mail.sourceID)
+        let earlier = try XCTUnwrap(jump("q1"))
+        XCTAssertTrue(history.earlierOpen)
+        XCTAssertTrue(history.expanded.contains("q1"))
+        await earlier.value
+        XCTAssertEqual(scrolled, ["q1"])
+        let first = try XCTUnwrap(jump("q1"))
+        let last = try XCTUnwrap(jump("q2"))
+        await first.value
+        await last.value
+        XCTAssertEqual(scrolled, ["q1", "q2"])
+        XCTAssertEqual(mail.sourceID, "q2")
+
+        let folding = try XCTUnwrap(jump("q1"))
+        history.expanded.remove("q1")
+        await folding.value
+        let dismissing = try XCTUnwrap(jump("q2"))
+        mail.summary = nil
+        await dismissing.value
+        XCTAssertNil(mail.sourceID)
+        XCTAssertNil(jump("q2"))
+        mail.summary = summary
+        let disappearing = try XCTUnwrap(jump("q2"))
+        history.cancelScroll(for: page)
+        await disappearing.value
+        let hidden = try XCTUnwrap(jump("q2"))
+        mail.showsSplitReader = false
+        await hidden.value
+        XCTAssertNil(jump("q1"))
+        mail.showsSplitReader = true
+        let leaving = try XCTUnwrap(jump("q1"))
+        mail.search("800")
+        try await ready { !mail.fetching && mail.messages.last?.id == "q2" }
+        await leaving.value
+        XCTAssertEqual(key, mail.selection)
+        XCTAssertNotEqual(mail.selectionVersion, page.visit)
+        mail.summary = summary
+        XCTAssertNil(jump("q1"))
+        XCTAssertEqual(scrolled, ["q1", "q2"])
+    }
+
+    func testScrollRequestsCannotTargetAnOldMailboxOrTakeFocusFromAReply() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        mail.showsSplitReader = true
+        let history = ReaderHistory()
+        let key = try XCTUnwrap(mail.selection)
+        let other = MailKey(accountId: key.accountId + "-other", threadId: key.threadId)
+        let wrong = history.destination(other, visit: mail.selectionVersion, match: nil)
+        _ = history.arrive(wrong)
+        XCTAssertNil(history.afterLayout(wrong, in: mail) { XCTFail("Another account") })
+        let page = history.destination(key, visit: mail.selectionVersion, match: nil)
+        _ = history.arrive(page)
+        var count = 0
+        mail.showsSplitReader = false
+        let next = try XCTUnwrap(history.afterLayout(page, in: mail, initial: true) { count += 1 })
+        mail.showsSplitReader = true
+        history.cancelScroll(for: wrong)
+        await next.value
+        XCTAssertEqual(count, 1)
+        mail.compose(.reply)
+        try await ready { mail.editor != nil }
+        let editor = try XCTUnwrap(mail.editor)
+        XCTAssertNil(history.afterLayout(page, in: mail) { XCTFail("Reply open") })
+        let initial = try XCTUnwrap(history.afterLayout(page, in: mail, initial: true) { count += 1 })
+        await initial.value
+        XCTAssertEqual(count, 2)
+        XCTAssertTrue(mail.editor === editor)
+    }
+
     func testSplitReaderFollowsHitsBetweenSearchesWithoutReopeningACollapsedMessage() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

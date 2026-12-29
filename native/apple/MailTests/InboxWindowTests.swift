@@ -3935,6 +3935,8 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertTrue(files.contains(preview) && files.contains(save))
         XCTAssertFalse(preview.intersects(save))
         XCTAssertNil(controls["reply.continue"])
+        try await record(window, "reply-files")
+        XCTAssertNil(controls["reply.continue"])
         try toggle()
         try await ready { controls["reply.files"] == nil && controls["reply.continue"] == nil }
         window.setContentSize(NSSize(width: 1040, height: 620))
@@ -3949,7 +3951,7 @@ final class InboxWindowTests: XCTestCase {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let mail = try await sample(directory)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1216, height: 772),
+        let window = InboxTestWindow(contentRect: NSRect(x: 0, y: 0, width: 1216, height: 772),
                               styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
         window.isRestorable = false
@@ -3961,8 +3963,22 @@ final class InboxWindowTests: XCTestCase {
         let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { settings.removePersistentDomain(forName: suite) }
         settings.set(false, forKey: "readerBesideList")
-        let root = NSHostingView(rootView: RootView().environment(mail).defaultAppStorage(settings))
+        var controls = [String: CGRect]()
+        let observe: @MainActor ([String: CGRect]) -> Void = { controls = $0 }
+        let root = NSHostingView(rootView: RootView().environment(mail).defaultAppStorage(settings)
+            .coordinateSpace(name: "contentWindow")
+            .ignoresSafeArea(.container, edges: .top)
+            .onPreferenceChange(DesktopControlBounds.self) { frames in
+                MainActor.assumeIsolated { observe(frames) }
+            })
+        func click(_ id: String) throws {
+            let rect = try XCTUnwrap(controls[id], id)
+            XCTAssertTrue(root.bounds.contains(rect), id)
+            try window.clickContent(rect.midX, rect.midY)
+        }
+        window.pointer = .zero
         window.contentView = root
+        window.usesFixtureSize = true
         window.setContentSize(NSSize(width: 1216, height: 772))
         window.orderForLayout()
         defer { window.close() }
@@ -4002,7 +4018,9 @@ final class InboxWindowTests: XCTestCase {
         try await ready { !mail.showsSplitReader && view.convert(view.bounds, to: nil).minX < 480 }
         let target = try await session.original()
         XCTAssertEqual(target.earlier, 1)
-        session.expandedHistory = ReplyBoundary(target.message)
+        try await ready { controls["history.open.q1"] != nil }
+        try click("history.open.q1")
+        try await ready { controls["history.fold.q1"] != nil }
         try await record(window, "reply-history-short")
         window.setContentSize(NSSize(width: 1216, height: 876))
         try await record(window, "reply-history")
@@ -4011,7 +4029,8 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertTrue(window.firstResponder === view)
         XCTAssertEqual(view.selectedRange(), caret)
         XCTAssertEqual(session.draft.body, question + draft.body)
-        session.expandedHistory = nil
+        try click("history.fold.q1")
+        try await ready { controls["history.open.q1"] != nil }
         let folded = try XCTUnwrap(view.enclosingScrollView?.frame.height)
         session.expandedReply = true
         try await ready { (view.enclosingScrollView?.frame.height ?? 0) > folded + 80 }
@@ -4035,15 +4054,9 @@ final class InboxWindowTests: XCTestCase {
             return nil
         }
         let original = try XCTUnwrap(originalReader(in: root))
-        let frame = original.convert(original.bounds, to: nil)
-        let point = NSPoint(x: frame.maxX - ConversationPage.inset / 2, y: frame.minY - 14)
         let previousTop = original.documentVisibleRect.minY
-        for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-            let event = try XCTUnwrap(NSEvent.mouseEvent(with: kind, location: point, modifierFlags: [],
-                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
-            window.sendEvent(event)
-        }
+        XCTAssertGreaterThan(previousTop, 1, "The subject and history crowded out the message being answered")
+        try click("reply.continue")
         try await ready { original.documentVisibleRect.minY > previousTop + 1 }
         XCTAssertTrue(window.firstResponder === view)
         XCTAssertEqual(window.sheets.count, 0)

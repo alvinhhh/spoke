@@ -33,9 +33,39 @@ final class Workspace {
             return self == .options || self == .accounts
         }
     }
+    var readerImageChanges: [String: UInt64] = [:]
+    private(set) var imageVisit: MailKey?
+    private var imageVisitID: UInt64 = 0
+
+    struct ImageScope: Equatable {
+        let key: MailKey
+        let visit: UInt64
+        let settings: UInt64
+    }
+
+    func imageScope(for key: MailKey) -> ImageScope {
+        .init(key: key, visit: imageVisitID, settings: readerImageChanges[key.accountId] ?? 0)
+    }
+
+    var readerImagesVisible: Bool {
+        guard readerVisible, sheet == nil, threadFailure == nil else { return false }
+        #if os(macOS)
+        if let editor { return readerEditor === editor && !editor.expandedReply && editor.reading == nil }
+        #else
+        if editor != nil { return false }
+        #endif
+        return true
+    }
+
+    func allowVisibleImages(in scope: ImageScope) {
+        guard readerImagesVisible, selection == scope.key,
+              scope == imageScope(for: scope.key) else { return }
+        imageVisit = scope.key
+    }
     var engine: MailEngine? {
         didSet {
             if engine !== oldValue {
+                readerImageChanges.removeAll()
                 resetReadVisit()
                 if oldValue != nil {
                     pendingReminderTap = nil
@@ -700,6 +730,7 @@ final class Workspace {
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var threadTask: Task<Void, Never>?
     @ObservationIgnored private var readerDelay: Task<Void, Never>?
+    @ObservationIgnored private var delayedImageVisit: ImageScope?
     @ObservationIgnored private var syncTask: Task<Void, Never>?
     @ObservationIgnored private var remoteTask: Task<Void, Never>?
     @ObservationIgnored private var messageTask: Task<Void, Never>?
@@ -1385,6 +1416,7 @@ final class Workspace {
         else { return nil }
         if showMobile { readerRequest &+= 1 }
         let requested = showMobile || (readerDelay != nil && selection == key)
+        let previousVisit = delayedImageVisit
         cancelReaderDelay()
         threadTask?.cancel()
         messageGeneration += 1
@@ -1399,6 +1431,9 @@ final class Workspace {
         refreshAfterRead = nil
         if threadFailure != nil { threadFailure = nil }
         if requested && !mobileThread {
+            // Preserve the original selection and policy revision across a refresh
+            // while the compact reader is still waiting for its first frame.
+            delayedImageVisit = showMobile ? imageScope(for: key) : previousVisit
             if messages.isEmpty {
                 // A cached read normally finishes within a frame. Coalesce
                 // that result with navigation so there is no empty reader
@@ -1470,7 +1505,8 @@ final class Workspace {
     }
 
     func messageLoad(for message: MailMessage) -> MessageLoad? {
-        guard message.labels.contains("spoke:body-unavailable"), engine != nil, editor == nil, pendingEditor == nil,
+        guard message.labels.contains("spoke:body-unavailable") || message.needsImageRefresh,
+              engine != nil, editor == nil, pendingEditor == nil,
               let account = currentAccount, accountId == nil || accountId == account.id,
               let target = MessageLoad(message, account: account), selectedRow?.id == target.key else { return nil }
         return target
@@ -1523,7 +1559,11 @@ final class Workspace {
     // Selection also drives prefetch, sync and list navigation. A read belongs
     // to one explicit visit and only to the revisions actually opened.
     private func requestReadVisit() {
-        guard markReadOnOpen, selectedRow != nil, threadFailure == nil else { return }
+        guard let row = selectedRow, threadFailure == nil else { return }
+        // A highlighted row can be a prefetch. Only explicit opens count,
+        // including when the user leaves messages unread.
+        allowVisibleImages(in: imageScope(for: row.id))
+        guard markReadOnOpen else { return }
         readVisitGeneration = messageGeneration
         if pendingRead == nil { markViewedMessages() }
     }
@@ -1576,6 +1616,8 @@ final class Workspace {
     }
 
     private func resetReadVisit() {
+        imageVisitID &+= 1
+        imageVisit = nil
         readVisitGeneration = nil
         readInFilter = nil
     }
@@ -1616,14 +1658,17 @@ final class Workspace {
     private func cancelReaderDelay() {
         readerDelay?.cancel()
         readerDelay = nil
+        delayedImageVisit = nil
     }
 
     private func presentMobileReader() {
+        let opening = delayedImageVisit
         // Show cached text immediately. Leave the system back gesture and
         // its interactive transition on the navigation stack.
         var transaction = Transaction()
         transaction.disablesAnimations = true
         withTransaction(transaction) { mobileThread = true }
+        if let opening { allowVisibleImages(in: opening) }
     }
 
     func step(_ delta: Int) {
@@ -3253,6 +3298,17 @@ extension Workspace {
            preparedReplies[key]?.proposalId == prepared.proposalId {
             preparedReplies[key] = nil
         }
+        #if os(macOS)
+        // A list shortcut and the command palette should open the same reader
+        // as Return. A draft from another conversation retains its own context.
+        if let thread = session.replyThread, session.draftOrigin == nil,
+           let row = selectedRow, row.threadId == thread, row.accountId == session.account.id,
+           !showsSplitReader, !drawsReader {
+            releaseReaderFrame()
+            readerPresented = true
+            requestReadVisit()
+        }
+        #endif
         editor = session
     }
 

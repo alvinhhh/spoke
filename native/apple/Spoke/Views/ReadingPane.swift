@@ -54,6 +54,7 @@ final class ReaderHistory {
         model.revealLatest()
         guard let last = model.messages.last(where: { $0.folder != "drafts" }),
               last.accountId == key.accountId, last.threadId == key.threadId else { return }
+        model.allowVisibleImages(in: model.imageScope(for: key))
         requested = Arrival(key: key, visit: model.selectionVersion, latest: last.id)
     }
 
@@ -162,6 +163,52 @@ struct ConversationHeading: View {
 }
 #endif
 
+#if os(macOS)
+/// Keep the same scroll view when a reply opens. Measure outside the
+/// paging inset so the control cannot make itself necessary.
+private struct ThreadFrame: ViewModifier {
+    let height: CGFloat?
+    let replying: Bool
+    let scroll: ScrollViewProxy
+    let nextPage: CGFloat?
+    let replyTarget: String?
+    private struct Fit: Equatable {
+        let content: CGFloat
+        let viewport: CGFloat
+    }
+    @State private var fit: Fit?
+
+    func body(content: Content) -> some View {
+        // Expanding a file can also shrink the editor. Don't compare a new
+        // message height with the previous, shorter scroll view.
+        let available = fit?.content == height ? fit?.viewport ?? 0 : 0
+        let overflow = replying && ReplyScroll.overflows(height: height ?? 0, limit: available, padding: 10)
+        content
+            .padding(.bottom, overflow ? 28 : 0)
+            .frame(maxHeight: height)
+            .onGeometryChange(for: Fit?.self) { area in
+                guard replying, let height else { return nil }
+                return Fit(content: height, viewport: area.size.height)
+            } action: { fit = $0 }
+            .overlay(alignment: .bottomTrailing) {
+                if overflow, let nextPage {
+                    ReplyPageButton(scroll: scroll, next: nextPage, inset: ConversationPage.inset)
+                }
+                // Start at the sender if the subject and history would fill
+                // the viewport. Keep the user's position as they scroll.
+                if overflow, available < 240, let replyTarget {
+                    Color.clear.allowsHitTesting(false).accessibilityHidden(true)
+                        .task(id: replyTarget) {
+                            await Task.yield()
+                            guard !Task.isCancelled else { return }
+                            scroll.scrollTo(replyTarget, anchor: .top)
+                        }
+                }
+            }
+    }
+}
+#endif
+
 struct ReadingPane: View {
     @State private var history = ReaderHistory()
     @State private var jumpFocus: ReaderHistory.Position?
@@ -169,11 +216,27 @@ struct ReadingPane: View {
     @Environment(Workspace.self) private var model
     #if os(macOS)
     var stacked = false
-    @State private var measured: (page: ReaderHistory.Arrival, height: CGFloat)?
+    private struct ThreadSize: Equatable {
+        let page: ReaderHistory.Arrival
+        let height: CGFloat
+        let pinned: Bool
+        let nextPage: CGFloat?
+    }
+    @State private var measured: ThreadSize?
     @AppStorage("readerBesideList") private var split = false
     #endif
 
     var body: some View {
+        #if os(macOS)
+        GeometryReader { area in
+            contents(height: area.size.height)
+        }
+        #else
+        contents(height: 0)
+        #endif
+    }
+
+    private func contents(height paneHeight: CGFloat) -> some View {
         Group {
             if let row = model.selectedRow {
                 VStack(spacing: 0) {
@@ -191,10 +254,17 @@ struct ReadingPane: View {
                             ReaderControls(row: row, besideList: true)
                         }
                         .padding(.horizontal, 22).frame(height: 34)
+                        .disabled(model.editor != nil)
                     }
                     #endif
                     conversation(row)
-                    if model.hasNewMessage {
+                        #if os(macOS)
+                        .frame(maxHeight: model.readerEditor?.expandedReply == true ? 0 : nil)
+                        .clipped()
+                        .accessibilityHidden(model.readerEditor?.expandedReply == true)
+                        .layoutPriority(model.readerEditor == nil ? 0 : 1)
+                        #endif
+                    if model.hasNewMessage && model.editor == nil {
                         Divider()
                         let readLatest = Button {
                             history.readLatest(in: model)
@@ -217,7 +287,14 @@ struct ReadingPane: View {
                         #endif
                     }
                     #if os(macOS)
-                    if split && !model.hasNewMessage {
+                    if let session = model.readerEditor, let thread = session.replyThread {
+                        let ready = measured?.page.key == row.id && measured?.page.visit == model.selectionVersion
+                        ConversationReply(session: session, thread: thread, besideList: split,
+                                          inReader: max(0, paneHeight - (stacked ? 34 : 0)),
+                                          originalHeight: ready && measured?.pinned == true ? measured?.height : nil)
+                            .id(session.id)
+                            .layoutPriority(2)
+                    } else if split && !model.hasNewMessage {
                         let ready = measured?.page.key == row.id && measured?.page.visit == model.selectionVersion && !model.messages.isEmpty
                         ReplyTools(row: row, besideList: true)
                             .opacity(ready ? 1 : 0)
@@ -227,7 +304,7 @@ struct ReadingPane: View {
                             .padding(.horizontal, 24).padding(.vertical, 9)
                             .frame(maxWidth: .infinity)
                     }
-                    if split { Spacer(minLength: 0) }
+                    if split || model.readerEditor != nil { Spacer(minLength: 0) }
                     #else
                     if !model.hasNewMessage {
                         ReplyTools(row: row).padding(.horizontal, 14).padding(.vertical, 8)
@@ -245,9 +322,32 @@ struct ReadingPane: View {
         .background(MailColor.paper)
     }
 
+    private func isReplyTarget(_ message: MailMessage) -> Bool {
+        #if os(macOS)
+        model.readerEditor?.replyTarget?.matches(message) == true
+        #else
+        false
+        #endif
+    }
+
     private func conversation(_ row: MailRow) -> some View {
+        #if os(macOS)
+        let replying = model.readerEditor != nil
+        let fitsContent = split || replying
+        let pinned = model.readerEditor?.replyTarget != nil
+        #endif
         let match = row.searchMatch?.earlierMessage(in: model.messages, for: row.id)
         let arrival = history.destination(row.id, visit: model.selectionVersion, match: match)
+        #if os(macOS)
+        let current = fitsContent && measured?.page == arrival && measured?.pinned == pinned ? measured : nil
+        let replyTarget: String? = {
+            guard pinned, current != nil,
+                  model.readerEditor?.expandedReply == false, arrival.match == nil,
+                  let latest = model.messages.last(where: { $0.folder != "drafts" }),
+                  isReplyTarget(latest) else { return nil }
+            return latest.id
+        }()
+        #endif
         return ScrollViewReader { scroll in
             ScrollView {
                 // A folded thread contains just a few views. Only the history
@@ -282,7 +382,7 @@ struct ReadingPane: View {
                     #endif
                     if !delivered.isEmpty { PendingReply(key: row.id) }
                     ReaderFollowUps(row: row)
-                    if row.hasDraft == true {
+                    if row.hasDraft == true && model.editor == nil {
                         Button { model.openThreadDraft(row.id) } label: {
                             Label("Open draft", systemImage: "square.and.pencil")
                                 .font(.body.weight(.medium))
@@ -368,29 +468,35 @@ struct ReadingPane: View {
                         MessageCard(record: latest, latestInReader: true, reviewsLinks: true,
                                     loadTarget: model.messageLoad(for: latest),
                                     identifyLatest: match != nil && back == nil,
+                                    replyTarget: isReplyTarget(latest),
                                     searchHit: row.searchMatch?.bodyHit(in: latest, for: row.id), onward: back)
                             .padding(.top, visible.count > 1 ? 12 : 17)
                             .background(model.sourceID == latest.id ? MailColor.selected : .clear)
                             .id(latest.id)
                     }
                     #if os(macOS)
-                    if !split && !model.hasNewMessage {
+                    if !split && !model.hasNewMessage && model.readerEditor == nil {
                         ReplyTools(row: row).padding(.top, 24)
                     }
                     #endif
                 }
                 #if os(macOS)
-                .padding(.top, stacked ? 3 : split ? 10 : ConversationPage.top).padding(.bottom, split ? 10 : 60)
+                .padding(.top, stacked ? 3 : split ? 10 : ConversationPage.top).padding(.bottom, fitsContent ? 10 : 60)
                 .frame(maxWidth: split ? 640 : ConversationPage.textWidth, alignment: .leading)
                 .padding(.horizontal, split ? 24 : ConversationPage.inset + ConversationPage.margin)
                 .frame(maxWidth: .infinity)
-                // Fit short conversations to their contents so Reply immediately follows
-                // the message. A long conversation scrolls above the same fixed controls.
-                .onGeometryChange(for: CGFloat.self) { proxy in
-                    split ? ceil(proxy.size.height) : 0
-                } action: { height in
-                    guard height > 0, model.selection == arrival.key, model.selectionVersion == arrival.visit else { return }
-                    measured = (arrival, height)
+                .id("reply.content")
+                // Publish the page and height from one layout pass. Pinning a
+                // reply moves attachments into the header and changes both.
+                .onGeometryChange(for: ThreadSize?.self) { proxy in
+                    guard fitsContent else { return nil }
+                    let viewport = replying && pinned ? proxy.bounds(of: .scrollView) : nil
+                    let next = viewport.flatMap { ReplyScroll.next(height: proxy.size.height, viewport: $0, padding: 10) }
+                    return ThreadSize(page: arrival, height: ceil(proxy.size.height), pinned: pinned, nextPage: next)
+                } action: { size in
+                    guard let size, size.height > 0, model.selection == size.page.key,
+                          model.selectionVersion == size.page.visit else { return }
+                    measured = size
                 }
                 #else
                 .padding(.top, 15).padding(.horizontal, 21).padding(.bottom, 32)
@@ -399,7 +505,8 @@ struct ReadingPane: View {
                 #endif
             }
             #if os(macOS)
-            .frame(maxHeight: split && measured?.page == arrival ? measured?.height : nil)
+            .modifier(ThreadFrame(height: current?.height, replying: replying && pinned, scroll: scroll,
+                                  nextPage: current?.nextPage, replyTarget: replyTarget))
             #endif
             .id(arrival)
                 .onDisappear { history.cancelScroll(for: arrival) }
@@ -493,6 +600,7 @@ struct ReadingPane: View {
                 }
                 #if os(macOS)
                 .buttonStyle(QuietButton()).padding(.leading, -10)
+                .desktopIdentifier("history.open." + message.id)
                 #else
                 .buttonStyle(.plain)
                 #endif
@@ -1110,6 +1218,9 @@ struct MessageCard: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            #if os(macOS)
+            .desktopIdentifier("history.fold." + record.id)
+            #endif
             .accessibilityLabel("Collapse message from " + record.sender)
             .accessibilityValue(record.historyDescription)
             .accessibilityIdentifier("history." + record.id)
@@ -1236,10 +1347,10 @@ struct MessageCard: View {
             VStack(alignment: .leading, spacing: 4) {
                 matchHeader
                 narrowHeader()
-            }
-            if replyTarget, filesExpanded, !record.attachments.isEmpty {
-                MessageAttachments(record: record, focusFirst: true)
-                    .desktopIdentifier("reply.files")
+                if replyTarget, filesExpanded, !record.attachments.isEmpty {
+                    MessageAttachments(record: record, focusFirst: true)
+                        .desktopIdentifier("reply.files")
+                }
             }
             #else
             VStack(alignment: .leading, spacing: 0) {
@@ -1269,10 +1380,14 @@ struct MessageCard: View {
                         .font(.callout).foregroundStyle(MailColor.secondary)
                 }
             }
+            if record.needsImageRefresh, !record.labels.contains("spoke:body-unavailable"), let loadTarget {
+                MessageLoadControl(target: loadTarget, hasText: false, refreshImages: true)
+            }
             if (record.suspectedTrackers ?? 0) > 0 {
                 Label("Possible tracking image blocked", systemImage: "eye.slash")
                     .font(.callout).foregroundStyle(MailColor.secondary)
-            } else if (record.remoteImages ?? 0) > 0 {
+            } else if (record.remoteImages ?? 0) > 0 && (record.pictures == nil || !reviewsLinks)
+                        && !(record.needsImageRefresh && loadTarget != nil) {
                 Label("Remote images blocked", systemImage: "photo")
                     .font(.callout).foregroundStyle(MailColor.secondary)
             }
@@ -1282,7 +1397,10 @@ struct MessageCard: View {
             }
             let destinations = reviewsLinks ? LinkDestination.all(in: record) : []
             Group {
-                if destinations.isEmpty {
+                if reviewsLinks, let layout = record.pictures, !layout.items.isEmpty {
+                    MessagePictures(record: record, layout: layout, destinations: destinations, searchHit: searchHit)
+                        .id(layout.version)
+                } else if destinations.isEmpty {
                     unlinkedBody
                 } else {
                     LinkedMessageText(record: record, destinations: destinations, searchHit: searchHit)
@@ -1313,6 +1431,7 @@ private struct MessageLoadControl: View {
     @Environment(Workspace.self) private var model
     let target: MessageLoad
     let hasText: Bool
+    var refreshImages = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -1328,7 +1447,8 @@ private struct MessageLoadControl: View {
                         ProgressView().controlSize(.small).accessibilityHidden(true)
                         Text("Loading message…").foregroundStyle(MailColor.secondary)
                     } else {
-                        Text("Load message").fontWeight(.medium).foregroundStyle(ComposerStyle.accent)
+                        Text(refreshImages ? "Refresh message for images" : "Load message")
+                            .fontWeight(.medium).foregroundStyle(ComposerStyle.accent)
                     }
                 }.touchTarget().contentShape(Rectangle())
             }

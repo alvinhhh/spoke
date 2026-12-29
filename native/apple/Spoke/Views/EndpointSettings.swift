@@ -1,7 +1,7 @@
 import Observation
 import SwiftUI
 
-/// Chooses the model endpoint of one sample mailbox.
+/// Chooses the model endpoint of one mailbox. Connected mailboxes only get servers on this device.
 ///
 /// Listing a server's models and saving an endpoint are both reviewed first, with the address in
 /// its canonical form. A typed key belongs to that address and is dropped along with it.
@@ -19,7 +19,8 @@ final class EndpointSetup {
     }
 
     let client: EndpointClient
-    private(set) var selected: Endpoint.Route?
+    private(set) var saved: Endpoint.Saved?
+    var selected: Endpoint.Route? { saved?.route }
     private(set) var isLoaded = false
     private(set) var provider = Endpoint.Provider.openai
     var address = "" {
@@ -52,7 +53,12 @@ final class EndpointSetup {
     @ObservationIgnored private var task: Task<Void, Never>?
     @ObservationIgnored private var turn = 0
 
-    init(client: EndpointClient) { self.client = client }
+    /// Starts with `provider`, unless an endpoint is in use already.
+    init(client: EndpointClient, provider: Endpoint.Provider? = nil) {
+        self.client = client
+        let choices = client.providers
+        self.provider = provider.flatMap { choices.contains($0) ? $0 : nil } ?? choices[0]
+    }
 
     var canReview: Bool { !isBusy && (!provider.isCustom || !address.trimmed.isEmpty) }
     var canApprove: Bool {
@@ -63,10 +69,12 @@ final class EndpointSetup {
     func load() {
         guard !isLoaded else { return }
         run(.settings) { [self] turn in
-            let route = try await client.current()
+            let found = try await client.saved()
             guard turn == self.turn else { return }
-            selected = route
-            if let target = route?.target {
+            saved = found
+            // One that can't be used is no start for its replacement.
+            if let found, found.isUsable {
+                let target = found.route.target
                 (provider, model) = (target.provider, target.model)
                 address = target.provider.isCustom ? target.baseUrl : ""
             }
@@ -75,7 +83,7 @@ final class EndpointSetup {
     }
 
     func choose(_ new: Endpoint.Provider) {
-        guard new != provider else { return }
+        guard new != provider, client.providers.contains(new) else { return }
         editedDestination()
         (provider, address, model) = (new, "", "")
     }
@@ -159,9 +167,9 @@ final class EndpointSetup {
         run(.settings) { [self] turn in
             var failure: Error?
             do { try await client.disconnect() } catch { failure = error }
-            let route = try await client.current()
+            let left = try await client.saved()
             guard turn == self.turn else { return }
-            selected = route
+            saved = left
             models = []
             key = ""
             if let failure { throw failure }
@@ -196,7 +204,7 @@ final class EndpointSetup {
 
     private func report(_ error: Error, during operation: Endpoint.Operation) {
         if error as? Endpoint.Failure == .keyNotSaved {
-            selected = nil
+            saved = nil
             review = nil
             models = []
         }
@@ -206,6 +214,10 @@ final class EndpointSetup {
             return
         }
         switch (operation, (error as? MailFailure)?.code) {
+        case (.inspect, "invalid") where client.isLocalOnly:
+            notice = .init(text: provider.isCustom
+                ? "Check the address and model ID. Use a server on this Mac, such as http://127.0.0.1:8080/v1. Omit credentials and query parameters."
+                : "Check the model ID. Cloud models can’t be used.")
         case (.inspect, "invalid") where provider.isCustom:
             let fields = model.trimmed.isEmpty ? "Check the address." : "Check the address and model ID."
             notice = .init(text: fields + " Use HTTPS, or HTTP for a local server on this device. Omit credentials and query parameters.")
@@ -230,13 +242,15 @@ struct EndpointSettings: View {
     @State private var isDisconnecting = false
     @FocusState private var focus: Field?
 
-    init(client: EndpointClient) { self.init(setup: EndpointSetup(client: client)) }
+    init(client: EndpointClient, provider: Endpoint.Provider? = nil) {
+        self.init(setup: EndpointSetup(client: client, provider: provider))
+    }
 
     /// For tests, which look at each page.
     init(setup: EndpointSetup) { _setup = State(initialValue: setup) }
 
     var body: some View {
-        SheetFrame("AI endpoint", done: { dismiss() }) {
+        SheetFrame(setup.client.isLocalOnly ? "Local model server" : "Model provider", done: { dismiss() }) {
             Form {
                 if let review = setup.review {
                     approval(review)
@@ -254,7 +268,7 @@ struct EndpointSettings: View {
         .onChange(of: setup.notice) { _, notice in
             if let notice { AccessibilityNotification.Announcement(notice.text).post() }
         }
-        .mailPrompt("Disconnect this endpoint?", isPresented: $isDisconnecting, titleVisibility: .visible) {
+        .mailPrompt("Disconnect this model?", isPresented: $isDisconnecting, titleVisibility: .visible) {
             MailPromptAction("Cancel", role: .cancel) {}
             MailPromptAction("Disconnect", role: .destructive, action: setup.disconnect)
         } message: {
@@ -282,15 +296,16 @@ struct EndpointSettings: View {
 
     @ViewBuilder private var choice: some View {
         @Bindable var setup = setup
-        if let route = setup.selected {
-            Section("In use") {
+        if let saved = setup.saved {
+            let route = saved.route
+            Section(saved.isUsable ? "In use" : "Can’t be used") {
                 VStack(alignment: .leading, spacing: 4) {
-                    if route.target.provider != setup.provider {
+                    if !saved.isUsable || route.target.provider != setup.provider {
                         Text(route.target.provider.title)
                     }
                     Text(verbatim: route.target.model).fontWeight(.medium)
                     Text(verbatim: route.target.baseUrl).font(.callout.monospaced())
-                    Text(route.loopback ? "This local server can forward requests to the cloud." : "Requests leave this device.")
+                    Text(!saved.isUsable ? Endpoint.unusable : route.loopback ? EndpointSummary.localWarning : "Requests leave this device.")
                         .font(.callout).foregroundStyle(MailColor.secondary)
                 }
                 .fixedSize(horizontal: false, vertical: true)
@@ -301,10 +316,10 @@ struct EndpointSettings: View {
         }
         Section {
             Picker("Provider", selection: Binding(get: { setup.provider }, set: setup.choose)) {
-                ForEach(Endpoint.Provider.allCases) { Text($0.title).tag($0) }
+                ForEach(setup.client.providers) { Text($0.title).tag($0) }
             }
             if setup.provider.isCustom {
-                TextField("Base URL", text: $setup.address, prompt: Text(verbatim: "https://example.com/v1"))
+                TextField("Base URL", text: $setup.address, prompt: Text(verbatim: setup.client.isLocalOnly ? "http://127.0.0.1:8080/v1" : "https://example.com/v1"))
                     .plainInput(isAddress: true)
                     .focused($focus, equals: .address)
             }
@@ -317,12 +332,14 @@ struct EndpointSettings: View {
                 }
             }
             Button("Get model list…") { setup.startReview(.listModels) }.disabled(!setup.canReview)
-            Button("Review endpoint…") { setup.startReview(.save) }
+            Button("Review and save…") { setup.startReview(.save) }
                 .disabled(!setup.canReview || setup.model.trimmed.isEmpty)
         } header: {
-            Text(setup.selected == nil ? "New endpoint" : "Change endpoint")
+            Text(setup.selected == nil ? "Set up" : "Change")
         } footer: {
-            Text("For the sample mailbox \(setup.client.account.email) only. \(EndpointSummary.caution)")
+            let account = setup.client.account
+            Text(verbatim: "For \(account.sample ? "the sample mailbox " : "")\(account.email) only. " + EndpointSummary.caution(for: account))
+                .mailAddressLayout()
         }
         .disabled(setup.isBusy)
     }
@@ -349,9 +366,9 @@ struct EndpointSettings: View {
         .disabled(setup.isBusy)
         feedback
         Section {
-            EndpointApproval(consent: $setup.consent).disabled(setup.isBusy)
+            EndpointApproval(consent: $setup.consent, isLocalOnly: setup.client.isLocalOnly).disabled(setup.isBusy)
             // No shortcut, so that nobody approves by pressing Return.
-            Button(lists ? "Request model list" : "Save endpoint", action: setup.approve).disabled(!setup.canApprove)
+            Button(lists ? "Request model list" : "Save", action: setup.approve).disabled(!setup.canApprove)
             Button(setup.provider.isCustom && lists ? "Edit address" : "Back") {
                 setup.leaveReview()
                 if setup.provider.isCustom && lists { focus = .address }

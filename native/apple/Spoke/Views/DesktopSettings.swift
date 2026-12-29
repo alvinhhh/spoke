@@ -61,7 +61,7 @@ struct SettingsSearch {
     var isEmpty: Bool { !undoSend && pages.isEmpty && shortcuts.isEmpty }
 
     init(_ query: String, hasAccount: Bool) {
-        let filler: Set<Substring> = ["how", "do", "can", "i", "my", "the", "to", "change", "set"]
+        let filler: Set<Substring> = ["how", "do", "can", "i", "my", "the", "to", "change", "set", "up", "turn", "on", "off", "use", "with"]
         let terms = query.lowercased().split { !$0.isLetter && !$0.isNumber }.filter { !filler.contains($0) }
         func matches(_ keywords: String) -> Bool {
             let words = keywords.split(separator: " ")
@@ -82,8 +82,11 @@ struct SettingsSearch {
                     || matches("devices pairing privacy support help notices licenses")
             case .mail:
                 return matches("mail writing signature snippets auto labels rules achievements notifications reminders alerts")
+                    || matches("remote images loading pictures senders tracking")
             case .ai:
-                return matches("ai apple intelligence local templates writing style prepared replies")
+                return matches("ai assistant apple intelligence local templates writing style prepared replies")
+                    || matches("ai local model models server ollama lm studio lmstudio llm openai anthropic compatible endpoint")
+                    || matches("ai cloud model provider chatgpt claude")
             case .delivery:
                 return matches("tracking delivery options read receipts open activity recent opens image service history")
             case .accounts:
@@ -252,7 +255,12 @@ struct DesktopSettings: View {
         switch page {
         case .general: GeneralSettings(activity: activity, busy: busy)
         case .mail: if let account { MailSettings(account: account, busy: busy).id(account.id) }
-        case .ai: if let account { AssistantPage(account: account, busy: busy).id(account.id) }
+        case .ai:
+            if let account {
+                AssistantPage(account: account, busy: busy).id(account.id)
+            } else {
+                Text("Add an account to set up AI.").foregroundStyle(MailColor.secondary)
+            }
         case .delivery: Text("Choose an account to edit tracking.").foregroundStyle(MailColor.secondary)
         case .shortcuts: ShortcutSettings(sections: ShortcutGuide.sections)
         case .accounts: accounts
@@ -688,6 +696,7 @@ private struct MailSettings: View {
                 SettingsRow("Auto-labels…", symbol: "tag") { panel = .labels }.names(account)
                 SettingsRow("Achievements…", symbol: "trophy") { panel = .achievements }.names(account)
             }
+            SettingsGroup("Images") { ReaderImagesSettings(account: account).id(account.id) }
             if let alerts = model.alerts {
                 SettingsGroup("Notifications") {
                     VStack(alignment: .leading, spacing: 8) {
@@ -712,44 +721,34 @@ private struct AssistantPage: View {
     @Environment(Workspace.self) private var model
     let account: MailAccount
     let busy: Bool
-    @State private var presentingOptions = false
     @State private var presentingStyle = false
-
-    private var templates: Bool { model.enabledAI.contains(account.id) }
-    private var device: Bool { model.deviceMailboxes.contains(account.id) }
+    @State private var presentingChatGPT = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
             SettingsGroup("On this device") {
-                state("Local templates", symbol: "internaldrive", on: templates)
-                state("Apple Intelligence", symbol: "cpu", on: device)
-            }
-            VStack(alignment: .leading, spacing: 2) {
-                SettingsRow(templates || device ? "AI settings…" : "Set up AI…", symbol: "slider.horizontal.3") {
-                    presentingOptions = true
-                }.names(account)
-                if templates {
+                AIToggles(account: account, busy: busy).toggleStyle(LayoutSwitch())
+                if model.enabledAI.contains(account.id) {
                     SettingsRow("Writing style and prepared replies…", symbol: "text.alignleft") {
                         model.forgetPrepared(for: account.id)
                         presentingStyle = true
-                    }.names(account)
+                    }.names(account).disabled(busy)
+                }
+            }
+            SettingsGroup(ModelServerControls.title(for: account)) {
+                ModelServerControls(account: account, busy: busy, isPage: true)
+            }
+            if account.sample {
+                SettingsGroup("ChatGPT") {
+                    SettingsRow("Try a preset conversation…", symbol: "text.bubble") { presentingChatGPT = true }
+                        .names(account).disabled(busy)
                 }
             }
         }
-        .disabled(busy)
-        .sheet(isPresented: $presentingOptions) { AISettings(account: account) }
         .sheet(isPresented: $presentingStyle, onDismiss: {
             Task { await model.refreshPreparation(for: account.id) }
         }) { StyleSettings(account: account) }
-    }
-
-    private func state(_ title: String, symbol: String, on: Bool) -> some View {
-        HStack(spacing: 8) {
-            Label(title, systemImage: symbol).labelStyle(SettingsLabelStyle()).foregroundStyle(MailColor.ink)
-            Spacer(minLength: 8)
-            Text(on ? "On" : "Off").foregroundStyle(MailColor.secondary)
-        }
-        .frame(minHeight: 28).accessibilityElement(children: .combine)
+        .sheet(isPresented: $presentingChatGPT) { ChatGPTSettings(account: account) }
     }
 }
 

@@ -68,6 +68,96 @@ final class ReplyTargetTests: XCTestCase {
         return view.subviews.flatMap { messageEditors(in: $0) }
     }
 
+    func testEditingInsideReaderKeepsFocusAndCaretWhileExpanding() async throws {
+        let mail = try await openReply()
+        let editor = try XCTUnwrap(mail.readerEditor)
+        let key = try XCTUnwrap(mail.selection)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 810, height: 780),
+                              styleMask: .titled, backing: .buffered, defer: false)
+        let host = NSHostingView(rootView: ReadingPane().environment(mail))
+        host.sizingOptions = []
+        window.contentView = host
+        defer { window.contentView = nil }
+        try await ready {
+            host.layoutSubtreeIfNeeded()
+            return editor.replyTarget != nil && window.firstResponder is MessageTextView
+        }
+        let body = try XCTUnwrap(window.firstResponder as? MessageTextView)
+        let before = body.string
+        let range = body.selectedRange()
+        body.insertText("Hi", replacementRange: range)
+        let after = body.string
+        XCTAssertNotEqual(before, after)
+        let caret = body.selectedRange()
+        for expanded in [true, false] {
+            editor.expandedReply = expanded
+            await Task.yield()
+            host.layoutSubtreeIfNeeded()
+            XCTAssertEqual(self.messageEditors(in: host), [body])
+            XCTAssertTrue(window.firstResponder === body)
+            XCTAssertEqual(body.string, after)
+            XCTAssertEqual(body.selectedRange(), caret)
+            XCTAssertEqual(mail.selection, key)
+            XCTAssertTrue(mail.readerEditor === editor)
+        }
+        try await editor.flush()
+        mail.selection = MailKey(accountId: "different", threadId: key.threadId)
+        XCTAssertNil(mail.readerEditor)
+        XCTAssertTrue(mail.editor === editor)
+    }
+
+    func testImagesRequireAnOpenEvenWhenMarkReadIsOff() async throws {
+        let mail = try await openReply()
+        let key = try XCTUnwrap(mail.selection)
+        XCTAssertEqual(mail.imageVisit, key)
+        mail.readerPresented = false
+        mail.showsSplitReader = true
+        XCTAssertNil(mail.imageVisit)
+        mail.markReadOnOpen = false
+        mail.readSelection()
+        XCTAssertEqual(mail.imageVisit, key)
+        mail.selection = nil
+        XCTAssertNil(mail.imageVisit)
+    }
+
+    func testCoveringTheReaderSuspendsImageLoadsAndRejectsLatePermission() async throws {
+        let mail = try await openReply()
+        let session = try XCTUnwrap(mail.readerEditor)
+        let key = try XCTUnwrap(mail.selection)
+        XCTAssertTrue(mail.readerImagesVisible)
+        session.expandedReply = true
+        XCTAssertFalse(mail.readerImagesVisible)
+        session.expandedReply = false
+        mail.readerPresented = false
+        mail.showsSplitReader = true
+        mail.sheet = .options
+        XCTAssertFalse(mail.readerImagesVisible)
+        mail.allowVisibleImages(in: mail.imageScope(for: key))
+        XCTAssertNil(mail.imageVisit)
+        mail.sheet = nil
+        XCTAssertTrue(mail.readerImagesVisible)
+    }
+
+    func testPreviousImageRequestCannotReopenAHiddenThenReselectedThread() async throws {
+        let mail = try await openReply()
+        let key = try XCTUnwrap(mail.selection)
+        let saved = mail.imageScope(for: key)
+        mail.readerPresented = false
+        mail.showsSplitReader = true
+        XCTAssertNotEqual(saved, mail.imageScope(for: key))
+        mail.allowVisibleImages(in: saved)
+        XCTAssertNil(mail.imageVisit)
+
+        let preview = mail.imageScope(for: key)
+        mail.readerImageChanges["another", default: 0] &+= 1
+        XCTAssertEqual(preview, mail.imageScope(for: key))
+        mail.readerImageChanges[key.accountId, default: 0] &+= 1
+        mail.allowVisibleImages(in: preview)
+        XCTAssertNil(mail.imageVisit)
+        mail.allowVisibleImages(in: mail.imageScope(for: key))
+        XCTAssertEqual(mail.imageVisit, key)
+    }
+
     func testFirstKeystrokeAndFocusSurviveRefreshingTheOriginal() async throws {
         let mail = try await openReply()
         let editor = try XCTUnwrap(mail.editor)

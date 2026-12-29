@@ -24,6 +24,36 @@ enum Endpoint {
         }
         /// The user enters its address. The engine knows all the others.
         var isCustom: Bool { self == .openaiCompatible || self == .anthropicCompatible }
+
+        /// Connected mail only ever goes to a server on this device.
+        static func choices(for account: MailAccount) -> [Self] {
+            account.sample ? allCases : [.ollama, .lmStudio, .openaiCompatible, .anthropicCompatible]
+        }
+    }
+
+    /// One way into the settings, from a settings page or the composer.
+    struct Start: Identifiable, Equatable {
+        let title: String
+        /// Nil for what is already set up.
+        let provider: Provider?
+        var id: String { title }
+        var symbol: String { provider == nil ? "slider.horizontal.3" : "server.rack" }
+    }
+
+    static func starts(for account: MailAccount, isSetUp: Bool) -> [Start] {
+        if isSetUp { return [Start(title: "Change or disconnect…", provider: nil)] }
+        return [
+            Start(title: "Set up Ollama…", provider: .ollama), Start(title: "Set up LM Studio…", provider: .lmStudio),
+            account.sample ? Start(title: "Other provider…", provider: .openai)
+                : Start(title: "Other local server…", provider: .openaiCompatible),
+        ]
+    }
+
+    /// Ollama's names for models that its local server runs in the cloud. Other servers can forward
+    /// requests without saying so, which is why the user confirms it as well.
+    static func isCloudModel(_ name: String) -> Bool {
+        let name = name.lowercased()
+        return name.contains(":cloud") || name.contains("-cloud")
     }
 
     struct Target: Codable, Equatable, Sendable {
@@ -46,9 +76,32 @@ enum Endpoint {
         let id: String
         /// The first stop is this device. That says nothing about where the text goes from there.
         let loopback: Bool
+
+        /// Checks the address as well as what the engine says about it.
+        var isOnThisDevice: Bool { loopback && Self.isLoopback(target.baseUrl) }
+
+        /// The engine's canonical form has a numeric address, so no name is ever looked up.
+        private static func isLoopback(_ address: String) -> Bool {
+            guard let url = URLComponents(string: address), url.scheme == "http" || url.scheme == "https",
+                  url.user == nil, url.password == nil, url.query == nil, url.fragment == nil,
+                  let host = url.host else { return false }
+            if host == "[::1]" || host == "::1" { return true }
+            let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+            return parts.count == 4 && parts[0] == "127" && parts.allSatisfy { part in
+                UInt8(part).map { String($0) == part } ?? false
+            }
+        }
     }
 
-    /// Cloud processing and charges are separate decisions, made again for every operation.
+    /// What the settings hold, which can be a route that this mailbox may not use. Such a route can
+    /// only be replaced or disconnected.
+    struct Saved: Equatable, Sendable {
+        let route: Route
+        let isUsable: Bool
+    }
+
+    /// Cloud processing and charges are separate decisions, made again for every operation. For a
+    /// connected mailbox the first one says that the models run on this device with forwarding off.
     struct Consent: Equatable, Sendable {
         var cloud = false
         var charges = false
@@ -57,6 +110,8 @@ enum Endpoint {
 
     struct Status: Decodable, Equatable, Sendable {
         let eligible, sampleOnly, enabled, loopback: Bool
+        /// The mailbox is connected, so only a server on this device will do.
+        var localOnly: Bool?
         let endpoint: Target?
         let endpointId: String?
     }
@@ -133,6 +188,8 @@ enum Endpoint {
         case noKey, badKey
         /// Another endpoint is in use than the one the user approved.
         case replaced
+        /// A connected mailbox needs a model that runs on this device.
+        case cloudModel
         /// The endpoint was turned off, so that an older key can't be used by mistake.
         case keyNotSaved
         case keyNotDeleted
@@ -159,29 +216,34 @@ extension Endpoint.Target: CustomStringConvertible, CustomDebugStringConvertible
 final class EndpointKeys {
     private let vault: KeyVault
     private var last: Task<Void, Never>?
-    /// Goes up with every change. The engine drops the requests that were open before it.
-    fileprivate(set) var changes = 0
+    /// Goes up with every change to a mailbox. The engine drops the requests that were open in that
+    /// mailbox before it, and in no other. Never starts over, also not when the mailbox is removed.
+    private var counts = [String: Int]()
 
     init(vault: KeyVault) { self.vault = vault }
+
+    fileprivate func changes(of accountId: String) -> Int { counts[accountId, default: 0] }
+    fileprivate func noteChange(of accountId: String) { counts[accountId, default: 0] += 1 }
 
     /// The mailbox is gone. Fails if a key of it may still be there.
     func forget(_ accountId: String) async throws {
         try await exclusively {
-            self.changes += 1
+            self.noteChange(of: accountId)
             try await self.clear(accountId)
         }
     }
 
     /// Deletes the keys that no endpoint uses, such as after an interrupted removal. Without an
-    /// answer from the engine nothing is known to be unused, so everything stays.
+    /// answer from the engine nothing is known to be unused, so everything stays. A route that its
+    /// mailbox may not use is an answer: nothing can use its key either.
     func reconcile(engine: any AccountEngine) async throws {
         try await exclusively {
             guard try await self.run({ try !$0.endpointKeys().isEmpty }) else { return }
             let accounts: [MailAccount] = try await engine.extensionCall(MailRequest(op: "accounts"), lane: .read)
             var used = [KeyVault.EndpointSlot]()
-            for account in accounts where account.sample {
-                let route = try await EndpointClient(account: account, engine: engine, keys: self).selected()
-                if let route { used.append(.init(accountId: account.id, endpointId: route.id)) }
+            for account in accounts where EndpointClient.isOffered(for: account) {
+                let saved = try await EndpointClient(account: account, engine: engine, keys: self).stored()
+                if let saved, saved.isUsable { used.append(.init(accountId: account.id, endpointId: saved.route.id)) }
             }
             try await self.clear(except: used)
         }
@@ -225,7 +287,8 @@ final class EndpointKeys {
 
 // MARK: Commands
 
-/// Everything the app does with the endpoint of one sample mailbox.
+/// Everything the app does with the endpoint of one mailbox. A connected mailbox can only use a
+/// server on this device, and none of its cloud models.
 ///
 /// A request goes out only for an operation that the user just approved, and only once. It carries
 /// the key saved for exactly that mailbox and endpoint. Without one it fails instead of trying
@@ -242,19 +305,37 @@ struct EndpointClient {
         self.keys = keys
     }
 
-    /// Changes whenever the engine may have dropped a request because of an endpoint.
-    var changes: Int { keys.changes }
+    /// Sample mailboxes work everywhere. A phone has no model server of its own for connected mail.
+    static func isOffered(for account: MailAccount) -> Bool {
+        #if os(macOS)
+        return true
+        #else
+        return account.sample
+        #endif
+    }
+
+    var isLocalOnly: Bool { !account.sample }
+    var providers: [Endpoint.Provider] { Endpoint.Provider.choices(for: account) }
+
+    /// Changes whenever the engine may have dropped a request of this mailbox because of an endpoint.
+    var changes: Int { keys.changes(of: account.id) }
 
     // MARK: Setup
 
     /// The endpoint in use after every change that is still under way.
     func current() async throws -> Endpoint.Route? { try await keys.exclusively { try await selected() } }
 
+    /// Like `current`, but also returns a route that this mailbox may not use. Only for settings.
+    func saved() async throws -> Endpoint.Saved? { try await keys.exclusively { try await stored() } }
+
+    fileprivate func stored() async throws -> Endpoint.Saved? { try await saved(in: call(.status)) }
+
     /// The endpoint in use right now, also in the middle of a change.
     fileprivate func selected() async throws -> Endpoint.Route? { try await route(of: call(.status)) }
 
     /// Checks what the user typed and returns its canonical form. This contacts nobody.
     func inspect(_ target: Endpoint.Target) async throws -> Endpoint.Route {
+        try permit(target)
         let found = try await route(of: call(.inspect) { $0.endpoint = target })
         guard let found, found.target.provider == target.provider, found.target.model == target.model else {
             throw MailFailure(code: "conflict")
@@ -264,7 +345,8 @@ struct EndpointClient {
 
     /// Whether this endpoint is in use and has a key. Never reads the key.
     func hasKey(for route: Endpoint.Route) async throws -> Bool {
-        guard try await selected()?.id == route.id else { return false }
+        // A route that can't be used has no key, so that another one can take its place.
+        guard let saved = try await stored(), saved.isUsable, saved.route.id == route.id else { return false }
         return try await keys.has(slot(route))
     }
 
@@ -285,7 +367,7 @@ struct EndpointClient {
             $0.approve(consent)
         }
         guard found.endpointId == route.id else { throw MailFailure(code: "conflict") }
-        return found.models
+        return isLocalOnly ? found.models.filter { !Endpoint.isCloudModel($0) } : found.models
     }
 
     /// Puts an endpoint in use without contacting it. Leaving out `typed` keeps its saved key.
@@ -296,7 +378,7 @@ struct EndpointClient {
             guard try await inspect(route.target) == route else { throw Endpoint.Failure.replaced }
             let keepsKey = typed == nil ? try await hasKey(for: route) : false
             guard typed != nil || keepsKey || route.loopback else { throw Endpoint.Failure.noKey }
-            keys.changes += 1
+            keys.noteChange(of: account.id)
             let saved = try await self.route(of: call(.setup) {
                 $0.endpoint = route.target
                 $0.approve(consent)
@@ -317,7 +399,7 @@ struct EndpointClient {
     /// Takes the endpoint out of use, ends its open requests and deletes its key.
     func disconnect() async throws {
         try await keys.exclusively {
-            keys.changes += 1
+            keys.noteChange(of: account.id)
             guard try await route(of: call(.disconnect)) == nil else { throw MailFailure(code: "conflict") }
             do { try await keys.clear(account.id) } catch { throw Endpoint.Failure.keyNotDeleted }
         }
@@ -391,6 +473,12 @@ struct EndpointClient {
         guard consent.isComplete else { throw MailFailure(code: "denied") }
     }
 
+    private func permit(_ target: Endpoint.Target) throws {
+        guard isLocalOnly else { return }
+        guard providers.contains(target.provider) else { throw MailFailure(code: "denied") }
+        guard !Endpoint.isCloudModel(target.model) else { throw Endpoint.Failure.cloudModel }
+    }
+
     private func slot(_ route: Endpoint.Route) -> KeyVault.EndpointSlot {
         .init(accountId: account.id, endpointId: route.id)
     }
@@ -409,8 +497,26 @@ struct EndpointClient {
         return nil
     }
 
+    /// The route in a status, if this mailbox may use it.
     private func route(of status: Endpoint.Status) throws -> Endpoint.Route? {
-        guard status.eligible, status.sampleOnly else { throw MailFailure(code: "denied") }
+        guard let route = try anyRoute(of: status) else { return nil }
+        guard status.eligible else { throw MailFailure(code: "denied") }
+        try permit(route.target)
+        guard !isLocalOnly || route.isOnThisDevice else { throw MailFailure(code: "denied") }
+        return route
+    }
+
+    private func saved(in status: Endpoint.Status) throws -> Endpoint.Saved? {
+        guard let route = try anyRoute(of: status) else { return nil }
+        return Endpoint.Saved(route: route, isUsable: (try? self.route(of: status)) != nil)
+    }
+
+    /// Checks only that the engine means this kind of mailbox. It calls a remote route of a connected
+    /// one ineligible and fit for samples only.
+    private func anyRoute(of status: Endpoint.Status) throws -> Endpoint.Route? {
+        let isRemote = isLocalOnly && !status.eligible && !status.enabled && status.endpoint != nil
+        guard status.eligible || isRemote, status.sampleOnly == (account.sample || isRemote),
+              (status.localOnly ?? false) == isLocalOnly else { throw MailFailure(code: "denied") }
         guard let target = status.endpoint, let id = status.endpointId else {
             guard status.endpoint == nil, status.endpointId == nil, !status.enabled else { throw MailFailure(code: "conflict") }
             return nil
@@ -427,7 +533,7 @@ struct EndpointClient {
     /// Uses the concurrent lane, so that a slow server holds up neither the mail nor a cancellation.
     private func call<T: Decodable & Sendable>(_ action: Endpoint.Command.Action,
                                                _ fill: (inout Endpoint.Command) -> Void = { _ in }) async throws -> T {
-        guard account.sample else { throw MailFailure(code: "denied") }
+        guard Self.isOffered(for: account) else { throw MailFailure(code: "denied") }
         return try await engine.extensionCall(command(action, fill), lane: .sync)
     }
 }
@@ -449,10 +555,14 @@ extension Endpoint {
 
     enum Operation { case settings, inspect, models, preview, submit, check }
 
+    /// For a saved route that the mailbox may not use.
+    static let unusable = "This account can use only a server on this device. Change or disconnect this one."
+
     /// Never repeats what a server said, because that could contain anything.
     static func explain(_ error: Error, during operation: Operation) -> String {
         switch error {
         case Failure.noKey: return "This endpoint has no saved API key. Enter one in its settings."
+        case Failure.cloudModel: return "This is a cloud model. Choose one that runs on this device."
         case Failure.replaced: return "The endpoint changed."
         case Failure.badKey: return "This API key has spaces or characters that a key can’t have. Copy it again."
         case Failure.keyNotSaved: return "Couldn’t save the API key, so this endpoint was turned off. Unlock this device and try again."
@@ -463,11 +573,13 @@ extension Endpoint {
         switch (operation, (error as? MailFailure)?.code) {
         case (.inspect, "invalid"):
             return "Check the address and model ID. The address needs https and can’t contain a name, password or query. Only a server on this device can use http."
+        case (.inspect, "denied"): return "This account can use only a server on this device."
+        case (.settings, "denied"): return "This account can’t use a model server."
         case (.models, "invalid"), (.models, "unavailable"):
             return "Couldn’t get a model list from this server. Enter the model ID instead."
         case (.preview, "invalid"):
             return "Spoke can’t make a request from this. Add text or an instruction, shorten a long message, and check the address in To."
-        case (.preview, "denied"): return "Set up an endpoint first."
+        case (.preview, "denied"): return "Set up a model first."
         case (.submit, "invalid"): return "The server refused the request, or its answer had no usable text. Check the model ID."
         case (.submit, "unavailable"): return "The server failed, or its answer was incomplete or too late."
         case (_, "unauthorized"): return "The server didn’t accept the API key. Enter it again in the endpoint settings."

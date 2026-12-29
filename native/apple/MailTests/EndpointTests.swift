@@ -564,6 +564,45 @@ final class EndpointTests: XCTestCase {
         XCTAssertEqual(keychain.keyReads, 0)
     }
 
+    func testCleanupKeepsTheKeyOfAConnectedMailbox() async throws {
+        let real = MailAccount(id: work.id, provider: .gmail, email: work.email, name: work.name, aliases: [], signature: "", sample: false)
+        try vault.store(Data("a".utf8), for: .init(accountId: real.id, endpointId: "local"))
+        let used = keychain.keys
+        try vault.store(Data("b".utf8), for: .init(accountId: real.id, endpointId: "old"))
+        let target = Endpoint.Target(provider: .ollama, baseUrl: "http://127.0.0.1:11434/v1", model: "m")
+        wire.instead = ["accounts": [real], "status": Endpoint.Status(
+            eligible: true, sampleOnly: false, enabled: true, loopback: true, localOnly: true, endpoint: target, endpointId: "local")]
+        try await keys.reconcile(engine: wire)
+        XCTAssertEqual(keychain.keys, used)
+        wire.instead["status"] = Endpoint.Status(
+            eligible: true, sampleOnly: false, enabled: false, loopback: false, localOnly: true, endpoint: nil, endpointId: nil)
+        try await keys.reconcile(engine: wire)
+        XCTAssertEqual(keychain.keys, [])
+    }
+
+    func testCleanupGoesOnPastARouteThatItsMailboxCannotUse() async throws {
+        let accounts = [work!, personal!].map {
+            MailAccount(id: $0.id, provider: .gmail, email: $0.email, name: $0.name, aliases: [], signature: "", sample: false)
+        }
+        try vault.store(Data("a".utf8), for: .init(accountId: "personal", endpointId: "local"))
+        let used = keychain.keys
+        try vault.store(Data("b".utf8), for: .init(accountId: "work", endpointId: "remote"))
+        try vault.store(Data("c".utf8), for: .init(accountId: "personal", endpointId: "old"))
+        try vault.store(Data("d".utf8), for: .init(accountId: "gone", endpointId: "local"))
+        let blocked = Endpoint.Status(eligible: false, sampleOnly: true, enabled: false, loopback: false, localOnly: true,
+                                      endpoint: Self.remote, endpointId: "remote")
+        let local = Endpoint.Status(eligible: true, sampleOnly: false, enabled: true, loopback: true, localOnly: true,
+                                    endpoint: .init(provider: .ollama, baseUrl: "http://127.0.0.1:11434/v1", model: "m"), endpointId: "local")
+        wire.instead["accounts"] = accounts
+        wire.during["status"] = { [unowned self] in
+            wire.instead["status"] = wire.sent.last?["accountId"] as? String == "work" ? blocked : local
+        }
+        try await keys.reconcile(engine: wire)
+        XCTAssertEqual(wire.sent("status").compactMap { $0["accountId"] as? String }, ["work", "personal"])
+        XCTAssertEqual(keychain.keys, used)
+        XCTAssertEqual(keychain.keyReads, 0)
+    }
+
     func testAKeyFromAnotherInstallationIsNeverUsed() async throws {
         let route = try await connect()
         let before = keychain.keys
@@ -638,12 +677,11 @@ final class EndpointTests: XCTestCase {
         XCTAssertTrue(server.requests.isEmpty)
     }
 
-    func testARealMailboxCannotUseAnEndpoint() async throws {
+    func testAConnectedMailboxNeverUsesTheEndpointOfASample() async throws {
         let route = try await connect()
         let real = MailAccount(id: work.id, provider: work.provider, email: work.email, name: work.name, aliases: [],
                                signature: "", sample: false)
         let client = client(real)
-        let count = wire.sent.count
         let results = [
             await failure { try await client.current() },
             await failure { try await client.inspect(self.target()) },
@@ -651,14 +689,15 @@ final class EndpointTests: XCTestCase {
             await failure { try await client.models(at: route, key: Self.key, consent: Self.approved) },
             await failure { try await client.setUp(route, key: Self.key, consent: Self.approved) },
             await failure { try await client.preview(ComposeDraft(id: "d", accountId: "work"), .write, "") },
-            await failure { try await client.disconnect() },
         ]
         XCTAssertEqual(results, Array(repeating: "denied", count: results.count))
-        XCTAssertEqual(wire.sent.count, count)
+        for action in ["discover", "preview"] { XCTAssertTrue(wire.sent(action).isEmpty, action) }
+        XCTAssertEqual(wire.sent("setup").count, 1)
+        XCTAssertTrue(server.requests.isEmpty)
         XCTAssertEqual(keychain.keys.count, 1)
         XCTAssertEqual(keychain.keyReads, 0)
         let draft = ComposeDraft(id: "d", accountId: "work")
-        XCTAssertNil(EditorSession(engine: engine, draft: draft, account: real, sender: "", existing: false, endpointKeys: keys).endpointWriter)
+        XCTAssertNotNil(EditorSession(engine: engine, draft: draft, account: real, sender: "", existing: false, endpointKeys: keys).endpointWriter)
         XCTAssertNotNil(EditorSession(engine: engine, draft: draft, account: work, sender: "", existing: false, endpointKeys: keys).endpointWriter)
     }
 
@@ -1121,6 +1160,29 @@ final class EndpointTests: XCTestCase {
         }
     }
 
+    func testAChangeInAnotherMailboxEndsNothing() async throws {
+        try await connect()
+        try await compose()
+        try await go(to: .preview)
+        let preview = try XCTUnwrap(writer.preview)
+        let (own, other) = (client().changes, client(personal).changes)
+        try await connect(target("model-b"), key: Self.key, personal)
+        try await client(personal).disconnect()
+        try await keys.forget("personal")
+        XCTAssertEqual(client().changes, own)
+        XCTAssertEqual(client(personal).changes, other + 3)
+        writer.editorChanged()
+        XCTAssertEqual(writer.preview, preview)
+        XCTAssertNil(writer.notice)
+
+        writer.consent = Self.approved
+        writer.submit()
+        await wait { writer.step == .review || writer.notice != nil }
+        XCTAssertNil(writer.notice)
+        XCTAssertEqual(writer.answered, preview)
+        XCTAssertTrue(writer.canAccept)
+    }
+
     func testClosingThePanelEndsEverything() async throws {
         try await connect()
         server.hold()
@@ -1540,6 +1602,229 @@ final class EndpointSourceTests: XCTestCase {
             } catch { XCTAssertEqual(error as? MailFailure, MailFailure(code: "conflict")) }
         }
         XCTAssertEqual(script.sent.count, count, "Refused before anything is asked")
+    }
+}
+
+/// What a connected mailbox can use, whatever the engine says.
+@MainActor
+final class ConnectedEndpointTests: XCTestCase {
+    private static let approved = Endpoint.Consent(cloud: true, charges: true)
+    private static let local = "http://127.0.0.1:11434/v1"
+
+    private var script: Script!
+    private var client: EndpointClient!
+
+    override func setUp() async throws {
+        script = Script()
+        client = makeClient(sample: false)
+        answer("status")
+    }
+
+    private func makeClient(sample: Bool) -> EndpointClient {
+        let account = MailAccount(id: "real", provider: .gmail, email: "real@example.test", name: "", aliases: [], signature: "", sample: sample)
+        // Nothing is ever saved here, so this folder is never made.
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("spoke-connected-" + UUID().uuidString, isDirectory: true)
+        let vault = KeyVault(bundle: "org.spoke.test", keychain: FakeKeychain(), usesDataProtection: true, isOnlyInstallation: false) { _ in folder }
+        return EndpointClient(account: account, engine: script, keys: EndpointKeys(vault: vault))
+    }
+
+    /// Answers as for a connected mailbox, with an endpoint if there is an address.
+    private func answer(_ action: String, _ provider: String = "ollama", at address: String? = nil, model: String = "m",
+                        changing fields: JSON = [:]) {
+        var status: JSON = ["eligible": true, "sampleOnly": false, "localOnly": true, "enabled": address != nil, "loopback": address != nil]
+        if let address {
+            status["endpoint"] = ["provider": provider, "baseUrl": address, "model": model]
+            status["endpointId"] = "e"
+        }
+        script.answers[action] = status.merging(fields) { $1 }
+    }
+
+    private func failure<T>(_ work: () async throws -> T) async -> String {
+        do {
+            _ = try await work()
+            return "none"
+        } catch let error as MailFailure {
+            return error.code
+        } catch {
+            return "\(error)"
+        }
+    }
+
+    private func wait(_ condition: @MainActor () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
+        let deadline = Date().addingTimeInterval(10)
+        while !condition(), Date() < deadline { try? await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertTrue(condition(), "Timed out", file: file, line: line)
+    }
+
+    func testOnlyACanonicalAddressOnThisDeviceIsAccepted() async {
+        let target = Endpoint.Target(provider: .openaiCompatible, baseUrl: "typed", model: "m")
+        for address in [Self.local, "http://127.0.0.2:8080/v1", "http://[::1]:8080/v1", "https://127.0.0.1/v1"] {
+            answer("inspect", "openaiCompatible", at: address)
+            let result = await failure { try await self.client.inspect(target) }
+            XCTAssertEqual(result, "none", address)
+            answer("inspect", "openaiCompatible", at: address, changing: ["loopback": false])
+            let remote = await failure { try await self.client.inspect(target) }
+            XCTAssertEqual(remote, "denied", address)
+        }
+        for address in ["https://models.example/v1", "http://localhost:8080/v1", "http://127.0.0.1.example/v1", "http://127.1/v1",
+                        "http://127.0.0.01/v1", "http://192.168.0.2/v1", "http://0.0.0.0/v1", "http://user@127.0.0.1/v1", "ftp://127.0.0.1/v1", ""] {
+            answer("inspect", "openaiCompatible", at: address)
+            let result = await failure { try await self.client.inspect(target) }
+            XCTAssertEqual(result, "denied", address)
+            // Not even one that is saved already.
+            answer("status", "openaiCompatible", at: address)
+            let saved = await failure { try await self.client.current() }
+            XCTAssertEqual(saved, "denied", address)
+        }
+    }
+
+    func testCloudProvidersAndModelsNeverReachTheEngine() async throws {
+        for provider in Endpoint.Provider.allCases where !client.providers.contains(provider) {
+            let result = await failure { try await self.client.inspect(.init(provider: provider, model: "m")) }
+            XCTAssertEqual(result, "denied", provider.rawValue)
+        }
+        for model in ["gpt-oss:120b-cloud", "qwen3:CLOUD"] {
+            let result = await failure { try await self.client.inspect(.init(provider: .ollama, model: model)) }
+            XCTAssertEqual(result, "cloudModel", model)
+        }
+        XCTAssertTrue(script.sent.isEmpty)
+
+        // They are left out of the server's own list as well.
+        answer("inspect", at: Self.local, model: "")
+        let route = try await client.inspect(.init(provider: .ollama))
+        script.answers["discover"] = ["endpointId": "e", "models": ["llama3.2", "gpt-oss:120b-cloud"]]
+        let models = try await client.models(at: route, key: nil, consent: Self.approved)
+        XCTAssertEqual(models, ["llama3.2"])
+    }
+
+    func testTheEngineMustAgreeOnTheKindOfMailbox() async {
+        for fields: JSON in [["eligible": false], ["sampleOnly": true], ["localOnly": false], ["localOnly": NSNull()]] {
+            answer("status", changing: fields)
+            let result = await failure { try await self.client.current() }
+            XCTAssertEqual(result, "denied", "\(fields)")
+        }
+        let sample = makeClient(sample: true)
+        answer("status")
+        let mistaken = await failure { try await sample.current() }
+        XCTAssertEqual(mistaken, "denied")
+        answer("status", changing: ["sampleOnly": true, "localOnly": false])
+        let right = await failure { try await sample.current() }
+        XCTAssertEqual(right, "none")
+    }
+
+    /// A cloud route that was saved while the mailbox was a sample, as the engine reports it now.
+    private func answerWithABlockedRoute() {
+        answer("status", "openai", at: "https://api.openai.com/v1",
+               changing: ["eligible": false, "sampleOnly": true, "enabled": false, "loopback": false])
+    }
+
+    private func openSettings() async -> EndpointSetup {
+        let setup = EndpointSetup(client: client)
+        setup.load()
+        await wait { !setup.isBusy }
+        XCTAssertTrue(setup.isLoaded)
+        XCTAssertNil(setup.notice)
+        return setup
+    }
+
+    func testABlockedRouteIsNeverUsed() async throws {
+        answerWithABlockedRoute()
+        let saved = try await client.saved()
+        let route = try XCTUnwrap(saved?.route)
+        XCTAssertEqual(saved?.isUsable, false)
+        XCTAssertEqual(route.target.provider, .openai)
+        let hasKey = try await client.hasKey(for: route)
+        XCTAssertFalse(hasKey)
+        let results = [
+            await failure { try await self.client.current() },
+            await failure { try await self.client.preview(ComposeDraft(id: "d", accountId: "real"), .write, "") },
+            await failure { try await self.client.inspect(route.target) },
+            await failure { try await self.client.models(at: route, key: nil, consent: Self.approved) },
+            await failure { try await self.client.setUp(route, key: "fixture-only", consent: Self.approved) },
+        ]
+        XCTAssertEqual(results, Array(repeating: "denied", count: results.count))
+        XCTAssertEqual(Set(script.sent.compactMap { $0["action"] as? String }), ["status"])
+
+        // An engine that lets it through changes nothing.
+        answer("status", "openaiCompatible", at: "https://models.example/v1")
+        let mistaken = try await client.saved()
+        XCTAssertEqual(mistaken?.isUsable, false)
+        // An answer that contradicts itself, or means another kind of mailbox, is still refused.
+        for fields: JSON in [["sampleOnly": false], ["localOnly": false], ["enabled": true]] {
+            answerWithABlockedRoute()
+            script.answers["status"]!.merge(fields) { $1 }
+            let result = await failure { try await self.client.saved() }
+            XCTAssertEqual(result, "denied", "\(fields)")
+        }
+    }
+
+    func testABlockedRouteCanBeDisconnected() async throws {
+        answerWithABlockedRoute()
+        let setup = await openSettings()
+        XCTAssertEqual(setup.saved?.isUsable, false)
+        XCTAssertEqual(setup.provider, .ollama, "Not a provider that this mailbox can’t choose")
+        XCTAssertEqual(setup.model, "")
+        answer("disconnect")
+        script.during["disconnect"] = { self.answer("status") }
+        setup.disconnect()
+        await wait { !setup.isBusy }
+        XCTAssertNil(setup.notice)
+        XCTAssertNil(setup.selected)
+        XCTAssertEqual(script.sent("disconnect").count, 1)
+    }
+
+    func testABlockedRouteCanBeReplaced() async throws {
+        answerWithABlockedRoute()
+        let setup = await openSettings()
+        answer("inspect", at: Self.local, changing: ["enabled": false])
+        answer("setup", at: Self.local)
+        setup.model = "m"
+        setup.startReview(.save)
+        await wait { !setup.isBusy }
+        XCTAssertNil(setup.notice)
+        XCTAssertEqual(setup.review?.hasKey, false)
+        XCTAssertEqual(setup.review?.needsKey, false)
+        script.during["setup"] = { self.answer("status", at: Self.local) }
+        setup.consent = Self.approved
+        setup.approve()
+        await wait { !setup.isBusy }
+        XCTAssertTrue(setup.isDone)
+        let current = try await client.current()
+        XCTAssertEqual(current?.target.provider, .ollama)
+    }
+
+    func testBothApprovalsAreStillNeeded() async throws {
+        answer("inspect", at: Self.local)
+        let route = try await client.inspect(.init(provider: .ollama, model: "m"))
+        let count = script.sent.count
+        for consent in [Endpoint.Consent(), .init(cloud: true), .init(charges: true)] {
+            let listing = await failure { try await self.client.models(at: route, key: nil, consent: consent) }
+            let setup = await failure { try await self.client.setUp(route, key: nil, consent: consent) }
+            XCTAssertEqual([listing, setup], ["denied", "denied"])
+        }
+        XCTAssertEqual(script.sent.count, count)
+        answer("setup", at: Self.local)
+        try await client.setUp(route, key: nil, consent: Self.approved)
+        XCTAssertEqual(script.sent("setup").count, 1)
+    }
+
+    func testSettingsStartWithTheChosenLocalServer() async {
+        XCTAssertEqual(client.providers, [.ollama, .lmStudio, .openaiCompatible, .anthropicCompatible])
+        for (requested, expected) in [(nil, Endpoint.Provider.ollama), (.lmStudio, .lmStudio), (.openai, .ollama)] as [(Endpoint.Provider?, Endpoint.Provider)] {
+            let setup = EndpointSetup(client: client, provider: requested)
+            setup.load()
+            await wait { setup.isLoaded && !setup.isBusy }
+            XCTAssertEqual(setup.provider, expected)
+            setup.choose(.anthropic)
+            XCTAssertEqual(setup.provider, expected)
+            setup.model = "gpt-oss:120b-cloud"
+            setup.startReview(.save)
+            await wait { setup.notice != nil }
+            XCTAssertNil(setup.review)
+        }
+        let account = client.account
+        XCTAssertEqual(Endpoint.starts(for: account, isSetUp: false).map(\.provider), [.ollama, .lmStudio, .openaiCompatible])
+        XCTAssertEqual(Endpoint.starts(for: account, isSetUp: true).map(\.provider), [nil])
     }
 }
 #endif

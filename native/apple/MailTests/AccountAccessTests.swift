@@ -333,6 +333,43 @@ final class AccountAccessTests: XCTestCase {
 
     // MARK: Removing an account
 
+    func testRemovalDeletesTheSignInAndTheModelKeyIndependently() async throws {
+        let access = try launch()
+        let ben = try await signIn(access, "ben")
+        try vault().store(Data("ben".utf8), for: .init(accountId: ben.id, endpointId: "local"))
+        let others = keychain.names("endpoint.")
+        func signInWithAKey() async throws -> MailAccount {
+            let ana = try await signIn(access, "ana")
+            try vault().store(Data("ana".utf8), for: .init(accountId: ana.id, endpointId: "local"))
+            return ana
+        }
+
+        var ana = try await signInWithAKey()
+        XCTAssertEqual(keychain.names("endpoint.").count, 2)
+        try await access.remove(ana, discard: true, engine: desk)
+        XCTAssertEqual(keychain.names("endpoint."), others)
+        XCTAssertNil(try record(ana))
+
+        ana = try await signInWithAKey()
+        keychain.refuse { action, item in action == .delete && item.hasPrefix("endpoint.") ? errSecInteractionNotAllowed : nil }
+        let keyLeft = await code { try await access.remove(ana, discard: true, engine: desk) }
+        XCTAssertEqual(keyLeft, "cleanup")
+        XCTAssertEqual(desk.mailboxes, [ben])
+        XCTAssertNil(try record(ana), "The sign-in goes anyway")
+        XCTAssertEqual(keychain.names("endpoint.").count, 2)
+        keychain.allow()
+        try await access.remove(ana, discard: true, engine: desk)
+        XCTAssertEqual(keychain.names("endpoint."), others)
+
+        ana = try await signInWithAKey()
+        desk.refusals["disconnect"] = NativeIdentityError.locked
+        let signInLeft = await code { try await access.remove(ana, discard: true, engine: desk) }
+        XCTAssertEqual(signInLeft, "cleanup")
+        XCTAssertNotNil(try record(ana))
+        XCTAssertEqual(keychain.names("endpoint."), others, "The model key goes anyway")
+        XCTAssertNotNil(try record(ben))
+    }
+
     func testARemovalThatFailsHalfwayCanBeFinished() async throws {
         let access = try launch()
         let ana = try await signIn(access, "ana")

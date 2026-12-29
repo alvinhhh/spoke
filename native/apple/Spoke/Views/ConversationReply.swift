@@ -1,6 +1,16 @@
 #if os(macOS)
 import SwiftUI
 
+extension Workspace {
+    var readerEditor: EditorSession? {
+        guard let editor, let thread = editor.replyThread, editor.engine === engine,
+              let row = selectedRow, row.id == selection, row.threadId == thread,
+              row.accountId == editor.account.id, sheet != .drafts,
+              drawsReader || showsSplitReader else { return nil }
+        return editor
+    }
+}
+
 extension EditorSession.ReplySource {
     /// Reuse only the complete pair still on screen. A resumed draft can come
     /// from a different conversation or an older version of the same message.
@@ -25,6 +35,8 @@ struct ConversationReply: View {
     let thread: String
     var besideList = false
     var navigationInset: CGFloat = 10
+    var inReader: CGFloat?
+    var originalHeight: CGFloat?
     @Environment(Workspace.self) private var model
     @Environment(\.colorSchemeContrast) private var contrast
     private var expanded: Bool { session.expandedReply }
@@ -51,7 +63,69 @@ struct ConversationReply: View {
         return min(height, max(base, min(preferred, height - 172)))
     }
 
-    var body: some View {
+    private func composer(height editor: CGFloat, inset: CGFloat, showsBack: Bool, headerVisible: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
+        return ComposeHost(session: session)
+            .environment(\.inlineReply, InlineReplyLayout(resize: { envelope = $0 }, expanded: expanded, leading: inset,
+                originalSubject: source?.message.subject ?? (headerVisible ? visibleOriginal?.subject : nil),
+                headerVisible: headerVisible,
+                hasBackButton: showsBack) {
+                session.expandedReply.toggle()
+            })
+            .frame(height: editor)
+            .clipShape(shape)
+            .overlay {
+                shape.strokeBorder(MailColor.ink.opacity(contrast == .increased ? 0.48 : 0.15), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+            .shadow(color: .black.opacity(0.065), radius: 8, y: 3)
+    }
+
+    private var visibleOriginal: MailMessage? {
+        guard let target = session.replyTarget, target.newer == 0,
+              let latest = model.messages.last(where: { $0.folder != "drafts" }),
+              target.matches(latest) else { return nil }
+        return latest
+    }
+
+    // The thread's ScrollView stays mounted. Only the reply controls beneath
+    // it change, and expansion resizes the same text view.
+    private func inline(height: CGFloat) -> some View {
+        let inset: CGFloat = besideList ? 16 : ConversationPage.inset
+        let space = max(0, height - 14 - (failure == nil ? 0 : 30))
+        // Keep a full signature visible when the addresses wrap onto two lines.
+        let preferred = Self.editorHeight(in: space, comparing: false, envelope: envelope)
+        // If an attachment needs just a few more points, let the folded reply
+        // give them up before making the original scroll.
+        let folded = min(preferred, space - (originalHeight ?? 0))
+        let editor = expanded ? space : min(space, max(276, envelope == .folded ? folded : preferred))
+        let matches = visibleOriginal != nil
+        let ready = (source != nil && originalHeight != nil) || failure != nil
+        return VStack(alignment: .leading, spacing: 0) {
+            if let failure {
+                HStack(spacing: 8) {
+                    Text(verbatim: failure.message).foregroundStyle(MailColor.secondary)
+                    Button("Retry") { retry &+= 1 }.buttonStyle(.plain).foregroundStyle(ComposerStyle.accent)
+                }
+                .font(.callout).padding(.horizontal, inset).frame(height: 30)
+            }
+            // Pinning the parent also moves its attachment into the message header.
+            // Reserve the reply's space until that layout has been measured once.
+            if placed || ready || expanded {
+                composer(height: editor, inset: inset, showsBack: false, headerVisible: matches && !expanded)
+                    .onAppear { placed = true }
+            } else {
+                Color.clear.frame(height: editor)
+            }
+        }
+        .frame(maxWidth: expanded ? 920 : besideList ? 640 + 2 * inset : ConversationPage.width)
+        .padding(.horizontal, besideList ? 8 : ConversationPage.margin)
+        .padding(.bottom, 14)
+        .frame(maxWidth: .infinity)
+        .accessibilityIdentifier("reader.reply")
+    }
+
+    private var detached: some View {
         GeometryReader { area in
             let comparing = source.map { $0.earlier > 0 && session.expandedHistory == ReplyBoundary($0.message) } ?? false
             let top: CGFloat = expanded || area.size.height < 600 ? 36 : DesktopColumns.bar
@@ -60,7 +134,6 @@ struct ConversationReply: View {
             let editor = expanded ? available : Self.editorHeight(in: available, comparing: comparing, envelope: envelope)
             let original = max(0, available - editor)
             let inset: CGFloat = besideList ? 16 : ConversationPage.inset
-            let shape = RoundedRectangle(cornerRadius: 13, style: .continuous)
             VStack(spacing: 0) {
                 if !expanded {
                     ReplyOriginal(session: session, inset: inset, limit: original, source: source,
@@ -70,20 +143,8 @@ struct ConversationReply: View {
                         .clipped()
                 }
                 if placed || expanded {
-                    ComposeHost(session: session)
-                        .environment(\.inlineReply, InlineReplyLayout(resize: { envelope = $0 }, expanded: expanded, leading: inset,
-                            originalSubject: source?.message.subject,
-                            headerVisible: !expanded && source.map { ReplyBoundary($0.message) == visibleHeader } == true,
-                            hasBackButton: showsBack) {
-                            session.expandedReply.toggle()
-                        })
-                        .frame(height: editor)
-                        .clipShape(shape)
-                        .overlay {
-                            shape.strokeBorder(MailColor.ink.opacity(contrast == .increased ? 0.48 : 0.15), lineWidth: 1)
-                                .allowsHitTesting(false)
-                        }
-                        .shadow(color: .black.opacity(0.065), radius: 8, y: 3)
+                    composer(height: editor, inset: inset, showsBack: showsBack,
+                             headerVisible: !expanded && source.map { ReplyBoundary($0.message) == visibleHeader } == true)
                 }
             }
             .frame(maxWidth: expanded ? 920 : besideList ? 640 + 2 * inset : ConversationPage.width)
@@ -115,8 +176,19 @@ struct ConversationReply: View {
         }
         .background(MailColor.paper)
         .accessibilityAddTraits(.isModal)
+    }
+
+    var body: some View {
+        Group {
+            if let inReader {
+                inline(height: inReader)
+            } else {
+                detached
+            }
+        }
         .task(id: [session.replyVersion, retry]) {
             failure = nil
+            source = nil
             do {
                 let original = try await session.original()
                 try Task.checkCancellation()
@@ -144,6 +216,30 @@ enum ReplyScroll {
         let travel = height - viewport.height
         guard viewport.height > 0, travel > 0, viewport.maxY < height - padding - 1 else { return nil }
         return min(1, (max(0, viewport.minY) + viewport.height * 0.8) / travel)
+    }
+}
+
+struct ReplyPageButton: View {
+    let scroll: ScrollViewProxy
+    let next: CGFloat
+    let inset: CGFloat
+
+    var body: some View {
+        Button {
+            scroll.scrollTo("reply.content", anchor: UnitPoint(x: 0, y: next))
+        } label: {
+            HStack(spacing: 4) {
+                Text("Read more")
+                Image(systemName: "chevron.down").imageScale(.small)
+            }
+            .font(.system(size: 12, weight: .medium))
+            .padding(.leading, 10).padding(.trailing, inset / 2)
+            .frame(height: 28)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).foregroundStyle(MailColor.read)
+        .help("Continue reading the original message").accessibilityLabel("Read more of the original message")
+        .desktopIdentifier("reply.continue")
     }
 }
 
@@ -284,21 +380,7 @@ private struct ReplyOriginal: View {
         .frame(idealHeight: height)
         .overlay(alignment: .bottomTrailing) {
             if let nextPage {
-                Button {
-                    scroll.scrollTo("reply.content", anchor: UnitPoint(x: 0, y: nextPage))
-                } label: {
-                    HStack(spacing: 4) {
-                        Text("Read more")
-                        Image(systemName: "chevron.down").imageScale(.small)
-                    }
-                    .font(.system(size: 12, weight: .medium))
-                    .padding(.leading, 10).padding(.trailing, inset / 2)
-                    .frame(height: 28)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).foregroundStyle(MailColor.read)
-                .help("Continue reading the original message").accessibilityLabel("Read more of the original message")
-                .desktopIdentifier("reply.continue")
+                ReplyPageButton(scroll: scroll, next: nextPage, inset: inset)
             }
         }
     }

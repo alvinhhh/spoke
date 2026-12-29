@@ -10,7 +10,7 @@ struct EndpointPanel: View {
     /// Gets a body that the engine has just checked against this draft.
     let onAccept: (String) -> Void
 
-    @State private var showsSettings = false
+    @State private var start: Endpoint.Start?
     @State private var showsChanges = true
     @State private var showsSources = false
 
@@ -51,12 +51,12 @@ struct EndpointPanel: View {
         .onChange(of: draft) { writer.editorChanged() }
         .onChange(of: canEdit) { writer.editorChanged() }
         .onChange(of: spoken) { if let spoken { AccessibilityNotification.Announcement(spoken).post() } }
-        .sheet(isPresented: $showsSettings, onDismiss: writer.reload) { EndpointSettings(client: writer.client) }
+        .sheet(item: $start, onDismiss: writer.reload) { EndpointSettings(client: writer.client, provider: $0.provider) }
     }
 
     private var title: String {
         switch writer.step {
-        case .task, .preparing: return "Write with endpoint"
+        case .task, .preparing: return writer.title
         case .preview: return "Review request"
         case .requesting: return "Request sent"
         case .review, .checking: return "Suggested draft"
@@ -95,14 +95,20 @@ struct EndpointPanel: View {
         } else if let route = writer.route {
             VStack(alignment: .leading, spacing: 6) {
                 EndpointSummary(account: writer.client.account, route: route)
-                Button { showsSettings = true } label: { Text("Change endpoint…").touchTarget() }.buttonStyle(.borderless)
+                choices(isSetUp: true).buttonStyle(.borderless)
             }
             Divider()
             form
         } else {
-            Text("Write with a model provider or local server of your choice. You review every request before it’s sent.")
+            Text(verbatim: EndpointSummary.introduction(for: writer.client.account))
                 .fixedSize(horizontal: false, vertical: true)
-            Button("Set up endpoint…") { showsSettings = true }.buttonStyle(.bordered).largeTouch()
+            choices(isSetUp: false).buttonStyle(.bordered).largeTouch()
+        }
+    }
+
+    private func choices(isSetUp: Bool) -> some View {
+        ForEach(Endpoint.starts(for: writer.client.account, isSetUp: isSetUp)) { item in
+            Button { start = item } label: { Text(item.title).touchTarget() }
         }
     }
 
@@ -120,7 +126,7 @@ struct EndpointPanel: View {
                     .focused(isInstructionFocused)
                     .accessibilityLabel(writer.action.instructionLabel)
             }
-            note(EndpointSummary.caution)
+            note(EndpointSummary.caution(for: writer.client.account))
             if writer.action.needsText, !hasText { Text("Write some text first.").font(.callout) }
             Button("Review request") {
                 isInstructionFocused.wrappedValue = false
@@ -147,7 +153,7 @@ struct EndpointPanel: View {
         excerpt("Instructions", preview.instructions)
         if let scope = scope(of: preview) { note(scope) }
         Divider()
-        EndpointApproval(consent: $writer.consent)
+        EndpointApproval(consent: $writer.consent, isLocalOnly: writer.client.isLocalOnly)
         WrappingLayout(spacing: 8) {
             // No shortcut, so that nobody sends a request by pressing Return.
             Button("Request suggestion", action: writer.submit)
@@ -273,7 +279,18 @@ struct EndpointPanel: View {
 
 /// Where requests go. Shows only what the engine will use, never the address as it was typed.
 struct EndpointSummary: View {
-    static let caution = "Use made-up text only. Don’t enter real mail, passwords or other private details."
+    static func caution(for account: MailAccount) -> String {
+        account.sample ? "Use made-up text only. Don’t enter real mail, passwords or other private details."
+            : "Use a model that runs on this Mac, with cloud forwarding off in the server. Spoke can’t check this."
+    }
+
+    static func introduction(for account: MailAccount) -> String {
+        account.sample ? "Write with your own API key or a local server. You review every request before it’s sent."
+            : "Write with a model in Ollama, LM Studio or another server on this Mac. You review every request before it’s sent."
+    }
+
+    /// What is known about a server on this device, which is only where it is.
+    static let localWarning = "This server is on this device, but it can forward requests to the cloud or charge for them."
 
     let account: MailAccount
     let route: Endpoint.Route
@@ -284,7 +301,7 @@ struct EndpointSummary: View {
                 .fontWeight(.medium)
             Text(verbatim: route.target.baseUrl).font(.callout.monospaced())
             Text(verbatim: "For \(account.email). " + (route.loopback
-                ? "This server is on this device, but it can pass requests on to the cloud." : "Requests leave this device."))
+                ? Self.localWarning : "Requests leave this device."))
                 .font(.callout).foregroundStyle(MailColor.secondary)
         }
         .textSelection(.enabled)
@@ -296,16 +313,24 @@ struct EndpointSummary: View {
 /// Two separate decisions. Both start out off for every operation.
 struct EndpointApproval: View {
     @Binding var consent: Endpoint.Consent
+    let isLocalOnly: Bool
 
     var body: some View {
         Group {
-            Toggle("Allow cloud processing", isOn: $consent.cloud)
+            Toggle(isLocalOnly ? "The model runs on this Mac with cloud forwarding off" : "Allow cloud processing",
+                   isOn: $consent.cloud)
             Toggle("Accept possible charges", isOn: $consent.charges)
         }
         #if os(iOS)
         .frame(minHeight: 44)
         #endif
     }
+}
+
+extension EndpointWriter {
+    private var tool: String { client.isLocalOnly ? "local model" : "model provider" }
+    var title: String { "Write with " + tool }
+    var menuTitle: String { isOpen ? "Hide " + tool : title }
 }
 
 extension ComposerNotice where Trailing == EmptyView {

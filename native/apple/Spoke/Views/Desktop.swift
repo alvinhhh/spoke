@@ -288,6 +288,7 @@ struct DesktopMail: View {
     private var contacts = ContactVisibility()
     @State private var mailboxMenu = false
     @State private var readerWidth: CGFloat = 0
+    @State private var stackedHeight: CGFloat = 0
     @State private var searchSession: UUID?
     private var activatingSearch: Bool { searchSession != nil }
     private var searching: Bool { activatingSearch && !editingSender }
@@ -297,12 +298,13 @@ struct DesktopMail: View {
 
     var body: some View {
         let drafts = model.sheet == .drafts
-        let reading = !split && model.drawsReader && model.selectedRow != nil
+        let reading = !split && (model.drawsReader || model.readerEditor != nil) && model.selectedRow != nil
         let replying = model.editor?.replyThread != nil
+        let detached = replying && model.readerEditor == nil
         GeometryReader { layout in
             // Preserve the user's wide layout when a smaller window needs the room for the message.
             let narrow = DesktopColumns.narrowSplit(width: layout.size.width, mailboxes: mailboxes, split: split)
-            let needsRoom = replying && DesktopColumns.narrowReply(width: layout.size.width, mailboxes: mailboxes)
+            let needsRoom = detached && DesktopColumns.narrowReply(width: layout.size.width, mailboxes: mailboxes)
             let mode: ContactVisibility.Layout = needsRoom ? .narrowReply : (narrow ? .narrowSplit : .standard)
             let contact = contacts.binding(for: mode)
             // Switching mailboxes clears the rows before the first page arrives.
@@ -337,30 +339,43 @@ struct DesktopMail: View {
                     VStack(spacing: 0) {
                         if !showReader || columns.center < DesktopColumns.sideBySide {
                             navigation(reading, columns: columns, contact: contact, empty: empty)
-                            if activatingSearch && !reading {
+                                .disabled(replying)
+                            if activatingSearch && !reading && !replying {
                                 SearchRefinements(editingSender: $editingSender, onApply: activateSearch, onLeave: leaveSearch)
                                     .frame(maxWidth: .infinity, alignment: .trailing)
                                     .padding(.horizontal, 16)
                             }
                         }
-                        mailContent(reading, columns: columns, contact: contact, showReader: showReader)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        // Keep the reader and its text view in one place in the
+                        // hierarchy as the split panes change direction or close.
+                        ZStack(alignment: .bottomTrailing) {
+                            mailContent(reading, columns: columns, contact: contact, showReader: showReader)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            if reading || showReader {
+                                let beside = showReader && columns.center >= DesktopColumns.sideBySide
+                                let stacked = showReader && !beside
+                                ReadingPane(stacked: stacked)
+                                    .frame(width: beside ? min(columns.center, max(440, readerWidth)) : nil,
+                                           height: stacked ? max(366, stackedHeight) : nil)
+                                    .padding(.top, beside ? DesktopColumns.bar : 0)
+                            }
+                        }
+                        .clipped()
                         if !drafts && !reading && !showReader {
                             MailNotice(belowList: true)
                         }
                     }
                     .frame(width: columns.center)
-                    .disabled(replying || drafts)
-                    .accessibilityHidden(replying || drafts)
+                    .disabled(detached || drafts)
+                    .accessibilityHidden(detached || drafts)
                     .opacity(drafts ? 0 : 1)
                     .frame(width: drafts ? columns.center + columns.right : columns.center, alignment: .leading)
                     .overlay {
                         if drafts { draftMailbox(columns) }
                     }
                     .overlay(alignment: .trailing) {
-                        if let session = model.editor, let thread = session.replyThread {
-                            // Keep one editor alive as a divider moves or the window
-                            // narrows. A resumed draft can belong to a different thread.
+                        if detached, let session = model.editor, let thread = session.replyThread {
+                            // A resumed draft can belong to a different conversation.
                             let besideList = split && columns.center >= DesktopColumns.sideBySide
                                 && !session.expandedReply && readerWidth >= 440
                                 && model.selection?.accountId == session.account.id
@@ -413,8 +428,9 @@ struct DesktopMail: View {
         .onChange(of: model.folder) { leaveSearch() }
         .onChange(of: model.selection) { if model.selection == nil { model.readerPresented = false } }
         .onChange(of: split, initial: true) { old, value in
+            if old != value && !value { model.readerPresented = model.readerEditor != nil }
             model.showsSplitReader = value
-            if old != value { model.readerPresented = false }
+            if old != value && value { model.readerPresented = false }
         }
     }
 
@@ -476,6 +492,7 @@ struct DesktopMail: View {
                         MailList()
                     }
                     .frame(minWidth: list.minimum, idealWidth: list.ideal, maxWidth: list.maximum)
+                    .disabled(model.editor != nil)
                     .ignoresSafeArea(.container, edges: .top)
                     VStack(spacing: 0) {
                         HStack(spacing: 6) {
@@ -489,7 +506,8 @@ struct DesktopMail: View {
                             if !contact.wrappedValue { showContactButton(contact) }
                         }
                         .padding(.horizontal, 22).frame(height: DesktopColumns.bar)
-                        ReadingPane()
+                        .disabled(model.editor != nil)
+                        Color.clear
                     }
                     .frame(minWidth: 440, maxWidth: .infinity, maxHeight: .infinity)
                     .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { readerWidth = $0 }
@@ -501,19 +519,16 @@ struct DesktopMail: View {
                     // room for the message even at the smallest window height.
                     DesktopInbox(model: model, compact: compact, covered: model.editor?.replyThread != nil)
                         .frame(minHeight: 105, idealHeight: 180)
-                    ReadingPane(stacked: true)
+                        .disabled(model.editor != nil)
+                    Color.clear
                         .frame(maxWidth: .infinity, minHeight: 366, maxHeight: .infinity)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { stackedHeight = $0 }
                 }
             }
         } else {
-            ZStack {
-                DesktopInbox(model: model, compact: compact, covered: reading || model.editor?.replyThread != nil)
-                    .allowsHitTesting(!reading)
-                    .accessibilityHidden(reading)
-                if reading {
-                    ReadingPane()
-                }
-            }
+            DesktopInbox(model: model, compact: compact, covered: reading || model.editor?.replyThread != nil)
+                .allowsHitTesting(!reading)
+                .accessibilityHidden(reading)
         }
     }
 

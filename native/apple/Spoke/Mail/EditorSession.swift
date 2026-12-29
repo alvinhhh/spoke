@@ -172,7 +172,7 @@ final class EditorSession: Identifiable {
     #endif
     let input = ComposerInput()
     let deviceWriter: DeviceWriting
-    /// Only for sample accounts.
+    /// Connected accounts can only use a server on this Mac.
     private(set) var endpointWriter: EndpointWriter?
     /// Only for sample replies on a phone.
     private(set) var pairedWriter: PairedWriter?
@@ -302,7 +302,7 @@ final class EditorSession: Identifiable {
         replyThread = draft.threadId
         self.isForward = isForward && draft.threadId == nil
         if existing { lastSaved = draft; status.save = .saved }
-        if account.sample, let endpointKeys {
+        if EndpointClient.isOffered(for: account), let endpointKeys {
             let client = EndpointClient(account: account, engine: engine, keys: endpointKeys)
             endpointWriter = EndpointWriter(client: client) { [weak self] in
                 guard let self, !self.busy, !self.inOutbox else { return nil }

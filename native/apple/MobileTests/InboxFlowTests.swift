@@ -1094,6 +1094,45 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testImageVisitsFollowExplicitOpensEvenWithMarkAsReadOff() async throws {
+        try await withInbox { mail, _ in
+            mail.markReadOnOpen = false
+            mail.selectConversation(quote, besideList: false)
+            try await settle(mail)
+            XCTAssertTrue(mail.mobileThread)
+            XCTAssertEqual(mail.imageVisit, quote)
+            mail.leaveReader()
+            XCTAssertNil(mail.imageVisit)
+
+            mail.showsSplitReader = true
+            mail.open(weekend)
+            try await settle(mail)
+            XCTAssertNil(mail.imageVisit, "Prefetching a split preview must not load remote images")
+            mail.selectConversation(weekend, besideList: true)
+            try await settle(mail)
+            XCTAssertFalse(mail.mobileThread)
+            XCTAssertEqual(mail.imageVisit, weekend)
+            mail.open(quote)
+            try await settle(mail)
+            XCTAssertNil(mail.imageVisit)
+        }
+    }
+
+    func testLeavingBeforeTheReaderAppearsCancelsTheImageVisit() async throws {
+        try await withInbox { mail, _ in
+            mail.selectConversation(quote, besideList: false)
+            mail.leaveReader()
+            mail.selectConversation(weekend, besideList: false)
+            try await settle(mail)
+            XCTAssertEqual(mail.imageVisit, weekend)
+            XCTAssertTrue(mail.messages.allSatisfy { $0.accountId == weekend.accountId })
+            let stale = mail.imageScope(for: weekend)
+            mail.leaveReader()
+            mail.allowVisibleImages(in: stale)
+            XCTAssertNil(mail.imageVisit)
+        }
+    }
+
     func testSearchLeavesTheCompactReader() async throws {
         try await withInbox { mail, _ in
             mail.open(quote, showMobile: true)

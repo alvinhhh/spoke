@@ -63,7 +63,7 @@ struct ComposerView: View {
     /// Names the message `showOriginal` opens. Nil while that is not known.
     let replyTarget: ReplyTarget?
     let reviewConversation: (() -> Void)?
-    /// Only for sample accounts.
+    /// Connected accounts can only use a server on this Mac.
     let endpoint: EndpointWriter?
     /// Only for sample replies on a phone.
     let paired: PairedWriter?
@@ -1960,7 +1960,7 @@ private struct ComposerContent: View {
                     }
                 }
                 if let endpoint = host.endpoint {
-                    Button(endpoint.isOpen ? "Hide endpoint" : "Write with endpoint") {
+                    Button(endpoint.menuTitle) {
                         if endpoint.isOpen {
                             endpoint.close()
                         } else {

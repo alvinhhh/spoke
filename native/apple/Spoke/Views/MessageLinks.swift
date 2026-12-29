@@ -147,10 +147,13 @@ struct LinkReview: Identifiable, RedactedLink {
     private let originalPosition: String?
 
     init?(_ message: MailMessage) {
-        let destinations = LinkDestination.all(in: message)
+        self.init(rendering: message)
         guard !destinations.isEmpty else { return nil }
+    }
+
+    fileprivate init(rendering message: MailMessage) {
         source = Source(message)
-        self.destinations = destinations
+        destinations = LinkDestination.all(in: message)
         originalPosition = nil
     }
 
@@ -458,13 +461,16 @@ struct LinkedMessageText: View {
     let record: MailMessage
     let destinations: [LinkDestination]
     var searchHit: NSRange? = nil
+    var pictures: [ReaderPicture] = []
+    var pictureWidth: CGFloat = 0
     @State private var review: LinkReview?
     @Environment(\.dynamicTypeSize) private var size
     @Environment(\.legibilityWeight) private var weight
 
     var body: some View {
         let content = LinkedText.Content(source: .init(record), destinations: destinations, runs: record.bodyRuns ?? [],
-                                         searchHit: searchHit, size: size, weight: weight)
+                                         searchHit: searchHit, size: size, weight: weight,
+                                         pictures: pictures, pictureWidth: pictureWidth)
         LinkedText(record: record, content: content) { shown, destination in
             guard let current = shown.confirmed(destination, in: model.messages, selection: model.selection) else { return }
             review = shown.only(current)
@@ -481,6 +487,8 @@ struct LinkedText {
         var searchHit: NSRange? = nil
         var size = DynamicTypeSize.large
         var weight: LegibilityWeight? = nil
+        var pictures: [ReaderPicture] = []
+        var pictureWidth: CGFloat = 0
     }
 
     let record: MailMessage
@@ -499,7 +507,7 @@ struct LinkedText {
             choose = text.choose
             guard content != text.content else { return nil }
             content = text.content
-            review = LinkReview(text.record)
+            review = LinkReview(rendering: text.record)
             return review
         }
 
@@ -563,6 +571,8 @@ struct LinkedText {
                 #endif
             }
         }
+        // Apply UTF-16 link and style ranges before introducing attachment characters.
+        ReaderPicture.insert(content.pictures, into: result, width: content.pictureWidth)
         return result
     }
 

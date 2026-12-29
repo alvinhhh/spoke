@@ -163,6 +163,59 @@ final class ReaderActionFlowTests: XCTestCase {
         }
     }
 
+    func testCompactImageVisitWaitsForPresentationAndFollowsTheRequestedThreadOnly() async throws {
+        try await withInbox { mail, _ in
+            let key = try XCTUnwrap(mail.selection)
+            let messages = mail.messages
+            mail.messages = []
+            let first = try XCTUnwrap(mail.beginThreadRead(key, showMobile: true))
+            let refreshed = try XCTUnwrap(mail.beginThreadRead(key, showMobile: false))
+            mail.finishThreadRead(.success(messages), for: key, generation: first)
+            XCTAssertNil(mail.imageVisit)
+            XCTAssertFalse(mail.mobileThread)
+            mail.finishThreadRead(.success(messages), for: key, generation: refreshed)
+            XCTAssertTrue(mail.mobileThread)
+            XCTAssertEqual(mail.imageVisit, key)
+            mail.leaveReader()
+            let cancelled = try XCTUnwrap(mail.beginThreadRead(key, showMobile: true))
+            mail.leaveReader()
+            mail.finishThreadRead(.success(messages), for: key, generation: cancelled)
+            XCTAssertNil(mail.imageVisit)
+            XCTAssertFalse(mail.mobileThread)
+        }
+    }
+
+    func testCompactImageVisitDoesNotAdoptChangedSettingsWhileWaitingForMail() async throws {
+        try await withInbox { mail, _ in
+            let key = try XCTUnwrap(mail.selection)
+            let messages = mail.messages
+            mail.messages = []
+            _ = try XCTUnwrap(mail.beginThreadRead(key, showMobile: true))
+            mail.readerImageChanges[key.accountId, default: 0] &+= 1
+            let refreshed = try XCTUnwrap(mail.beginThreadRead(key, showMobile: false))
+            mail.finishThreadRead(.success(messages), for: key, generation: refreshed)
+            XCTAssertTrue(mail.mobileThread)
+            XCTAssertNil(mail.imageVisit)
+        }
+    }
+
+    func testReadingNewMailExplicitlyGrantsAnImageVisitInSplitView() async throws {
+        try await withInbox { mail, _ in
+            let row = try XCTUnwrap(mail.rows.first { $0.threadId == "quote" && $0.accountId == "work" })
+            mail.open(row.id)
+            try await ready { mail.messages.last?.id == "q2" }
+            let latest = mail.messages
+            mail.showsSplitReader = true
+            mail.messages = Array(latest.prefix(1))
+            let generation = try XCTUnwrap(mail.beginThreadRead(row.id, showMobile: false))
+            mail.finishThreadRead(.success(latest), for: row.id, generation: generation)
+            XCTAssertTrue(mail.hasNewMessage)
+            XCTAssertNil(mail.imageVisit)
+            ReaderHistory().readLatest(in: mail)
+            XCTAssertEqual(mail.imageVisit, row.id)
+        }
+    }
+
     func testDoneWaitsForNewMessageAcrossCommandSwipeDirectAndFilingActions() async throws {
         try await withInbox { mail, _ in
             let row = try XCTUnwrap(mail.rows.first { $0.threadId == "quote" && $0.accountId == "work" })

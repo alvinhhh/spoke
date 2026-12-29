@@ -99,6 +99,7 @@ struct AccountSettings: View {
                        ? "AI settings…" : "Set up AI…") { panel = .ai }
                 action("Tracking and receipts…") { panel = .tracking }
             }
+            Section("Images") { ReaderImagesSettings(account: account).id(account.id) }
             Section("Inbox") {
                 action("Auto-labels…") { panel = .labels }
                 action("Achievements…") { panel = .achievements }

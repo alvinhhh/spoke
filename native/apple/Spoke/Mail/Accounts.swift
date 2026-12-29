@@ -118,7 +118,7 @@ final class AccountAccess {
 
     private static let lateResultWindow: TimeInterval = 3600
 
-    /// The only thing a sample account can have in the vault.
+    /// The only thing a sample account can have in the vault. A connected one has its sign-in as well.
     let endpointKeys: EndpointKeys
     private let host: AccountHost
     private var active = [String: NativeToken]()
@@ -499,6 +499,9 @@ final class AccountAccess {
             do { try await endpointKeys.forget(id) } catch { if hasEndpoint { throw MailFailure(code: "cleanup") } }
             return
         }
+        // Neither deletion waits for the other one to succeed.
+        var isClean = true
+        do { try await endpointKeys.forget(id) } catch { isClean = false }
         do {
             if isUnreadable {
                 let remaining = try await accounts(engine)
@@ -508,7 +511,8 @@ final class AccountAccess {
                 try host.identity.disconnectMicrosoft(clientId: record.client, subject: record.subject)
             }
             try await vault { try $0.remove(accountId: id) }
-        } catch { throw MailFailure(code: "cleanup") }
+        } catch { isClean = false }
+        guard isClean else { throw MailFailure(code: "cleanup") }
     }
 
     private func leftovers(keeping accounts: [MailAccount]) async throws -> [KeyVault.Item] {

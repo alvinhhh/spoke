@@ -170,6 +170,20 @@ final class SettingsPaneTests: XCTestCase {
         XCTAssertTrue(SettingsSearch("unknown option", hasAccount: true).isEmpty)
     }
 
+    func testSettingsSearchFindsAIByToolAndServer() {
+        for query in ["AI", "set up AI", "turn on Apple Intelligence", "Ollama", "LM Studio", "lmstudio", "local model", "local templates", "ChatGPT"] {
+            XCTAssertEqual(SettingsSearch(query, hasAccount: true).pages, [.ai], query)
+        }
+    }
+
+    func testSettingsSearchFindsRemoteImagesInMail() {
+        for query in ["remote images", "load pictures", "images senders"] {
+            XCTAssertEqual(SettingsSearch(query, hasAccount: true).pages, [.mail], query)
+        }
+        XCTAssertEqual(SettingsSearch("tracking", hasAccount: true).pages, [.mail, .delivery])
+        XCTAssertEqual(SettingsSearch("image service", hasAccount: true).pages, [.delivery])
+    }
+
     func testSettingsSearchKeepsShortcutContextAndAlternativeKeysSeparate() {
         func rows(_ query: String) -> [ShortcutGuide.Row] {
             SettingsSearch(query, hasAccount: true).shortcuts.flatMap(\.rows)

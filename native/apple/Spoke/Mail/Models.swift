@@ -173,6 +173,17 @@ struct AttachmentInfo: Codable, Equatable, Sendable {
     }
 }
 
+struct PictureLayout: Codable, Equatable, Sendable {
+    struct Item: Codable, Equatable, Sendable {
+        let offset: Int
+        let alt: String
+        let remote: Bool
+    }
+    let version: String
+    let sender: String?
+    let items: [Item]
+}
+
 struct MailMessage: Codable, Equatable, Identifiable, Sendable {
     let id, accountId, threadId, internetId, inReplyTo: String
     let references: [String]
@@ -214,6 +225,15 @@ struct MailMessage: Codable, Equatable, Identifiable, Sendable {
     var webLinks: [MessageLink]? = nil
     var remoteImages: Int? = nil
     var suspectedTrackers: Int? = nil
+    var pictures: PictureLayout? = nil
+    var imagesScanned: Bool? = nil
+    var needsImageRefresh: Bool {
+        guard pictures == nil, imagesScanned != true, folder != "drafts" else { return false }
+        return (remoteImages ?? 0) > (suspectedTrackers ?? 0) || attachments.contains {
+            let mime = $0.mime.prefix { $0 != ";" }.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return ["image/jpeg", "image/jpg", "image/png", "image/webp", "image/gif"].contains(mime)
+        }
+    }
     var receiptRequested: Bool? = nil
     var canReplyAll: Bool? = nil
     let folder: String
@@ -228,7 +248,7 @@ struct MessageLoad: Equatable, Sendable {
 
     init?(_ message: MailMessage, account: MailAccount) {
         guard !account.sample, message.accountId == account.id, message.folder != "drafts",
-              message.labels.contains("spoke:body-unavailable"),
+              message.labels.contains("spoke:body-unavailable") || message.needsImageRefresh,
               [account.id, message.threadId, message.id].allSatisfy({
                   !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
               }),
@@ -635,7 +655,7 @@ struct MailFailure: LocalizedError, Equatable, Sendable {
         case "chooseSender": return "Choose a From address."
         case "senderUnavailable": return "This address can no longer send through this account."
         case "conflict": return "This item changed. Refresh and review it before continuing."
-        case "cleanup": return "The account was removed. Spoke will retry deleting its saved sign-in."
+        case "cleanup": return "The account was removed. Spoke will retry deleting its saved credentials."
         case "unsent": return "This account has unsent drafts or queued mail."
         case "uncertain": return "Delivery is uncertain. Check Sent before trying again."
         case "rateLimited": return "The provider asked Spoke to wait. Refresh will resume later."

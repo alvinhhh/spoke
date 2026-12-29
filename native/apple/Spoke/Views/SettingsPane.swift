@@ -176,71 +176,29 @@ private struct SettingsHome: View {
 #endif
 
 struct AISettings: View {
-    @Environment(Workspace.self) var model
-    @Environment(\.dismiss) var dismiss
+    @Environment(Workspace.self) private var model
+    @Environment(\.dismiss) private var dismiss
     let account: MailAccount
-    @State private var busy = false
-    @State private var failure: String?
     @State private var style = false
-    @State private var availability: DeviceModelError?
-    @State private var checkedDevice = false
-    @State private var endpoint = false
-    private var device: Bool { model.deviceMailboxes.contains(account.id) }
     #if os(macOS)
     @State private var chatGPT = false
     #endif
-    private var enabled: Bool { model.enabledAI.contains(account.id) }
 
     var body: some View {
-        SheetFrame(enabled || device ? "AI settings" : "Set up AI", done: { dismiss() }) {
+        SheetFrame("AI settings", done: { dismiss() }) {
             Form {
                 Section("Account") { Text(account.email).mailAddressLayout().textSelection(.enabled) }
-                Section {
-                    Label("Local templates", systemImage: "internaldrive")
-                    Text("Drafts and summaries use the open conversation on this device.").font(.callout).foregroundStyle(.secondary)
-                    Button(enabled ? "Disable and erase style" : "Use local templates", role: enabled ? .destructive : nil) {
-                        busy = true
-                        Task {
-                            defer { busy = false }
-                            do { try await model.setLocal(!enabled, for: account.id); dismiss() }
-                            catch { failure = "Couldn’t update this account. Try again." }
-                        }
-                    }
-                }
-                if enabled {
-                    Section {
+                Section("On this device") {
+                    AIToggles(account: account)
+                    if model.enabledAI.contains(account.id) {
                         Button("Writing style and prepared replies…") {
                             model.forgetPrepared(for: account.id)
                             style = true
                         }
                     }
                 }
-                Section {
-                    Label("Apple Intelligence", systemImage: "cpu")
-                    Text("Draft or rewrite text on this device. Replies can include this conversation. Attachments stay out of the request.")
-                        .font(.callout).foregroundStyle(MailColor.secondary)
-                    if let availability {
-                        Text(availability.localizedDescription).foregroundStyle(MailColor.secondary).font(.callout)
-                    }
-                    if !checkedDevice {
-                        ProgressView().controlSize(.small)
-                    } else if device || availability == nil {
-                        Button(device ? "Turn off Apple Intelligence" : "Use Apple Intelligence") {
-                            busy = true
-                            Task {
-                                defer { busy = false }
-                                do { try await model.allowDevice(!device, for: account.id); dismiss() }
-                                catch { failure = "Couldn’t update this account. Try again." }
-                            }
-                        }
-                    }
-                }
-                if account.sample {
-                    Section {
-                        Button("AI endpoint…") { endpoint = true }
-                    } footer: {
-                        Text("Write with your own API key or a local server. You review every request before it’s sent.")
-                    }
+                if EndpointClient.isOffered(for: account) {
+                    Section(ModelServerControls.title(for: account)) { ModelServerControls(account: account) }
                 }
                 #if os(macOS)
                 if account.sample {
@@ -251,25 +209,178 @@ struct AISettings: View {
                     }
                 }
                 #endif
-                if !enabled && !device { Button("Skip") { dismiss() } }
-                if let failure { Text(failure).foregroundStyle(.red) }
-            }.formStyle(.grouped).disabled(busy)
-        }
-        .task(id: account.id) {
-            availability = await DeviceModel().unavailableReason
-            checkedDevice = true
+            }.formStyle(.grouped)
         }
         .sheet(isPresented: $style, onDismiss: {
             Task { await model.refreshPreparation(for: account.id) }
         }) { StyleSettings(account: account) }
-        .sheet(isPresented: $endpoint) {
-            if let engine = model.engine {
-                EndpointSettings(client: EndpointClient(account: account, engine: engine, keys: model.access.endpointKeys))
-            }
-        }
         #if os(macOS)
         .sheet(isPresented: $chatGPT) { ChatGPTSettings(account: account) }
         #endif
+    }
+}
+
+/// Turns the two built-in writing tools of one account on and off, in a form or on a settings page.
+struct AIToggles: View {
+    @Environment(Workspace.self) private var model
+    let account: MailAccount
+    var busy = false
+    @State private var availability: DeviceModelError?
+    @State private var checkedDevice = false
+    @State private var updating = false
+    @State private var erasing = false
+    @State private var failure: String?
+
+    private var device: Bool { model.deviceMailboxes.contains(account.id) }
+    private var templates: Bool { model.enabledAI.contains(account.id) }
+
+    var body: some View {
+        Toggle(isOn: Binding(get: { device }, set: { on in
+            update { try await model.allowDevice(on, for: account.id) }
+        })) {
+            label("Apple Intelligence", availability?.localizedDescription
+                  ?? "Drafts and rewrites on this device. Replies can use the open conversation, but not its attachments.")
+        }
+        // It can always be turned off.
+        .disabled(busy || updating || !device && (!checkedDevice || availability != nil))
+        .accessibilityIdentifier("ai.device")
+        .task(id: account.id) {
+            availability = await DeviceModel().unavailableReason
+            checkedDevice = true
+        }
+        Toggle(isOn: Binding(get: { templates }, set: { on in
+            if on { update { try await model.setLocal(true, for: account.id) } } else { erasing = true }
+        })) {
+            label("Local templates", "Basic drafts and summaries of the open conversation, without a model.")
+        }
+        .disabled(busy || updating)
+        .accessibilityIdentifier("ai.templates")
+        .mailPrompt("Turn off local templates?", isPresented: $erasing, titleVisibility: .visible) {
+            MailPromptAction("Turn off and erase style", role: .destructive) {
+                update { try await model.setLocal(false, for: account.id) }
+            }
+            MailPromptAction("Cancel", role: .cancel) {}
+        } message: {
+            Text("This erases the writing style saved for \(account.email).").mailAddressLayout()
+        }
+        if let failure { ComposerNotice(symbol: "exclamationmark.triangle", text: failure, isProblem: true) }
+    }
+
+    private func label(_ title: String, _ details: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+            Text(details).font(.callout).foregroundStyle(MailColor.secondary)
+                .multilineTextAlignment(.leading).fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func update(_ change: @escaping @MainActor () async throws -> Void) {
+        guard !updating else { return }
+        updating = true
+        failure = nil
+        Task {
+            defer { updating = false }
+            do { try await change() } catch {
+                let text = "Couldn’t update this account. Try again."
+                failure = text
+                AccessibilityNotification.Announcement(text).post()
+            }
+        }
+    }
+}
+
+/// The model server of one account and the ways to set it up, in a form or on a settings page.
+/// Reading the status contacts nobody, so it never says that a server is running.
+struct ModelServerControls: View {
+    @Environment(Workspace.self) private var model
+    let account: MailAccount
+    var busy = false
+    var isPage = false
+    @State private var saved: Endpoint.Saved?
+    @State private var isLoaded = false
+    @State private var problem: String?
+    @State private var reads = 0
+    @State private var start: Endpoint.Start?
+
+    static func title(for account: MailAccount) -> String { account.sample ? "Model provider" : "Local model server" }
+
+    private var client: EndpointClient? {
+        model.engine.map { EndpointClient(account: account, engine: $0, keys: model.access.endpointKeys) }
+    }
+
+    var body: some View {
+        status
+            .task(id: reads) { await read() }
+            .sheet(item: $start, onDismiss: { reads += 1 }) { start in
+                if let client { EndpointSettings(client: client, provider: start.provider) }
+            }
+        if isLoaded {
+            ForEach(Endpoint.starts(for: account, isSetUp: saved != nil)) { item in
+                button(item.title, item.symbol) { start = item }
+            }
+        } else if problem != nil {
+            button("Try again", "arrow.clockwise") { reads += 1 }
+        }
+        if !account.sample {
+            details("ChatGPT, Claude and other cloud providers work only with the sample inbox.")
+        }
+    }
+
+    private var status: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            if let problem {
+                ComposerNotice(symbol: "exclamationmark.triangle", text: problem, isProblem: true)
+            } else if !isLoaded {
+                ProgressView().controlSize(.small)
+            } else if let saved {
+                let route = saved.route
+                Text(verbatim: "\(route.target.provider.title) · \(route.target.model)").fontWeight(.medium)
+                Text(verbatim: route.target.baseUrl).font(.callout.monospaced())
+                if saved.isUsable {
+                    details("In the composer, choose Writing tools, then \(account.sample ? "Write with model provider" : "Write with local model").")
+                    details(route.loopback ? EndpointSummary.localWarning : "Requests leave this device.")
+                } else {
+                    ComposerNotice(symbol: "exclamationmark.triangle", text: Endpoint.unusable, isProblem: true)
+                }
+            } else {
+                details(EndpointSummary.introduction(for: account))
+            }
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .textSelection(.enabled)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("ai.server")
+    }
+
+    private func details(_ text: String) -> some View {
+        Text(verbatim: text).font(.callout).foregroundStyle(MailColor.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    @ViewBuilder private func button(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
+        let button = Button(action: action) { Label(title, systemImage: symbol) }.disabled(busy)
+        #if os(macOS)
+        if isPage { button.buttonStyle(SettingsRowStyle()) } else { button }
+        #else
+        button
+        #endif
+    }
+
+    private func read() async {
+        guard let client else {
+            problem = "Couldn’t open this account. Try again."
+            return
+        }
+        do {
+            let found = try await client.saved()
+            guard !Task.isCancelled else { return }
+            (saved, isLoaded, problem) = (found, true, nil)
+        } catch {
+            guard !Task.isCancelled else { return }
+            (saved, isLoaded, problem) = (nil, false, Endpoint.explain(error, during: .settings))
+        }
     }
 }
 

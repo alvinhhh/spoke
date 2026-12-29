@@ -1387,19 +1387,26 @@ internal sealed partial class Workspace
         if (inside) Enter(reading);
     }
 
+    // Even if the user chooses Keep open, the old ticket can no longer be used.
+    private void RetireSendTicket(Outgoing item)
+    {
+        if (notice.ActionButton is Button { Tag: Reversal { Send: { } named } } && named.Matches(item))
+            notice.IsOpen = false;
+        if (last is Reversal { Send: { } send } && send.Matches(item))
+        {
+            last = null;
+            UpdateCommands();
+        }
+    }
+
     private async Task Reopen(Outgoing item, Func<bool>? here = null, Func<Task<bool>>? verify = null)
     {
         var store = mail;
         var editor = composer;
-        var undo = last;
         var draft = await outboxEdits.Cancel(store, item, verify);
-        if (closing || store != mail) return;
-        if (ReferenceEquals(last, undo) && undo is Reversal { Send: { } send } && send.Matches(item))
-        {
-            last = null;
-            if (notice.ActionButton is Button action && ReferenceEquals(action.Tag, undo)) notice.IsOpen = false;
-            UpdateCommands();
-        }
+        if (store != mail) return;
+        RetireSendTicket(item);
+        if (closing) return;
         await Rewrite(store, editor, draft, here == null ? null : (item, here));
     }
 
@@ -1427,20 +1434,15 @@ internal sealed partial class Workspace
         {
             refusal = OutboxEdits.TimeIssue(e);
         }
-        if (closing || store != mail) return;
+        if (store != mail) return;
+        if (moved != null) RetireSendTicket(item);
+        if (closing) return;
         if (moved == null)
         {
             if (Scope.Any(a => a.Id == item.AccountId)) Notify(refusal, InfoBarSeverity.Warning);
         }
         else
         {
-            // The earlier ticket is gone, and with it the Undo and the notice that named it.
-            if (notice.ActionButton is Button { Tag: Reversal { Send: { } named } } && named.Matches(item)) notice.IsOpen = false;
-            if (last is Reversal { Send: { } send } && send.Matches(item))
-            {
-                last = null;
-                UpdateCommands();
-            }
             // Said only while the mailbox of this message is still the one on screen.
             if (Scope.Any(a => a.Id == moved.AccountId))
                 Notify(moved.FilingNote.Length == 0 ? $"Sends {When(moved.Due)}." : $"Sends {When(moved.Due)} · {moved.FilingNote}.");
@@ -1468,7 +1470,9 @@ internal sealed partial class Workspace
         if (!await outboxEdits.Abandon(store, item, send.InternetId, async () =>
             await Ask("Edit this message again?", "The provider may already have delivered it. Check Sent first. Sending it again can deliver a second copy.",
                 "Edit again", safe: false) && store == mail && ReferenceEquals(composer, editor))) return;
-        if (closing || store != mail) return;
+        if (store != mail) return;
+        RetireSendTicket(item);
+        if (closing) return;
         await Rewrite(store, editor, await store.OpenDraft(item.AccountId, item.DraftId));
     }
 

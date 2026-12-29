@@ -665,6 +665,119 @@ class SendUndoTest {
         }
     }
 
+    @Test fun aWindowOpenedBeforeTakeBackFinishesRefreshesWithoutWaitingForAPoll() = runTest {
+        for (action in takeBacks) for (lost in listOf(false, true)) with(ClosingWindow(this, action)) {
+            holdStore()
+            // Only the save stays parked. The edit lock must hold up the take-back but let reads pass.
+            store.holding = false
+            if (lost) host.fake.loseReply += op
+            tap(); runCurrent()
+            assertStillQueued()
+            window.cancel(); runCurrent()
+
+            val next = open(host)
+            next.narrow("work")
+            val visible = backgroundScope.launch { next.foreground() }
+            runCurrent()
+            assertStillQueued()
+            assertEquals(action, listOf(queued), next.shownOutbox)
+            assertTrue(action, next.shownDrafts.isEmpty())
+            val reads = host.fake.operations("mailboxOverview").size
+
+            releaseStore()
+            assertEquals(action, 1, host.fake.operations(op).size)
+            assertEquals(action, reads + 1, host.fake.operations("mailboxOverview").size)
+            assertTrue(action, next.outbox.isEmpty())
+            assertEquals(action, "work", next.filter)
+            assertEquals(action, listOf(draft.accountId to draft.id), next.shownDrafts.map { it.accountId to it.id })
+            assertNull(next.editor)
+            assertNull(next.notice)
+            assertNothingShown()
+            visible.cancel()
+        }
+    }
+
+    @Test fun aNewWindowSeesTheRescheduledTicketEvenWhenTheAnswerIsLost() = runTest {
+        for (lost in listOf(false, true)) with(ClosingWindow(this, "Cancel and edit")) {
+            holdStore()
+            store.holding = false
+            if (lost) host.fake.loseReply += "rescheduleSend"
+            vm.reschedule(queued, NOW + 7200)
+            test.runCurrent()
+            window.cancel()
+            val next = open(host)
+            assertEquals(queued, next.outbox.single())
+            val reads = host.fake.operations("mailboxOverview").size
+
+            releaseStore()
+            val moved = next.outbox.single()
+            assertEquals(NOW + 7200, moved.due)
+            assertNotEquals(queued.ticket, moved.ticket)
+            assertEquals(1, host.fake.operations("rescheduleSend").size)
+            assertEquals(reads + 1, host.fake.operations("mailboxOverview").size)
+            assertEquals(moved.due, host.scheduled.last())
+            assertNull(next.notice)
+            assertNull(next.editor)
+            assertNothingShown()
+        }
+    }
+
+    @Test fun aSendCallbackFromAClosedWindowCannotSubmitTheDraft() = runTest {
+        val host = testHost()
+        val window = CoroutineScope(backgroundScope.coroutineContext + Job())
+        val vm = open(host, window)
+        val draft = prepare(vm, "For review")
+        advanceTimeBy(2000)
+        runCurrent()
+        val editor = requireNotNull(vm.editor)
+        window.cancel()
+        vm.send(editor, draft.revision)
+        runCurrent()
+        assertTrue(host.fake.operations("queue").isEmpty())
+        assertEquals(draft, host.fake.drafts[draft.id])
+        assertNull(vm.notice)
+    }
+
+    @Test fun sendingFromAClosingWindowRefreshesTheReplacementAndKeepsTheWake() = runTest {
+        for (lost in listOf(false, true)) for (due in listOf(null, NOW + 3600)) {
+            val store = HeldStore()
+            val host = TestHost(backgroundScope, store) { 0 }
+            val window = CoroutineScope(backgroundScope.coroutineContext + Job())
+            val vm = open(host, window)
+            val draft = prepare(vm, "Travel", due = due)
+            advanceTimeBy(2000)
+            runCurrent()
+            assertEquals(draft.id, host.fake.drafts[draft.id]?.id)
+            store.holding = true
+            backgroundScope.launch { host.engine.save(Draft("earlier", "personal", subject = "Earlier", revision = 1)) }
+            runCurrent()
+            store.holding = false
+            if (lost) host.fake.loseReply += "queue"
+            vm.send()
+            runCurrent()
+            window.cancel()
+            val next = open(host)
+            next.narrow("work")
+            runCurrent()
+            assertTrue(next.outbox.isEmpty())
+            assertEquals(draft.id, next.shownDrafts.single().id)
+            val reads = host.fake.operations("mailboxOverview").size
+
+            store.release()
+            runCurrent()
+            assertEquals(1, host.fake.operations("queue").size)
+            assertEquals(reads + 1, host.fake.operations("mailboxOverview").size)
+            assertTrue(next.shownDrafts.isEmpty())
+            val sent = next.shownOutbox.single()
+            assertEquals(draft.id, sent.draftId)
+            assertEquals(due ?: NOW + 10, sent.due)
+            assertTrue(sent.due in host.scheduled)
+            assertNull(vm.notice)
+            assertNull(next.notice)
+            assertNull(next.editor)
+        }
+    }
+
     @Test fun aFailedTakeBackReportsNothingToAClosedWindow() = runTest {
         for (action in takeBacks) for (code in listOf("conflict", "sending", "storage")) with(ClosingWindow(this, action)) {
             holdStore()

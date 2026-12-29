@@ -408,8 +408,9 @@ internal sealed partial class Workspace : Window
         {
             if (outboxEdits.Busy)
             {
-                if (await outboxEdits.Drain() is not string issue) continue;
-                Notify(issue, InfoBarSeverity.Warning);
+                var result = await outboxEdits.Drain();
+                if (result.Issue == null) continue;
+                Notify(result.Message(), InfoBarSeverity.Warning);
                 await next.Mail.DisposeAsync();
                 return;
             }
@@ -592,29 +593,43 @@ internal sealed partial class Workspace : Window
             await changes.WhenIdle;
         }
         bool leave;
+        OutboxEdits.Receipt receipt = default;
         try
         {
-            leave = await outboxEdits.CanClose(FinishEdits, ReadyToClose, issue => Notify(issue, InfoBarSeverity.Warning));
+            leave = await outboxEdits.CanClose(FinishEdits, ReadyToClose, result => receipt = result);
         }
         catch (Exception e)
         {
-            Notify(Explain(e), InfoBarSeverity.Error);
+            receipt = receipt with { Issue = Explain(e) };
             leave = false;
         }
         if (!leave)
         {
             closing = false;
+            bool draftWarning = false;
             if (editor != null && composer == editor)
             {
-                if (editor.Session.DiscardPending) RetryDiscard(editor);
+                if (editor.Session.DiscardPending)
+                {
+                    RetryDiscard(editor, receipt);
+                    draftWarning = true;
+                }
                 else if (editable)
                 {
                     editor.Pane.IsEnabled = true;
                     editor.Body.Focus(FocusState.Programmatic);
-                    if (editor.Session.RecoveryChanged) OfferSeparateCopy(editor.Session);
+                    if (editor.Session.RecoveryChanged)
+                    {
+                        OfferSeparateCopy(editor.Session, receipt);
+                        draftWarning = true;
+                    }
                 }
             }
+            if (composer is Editing current) RefuseAttaching(current);
+            if (!draftWarning && receipt != default)
+                Notify(receipt.Message(), receipt.Issue != null ? InfoBarSeverity.Warning : InfoBarSeverity.Informational);
             if (stage.Children.Contains(desk) || (accounts.Length == 0 && alerts?.NeedsCleanup == true)) timer.Start();
+            if (receipt != default && MailShown) _ = Run(Poll);
             return;
         }
         root.IsHitTestVisible = false;
@@ -638,7 +653,7 @@ internal sealed partial class Workspace : Window
     {
         if (composer is Editing open)
         {
-            if (RefuseAttaching(open)) return false;
+            if (open.Session.Attaching) return false;
             try
             {
                 if (open.Session.DiscardPending)

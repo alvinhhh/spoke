@@ -1833,12 +1833,13 @@ internal class Mailbox(
     fun send(current: Editor? = editor, revision: Long? = current?.draft?.revision,
              confirmed: SendCautions? = null, andDone: Boolean = false,
              onMissing: (Draft) -> Unit = { notice = Notice(MISSING_DRAFT) }) {
-        if (current == null || editor !== current || current.draft.revision != revision) return
+        if (!scope.isActive || current == null || editor !== current || current.draft.revision != revision) return
         current.pendingSendReview = null
         if (andDone && !current.canSendAndDone) return
         if (!current.check()) return
         val reminder = current.draft.remindAt
-        val scheduled = current.draft.sendAt != null
+        val sendAt = current.draft.sendAt
+        val scheduled = sendAt != null
         val undoSend = current.undoSend
         val number = sendNotices.submit()
         current.send(andDone = andDone, undoSend = undoSend,
@@ -1846,14 +1847,22 @@ internal class Mailbox(
             val rejected = current.draft
             refreshBoxes()
             boxes?.join()
-            if (editor === current && current.draft === rejected) onMissing(rejected)
-        }, unconfirmed = {
-            if (editor === current) closed()
-            refreshBoxes()
+            if (scope.isActive && editor === current && current.draft === rejected) onMissing(rejected)
+        }, unconfirmed = unknown@{
+            // A lost reply can hide a committed send. Wake the worker without queuing again.
+            expectSend(current.account.id, sendAt ?: (now() + undoSend.seconds))
+            if (reminder != null) host.schedule(sample, reminder)
+            if (notifyReplacement(current.account.id)) return@unknown
+            if (editor === current) closed() else refreshBoxes()
             notice = Notice("Send status unknown. Check Outbox and Sent before sending again.", "Open Outbox") {
                 if (editor == null && account(current.account.id) == current.account) showStuck()
             }
         }) { item ->
+            if (item.state == "queued") {
+                expectSend(item.accountId, item.due)
+                if (reminder != null) host.schedule(sample, reminder)
+            }
+            if (notifyReplacement(item.accountId)) return@send
             if (item.state == "submitted") {
                 if (editor === current) closed()
                 notice = Notice("This message had already been sent. It was not sent again.")
@@ -1870,8 +1879,6 @@ internal class Mailbox(
                 }, undoSend, if (scheduled) "Cancel and edit" else "Undo send")
                 closed()
             }
-            expectSend(item.accountId, item.due)
-            if (reminder != null) host.schedule(sample, reminder)
         }
     }
     private fun expectSend(accountId: String, due: Long) {
@@ -1882,6 +1889,16 @@ internal class Mailbox(
     private var changingSends by mutableStateOf(emptySet<Outbox>())
     fun hasSendTicket(item: Outbox) = item.ticket.isNotBlank() && uncertain(item) == null
     fun canChangeSend(item: Outbox) = hasSendTicket(item) && changingSends.none(item::sameSend)
+    private fun notifyReplacement(accountId: String): Boolean {
+        if (scope.isActive) return false
+        host.scope.launch(start = CoroutineStart.UNDISPATCHED) { engine.outboxEdited.emit(accountId) }
+        return true
+    }
+    private fun refreshAfterSendEdit(accountId: String) {
+        // Read the store even if the reply was lost. The edit may have committed.
+        if (!notifyReplacement(accountId)) refreshBoxes()
+    }
+
     private fun takeBack(accountId: String, inDrafts: String, action: suspend () -> Draft?) {
         // Always recover the draft. A new compose request or mailbox change only supersedes opening it.
         val version = composeVersion
@@ -1891,7 +1908,7 @@ internal class Mailbox(
         work(host.scope) {
             val draft = try { action() }
                 catch (e: MailError) { if (scope.isActive) throw e else null }
-                finally { refreshBoxes() }
+                finally { refreshAfterSendEdit(accountId) }
             if (draft == null || !scope.isActive || request != takeBackVersion) return@work
             if (owner != null && version == composeVersion && !composeInProgress && !reminderBlocked() &&
                 (filter == null || filter == accountId) && account(accountId) == owner && draft.accountId == accountId) {
@@ -1956,8 +1973,9 @@ internal class Mailbox(
             } finally {
                 if (!rejected) sendNotices.retire(item)
                 changingSends -= item
-                refreshBoxes()
+                refreshAfterSendEdit(item.accountId)
             }
+            if (!scope.isActive) return@work
             // A late result must not take the action away from a newer send or dialog.
             if (problem != null) { if (notice?.action == null || (rejected && notice === previous)) notice = Notice(problem) }
             else if (notice?.action == null && (filter == null || filter == item.accountId)) notice = Notice("Send time changed")
@@ -2122,6 +2140,9 @@ internal class Mailbox(
     // Last, because these read the state declared above.
     init {
         recentOpens.select(filter, accounts)
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            engine.outboxEdited.collect { id -> if (account(id) != null) loadBoxes() }
+        }
         reload(); loadBoxes(); loadSearches(); records.refresh()
         val checks = accounts.associate { account ->
             account.id to work { if (engine.status(account.id).localAI) assisted = assisted + account.id }

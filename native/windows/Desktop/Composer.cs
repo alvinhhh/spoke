@@ -18,7 +18,6 @@ internal sealed partial class Workspace
         Border Space, TextBox Subject, Action<bool> NameOriginal, Action<ReplySource?> NameConversation, Action<bool> ShowHistory, TextBlock State,
         InfoBar FileProgress, Grid Sources, Border SourceFile, Action<bool> AddCopies)
     {
-        public Control? FileWarning { get; set; }
         public TextBox? LastField { get; set; }
         public TextBox EditingField => LastField is { IsLoaded: true, Visibility: Visibility.Visible, IsEnabled: true } active
             ? active : Body;
@@ -1353,12 +1352,12 @@ internal sealed partial class Workspace
         return summary;
     }
 
-    private void OfferSeparateCopy(DraftSession session)
+    private void OfferSeparateCopy(DraftSession session, OutboxEdits.Receipt receipt = default)
     {
         var reason = session.RecoveryFailure == "conflict"
             ? "The recovered draft changed or is no longer editable."
             : "Check the addresses, attachments and message size.";
-        Notify(reason + " Saving a new copy leaves existing drafts unchanged.",
+        Notify(receipt.Message(reason + " Saving a new copy leaves existing drafts unchanged."),
             InfoBarSeverity.Warning, "Save a new copy", async () =>
             {
                 if (composer?.Session != session || !session.RecoveryChanged || closing || finishing) return;
@@ -1375,12 +1374,12 @@ internal sealed partial class Workspace
             });
     }
 
-    private void RetryDiscard(Editing open)
+    private void RetryDiscard(Editing open, OutboxEdits.Receipt receipt = default)
     {
         open.Autosave.Stop();
         // The stored draft may be gone by now.
         open.State.Text = "";
-        Notify("Couldn’t confirm whether the draft was discarded.", InfoBarSeverity.Warning, "Retry discard",
+        Notify(receipt.Message("Couldn’t confirm whether the draft was discarded."), InfoBarSeverity.Warning, "Retry discard",
             () => composer == open && open.Session.DiscardPending ? Discard() : Task.CompletedTask);
         notice.ActionButton?.Focus(FocusState.Programmatic);
     }
@@ -1458,17 +1457,17 @@ internal sealed partial class Workspace
     {
         if (!open.Session.Attaching) return false;
         var batch = open.Session.FileBatch;
-        Notify(StillAttaching, InfoBarSeverity.Warning, "Cancel files", Do(() => open.Session.CancelAttaching(batch)));
-        open.FileWarning = notice.ActionButton;
+        // Keep the warning and its Cancel action with the files. An Outbox result can
+        // arrive at the same time, and needs the workspace notice for the other message.
+        Say(open.FileProgress, StillAttaching, InfoBarSeverity.Warning,
+            Action("Cancel files", "Cancel adding files", Do(() => open.Session.CancelAttaching(batch))));
+        open.FileProgress.StartBringIntoView();
         return true;
     }
 
     private bool ClearFileProgress(Editing open)
     {
-        bool refused = notice.IsOpen && open.FileWarning != null && notice.ActionButton == open.FileWarning;
-        bool inside = HasFocus(open.FileProgress) || refused && HasFocus(notice);
-        if (refused) notice.IsOpen = false;
-        open.FileWarning = null;
+        bool inside = HasFocus(open.FileProgress);
         open.FileProgress.IsOpen = false;
         return inside;
     }
@@ -1488,6 +1487,7 @@ internal sealed partial class Workspace
             open.ShowDetails();
             var text = $"Adding {left[0].Name}{(left.Length > 1 ? $" and {left.Length - 1} more" : "")}…";
             // Opening the bar again would take the focus from its button.
+            if (bar.IsOpen && bar.Severity == InfoBarSeverity.Warning) return;
             if (bar.IsOpen) bar.Message = text;
             else Say(bar, text, action: Action("Cancel", "Cancel adding files", Do(() => session.CancelAttaching(batch))));
         }
@@ -1498,11 +1498,11 @@ internal sealed partial class Workspace
         catch (Exception) when (!Here(owner)) { return; }
         finally
         {
-            if (Here(owner))
+            if (composer == open && session.FileBatch == owner)
             {
                 bool inside = ClearFileProgress(open);
                 open.ShowDetails();
-                if (inside) Enter(open.Body);
+                if (inside && !closing) Enter(open.Body);
             }
         }
         if (!Here(owner) || added.Missing is not { Length: > 0 } missing) return;

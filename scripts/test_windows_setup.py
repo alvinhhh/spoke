@@ -243,7 +243,7 @@ class WindowsSetupTests(unittest.TestCase):
             "Remove(account)",
             "AddressReview(account, change)",
             "mail.DismissLostEdits(account.Id)",
-            "mail.Retry(account.Id)",
+            "outboxEdits.Retry(store, account.Id)",
             "mail.SetSignature(account.Id",
             "ShowSnippets(account)",
             "await TrackingSetting(account)",

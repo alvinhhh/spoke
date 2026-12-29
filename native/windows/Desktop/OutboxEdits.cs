@@ -4,54 +4,78 @@ namespace Spoke;
 // lane. Keep each decision pending through its receipt, including Undo's lost-answer check.
 internal sealed class OutboxEdits
 {
-    private readonly HashSet<Task<string?>> pending = [];
+    internal readonly record struct Receipt(string? Issue = null, int Drafts = 0, bool TimeChanged = false)
+    {
+        public string Message(string? editorIssue = null)
+        {
+            string? draft = Drafts switch
+            {
+                0 => null,
+                1 => "Message moved to Drafts.",
+                _ => $"{Drafts} messages moved to Drafts."
+            };
+            string? time = TimeChanged ? "Send time updated." : null;
+            return string.Join(" ", new[] { Issue, draft, time, editorIssue }.Where(text => text != null));
+        }
+    }
+
+    private readonly HashSet<Task<Receipt>> pending = [];
     public bool Busy => pending.Count != 0;
 
     // Capture before dismissing dialogs or waiting for other edits. A refusal during either
     // wait belongs to this close attempt, but must not block a later one.
-    public async Task<string?> Drain()
+    public async Task<Receipt> Drain()
     {
-        var issues = await Task.WhenAll(pending);
-        return issues.FirstOrDefault(issue => issue != null);
+        var results = await Task.WhenAll(pending);
+        var issues = results.Select(r => r.Issue).OfType<string>().Distinct().ToArray();
+        return new(issues.Length == 0 ? null : string.Join(" ", issues), results.Sum(r => r.Drafts),
+            results.Any(r => r.TimeChanged));
     }
 
-    public async Task<bool> CanClose(Func<Task> settle, Func<Task<bool>> ready, Action<string> warn)
+    public async Task<bool> CanClose(Func<Task> settle, Func<Task<bool>> ready, Action<Receipt> onEdits)
     {
         var edits = Drain();
         await settle();
-        if (await edits is not string issue) return await ready();
-        warn(issue);
-        return false;
+        var result = await edits;
+        // While closing, normal continuations skip reopening the editor.
+        // Keep the receipt in case the user cancels a later close prompt.
+        onEdits(result);
+        return result.Issue == null && await ready();
     }
 
-    private async Task<T> Track<T>(Func<Task<T>> edit, Func<Exception, string> problem)
+    private async Task<T> Track<T>(Func<Task<T>> edit, Func<Exception, string> problem, Func<T, Receipt>? success = null)
     {
-        var result = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var result = new TaskCompletionSource<Receipt>(TaskCreationOptions.RunContinuationsAsynchronously);
         pending.Add(result.Task);
-        string? issue = null;
-        try { return await edit(); }
+        Receipt receipt = default;
+        try
+        {
+            var value = await edit();
+            if (success != null) receipt = success(value);
+            return value;
+        }
         catch (Exception e)
         {
-            issue = problem(e);
+            receipt = new(problem(e));
             throw;
         }
         finally
         {
             pending.Remove(result.Task);
-            result.SetResult(issue);
+            result.SetResult(receipt);
         }
     }
 
     public static string UndoIssue(SendUndo undo) => undo.Late ? "Too late to undo. Check Outbox and Sent."
         : "Undo status unknown. Check Drafts, Outbox and Sent before sending again.";
 
-    public Task<Draft> Undo(SendUndo undo) => Track(undo.Withdraw, _ => UndoIssue(undo));
+    public Task<Draft> Undo(SendUndo undo) => Track(undo.Withdraw, _ => UndoIssue(undo), _ => new(Drafts: 1));
 
     public Task<Draft> Cancel(Mail store, Outgoing item, Func<Task<bool>>? verify = null) => Track(async () =>
     {
         if (verify != null && !await verify()) throw new MailException("conflict");
         return await store.CancelSend(item);
-    }, _ => "Couldn’t confirm cancellation. Check Drafts, Outbox and Sent.");
+    }, _ => "Couldn’t confirm cancellation. Check Drafts, Outbox and Sent.", _ => new(Drafts: 1));
 
     public static string TimeIssue(Exception e) => e switch
     {
@@ -66,14 +90,14 @@ internal sealed class OutboxEdits
             if (await choose() is not long at || at == item.Due) return null;
             if (verify != null && !await verify()) throw new MailException("conflict");
             return await store.RescheduleSend(item, at);
-        }, TimeIssue);
+        }, TimeIssue, moved => new(TimeChanged: moved != null));
 
     public Task<bool> Abandon(Mail store, Outgoing item, string internetId, Func<Task<bool>> confirm) => Track(async () =>
     {
         if (!await confirm()) return false;
         await store.Abandon(item.AccountId, item.DraftId, internetId);
         return true;
-    }, _ => "Couldn’t confirm the return to Drafts. Check Drafts, Outbox and Sent.");
+    }, _ => "Couldn’t confirm the return to Drafts. Check Drafts, Outbox and Sent.", changed => new(Drafts: changed ? 1 : 0));
 
     public Task Retry(Mail store, string account) => Track(async () =>
     {

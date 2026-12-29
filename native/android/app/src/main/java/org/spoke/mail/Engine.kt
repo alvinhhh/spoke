@@ -87,6 +87,8 @@ internal class Engine internal constructor(
     private val cancels = CoroutineScope(SupervisorJob() + io)
     /** Visible windows listen here. They sync this store themselves, so background work only asks them to do it now. */
     val windows = MutableSharedFlow<Unit>()
+    /** A send edit finished after its window closed. A replacement may have read the old ticket. */
+    val outboxEdited = MutableSharedFlow<String>()
 
     suspend fun close() = withContext(NonCancellable + io) {
         if (closing.compareAndSet(false, true)) {

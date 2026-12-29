@@ -7,13 +7,13 @@
 # The app has one fixed storage folder per Windows user, so this never runs where that folder exists. Keep this file ASCII.
 [CmdletBinding()]
 param(
-    [string] $Archive = (Join-Path $PSScriptRoot 'Desktop/bin/package/Spoke-win-x64-development.zip'),
+    [string] $Archive,
     # Test the installed shortcuts and portable ZIP with fictional provider registrations.
     [string] $DirectSetup,
     # Leave the synthetic profile beside the normal path for a second clean first run.
     [switch] $KeepFixture,
     # The folder of SpokeSample.exe, the same app built to open fictional mail only.
-    [string] $SampleApp = (Join-Path $PSScriptRoot 'Desktop/bin/package/sample'),
+    [string] $SampleApp,
     # A folder to create for pictures of the Spoke window. Without it none are taken.
     [string] $ScreenshotFolder,
     # For each start of the app. The first one on a new runner is slow.
@@ -37,6 +37,11 @@ if (-not [Environment]::UserInteractive) { throw 'This test needs an interactive
 if (Get-Process -Name SpokeMail, SpokeSample, SpokeBenchmark, spoke-handoff -ErrorAction SilentlyContinue) { throw 'Spoke is already running.' }
 $storage = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'SpokeMail'
 if (Test-Path -LiteralPath $storage) { throw 'Spoke already has storage for this Windows user. Use a fresh runner.' }
+# Under powershell.exe -File, the script directory can be empty during parameter binding.
+if (-not $PSBoundParameters.ContainsKey('Archive')) {
+    if ($DirectSetup) { throw 'The installed app test requires the matching portable ZIP.' }
+    $Archive = Join-Path $PSScriptRoot 'Desktop/bin/package/Spoke-win-x64-development.zip'
+}
 if (-not (Test-Path -LiteralPath $Archive -PathType Leaf)) { throw 'The app package is missing. Run build.ps1 first.' }
 $Archive = (Resolve-Path -LiteralPath $Archive).ProviderPath
 $Direct = [bool]$DirectSetup
@@ -50,6 +55,9 @@ if ($Direct) {
         if ($entry.TargetPath -ne $installed -or $entry.Arguments) { throw 'Unexpected Spoke shortcut.' }
     }
 } else {
+    if (-not $PSBoundParameters.ContainsKey('SampleApp')) {
+        $SampleApp = Join-Path $PSScriptRoot 'Desktop/bin/package/sample'
+    }
     if (-not (Test-Path -LiteralPath (Join-Path $SampleApp 'SpokeSample.exe') -PathType Leaf)) {
         throw 'The sample test program is missing. Run build.ps1 -SampleApp first.'
     }

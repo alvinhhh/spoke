@@ -202,7 +202,11 @@ class WindowsSetupTests(unittest.TestCase):
         self.assertIn(
             "$program = if ($Sample) { Join-Path $SampleApp 'SpokeSample.exe' } else { Join-Path $work 'SpokeMail.exe' }", script
         )
-        self.assertIn("[string] $SampleApp = (Join-Path $PSScriptRoot 'Desktop/bin/package/sample')", script)
+        # Windows PowerShell 5.1 can bind -File parameters before it sets the script directory.
+        self.assertNotIn("$PSScriptRoot", between(script, "param(", "$ErrorActionPreference"))
+        self.assertIn("Join-Path $PSScriptRoot 'Desktop/bin/package/Spoke-win-x64-development.zip'", script)
+        sample = between(script, "if ($Direct) {", "if ($ScreenshotFolder)").partition("} else {")[2]
+        self.assertIn("$SampleApp = Join-Path $PSScriptRoot 'Desktop/bin/package/sample'", sample)
         self.assertIn("$app = Join-Path $output ($SampleApp ? 'sample' : 'local')", self.build_script)
         self.assertNotIn("Press('Try sample inbox')", script)
         self.assertNotIn("Shows($button, 'Try sample inbox')", script)

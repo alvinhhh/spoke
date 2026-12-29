@@ -353,7 +353,7 @@ internal sealed partial class Workspace
             // Arrange refreshes the newly visible toolbar before the asynchronous
             // page reload can select a conversation and repair stale commands.
             if (!app.panes || app.Targets.Length != 0 || app.replyButton.IsEnabled ||
-                (app.ActiveReplies is { } bar && (bar.Reply.IsEnabled || bar.ReplyAll.IsEnabled || bar.Forward.IsEnabled)) ||
+                (app.ActiveReplies is { } bar && (bar.Reply.IsEnabled || bar.ReplyAll != null || bar.Forward.IsEnabled)) ||
                 app.replyButton.Visibility != Visibility.Collapsed)
                 throw new BenchmarkStop("A reader with no selection retained the previous reply command.");
             await Settle(() => app.Selected?.Thread != null && app.shown?.Thread == app.Selected.Thread);
@@ -371,6 +371,23 @@ internal sealed partial class Workspace
             var read = await app.mail.Mutate([key], Mutation.Read(row.Unread));
             await app.OpenEntry(row);
             CheckTarget("The reader commands used stale list flags.");
+            CheckInlineReplies();
+            // Exercise a recipient change on the same open letter, outside the timed trials.
+            var original = app.replyAllThread;
+            try
+            {
+                app.replyAllThread = original == key ? null : key;
+                app.UpdateCommands();
+                CheckInlineReplies();
+                var button = app.ActiveReplies?.ReplyAll;
+                app.UpdateCommands();
+                if (button != app.ActiveReplies?.ReplyAll) throw new BenchmarkStop("Reply all was replaced during a refresh.");
+            }
+            finally
+            {
+                app.replyAllThread = original;
+                app.UpdateCommands();
+            }
             CheckInlineReplies();
             app.Return();
             // Esc and then U, before the list refreshes.
@@ -396,7 +413,11 @@ internal sealed partial class Workspace
                 !bar.Reply.IsEnabled || !bar.Reply.IsTabStop || !bar.Forward.IsTabStop ||
                 AutomationProperties.GetAutomationId(bar.Forward) != "ConversationForward" ||
                 !bar.Forward.IsEnabled ||
-                bar.ReplyAll.Visibility != Shown(app.Conversation == app.replyAllThread))
+                (bar.ReplyAll != null) != (app.Conversation == app.replyAllThread) ||
+                bar.Panel.Children.Count != (bar.ReplyAll == null ? 2 : 3) ||
+                bar.Panel.Children[0] != bar.Reply || bar.Panel.Children[^1] != bar.Forward ||
+                bar.ReplyAll is { } all && (bar.Panel.Children[1] != all || !all.IsEnabled || !all.IsTabStop ||
+                    all.Visibility != Visibility.Visible || AutomationProperties.GetAutomationId(all) != "ConversationReplyAll"))
                 throw new BenchmarkStop("The conversation lost its direct, keyboard-accessible reply actions.");
             if (app.commands.PrimaryCommands.Contains(app.replyButton) || app.commands.PrimaryCommands.Contains(app.replyAll))
                 throw new BenchmarkStop("Inline replies left duplicate permanent toolbar controls.");

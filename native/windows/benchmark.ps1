@@ -673,12 +673,25 @@ function Get-ScreenBounds($Rows) {
     }
 }
 
-function Get-ReaderTimes($Rows) {
+function Get-ReaderTimes($Rows, [switch] $ByMailbox) {
     $opens = $Rows | Where-Object { $_.trial -ge 0 -and $null -ne $_.prepareBody }
-    foreach ($group in $opens | Group-Object load, name | Sort-Object Name) {
-        $load, $name = $group.Values
-        $line = [ordered]@{ load = $load; action = $name; n = $group.Count }
-        foreach ($column in 'queue', 'decode', 'afterDecode', 'prepareBody', 'returnToUi', 'render', 'screen', 'visible') {
+    $keys = @('load', 'name')
+    if ($ByMailbox) {
+        # Match only the two synthetic conversations for this size. Never print a receipt target.
+        $keys += {
+            $ordinal = [array]::IndexOf($threads, $_.name.Substring(7))
+            if ($ordinal -ge 0 -and $_.target -ceq ('work-t{0:D6}' -f $ordinal)) { 'work' }
+            elseif ($ordinal -ge 0 -and $_.target -ceq ('personal-t{0:D6}' -f $ordinal)) { 'personal' }
+            else { 'unknown' }
+        }
+    }
+    foreach ($group in $opens | Group-Object -Property $keys | Sort-Object Name) {
+        $load, $name, $mailbox = $group.Values
+        $line = [ordered]@{ load = $load; action = $name }
+        if ($ByMailbox) { $line.mailbox = $mailbox }
+        $line.n = $group.Count
+        if ($ByMailbox) { $line.lower = Get-P95 $group.Group.ForEach({ $_.hidden ?? 0L }) }
+        foreach ($column in 'queue', 'engine', 'decode', 'afterDecode', 'prepareBody', 'returnToUi', 'render', 'screen', 'visible') {
             $line[$column] = Get-P95 $group.Group.$column
         }
         [pscustomobject] $line
@@ -853,7 +866,7 @@ function Format-Lines($Lines) {
     $Lines | ForEach-Object {
         $line = [ordered]@{}
         foreach ($field in $_.PSObject.Properties) {
-            $line[$field.Name] = $field.Name -cin 'load', 'action', 'attempts', 'n', 'limit', 'hits', 'misses', 'hitRate', 'matchIndex', 'result', 'page', 'copy' ? $field.Value : (Format-Time $field.Value)
+            $line[$field.Name] = $field.Name -cin 'load', 'action', 'mailbox', 'attempts', 'n', 'limit', 'hits', 'misses', 'hitRate', 'matchIndex', 'result', 'page', 'copy' ? $field.Value : (Format-Time $field.Value)
         }
         [pscustomobject] $line
     } | Format-Table -Property * -AutoSize | Out-String -Width 220
@@ -933,6 +946,8 @@ function Write-Report([object[]] $Items) {
             'Cached opens, p95 in ms. Queue precedes the binding call. Decode reads its JSON result.'
             'Apply is split into afterDecode, prepareBody on the worker, returnToUi and render through the first submitted result frame.'
             Format-Lines (Get-ReaderTimes $rows)
+            'Same opens by synthetic mailbox. Lower and visible bound p95. The combined rows above determine the result.'
+            Format-Lines (Get-ReaderTimes $rows -ByMailbox)
         }
         if ($runs[0].schema -ge 4) {
             'Undo from memory. Restored ends at the list merge. Confirmed includes the write, the new page and the wait for the window to settle.'
@@ -1352,6 +1367,28 @@ function Test-Script {
     Assert-That ($readerRows.Count -eq 3 -and $readerRows[0].queue -eq 1000000L -and $readerRows[0].decode -eq 1000000L -and
         $readerRows[0].afterDecode -eq 100000L -and $readerRows[0].prepareBody -eq 400000L -and
         $readerRows[0].returnToUi -eq 1000000L -and $readerRows[0].render -eq 2500000L) 'Self-test: reader timing split.'
+    $workOpen = ($measured | Where-Object { $_.trial -eq 0 -and $_.name -ceq 'thread.single' }).PSObject.Copy()
+    $workOpen.target = 'work-t000001'
+    $workOpen.hidden = $null
+    $personalOpen = $workOpen.PSObject.Copy()
+    $personalOpen.target = 'personal-t000001'
+    $personalOpen.render = 11000000L
+    $personalOpen.hidden = 13000000L
+    $unknownOpen = $workOpen.PSObject.Copy()
+    $unknownOpen.target = 'work-t000000'
+    $warmup = $workOpen.PSObject.Copy()
+    $warmup.trial = -1
+    $warmup.render = 99000000L
+    $examples = @($warmup, $workOpen, $personalOpen, $unknownOpen)
+    $bins = @(Get-ReaderTimes $examples -ByMailbox)
+    $combined = @(Get-ReaderTimes $examples)
+    Assert-That ($bins.Count -eq 3 -and $combined.Count -eq 1 -and $combined[0].n -eq 3 -and
+        $combined[0].render -eq 11000000L -and $combined[0].engine -eq $workOpen.engine -and
+        ($bins | Where-Object mailbox -CEQ 'personal').lower -eq 13000000L -and
+        ($bins | Where-Object mailbox -CEQ 'work').lower -eq 0L -and
+        ($bins | Where-Object mailbox -CEQ 'work').render -eq 2500000L -and
+        ($bins | Where-Object mailbox -CEQ 'unknown').n -eq 1 -and
+        (Format-Lines $bins) -cnotmatch 't00000') 'Self-test: reader times by fixture mailbox.'
     $reader = $panels.samples[1].calls[0].reader
     foreach ($tick in 'startedNs', 'preparedNs', 'applyingNs') {
         $saved = $reader.$tick

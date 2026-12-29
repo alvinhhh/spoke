@@ -176,12 +176,16 @@ The [Windows benchmark](windows-benchmark.md#windows-desktop-runs) used 50,000 m
 
 | Build | Four-message thread | Done | Undo | Submitted search | Typed search |
 |---|---:|---:|---:|---:|---:|
+| [f81c9eaa](https://github.com/alvinhhh/spoke/actions/runs/52599451731/job/162763886941) | 30.6–78.7 | 94.5 | 82.9 | 144.3 | 162.1 |
+| [0e5bc19d](https://github.com/alvinhhh/spoke/actions/runs/52593876615/job/162742083191) | 64.9–115.7 | 93.0 | 87.3 | 156.1 | 177.5 |
 | [a45f4060](https://github.com/alvinhhh/spoke/actions/runs/52584953590/job/162713632476) | 24.9–94.9 | 94.8 | 81.9 | 119.8 | 155.1 |
 | [5f9a5a41](https://github.com/alvinhhh/spoke/actions/runs/52578702378/job/162693907675) | 26.2–120.6 | 108.6 | 97.1 | 178.9 | 161.1 |
 | [2c22af19](https://github.com/alvinhhh/spoke/actions/runs/52573503150/job/162672793938) | 49.5–98.2 | 94.0 | 85.6 | 126.6 | 164.4 |
 | [7a66157e](https://github.com/alvinhhh/spoke/actions/runs/52566547825/job/162651138857) | 28.7–94.9 | 95.1 | 82.8 | 128.4 | 167.6 |
 
-During sync the 120-message thread measured 31.2–116.0 ms on a45f4060. The interval crosses the 100 ms target. The other four thread sizes, Done, Undo and search met their targets in this run.
+On f81c9eaa two intervals crossed the 100 ms target. The 120-message thread took 34.9–116.6 ms during sync and the four-message thread took 45.5–106.7 ms at idle. Other thread sizes, Done, Undo and search met their targets in both runs.
+
+For the 120-message thread during sync, rendering through frame submission took 24.0 ms at p95. The time from submission to the first matching screen capture was 85.1 ms at p95. These percentiles describe different stages and cannot be added. The Windows runner uses a virtual display.
 
 <details>
 <summary>Earlier Windows runs</summary>

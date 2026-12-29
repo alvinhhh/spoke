@@ -30,7 +30,11 @@ internal sealed partial class Workspace
     private readonly RowDefinition composeRow = new() { Height = new(0) }, readingRow = new();
     private readonly QuerySlot threads = new(), previews = new(), draftReads = new();
     private Button back = null!;
-    private sealed record ReplyControls(Flow Panel, Button Reply, Button ReplyAll, Button Forward);
+    private sealed record ReplyControls(Flow Panel, Button Reply, Button Forward)
+    {
+        public Button? ReplyAll { get; set; }
+    }
+
     private ReplyControls? ActiveReplies => reader.Children.Count > 0 && reader.Children[^1] is Letter last ? last.Actions : null;
     private AppBarButton replyButton = null!, replyAll = null!, openDraft = null!, star = null!, unread = null!, undo = null!;
     private AppBarButton doneFollowUp = null!, laterFollowUp = null!, readerReminders = null!;
@@ -258,7 +262,8 @@ internal sealed partial class Workspace
         }
         if (ActiveReplies is not { } bar) return;
         Inline(bar.Reply, ReplyAction(rows), ReplyLabel(rows, compact: false), "Enter or R");
-        Inline(bar.ReplyAll, ReplyAction(rows, all: true), ReplyLabel(rows, all: true, compact: false), "A");
+        if (bar.ReplyAll is { } all)
+            Inline(all, ReplyAction(rows, all: true), ReplyLabel(rows, all: true, compact: false), "A");
         Inline(bar.Forward, "Forward", "Forward", "F");
     }
 
@@ -303,15 +308,32 @@ internal sealed partial class Workspace
     {
         var panel = new Flow { Margin = new(0, 16, 0, 0) };
         var reply = InlineReply(panel, "Reply", ComposeMode.Reply, "Enter or R", "ConversationReply");
-        var all = InlineReply(panel, "Reply all", ComposeMode.ReplyAll, "A", "ConversationReplyAll");
         var forward = InlineReply(panel, "Forward", ComposeMode.Forward, "F", "ConversationForward");
         panel.Children.Add(reply);
-        panel.Children.Add(all);
         panel.Children.Add(forward);
         AutomationProperties.SetName(panel, "Conversation actions");
         AutomationProperties.SetAutomationId(panel, "ConversationActions");
         AutomationProperties.SetAccessibilityView(panel, AccessibilityView.Control);
-        return new(panel, reply, all, forward);
+        var actions = new ReplyControls(panel, reply, forward);
+        SetReplyAll(actions, shown?.Thread is ThreadKey key && key == replyAllThread);
+        return actions;
+    }
+
+    // A sync can change the recipient list while this letter stays on screen.
+    private void SetReplyAll(ReplyControls bar, bool show)
+    {
+        if (show && bar.ReplyAll == null)
+        {
+            bar.ReplyAll = InlineReply(bar.Panel, "Reply all", ComposeMode.ReplyAll, "A", "ConversationReplyAll");
+            bar.Panel.Children.Insert(1, bar.ReplyAll);
+        }
+        else if (!show && bar.ReplyAll is { } all)
+        {
+            bool focused = HasFocus(all);
+            bar.Panel.Children.Remove(all);
+            bar.ReplyAll = null;
+            if (focused) bar.Reply.Focus(FocusState.Keyboard);
+        }
     }
 
     private (bool Any, bool One, bool Group, bool Reminder, bool Undo)? commandState;
@@ -352,15 +374,9 @@ internal sealed partial class Workspace
         if (commandState?.Group != group) replyAll.Visibility = Shown(group);
         if (ActiveReplies is { } bar)
         {
-            bar.Reply.IsEnabled = bar.Forward.IsEnabled = bar.ReplyAll.IsEnabled = one && shown?.Thread == rows[0].Thread;
-            if (group && !bar.Panel.Children.Contains(bar.ReplyAll)) bar.Panel.Children.Insert(1, bar.ReplyAll);
-            else if (!group && bar.Panel.Children.Contains(bar.ReplyAll))
-            {
-                bool focused = HasFocus(bar.ReplyAll);
-                bar.Panel.Children.Remove(bar.ReplyAll);
-                if (focused) bar.Reply.Focus(FocusState.Keyboard);
-            }
-            bar.ReplyAll.Visibility = Shown(group);
+            bool enabled = one && shown?.Thread == rows[0].Thread;
+            bar.Reply.IsEnabled = bar.Forward.IsEnabled = enabled;
+            SetReplyAll(bar, enabled && group);
         }
         if (commandState?.Reminder != reminder) doneFollowUp.Visibility = laterFollowUp.Visibility = Shown(reminder);
         UpdateReminderMenu(targets);

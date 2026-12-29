@@ -273,6 +273,43 @@ final class ContactTests: XCTestCase {
     }
 
     #if os(macOS)
+    func testContactStaysVisibleAcrossReturnAndEscapeWithoutReusingActions() async throws {
+        let (mail, engine) = try await sample()
+        mail.messages = try await engine.call(.init(op: "thread", accountId: quote.accountId,
+                                                    threadId: quote.threadId))
+        let listed = try await mail.contactContext(quote)
+        let contact = try XCTUnwrap(listed)
+        let listVisit = try XCTUnwrap(contact.visit)
+        let list = ContactResult(listVisit, contact: contact)
+        XCTAssertTrue(list.canDisplay(for: listVisit, messages: mail.messages))
+        mail.readerPresented = true
+        let readerVisit = try XCTUnwrap(mail.contactVisit(for: quote))
+        XCTAssertNotEqual(readerVisit, listVisit)
+        XCTAssertTrue(list.canDisplay(for: readerVisit, messages: mail.messages))
+        XCTAssertFalse(list.canDisplay(for: readerVisit, messages: []))
+        XCTAssertFalse(mail.canActOnContact(listVisit))
+        mail.writeTo(contact, for: quote)
+        mail.openRelated(try XCTUnwrap(contact.recent.first), for: quote)
+        XCTAssertFalse(mail.working)
+        XCTAssertNil(mail.relatedThread)
+        let busy = ContactResult(listVisit, error: MailFailure(code: "syncBusy"), previous: list)
+        XCTAssertFalse(busy.canDisplay(for: readerVisit, messages: mail.messages))
+        let missing = ContactResult(listVisit, contact: nil)
+        XCTAssertFalse(missing.canDisplay(for: readerVisit, messages: mail.messages))
+
+        let loaded = try await mail.contactContext(quote)
+        let reader = ContactResult(readerVisit, contact: loaded)
+        mail.readerPresented = false
+        XCTAssertTrue(reader.canDisplay(for: mail.contactVisit(for: quote), messages: mail.messages))
+        XCTAssertFalse(mail.canActOnContact(readerVisit))
+        mail.accountId = "personal"
+        XCTAssertFalse(reader.canDisplay(for: mail.contactVisit(for: quote), messages: mail.messages))
+        mail.accountId = nil
+        mail.selection = nil
+        mail.selection = quote
+        XCTAssertFalse(reader.canDisplay(for: mail.contactVisit(for: quote), messages: mail.messages))
+    }
+
     func testReopeningAWorkReplyOverThePersonalInboxScopesTheSidebarToTheDraft() async throws {
         let (mail, engine) = try await sample()
         let personal = try XCTUnwrap(mail.rows.first { $0.accountId == "personal" && $0.sender.contains("Maya") }?.id)
@@ -334,6 +371,10 @@ final class ContactTests: XCTestCase {
         mail.readerPresented = true
         XCTAssertFalse(mail.hasNewMessage)
         XCTAssertFalse(mail.canActOnContact(try XCTUnwrap(contact.visit)))
+        #if os(macOS)
+        let list = ContactResult(try XCTUnwrap(contact.visit), contact: contact)
+        XCTAssertFalse(list.canDisplay(for: mail.contactVisit(for: quote), messages: mail.messages))
+        #endif
         mail.writeTo(contact, for: quote)
         XCTAssertFalse(mail.working)
         let stale = try await mail.contactContext(quote)
@@ -341,6 +382,9 @@ final class ContactTests: XCTestCase {
 
         // A replacement can keep both the message ID and the list's display name.
         mail.messages = [original]
+        #if os(macOS)
+        XCTAssertFalse(list.canDisplay(for: mail.contactVisit(for: quote), messages: mail.messages))
+        #endif
         let loaded = try await mail.contactContext(quote)
         let previous = try XCTUnwrap(loaded)
         let thread = try XCTUnwrap(previous.recent.first)

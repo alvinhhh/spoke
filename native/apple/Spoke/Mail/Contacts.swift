@@ -42,6 +42,23 @@ struct ContactResult: Equatable {
         contact = transient && previous?.visit == visit ? previous?.contact : nil
         failed = true
     }
+
+    #if os(macOS)
+    // Return and Escape can change the layout without changing the selected
+    // message. Keep its portrait and history in place while the lookup repeats.
+    // The buttons still need the exact visit that supplied the contact.
+    func canDisplay(for current: ContactVisit?, messages: @autoclosure () -> [MailMessage]) -> Bool {
+        guard let current else { return false }
+        if current == visit { return true }
+        guard !failed, let contact,
+              case let .row(visible, sender, at, count, version) = current.source,
+              current.store == visit.store, current.account == visit.account, current.key == visit.key,
+              current.selection == visit.selection,
+              visit.source == .row(readerVisible: !visible, sender: sender, at: at, count: count, version: version)
+        else { return false }
+        return contact.matchesReader(messages(), account: current.account, key: current.key)
+    }
+    #endif
 }
 
 struct ContactThread: Decodable, Equatable, Sendable, Identifiable {

@@ -4573,6 +4573,43 @@ final class InboxWindowTests: XCTestCase {
         return (window, controller)
     }
 
+    func testContactColumnStaysInPlaceWhenOpeningAndClosingTheSameMessage() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let suite = "contact-test-" + UUID().uuidString
+        let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { settings.removePersistentDomain(forName: suite) }
+        settings.set(false, forKey: "readerBesideList")
+        settings.set(true, forKey: "showContactSidebar")
+        let key = try XCTUnwrap(mail.selection)
+        var position: CGRect?
+        var frames: [CGRect?] = []
+        let (window, controller) = inboxWindow(mail, settings: settings) { controls in
+            position = controls["contact.compose"]
+            frames.append(position)
+        }
+        defer { window.close() }
+        try await ready(waitingFor: "the selected sender") {
+            position?.isEmpty == false && self.line(for: key, in: controller.view) != nil
+        }
+        let column = try XCTUnwrap(position)
+        let row = try XCTUnwrap(line(for: key, in: controller.view))
+        let scroll = try XCTUnwrap(row.enclosingScrollView)
+        frames.removeAll()
+        mail.readSelection()
+        try await ready { scroll.isHiddenOrHasHiddenAncestor }
+        XCTAssertTrue(mail.readerVisible)
+        XCTAssertEqual(position, column)
+        XCTAssertTrue(mail.escapeInbox())
+        try await ready { !scroll.isHiddenOrHasHiddenAncestor }
+        XCTAssertEqual(mail.selection, key)
+        XCTAssertEqual(position, column)
+        XCTAssertFalse(frames.isEmpty)
+        XCTAssertTrue(frames.allSatisfy { $0 == column }, "\(frames)")
+        await mail.engine?.shutdown()
+    }
+
     func testInboxClearAndSearchRecoveryInTheNativeTable() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

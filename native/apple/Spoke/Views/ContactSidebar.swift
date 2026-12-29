@@ -54,6 +54,7 @@ struct ContactSidebar: View {
     @ViewBuilder private var selectionSidebar: some View {
         let row = model.marked.isEmpty && !model.selecting ? model.selectedRow : nil
         let visit = pane == .opens ? nil : row.flatMap { model.contactVisit(for: $0.id) }
+        let showContact = pane == .contact && result?.canDisplay(for: visit, messages: model.messages) == true
         let scope = model.openActivityScope(accountId: model.accountId, revision: activity.revision)
         VStack(spacing: 0) {
             header
@@ -63,8 +64,7 @@ struct ContactSidebar: View {
                                      open: { model.requestOpenActivity($0, in: $1) })
                         .padding(.horizontal, 20).padding(.top, 10).padding(.bottom, 20)
                 }
-            } else if pane == .contact, let row,
-                      visit.map({ result?.visit != $0 }) ?? model.isOpeningContact(row.id) {
+            } else if pane == .contact, let row, !showContact, visit != nil || model.isOpeningContact(row.id) {
                 // Keep the name in place without building the contact scroller during a thread switch.
                 Text(verbatim: row.sender)
                     .font(.system(size: 16, weight: .semibold))
@@ -75,10 +75,11 @@ struct ContactSidebar: View {
                     VStack(alignment: .leading, spacing: 20) {
                         switch pane {
                         case .contact:
-                            if let result, result.visit == visit {
+                            if let result, showContact {
+                                let inactive = result.failed || result.visit != visit
                                 if let contact = result.contact {
-                                    identity(contact, visit: visit).disabled(result.failed)
-                                    if !result.failed && !model.readerVisible && !contact.followUps.isEmpty {
+                                    identity(contact, visit: result.visit).disabled(inactive)
+                                    if !inactive && !model.readerVisible && !contact.followUps.isEmpty {
                                         followUps(contact.followUps, key: row.id)
                                     }
                                 }
@@ -89,7 +90,7 @@ struct ContactSidebar: View {
                                     Text("No contact for this conversation.").foregroundStyle(MailColor.secondary)
                                 }
                                 if let contact = result.contact, !contact.recent.isEmpty {
-                                    recent(contact, visit: visit).disabled(result.failed)
+                                    recent(contact, visit: result.visit).disabled(inactive)
                                 }
                             }
                         case .files:
@@ -214,7 +215,7 @@ struct ContactSidebar: View {
                 .overlay { RoundedRectangle(cornerRadius: 8).strokeBorder(MailColor.ink.opacity(0.13), lineWidth: 0.75).allowsHitTesting(false) }
                 .help("New message from " + account.email)
                 .accessibilityLabel("New message to \(contact.email) from \(account.email)")
-                .accessibilityIdentifier("contact.compose").disabled(model.working)
+                .desktopIdentifier("contact.compose").disabled(model.working)
                 .padding(.top, 12)
             }
         }

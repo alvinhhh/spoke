@@ -363,7 +363,14 @@ internal class Mailbox(
     private fun inUnreadInbox(key: ThreadKey) = place == Place.Mail && folder == Folder.inbox &&
         unreadOnly && !searching && terms.isEmpty() && account(key.accountId) != null &&
         (filter == null || filter == key.accountId)
-    var page by mutableStateOf<Page?>(null); private set
+    private var loadedPage by mutableStateOf<Page?>(null)
+    // A sync can pause without changing any rows or the stored list version.
+    val page: Page? by derivedStateOf {
+        val loaded = loadedPage ?: return@derivedStateOf null
+        if (loaded.incomplete) return@derivedStateOf loaded
+        val unfinished = this.accounts.any { (filter == null || filter == it.id) && sync.health[it.id]?.incomplete == true }
+        if (unfinished) loaded.copy(incomplete = true) else loaded
+    }
     var reading by mutableStateOf(false); private set
     /** An error code. */
     var listProblem by mutableStateOf<String?>(null); private set
@@ -450,7 +457,7 @@ internal class Mailbox(
         return last.followUp?.let { it.due <= due } == true
     }
     private fun show(next: Page) {
-        page = next
+        loadedPage = next
         // An empty Inbox needs current provider completeness even when history counting is paused.
         if (wholeInbox && next.rows.isEmpty()) records.refresh()
         inboxCounts.version = next.version
@@ -462,7 +469,7 @@ internal class Mailbox(
     }
     private fun restart(wait: Long = 0) {
         if (otherNotice === backInInbox) otherNotice = null
-        window = PAGE; page = null; selected = null; listProblem = null; reload(wait)
+        window = PAGE; loadedPage = null; selected = null; listProblem = null; reload(wait)
     }
 
     fun refresh() { reload(); sync.refresh() }
@@ -696,7 +703,7 @@ internal class Mailbox(
                     if (!current()) return@launch
                     if (result != null) {
                         // The next list reflects any downloads since this response.
-                        if (result.incomplete && page?.incomplete == false) page = page?.copy(incomplete = true)
+                        if (result.incomplete && loadedPage?.incomplete == false) loadedPage = loadedPage?.copy(incomplete = true)
                         providerResults = providerResults.orEmpty() + (account.id to result)
                         // Newer hits can push a selected row past the end of the loaded window.
                         window += result.changed
@@ -852,7 +859,7 @@ internal class Mailbox(
         if (closes && opened in keys) closeThread()
         beginEdit()
         // Show the result at once. The reload below replaces this with the stored state.
-        page = page?.let { shown ->
+        loadedPage = loadedPage?.let { shown ->
             val leaves = hides && folder == Folder.inbox && terms.isEmpty()
             shown.copy(rows = if (leaves) shown.rows.filterNot { it.key in keys }
                 else shown.rows.map { if (it.key in keys) preview(it) else it })
@@ -1082,7 +1089,7 @@ internal class Mailbox(
         val row = page?.rows?.find { it.key == key && it.unread && it.count <= loaded.size && it.at <= loaded.last().at }
         val read = row?.takeIf { preview.none { it.unread } }?.copy(unread = false)
         fun replace(before: Row, after: Row) {
-            page = page?.let { shown -> shown.copy(rows = shown.rows.map { if (it === before) after else it }) }
+            loadedPage = loadedPage?.let { shown -> shown.copy(rows = shown.rows.map { if (it === before) after else it }) }
         }
         if (row != null && read != null) replace(row, read)
         fun rollback() {

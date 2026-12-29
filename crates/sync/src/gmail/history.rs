@@ -1,0 +1,154 @@
+use super::*;
+
+// A single history record can name thousands of messages. Gmail's maxResults
+// limits records, not messages. Save the unfinished part with the encrypted
+// page cursor so a restart never has to download all those bodies again.
+// A control character is forbidden in provider tokens.
+const LOCAL: &str = "\u{1}gmail:";
+
+#[derive(Serialize, Deserialize)]
+struct Pending {
+    start: u64,
+    checkpoint: String,
+    next: Option<String>,
+    changes: Vec<Change>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Change {
+    id: String,
+    revision: u64,
+    labels: Vec<(String, bool)>,
+}
+
+impl<T: Transport> Client<T> {
+    pub(crate) fn gmail_history(
+        &self,
+        cursor: &str,
+        next: Option<&str>,
+        limit: u16,
+    ) -> Result<Page> {
+        let start = history_number(cursor).map_err(|_| Error::Expired)?;
+        if let Some(local) = next.and_then(|n| n.strip_prefix(LOCAL)) {
+            let pending: Pending = serde_json::from_str(local).map_err(|_| Error::Expired)?;
+            if pending.start != start
+                || pending.changes.is_empty()
+                || pending
+                    .next
+                    .as_ref()
+                    .is_some_and(|s| s.is_empty() || s.contains(char::is_control))
+                || !history_number(&pending.checkpoint).is_ok_and(|end| end >= start)
+            {
+                return Err(Error::Expired);
+            }
+            return self.load_history(pending, limit);
+        }
+        if next.is_some_and(|s| s.is_empty() || s.contains(char::is_control)) {
+            return Err(Error::Expired);
+        }
+        let mut req = self
+            .request(Method::GET, &["history"])?
+            .query("startHistoryId", cursor)
+            .query("maxResults", &limit.to_string());
+        if let Some(token) = next {
+            req = req.query("pageToken", token);
+        }
+        let v = self.json(req).map_err(page_error)?;
+        let next = gmail_token(&v, next)?;
+        let checkpoint = required(&v, "historyId")?;
+        let end = history_number(checkpoint)?;
+        if end < start {
+            return Err(Error::Protocol);
+        }
+        let mut ids = Vec::new();
+        let mut latest = HashMap::<&str, u64>::new();
+        let mut label_changes = HashMap::<(&str, u64), Vec<(&str, bool)>>::new();
+        for entry in array(&v, "history")? {
+            // A checkpoint can cover many changes. Without the event's
+            // own history ID a stale message can look newer than the cursor.
+            let at = history_number(required(entry, "id")?)?;
+            if at <= start || at > end {
+                return Err(Error::Protocol);
+            }
+            for id in history_ids(entry)? {
+                let required = latest.entry(id).or_insert_with(|| {
+                    ids.push(id);
+                    0
+                });
+                *required = (*required).max(at);
+            }
+            for (key, added) in [("labelsAdded", true), ("labelsRemoved", false)] {
+                for change in array(entry, key)? {
+                    let id = required(&change["message"], "id")?;
+                    for label in array(change, "labelIds")? {
+                        let label = label.as_str().ok_or(Error::Protocol)?;
+                        label_changes
+                            .entry((id, at))
+                            .or_default()
+                            .push((label, added));
+                    }
+                }
+            }
+        }
+        let changes = ids
+            .into_iter()
+            .map(|id| {
+                let revision = latest[id];
+                let labels = label_changes
+                    .remove(&(id, revision))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(name, added)| (name.to_owned(), added))
+                    .collect();
+                Change {
+                    id: id.to_owned(),
+                    revision,
+                    labels,
+                }
+            })
+            .collect();
+        let pending = Pending {
+            start,
+            checkpoint: checkpoint.into(),
+            next,
+            changes,
+        };
+        self.load_history(pending, limit)
+    }
+
+    fn load_history(&self, mut pending: Pending, limit: u16) -> Result<Page> {
+        let count = pending.changes.len().min(usize::from(limit));
+        let batch: Vec<_> = pending.changes.drain(..count).collect();
+        let next = if pending.changes.is_empty() {
+            pending.next
+        } else {
+            let tail = serde_json::to_string(&pending).map_err(|_| Error::Protocol)?;
+            Some(format!("{LOCAL}{tail}"))
+        };
+        let mut page = Page {
+            cursor: next.is_none().then_some(pending.checkpoint),
+            next,
+            ..Default::default()
+        };
+        self.gmail_load(&mut page, batch.iter().map(|c| c.id.as_str()).collect())?;
+        // A more recent read may have superseded this change. A matching
+        // revision must include all the label changes at that revision.
+        for message in &page.messages {
+            let change = batch
+                .iter()
+                .find(|c| c.id == message.id)
+                .ok_or(Error::Protocol)?;
+            let revision = history_number(&message.revision)?;
+            if revision < change.revision
+                || (revision == change.revision
+                    && change
+                        .labels
+                        .iter()
+                        .any(|(label, added)| message.labels.contains(label) != *added))
+            {
+                return Err(Error::Protocol);
+            }
+        }
+        Ok(page)
+    }
+}

@@ -1,3 +1,4 @@
+mod history;
 #[cfg(test)]
 mod history_tests;
 mod sendas;
@@ -89,7 +90,7 @@ fn gmail_token(v: &Value, current: Option<&str>) -> Result<Option<String>> {
         .map(|_| required(v, "nextPageToken"))
         .transpose()?;
     // A page that leads to itself would never end.
-    if next.is_some() && next == current {
+    if next.is_some_and(|token| token.chars().any(char::is_control) || Some(token) == current) {
         return Err(Error::Protocol);
     }
     Ok(next.map(str::to_owned))
@@ -314,82 +315,6 @@ impl<T: Transport> Client<T> {
                 .map(|m| required(m, "id"))
                 .collect::<Result<_>>()?,
         )?;
-        Ok(page)
-    }
-
-    pub(super) fn gmail_history(
-        &self,
-        cursor: &str,
-        next: Option<&str>,
-        limit: u16,
-    ) -> Result<Page> {
-        let start = history_number(cursor).map_err(|_| Error::Expired)?;
-        let mut req = self
-            .request(Method::GET, &["history"])?
-            .query("startHistoryId", cursor)
-            .query("maxResults", &limit.to_string());
-        if let Some(token) = next {
-            req = req.query("pageToken", token);
-        }
-        let v = self.json(req).map_err(page_error)?;
-        let next = gmail_token(&v, next)?;
-        let checkpoint = required(&v, "historyId")?;
-        let end = history_number(checkpoint)?;
-        if end < start {
-            return Err(Error::Protocol);
-        }
-        let mut ids = Vec::new();
-        let mut latest = HashMap::<&str, u64>::new();
-        let mut label_changes = HashMap::<(&str, u64), Vec<(&str, bool)>>::new();
-        for entry in array(&v, "history")? {
-            // A checkpoint can cover many changes. Without the event's
-            // own history ID a stale message can look newer than the cursor.
-            let at = history_number(required(entry, "id")?)?;
-            if at <= start || at > end {
-                return Err(Error::Protocol);
-            }
-            for id in history_ids(entry)? {
-                let required = latest.entry(id).or_default();
-                *required = (*required).max(at);
-                ids.push(id);
-            }
-            for (key, added) in [("labelsAdded", true), ("labelsRemoved", false)] {
-                for change in array(entry, key)? {
-                    let id = required(&change["message"], "id")?;
-                    for label in array(change, "labelIds")? {
-                        let label = label.as_str().ok_or(Error::Protocol)?;
-                        label_changes
-                            .entry((id, at))
-                            .or_default()
-                            .push((label, added));
-                    }
-                }
-            }
-        }
-        let mut page = Page {
-            cursor: next.is_none().then(|| checkpoint.into()),
-            next,
-            ..Default::default()
-        };
-        self.gmail_load(&mut page, ids)?;
-        // An older read would permanently skip the change on the next poll.
-        // Newer reads are fine, including changes made after this page.
-        for message in &page.messages {
-            let id = message.id.as_str();
-            let revision = history_number(&message.revision)?;
-            if revision < latest[id] {
-                return Err(Error::Protocol);
-            }
-            // A matching revision must reflect its explicit label changes.
-            // A later revision may already have undone them.
-            if let Some(changes) = label_changes.get(&(id, revision)) {
-                for &(label, added) in changes {
-                    if message.labels.iter().any(|l| l == label) != added {
-                        return Err(Error::Protocol);
-                    }
-                }
-            }
-        }
         Ok(page)
     }
 

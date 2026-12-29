@@ -1,6 +1,7 @@
 mod address;
 pub(super) use address::address_offer;
 mod delivery;
+mod gmail_budget;
 mod load;
 mod search;
 mod standard;
@@ -68,16 +69,6 @@ impl GmailHistory {
             && (self.listed >= GMAIL_LIST_PAGES
                 || self.feed.next.is_some()
                 || matches!(poll, Poll::Wake | Poll::ReceiveOnly(Slot::Inbox)))
-    }
-
-    fn select(&mut self, poll: Poll) -> Option<&mut Stream> {
-        if self.due(poll) {
-            self.listed = 0;
-            Some(&mut self.feed)
-        } else {
-            self.listed = self.listed.saturating_add(1);
-            None
-        }
     }
 }
 
@@ -327,11 +318,13 @@ pub(super) fn record_result(
         state.changed(vec![]);
     }
     let m = state.store.mailbox(id)?;
-    if result.is_ok() {
+    // A successful page can be followed by a throttled sender lookup.
+    // Keep any fresh provider deadline, including one set during cancellation.
+    let deadline = m.get::<i64>("retryAfter")?.unwrap_or(0);
+    if result.is_ok() && deadline <= now() {
         m.clear("retryAfter")?;
     }
-    if matches!(result, Err(Error::RateLimited)) && m.get::<i64>("retryAfter")?.unwrap_or(0) < now()
-    {
+    if matches!(result, Err(Error::RateLimited)) && deadline <= now() {
         m.set("retryAfter", &(now() + 60))?;
     }
     Ok(())
@@ -640,7 +633,10 @@ impl Engine {
             let page = self.pull_page(&account, &client, query, cancel, poll)?;
             // Mail is committed first. An optional settings endpoint failing
             // must never prevent primary-address mail or mark a page missing.
-            if refreshing && account.provider == Provider::Gmail && !cancel.load(Ordering::Acquire)
+            if refreshing
+                && account.provider == Provider::Gmail
+                && page.get("resumeAt").is_none()
+                && !cancel.load(Ordering::Acquire)
             {
                 let _ = self.refresh_senders(&account, &generation, now(), || {
                     client.discover_gmail_senders(Instant::now() + Duration::from_secs(4))
@@ -682,13 +678,16 @@ impl Engine {
             // Do not repeat a failed request on every backfill page.
             m.set("gmailSenderCheck", &clock)?;
         }
-        let verified = fetch()?;
+        let verified = fetch();
         let state = self.lock()?;
         let m = state.store.mailbox(&account.id)?;
         if m.generation != generation {
             return Err(Error::WrongAccount);
         }
-        m.set_gmail_senders(&account.email, verified, clock)?;
+        if let Err(err @ Remote::RateLimited { .. }) = &verified {
+            m.set("retryAfter", &delivery::retry_at(*err))?;
+        }
+        m.set_gmail_senders(&account.email, verified?, clock)?;
         Ok(())
     }
 
@@ -827,15 +826,64 @@ impl Engine {
         } else {
             previous
         };
-        let history = cursor.gmail_history.as_mut().and_then(|h| h.select(poll));
-        let reading_history = history.is_some();
-        let stream = history.unwrap_or(&mut cursor.streams[i]);
+        let reading_history = cursor.gmail_history.as_ref().is_some_and(|h| h.due(poll));
+        let limit = if reading_history || cursor.streams[i].cursor.is_some() {
+            16
+        } else {
+            12
+        };
+        // The read budget is independent of the provider's Retry-After.
+        // Writes above, local search and other accounts can still proceed.
+        let budget = if a.provider == Provider::Gmail {
+            let mut state = self.lock()?;
+            let clock = now();
+            let mailbox = state.store.mailbox(id)?;
+            let reads = gmail_budget::Reads::load(mailbox, clock)?;
+            if let Some(at) = reads.resume_at(limit) {
+                state.mark_incomplete(id)?;
+                return Ok(json!({"changed":0,"more":false,"incomplete":true,"resumeAt":at}));
+            }
+            reads.reserve(mailbox, limit, clock)?;
+            if let Some(history) = &mut cursor.gmail_history {
+                if reading_history {
+                    history.listed = 0;
+                } else {
+                    history.listed = history.listed.saturating_add(1);
+                    if history.listed == 1 {
+                        // A slow listing can outlast every background window.
+                        // Let the next wake check new mail even after a crash.
+                        // Both committed continuations are unchanged.
+                        mailbox.set("sync", &cursor)?;
+                    }
+                }
+            }
+            Some(reads)
+        } else {
+            None
+        };
+        let stream = match &mut cursor.gmail_history {
+            Some(history) if reading_history => &mut history.feed,
+            _ => &mut cursor.streams[i],
+        };
         let first_listing = graph && stream.cursor.is_none() && stream.next.is_none();
         let fetched = if let Some(anchor) = stream.cursor.as_deref() {
-            client.changes(&stream.folder, Some(anchor), stream.next.as_deref(), 16)
+            client.changes(&stream.folder, Some(anchor), stream.next.as_deref(), limit)
         } else {
-            client.backfill(&stream.folder, stream.next.as_deref(), 12)
+            client.backfill(&stream.folder, stream.next.as_deref(), limit)
         };
+        if let Some(reads) = budget {
+            reads.record(self.lock()?.store.mailbox(id)?, limit, &fetched, now())?;
+        }
+        // Even a cancelled request consumes quota. Persist the server's pause
+        // before returning cancellation, without committing a partial page.
+        if let Err(err @ Remote::RateLimited { .. }) = &fetched {
+            let mut state = self.lock()?;
+            state.mark_incomplete(id)?;
+            state
+                .store
+                .mailbox(id)?
+                .set("retryAfter", &delivery::retry_at(*err))?;
+        }
         check(cancel)?;
         if stream.folder == "inbox" {
             cursor.last_inbox_check = now();
@@ -887,13 +935,7 @@ impl Engine {
                 m.set("sync", &cursor)?;
                 return Ok(json!({"more":true,"changed":0,"recovering":true}));
             }
-            Err(Remote::RateLimited { retry_after }) => {
-                let mut state = self.lock()?;
-                state.mark_incomplete(id)?;
-                let m = state.store.mailbox(id)?;
-                m.set("retryAfter", &(now() + retry_after.clamp(1, 86400) as i64))?;
-                return Err(Error::RateLimited);
-            }
+            Err(Remote::RateLimited { .. }) => return Err(Error::RateLimited),
             Err(Remote::WindowClosed) => return Err(Error::Cancelled),
             Err(e) => {
                 let mut state = self.lock()?;
@@ -1008,8 +1050,23 @@ impl Engine {
         cancel: &Cancel,
     ) -> Result<(usize, bool)> {
         check(cancel)?;
-        let Some(uid) = self.lock()?.store.mailbox(id)?.next_recheck(now())? else {
-            return Ok((0, false));
+        let uid = {
+            let state = self.lock()?;
+            let mailbox = state.store.mailbox(id)?;
+            let clock = now();
+            let Some(uid) = mailbox.next_recheck(clock)? else {
+                return Ok((0, false));
+            };
+            if mailbox.account.provider == Provider::Gmail {
+                // Rechecking a missing ID needs its own raw GET and may also
+                // need metadata. Leave it queued if the next page must wait.
+                let reads = gmail_budget::Reads::load(mailbox, clock)?;
+                if reads.resume_at(1).is_some() {
+                    return Ok((0, true));
+                }
+                reads.reserve(mailbox, 1, clock)?;
+            }
+            uid
         };
         let mut page = spoke_model::Page::default();
         match client.message(&uid) {

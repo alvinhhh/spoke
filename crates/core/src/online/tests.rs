@@ -2,6 +2,7 @@
 //! Unlisted requests fail the test. The transport has no network fallback.
 mod address;
 mod graph;
+mod throttle;
 mod tracked_send;
 use super::*;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};

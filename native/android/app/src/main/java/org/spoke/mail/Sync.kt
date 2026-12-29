@@ -10,7 +10,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
 /** What the last sync of a mailbox left to show. [problem] is an error code. */
-internal data class Health(val problem: String? = null, val status: Status? = null)
+internal data class Health(val problem: String? = null, val status: Status? = null, val incomplete: Boolean = false)
 
 /**
  * Keeps connected mailboxes current while a window is visible. WorkManager covers the rest of the time.
@@ -48,7 +48,7 @@ internal class Sync(
     suspend fun reread(id: String) {
         val latest = engine.status(id)
         if (connected.none { it.id == id }) return
-        health = health + (id to Health(health[id]?.problem, latest))
+        health = health + (id to (health[id] ?: Health()).copy(status = latest))
     }
 
     fun refresh() {
@@ -88,28 +88,38 @@ internal class Sync(
         turn.requested = false
         val started = host.elapsed()
         var problem: String? = null
-        var more = false
+        var result: SyncResult? = null
         try {
             for (page in 1..PAGES) {
                 // Mail can go out or a draft can be refused before the rest of the sync fails.
-                try { more = host.auth.refresh(engine, account).more } finally { changed() }
-                if (!more) break
+                val part = try { host.auth.refresh(engine, account) } finally { changed() }
+                result = part
+                if (!part.more) break
             }
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { problem = e.code }
         if (connected.none { it.id == account.id }) return
         val status = try { engine.status(account.id) } catch (_: MailError) { null }
         turn.failures = if (problem == null || turn.requested) 0 else turn.failures + 1
+        val now = host.elapsed()
+        val wall = host.now()
+        val retry = ((status?.retryAfter ?: 0) - wall).coerceAtLeast(0)
+        val resumeAt = result?.resumeAt
         val pause = when {
             // A reconnect may have arrived while the previous pull was in flight.
             turn.requested -> 0L
+            // Combine a send just after expiry with the retry, but don't wait for a distant send.
+            problem == "rateLimited" && retry > 0 -> {
+                val send = (status?.nextSendAt ?: wall) - wall
+                if (send - retry in 1L..MORE) send else retry
+            }
             problem != null -> (IDLE shl (turn.failures - 1).coerceAtMost(4)).coerceAtMost(LONGEST)
-            more -> MORE
+            // The local read budget only changes the next routine pull. Sends can still wake it.
+            resumeAt != null -> (resumeAt - wall).coerceAtLeast(1)
+            result?.more == true -> MORE
             else -> IDLE
         }
-        val now = host.elapsed()
-        val wall = host.now()
-        turn.blockedUntil = now + ((status?.retryAfter ?: 0) - wall).coerceAtLeast(0)
+        turn.blockedUntil = now + retry
         turn.due = now + pause
         turn.mail.removeAll { it <= started }
         // The store accounts for provider pauses even on the first pass after
@@ -121,6 +131,7 @@ internal class Sync(
             }
         }
         if (problem == null) turn.due = minOf(turn.due, turn.mail.minOrNull() ?: turn.due)
-        health = health + (account.id to Health(problem ?: status?.outgoingError, status))
+        val incomplete = result?.incomplete ?: (health[account.id]?.incomplete == true)
+        health = health + (account.id to Health(problem ?: status?.outgoingError, status, incomplete))
     }
 }

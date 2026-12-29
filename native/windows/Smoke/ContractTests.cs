@@ -26,7 +26,7 @@ internal static class ContractTests
         ("grouped result pages", GroupedPages), ("list updates in place", InPlace), ("row place after Done and Undo", RowPlace),
         ("mailbox labels", Labels),
         ("sync progress without focus", SyncProgress), ("sync back-off", SyncBackOff), ("provider rate limit", RateLimit),
-        ("one delivery schedule per tick", SyncDeliverySchedule),
+        ("Gmail read budget", SyncReadBudget), ("one delivery schedule per tick", SyncDeliverySchedule),
         ("reconnect during sync", SyncReconnect), ("per-account sync cancellation", SyncAccountCancellation),
         ("sync overlap and cancellation", SyncOverlap), ("sign-in canceled after connect", ConnectRace),
         ("Google sign-in ends its session", GoogleSession), ("provider access pages", ProviderAccessPages),
@@ -1127,6 +1127,7 @@ internal static class ContractTests
         public readonly List<string> Synced = [];
         public readonly List<Outgoing> Outbox = [];
         public int Schedules;
+        public int Refreshes;
         public bool ScheduleUnavailable;
         public readonly Dictionary<string, long> DeliveryHolds = [];
         public Func<string, SyncPage> Sync = _ => new(false, 0);
@@ -1162,7 +1163,7 @@ internal static class ContractTests
         {
             Clock.Now += seconds;
             Synced.Clear();
-            await Pump.Run(accounts ?? [Work, Home, Sample], () => Task.CompletedTask, default);
+            await Pump.Run(accounts ?? [Work, Home, Sample], () => { Refreshes++; return Task.CompletedTask; }, default);
             return string.Join(' ', Synced);
         }
     }
@@ -1200,6 +1201,27 @@ internal static class ContractTests
         That(await provider.Tick(60, [Home]) == "h", "A removed account is not used");
     }
 
+    private static async Task SyncReadBudget()
+    {
+        var page = Wire.Decode<SyncPage>("""{"ok":true,"data":{"more":false,"changed":0,"incomplete":true,"resumeAt":2000000015}}""");
+        That(!page.More && page.Incomplete && page.ResumeAt == Start + 15, "The wire keeps the unfinished page and its deadline");
+        var provider = new Provider { Sync = id => id == "h" ? page : new(false, 0) };
+        That(await provider.Tick(0) == "w h" && provider.Refreshes == 1, "Show incomplete coverage even without new rows");
+        That(provider.Pump.Problem("h") == null && provider.Pump.PausedUntil("h") == null, "Local pacing is not a provider error");
+        That(await provider.Tick(14) == "", "No read before the budget resets");
+        provider.Sync = _ => new(false, 0);
+        That(await provider.Tick(1) == "h" && provider.Refreshes == 2, "Only Gmail resumes and clears unfinished coverage");
+        That(await provider.Tick(45) == "w" && await provider.Tick(15) == "h", "Both accounts keep their regular intervals");
+
+        provider = new Provider { Sync = id => id == "h" ? page with { ResumeAt = Start + 90 } : new(false, 0) };
+        await provider.Tick(0);
+        provider.Outbox.Add(new("h", "d1", "Quote", Start + 5, "queued"));
+        That(await provider.Tick(5) == "h" && provider.Outbox.Count == 0, "Due mail can leave during read pacing");
+        That(await provider.Tick(55) == "w" && await provider.Tick(5) == "", "Only Gmail waits beyond the usual interval");
+        provider.Pump.Request();
+        That(await provider.Tick(1) == "w h", "An explicit refresh can still run");
+    }
+
     private static async Task SyncBackOff()
     {
         var provider = new Provider();
@@ -1223,6 +1245,14 @@ internal static class ContractTests
 
     private static async Task RateLimit()
     {
+        var brief = new Provider { Sync = _ => throw new MailException("rateLimited"), RetryAfter = Start + 10 };
+        await brief.Tick(0, [Home]);
+        brief.RetryAfter = null;
+        brief.Sync = _ => new(false, 0);
+        That(await brief.Tick(9) == "w" && await brief.Tick(1) == "h", "The provider deadline overrides failure backoff without a manual refresh");
+        That(brief.Pump.Problem("h") == null && brief.Pump.PausedUntil("h") == null && await brief.Tick(5) == "",
+            "The successful retry clears the pause and restores the regular interval");
+
         var provider = new Provider { Sync = _ => throw new MailException("rateLimited"), RetryAfter = Start + 120 };
         await provider.Tick(0, [Work]);
         That(provider.Pump.Problem("w") == "rateLimited" &&

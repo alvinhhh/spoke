@@ -51,6 +51,99 @@ fn message(id: &str, revision: &str, labels: &[&str]) -> Value {
 }
 
 #[test]
+fn large_changes_are_bounded_across_restarts_and_keep_the_remote_page_token() {
+    let first = client(vec![
+        (HISTORY, json!({
+            "historyId":"140","nextPageToken":"remote",
+            "history":[
+                {"id":"100","messages":[{"id":"a"},{"id":"b"},{"id":"c"},{"id":"d"},{"id":"a"}]},
+                {"id":"120","labelsAdded":[{"message":{"id":"c"},"labelIds":["STARRED"]}]}
+            ]
+        })),
+        ("messages/a", message("a", "100", &[])),
+        ("messages/b", message("b", "100", &[])),
+    ]).changes("all", Some("90"), None, 2).unwrap();
+    assert_eq!(first.messages.len(), 2);
+    assert_eq!(first.cursor, None);
+    let local = first.next.as_deref();
+    assert!(local.unwrap().starts_with(char::is_control));
+    assert_eq!(
+        client(vec![]).changes("all", Some("91"), local, 2),
+        Err(Error::Expired)
+    );
+    // Even on a later page the change at 120 requires the star.
+    for stale in [message("c", "100", &["STARRED"]), message("c", "120", &[])] {
+        let stale = client(vec![("messages/c", stale)]);
+        assert_eq!(
+            stale.changes("all", Some("90"), local, 1),
+            Err(Error::Protocol)
+        );
+    }
+    let rest = client(vec![
+        ("messages/c", message("c", "120", &["STARRED"])),
+        ("messages/d", Value::Null),
+        (
+            "history?startHistoryId=90&pageToken=remote",
+            json!({"historyId":"150"}),
+        ),
+    ]);
+    let c = rest.changes("all", Some("90"), local, 1).unwrap();
+    assert!(c.messages[0].starred);
+    assert_eq!(c.cursor, None);
+    let d = rest
+        .changes("all", Some("90"), c.next.as_deref(), 2)
+        .unwrap();
+    assert_eq!(d.removed, ["d"]);
+    assert_eq!(d.next.as_deref(), Some("remote"));
+    assert_eq!(d.cursor, None);
+    let last = rest
+        .changes("all", Some("90"), d.next.as_deref(), 2)
+        .unwrap();
+    assert_eq!(last.cursor.as_deref(), Some("150"));
+    assert_eq!(last.next, None);
+    assert!(rest.transport.0.lock().unwrap().is_empty());
+}
+
+#[test]
+fn invalid_history_continuations_never_go_on_the_wire() {
+    for token in ["", "\u{1}gmail:{}", "\u{1}x", "foo\nbar"] {
+        assert_eq!(
+            client(vec![]).changes("all", Some("90"), Some(token), 2),
+            Err(Error::Expired)
+        );
+        let remote = client(vec![(
+            HISTORY,
+            json!({"historyId":"110", "nextPageToken":token}),
+        )]);
+        assert_eq!(
+            remote.changes("all", Some("90"), None, 2),
+            Err(Error::Protocol)
+        );
+    }
+}
+
+#[test]
+fn a_checkpoint_only_advances_after_the_last_part_of_the_last_change() {
+    let sync = client(vec![
+        (
+            HISTORY,
+            json!({"historyId":"95","history":[
+                {"id":"95","messages":[{"id":"first"},{"id":"second"}]}
+            ]}),
+        ),
+        ("messages/first", message("first", "95", &[])),
+        ("messages/second", message("second", "96", &[])),
+    ]);
+    let page = sync.changes("all", Some("90"), None, 1).unwrap();
+    assert_eq!(page.cursor, None);
+    let last = sync
+        .changes("all", Some("90"), page.next.as_deref(), 1)
+        .unwrap();
+    assert_eq!(last.cursor.as_deref(), Some("95"));
+    assert_eq!(last.next, None);
+}
+
+#[test]
 fn expired_history_recovers_an_arrival_on_the_second_replay_page() {
     let expired = client(vec![
         ("history?startHistoryId=70&pageToken=stale", Value::Null),

@@ -198,6 +198,8 @@ enum class Group(val title: String) {
 }
 @Serializable data class SyncResult(
     val more: Boolean, val changed: Int, val incomplete: Boolean = false, val limited: Boolean = false,
+    /** Epoch seconds when the local read budget refills. Delivery can continue. */
+    val resumeAt: Long? = null,
 )
 /** [failed] counts changes the provider refused. [retryAfter] is when the provider accepts requests again. */
 @Serializable data class Status(

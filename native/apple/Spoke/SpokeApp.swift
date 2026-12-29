@@ -163,6 +163,7 @@ struct SpokeApp: App {
                         #if os(macOS)
                         if phase != .active {
                             await model.deliverQueuedMail()
+                            model.recoverSync()
                             model.checkAlerts()
                         }
                         #endif

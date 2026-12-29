@@ -928,6 +928,166 @@ private final class Gate {
     }
 }
 
+/// Recovery after a provider limit or a spent read budget, on a clock the test controls.
+@MainActor
+final class SyncRecoveryTests: XCTestCase {
+    private let start = Date(timeIntervalSince1970: 1_800_000_000)
+    private let limited = MailFailure(code: "rateLimited")
+    private var mail: Workspace!
+
+    override func setUp() async throws {
+        mail = Workspace()
+        mail.accounts = [account("work"), account("home")]
+    }
+
+    private func account(_ id: String, email: String? = nil) -> MailAccount {
+        MailAccount(id: id, provider: .gmail, email: email ?? "\(id)@example.test", name: id, aliases: [],
+                    signature: "", sample: false)
+    }
+
+    private func at(_ seconds: Double) -> Date { start.addingTimeInterval(seconds) }
+    private func epoch(_ seconds: Double) -> Int64 { Int64(at(seconds).timeIntervalSince1970) }
+
+    private func status(_ retryAfter: Int64? = nil, outgoing: String? = nil) -> MailStatus {
+        MailStatus(incomplete: true, offline: false, localAI: false, deviceModel: nil, pending: 0, failed: 0,
+                   outgoingError: outgoing, conflicts: [], retryAfter: retryAfter)
+    }
+
+    private func page(resumeAt: Int64? = nil, outgoing: String? = nil) -> ProviderResult {
+        ProviderResult(more: false, changed: 0, incomplete: true, outgoingError: outgoing, resumeAt: resumeAt)
+    }
+
+    private func text(_ code: String) -> String? { MailFailure(code: code).errorDescription }
+
+    func testProviderDeadlineIsTakenOnceAndLeavesTheOtherMailboxAlone() {
+        mail.syncFailed(account("work"), limited, status: status(epoch(20)), now: start)
+        XCTAssertEqual(mail.syncIssues["work"], text("rateLimited"))
+        XCTAssertNil(mail.syncIssues["home"])
+        XCTAssertEqual(mail.pausedByProvider(at: at(19)), ["work"])
+        XCTAssertEqual(mail.dueForRecovery(at: at(19)), [])
+        XCTAssertEqual(mail.pausedByProvider(at: at(20)), [])
+        XCTAssertEqual(mail.dueForRecovery(at: at(20)), ["work"])
+        XCTAssertEqual(mail.dueForRecovery(at: at(20)), [])
+        XCTAssertEqual(mail.dueForRecovery(at: at(25)), [])
+
+        mail.syncSucceeded(account("work"), page(), now: at(26))
+        XCTAssertNil(mail.syncIssues["work"])
+        XCTAssertEqual(mail.dueForRecovery(at: at(9000)), [])
+    }
+
+    func testMailboxesWaitForTheirOwnDeadlines() {
+        mail.syncFailed(account("work"), limited, status: status(epoch(300)), now: start)
+        mail.syncFailed(account("home"), limited, status: status(epoch(10)), now: start)
+        XCTAssertEqual(mail.dueForRecovery(at: at(10)), ["home"])
+        // A second limit replaces the first one.
+        mail.syncFailed(account("home"), limited, status: status(epoch(400)), now: at(11))
+        XCTAssertEqual(mail.dueForRecovery(at: at(300)), ["work"])
+        XCTAssertEqual(mail.pausedByProvider(at: at(300)), ["home"])
+    }
+
+    func testMissingOrPastDeadlineWaitsAMinute() {
+        for value in [nil, status(), status(epoch(-5)), status(epoch(0))] {
+            mail.syncFailed(account("work"), limited, status: value, now: start)
+            XCTAssertEqual(mail.dueForRecovery(at: at(59)), [])
+            XCTAssertEqual(mail.dueForRecovery(at: at(60)), ["work"])
+        }
+        mail.syncSucceeded(account("work"), page(resumeAt: epoch(-5)), now: start)
+        XCTAssertEqual(mail.dueForRecovery(at: at(59)), [])
+        XCTAssertEqual(mail.dueForRecovery(at: at(60)), ["work"])
+    }
+
+    func testOfflineRecoveryIsRepeatedAndARefusedSignInIsNot() {
+        mail.syncFailed(account("work"), limited, status: status(epoch(20)), now: start)
+        XCTAssertEqual(mail.dueForRecovery(at: at(20)), ["work"])
+        mail.syncFailed(account("work"), MailFailure(code: "offline"), now: at(100))
+        XCTAssertEqual(mail.syncIssues["work"], text("offline"))
+        // The usual refresh is not held back while offline.
+        XCTAssertEqual(mail.pausedByProvider(at: at(101)), [])
+        XCTAssertEqual(mail.dueForRecovery(at: at(159)), [])
+        XCTAssertEqual(mail.dueForRecovery(at: at(160)), ["work"])
+        mail.syncFailed(account("work"), MailFailure(code: "unauthorized"), now: at(161))
+        XCTAssertEqual(mail.dueForRecovery(at: at(9000)), [])
+        // Without a limit first, being offline schedules nothing.
+        mail.syncFailed(account("home"), MailFailure(code: "offline"), now: start)
+        XCTAssertEqual(mail.dueForRecovery(at: at(9000)), [])
+    }
+
+    func testReadBudgetResumesWithoutAnIssueOrAPause() throws {
+        let json = #"{"more":false,"changed":2,"incomplete":true,"resumeAt":\#(epoch(30))}"#
+        let data = try JSONDecoder().decode(ProviderResult.self, from: Data(json.utf8))
+        mail.syncSucceeded(account("work"), data, now: start)
+        XCTAssertNil(mail.syncIssues["work"])
+        XCTAssertNil(mail.visibleSyncIssue)
+        XCTAssertEqual(mail.pausedByProvider(at: at(1)), [])
+        XCTAssertEqual(mail.dueForRecovery(at: at(29)), [])
+        XCTAssertEqual(mail.dueForRecovery(at: at(30)), ["work"])
+
+        let plain = try JSONDecoder().decode(ProviderResult.self, from: Data(#"{"more":false,"changed":0}"#.utf8))
+        XCTAssertNil(plain.resumeAt)
+    }
+
+    func testOutgoingProblemStaysVisible() {
+        mail.syncFailed(account("work"), limited, status: status(epoch(20), outgoing: "smtpLogin"), now: start)
+        XCTAssertEqual(mail.syncIssues["work"], text("smtpLogin"))
+        XCTAssertEqual(mail.dueForRecovery(at: at(20)), ["work"])
+        mail.syncSucceeded(account("work"), page(resumeAt: epoch(80), outgoing: "smtpUnavailable"), now: at(21))
+        XCTAssertEqual(mail.syncIssues["work"], text("smtpUnavailable"))
+        XCTAssertEqual(mail.dueForRecovery(at: at(80)), ["work"])
+    }
+
+    func testResumedPassKeepsRunningUntilTheLastPage() {
+        mail.syncFailed(account("work"), limited, status: status(epoch(10)), now: start)
+        XCTAssertEqual(mail.dueForRecovery(at: at(10)), ["work"])
+        let more = ProviderResult(more: true, changed: 1, incomplete: true)
+        mail.syncSucceeded(account("work"), more, now: at(12))
+        XCTAssertEqual(mail.dueForRecovery(at: at(16)), [])
+        XCTAssertEqual(mail.dueForRecovery(at: at(17)), ["work"])
+        mail.syncSucceeded(account("work"), page(), now: at(18))
+        XCTAssertEqual(mail.dueForRecovery(at: at(9000)), [])
+    }
+
+    func testAlertCheckResumesPendingEditsButKeepsABudgetPause() {
+        mail.syncFailed(account("work"), limited, status: status(epoch(20)), now: start)
+        mail.repliesChecked(account("work"), page(), status: nil, now: at(5))
+        XCTAssertEqual(mail.syncIssues["work"], text("rateLimited"))
+        mail.repliesChecked(account("work"), page(), status: status(outgoing: "smtpLogin"), now: at(21))
+        XCTAssertEqual(mail.syncIssues["work"], text("smtpLogin"))
+        XCTAssertEqual(mail.dueForRecovery(at: at(21)), ["work"])
+        mail.syncSucceeded(account("work"), page(), now: at(22))
+
+        mail.syncSucceeded(account("home"), page(resumeAt: epoch(30)), now: start)
+        mail.repliesChecked(account("home"), page(), status: status(), now: at(5))
+        XCTAssertEqual(mail.dueForRecovery(at: at(29)), [])
+        XCTAssertEqual(mail.dueForRecovery(at: at(30)), ["home"])
+
+        // An alert's check leaves an unrelated notice as it was.
+        mail.syncIssues["work"] = "Sign in again."
+        mail.repliesChecked(account("work"), page(), status: nil, now: at(40))
+        XCTAssertEqual(mail.syncIssues["work"], "Sign in again.")
+    }
+
+    func testRemovalAndAddressChangeForgetTheDeadline() {
+        for id in ["work", "home"] {
+            mail.syncFailed(account(id), limited, status: status(epoch(20)), now: start)
+        }
+        mail.accounts = [account("work", email: "new@example.test")]
+        mail.syncIssues = [:]
+        XCTAssertEqual(mail.pausedByProvider(at: at(1)), [])
+        // A late answer for the old address is not about this mailbox any more.
+        mail.syncFailed(account("work"), limited, status: status(epoch(20)), now: at(2))
+        mail.syncSucceeded(account("home"), page(resumeAt: epoch(20)), now: at(2))
+        XCTAssertTrue(mail.syncIssues.isEmpty)
+        XCTAssertEqual(mail.dueForRecovery(at: at(9000)), [])
+    }
+
+    func testOtherAccountChangesKeepTheDeadline() {
+        mail.syncFailed(account("work"), limited, status: status(epoch(20)), now: start)
+        mail.accounts = [MailAccount(id: "work", provider: .gmail, email: "work@example.test", name: "Alex",
+                                     aliases: ["alex@example.test"], signature: "Alex", sample: false)]
+        XCTAssertEqual(mail.dueForRecovery(at: at(20)), ["work"])
+    }
+}
+
 @MainActor
 private final class FakeCenter: AlertCenter {
     var status = AlertPermission.allowed

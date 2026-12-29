@@ -8,6 +8,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.*
 import org.junit.Test
@@ -40,6 +41,74 @@ class SyncTest {
         val visible = launch { sync.run() }
         advance(30)
         assertEquals(listOf(0L, 0L, 0L, 5L, 5L, 5L, 10L), starts)
+        visible.cancelAndJoin()
+    }
+
+    @Test fun localReadPauseStaysIncompleteUntilThisMailboxResumes() = runTest {
+        val host = testHost()
+        val other = account.copy(id = "work", email = "work@example.org")
+        host.fake.accounts += listOf(account, other)
+        val vm = Mailbox(host, host.engine, host.scope, Settings(sample = false), host.fake.accounts) {}
+        val paused = Json.decodeFromString<SyncResult>(
+            """{"more":false,"changed":0,"incomplete":true,"resumeAt":${NOW + 12}}"""
+        )
+        host.fake.sync = { id ->
+            if (id == account.id && host.now() < NOW + 12) paused else SyncResult(false, 0)
+        }
+        vm.reload()
+        val visible = launch { vm.sync.run() }
+        advance(1)
+        assertNull(vm.sync.health.getValue(account.id).problem)
+        assertTrue(vm.page!!.incomplete)
+        vm.narrow(other.id); runCurrent()
+        assertFalse(vm.page!!.incomplete)
+        vm.narrow(account.id); runCurrent()
+        advance(10)
+        assertTrue(vm.page!!.incomplete)
+        assertEquals(2, host.fake.operations("sync").size)
+        advance(1)
+        assertFalse(vm.page!!.incomplete)
+        assertEquals(listOf("home", "work", "home"), host.fake.operations("sync").map {
+            it.getValue("accountId").jsonPrimitive.content
+        })
+        assertTrue(host.scheduled.isEmpty())
+        visible.cancelAndJoin()
+    }
+
+    @Test fun localReadPauseAllowsDeliveryBeforeReadsResume() = runTest {
+        val host = testHost()
+        host.fake.outbox["draft"] = Outbox("home", "draft", "Proof", NOW + 8, "queued", "ticket")
+        val sync = sync(host) {
+            if (host.now() >= NOW + 8) host.fake.outbox.remove("draft")
+            if (host.now() < NOW + 30) SyncResult(false, 0, incomplete = true, resumeAt = NOW + 30)
+            else SyncResult(false, 0)
+        }
+        val visible = launch { sync.run() }
+        advance(8)
+        assertTrue(host.fake.outbox.isEmpty())
+        advance(22)
+        assertEquals(listOf(0L, 8L, 30L), starts)
+        visible.cancelAndJoin()
+    }
+
+    @Test fun shortProviderLimitClearsWhenTheAutomaticRetrySucceeds() = runTest {
+        val host = testHost()
+        val sync = sync(host) {
+            if (starts.size == 1) {
+                host.fake.retryAfter = NOW + 12
+                throw MailError("rateLimited")
+            }
+            host.fake.retryAfter = null
+            SyncResult(false, 0, incomplete = true, resumeAt = NOW + 30)
+        }
+        val visible = launch { sync.run() }
+        advance(11)
+        assertEquals(listOf(0L), starts)
+        assertEquals("rateLimited", sync.health.getValue(account.id).problem)
+        advance(1)
+        assertEquals(listOf(0L, 12L), starts)
+        assertNull(sync.health.getValue(account.id).problem)
+        assertTrue(sync.health.getValue(account.id).incomplete)
         visible.cancelAndJoin()
     }
 

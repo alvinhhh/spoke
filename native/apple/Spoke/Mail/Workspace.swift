@@ -103,6 +103,7 @@ final class Workspace {
                 observedChanges = 0
                 nextDeliveryCheck = .distantPast
                 failedDeliveryPulls.removeAll()
+                syncRecovery = SyncRecovery()
                 discardGeneration &+= 1
                 clearDiscardNotice()
                 forgetDiscards { _ in true }
@@ -117,6 +118,7 @@ final class Workspace {
     private(set) var alerts: ReminderAlerts?
     var accounts: [MailAccount] = [] {
         didSet {
+            syncRecovery.keep(accounts)
             if accounts != oldValue, !onlinePages.isEmpty {
                 remoteTask?.cancel()
                 onlineRequest = nil
@@ -776,6 +778,7 @@ final class Workspace {
     @ObservationIgnored private var lastRefresh = Date.distantPast
     @ObservationIgnored private var nextDeliveryCheck = Date.distantPast
     @ObservationIgnored private var failedDeliveryPulls: [String: Date] = [:]
+    @ObservationIgnored private var syncRecovery = SyncRecovery()
     @ObservationIgnored private var initializing = false
     private var removingAccount = false
     @ObservationIgnored private var changingAddress = false
@@ -2534,7 +2537,7 @@ extension Workspace {
             }
             if allowRefresh && (sampleDue || Date().timeIntervalSince(lastRefresh) > 60) && syncTask == nil {
                 lastRefresh = Date()
-                refresh()
+                refresh(except: pausedByProvider())
                 if !requestedPage, folder == .reminders || folder == .snoozed || folder == .inbox || folder == .unreadInbox {
                     refreshVisiblePage()
                 }
@@ -2542,6 +2545,7 @@ extension Workspace {
         } catch { show(error) }
         // A running refresh may bring the reply that settles a follow-up. It checks when it ends.
         if allowRefresh && syncTask == nil { await deliverQueuedMail(background: false) }
+        if allowRefresh { recoverSync(background: false) }
         if allowRefresh && syncTask == nil { checkAlerts() }
     }
 
@@ -2563,7 +2567,7 @@ extension Workspace {
         return plan.hold
     }
 
-    /// Changes nothing on screen. The next tick in front applies what came in.
+    /// Only clears an outdated sync notice. The next tick in front applies what came in.
     private func pullForAlerts(_ targets: [MailAccount], engine: MailEngine) {
         pullingForAlerts = true
         syncTask = Task {
@@ -2573,13 +2577,20 @@ extension Workspace {
                 do {
                     alerts?.beginChecking(account.id)
                     defer { alerts?.endChecking(account.id) }
-                    try await AlertSync.attempt(account, engine: engine) { [access] in
-                        _ = try await access.checkReplies(account, engine: engine)
+                    try await AlertSync.attempt(account, engine: engine) { [self] in
+                        let data = try await access.checkReplies(account, engine: engine)
+                        let status = syncRecovery.isWaiting(account.id) ? await syncStatus(account, engine: engine) : nil
+                        guard !Task.isCancelled else { return }
+                        repliesChecked(account, data, status: status)
                     }
                     alertSync.finished(account.id)
                 } catch {
                     if Task.isCancelled { break }
-                    alertSync.finished(account.id, failure: (error as? MailFailure)?.code)
+                    let code = (error as? MailFailure)?.code
+                    alertSync.finished(account.id, failure: code)
+                    let status = code == "rateLimited" ? await syncStatus(account, engine: engine) : nil
+                    if Task.isCancelled { break }
+                    syncRecovery.failed(account, code: code, retryAfter: status?.retryAfter, at: .now)
                 }
                 alerts?.betweenMailboxes(account.id, in: targets)
             }
@@ -2590,6 +2601,58 @@ extension Workspace {
                 refresh()
             } else { checkAlerts() }
         }
+    }
+
+    private func syncStatus(_ account: MailAccount, engine: MailEngine) async -> MailStatus? {
+        do {
+            let status: MailStatus = try await engine.call(.init(op: "status", accountId: account.id))
+            return status
+        } catch { return nil }
+    }
+
+    private func isCurrent(_ account: MailAccount) -> Bool {
+        accounts.contains { $0.id == account.id && $0.email == account.email }
+    }
+
+    func syncSucceeded(_ account: MailAccount, _ data: ProviderResult, now: Date = .now) {
+        guard isCurrent(account) else { return }
+        syncIssues[account.id] = data.outgoingError.flatMap { MailFailure(code: $0).errorDescription }
+        syncRecovery.succeeded(account, more: data.more, resumeAt: data.resumeAt, at: now)
+    }
+
+    func syncFailed(_ account: MailAccount, _ error: Error, status: MailStatus? = nil, now: Date = .now) {
+        guard isCurrent(account) else { return }
+        let failure = error as? MailFailure
+        // The limit ends by itself. A problem with sending may need the user, so it stays visible.
+        let outgoing = failure?.code == "rateLimited" ? status?.outgoingError : nil
+        syncIssues[account.id] = outgoing.flatMap { MailFailure(code: $0).errorDescription }
+            ?? failure?.errorDescription ?? "Couldn’t refresh this account. Try again."
+        syncRecovery.failed(account, code: failure?.code, retryAfter: status?.retryAfter, at: now)
+    }
+
+    /// An alert's check also shows that a provider limit is over.
+    func repliesChecked(_ account: MailAccount, _ data: ProviderResult, status: MailStatus?, now: Date = .now) {
+        guard isCurrent(account) else { return }
+        if syncRecovery.isWaiting(account.id) {
+            // Without the status, the scheduled refresh settles the notice instead.
+            guard let status else { return }
+            syncIssues[account.id] = status.outgoingError.flatMap { MailFailure(code: $0).errorDescription }
+        }
+        syncRecovery.repliesChecked(account, resumeAt: data.resumeAt, at: now)
+    }
+
+    func pausedByProvider(at now: Date = .now) -> Set<String> { syncRecovery.paused(at: now) }
+
+    func dueForRecovery(at now: Date) -> Set<String> {
+        guard syncTask == nil, !removingAccount, !changingAddress else { return [] }
+        return syncRecovery.takeDue(at: now)
+    }
+
+    /// Resumes only the mailboxes whose wait is over. Also runs while ticks are paused on a Mac.
+    func recoverSync(background: Bool = true, now: Date = .now) {
+        let due = dueForRecovery(at: now)
+        guard !due.isEmpty else { return }
+        refresh(background: background, only: due)
     }
 
     func updateAfterSync(_ account: MailAccount, now: Date = .now) async throws {
@@ -2655,7 +2718,7 @@ extension Workspace {
         refresh(background: background, only: due)
     }
 
-    func refresh(background: Bool = false, only requested: Set<String>? = nil) {
+    func refresh(background: Bool = false, only requested: Set<String>? = nil, except paused: Set<String> = []) {
         guard let engine, !removingAccount, !changingAddress else { return }
         if pullingForAlerts {
             // Someone is back. Don't make their mail wait for this.
@@ -2664,7 +2727,7 @@ extension Workspace {
             return
         }
         guard syncTask == nil else { return }
-        let active = accounts.filter { !$0.sample && (requested?.contains($0.id) ?? true) }
+        let active = accounts.filter { !$0.sample && (requested?.contains($0.id) ?? true) && !paused.contains($0.id) }
         guard !active.isEmpty else { return }
         // Starting a refresh does not consume a future send deadline.
         if requested == nil { lastRefresh = Date() }
@@ -2673,6 +2736,7 @@ extension Workspace {
             defer { syncTask = nil; syncing = false }
             var todo = active
             // An outbox wake needs a foreground send budget but only one page.
+            // A recovering mailbox also reads one, so it can't hold up a send in another.
             let singlePass = background || requested != nil
             for _ in 0..<(singlePass ? 1 : 12) {
                 var next = [MailAccount]()
@@ -2685,7 +2749,7 @@ extension Workspace {
                         defer { alerts?.endChecking(account.id) }
                         let data = try await access.sync(account, background: background, engine: engine)
                         if data.more && !singlePass { next.append(account) } else { alertSync.finished(account.id) }
-                        syncIssues[account.id] = data.outgoingError.flatMap { MailFailure(code: $0).errorDescription }
+                        syncSucceeded(account, data)
                         // Even an empty final page can change coverage, but a
                         // refresh for this same sync result already includes it.
                         let requestedPage = try await applyChanges()
@@ -2694,9 +2758,11 @@ extension Workspace {
                     } catch {
                         if Task.isCancelled { return }
                         deliveryPullFailed(account.id, started: started)
-                        let failure = error as? MailFailure
-                        alertSync.finished(account.id, failure: failure?.code)
-                        syncIssues[account.id] = failure?.errorDescription ?? "Couldn’t refresh this account. Try again."
+                        let code = (error as? MailFailure)?.code
+                        alertSync.finished(account.id, failure: code)
+                        let status = code == "rateLimited" ? await syncStatus(account, engine: engine) : nil
+                        if Task.isCancelled { return }
+                        syncFailed(account, error, status: status)
                         refreshVisiblePage()
                     }
                     alerts?.betweenMailboxes(account.id, in: todo, continuing: next)

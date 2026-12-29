@@ -436,6 +436,81 @@ struct ProviderResult: Decodable, Sendable {
     let incomplete: Bool?
     var limited: Bool?
     var outgoingError: String?
+    /// Earliest time to request the next page, in Unix seconds.
+    var resumeAt: Int64?
+}
+
+/// When to read a mailbox again after a provider limit or a spent read budget.
+/// Every mailbox waits on its own, and nothing here starts any work.
+struct SyncRecovery {
+    /// Without a usable time from the provider, and between attempts that didn't get through.
+    static let fallback: TimeInterval = 60
+
+    private struct Wait {
+        let email: String
+        var at: Date
+        /// The provider refuses everything until then. A local budget never sets this.
+        var paused: Bool
+    }
+    private var waits = [String: Wait]()
+
+    func isWaiting(_ account: String) -> Bool { waits[account] != nil }
+
+    /// The usual refresh leaves these alone. A refresh the user asks for doesn't.
+    func paused(at now: Date) -> Set<String> {
+        Set(waits.filter { $0.value.paused && $0.value.at > now }.keys)
+    }
+
+    /// Each deadline is returned once. An attempt that gets interrupted has another one later.
+    mutating func takeDue(at now: Date) -> Set<String> {
+        let due = Set(waits.filter { $0.value.at <= now }.keys)
+        for id in due { postpone(id, at: now) }
+        return due
+    }
+
+    mutating func succeeded(_ account: MailAccount, more: Bool, resumeAt: Int64?, at now: Date) {
+        if let resumeAt { wait(account, until: resumeAt, paused: false, at: now) }
+        else if more {
+            // The app can become inactive just as a foreground pass runs out of pages.
+            waits[account.id] = Wait(email: account.email, at: now.addingTimeInterval(5), paused: false)
+        }
+        else { waits[account.id] = nil }
+    }
+
+    /// Replies are only part of the mailbox, so older mail keeps its place after a budget pause.
+    mutating func repliesChecked(_ account: MailAccount, resumeAt: Int64?, at now: Date) {
+        if let resumeAt { wait(account, until: resumeAt, paused: false, at: now) }
+        else if waits[account.id]?.paused == true {
+            // The receive-only check couldn't push outstanding edits.
+            waits[account.id] = Wait(email: account.email, at: now, paused: false)
+        }
+    }
+
+    mutating func failed(_ account: MailAccount, code: String?, retryAfter: Int64?, at now: Date) {
+        switch code {
+        case "rateLimited": wait(account, until: retryAfter, paused: true, at: now)
+        // Only the user can resolve these.
+        case "unauthorized", "addressChanged", "wrongAccount", "denied", "registration": waits[account.id] = nil
+        // Being offline doesn't use up the attempt.
+        default: if let at = waits[account.id]?.at, at <= now { postpone(account.id, at: now) }
+        }
+    }
+
+    /// Drops removed mailboxes and those that now have another address.
+    mutating func keep(_ accounts: [MailAccount]) {
+        waits = waits.filter { id, wait in accounts.contains { $0.id == id && $0.email == wait.email } }
+    }
+
+    private mutating func wait(_ account: MailAccount, until: Int64?, paused: Bool, at now: Date) {
+        let date = until.map { Date(timeIntervalSince1970: TimeInterval($0)) }
+        waits[account.id] = Wait(email: account.email, at: date.flatMap { $0 > now ? $0 : nil }
+            ?? now.addingTimeInterval(Self.fallback), paused: paused)
+    }
+
+    private mutating func postpone(_ id: String, at now: Date) {
+        waits[id]?.at = now.addingTimeInterval(Self.fallback)
+        waits[id]?.paused = false
+    }
 }
 struct MailFilters: Decodable, Sendable {
     let from: String?

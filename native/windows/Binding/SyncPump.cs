@@ -9,7 +9,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     private sealed class Lane
     {
         public DateTimeOffset Next, Retry, Blocked, LastAttempt;
-        public bool Pulling, Checked, Requested;
+        public bool Pulling, Checked, Requested, Incomplete;
         public long Completed;
         public int Failures;
         public string? Problem;
@@ -202,6 +202,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     {
         string? problem = null;
         string? outgoing = null;
+        long? resumeAt = null;
         bool more = true;
         try
         {
@@ -213,7 +214,11 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                     : await mail.Sync(account.Id, token ??= await secret(account, ct), ct);
                 more = result.More;
                 outgoing = result.OutgoingError;
-                if (result.Changed > 0) await changed();
+                resumeAt = result.ResumeAt;
+                // The list also shows coverage, which can change without new rows.
+                bool coverageChanged = lane.Incomplete != result.Incomplete;
+                lane.Incomplete = result.Incomplete;
+                if (result.Changed > 0 || coverageChanged) await changed();
             }
         }
         // An individual token or engine operation can be canceled independently of the window.
@@ -229,10 +234,15 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         {
             lane.Failures = problem == null ? 0 : Math.Min(lane.Failures + 1, 6);
             var wait = TimeSpan.FromSeconds(15 << lane.Failures);
-            lane.Next = now + (problem != null ? Shorter(wait, Longest) : more ? Soon : Interval);
+            // A local read budget only schedules the next pull. Requests and due mail can still run.
+            lane.Next = problem != null ? now + Shorter(wait, Longest)
+                : resumeAt is long at ? Deadline(at, now.ToUnixTimeSeconds())
+                : now + (more ? Soon : Interval);
             lane.Retry = now + (problem != null ? Shorter(wait, TimeSpan.FromMinutes(1)) : Soon);
         }
         await Pause(account.Id, lane, problem == "rateLimited", now);
+        // A short provider pause can end before the ordinary failure backoff.
+        if (lane.Blocked > now) lane.Next = lane.Blocked;
     }
 
     private async Task Pause(string accountId, Lane lane, bool limited, DateTimeOffset now)
@@ -254,6 +264,9 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     {
         long start = now.ToUnixTimeSeconds();
         long at = after is null ? start + 300 : after < 1_000_000_000 ? start + after.Value : after.Value;
-        return DateTimeOffset.FromUnixTimeSeconds(Math.Clamp(at, start, start + 86_400));
+        return Deadline(at, start);
     }
+
+    private static DateTimeOffset Deadline(long at, long start) =>
+        DateTimeOffset.FromUnixTimeSeconds(Math.Clamp(at, start, start + 86_400));
 }

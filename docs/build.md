@@ -41,7 +41,7 @@ cargo fetch --locked
 python3 scripts/mail-server/test.py
 ```
 
-The test creates five temporary mailboxes on a local GreenMail server. It sends mail over SMTP and reads it over IMAP and POP3. All three connections use TLS and stay on the loopback interface.
+The test creates five temporary mailboxes on a local GreenMail server. It sends mail over SMTP and reads it over IMAP and POP3. All three connections use TLS and stay on the loopback interface. The test also stops the sending process as soon as the server accepts a message. After two restarts, it checks both the outbox and the server for duplicate delivery.
 
 The first run downloads GreenMail from Maven Central or its Google mirror. The script checks the SHA-256 digest on every run, including when it uses the cached JAR.
 

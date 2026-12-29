@@ -1,5 +1,5 @@
 //! Five disposable GreenMail accounts exchange an original, a reply all,
-//! a private reply and a forward. Read delivered copies through both
+//! a private reply, a forward and an interrupted send. Read copies through both
 //! protocols after restarting the local outbox.
 use super::*;
 use spoke_sync::standard::Server;
@@ -284,6 +284,84 @@ fn send_and_done(login: &Login<'_>, cache: &std::path::Path, id: &str, message: 
     assert_eq!(server_message(login)["folder"], "inbox");
 }
 
+const EXIT_AFTER_SMTP: &str = "SPOKE_TEST_EXIT_AFTER_SMTP";
+
+// Exercise the real TLS session, then exit before the outbox can record
+// success. Dropping the Engine would let cleanup run in the sending process.
+struct ExitAfterAcceptance(Server);
+
+impl MailProtocol for ExitAfterAcceptance {
+    fn settings(&self) -> &MailServerSettings {
+        self.0.settings()
+    }
+
+    fn probe(&self) -> spoke_sync::Result<()> {
+        self.0.probe()
+    }
+
+    fn receive(
+        &self,
+        id: &str,
+        cursor: Option<&str>,
+        limit: u16,
+        skip_failing: bool,
+    ) -> spoke_sync::Result<(Page, Coverage)> {
+        self.0.receive(id, cursor, limit, skip_failing)
+    }
+
+    fn change(&self, id: &str, op: &Mutation) -> spoke_sync::Result<Option<String>> {
+        self.0.change(id, op)
+    }
+
+    fn submit(
+        &self,
+        account: &Account,
+        draft: &Draft,
+        parent: Option<&Message>,
+        internet_id: &str,
+        options: &spoke_sync::DeliveryOptions,
+    ) -> spoke_sync::Result<()> {
+        self.0
+            .submit(account, draft, parent, internet_id, options)?;
+        std::process::exit(73)
+    }
+}
+
+fn restart_after_acceptance(login: &Login<'_>, cache: &std::path::Path, id: &str, to: &str) {
+    let open = || Engine::open_connected(cache, &[52; 32]).unwrap();
+    let mut expected = {
+        let app = open();
+        let mut state = app.lock().unwrap();
+        let m = state.store.mailbox_mut(id).unwrap();
+        let mut draft = compose::compose(m, None, Mode::New, None, now() - 60).unwrap();
+        draft.to = to.into();
+        draft.subject = "Final print approval".into();
+        draft.body = "Ready to print.".into();
+        draft.revision = 1;
+        m.save(&draft, now() - 50).unwrap();
+        m.queue(&draft, now() - 30).unwrap()
+    };
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            std::thread::current().name().unwrap(),
+            "--ignored",
+        ])
+        .env(EXIT_AFTER_SMTP, cache)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(73));
+
+    expected.state = "uncertain".into();
+    for mode in [SyncMode::Background, SyncMode::Foreground] {
+        let app = open();
+        let outbox = || dispatch(&app, json!({"op":"outbox"})).unwrap();
+        assert!(outbox() == json!([expected]));
+        login.sync(&app, id, mode);
+        assert!(outbox() == json!([expected]));
+    }
+}
+
 #[test]
 #[ignore = "run python3 scripts/mail-server/test.py with the protocol check"]
 fn reply_through_outbox_after_restart() {
@@ -319,6 +397,24 @@ fn reply_through_outbox_after_restart() {
         provider: Provider::Imap,
         certificate,
     };
+    if let Some(cache) = std::env::var_os(EXIT_AFTER_SMTP) {
+        let app = Engine::open_connected(&PathBuf::from(cache), &[52; 32]).unwrap();
+        let pending = dispatch(&app, json!({"op":"outbox"})).unwrap();
+        let id = pending[0]["accountId"].as_str().unwrap();
+        app.refresh_servers(
+            id,
+            SyncMode::Background,
+            &Arc::default(),
+            |settings, deadline| {
+                assert!(settings.email == responder.email);
+                responder
+                    .server(settings, deadline)
+                    .map(ExitAfterAcceptance)
+            },
+        )
+        .unwrap();
+        panic!("SMTP did not accept the queued message");
+    }
     let cache = tempfile::tempdir().unwrap();
     let open = || Engine::open_connected(cache.path(), &[52; 32]).unwrap();
     let app = open();
@@ -564,6 +660,8 @@ fn reply_through_outbox_after_restart() {
         assert_ne!(delivered["internetId"], answer["internetId"]);
         verify_attachment(&receiver, &receiver_id, &delivered);
     }
+
+    restart_after_acceptance(&responder, cache.path(), &id, forward);
 
     // The POP3 server still has the first message. Reopening the inbox must
     // add only the new reply and keep the older local filing decision.

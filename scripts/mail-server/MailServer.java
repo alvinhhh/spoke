@@ -45,13 +45,20 @@ class MailServer {
                     || archive.getMessageCount() != 0
                     || folders.getInbox(copy).getMessageCount() != 2
                     || folders.getInbox(blind).getMessageCount() != 1
-                    || folders.getInbox(forward).getMessageCount() != 1) {
-                throw new IllegalStateException("Unexpected mailbox counts after replies and forward");
+                    || folders.getInbox(forward).getMessageCount() != 2) {
+                throw new IllegalStateException("Unexpected mailbox counts after SMTP recovery");
             }
+            int approvals = 0;
             for (var message : mail.getReceivedMessages()) {
+                if ("Final print approval".equals(message.getSubject())) {
+                    approvals++;
+                }
                 if (message.getHeader("Bcc") != null) {
                     throw new IllegalStateException("Delivered message contains a Bcc header");
                 }
+            }
+            if (approvals != 1) {
+                throw new IllegalStateException("Expected exactly one approval after SMTP recovery");
             }
         } finally {
             mail.stop();

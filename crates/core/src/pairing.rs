@@ -34,6 +34,7 @@ pub enum Command {
     Permission {
         account_id: String,
         enabled: Option<bool>,
+        device_id: Option<String>,
     },
     Remove {
         device_id: String,
@@ -208,6 +209,7 @@ impl Service {
             if let Permission {
                 account_id,
                 enabled,
+                device_id,
             } = &command
             {
                 if !phone {
@@ -215,8 +217,22 @@ impl Service {
                 }
                 let mail = engine.lock()?;
                 check(cancel)?;
-                if !mail.store.mailbox(account_id)?.account.sample {
-                    return Err(Error::Denied);
+                if *enabled == Some(true) {
+                    let m = mail.store.mailbox(account_id)?;
+                    if !m.allows_paired_replies() {
+                        return Err(Error::Denied);
+                    }
+                    if !m.account.sample || device_id.is_some() {
+                        let live = guard(&self.live)?;
+                        let session = live.as_ref().ok_or(Error::Unavailable)?;
+                        let open = session.open(cancel)?;
+                        let desktop = session.peer.phone()?.desktop().ok_or(Error::Unavailable)?;
+                        if open.prompts.approving_desktop()
+                            || device_id.as_ref() != Some(&desktop.id)
+                        {
+                            return Err(Error::Conflict);
+                        }
+                    }
                 }
                 if let Some(enabled) = enabled {
                     if !enabled {
@@ -380,6 +396,8 @@ impl Session {
                 Ok(self.status(&open))
             }
             Remove { device_id } => {
+                // As in permission and writing, take the mailbox lock before session state.
+                let mail = engine.lock()?;
                 let mut open = self.open(cancel)?;
                 match &*self.peer {
                     Peer::Host(d) => d.revoke(&device_id)?,
@@ -389,6 +407,7 @@ impl Session {
                         {
                             return Err(Error::Conflict);
                         }
+                        mail.store.clear_pairing_permissions()?;
                         open.writing = Default::default();
                         // A failed removal can already have hidden the device
                         // in memory. Retry to make the removal durable.
@@ -404,7 +423,7 @@ impl Session {
             | SendRequest { .. }
             | Apply { .. }
             | Dismiss { .. } => self.write(engine, command, cancel),
-            other => self.prompt(other, cancel),
+            other => self.prompt(engine, other, cancel),
         }
     }
 }

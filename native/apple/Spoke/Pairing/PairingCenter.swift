@@ -81,8 +81,19 @@ final class PairingCenter {
 
     // Older installations may still need to revoke a pairing. Checking the
     // saved status never enables pairing or starts a listener.
-    func shouldShowSettings(testMailbox: Bool) async -> Bool {
-        if allowsSetup && testMailbox { return true }
+    static var supportsSetup: Bool {
+        #if os(macOS)
+        #if arch(arm64)
+        if #available(macOS 26, *) { return true }
+        #endif
+        return false
+        #else
+        return true
+        #endif
+    }
+
+    func shouldShowSettings(canPair: Bool) async -> Bool {
+        if allowsSetup && canPair { return true }
         let visit = enter(nil)
         defer { visit.end() }
         // If status fails, keep the recovery and removal controls reachable.
@@ -197,8 +208,8 @@ final class PairingCenter {
     }
 
     /// Lets one mailbox ask the computer, or ends that and whatever it has open.
-    func allow(_ allowed: Bool, _ accountId: String) async throws {
-        try await inOrder { [client] in try await client.allow(allowed, accountId) }
+    func allow(_ allowed: Bool, _ accountId: String, deviceId: String?) async throws {
+        try await inOrder { [client] in try await client.allow(allowed, accountId, deviceId: deviceId) }
     }
 
     private func pauseSoon() {

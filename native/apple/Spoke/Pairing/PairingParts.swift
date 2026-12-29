@@ -10,19 +10,25 @@ struct PairingVisibility: ViewModifier {
 
     private struct Request: Equatable {
         let center: ObjectIdentifier?
-        let testMailbox: Bool
+        let canPair: Bool
         let active: Bool
     }
 
     func body(content: Content) -> some View {
         let center = model.pairing
+        #if os(macOS)
+        // The Mac uses only the text approved on the phone.
+        let canPair = true
+        #else
+        let canPair = model.accounts.contains { !Endpoint.localOnly($0) }
+        #endif
         let request = Request(center: center.map(ObjectIdentifier.init),
-                              testMailbox: model.accounts.contains(where: \.sample),
+                              canPair: canPair,
                               active: phase == .active && !presented)
         content.task(id: request) {
             guard let center else { visible = false; return }
             guard request.active else { return }
-            let show = await center.shouldShowSettings(testMailbox: request.testMailbox)
+            let show = await center.shouldShowSettings(canPair: request.canPair)
             if !Task.isCancelled && center === model.pairing { visible = show }
         }
     }
@@ -44,7 +50,7 @@ struct PairingSettings: View {
         #if os(macOS)
         DeskPairingView(center: center)
         #else
-        PhonePairingView(center: center, accounts: accounts)
+        PhonePairingView(center: center, accounts: accounts).id(accounts)
         #endif
     }
 }

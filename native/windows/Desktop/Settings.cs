@@ -26,6 +26,9 @@ internal sealed partial class Workspace
     {
         if (!await Leave()) return;
         var owner = mail;
+        // Without the package there is no Windows model. Phones paired earlier can still be removed.
+        bool pairing = WindowsWriter.Packaged || await owner.Pairing().Kept();
+        if (owner != mail || closing) return;
         var close = IconButton("\uE72B", "Back", "Esc");
         close.Click += async (_, _) => await Run(CloseSettings);
         var name = Theme.Text("Settings", Theme.Heading);
@@ -51,7 +54,10 @@ internal sealed partial class Workspace
             Setting("Keyboard shortcuts", "Ctrl+K or ? in the message list",
                 Action("View commands", "View commands and keyboard shortcuts", Palette))));
         page.Children.Add(Column(8, [Theme.Text("Mailboxes", Theme.Strong), .. sections]));
-        page.Children.Add(Connections());
+        if (!sample) page.Children.Add(Connections());
+        if (pairing) page.Children.Add(Column(12, Theme.Text("Devices", Theme.Strong),
+            Setting("Paired phones", WindowsWriter.Packaged ? "Draft replies for your phone with the Windows language model." : "Remove phones or turn off pairing.",
+                Action("Manage", "Manage paired phones", ShowPairing))));
         page.Children.Add(Column(12, Theme.Text("View", Theme.Strong),
             Toggle("Reading pane beside the list", look.ReadingPane, on => Restyle(look with { ReadingPane = on }), "Shown when the window is wide enough."),
             Toggle("Mark as read when opened", look.MarkReadWhenOpened, on =>
@@ -370,13 +376,7 @@ internal sealed partial class Workspace
 
     private StackPanel Connections()
     {
-        var section = Column(12, Theme.Text(sample ? "Sample inbox" : "Add a mailbox", Theme.Strong));
-        if (sample)
-        {
-            section.Children.Add(Setting("Paired phones", "Review sample replies using the Windows language model.",
-                Action("Manage", "Manage paired phones", ShowPairing)));
-            return section;
-        }
+        var section = Column(12, Theme.Text("Add a mailbox", Theme.Strong));
         section.Children.Add(Theme.Text(MailAccess, Theme.Secondary));
         var actions = new List<UIElement>();
         if (Accounts.Configured(Provider.Gmail)) actions.Add(Action("Sign in with Google", () => FindAddress(() => SignIn(Provider.Gmail))));

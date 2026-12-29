@@ -106,7 +106,7 @@ Press <kbd>Enter</kbd> to open a conversation. Press it again to reply. In the e
 
 Spoke shows embedded images offline. For [remote images](docs/privacy.md#remote-content-and-read-receipts), choose **Load images once** or save an exception in the message. Remove exceptions in the mailbox's **Images** settings.
 
-Writing tools are optional. Choose an [on-device model](docs/device-model.md) or [local server](docs/endpoints.md#use-a-local-model) for each mailbox. For Outlook, IMAP and POP3, use a [cloud provider](docs/endpoints.md#use-a-cloud-provider) with an API key or an eligible [ChatGPT plan](docs/chatgpt-api.md) on Mac and Windows. Mac and Windows also support [reply drafts with Claude Code](docs/handoff-api.md). Review the text and destination before each request.
+Writing tools are optional. Choose an [on-device model](docs/device-model.md) or [local server](docs/endpoints.md#use-a-local-model) for each mailbox. For Outlook, IMAP and POP3, use a [cloud provider](docs/endpoints.md#use-a-cloud-provider) with an API key or an eligible [ChatGPT plan](docs/chatgpt-api.md) on Mac and Windows. Mac and Windows also support [reply drafts with Claude Code](docs/handoff-api.md). On iOS and Android, those accounts can use a [paired computer](docs/pairing.md) to draft replies. Review the text and destination before each request.
 
 ## Development
 

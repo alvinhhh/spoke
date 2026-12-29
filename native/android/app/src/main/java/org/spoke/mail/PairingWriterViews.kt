@@ -62,9 +62,8 @@ private val live = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
     if (device == null) { PairingNote("Open Settings and choose Paired computer to connect one."); return }
     Text(device.label)
     if (writer.consenting) {
-        PairingNote("If you allow this, the mailbox can send your instructions and excerpts from the conversation to this computer. " +
-            "You see and approve them each time. The draft, its subject and its files stay on this phone.")
-        PairingNote("You can turn it off here or in Settings.")
+        PairingNote("Review the instructions and conversation excerpts before sending them to this computer. Approve each request on both devices.")
+        PairingNote("Spoke doesn’t include the draft, subject or attachments in the request.")
         MainButton("Allow for this mailbox", enabled = !writer.busy) { writer.permit(true) }
         return
     }
@@ -90,7 +89,7 @@ private val live = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
             SelectionContainer { Text(excerpt.text) }
         }
     }
-    PairingNote("Only the text below goes to the computer. Approve the request there, too. It expires ${clock.full(request.expiresAt)}, " +
+    PairingNote("Only the text above goes to the computer. Approve the request there, too. It expires ${clock.full(request.expiresAt)}, " +
         "or when you change the draft or leave Spoke.")
     MainButton("Approve request") { writer.approve(request) }
     TextButton(onClick = writer::restart, Flush) { Text("Edit instructions") }

@@ -5,6 +5,9 @@ using NetworkInformation = Windows.Networking.Connectivity.NetworkInformation;
 
 namespace Spoke.Desktop;
 
+// The adapter's name in Windows tells Wi-Fi from a virtual network. It stays on this PC.
+internal sealed record PairNetwork(string Address, string Adapter);
+
 // No listener survives a change of network, even if the next network assigns
 // the same IP address. A new panel requires a new choice and confirmation.
 internal sealed class PairingHost : IAsyncDisposable
@@ -30,16 +33,21 @@ internal sealed class PairingHost : IAsyncDisposable
         window.Activated += Activated;
     }
 
-    internal static Task<string[]> Addresses() => Task.Run(() =>
+    private static async Task<string[]> Addresses() => [.. (await Networks()).Select(n => n.Address)];
+
+    // Those with a gateway come first. The adapters of virtual machines usually have none.
+    internal static Task<PairNetwork[]> Networks() => Task.Run(() =>
         NetworkInterface.GetAllNetworkInterfaces()
             .Where(n => n.OperationalStatus == OperationalStatus.Up &&
                         n.NetworkInterfaceType is NetworkInterfaceType.Wireless80211 or NetworkInterfaceType.Ethernet)
-            .SelectMany(n => n.GetIPProperties().UnicastAddresses)
-            .Where(u => u.DuplicateAddressDetectionState == DuplicateAddressDetectionState.Preferred &&
-                        PairingSession.PrivateAddress(u.Address))
-            .Select(u => u.Address.ToString())
-            .GroupBy(a => a, StringComparer.Ordinal).Where(g => g.Count() == 1)
-            .Select(g => g.Key).Order(StringComparer.Ordinal).ToArray());
+            .Select(n => (n.Name, Properties: n.GetIPProperties()))
+            .SelectMany(n => n.Properties.UnicastAddresses
+                .Where(u => u.DuplicateAddressDetectionState == DuplicateAddressDetectionState.Preferred &&
+                            PairingSession.PrivateAddress(u.Address))
+                .Select(u => (Network: new PairNetwork(u.Address.ToString(), n.Name), Routed: n.Properties.GatewayAddresses.Count > 0)))
+            .GroupBy(n => n.Network.Address, StringComparer.Ordinal).Where(g => g.Count() == 1).Select(g => g.Single())
+            .OrderByDescending(n => n.Routed).ThenBy(n => n.Network.Address, StringComparer.Ordinal)
+            .Select(n => n.Network).ToArray());
 
     // The panel rechecks the model immediately before Start. Do not await
     // anything here before the session registers this attempt for cancellation.

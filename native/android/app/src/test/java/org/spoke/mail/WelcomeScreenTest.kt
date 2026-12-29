@@ -9,6 +9,7 @@ import androidx.compose.ui.unit.height
 import androidx.compose.ui.unit.width
 import androidx.test.core.app.ActivityScenario
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.serialization.json.Json
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -62,6 +63,20 @@ class WelcomeScreenTest {
         }
         for ((above, below) in places.zipWithNext()) assertTrue("$above is not above $below", above.bottom <= below.top)
         noSamples()
+    }
+
+    @Test fun noMailboxStillAllowsRemovingAPreviouslyPairedComputer() {
+        start {
+            fake.answers["pairing"] = Json.parseToJsonElement(
+                """{"enabled":true,"devices":[{"id":"a1b2c3d4","name":"Computer","pairedAt":1}]}"""
+            )
+        }
+        assertTrue(host.fake.operations("pairing").isEmpty())
+        button("Paired computer").performClick()
+        button("Remove this computer").performScrollTo().assertIsDisplayed()
+        button("Turn off pairing").performScrollTo().assertIsDisplayed()
+        button("Pair another computer").assertDoesNotExist()
+        button("Scan code").assertDoesNotExist()
     }
 
     @OptIn(ExperimentalTestApi::class)

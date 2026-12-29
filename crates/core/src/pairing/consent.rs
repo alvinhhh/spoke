@@ -128,8 +128,17 @@ impl Session {
         status
     }
 
-    pub(super) fn prompt(&self, command: Command, cancel: &Cancel) -> Result<Value> {
+    pub(super) fn prompt(
+        &self,
+        engine: &super::Engine,
+        command: Command,
+        cancel: &Cancel,
+    ) -> Result<Value> {
         use Command::*;
+        // Take the store lock before the session, only when changing computers.
+        let mail = matches!(command, ApproveDesktop { .. })
+            .then(|| engine.lock())
+            .transpose()?;
         let mut open = self.open(cancel)?;
         match command {
             Invite | CancelInvite => {
@@ -212,10 +221,16 @@ impl Session {
                     return Err(Error::Conflict);
                 }
                 let view = slot.view(&prompt_id).ok_or(Error::Internal)?;
+                // Clear grants before a change can reach disk. Do not hold the mail
+                // lock while the desktop user types the confirmation code.
+                mail.ok_or(Error::Internal)?
+                    .store
+                    .clear_pairing_permissions()?;
                 let waiting = Prompt::ApprovingDesktop(cancel.clone(), view);
                 let Prompt::Desktop(p, replaces) = std::mem::replace(slot, waiting) else {
                     return Err(Error::Internal);
                 };
+                open.writing = Default::default();
                 drop(open);
                 let result = p.approve(replaces.as_ref(), cancel);
                 let mut open = self.state.lock().unwrap_or_else(|e| e.into_inner());

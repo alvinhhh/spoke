@@ -29,7 +29,6 @@ final class PhonePairing: PairingUser {
     private(set) var isApproving = false
     /// The user can change this in Settings.
     private(set) var isCameraDenied = false
-    /// The mailboxes that can ask at all. Only sample accounts can, for now.
     let mailboxes: [MailAccount]
     /// The user's choice for each mailbox, once it is known.
     private(set) var allowed = [String: Bool]()
@@ -41,7 +40,7 @@ final class PhonePairing: PairingUser {
     private var scanned: String?
 
     private let center: PairingCenter
-    var allowsSetup: Bool { center.allowsSetup }
+    var allowsSetup: Bool { center.allowsSetup && !mailboxes.isEmpty }
     private let camera: @MainActor () async -> Camera
     @ObservationIgnored private var visit: PairingCenter.Visit?
     @ObservationIgnored private var action: Task<Void, Never>?
@@ -53,7 +52,7 @@ final class PhonePairing: PairingUser {
     init(center: PairingCenter, accounts: [MailAccount], camera: @escaping @MainActor () async -> Camera) {
         self.center = center
         self.camera = camera
-        mailboxes = accounts.filter(\.sample)
+        mailboxes = accounts.filter { !Endpoint.localOnly($0) }
     }
 
     private var client: PairingClient { center.client }
@@ -208,7 +207,14 @@ final class PhonePairing: PairingUser {
                 device = await center.paired(since: before)
             }
             awake()
-            if device != nil { center.changed(by: self) }
+            // A replacement clears grants before the computer confirms the code.
+            // A failed exchange can leave the old computer paired without access.
+            center.changed(by: self)
+            guard turn == self.turn else { return }
+            allowed = [:]
+            try? await readMailboxes { [self] in
+                if turn != self.turn { throw CancellationError() }
+            }
             guard turn == self.turn else { return }
             isApproving = false
             page = .ready
@@ -263,6 +269,7 @@ final class PhonePairing: PairingUser {
             center.changed(by: self)
             try check()
             computer = outcome.status.devices.first
+            if computer == nil { allowed = [:] }
             reachability = nil
             notice = outcome.notice ?? .init(text: "Removed \(device.title).", isProblem: false)
         }
@@ -272,9 +279,11 @@ final class PhonePairing: PairingUser {
 
     /// Lets a mailbox ask the computer, or takes that back and ends what it has open.
     func allow(_ isAllowed: Bool, _ account: MailAccount) {
+        guard !isAllowed || (allowsSetup && mailboxes.contains(account)) else { return }
+        let deviceId = computer?.id
         act(.allow) { [self] check in
             var problem: Error?
-            do { try await center.allow(isAllowed, account.id) } catch { problem = error }
+            do { try await center.allow(isAllowed, account.id, deviceId: deviceId) } catch { problem = error }
             center.changed(by: self)
             let choice = problem == nil ? isAllowed : try? await center.isAllowed(account.id)
             try check()
@@ -284,7 +293,7 @@ final class PhonePairing: PairingUser {
     }
 
     private func readMailboxes(_ check: () throws -> Void) async throws {
-        guard page == .ready else { return }
+        guard page == .ready || isApproving else { return }
         for account in mailboxes {
             // One that can't be read stays unknown, which counts as off.
             let choice = try? await center.isAllowed(account.id)

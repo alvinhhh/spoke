@@ -14,6 +14,37 @@ struct App {
 }
 
 impl App {
+    fn connected_phone(provider: spoke_model::Provider) -> (Self, Draft) {
+        let seed = Self::new(true);
+        seed.app.execute(Request::Sample).unwrap();
+        let state = seed.app.lock().unwrap();
+        let source = state.store.mailbox("work").unwrap();
+        let mut account = source.account.clone();
+        account.sample = false;
+        account.provider = provider;
+        let page = spoke_model::Page {
+            messages: source.thread("quote").unwrap(),
+            ..Default::default()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let app = Engine::open_connected(dir.path(), &[34; 32]).unwrap();
+        let draft = {
+            let mut state = app.lock().unwrap();
+            state.store.register(account).unwrap();
+            let m = state.store.mailbox_mut("work").unwrap();
+            m.apply(&page, None).unwrap();
+            compose::compose(m, Some("quote".into()), Mode::Reply, None, now()).unwrap()
+        };
+        (
+            Self {
+                app,
+                mobile: true,
+                _dir: dir,
+            },
+            draft,
+        )
+    }
+
     fn new(mobile: bool) -> Self {
         let dir = tempfile::tempdir().unwrap();
         Self {
@@ -100,6 +131,10 @@ impl App {
     fn connect(&self, phone: &Self) {
         self.setup();
         phone.setup();
+        self.pair(phone);
+    }
+
+    fn pair(&self, phone: &Self) {
         let scan = phone
             .call(json!({"action":"scan","invitation":self.invitation()}))
             .unwrap();
@@ -126,9 +161,12 @@ impl App {
     }
 
     fn consent(&self, on: bool) {
+        let desktop = self.call(json!({"action":"status"})).unwrap()["devices"][0]["id"].clone();
         assert_eq!(
-            self.call(json!({"action":"permission","accountId":"work","enabled":on}))
-                .unwrap(),
+            self.call(
+                json!({"action":"permission","accountId":"work","enabled":on,"deviceId":desktop})
+            )
+            .unwrap(),
             json!({"enabled":on})
         );
     }
@@ -211,6 +249,107 @@ impl App {
 }
 
 #[test]
+fn connected_mail_requires_a_separate_grant_and_a_current_review() {
+    use spoke_model::Provider::*;
+    for provider in [Graph, Imap, Pop3, Gmail] {
+        let (phone, draft) = App::connected_phone(provider);
+        let host = App::new(false);
+        host.connect(&phone);
+        let prepare = json!({"action":"prepare","accountId":"work","draft":draft,
+            "instruction":"Reply"});
+        assert_eq!(phone.call(prepare.clone()), Err(Error::Denied));
+        if provider == Gmail {
+            assert_eq!(
+                phone.call(json!({"action":"permission","accountId":"work","enabled":true})),
+                Err(Error::Denied)
+            );
+            phone.consent(false);
+            assert_eq!(phone.call(prepare), Err(Error::Denied));
+            continue;
+        }
+        for device in [json!(null), json!("old-computer")] {
+            assert_eq!(phone.call(json!({"action":"permission","accountId":"work","enabled":true,"deviceId":device})), Err(Error::Conflict));
+        }
+        phone.consent(true);
+        let revoked = phone.approve(&draft);
+        phone.consent(false);
+        assert_eq!(phone.call(prepare), Err(Error::Denied));
+        phone.consent(true);
+        assert!(phone.call(revoked).is_err());
+        let apply = host.propose(&phone, &draft);
+        {
+            let mut state = phone.app.lock().unwrap();
+            let m = state.store.mailbox_mut("work").unwrap();
+            let mut messages = m.thread("quote").unwrap();
+            messages[0].unread = !messages[0].unread;
+            messages[0].starred = !messages[0].starred;
+            messages[0].revision = "changed-flags".into();
+            m.apply(
+                &spoke_model::Page {
+                    messages,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        }
+        let result = phone.call(apply.clone()).unwrap();
+        assert_eq!(result["accountId"], "work");
+        assert_eq!(result["to"], draft.to);
+        assert_eq!(result["id"], draft.id);
+        assert!(result["body"].as_str().unwrap().contains("650"));
+        assert!(phone.call(apply).is_err());
+        let state = phone.app.lock().unwrap();
+        let mailbox = state.store.mailbox("work").unwrap();
+        assert!(mailbox.outbox().unwrap().is_empty());
+        assert!(mailbox.draft(&draft.id).unwrap().is_none());
+    }
+}
+
+#[test]
+fn replacing_a_computer_discards_grants_and_unapplied_replies() {
+    let (phone, draft) = App::connected_phone(spoke_model::Provider::Graph);
+    let first = App::new(false);
+    first.connect(&phone);
+    phone.consent(true);
+    let previous_reply = first.propose(&phone, &draft);
+    let old = phone.call(json!({"action":"status"})).unwrap()["devices"][0]["id"].clone();
+    let second = App::new(false);
+    second.setup();
+    second.pair(&phone);
+    assert_eq!(
+        phone
+            .call(json!({"action":"permission","accountId":"work"}))
+            .unwrap()["enabled"],
+        false
+    );
+    assert_eq!(
+        phone.call(json!({"action":"permission","accountId":"work","enabled":true,"deviceId":old})),
+        Err(Error::Conflict)
+    );
+    phone.consent(true);
+    assert!(phone.call(previous_reply).is_err());
+    let apply = second.propose(&phone, &draft);
+    {
+        let mut state = phone.app.lock().unwrap();
+        let mailbox = state.store.mailbox_mut("work").unwrap();
+        let mut messages = mailbox.thread("quote").unwrap();
+        messages[0].body.push_str(" Corrected");
+        messages[0].revision = "changed-text".into();
+        mailbox
+            .apply(
+                &spoke_model::Page {
+                    messages,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+    }
+    assert!(phone.call(apply).is_err());
+}
+
+#[test]
 fn a_reviewed_proposal_changes_only_the_returned_draft() {
     let host = App::new(false);
     let phone = App::new(true);
@@ -268,6 +407,12 @@ fn edits_revocation_and_pause_end_live_authority() {
     let remove = json!({"action":"remove","deviceId":status["devices"][0]["id"]});
     phone.call(remove.clone()).unwrap();
     phone.call(remove).unwrap();
+    assert_eq!(
+        phone
+            .call(json!({"action":"permission","accountId":"work"}))
+            .unwrap()["enabled"],
+        false
+    );
     assert!(phone.call(apply).is_err());
     host.call(json!({"action":"pause"})).unwrap();
     assert!(host.call(json!({"action":"invite"})).is_err());

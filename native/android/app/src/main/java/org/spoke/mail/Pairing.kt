@@ -19,6 +19,12 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 
+/** Fictional mail stays available in the sample store, including its Gmail fixture. */
+internal val Account.canPair get() = sample || when (provider) {
+    Provider.graph, Provider.imap, Provider.pop3 -> true
+    Provider.gmail -> false
+}
+
 /** The computer this phone trusts. It chose its own name, and names repeat, so screens show [label]. */
 @Serializable internal data class PairedDevice(val id: String, val name: String, val pairedAt: Long, val lastSeen: Long? = null) {
     /** The marks keep a name in another script from pulling the rest apart. */
@@ -57,7 +63,9 @@ import kotlinx.serialization.json.*
  * The engine's pairing commands, one object for all windows of a store. [engine] gives each command a thread of its own,
  * because an approval can take two minutes and a request fifteen. Cancelling a command stops that one and no other.
  */
-internal class Pairing(private val engine: suspend (JsonObject) -> JsonElement) {
+internal class Pairing(
+    private val accounts: suspend () -> List<Account>, private val engine: suspend (JsonObject) -> JsonElement,
+) {
     private val codec = Json { ignoreUnknownKeys = true; encodeDefaults = true; explicitNulls = false }
     private val access = Mutex()
     private var windows = 0
@@ -122,14 +130,28 @@ internal class Pairing(private val engine: suspend (JsonObject) -> JsonElement) 
     suspend fun decline(prompt: DesktopPrompt) { prompting.withLock { try { refuse(prompt) } catch (_: MailError) {} } }
     private suspend fun refuse(prompt: DesktopPrompt) { tell("decline") { put("promptId", prompt.promptId) } }
 
-    // Consent. It belongs to one sample mailbox and is separate from suggestions on this phone. It does not replace the approval of each request.
+    // The editor can outlive a change to the account in another window.
+    private suspend fun checkMailbox(account: Account, draft: Draft? = null) {
+        if (!account.canPair || draft != null && (draft.accountId != account.id || draft.threadId.isNullOrBlank()))
+            throw MailError("denied")
+        val active = accounts()
+        if (active.any { it.sample != account.sample } || active.singleOrNull { it.id == account.id } != account)
+            throw MailError("wrongAccount")
+    }
+
+    // Consent belongs to one mailbox. It does not replace the approval of each request.
 
     suspend fun allowed(account: Account) = permission(account, null)
     /** Turning it off also ends the mailbox's open requests. Turning it on needs pairing. */
-    suspend fun allow(account: Account, on: Boolean) { if (permission(account, on) != on) throw MailError("internal") }
-    private suspend fun permission(account: Account, on: Boolean?): Boolean {
-        if (!account.sample) throw MailError("denied")
-        return ask<MailboxPermission>("permission") { put("accountId", account.id); if (on != null) put("enabled", on) }.enabled
+    suspend fun allow(account: Account, on: Boolean, device: PairedDevice? = null) { if (permission(account, on, device) != on) throw MailError("internal") }
+    private suspend fun permission(account: Account, on: Boolean?, device: PairedDevice? = null): Boolean {
+        if (on != false) checkMailbox(account)
+        if (on == true && !account.sample && device == null) throw MailError("notPaired")
+        return ask<MailboxPermission>("permission") {
+            put("accountId", account.id)
+            if (on != null) put("enabled", on)
+            if (on == true && device != null) put("deviceId", device.id)
+        }.enabled
     }
 
     // Writing. The engine compares every step with the stored draft and the thread, so each one gets the same whole draft.
@@ -137,20 +159,24 @@ internal class Pairing(private val engine: suspend (JsonObject) -> JsonElement) 
     private fun JsonObjectBuilder.reply(draft: Draft) { put("accountId", draft.accountId); put("draft", codec.encodeToJsonElement(draft)) }
     /** Makes a request on this phone. The computer learns nothing about it yet. */
     suspend fun prepare(account: Account, draft: Draft, instruction: String): PairedRequest {
-        if (!account.sample || draft.accountId != account.id) throw MailError("denied")
+        checkMailbox(account, draft)
         return ask("prepare") { reply(draft); put("instruction", instruction) }
     }
     /** Sends what [request] shows and waits for the text. Call it only after someone approved exactly that. It works once. */
-    suspend fun submit(draft: Draft, request: PairedRequest): PairedProposal {
+    suspend fun submit(account: Account, draft: Draft, request: PairedRequest): PairedProposal {
+        checkMailbox(account, draft)
         val approval = ask<RequestApproval>("approveRequest") { reply(draft); put("requestId", request.requestId) }
+        checkMailbox(account, draft)
         return ask("sendRequest") { reply(draft); put("approvalId", approval.approvalId) }
     }
     /** Returns [draft] with the reviewed text, or with [message] if someone changed it. The result is not stored. */
-    suspend fun apply(draft: Draft, proposal: PairedProposal, message: String?): Draft =
-        ask<Draft>("apply") {
+    suspend fun apply(account: Account, draft: Draft, proposal: PairedProposal, message: String?): Draft {
+        checkMailbox(account, draft)
+        return ask<Draft>("apply") {
             reply(draft); put("proposalId", proposal.proposalId)
             if (message != null) put("message", message)
         }.also { if (it != draft.copy(body = it.body, revision = draft.revision + 1)) throw MailError("conflict") }
+    }
     /** Ends a request at any stage, also one that waits for the computer. One that is already gone is fine. */
     suspend fun dismiss(accountId: String, request: PairedRequest) {
         try { tell("dismiss") { put("accountId", accountId); put("handle", request.requestId) } } catch (_: MailError) {}
@@ -176,6 +202,7 @@ internal fun Throwable.pairingProblem() = when (code) {
 
 /** What an engine code means while a paired computer writes. */
 internal fun Throwable.pairedWritingProblem() = when (code) {
+    "wrongAccount" -> "This mailbox changed. Reopen the draft."
     "denied" -> "This mailbox may not use your computer. Allow it first."
     "invalid" -> "There is no usable text for this reply. Change the instructions, then try again."
     "tooLarge" -> "This is too much text for one request. Shorten the instructions."

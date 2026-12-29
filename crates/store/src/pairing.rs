@@ -1,9 +1,10 @@
 //! Device-local pairing storage. The caller must exclude the store directory
 //! from backup and sync and open only one phone or desktop per vault.
 
-use super::{Error, Owner, Result, Store, open_db};
+use super::{Error, Mailbox, Owner, Result, Store, open_db};
 use rand::TryRngCore;
 use rusqlite::{Connection, ErrorCode, params, types::ValueRef};
+use spoke_model::Provider;
 use spoke_pair::{Journal, MAX_RECORD, SecretBytes, SecretStore, StoreError};
 use std::{
     path::Path,
@@ -19,6 +20,18 @@ const NOTES: [&str; 2] = ["pairing.desktop.removals", "pairing.phone.removals"];
 pub struct Vault {
     pub secrets: Arc<dyn SecretStore>,
     pub journal: Arc<dyn Journal>,
+}
+
+impl Mailbox {
+    /// A paired computer receives text outside the phone. Connected Gmail
+    /// remains limited to models on the phone itself.
+    pub fn allows_paired_replies(&self) -> bool {
+        self.account.sample
+            || matches!(
+                self.account.provider,
+                Provider::Graph | Provider::Imap | Provider::Pop3
+            )
+    }
 }
 
 impl Store {
@@ -59,28 +72,43 @@ impl Store {
         Ok(())
     }
 
+    /// A replacement computer must never inherit access, even after a crash
+    /// between updating the trust store and reopening the mailbox.
+    pub fn clear_pairing_permissions(&self) -> Result<()> {
+        self.catalog
+            .execute_batch("DROP TABLE IF EXISTS pairing_permissions;")?;
+        Ok(())
+    }
+
     /// Consent belongs to one mailbox installation, even when the same account
     /// ID is reused later. No table is needed until the first grant.
     pub fn pairing_permission(&self, account: &str) -> Result<bool> {
-        let generation = &self.mailbox(account)?.generation;
-        if !self.pairing_enabled()? || !self.catalog.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pairing_permissions')",
-            [],
-            |r| r.get::<_, bool>(0),
-        )? {
+        let m = self.mailbox(account)?;
+        if !m.allows_paired_replies()
+            || !self.pairing_enabled()?
+            || !self.has_pairing_permissions()?
+        {
             return Ok(false);
         }
         Ok(self.catalog.query_row(
             "SELECT EXISTS(SELECT 1 FROM pairing_permissions WHERE generation=?1)",
-            [generation],
+            [&m.generation],
             |r| r.get(0),
+        )?)
+    }
+
+    fn has_pairing_permissions(&self) -> Result<bool> {
+        Ok(self.catalog.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pairing_permissions')",
+            [],
+            |r| r.get::<_, bool>(0),
         )?)
     }
 
     pub fn set_pairing_permission(&self, account: &str, enabled: bool) -> Result<()> {
         let mailbox = self.mailbox(account)?;
         if enabled {
-            if !mailbox.account.sample || !self.pairing_enabled()? {
+            if !mailbox.allows_paired_replies() || !self.pairing_enabled()? {
                 return Err(Error::Unavailable);
             }
             self.catalog.execute_batch(
@@ -92,7 +120,7 @@ impl Store {
                 "INSERT OR IGNORE INTO pairing_permissions VALUES(?1)",
                 [&mailbox.generation],
             )?;
-        } else if self.pairing_permission(account)? {
+        } else if self.has_pairing_permissions()? {
             self.catalog.execute(
                 "DELETE FROM pairing_permissions WHERE generation=?1",
                 [&mailbox.generation],

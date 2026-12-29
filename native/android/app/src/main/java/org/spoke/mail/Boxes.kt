@@ -248,7 +248,7 @@ private val Outbox.actionLabel: String
     var right by rememberSaveable { mutableStateOf(false) }
     var licenses by rememberSaveable { mutableStateOf(false) }
     var pairing by rememberSaveable { mutableStateOf(false) }
-    if (pairing && vm.sample) { PairingPage(vm.pairing, messages, modifier, close = { pairing = false }); return }
+    if (pairing) { PairingPage(vm.pairing, messages, modifier, close = { pairing = false }); return }
     var counting by rememberSaveable { mutableStateOf<String?>(null) }
     val labeling = vm.labeling
     val counted = counting?.let(vm::account)
@@ -289,7 +289,7 @@ private val Outbox.actionLabel: String
                 MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
             WritingSettings(vm, vm.writing)
             vm.device?.let { DeviceModelSettings(it, vm.accounts, vm.writerInstallation) }
-            if (vm.sample) PairingLine { pairing = true }
+            PairingLine { pairing = true }
             vm.endpoints?.let { client ->
                 Section("Model providers")
                 vm.accounts.filter { it.sample == vm.sample }.forEach { account -> EndpointSettings(client, account) }
@@ -508,7 +508,14 @@ private fun Mailbox.signIns() = listOf(Provider.gmail, Provider.graph).filter { 
 }
 
 @Composable internal fun Welcome(vm: Mailbox, messages: SnackbarHostState, modifier: Modifier = Modifier) {
-    Scaffold(modifier, snackbarHost = { SnackbarHost(messages) }) { padding ->
+    // Settings is unavailable after the last mailbox is removed.
+    var pairing by rememberSaveable { mutableStateOf(false) }
+    if (pairing) { PairingPage(vm.pairing, messages, modifier, close = { pairing = false }); return }
+    Scaffold(modifier, bottomBar = {
+        if (vm.signingIn == null) Box(Modifier.fillMaxWidth().navigationBarsPadding(), contentAlignment = Alignment.Center) {
+            TextButton(onClick = { pairing = true }) { Text("Paired computer") }
+        }
+    }, snackbarHost = { SnackbarHost(messages) }) { padding ->
         BoxWithConstraints(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
             val page = Modifier.verticalScroll(rememberScrollState()).heightIn(min = maxHeight).padding(horizontal = Edge, vertical = 16.dp)
             val largeText = LocalDensity.current.fontScale >= 1.3f

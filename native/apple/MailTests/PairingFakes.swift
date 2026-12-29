@@ -102,7 +102,7 @@ final class PairingLibrary: AccountEngine {
         let action = fields["action"] as! String
         calls.append(Call(action: action, fields: fields))
         let own = Set(fields.keys).subtracting(["op", "action"])
-        XCTAssertEqual(action == "permission" ? own.subtracting(["enabled"]) : own, Self.fields[action], action)
+        XCTAssertEqual(action == "permission" ? own.subtracting(["enabled", "deviceId"]) : own, Self.fields[action], action)
         while slow.contains(action), !Task.isCancelled { try? await Task.sleep(for: .milliseconds(1)) }
         if let code = refusals[action]?.first {
             refusals[action]?.removeFirst()
@@ -154,6 +154,7 @@ final class PairingLibrary: AccountEngine {
             let id = text("deviceId")
             guard unsaved.contains(id) || devices.contains(where: { $0["id"] as? String == id }) else { throw MailFailure(code: "notPaired") }
             devices.removeAll { $0["id"] as? String == id }
+            permissions.removeAll()
             if mishaps[action] == nil { unsaved.remove(id) } else { unsaved.insert(id) }
             request = nil
             return status
@@ -176,6 +177,7 @@ final class PairingLibrary: AccountEngine {
             guard text("code") == Self.code else { throw MailFailure(code: "code") }
             return try await pair(action, text("promptId"), with: Self.device(pairedAt: 1_800_000_000))
         case "approveDesktop":
+            permissions.removeAll()
             let device = Self.device("Mac123", pairedAt: 1_800_000_000, name: "Spoke desktop")
             devices = devices.filter { $0["id"] as? String != device["id"] as? String }
             return try await pair(action, text("promptId"), with: device)

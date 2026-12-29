@@ -23,19 +23,19 @@ class PairingWriterTest {
         val used = mutableListOf<String>()
         var savable = true
         val writer = PairingWriter(host, host.scope, pairing.client, editor, ::settle, { host.engine.thread(it) }) { used += it }
-        private suspend fun settle(): Boolean {
-            if (savable && editor.draft.revision > 0) host.engine.save(editor.draft)
-            return savable
-        }
+        private suspend fun settle() = savable && editor.storeForPairing()
         fun field(action: String, name: String) = pairing.asked(action).last().getValue(name).jsonPrimitive.content
         /** What the composer reports for every edit. */
         fun edit(change: Draft.() -> Draft) { editor.edit(change); writer.changed() }
         init { writer.presence.show(); scope.runCurrent() }
     }
-    private suspend fun TestScope.open(before: FakePairing.() -> Unit = { pair(); permitted += "work" }): Fixture {
+    private suspend fun TestScope.open(connected: Provider? = null, before: FakePairing.() -> Unit = { pair(); permitted += "work" }): Fixture {
         val host = testHost()
-        host.fake.install()
-        val account = host.fake.accounts.first { it.id == "work" }
+        host.fake.install(sample = connected == null)
+        val owners = host.fake.accounts
+        val index = owners.indexOfFirst { it.id == "work" }
+        if (connected != null) owners[index] = owners[index].copy(provider = connected)
+        val account = owners[index]
         val editor = Editor(host, host.engine, host.scope, account, host.engine.compose("work", Mode.reply, "quote")) {}
         runCurrent()
         return Fixture(this, editor, host, before)
@@ -79,6 +79,77 @@ class PairingWriterTest {
         f.writer.permit(false); runCurrent()
         assertTrue(f.writer.consenting)
         assertTrue(f.pairing.permitted.isEmpty())
+    }
+
+    @Test fun connectedRepliesSaveTheExactDraftAndWaitForBothApprovals() = runTest {
+        for (provider in listOf(Provider.graph, Provider.imap, Provider.pop3)) {
+            val f = open(provider) { pair() }
+            assertTrue(f.editor.canAskComputer)
+            assertTrue(f.writer.consenting)
+            f.writer.prepare(); runCurrent()
+            assertTrue(f.fake.drafts.isEmpty())
+            assertTrue(f.pairing.asked("prepare").isEmpty())
+            f.writer.permit(true); runCurrent()
+            assertEquals(setOf("work"), f.pairing.permitted)
+            val request = preview(f)
+            val basis = f.editor.draft
+            assertEquals(basis, f.fake.drafts[basis.id])
+            assertEquals(JsonPrimitive(-1L), f.fake.operations("save").single()["expectedRevision"])
+            assertTrue(f.pairing.asked("approveRequest").isEmpty())
+            assertTrue(f.pairing.asked("sendRequest").isEmpty())
+            f.writer.approve(request); runCurrent()
+            assertEquals(WriterStep.Requesting, f.writer.step)
+            assertNull(f.writer.proposal)
+            f.pairing.write(REPLY); runCurrent()
+            assertTrue(f.used.isEmpty())
+            f.writer.accept(); runCurrent()
+            assertEquals(listOf(BodyParts(basis.body).with(REPLY)), f.used)
+            for (action in listOf("prepare", "approveRequest", "sendRequest", "apply")) {
+                val command = f.pairing.asked(action).single()
+                assertEquals(JsonPrimitive("work"), command["accountId"])
+                assertEquals(basis, Json.decodeFromJsonElement<Draft>(command.getValue("draft")))
+            }
+            assertTrue(f.fake.operations("queue").isEmpty())
+        }
+    }
+
+    @Test fun connectedGmailCannotOpenTheWriterOrGrantConsent() = runTest {
+        val f = open(Provider.gmail)
+        assertFalse(f.editor.canAskComputer)
+        f.editor.askComputer()
+        assertNull(f.editor.pairedWriter)
+        f.writer.permit(true); runCurrent()
+        f.writer.prepare(); runCurrent()
+        for (action in listOf("permission", "reachability", "prepare", "approveRequest", "sendRequest"))
+            assertTrue(f.pairing.asked(action).isEmpty())
+    }
+
+    @Test fun missingOrReplacedAccountStopsTheApprovedPreview() = runTest {
+        for (replacement in listOf(null, Provider.gmail, Provider.imap)) {
+            val f = open(Provider.graph)
+            val request = preview(f)
+            val owner = f.editor.account
+            f.fake.accounts.remove(owner)
+            if (replacement != null) f.fake.accounts += owner.copy(provider = replacement)
+            f.writer.approve(request); runCurrent()
+            assertTrue(f.pairing.asked("approveRequest").isEmpty())
+            assertTrue(f.pairing.asked("sendRequest").isEmpty())
+            assertEquals(0, f.pairing.open)
+        }
+    }
+
+    @Test fun connectedPreviewCannotSendAfterAnotherWindowChangedOrQueuedTheDraft() = runTest {
+        for (queued in listOf(false, true)) {
+            val f = open(Provider.imap)
+            val request = preview(f)
+            val draft = f.editor.draft
+            if (queued) f.fake.outbox[draft.id] = Outbox(draft.accountId, draft.id, draft.subject, NOW + 10, "queued", "ticket")
+            else f.fake.drafts[draft.id] = draft.copy(revision = draft.revision + 1)
+            f.writer.approve(request); runCurrent()
+            assertTrue(f.pairing.asked("sendRequest").isEmpty())
+            assertTrue(f.used.isEmpty())
+            assertEquals(0, f.pairing.open)
+        }
     }
 
     @Test fun nothingCanBeAskedWithoutAMac() = runTest {

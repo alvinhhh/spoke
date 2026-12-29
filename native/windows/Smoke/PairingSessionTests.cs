@@ -256,4 +256,24 @@ internal static class PairingSessionTests
         await store.Restart();
         That(await store.Mail.Pairing().Status() is { Enabled: false, Address: null, Devices: [] }, "Removal persisted");
     }
+
+    // The store that the connected app opens. This PC's own mailboxes play no part, so it has none.
+    public static Task NativeConnected() => StandIn.WithVault(async (_, vault) =>
+    {
+        await using (var mail = await vault.Open(false))
+        {
+            var client = mail.Pairing();
+            That((await mail.Accounts()).Length == 0 && !await client.Kept(), "Off on first launch");
+            That(await client.Enable() is { Enabled: true, Address: null, Devices: [] }, "Turned on without a sample mailbox");
+            await Fails("unavailable", () => client.Invite());
+            await client.Pause();
+        }
+        await using (var mail = await vault.Open(false))
+        {
+            var client = mail.Pairing();
+            That(await client.Kept() && await client.Status() is { Enabled: true, Address: null }, "Kept, but not listening after a restart");
+            await client.Disable();
+        }
+        await using (var mail = await vault.Open(false)) That(!await mail.Pairing().Kept(), "Turned off for good");
+    });
 }

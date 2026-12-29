@@ -229,13 +229,13 @@ internal class Editor(
     }
 
     /** Saves the newest version. Returns whether it is stored. */
-    private suspend fun store(): Boolean = writing.withLock {
+    private suspend fun store(saveUntouched: Boolean = false): Boolean = writing.withLock {
         // Even after Undo Send makes the original writable, these edits belong to the copy.
         if (finished || recovering || recoveryPending) return false
         try {
             if (reconcile() || finished || recoveryPending) return false
             val value = draft
-            if (value == confirmed || untouched) return true
+            if (value == confirmed || untouched && !saveUntouched) return true
             attempted = Attempt(value)
             val result = try { engine.save(value, expectedRevision = stored) }
             catch (e: MailError) {
@@ -524,11 +524,13 @@ internal class Editor(
         deviceWriter = DeviceWriter(host, scope, checkNotNull(engine.device), this)
     }
 
-    val canAskComputer get() = account.sample && account.id == draft.accountId && draft.threadId != null
+    val canAskComputer get() = account.canPair && account.id == draft.accountId && !draft.threadId.isNullOrBlank()
+    // Connected requests need an exact stored draft, even before the first keystroke.
+    suspend fun storeForPairing() = canAskComputer && store(saveUntouched = !account.sample)
     var pairedWriter by mutableStateOf<PairingWriter?>(null); private set
     fun askComputer() {
         if (!canAskComputer || !canStartWriting) return
-        pairedWriter = PairingWriter(host, scope, engine.pairing, this, ::store, engine::thread, ::finishWriting)
+        pairedWriter = PairingWriter(host, scope, engine.pairing, this, ::storeForPairing, engine::thread, ::finishWriting)
     }
 
     val canUseEndpoint get() = account.id == draft.accountId && engine.endpoints != null

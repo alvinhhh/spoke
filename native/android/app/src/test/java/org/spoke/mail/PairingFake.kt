@@ -19,7 +19,7 @@ internal const val INVITATION = "spoke-pair-1,192.0.2.20:48972,c2FtcGxlLWtleQ,c2
 internal class FakePairing(private val fake: FakeEngine) {
     // Rust writes null where something is missing.
     private val codec = Json { encodeDefaults = true; ignoreUnknownKeys = true }
-    val client = Pairing(::answer)
+    val client = Pairing({ fake.accounts }, ::answer)
     val calls = mutableListOf<JsonObject>()
     fun asked(action: String) = calls.filter { it["action"] == JsonPrimitive(action) }
     /** Error codes to answer with instead, by action. */
@@ -75,7 +75,7 @@ internal class FakePairing(private val fake: FakeEngine) {
     /** Optional fields end in a question mark. The engine refuses any other field, and a command that lacks one it needs. */
     private val fields = mapOf(
         "status" to "", "enable" to "", "disable" to "", "pause" to "", "poll" to "", "reachability" to "",
-        "permission" to "accountId enabled?", "remove" to "deviceId", "scan" to "invitation", "approveDesktop" to "promptId", "decline" to "promptId",
+        "permission" to "accountId enabled? deviceId?", "remove" to "deviceId", "scan" to "invitation", "approveDesktop" to "promptId", "decline" to "promptId",
         "prepare" to "accountId draft instruction", "approveRequest" to "accountId draft requestId", "sendRequest" to "accountId draft approvalId",
         "apply" to "accountId draft proposalId message?", "dismiss" to "accountId handle",
     )
@@ -115,8 +115,18 @@ internal class FakePairing(private val fake: FakeEngine) {
         recheck(request, command.draft())
         return request
     }
+    private fun mailbox(id: String): Account {
+        val account = fake.accounts.singleOrNull { it.id == id } ?: throw MailError("wrongAccount")
+        if (!account.sample && account.provider == Provider.gmail) throw MailError("denied")
+        return account
+    }
+    private fun checkDraft(id: String, draft: Draft) {
+        val account = mailbox(id)
+        if (draft.accountId != id || id !in permitted) throw MailError("denied")
+        if (draft.id in fake.outbox || !account.sample && fake.drafts[draft.id] != draft) throw MailError("conflict")
+    }
     private fun recheck(request: Request, draft: Draft) {
-        if (request.accountId !in permitted) throw MailError("denied")
+        checkDraft(request.accountId, draft)
         if (draft != request.draft || fake.drafts[draft.id] != request.saved || fake.thread(checkNotNull(draft.key)) != request.thread)
             throw MailError("conflict")
         if (fake.now() >= request.until) throw MailError("unavailable")
@@ -137,18 +147,23 @@ internal class FakePairing(private val fake: FakeEngine) {
             "pause" -> { pause(); JsonNull }
             "disable" -> { pause(); enabled = false; permitted.clear(); fail(action); device = null; stored = null; JsonNull }
             "permission" -> {
-                val account = fake.accounts.first { it.id == command.text("accountId") }
-                if (!account.sample) throw MailError("denied")
+                val id = command.text("accountId")
+                if (command["enabled"] != JsonPrimitive(false)) mailbox(id)
                 when (command["enabled"]) {
-                    JsonPrimitive(true) -> { if (!enabled) throw MailError("unavailable"); permitted += account.id }
-                    JsonPrimitive(false) -> { permitted -= account.id; forget("cancelled") { it.accountId == account.id } }
+                    JsonPrimitive(true) -> {
+                        if (!enabled) throw MailError("unavailable")
+                        if (command["deviceId"] != null && command.text("deviceId") != device?.id) throw MailError("conflict")
+                        permitted += id
+                    }
+                    JsonPrimitive(false) -> { permitted -= id; forget("cancelled") { it.accountId == id } }
                     else -> {}
                 }
-                buildJsonObject { put("enabled", account.id in permitted) }
+                buildJsonObject { put("enabled", id in permitted) }
             }
             "remove" -> {
                 if (typing != null || device?.id.let { it != null && it != command.text("deviceId") }) throw MailError("conflict")
                 device = null
+                permitted.clear()
                 forget("unavailable") { true }
                 fail(action)
                 stored = null
@@ -165,6 +180,7 @@ internal class FakePairing(private val fake: FakeEngine) {
             }
             "approveDesktop" -> {
                 val prompt = prompts.find { it.promptId == command.text("promptId") } ?: throw MailError("conflict")
+                permitted.clear()
                 // It stays listed with its code until this ends.
                 try { CompletableDeferred<Unit>().also { typing = it }.answered(action, 120) } finally { prompts -= prompt; typing = null }
                 forget("unavailable") { true }
@@ -179,8 +195,8 @@ internal class FakePairing(private val fake: FakeEngine) {
             }
             "prepare" -> {
                 val draft = command.draft()
-                val account = fake.accounts.first { it.id == command.text("accountId") }
-                if (!account.sample || account.id !in permitted) throw MailError("denied")
+                val account = mailbox(command.text("accountId"))
+                checkDraft(account.id, draft)
                 val thread = fake.thread(draft.key ?: throw MailError("invalid"))
                 val wish = command.text("instruction")
                 if (wish.toByteArray().size > 1024) throw MailError("tooLarge")

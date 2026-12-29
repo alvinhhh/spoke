@@ -93,7 +93,7 @@ struct DeskPairingView: View {
         case .off:
             Section {
                 if model.allowsSetup {
-                    Text("Ask this Mac for a reply from Spoke on your phone. Apple Intelligence writes it here. You approve each phone and each request.")
+                    Text("Use Apple Intelligence on this Mac to draft replies for a phone on the same network. Approve each request on both devices.")
                         .fixedSize(horizontal: false, vertical: true)
                     modelProblem
                     Button("Turn on pairing", action: model.turnOn).disabled(!model.isModelChecked || model.modelProblem != nil)

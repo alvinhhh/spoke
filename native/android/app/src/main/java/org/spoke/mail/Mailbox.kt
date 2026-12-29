@@ -234,7 +234,7 @@ internal class Mailbox(
     }
     /** An error code for a local problem that is not tied to one account. */
     var problem by mutableStateOf<String?>(null); private set
-    val pairing by lazy { PairingSetup(host, engine.pairing, scope) { accounts } }
+    val pairing by lazy { PairingSetup(host, engine.pairing, scope, sample) { this.accounts } }
     val organizer = engine.organizer
     val records = InboxRecords(host, organizer, scope, required = { id ->
         wholeInbox && page?.rows?.isEmpty() == true && (filter == null || filter == id)

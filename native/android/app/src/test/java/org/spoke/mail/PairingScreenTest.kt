@@ -75,7 +75,7 @@ class PairingScreenTest {
     }
     private fun settings(before: FakePairing.() -> Unit = { pair() }) {
         start(before)
-        setup = PairingSetup(host, pairing.client, host.scope) { host.fake.accounts }
+        setup = PairingSetup(host, pairing.client, host.scope, sample = true) { host.fake.accounts }
         page()
     }
     private fun composer(before: FakePairing.() -> Unit) {
@@ -180,7 +180,7 @@ class PairingScreenTest {
         reach("Pair another computer")
         scan()
         found("This replaces \u2068Travel Mac\u2069 (5a6978)")
-        found("Mailboxes that are turned on can then ask the new computer.")
+        found("Choose mailboxes again after pairing.")
         assertEquals(TRAVEL, pairing.device)
         tap("Replace and pair")
         meanwhile { pairing.typeCode() }
@@ -195,7 +195,7 @@ class PairingScreenTest {
         assertEquals(setOf("work"), pairing.permitted)
 
         reach("Remove this computer")
-        shown("Mailboxes stay turned on for the next computer you pair.")
+        shown("This ends open requests and turns off all mailboxes")
         assertTrue(pairing.asked("remove").isEmpty())
         tap("Remove")
         assertNull(pairing.stored)
@@ -208,6 +208,23 @@ class PairingScreenTest {
         assertFalse(pairing.enabled)
         assertTrue(pairing.permitted.isEmpty())
         button("Turn on pairing").assertIsDisplayed()
+    }
+
+    @Test fun ineligibleProfileCanDisconnectWithoutStartingAnotherPairing() {
+        start { pair() }
+        val gmail = host.fake.accounts.first().copy(provider = Provider.gmail, sample = false)
+        setup = PairingSetup(host, pairing.client, host.scope, sample = false) { listOf(gmail) }
+        page()
+        gone("Pair another computer")
+        switch(gmail.email).assertDoesNotExist()
+        assertTrue(pairing.asked("permission").isEmpty())
+        reach("Remove this computer")
+        tap("Remove")
+        gone("Scan code")
+        reach("Turn off pairing")
+        tap("Turn off")
+        gone("Turn on pairing")
+        assertFalse(pairing.enabled)
     }
 
     @Test fun backStopsPairingBeforeItLeavesThePage() {
@@ -268,7 +285,7 @@ class PairingScreenTest {
 
     @Test fun requestIsAllowedReadAndCheckedBeforeTheDraftChanges() {
         composer { pair() }
-        shown("The draft, its subject and its files stay on this phone.")
+        shown("Spoke doesn’t include the draft, subject or attachments in the request.")
         gone("Preview request")
         tap("Allow for this mailbox")
         assertEquals(setOf("work"), pairing.permitted)

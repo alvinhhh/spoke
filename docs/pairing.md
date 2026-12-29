@@ -1,20 +1,20 @@
 # Desktop pairing
 
-Desktop pairing is available for tests with fictional mail. Connected mailboxes cannot send a draft to another device. The [native command interface](paired-device-api.md) uses `crates/pair` and a [local model](device-model.md) on the desktop.
+Use a [local model](device-model.md) on a Mac or Windows PC to draft replies for Outlook, IMAP and POP3 accounts on your phone or tablet. Both devices must be on the same private network. Gmail writing stays on the device holding the mailbox.
 
-The transport has been tested between two peers on one computer over loopback. Physical phones, Wi-Fi, camera scanning, system credential storage and a real writing model still need an end-to-end test.
+The [pairing protocol](paired-device-api.md) has been tested with synthetic mail between two peers on one computer. Testing on physical phones with Wi-Fi, camera scanning, system credential storage and a real writing model is still pending.
 
 ## Remove a device
 
-On Mac and iPhone, open Settings and choose **Paired phones** or **Paired computer**. These controls appear for a previous pairing. Remove one device or choose **Turn off pairing** to remove all of them.
+Open **Settings → Paired phones** on the computer or **Settings → Paired computer** on the phone. Remove a device or choose **Turn off pairing** to forget all devices. Removing or replacing a computer clears mailbox permissions. If you confirm a replacement and it fails, check those permissions before trying again.
 
-## Test a paired draft
+## Draft a reply
 
-1. Use test builds with fictional mail on both devices. Open **Settings → Paired phones** on a Mac with Apple Intelligence, or **Settings → Paired phones → Manage** on a Windows PC with the MSIX installed and Phi Silica ready. The Windows ZIP cannot run the model.
+1. On an Apple silicon Mac with macOS 26 or later and Apple Intelligence, open **Settings → Paired phones**. On a Windows PC with Phi Silica ready, open **Settings → Paired phones → Manage**. Windows requires the MSIX package. The direct installer and portable ZIP cannot host a writing model.
 2. Turn on pairing. Select the address of the computer on a private network shared with the phone. Only confirm a network you trust. Choose **Start listening** and request a pairing code. If the firewall blocks access, decline the connection or use a different trusted network.
 3. Open **Paired computer** on the phone. Turn on pairing, scan the code in Spoke, check the name of the computer, and confirm on both devices. The phone keeps a single pairing. Check the name and identifier before replacing one.
-4. Allow the test mailbox to use the paired computer. Open a conversation, save a reply and choose **Write with paired computer**. Review the excerpts before approving. A local model can be wrong. Read the suggestion before applying it to the draft.
-5. Stop listening to end the session. Remove an individual phone to revoke its access. Turning off pairing removes every pairing on that device. Removing just the computer on a phone keeps its mailbox choices for the next computer. Every writing request still needs approval on both devices.
+4. On the phone, choose which mailbox can use the computer. Open a conversation, save a reply and choose **Write with paired computer**. Review the excerpts on the phone, approve the request on the computer, then review the suggested reply on the phone before inserting it.
+5. Choose **Stop listening** on the computer to end the session without forgetting the phone.
 
 Windows offers private IPv4 and unique local IPv6 addresses on active Ethernet and Wi-Fi adapters. It listens on the selected address at port 48972. Closing the panel, switching away from the window, [locking or disconnecting the session](https://learn.microsoft.com/en-us/windows/win32/termserv/wm-wtssession-change), suspending the PC or receiving a [network change](https://learn.microsoft.com/en-us/uwp/api/windows.networking.connectivity.networkinformation.networkstatuschanged) stops the session. Return to the panel and confirm the network to resume. A firewall dialog may also take focus. Spoke never changes firewall settings.
 
@@ -23,7 +23,7 @@ Windows offers private IPv4 and unique local IPv6 addresses on active Ethernet a
 1. The desktop shows a QR code. It works once and for at most five minutes. Restarting the app ends it.
 2. The phone scans it inside Spoke. The code holds the desktop's public key, so the phone knows that it reached the right computer before it sends anything.
 3. The phone shows six digits. The phone's user confirms the desktop's name, and the desktop's user types the digits. A phone remembers one desktop, so it also names the one it would forget. Unless both users agree within two minutes, nothing is paired.
-4. For each draft, the phone's user approves the exact text and the desktop it goes to. The desktop's user then approves that one request.
+4. Approval on the phone sends the displayed text to the named computer. Anyone at the computer can see the text even if they decline to generate a reply.
 5. A model on the desktop writes the text. The phone hands it out for review only while the pairing, account, thread, revision and expiry still match. Nothing is applied or sent.
 
 Either user can remove the other device at any time, even while it is offline.

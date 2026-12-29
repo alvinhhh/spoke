@@ -65,7 +65,7 @@ struct ComposerView: View {
     let reviewConversation: (() -> Void)?
     /// The writing service selected for this mailbox.
     let endpoint: EndpointWriter?
-    /// Only for sample replies on a phone.
+    /// Available on phones for eligible replies.
     let paired: PairedWriter?
     let attachmentLimit: Int
     let undoSendSeconds: Int

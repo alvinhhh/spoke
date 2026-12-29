@@ -9,8 +9,8 @@ final class PairingPhoneTests: PairingTestCase {
     /// Only a stand-in for an account that isn't a sample. Nothing here belongs to anyone.
     static let other = account("other", sample: false)
 
-    static func account(_ id: String, sample: Bool) -> MailAccount {
-        MailAccount(id: id, provider: .gmail, email: "\(id)@northwind.example", name: "Alex Chen", aliases: [], signature: "", sample: sample)
+    static func account(_ id: String, sample: Bool, provider: MailProvider = .gmail) -> MailAccount {
+        MailAccount(id: id, provider: provider, email: "\(id)@northwind.example", name: "Alex Chen", aliases: [], signature: "", sample: sample)
     }
 
     private static let mac = PairingLibrary.device("Mac123", name: "Spoke desktop")
@@ -152,6 +152,7 @@ final class PairingPhoneTests: PairingTestCase {
 
     func testPairingTakesTheUsersApproval() async throws {
         library.devices = [Self.oldMac]
+        library.permissions = ["work"]
         let (phone, prompt) = try await scanned()
         try await settle()
         XCTAssertFalse(library.actions.contains("approveDesktop"))
@@ -172,6 +173,7 @@ final class PairingPhoneTests: PairingTestCase {
         XCTAssertEqual(phone.computer?.tag, "Mac123")
         XCTAssertEqual(phone.reachability, .online)
         XCTAssertEqual(phone.notice?.isProblem, false)
+        XCTAssertEqual(phone.allowed["work"], false)
         XCTAssertEqual(world.awake, 0)
     }
 
@@ -299,6 +301,41 @@ final class PairingPhoneTests: PairingTestCase {
     }
 
     // MARK: Mailboxes
+
+    func testConnectedMailboxOptInExcludesGmailAndDoesNotGrantOtherAccounts() async throws {
+        library.devices = [Self.mac]
+        let outlook = Self.account("office", sample: false, provider: .graph)
+        let imap = Self.account("imap", sample: false, provider: .imap)
+        let pop = Self.account("pop", sample: false, provider: .pop3)
+        let phone = PhonePairing(center: center, accounts: [Self.other, outlook, imap, pop]) { .missing }
+        phone.open()
+        defer { phone.close() }
+        try await eventually("opens") { phone.page == .ready && !phone.isBusy }
+        XCTAssertTrue(phone.allowsSetup)
+        XCTAssertEqual(phone.mailboxes, [outlook, imap, pop])
+        XCTAssertEqual(phone.allowed, ["office": false, "imap": false, "pop": false])
+        phone.allow(true, Self.other)
+        XCTAssertFalse(phone.isBusy)
+        phone.allow(true, imap)
+        try await eventually("allows") { phone.allowed["imap"] == true && !phone.isBusy }
+        XCTAssertEqual(library.permissions, ["imap"])
+        XCTAssertEqual(phone.allowed, ["office": false, "imap": true, "pop": false])
+    }
+
+    func testLastEligibleMailboxRemovedStillAllowsDisconnect() async throws {
+        library.devices = [Self.mac]
+        let phone = PhonePairing(center: center, accounts: [Self.other]) { .allowed }
+        phone.open()
+        defer { phone.close() }
+        try await eventually("opens") { phone.page == .ready && !phone.isBusy }
+        XCTAssertFalse(phone.allowsSetup)
+        XCTAssertNotNil(phone.computer)
+        phone.turnOff()
+        try await eventually("turns off") { phone.page == .off && !phone.isBusy }
+        XCTAssertNil(phone.computer)
+        phone.turnOn()
+        XCTAssertFalse(phone.isBusy)
+    }
 
     func testEachMailboxIsAChoiceOfItsOwnAndStartsOff() async throws {
         library.devices = [Self.mac]

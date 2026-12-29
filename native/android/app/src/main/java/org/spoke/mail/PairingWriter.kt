@@ -72,8 +72,9 @@ internal class PairingWriter(
         } catch (e: MailError) {
             if (!presence.open || turn != reads) return
             status = null
+            allowed = false
             unread = true
-            problem = problem ?: e.pairingProblem()
+            problem = problem ?: e.pairedWritingProblem()
         }
     }
     private fun look() { if (presence.open) scope.launch { client.present { read() } } }
@@ -81,13 +82,14 @@ internal class PairingWriter(
 
     /** Stores whether this mailbox may ask the computer, even if the sheet closes meanwhile. */
     fun permit(on: Boolean) {
-        if (busy) return
+        val device = status?.device
+        if (busy || on && (!editor.canAskComputer || device == null)) return
         busy = true
         problem = null
         host.scope.launch {
             try {
                 client.present {
-                    try { client.allow(account, on) }
+                    try { client.allow(account, on, device) }
                     catch (_: MailError) { problem = if (on) "This choice wasn’t saved. Try again." else "This mailbox can still use your computer. Try again." }
                     read()
                 }
@@ -115,7 +117,7 @@ internal class PairingWriter(
 
     /** Makes a request to look at. The computer learns nothing yet. */
     fun prepare() {
-        if (step != WriterStep.Task || !allowed || busy || editor.busy || tooLong) return
+        if (step != WriterStep.Task || !editor.canAskComputer || !allowed || busy || editor.busy || tooLong) return
         val wish = instruction.text.toString()
         run(WriterStep.Preparing) {
             // The engine compares a request with the stored draft, so nothing may be left to save.
@@ -135,7 +137,7 @@ internal class PairingWriter(
     fun approve(shown: PairedRequest) {
         if (step != WriterStep.Preview || request !== shown || !current(shown.expiresAt)) return
         run(WriterStep.Requesting) {
-            val result = client.submit(basis, shown)
+            val result = client.submit(account, basis, shown)
             if (!current(result.expiresAt)) return@run
             // A suggestion must be checked against all of its sources.
             sources = result.sourceIds.distinct().map { id -> conversation.find { it.id == id } ?: throw MailError("conflict") }
@@ -153,7 +155,7 @@ internal class PairingWriter(
         val text = message.text.toString()
         if (text.isBlank()) return
         run(WriterStep.Checking) {
-            val checked = client.apply(basis, result, text.takeIf { it != result.message })
+            val checked = client.apply(account, basis, result, text.takeIf { it != result.message })
             if (current(result.expiresAt)) finish(checked.body)
         }
     }

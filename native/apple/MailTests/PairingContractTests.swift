@@ -33,7 +33,7 @@ final class PairingContractTests: XCTestCase {
             (.scan(invitation: "code"), ["action": "scan", "invitation": "code"]),
             (.approveDesktop(promptId: "p"), ["action": "approveDesktop", "promptId": "p"]),
             (.permission(accountId: "work", enabled: nil), ["action": "permission", "accountId": "work"]),
-            (.permission(accountId: "work", enabled: true), ["action": "permission", "accountId": "work", "enabled": true]),
+            (.permission(accountId: "work", enabled: true, deviceId: "mac"), ["action": "permission", "accountId": "work", "enabled": true, "deviceId": "mac"]),
             (.permission(accountId: "work", enabled: false), ["action": "permission", "accountId": "work", "enabled": false]),
             (.prepare(draft, instruction: "Yes"),
              ["action": "prepare", "accountId": "work", "draft": draftFields, "instruction": "Yes"]),

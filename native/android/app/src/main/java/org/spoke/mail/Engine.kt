@@ -453,7 +453,7 @@ internal class Engine internal constructor(
     // A peer may take minutes to approve a request. Leave readers and the
     // edit queue available, including for a cancellation from the same window.
     private val peers = io.limitedParallelism(4)
-    val pairing = Pairing { fields ->
+    val pairing = Pairing(::accounts) { fields ->
         withContext(peers) {
             checkOpen()
             try { invoke(fields.toString()).also { checkOpen() } }

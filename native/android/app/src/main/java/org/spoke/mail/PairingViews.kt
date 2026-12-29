@@ -47,7 +47,7 @@ import androidx.compose.ui.unit.dp
 
 /** Opens the page. It says nothing about the paired computer, because reading that would start a session. */
 @Composable internal fun PairingLine(open: () -> Unit) =
-    Line("Paired computer", detail = "A Mac or Windows PC can draft replies to sample mail.", onClick = open)
+    Line("Paired computer", onClick = open)
 
 /** Turns pairing on, pairs with the computer whose code [scanner] reads, and shows what that computer may be asked. */
 @Composable internal fun PairingPage(
@@ -89,7 +89,7 @@ import androidx.compose.ui.unit.dp
     val prompt = setup.prompt
     val cancel: () -> Unit = { setup.back() }
     if (setup.step == PairingStep.Overview) {
-        if (status != null && status.device == null) ActionBar(Arrangement.End) {
+        if (setup.canPair && status != null && status.device == null) ActionBar(Arrangement.End) {
             if (status.enabled) MainButton("Scan code", edge, !setup.busy, setup::scan)
             else MainButton("Turn on pairing", edge, !setup.busy, setup::turnOn)
         }
@@ -119,8 +119,7 @@ import androidx.compose.ui.unit.dp
         Text(prompt.code.chunked(3).joinToString(" "), Modifier.semantics { contentDescription = prompt.code.toList().joinToString(" ") },
             style = MaterialTheme.typography.headlineMedium.copy(fontFeatureSettings = "tnum", textDirection = TextDirection.Ltr))
         prompt.replaces?.let {
-            Problem("This replaces ${it.label}, which can no longer write for this phone." +
-                if (setup.allowed.isEmpty()) "" else " Mailboxes that are turned on can then ask the new computer.")
+            Problem("This replaces ${it.label}. Choose mailboxes again after pairing.")
         }
         PairingNote("Only pair a computer you control. It gets the instructions and conversation excerpts that you approve.")
     }
@@ -130,12 +129,17 @@ import androidx.compose.ui.unit.dp
     val status = setup.status
     if (status == null) { if (setup.trouble == null) Waiting("Reading pairing"); return }
     val device = status.device
+    if (!setup.canPair) {
+        Quiet("Paired replies require a Microsoft, IMAP or POP3 mailbox.")
+        if (!status.enabled) return
+    }
     if (!status.enabled) {
-        Quiet("A Mac or Windows PC can draft replies to sample mail. Spoke has to be open on both devices, on the same network.")
+        Quiet("To draft replies on a Mac or Windows PC, open Spoke on both devices on the same network.")
         Quiet("You see and approve what the computer gets each time.")
         return
     }
-    if (device == null) Quiet("Open pairing in Spoke on your computer to show its code. Then scan the code here.") else PairedComputer(setup, device)
+    if (device != null) PairedComputer(setup, device)
+    else if (setup.canPair) Quiet("Open pairing in Spoke on your computer to show its code. Then scan the code here.")
     Line("Turn off pairing", onClick = turnOff)
 }
 
@@ -144,17 +148,17 @@ import androidx.compose.ui.unit.dp
     // The computer that someone was asked about, even if another one takes its place meanwhile.
     var removing by remember { mutableStateOf<PairedDevice?>(null) }
     Line(device.label, detail = "Paired ${clock.full(device.pairedAt)}" + device.lastSeen?.let { "\nLast reached ${clock.full(it)}" }.orEmpty())
-    PairingConnection(setup.reach, Modifier.padding(horizontal = Edge))
-    Section("Mailboxes")
-    Quiet("A mailbox that is turned on can ask this computer for a reply. The computer receives your instructions and excerpts from the conversation, " +
-        "after you have seen and approved them each time.")
-    setup.mailboxes.forEach { account -> Toggle(account.email, account.id in setup.allowed) { setup.allow(account, it) } }
-    Section("Change")
-    Line("Pair another computer", detail = "It replaces this one.", onClick = setup::scan)
+    if (setup.canPair) {
+        PairingConnection(setup.reach, Modifier.padding(horizontal = Edge))
+        Section("Mailboxes")
+        Quiet("Review the instructions and conversation excerpts before sending them to this computer. Approve each request on both devices.")
+        setup.mailboxes.forEach { account -> Toggle(account.email, account.id in setup.allowed) { setup.allow(account, it) } }
+        Section("Change")
+        Line("Pair another computer", detail = "It replaces this one.", onClick = setup::scan)
+    }
     Line("Remove this computer", detail = "Also works while the computer is offline.") { removing = device }
     removing?.let { old ->
-        Confirm("Remove this computer?", "${old.label} can no longer write for this phone, and open requests end." +
-            if (setup.allowed.isEmpty()) "" else " Mailboxes stay turned on for the next computer you pair.",
+        Confirm("Remove this computer?", "This ends open requests and turns off all mailboxes for ${old.label}.",
             "Remove", { removing = null }) { setup.remove(old) }
     }
 }

@@ -13,12 +13,12 @@ import org.junit.Test
 /** Pairing, removal and consent without a screen. Every name, code and key is made up. */
 @OptIn(ExperimentalCoroutinesApi::class)
 class PairingTest {
-    private class Fixture(scope: TestScope) {
+    private class Fixture(scope: TestScope, sample: Boolean = true) {
         val host = scope.testHost()
-        val fake = host.fake.install()
+        val fake = host.fake.install(sample)
         val pairing = FakePairing(fake)
         val client = pairing.client
-        val setup = PairingSetup(host, client, host.scope) { fake.accounts }
+        val setup = PairingSetup(host, client, host.scope, sample) { fake.accounts }
         val work = fake.accounts.first { it.id == "work" }
     }
     /** The page as someone finds it. */
@@ -63,7 +63,7 @@ class PairingTest {
     }
 
     @Test fun impossibleAnswersAreRefused() = runTest {
-        fun engine(json: String) = Pairing { Json.parseToJsonElement(json) }
+        fun engine(json: String) = Pairing({ emptyList() }) { Json.parseToJsonElement(json) }
         val mac = """{"id":"a1b2c3d4","name":"Computer","pairedAt":1,"lastSeen":null}"""
         assertNull(refusal { engine("""{"enabled":true,"devices":[$mac],"address":null}""").status() })
         assertEquals("internal", refusal { engine("""{"enabled":true,"devices":[$mac,$mac],"address":null}""").status() })
@@ -76,16 +76,44 @@ class PairingTest {
         })
     }
 
-    @Test fun realMailStopsBeforeTheEngine() = runTest {
+    @Test fun connectedGmailAndMismatchedDraftsStopBeforePairing() = runTest {
         val f = Fixture(this)
-        val real = f.work.copy(sample = false)
+        val gmail = f.work.copy(sample = false, provider = Provider.gmail)
         val draft = Draft("draft", "work", "quote", to = "maya@paper.example")
-        assertEquals("denied", refusal { f.client.allowed(real) })
-        assertEquals("denied", refusal { f.client.allow(real, true) })
-        assertEquals("denied", refusal { f.client.prepare(real, draft, "") })
+        assertEquals("denied", refusal { f.client.allowed(gmail) })
+        assertEquals("denied", refusal { f.client.allow(gmail, true) })
+        assertEquals("denied", refusal { f.client.prepare(gmail, draft, "") })
+        val graph = gmail.copy(provider = Provider.graph)
+        assertEquals("wrongAccount", refusal { f.client.allow(graph, true) })
+        assertEquals("wrongAccount", refusal { f.client.prepare(graph, draft, "") })
+        assertEquals("denied", refusal { f.client.prepare(graph, draft.copy(accountId = "personal"), "") })
         // One mailbox cannot ask about another one's draft.
         assertEquals("denied", refusal { f.client.prepare(f.work, draft.copy(accountId = "personal"), "") })
         assertTrue(f.pairing.calls.isEmpty())
+    }
+
+    @Test fun providerChangeBetweenApprovalAndSendStopsTransmission() = runTest {
+        val f = Fixture(this, sample = false)
+        val owner = f.work.copy(provider = Provider.graph)
+        val index = f.fake.accounts.indexOf(f.work)
+        f.fake.accounts[index] = owner
+        f.pairing.pair()
+        val client = Pairing({ f.fake.accounts }) { command ->
+            f.pairing.answer(command).also {
+                if (command["action"] == JsonPrimitive("approveRequest"))
+                    f.fake.accounts[index] = owner.copy(provider = Provider.gmail)
+            }
+        }
+        val desktop = client.status().device
+        client.allow(owner, true, desktop)
+        val draft = f.host.engine.compose(owner.id, Mode.reply, "quote")
+        f.host.engine.save(draft, expectedRevision = -1)
+        val request = client.prepare(owner, draft, "")
+        assertEquals("wrongAccount", refusal { client.submit(owner, draft, request) })
+        assertEquals(1, f.pairing.asked("approveRequest").size)
+        assertTrue(f.pairing.asked("sendRequest").isEmpty())
+        client.dismiss(owner.id, request)
+        assertEquals(0, f.pairing.open)
     }
 
     @Test fun macsWithTheSameNameCanBeToldApart() {
@@ -191,7 +219,8 @@ class PairingTest {
     }
 
     @Test fun replacedMacStaysUntilTheNewOneIsPaired() = runTest {
-        val f = page { pair(TRAVEL) }
+        val f = page { pair(TRAVEL); permitted += "work" }
+        assertEquals(setOf("work"), f.setup.allowed)
         val prompt = scan(f.setup)
         assertEquals(TRAVEL, prompt.replaces)
         f.setup.approve(prompt); runCurrent()
@@ -199,6 +228,8 @@ class PairingTest {
         f.pairing.typeCode(); runCurrent()
         assertEquals(STUDIO, f.pairing.device)
         assertEquals(STUDIO, f.setup.status?.device)
+        assertTrue(f.setup.allowed.isEmpty())
+        assertTrue(f.pairing.permitted.isEmpty())
     }
 
     @Test fun codeClosesWhenThePromptIsGone() = runTest {
@@ -345,6 +376,16 @@ class PairingTest {
 
     // Consent and reachability
 
+    @Test fun overviewReflectsMailboxChangesFromAnotherWindow() = runTest {
+        val f = page()
+        f.pairing.permitted += "work"
+        advanceTimeBy(1001); runCurrent()
+        assertEquals(setOf("work"), f.setup.allowed)
+        f.pairing.permitted.clear()
+        advanceTimeBy(1001); runCurrent()
+        assertTrue(f.setup.allowed.isEmpty())
+    }
+
     @Test fun eachMailboxIsAllowedByItself() = runTest {
         val f = page()
         assertTrue(f.setup.allowed.isEmpty())
@@ -354,9 +395,49 @@ class PairingTest {
         f.setup.allow(f.work, false); runCurrent()
         assertTrue(f.pairing.permitted.isEmpty())
         assertTrue(f.setup.allowed.isEmpty())
-        // Real mailboxes are not even listed.
-        f.fake.accounts += f.work.copy(id = "real", sample = false)
+        // A connected mailbox cannot appear in the sample profile.
+        f.fake.accounts += f.work.copy(id = "real", sample = false, provider = Provider.graph)
         assertEquals(listOf("work", "personal"), f.setup.mailboxes.map { it.id })
+    }
+
+    @Test fun connectedConsentIsPerMailboxAndCanBeWithdrawnAfterRemoval() = runTest {
+        val f = Fixture(this, sample = false)
+        val owners = listOf(Provider.graph, Provider.imap, Provider.pop3).map {
+            f.work.copy(id = it.name, provider = it, email = "${it.name}@mail.example")
+        }
+        val gmail = f.work.copy(provider = Provider.gmail)
+        f.fake.accounts.clear()
+        f.fake.accounts.addAll(owners + gmail)
+        f.setup.presence.show(); runCurrent()
+        f.setup.turnOn(); runCurrent()
+        f.setup.approve(scan(f.setup)); runCurrent()
+        f.pairing.typeCode(); runCurrent()
+        assertEquals(owners, f.setup.mailboxes)
+        assertTrue(f.setup.allowed.isEmpty())
+        for (account in owners) {
+            f.setup.allow(account, true); runCurrent()
+            assertEquals(setOf(account.id), f.setup.allowed)
+            f.setup.allow(account, false); runCurrent()
+            assertTrue(f.pairing.permitted.isEmpty())
+        }
+        f.setup.allow(gmail, true); runCurrent()
+        assertTrue(f.pairing.asked("permission").none { it["accountId"] == JsonPrimitive(gmail.id) })
+
+        val old = owners.first()
+        f.setup.allow(old, true); runCurrent()
+        f.fake.accounts.removeAll(owners.toSet())
+        assertFalse(f.setup.canPair)
+        f.setup.allow(old, false); runCurrent()
+        f.setup.allow(old, true); runCurrent()
+        assertTrue(f.pairing.permitted.isEmpty())
+        f.setup.scan()
+        assertEquals(PairingStep.Overview, f.setup.step)
+        f.fake.accounts.clear()
+        f.setup.remove(STUDIO); runCurrent()
+        assertNull(f.pairing.stored)
+        f.setup.turnOff(); runCurrent()
+        f.setup.turnOn(); runCurrent()
+        assertFalse(f.pairing.enabled)
     }
 
     @Test fun choiceThatWasNotSavedIsNotShownAsSaved() = runTest {
@@ -376,11 +457,11 @@ class PairingTest {
         f.pairing.pair()
         val held = CompletableDeferred<Unit>()
         var hold = false
-        val setup = PairingSetup(f.host, Pairing { command ->
+        val setup = PairingSetup(f.host, Pairing({ f.fake.accounts }) { command ->
             val wait = hold && command["action"] == JsonPrimitive("permission")
             if (wait) hold = false
             f.pairing.answer(command).also { if (wait) held.await() }
-        }, f.host.scope) { f.fake.accounts }
+        }, f.host.scope, sample = true) { f.fake.accounts }
         setup.presence.show(); runCurrent()
         setup.approve(scan(setup)); runCurrent()
         // What is read after this failure takes a while to arrive.

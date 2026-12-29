@@ -174,7 +174,7 @@ final class EditorSession: Identifiable {
     let deviceWriter: DeviceWriting
     /// The writing service selected for this mailbox.
     private(set) var endpointWriter: EndpointWriter?
-    /// Only for sample replies on a phone.
+    /// Requires an eligible reply and a separate approval on each device.
     private(set) var pairedWriter: PairedWriter?
     // Ignore late binding callbacks once the send or discard has started.
     @ObservationIgnored private var committing = false
@@ -310,7 +310,7 @@ final class EditorSession: Identifiable {
             }
         }
         #if os(iOS)
-        if account.sample, draft.threadId != nil, let pairing {
+        if !Endpoint.localOnly(account), draft.threadId != nil, let pairing, pairing.allowsSetup {
             pairedWriter = PairedWriter(account: account, center: pairing, save: { [weak self] in
                 guard let self else { throw CancellationError() }
                 try await self.flush()

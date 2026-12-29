@@ -193,11 +193,12 @@ final class PairedWriter: PairingUser {
 
     private func choose(_ isAllowed: Bool) {
         guard isOpen, !isChoosing else { return }
+        let deviceId = computer?.id
         isChoosing = true
         notice = nil
         Task {
             var problem: Error?
-            do { try await center.allow(isAllowed, account.id) } catch { problem = error }
+            do { try await center.allow(isAllowed, account.id, deviceId: deviceId) } catch { problem = error }
             isChoosing = false
             center.changed(by: self)
             guard isOpen else { return }

@@ -42,7 +42,7 @@ struct PhonePairingView: View {
             Button("Remove computer", role: .destructive) { model.remove(device) }
             Button("Cancel", role: .cancel) {}
         } message: { _ in
-            Text("This ends open requests." + (model.allowsSetup && isAnyMailboxOn ? " Mailboxes that are turned on stay on for the next computer." : ""))
+            Text("This ends open requests and turns off all mailboxes for this computer.")
         }
         .confirmationDialog("Turn off pairing?", isPresented: $isTurningOff, titleVisibility: .visible) {
             Button("Turn off", role: .destructive, action: model.turnOff)
@@ -52,7 +52,6 @@ struct PhonePairingView: View {
         }
     }
 
-    /// The choice for a mailbox outlasts the computer that it was made for.
     private var isAnyMailboxOn: Bool { model.allowed.values.contains(true) }
 
     private var isPairing: Bool {
@@ -98,7 +97,7 @@ struct PhonePairingView: View {
         case .off:
             Section {
                 if model.allowsSetup {
-                    Text("A Mac or Windows PC on the same network can draft replies to sample mail. Review each request on both devices.")
+                    Text("Draft replies using a Mac or Windows PC on the same network. Review each request on both devices.")
                         .fixedSize(horizontal: false, vertical: true)
                     Button("Turn on pairing", action: model.turnOn)
                 } else if !model.hasLeftovers {
@@ -176,16 +175,17 @@ struct PhonePairingView: View {
 
     private var mailboxes: some View {
         Section {
-            if model.mailboxes.isEmpty { Text("Only sample mailboxes can use this for now.").quiet() }
             ForEach(model.mailboxes) { account in
                 Toggle(isOn: Binding(get: { model.allowed[account.id] ?? false }, set: { model.allow($0, account) })) {
                     Text(verbatim: account.shortName)
-                    Text(verbatim: account.email).font(.callout).foregroundStyle(MailColor.secondary)
+                    if account.shortName != account.email {
+                        Text(verbatim: account.email).font(.callout).foregroundStyle(MailColor.secondary)
+                    }
                 }
                 .disabled(model.allowed[account.id] == nil)
             }
         } header: {
-            Text("Mailboxes that can ask")
+            Text("Mailboxes")
         } footer: {
             Text(PairedWriter.disclosure + " Turning a mailbox off ends its open requests.")
         }
@@ -222,7 +222,7 @@ struct PhonePairingView: View {
         } header: {
             Text("Pair with this computer?").accessibilityAddTraits(.isHeader).accessibilityFocused($isPromptFocused)
         } footer: {
-            if isAnyMailboxOn { Text("Mailboxes that are turned on can then ask this computer. You still approve each request.") }
+            if isAnyMailboxOn { Text("Replacing a computer turns off its mailbox access. Choose mailboxes again after pairing.") }
         }
         Section {
             digits(prompt.code)

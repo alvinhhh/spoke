@@ -18,7 +18,8 @@ internal class PairingTrouble(val text: String, val reset: Boolean = false, val 
  * Nothing in here is stored, and leaving Spoke clears it.
  */
 internal class PairingSetup(
-    private val host: Host, private val client: Pairing, private val scope: CoroutineScope, private val accounts: () -> List<Account>,
+    private val host: Host, private val client: Pairing, private val scope: CoroutineScope,
+    private val sample: Boolean, private val accounts: () -> List<Account>,
 ) {
     var step by mutableStateOf(PairingStep.Overview); private set
     /** Null until it has been read. */
@@ -30,8 +31,8 @@ internal class PairingSetup(
     /** Whether a change is being stored. */
     var busy by mutableStateOf(false); private set
     var trouble by mutableStateOf<PairingTrouble?>(null); private set
-    /** Only sample mail can go to a computer. */
-    val mailboxes get() = accounts().filter { it.sample }
+    val mailboxes get() = accounts().filter { it.sample == sample && it.canPair }
+    val canPair get() = mailboxes.isNotEmpty()
     val reach = PairingReach(client, scope)
     val presence = PairingPresence(client, scope, ::left, ::watch)
     private var attempt: Job? = null
@@ -39,7 +40,13 @@ internal class PairingSetup(
     /** Runs while the page is on screen. */
     private suspend fun watch() {
         read()
-        while (true) { delay(1000); if (status?.enabled == true) refresh() }
+        while (true) {
+            delay(1000)
+            if (busy) continue
+            // Prompt polling misses mailbox changes made in another window.
+            if (step == PairingStep.Overview && status != null) read()
+            else if (status?.enabled == true) refresh()
+        }
     }
 
     private var reads = 0
@@ -48,7 +55,14 @@ internal class PairingSetup(
         val turn = ++reads
         try {
             val now = client.status()
-            val chosen: Set<String> = if (now.enabled) mailboxes.filter { client.allowed(it) }.mapTo(mutableSetOf()) { it.id } else emptySet()
+            val chosen = mutableSetOf<String>()
+            if (now.enabled) for (account in mailboxes) {
+                try { if (client.allowed(account)) chosen += account.id }
+                catch (e: MailError) {
+                    // A mailbox removed in another window must not hide the disconnect controls.
+                    if (e.code != "wrongAccount") throw e
+                }
+            }
             if (presence.open && turn == reads) { allowed = chosen; show(now) }
         } catch (e: MailError) {
             if (presence.open && turn == reads) {
@@ -79,20 +93,21 @@ internal class PairingSetup(
         val known = status?.device?.id
         // An equal answer each second is no reason to draw the page again.
         if (now.enabled != status?.enabled || now.devices != status?.devices) status = now
-        if (!now.enabled) cancel()
-        if (now.device?.id != known) { reach.know(null); if (now.device != null) reach.ask() }
+        if (!now.enabled || !canPair) cancel()
+        if (now.device?.id != known) { reach.know(null); if (now.device != null && canPair) reach.ask() }
     }
 
     // Pairing with a computer
 
     fun scan() {
-        if (step != PairingStep.Overview || busy || status?.enabled != true) return
+        if (!canPair || step != PairingStep.Overview || busy || status?.enabled != true) return
         trouble = null
         step = PairingStep.Scanning
     }
     /** Takes what the camera read. It goes to the engine and nowhere else. */
     fun connect(invitation: String) {
         if (step != PairingStep.Scanning) return
+        if (!canPair) { cancel(); return }
         step = PairingStep.Connecting
         attempt = scope.launch {
             try { prompt = client.scan(invitation); step = PairingStep.Code }
@@ -102,10 +117,12 @@ internal class PairingSetup(
     /** Agrees to the computer on screen, and to forgetting the one it replaces. The code stays in view until it was typed there. */
     fun approve(shown: DesktopPrompt) {
         if (step != PairingStep.Code || prompt !== shown) return
+        if (!canPair) { cancel(); return }
         step = PairingStep.Approving
         attempt = scope.launch {
             val problem = try {
                 val device = client.approve(shown)
+                allowed = emptySet()
                 status = PairingStatus(true, listOf(device))
                 reach.know(Reachability.online) // It has just answered.
                 null
@@ -149,7 +166,7 @@ internal class PairingSetup(
 
     // Changes
 
-    fun turnOn() { change({ it.pairingProblem() }) { client.enable() } }
+    fun turnOn() { change({ it.pairingProblem() }) { if (canPair) client.enable() } }
     /** Also works if the stored data cannot be read. */
     fun turnOff() { change({ "Some pairing data is still on this phone. Try again to delete it." }) { client.disable() } }
     /** Removes exactly the computer that someone confirmed. */
@@ -159,7 +176,12 @@ internal class PairingSetup(
             else "The removal didn’t finish. Until it does, this computer can come back when Spoke restarts."
         }) { whileOn { client.remove(device) } }
     }
-    fun allow(account: Account, on: Boolean) { change({ "This choice wasn’t saved. Try again." }) { whileOn { client.allow(account, on) } } }
+    fun allow(account: Account, on: Boolean) {
+        val device = status?.device
+        change({ "This choice wasn’t saved. Try again." }) {
+            whileOn { if (!on || account in mailboxes) client.allow(account, on, device) }
+        }
+    }
     /** Another window can have turned pairing off just now. Then the computer and every choice are already gone. */
     private suspend fun whileOn(action: suspend () -> Unit) { if (client.status().enabled) action() }
 

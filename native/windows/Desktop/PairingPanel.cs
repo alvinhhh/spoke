@@ -12,17 +12,14 @@ internal sealed partial class Workspace
 {
     // Everything about paired phones happens while this dialog is open. The host stops listening when it ends.
     private Task pairingWindow = Task.CompletedTask;
+    // Only the download of the Windows model goes on without it. It involves no mail and no phone.
+    private Task? modelInstall;
 
     private Task ShowPairing() => pairingWindow.IsCompleted ? pairingWindow = OpenPairing() : pairingWindow;
 
     private async Task OpenPairing()
     {
-        if (closing || mail == null || dialog != null) return;
-        if (!sample)
-        {
-            Notify("Pairing is available only in the sample inbox.");
-            return;
-        }
+        if (closing || mail == null || dialog != null || !opening.IsCompleted) return;
         try
         {
             bool stopped;
@@ -61,7 +58,7 @@ internal sealed partial class Workspace
         };
         private readonly CheckBox trust = new() { Content = Theme.Text("I trust this network and the devices on it") };
         private readonly Image picture = new() { Stretch = Stretch.Fill, HorizontalAlignment = HorizontalAlignment.Left };
-        private readonly Button retry, enable, listen, stop, invite, turnOff;
+        private readonly Button again, install, retry, enable, listen, stop, invite, turnOff;
 
         // The decision on screen. Its controls belong to one request.
         private PairPrompt? shown;
@@ -77,7 +74,7 @@ internal sealed partial class Workspace
         private bool cancelingCode, phoneWaiting;
         private long codeEnds;
         private (double Room, double Scale) drawn;
-        private string[] addresses = [];
+        private PairNetwork[] addresses = [];
         private (string, string, long)[] listed = [];
         private readonly Dictionary<string, TextBlock> dates = [];
         // The request that is being answered.
@@ -85,12 +82,13 @@ internal sealed partial class Workspace
         private bool stoppedDuringReturn;
         private readonly HashSet<string> declined = [];
         private Flyout? question;
-        private bool busy, starting, checking, asking, ended, stopped;
+        private bool busy, starting, checking, asking, installing, ended, stopped;
         // One goes up when listening starts or ends, the other with every decision. An answer from before that is ignored.
         private int epoch, decisions, missed;
 
         private bool Live => !ended && !stopped && !owner.closing && !host.Stopped;
-        private bool Ready => model == AIFeatureReadyState.Ready;
+        private bool Ready => WindowsWriter.Packaged && model == AIFeatureReadyState.Ready;
+        private string? Chosen => networks.SelectedIndex is >= 0 and var i && i < addresses.Length ? addresses[i].Address : null;
         private bool CanInvite => timer.IsEnabled && invitation == null && !cancelingCode && !phoneWaiting &&
             working == null && shown?.Kind != "phone";
         private string Typed => digits?.Password is { Length: 6 } typed && typed.All(char.IsAsciiDigit) ? typed : "";
@@ -99,13 +97,17 @@ internal sealed partial class Workspace
         {
             (this.owner, this.host) = (owner, host);
 
-            var again = owner.Action("Check again", Check);
-            problem = Column(8, problemText, again);
+            again = owner.Action("Check again", Check);
+            install = Confirm("Install…", "Install the Windows language model", "Install the Windows language model?",
+                "Windows may download several gigabytes to this PC. No mail is needed for installation.", "Install", Install);
+            problem = Column(8, problemText, Line(install, again));
             retry = owner.Action("Try again", Load);
 
             enable = owner.Action("Turn on pairing", Enable);
-            off = Column(12, Theme.Text("The Windows language model can draft replies to sample mail from a paired phone. " +
-                "You approve each phone and each request."), enable);
+            off = Column(12, Theme.Text("Your phone can ask this PC to draft a reply. The Windows language model writes it here " +
+                "from the text you approve on the phone. You approve each phone and each request on this PC, then review the reply on the phone."),
+                Theme.Text("Works with Outlook, IMAP and POP3 mailboxes on the phone. Mailboxes on this PC aren’t used.", Theme.Secondary),
+                enable);
 
             noNetwork = Theme.Text("Connect this PC to a private network, such as your Wi-Fi at home.");
             listen = owner.Action("Start listening", Listen);
@@ -120,7 +122,8 @@ internal sealed partial class Workspace
             start = Column(12, Theme.Text("Listening", Theme.Strong), noNetwork, networks, trust,
                 Line(listen, owner.Action("Refresh addresses", Check, quiet: true)),
                 Theme.Text("Other devices on this network can reach Spoke while this window is open and in use. Only phones that you pair can ask for text.",
-                    Theme.Secondary));
+                    Theme.Secondary),
+                Theme.Text("If Windows asks about network access, allow private networks only, then open Paired phones again.", Theme.Secondary));
 
             AutomationProperties.SetName(picture, "Pairing code to scan with your phone");
             code = Column(8, picture, scan, remaining, owner.Action("Cancel code", CancelCode));
@@ -170,8 +173,13 @@ internal sealed partial class Workspace
             };
             form.Opened += async (_, _) =>
             {
-                if (Live) await Load();
-                else form.Hide();
+                if (!Live)
+                {
+                    form.Hide();
+                    return;
+                }
+                await Load();
+                await Installed();
             };
             var window = owner.root.XamlRoot;
             host.Stopping += HostStopping;
@@ -260,19 +268,19 @@ internal sealed partial class Workspace
 
         private async Task Check()
         {
-            if (checking || !Live) return;
+            if (checking || !Live || !WindowsWriter.Packaged) return;
             checking = true;
             try
             {
                 var state = await WindowsWriter.State(host.Token);
-                var found = await PairingHost.Addresses();
+                var found = await PairingHost.Networks();
                 if (!Live) return;
                 model = state;
                 if (found.SequenceEqual(addresses)) return;
-                var chosen = networks.SelectedItem as string;
+                var chosen = Chosen;
                 addresses = found;
-                networks.ItemsSource = found;
-                networks.SelectedItem = chosen != null && found.Contains(chosen) ? chosen : null;
+                networks.ItemsSource = found.Select(n => $"{n.Adapter} · {n.Address}").ToArray();
+                networks.SelectedIndex = Array.FindIndex(found, n => n.Address == chosen);
             }
             catch (Exception) { if (Live) Tell("Couldn’t check the network and the language model. Try again.", InfoBarSeverity.Error); }
             finally
@@ -289,6 +297,35 @@ internal sealed partial class Workspace
             if (!Live) return false;
             model = state;
             return Ready;
+        }
+
+        // Switching to another window closes this page but not the download. Opening the page again shows how it stands.
+        private Task Install()
+        {
+            if (!Live || !WindowsWriter.Packaged) return Task.CompletedTask;
+            Tell("");
+            owner.modelInstall ??= WindowsWriter.Install(CancellationToken.None);
+            return Installed();
+        }
+
+        private async Task Installed()
+        {
+            if (!Live || installing || owner.modelInstall is not { } download) return;
+            installing = true;
+            Render();
+            bool done = false;
+            try
+            {
+                await download;
+                // Windows can also end this without an error and without a model.
+                if (Live) done = await ModelReady();
+            }
+            catch (Exception) { }
+            installing = false;
+            if (!Live) return;
+            if (ReferenceEquals(owner.modelInstall, download)) owner.modelInstall = null;
+            if (!done) Tell("Couldn’t install the Windows language model. Check the connection and Windows Update, then try again.", InfoBarSeverity.Error);
+            Render();
         }
 
         private Task Enable() => Step(e => Code(e) == "locked" ? "Pairing is locked. Unlock this PC and try again."
@@ -343,9 +380,9 @@ internal sealed partial class Workspace
             _ => "Couldn’t start listening. Check the network and try again."
         }, async () =>
         {
-            if (networks.SelectedItem is not string ip || trust.IsChecked != true || status is not { Enabled: true, Address: null }) return;
+            if (!WindowsWriter.Packaged || Chosen is not { } ip || trust.IsChecked != true || status is not { Enabled: true, Address: null }) return;
             int mine = epoch;
-            if (!await ModelReady() || mine != epoch || networks.SelectedItem as string != ip || trust.IsChecked != true) return;
+            if (!await ModelReady() || mine != epoch || Chosen != ip || trust.IsChecked != true) return;
             starting = true;
             Render();
             try
@@ -832,22 +869,26 @@ internal sealed partial class Workspace
             var focused = Focused();
             bool inside = Within(focused, layout), on = status?.Enabled == true, open = status?.Address != null;
 
-            Show(problem, model != null && !Ready);
-            if (model is { } state && !Ready) Set(problemText, WindowsWriter.Unavailable(state));
+            Show(problem, !WindowsWriter.Packaged || model != null && !Ready);
+            if (!WindowsWriter.Packaged)
+                Set(problemText, "You can remove paired phones here. To draft replies for a phone, install the MSIX version of Spoke.");
+            else if (model is { } state && !Ready) Set(problemText, installing ? "Installing the Windows language model… This can take a while." : WindowsWriter.Unavailable(state));
+            Show(install, WindowsWriter.Packaged && model == AIFeatureReadyState.NotReady && !installing);
+            Show(again, WindowsWriter.Packaged && !installing);
             Show(opening, status == null && busy);
             Show(retry, status == null && !busy);
-            Show(off, status is { Enabled: false });
+            Show(off, WindowsWriter.Packaged && status is { Enabled: false });
             enable.IsEnabled = Ready;
 
-            Show(start, on && !open && !starting);
+            Show(start, WindowsWriter.Packaged && on && !open && !starting);
             Show(noNetwork, addresses.Length == 0 && !checking);
             Show(networks, addresses.Length > 0);
             Show(trust, addresses.Length > 0);
             Show(listen, addresses.Length > 0);
-            trust.IsEnabled = networks.SelectedItem != null;
-            listen.IsEnabled = Ready && networks.SelectedItem != null && trust.IsChecked == true;
+            trust.IsEnabled = Chosen != null;
+            listen.IsEnabled = Ready && Chosen != null && trust.IsChecked == true;
 
-            Show(listening, on && (open || starting));
+            Show(listening, WindowsWriter.Packaged && on && (open || starting));
             Set(where, status?.Address ?? "Starting…");
             Show(code, invitation != null);
             Show(invite, invitation == null && open);

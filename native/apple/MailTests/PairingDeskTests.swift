@@ -45,15 +45,15 @@ final class PairingDeskTests: PairingTestCase {
     private var changeNetwork: (@MainActor (NetworkState) -> Void)?
     private lazy var center = PairingCenter(engine: library, host: world.host)
 
-    func testConnectedSettingsHideUnusedPairingAndKeepRevocationAvailable() async throws {
+    func testSettingsWithoutEligibleMailKeepRevocationAvailable() async throws {
         library.enabled = false
-        let hidden = await center.shouldShowSettings(testMailbox: false)
+        let hidden = await center.shouldShowSettings(canPair: false)
         XCTAssertFalse(hidden)
         try await eventually { self.library.actions.last == "pause" }
         XCTAssertEqual(library.actions, ["status", "pause"])
 
         library.enabled = true
-        let visible = await center.shouldShowSettings(testMailbox: false)
+        let visible = await center.shouldShowSettings(canPair: false)
         XCTAssertTrue(visible)
         try await eventually { self.library.actions.count == 4 }
         XCTAssertEqual(library.actions, ["status", "pause", "status", "pause"])
@@ -61,9 +61,9 @@ final class PairingDeskTests: PairingTestCase {
         XCTAssertFalse(library.isOpen)
     }
 
-    func testFictionalMailboxCanConfigurePairingWithoutStartingASession() async {
+    func testEligibleDeviceCanConfigurePairingWithoutStartingASession() async {
         library.enabled = false
-        let visible = await center.shouldShowSettings(testMailbox: true)
+        let visible = await center.shouldShowSettings(canPair: true)
         XCTAssertTrue(visible)
         XCTAssertTrue(library.actions.isEmpty)
     }
@@ -71,14 +71,14 @@ final class PairingDeskTests: PairingTestCase {
     func testRevocationSurvivesStatusErrorAndCannotStartAnotherPairing() async throws {
         let existing = PairingCenter(engine: library, host: world.host, allowsSetup: false)
         library.mishaps["status"] = "storage"
-        let reachable = await existing.shouldShowSettings(testMailbox: false)
+        let reachable = await existing.shouldShowSettings(canPair: false)
         XCTAssertTrue(reachable)
         try await eventually { self.library.actions.last == "pause" }
         let visit = existing.enter(nil)
         defer { visit.end() }
         do {
             _ = try await existing.enable()
-            XCTFail("Connected mail cannot set up a new pairing")
+            XCTFail("Removal-only mode cannot set up a new pairing")
         } catch let failure as MailFailure {
             XCTAssertEqual(failure.code, "unavailable")
         }

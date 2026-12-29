@@ -25,7 +25,7 @@ enum Pairing {
         case approveDesktop(promptId: String)
         case reachability
         /// Changes nothing if `enabled` is nil.
-        case permission(accountId: String, enabled: Bool?)
+        case permission(accountId: String, enabled: Bool?, deviceId: String? = nil)
         case prepare(ComposeDraft, instruction: String)
         case approveRequest(ComposeDraft, requestId: String)
         case sendRequest(ComposeDraft, approvalId: String)
@@ -265,8 +265,9 @@ extension Pairing.Command: Encodable {
             try put(text, .text)
         case .scan(let invitation):
             try put(invitation, .invitation)
-        case .permission(let accountId, let enabled):
+        case .permission(let accountId, let enabled, let deviceId):
             try put(accountId, .accountId)
+            if let deviceId { try put(deviceId, .deviceId) }
             try fields.encodeIfPresent(enabled, forKey: .enabled)
         case .prepare(let draft, let instruction):
             try put(draft)
@@ -406,8 +407,8 @@ struct PairingClient: Sendable {
     }
 
     /// Turning it off also ends whatever this mailbox has open.
-    func allow(_ allowed: Bool, _ accountId: String) async throws {
-        let permission: Pairing.Permission = try await call(.permission(accountId: accountId, enabled: allowed))
+    func allow(_ allowed: Bool, _ accountId: String, deviceId: String?) async throws {
+        let permission: Pairing.Permission = try await call(.permission(accountId: accountId, enabled: allowed, deviceId: allowed ? deviceId : nil))
         guard permission.enabled == allowed else { throw MailFailure(code: "conflict") }
     }
 

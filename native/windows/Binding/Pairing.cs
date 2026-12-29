@@ -137,6 +137,13 @@ public sealed partial class Mail
         public Task<PairStatus> Status(CancellationToken ct = default) =>
             Ask(new { op = "pairing", action = "status" }, ct, ReadStatus);
 
+        // Whether there may be a pairing to remove. One that can't be read counts too.
+        public async Task<bool> Kept(CancellationToken ct = default)
+        {
+            try { return (await Status(ct).ConfigureAwait(false)).Enabled; }
+            catch (MailException) { return true; }
+        }
+
         public Task<PairStatus> Enable(CancellationToken ct = default) =>
             Ask(new { op = "pairing", action = "enable" }, ct, data =>
                 ReadStatus(data) is { Enabled: true } s ? s : throw new MailException("conflict"), stored: true);

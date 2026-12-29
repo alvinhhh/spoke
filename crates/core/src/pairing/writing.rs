@@ -104,11 +104,12 @@ impl Requests {
     }
 }
 
-// Unlike an on-device rewrite, consent covers exactly one revision, including
-// saved edits, the subject, files, schedule and provider revisions.
+// The snapshot includes sender, recipients, thread content and mailbox generation.
+// Also bind the exact draft and its saved copy. Synced read, star and folder
+// changes don't affect the text the user approved.
 fn current<'a>(store: &'a Store, account: &str, draft: &'a Draft) -> Result<(Live<'a>, Target)> {
     let m = store.mailbox(account)?;
-    if !m.account.sample || !store.pairing_permission(account)? {
+    if !store.pairing_permission(account)? {
         return Err(Error::Denied);
     }
     let live = Live::load(m, draft)?;
@@ -117,10 +118,7 @@ fn current<'a>(store: &'a Store, account: &str, draft: &'a Draft) -> Result<(Liv
     }
     let thread_id = draft.thread_id.clone().ok_or(Error::Invalid)?;
     let mut digest = Sha256::new();
-    serde_json::to_writer(
-        &mut digest,
-        &(live.snapshot, draft, &live.saved, &live.messages),
-    )?;
+    serde_json::to_writer(&mut digest, &(live.snapshot, draft, &live.saved))?;
     let target = Target {
         account_id: m.account.id.clone(),
         thread_id,

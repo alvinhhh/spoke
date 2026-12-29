@@ -8,7 +8,7 @@ internal static class PairingTests
     public static readonly (string Name, Func<Task> Run)[] All =
     [
         ("desktop pairing and writing", Review), ("desktop pairing refusals", Refusals),
-        ("desktop pairing interruption", Interrupt)
+        ("desktop pairing interruption", Interrupt), ("desktop pairing left to remove", Leftover)
     ];
 
     private const string Address = "192.168.1.20:48972";
@@ -127,6 +127,22 @@ internal static class PairingTests
         await Fails("internal", () => client.Status());
         script.On("pairing", _ => throw new MailException("code"));
         await Fails("code", () => client.ApprovePhone("p", "001234"));
+    }
+
+    // Decides whether an install that can't write still offers to remove phones.
+    private static async Task Leftover()
+    {
+        object reply = Reply(new PairStatus(false, [], null));
+        var actions = new List<string>();
+        var script = new Script().On("pairing", r => { actions.Add(r.GetProperty("action").GetString()!); return reply; });
+        await using var mail = new Mail(script);
+        var client = mail.Pairing();
+        That(!await client.Kept(), "Nothing to remove when pairing is off");
+        reply = Reply(new PairStatus(true, [], null));
+        That(await client.Kept(), "Pairing without a phone can still be turned off");
+        That(actions.All(a => a == "status"), "Looking never turns pairing on or listens");
+        script.On("pairing", _ => throw new MailException("locked"));
+        That(await client.Kept(), "A pairing that can't be read can still be removed");
     }
 
     private static async Task Interrupt()

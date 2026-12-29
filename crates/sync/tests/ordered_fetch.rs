@@ -23,6 +23,9 @@ enum Case {
     Paged,
     Missing,
     Throttled,
+    BothThrottled,
+    Interrupted,
+    Retry,
     Unauthorized,
     Search,
 }
@@ -44,7 +47,7 @@ struct Offline {
 impl Offline {
     fn finish(&self, id: &str) {
         let mut reads = self.reads.lock().unwrap();
-        if self.case == Case::Search {
+        if matches!(self.case, Case::Search | Case::Retry) {
             assert_eq!(thread::current().id(), self.caller);
             reads.finished.push_str(id);
             return;
@@ -80,6 +83,22 @@ impl Offline {
 impl Transport for Offline {
     fn concurrent_reads(&self) -> bool {
         true
+    }
+
+    fn prefetch_content(
+        &self,
+        request: Request,
+    ) -> Result<impl FnOnce() -> Result<Option<Vec<u8>>> + Send> {
+        let body = self.read_content(request)?;
+        let interrupted = matches!(self.case, Case::Interrupted | Case::Retry);
+        let caller = self.caller;
+        Ok(move || {
+            assert_eq!(thread::current().id(), caller);
+            if interrupted {
+                return Err(Error::Offline);
+            }
+            Ok(body)
+        })
     }
 
     fn execute(&self, request: Request) -> Result<Response> {
@@ -134,7 +153,12 @@ impl Transport for Offline {
         let mime = format!("From: me@example.test\r\nSubject: {id}\r\n\r\nBody {id}");
         let response = match (self.case, id) {
             (Case::Missing, "b") => reply(404, ""),
-            (Case::Throttled, "d") => Ok(Response {
+            (Case::BothThrottled, "c") => Ok(Response {
+                status: 429,
+                retry_after: Some(120),
+                body: vec![],
+            }),
+            (Case::Throttled | Case::BothThrottled, "d") => Ok(Response {
                 status: 429,
                 retry_after: Some(37),
                 body: vec![],
@@ -159,7 +183,8 @@ fn fetch(provider: Provider, case: Case, expected: &str) -> Result<Page> {
         reads: reads.clone(),
         ready: Condvar::new(),
     };
-    let client = Client::with_transport(account(provider), transport)?;
+    let mut client = Client::with_transport(account(provider), transport)?;
+    client.set_content_retry(case == Case::Retry);
     let limit = IDS.len() as u16;
     let result = if case == Case::Search {
         client
@@ -228,12 +253,35 @@ fn a_missing_message_does_not_drop_its_sibling_or_the_checkpoint() {
 fn either_failed_read_stops_before_the_next_pair_without_returning_a_page() {
     for provider in BOTH {
         assert_eq!(
+            fetch(provider, Case::BothThrottled, "badc"),
+            Err(Error::RateLimited { retry_after: 120 })
+        );
+        assert_eq!(
             fetch(provider, Case::Throttled, "badc"),
             Err(Error::RateLimited { retry_after: 37 })
         );
         assert_eq!(
             fetch(provider, Case::Unauthorized, "badc"),
             Err(Error::Unauthorized)
+        );
+    }
+}
+
+#[test]
+fn an_interrupted_deferred_body_is_read_directly_before_falling_back_to_headers() {
+    for provider in BOTH {
+        assert_eq!(
+            fetch(provider, Case::Interrupted, "ba"),
+            Err(Error::Offline)
+        );
+        let page = fetch(provider, Case::Retry, "abcdefg").unwrap();
+        check_messages(
+            &page,
+            if provider == Graph {
+                "gfedcba"
+            } else {
+                "abcdefg"
+            },
         );
     }
 }

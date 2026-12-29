@@ -29,6 +29,16 @@ fn stop(a: Option<&Error>, b: Option<&Error>) -> Result<()> {
 }
 
 impl<T: Transport> Client<T> {
+    pub(super) fn can_pair_reads(&self, count: usize) -> bool {
+        // A transfer that failed repeatedly gets one independent attempt
+        // before we accept headers alone. Don't leave that response idle
+        // while another message is still being read.
+        count > 1
+            && !self.skip_failing
+            && self.window.is_none()
+            && self.transport.concurrent_reads()
+    }
+
     /// One worker per page. Only the second GET in each pair runs there.
     /// Metadata and parsing stay here, so a slow read can never fan out to the
     /// rest of the page. A streaming transport hands back an unread response.

@@ -34,6 +34,12 @@ Close other programs first and connect the power supply. The pauses between requ
 
 `spoke-bench help` lists the options. The mail stores go to a new temporary directory and are removed at the end. Receipts stay in `target/benchmark/receipts/<time>`. `cargo clean` deletes them, so copy those you want to keep. A directory given with `--dir` or `--out` must be new or empty. The runner never overwrites a file and removes only what it created. An interrupted run leaves its mail stores in the directory it printed at the start.
 
+## Download concurrency
+
+Run `cargo run --offline --locked --release -p spoke-sync --example downloads` to compare one and two concurrent message reads. The fixture delays each of 24 body requests by 20 ms and checks the resulting order, content and cursor. It uses no network or account.
+
+On an M2 MacBook Air, the median of five runs at [9ae68a9b](https://github.com/alvinhhh/spoke/tree/9ae68a9b18ee84df61122c683d4a64a327556400) was 637 ms with one Gmail read at a time and 327 ms with two. For Microsoft Graph it was 625 ms and 323 ms. The comparison measures one synthetic page. Live throughput also depends on provider quotas, message sizes and connection speed.
+
 ## Workload
 
 A run imports the fixture once, through the code that commits a sync page. Four kinds of cell follow: `direct` and `bridge`, each idle and during backfill. Every cell has its own process and its own copy of the store. It runs each operation five times to warm up and then 100 times in one random order. Three rounds repeat all cells, and each round starts with a different kind.

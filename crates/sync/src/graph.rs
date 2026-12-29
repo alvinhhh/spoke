@@ -751,7 +751,7 @@ impl<T: Transport> Client<T> {
                     && STATE.iter().all(|field| item.get(field).is_some())
             })
         };
-        if delta && ids.len() > 1 && self.window.is_none() && self.transport.concurrent_reads() {
+        if delta && self.can_pair_reads(ids.len()) {
             use std::borrow::Cow;
             self.download_page(
                 &mut page,

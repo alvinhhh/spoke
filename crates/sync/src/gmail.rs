@@ -267,7 +267,7 @@ impl<T: Transport> Client<T> {
         let mut seen = HashSet::new();
         let mut ids = ids;
         ids.retain(|id| seen.insert(*id));
-        if sync && ids.len() > 1 && self.window.is_none() && self.transport.concurrent_reads() {
+        if sync && self.can_pair_reads(ids.len()) {
             return self.download_page(
                 page,
                 &ids,

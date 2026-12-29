@@ -53,6 +53,8 @@ def check(platform, configuration, env, app=None):
     if ios and (google or reverse):
         require(google and reverse == ".".join(reversed(google.split("."))),
                 "The iOS callback scheme must be the Google client ID with its components reversed.")
+        require(re.fullmatch(r"[A-Za-z][A-Za-z0-9+.-]*", reverse),
+                "The Google client ID produces an invalid iOS callback scheme.")
     if not ios:
         require(not reverse, "Only iOS builds use a reversed Google client ID.")
     if app is None:
@@ -94,7 +96,12 @@ def check(platform, configuration, env, app=None):
             require(path.is_file() and path.stat().st_size > 0, f"Missing {name}.")
         with (resources / "PrivacyInfo.xcprivacy").open("rb") as file:
             privacy = plistlib.load(file)
-        require(privacy.get("NSPrivacyAccessedAPITypes"), "Missing required API declarations.")
+        manifest = Path(__file__).resolve().parents[1] / "native/apple/Spoke/PrivacyInfo.xcprivacy"
+        require(privacy == plistlib.loads(manifest.read_bytes()),
+                "The bundled PrivacyInfo.xcprivacy differs from the app's privacy manifest.")
+        declarations = privacy.get("NSPrivacyAccessedAPITypes")
+        require(declarations and all(item.get("NSPrivacyAccessedAPITypeReasons") for item in declarations),
+                "Missing API reasons in PrivacyInfo.xcprivacy.")
         if not ios:
             require((bundle / "MacOS/spoke-handoff").is_file(), "Missing Mac handoff helper.")
 

@@ -37,6 +37,18 @@ internal class PairingSetup(
     val presence = PairingPresence(client, scope, ::left, ::watch)
     private var attempt: Job? = null
 
+    // The last mailbox can be removed while the phone still trusts a computer.
+    suspend fun needsRemovalControls(): Boolean {
+        var enabled = false
+        client.present {
+            enabled = try { client.status().enabled } catch (_: MailError) {
+                // Keep recovery available if the saved pairing can't be read.
+                true
+            }
+        }
+        return enabled
+    }
+
     /** Runs while the page is on screen. */
     private suspend fun watch() {
         read()

@@ -508,11 +508,11 @@ private fun Mailbox.signIns() = listOf(Provider.gmail, Provider.graph).filter { 
 }
 
 @Composable internal fun Welcome(vm: Mailbox, messages: SnackbarHostState, modifier: Modifier = Modifier) {
-    // Settings is unavailable after the last mailbox is removed.
     var pairing by rememberSaveable { mutableStateOf(false) }
     if (pairing) { PairingPage(vm.pairing, messages, modifier, close = { pairing = false }); return }
+    val showPairing by produceState(false, vm) { value = vm.pairing.needsRemovalControls() }
     Scaffold(modifier, bottomBar = {
-        if (vm.signingIn == null) Box(Modifier.fillMaxWidth().navigationBarsPadding(), contentAlignment = Alignment.Center) {
+        if (showPairing && vm.signingIn == null) Box(Modifier.fillMaxWidth().navigationBarsPadding(), contentAlignment = Alignment.Center) {
             TextButton(onClick = { pairing = true }) { Text("Paired computer") }
         }
     }, snackbarHost = { SnackbarHost(messages) }) { padding ->

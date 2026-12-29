@@ -10,6 +10,7 @@ import androidx.compose.ui.unit.width
 import androidx.test.core.app.ActivityScenario
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonPrimitive
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
@@ -31,6 +32,7 @@ class WelcomeScreenTest {
     private lateinit var activity: ActivityScenario<MainActivity>
     private fun start(prepare: TestHost.() -> Unit = {}) {
         host.settings = Settings(sample = false)
+        host.fake.answers["pairing"] = Json.parseToJsonElement("""{"enabled":false,"devices":[]}""")
         host.prepare()
         activity = ActivityScenario.launch(MainActivity::class.java)
         rule.waitForIdle()
@@ -58,7 +60,7 @@ class WelcomeScreenTest {
         google.left.assertIsEqualTo(microsoft.left, "left edge", 1.dp)
         google.right.assertIsEqualTo(microsoft.right, "right edge", 1.dp)
         google.height.assertIsEqualTo(microsoft.height, "height", 1.dp)
-        for (link in listOf("Privacy", "Support")) {
+        for (link in listOf("Privacy", "Support", "Paired computer")) {
             rule.onNodeWithText(link).assertDoesNotExist()
         }
         for ((above, below) in places.zipWithNext()) assertTrue("$above is not above $below", above.bottom <= below.top)
@@ -71,8 +73,9 @@ class WelcomeScreenTest {
                 """{"enabled":true,"devices":[{"id":"a1b2c3d4","name":"Computer","pairedAt":1}]}"""
             )
         }
-        assertTrue(host.fake.operations("pairing").isEmpty())
-        button("Paired computer").performClick()
+        rule.waitUntil(5_000) { host.fake.operations("pairing").size >= 2 }
+        assertEquals(listOf("status", "pause"), host.fake.operations("pairing").map { it.getValue("action").jsonPrimitive.content })
+        button("Paired computer").assertIsDisplayed().performClick()
         button("Remove this computer").performScrollTo().assertIsDisplayed()
         button("Turn off pairing").performScrollTo().assertIsDisplayed()
         button("Pair another computer").assertDoesNotExist()

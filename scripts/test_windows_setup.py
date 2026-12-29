@@ -225,8 +225,16 @@ class WindowsSetupTests(unittest.TestCase):
             "ChatGptSetting(account)",
         ):
             self.assertEqual(self.mailbox.count(route), 1, route)
-        for route in ("ShowPairing", "SignIn(Provider.Gmail)", "SignIn(Provider.Graph)", "ConnectOther"):
+        for route in ("SignIn(Provider.Gmail)", "SignIn(Provider.Graph)", "ConnectOther"):
             self.assertIn(route, self.connections)
+
+    def test_pairing_is_a_device_setting_separate_from_adding_a_mailbox(self):
+        settings = between(self.settings, "private async Task ShowSettings()", "FocusedSetting()")
+        self.assertIn("WindowsWriter.Packaged || await owner.Pairing().Kept()", settings)
+        devices = between(settings, "if (pairing)", 'Theme.Text("View"')
+        self.assertIn('Theme.Text("Devices"', devices)
+        self.assertIn('Action("Manage", "Manage paired phones", ShowPairing)', devices)
+        self.assertNotIn("ShowPairing", self.connections)
 
     def test_automation_names_remain(self):
         for name in (

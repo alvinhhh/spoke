@@ -78,6 +78,11 @@ class RegistrationTests(unittest.TestCase):
             check("ios", "Release", settings())
         with self.assertRaises(ValueError):
             check("ios", "Release", {**settings(True), "SPOKE_GOOGLE_REVERSE_ID": "com.example.wrong"})
+        env = settings(True)
+        env["SPOKE_GOOGLE_CLIENT_ID"] = "123-invalid_scheme.apps.googleusercontent.com"
+        env["SPOKE_GOOGLE_REVERSE_ID"] = ".".join(reversed(env["SPOKE_GOOGLE_CLIENT_ID"].split(".")))
+        with self.assertRaisesRegex(ValueError, "scheme"):
+            check("ios", "Release", env)
         with self.assertRaises(ValueError):
             check("macos", "Release", settings(True))
 
@@ -110,9 +115,9 @@ class RegistrationTests(unittest.TestCase):
                     executable: b"spoke.v1.mail",
                     bundle / "Frameworks/MSAL.framework/MSAL": b"test",
                     resources / "ThirdPartyNotices.txt": b"test",
-                    resources / "PrivacyInfo.xcprivacy": plistlib.dumps(
-                        {"NSPrivacyAccessedAPITypes": [{"NSPrivacyAccessedAPIType": "test"}]}
-                    ),
+                    resources / "PrivacyInfo.xcprivacy": (
+                        Path(__file__).resolve().parents[1] / "native/apple/Spoke/PrivacyInfo.xcprivacy"
+                    ).read_bytes(),
                 }
                 if not ios:
                     files[bundle / "MacOS/spoke-handoff"] = b"test"
@@ -120,6 +125,15 @@ class RegistrationTests(unittest.TestCase):
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(data)
                 verify()
+                manifest = resources / "PrivacyInfo.xcprivacy"
+                privacy = plistlib.loads(files[manifest])
+                manifest.write_bytes(plistlib.dumps(privacy, fmt=plistlib.FMT_BINARY))
+                verify()
+                privacy["NSPrivacyAccessedAPITypes"][0].pop("NSPrivacyAccessedAPITypeReasons")
+                manifest.write_bytes(plistlib.dumps(privacy))
+                with self.assertRaisesRegex(ValueError, "PrivacyInfo"):
+                    verify()
+                manifest.write_bytes(files[manifest])
                 if not ios:
                     helper = bundle / "MacOS/spoke-signin"
                     notices = resources / "LocalSignInNotices.txt"

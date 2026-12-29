@@ -623,14 +623,7 @@ impl Engine {
             if mode != SyncMode::Foreground {
                 return self.background(&account, &mut client, cancel, deadline, mode);
             }
-            // Use the same slot for the failure policy and the network request,
-            // even if pushing local changes takes us past the priority threshold.
-            let poll = Poll::Foreground(now());
-            if query.is_none() {
-                let failures = content_failures(self.lock()?.store.mailbox(id)?, poll)?;
-                client.set_content_retry(failures >= 2);
-            }
-            let page = self.pull_page(&account, &client, query, cancel, poll)?;
+            let page = self.foreground_page(&account, &mut client, query, cancel)?;
             // Mail is committed first. An optional settings endpoint failing
             // must never prevent primary-address mail or mark a page missing.
             if refreshing
@@ -739,6 +732,23 @@ impl Engine {
         }
         result["changed"] = json!(changed);
         Ok(result)
+    }
+
+    fn foreground_page<T: Transport>(
+        &self,
+        account: &Account,
+        client: &mut Client<T>,
+        query: Option<String>,
+        cancel: &Cancel,
+    ) -> Result<Value> {
+        // Use the same slot for retries and the actual request even if pushing
+        // local changes takes us past the priority threshold.
+        let poll = Poll::Foreground(now());
+        if query.is_none() {
+            let failures = content_failures(self.lock()?.store.mailbox(&account.id)?, poll)?;
+            client.set_content_retry(failures >= 2);
+        }
+        self.pull_page(account, client, query, cancel, poll)
     }
 
     #[cfg(test)]
@@ -941,10 +951,10 @@ impl Engine {
                 let mut state = self.lock()?;
                 state.mark_incomplete(id)?;
                 let m = state.store.mailbox(id)?;
-                if !matches!(
-                    e,
-                    Remote::Offline | Remote::Unauthorized | Remote::AccountMismatch
-                ) {
+                // A body can time out even when the list and headers work.
+                // Count interrupted pages after identity verification. The
+                // retry still reads the body before falling back to headers.
+                if !matches!(e, Remote::Unauthorized | Remote::AccountMismatch) {
                     stream.failures = stream.failures.saturating_add(1);
                     cursor.turn = next_turn;
                     m.set("sync", &cursor)?;

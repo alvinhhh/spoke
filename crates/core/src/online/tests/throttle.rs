@@ -3,6 +3,66 @@ use super::*;
 
 const PAUSE: i64 = 240;
 
+#[test]
+fn interrupted_history_body_retries_across_restart_without_blocking_later_mail() {
+    let mut f = Fixture::gmail();
+    let history = || {
+        get(
+            "history?startHistoryId=20",
+            json!({
+                "historyId":"21", "nextPageToken":"more",
+                "history":[{"id":"21","messagesAdded":[
+                    {"message":{"id":"early"}},{"message":{"id":"late"}}
+                ]}]
+            }),
+        )
+    };
+    let interrupted = || Exchange {
+        verb: Method::GET,
+        suffix: "messages/early",
+        reply: Err(Remote::Offline),
+    };
+    let mut metadata = raw("early", "Original order");
+    metadata["raw"] = Value::Null;
+    metadata["payload"] = json!({"headers":[{"name":"Subject", "value":"Original order"}]});
+    f.wire.expect([
+        get("profile", json!({"historyId":"20"})),
+        get("messages", json!({})),
+        history(),
+        interrupted(),
+        history(),
+        interrupted(),
+        history(),
+        interrupted(),
+        get("messages/early", metadata),
+        get("messages/late", raw("late", "Revised order")),
+        get(
+            "history?startHistoryId=20&pageToken=more",
+            json!({"historyId":"22"}),
+        ),
+        get("messages/early", raw("early", "Original order")),
+        get("history?startHistoryId=22", json!({"historyId":"23"})),
+    ]);
+    let refresh = |f: &mut Fixture| {
+        f.engine
+            .foreground_page(&f.account, &mut f.client, None, &Cancel::default())
+    };
+    refresh(&mut f).unwrap();
+    for _ in 0..2 {
+        assert_eq!(refresh(&mut f), Err(Error::Offline));
+        assert!(f.page("order")["rows"].as_array().unwrap().is_empty());
+        f.restart();
+    }
+    assert_eq!(refresh(&mut f).unwrap()["more"], true);
+    assert_eq!(f.page("original order")["rows"][0]["threadId"], "early");
+    assert_eq!(f.page("revised order")["rows"][0]["threadId"], "late");
+    f.restart();
+    refresh(&mut f).unwrap();
+    assert_eq!(f.page("renew before")["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(refresh(&mut f).unwrap()["incomplete"], false);
+    f.wire.done();
+}
+
 /// Cancels at the moment a 429 arrives, before the engine can look at the reply.
 struct Interrupted {
     wire: TransportFixture,

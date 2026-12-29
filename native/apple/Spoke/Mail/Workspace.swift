@@ -47,9 +47,8 @@ final class Workspace {
                 messageLoadIssue = nil
                 cancelInboxRefresh()
                 observedChanges = 0
-                #if os(macOS)
                 nextDeliveryCheck = .distantPast
-                #endif
+                failedDeliveryPulls.removeAll()
                 discardGeneration &+= 1
                 clearDiscardNotice()
                 forgetDiscards { _ in true }
@@ -718,9 +717,8 @@ final class Workspace {
         localCountsVersion = countsVersion
     }
     @ObservationIgnored private var lastRefresh = Date.distantPast
-    #if os(macOS)
     @ObservationIgnored private var nextDeliveryCheck = Date.distantPast
-    #endif
+    @ObservationIgnored private var failedDeliveryPulls: [String: Date] = [:]
     @ObservationIgnored private var initializing = false
     private var removingAccount = false
     @ObservationIgnored private var changingAddress = false
@@ -1878,7 +1876,9 @@ final class Workspace {
     private static let recoveryLimit = 2
 
     private func canRequestUndo(_ entry: UndoEntry) -> Bool {
-        entry.discard == nil || entry.discardRequested ||
+        // On wake the menu may ask before the task that removes the receipt runs.
+        if let send = entry.send { return send.deadline > .now }
+        return entry.discard == nil || entry.discardRequested ||
             undoEntries.filter { $0.discardRequested && undoing.contains($0.token) }.count < Self.recoveryLimit
     }
 
@@ -2447,14 +2447,14 @@ extension Workspace {
         ticking = true
         defer { ticking = false }
         do {
-            let due = outbox.contains { $0.state == "queued" && $0.date <= Date() }
+            let sampleDue = isSample && outbox.contains { $0.state == "queued" && $0.date <= Date() }
             try await engine.perform(.init(op: "tick"))
             let requestedPage = try await applyChanges()
-            if due || editor?.inOutbox == true {
+            if sampleDue || editor?.inOutbox == true {
                 try await loadSideLists()
                 await editor?.reconcile(outbox)
             }
-            if allowRefresh && (due || Date().timeIntervalSince(lastRefresh) > 60) && syncTask == nil {
+            if allowRefresh && (sampleDue || Date().timeIntervalSince(lastRefresh) > 60) && syncTask == nil {
                 lastRefresh = Date()
                 refresh()
                 if !requestedPage, folder == .reminders || folder == .snoozed || folder == .inbox || folder == .unreadInbox {
@@ -2463,11 +2463,7 @@ extension Workspace {
             }
         } catch { show(error) }
         // A running refresh may bring the reply that settles a follow-up. It checks when it ends.
-        #if os(macOS)
-        if allowRefresh && listAccount != nil && syncTask == nil {
-            await deliverQueuedMail()
-        }
-        #endif
+        if allowRefresh && syncTask == nil { await deliverQueuedMail(background: false) }
         if allowRefresh && syncTask == nil { checkAlerts() }
     }
 
@@ -2518,22 +2514,34 @@ extension Workspace {
         }
     }
 
-    private func updateFailures(_ account: MailAccount) async throws {
+    func updateAfterSync(_ account: MailAccount, now: Date = .now) async throws {
         guard let engine else { return }
         let status: MailStatus = try await engine.call(.init(op: "status", accountId: account.id))
-        guard accounts.contains(where: { $0.id == account.id }) else { return }
+        guard self.engine === engine, let current = accounts.first(where: { $0.id == account.id }) else { return }
+        failedDeliveryPulls[account.id] = nil
+        // A successful pull can send one message. Use the remaining eligible
+        // schedule only after that pass, so a failed login never accelerates retries.
+        if let at = status.nextSendAt {
+            let date = Date(timeIntervalSince1970: TimeInterval(at))
+            nextDeliveryCheck = min(nextDeliveryCheck, date > now ? date : now.addingTimeInterval(5))
+        }
         mailFailures[account.id] = status.failed > 0 ? status : nil
-        addressChanges[account.id] = status.addressChange.flatMap { $0.matches(account) ? $0 : nil }
+        addressChanges[account.id] = status.addressChange.flatMap { $0.matches(current) ? $0 : nil }
+    }
+
+    // Another account may be draining its queue every five seconds. Only hold
+    // back messages that were already due when this account's pull began.
+    func deliveryPullFailed(_ id: String, started: Date) {
+        failedDeliveryPulls[id] = started
     }
 
     func resolveChanges(_ account: MailAccount, dismissMissing: Bool) async throws {
         guard let engine else { return }
         try await engine.perform(.init(op: dismissMissing ? "dismissLostEdits" : "retry", accountId: account.id))
-        try await updateFailures(account)
+        try await updateAfterSync(account)
         if !dismissMissing { refresh() }
     }
 
-    #if os(macOS)
     // The visible Outbox belongs to the selected mailbox. A message queued
     // before switching mailboxes still has to go out when Undo expires.
     func dueForDelivery(at now: Date) async throws -> Set<String> {
@@ -2543,25 +2551,31 @@ extension Workspace {
         // Bound retries on failure. A new send can bring the deadline forward
         // while this read is in flight. Never move it back in that case.
         nextDeliveryCheck = now.addingTimeInterval(60)
-        let pending: [MailQueue] = try await engine.call(.init(op: "outbox"))
+        let schedule: [String: Int64] = try await engine.call(.init(op: "deliverySchedule"))
         guard engine === self.engine, !Task.isCancelled else { return [] }
         guard syncTask == nil, !removingAccount, !changingAddress else {
             nextDeliveryCheck = .distantPast
             return []
         }
+        failedDeliveryPulls = failedDeliveryPulls.filter { _, start in
+            start <= now && now.timeIntervalSince(start) < 60
+        }
         var due = Set<String>()
-        for item in pending where item.state == "queued" {
-            if item.date <= now { due.insert(item.accountId) }
-            else { nextDeliveryCheck = min(nextDeliveryCheck, item.date) }
+        for (account, at) in schedule {
+            var date = Date(timeIntervalSince1970: TimeInterval(at))
+            if let attempt = failedDeliveryPulls[account], date <= attempt {
+                date = attempt.addingTimeInterval(60)
+            }
+            if date <= now { due.insert(account) }
+            else { nextDeliveryCheck = min(nextDeliveryCheck, date) }
         }
         return due
     }
 
-    func deliverQueuedMail() async {
-        guard connected, let due = try? await dueForDelivery(at: .now), !due.isEmpty else { return }
-        refresh(background: true, only: due)
+    func deliverQueuedMail(background: Bool = true) async {
+        guard connected, !isSample, let due = try? await dueForDelivery(at: .now), !due.isEmpty else { return }
+        refresh(background: background, only: due)
     }
-    #endif
 
     func refresh(background: Bool = false, only requested: Set<String>? = nil) {
         guard let engine, !removingAccount, !changingAddress else { return }
@@ -2574,29 +2588,34 @@ extension Workspace {
         guard syncTask == nil else { return }
         let active = accounts.filter { !$0.sample && (requested?.contains($0.id) ?? true) }
         guard !active.isEmpty else { return }
+        // Starting a refresh does not consume a future send deadline.
         if requested == nil { lastRefresh = Date() }
         syncing = true
         syncTask = Task {
             defer { syncTask = nil; syncing = false }
             var todo = active
-            for _ in 0..<(background ? 1 : 12) {
+            // An outbox wake needs a foreground send budget but only one page.
+            let singlePass = background || requested != nil
+            for _ in 0..<(singlePass ? 1 : 12) {
                 var next = [MailAccount]()
                 for account in todo {
                     if Task.isCancelled { return }
                     guard accounts.contains(where: { $0.id == account.id }) else { continue }
+                    let started = Date.now
                     do {
                         alerts?.beginChecking(account.id)
                         defer { alerts?.endChecking(account.id) }
                         let data = try await access.sync(account, background: background, engine: engine)
-                        if data.more && !background { next.append(account) } else { alertSync.finished(account.id) }
+                        if data.more && !singlePass { next.append(account) } else { alertSync.finished(account.id) }
                         syncIssues[account.id] = data.outgoingError.flatMap { MailFailure(code: $0).errorDescription }
                         // Even an empty final page can change coverage, but a
                         // refresh for this same sync result already includes it.
                         let requestedPage = try await applyChanges()
                         if !requestedPage && (!data.more || data.changed == 0) { refreshVisiblePage() }
-                        try await updateFailures(account)
+                        try await updateAfterSync(account)
                     } catch {
                         if Task.isCancelled { return }
+                        deliveryPullFailed(account.id, started: started)
                         let failure = error as? MailFailure
                         alertSync.finished(account.id, failure: failure?.code)
                         syncIssues[account.id] = failure?.errorDescription ?? "Couldn’t refresh this account. Try again."
@@ -3305,9 +3324,7 @@ extension Workspace {
               updated.due == date.unixSeconds, updated.state == "queued",
               updated.threadId == item.threadId, updated.doneAfterSend == item.doneAfterSend,
               !updated.ticket.isEmpty, updated.ticket != item.ticket else { throw MailFailure(code: "conflict") }
-        #if os(macOS)
         nextDeliveryCheck = min(nextDeliveryCheck, date)
-        #endif
         forgetSends { $0.account.id == item.accountId && $0.ticket == item.ticket }
         // Never reinsert a row removed by a newer refresh or a mailbox switch.
         if let index = outbox.firstIndex(of: item) {
@@ -3468,9 +3485,7 @@ extension Workspace {
     func didQueue(_ session: EditorSession, intent: ComposerSendIntent = .send, now: Date = .now) {
         guard editor === session, engine === session.engine, let item = session.queuedItem,
               item.accountId == session.account.id, item.draftId == session.id else { return }
-        #if os(macOS)
         if item.state == "queued" { nextDeliveryCheck = min(nextDeliveryCheck, item.date) }
-        #endif
         closeEditor(session.id)
         guard accounts.contains(session.account), accountId == nil || accountId == item.accountId else { return }
         // The write already returned the durable row. A pre-send overview can

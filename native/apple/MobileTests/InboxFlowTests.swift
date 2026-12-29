@@ -684,6 +684,29 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testScheduledReplyStillComesDueWhileViewingAnotherMailbox() async throws {
+        try await withInbox { mail, _ in
+            let initial = try await mail.dueForDelivery(at: .now)
+            XCTAssertTrue(initial.isEmpty)
+            let editor = try await reply(to: quote, in: mail)
+            write("Please send the updated estimate.", in: editor)
+            editor.draft.sendAt = Int64(Date().timeIntervalSince1970) + 3600
+            try await editor.queue(editor.draft)
+            let item = try XCTUnwrap(editor.queuedItem)
+            mail.didQueue(editor)
+            mail.navigate(.inbox, account: "personal")
+            try await settle(mail)
+            try await mail.loadSideLists()
+            XCTAssertTrue(mail.outbox.isEmpty)
+            let early = try await mail.dueForDelivery(at: item.date.addingTimeInterval(-1))
+            XCTAssertTrue(early.isEmpty)
+            let due = try await mail.dueForDelivery(at: item.date)
+            XCTAssertEqual(due, [quote.accountId])
+            XCTAssertEqual(mail.accountId, "personal")
+            XCTAssertTrue(mail.outbox.isEmpty)
+        }
+    }
+
     func testUndoScheduledSendRecoversExactlyOneEditableDraft() async throws {
         try await withInbox { mail, _ in
             let engine = try XCTUnwrap(mail.engine)

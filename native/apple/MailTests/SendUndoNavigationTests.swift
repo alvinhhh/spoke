@@ -101,9 +101,10 @@ final class SendUndoNavigationTests: XCTestCase {
         let draft: ComposeDraft
     }
 
-    private func send(_ body: String, from mail: Workspace, at date: Int64? = nil) async throws -> Sent {
+    private func send(_ body: String, from mail: Workspace, at date: Int64? = nil,
+                      accountId: String = "work") async throws -> Sent {
         let engine = try XCTUnwrap(mail.engine)
-        let account = try XCTUnwrap(mail.accounts.first { $0.id == "work" })
+        let account = try XCTUnwrap(mail.accounts.first { $0.id == accountId })
         var draft: ComposeDraft = try await engine.call(.init(op: "compose", accountId: account.id, mode: .new), lane: .write)
         draft.to = "reader@example.com"
         draft.subject = body
@@ -142,6 +143,70 @@ final class SendUndoNavigationTests: XCTestCase {
         XCTAssertTrue(repeated.isEmpty)
         XCTAssertEqual(mail.accountId, "personal")
         XCTAssertNil(mail.notice)
+    }
+
+    func testASecondDueMessageDoesNotWaitForTheNextMinute() async throws {
+        let (mail, engine) = try await inbox()
+        let deadline = Int64(Date.now.timeIntervalSince1970) + 3600
+        let first = try await send("Proof", from: mail, at: deadline)
+        let second = try await send("Estimate", from: mail, at: deadline)
+        mail.navigate(.inbox, account: "personal")
+        try await settle(mail)
+        let due = try await mail.dueForDelivery(at: first.item.date)
+        XCTAssertEqual(due, ["work"])
+        let _: ComposeDraft = try await engine.call(first.item.cancellation, lane: .write)
+        let account = try XCTUnwrap(mail.accounts.first { $0.id == first.item.accountId })
+        try await mail.updateAfterSync(account, now: first.item.date)
+        let again = try await mail.dueForDelivery(at: second.item.date.addingTimeInterval(5))
+        XCTAssertEqual(again, ["work"])
+        let repeated = try await mail.dueForDelivery(at: second.item.date.addingTimeInterval(10))
+        XCTAssertTrue(repeated.isEmpty)
+        XCTAssertEqual(mail.accountId, "personal")
+    }
+
+    func testAPullThatFailedBeforeTheSendWasDueDoesNotPostponeIt() async throws {
+        let (mail, _) = try await inbox()
+        let now = Date.now
+        let first = try await mail.dueForDelivery(at: now)
+        XCTAssertTrue(first.isEmpty)
+        let sent = try await send("Estimate", from: mail, at: now.unixSeconds + 30)
+        mail.deliveryPullFailed("work", started: now.addingTimeInterval(4))
+        let due = try await mail.dueForDelivery(at: sent.item.date)
+        XCTAssertEqual(due, ["work"])
+    }
+
+    func testASecondMailboxDoesNotRushTheFailedOneAfterASignatureEdit() async throws {
+        let (mail, _) = try await inbox()
+        let deadline = Date.now.unixSeconds + 3600
+        let sent = try await send("Proof", from: mail, at: deadline)
+        _ = try await send("Tickets", from: mail, at: deadline, accountId: "personal")
+        let start = sent.item.date
+        let first = try await mail.dueForDelivery(at: start)
+        XCTAssertEqual(first, ["work", "personal"])
+        mail.deliveryPullFailed("personal", started: start)
+        let index = try XCTUnwrap(mail.accounts.firstIndex { $0.id == "work" })
+        let work = mail.accounts[index]
+        mail.accounts[index] = MailAccount(id: work.id, provider: work.provider, email: work.email,
+                                           name: work.name, aliases: work.aliases, signature: "New", sample: work.sample)
+        try await mail.updateAfterSync(work, now: start)
+        let next = try await mail.dueForDelivery(at: start.addingTimeInterval(5))
+        XCTAssertEqual(next, ["work"])
+        let held = try await mail.dueForDelivery(at: start.addingTimeInterval(59))
+        XCTAssertTrue(held.isEmpty)
+        let retry = try await mail.dueForDelivery(at: start.addingTimeInterval(60))
+        XCTAssertEqual(retry, ["work", "personal"])
+    }
+
+    func testTwoWaitingMessagesDoNotKeepRetryingAFailedPull() async throws {
+        let (mail, _) = try await inbox()
+        let deadline = Int64(Date.now.timeIntervalSince1970) + 3600
+        let first = try await send("Proof", from: mail, at: deadline)
+        _ = try await send("Estimate", from: mail, at: deadline)
+        let start = first.item.date
+        for seconds in [0, 1, 5, 10, 15, 20, 59, 60] {
+            let due = try await mail.dueForDelivery(at: start.addingTimeInterval(Double(seconds)))
+            XCTAssertEqual(due, seconds % 60 == 0 ? ["work"] : [])
+        }
     }
 
     func testInactiveDeliveryReadsTheQueueAgainAfterUndo() async throws {
@@ -489,6 +554,7 @@ final class SendUndoNavigationTests: XCTestCase {
     func testUndoingAnArchiveOffersTheSendAgainForItsRemainingTime() async throws {
         let (mail, _) = try await inbox()
         let sent = try await send("Before archiving", from: mail)
+        let deadline = try XCTUnwrap(mail.notice?.sendDeadline)
         let row = try XCTUnwrap(mail.rows.last { $0.id != mail.selection })
         mail.perform(.archive, label: "Moved to Done", on: [row.id])
         await mail.waitForEdits()
@@ -501,11 +567,12 @@ final class SendUndoNavigationTests: XCTestCase {
         try await ready { mail.notice != nil }
         XCTAssertEqual(mail.notice?.receipt, sent.receipt)
         XCTAssertTrue(mail.canUndo)
-        // It leaves at the original deadline instead of starting a new ten seconds.
-        let limit = sent.item.date.addingTimeInterval(1.5)
-        while mail.notice != nil, Date.now < limit { try await Task.sleep(for: .milliseconds(20)) }
-        XCTAssertNil(mail.notice)
+        XCTAssertEqual(mail.notice?.sendDeadline, deadline)
+        try await Task.sleep(until: deadline, clock: .continuous)
+        // Expired sends are unavailable even if the main actor has not cleared the notice yet.
         XCTAssertFalse(mail.canUndo)
+        try await ready { mail.notice == nil }
+        XCTAssertFalse(mail.undo.contains(sent.receipt))
     }
 
     func testDismissedSendIsNotOfferedAgainButKeepsUndo() async throws {

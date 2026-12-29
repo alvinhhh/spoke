@@ -396,6 +396,7 @@ struct MailStatus: Decodable, Sendable {
     var retryableChanges: Int { max(0, failed - (lostEdits ?? 0)) }
     let conflicts: [String]
     let retryAfter: Int64?
+    var nextSendAt: Int64?
 }
 struct WritingWarning: Decodable, Hashable, Sendable {
     let kind, text: String

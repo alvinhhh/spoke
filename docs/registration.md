@@ -37,10 +37,11 @@ The [privacy](privacy.md) and [support](support.md) pages on GitHub cover develo
 
 - Every app uses the same Microsoft client ID. One registration can hold all four redirects.
 - Google wants [a client for each platform](https://developers.google.com/identity/protocols/oauth2/policies), so macOS and Windows each get a Desktop client.
-- From [Play App Signing](https://support.google.com/googleplay/android-developer/answer/9842756), collect the SHA-1 fingerprints of the keys that sign installed APKs. For hybrid signing that includes the legacy key and both Android 17+ keys. Create a Google Android client for each fingerprint. Registering just the upload key is insufficient.
-- For Microsoft, use the package and certificate hash in the Android registration to obtain the redirect. Spoke supplies one redirect per build to [MSAL](https://learn.microsoft.com/en-us/entra/msal/android/msal-configuration) and disables broker sign-in. Validate this exact combination on Play-delivered builds before release. Compatibility across signing keys is unverified.
+- For a direct [Android download](../native/android/README.md#direct-download-apk), use the SHA-1 of the certificate that signs the APK. Register a Google Android client for that fingerprint and package. Keep the debug client separate. Back up the [release keystore](https://developer.android.com/studio/publish/app-signing) and its password separately. Future updates use this key.
+- In Microsoft Entra, add an Android platform with the same package and the Base64 signature hash. Keep the other redirects. Spoke uses one [MSAL](https://learn.microsoft.com/en-us/entra/msal/android/msal-configuration) redirect per build and disables broker sign-in. Use the raw Base64 value in the build settings. Encode it once in the redirect URI.
+- If using [Play App Signing](https://support.google.com/googleplay/android-developer/answer/9842756), register the certificate on the installed app. It can differ from the upload certificate.
 
-This turns a fingerprint from Play Console into the Microsoft signature:
+Convert the certificate's hexadecimal SHA-1 fingerprint to the Microsoft signature hash with this command.
 
 ```sh
 echo "<SHA-1 fingerprint>" | tr -d ':' | xxd -r -p | openssl base64
@@ -202,14 +203,7 @@ SPOKE_GOOGLE_CLIENT_ID="<iOS client ID>" \
 
 The script checks the settings, bundle identifiers, callback schemes, SDKs and required resources. It builds an ad hoc Mac app and an unsigned iOS app. Configure the team's profiles, [Keychain groups](https://learn.microsoft.com/en-us/entra/msal/objc/howto-v2-keychain-objc) and release identities in Xcode before archiving. Inspect each signed product's entitlements and the privacy report for the app and SDKs. Test a clean install, upgrade and reinstall. Confirm which items survive each step and check that a locked device never causes a replacement key to be created.
 
-**Android** contains no Google ID, because Google finds the client by package name and certificate. The bundle comes out unsigned.
-
-```sh
-cd native/android
-./gradlew :app:bundleRelease -Pspoke.distribution=true -Pspoke.googleRegistered=true \
-  -Pspoke.microsoftClientId="<Microsoft client ID>" \
-  -Pspoke.microsoftSignature="<Base64 SHA-1>"
-```
+**Android** uses the package name and signing certificate for Google and the public Entra application ID and callback hash for Microsoft. [Build and sign the direct APK](../native/android/README.md#direct-download-apk). Check the final APK against the values saved in both consoles before testing sign-in.
 
 **Windows** produces an unsigned ZIP. First build on Windows x64 as described in [Windows installation](windows-installation.md).
 
@@ -225,6 +219,7 @@ pwsh -NoProfile -File native/windows/build.ps1 -Distribution -GoogleClientId "<W
 | Mac download | Developer ID signature, hardened runtime and [notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution). The keychain needs an access group [allowed by a provisioning profile](https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains). | Entitlements, profile and notarization |
 | Mac App Store | [App Sandbox](https://developer.apple.com/app-store/review/guidelines/) and App Review | A test in the sandbox |
 | App Store | [Xcode 26 and the iOS 26 SDK](https://developer.apple.com/support/upcoming-requirements/), a [privacy manifest](https://developer.apple.com/documentation/bundleresources/describing-use-of-required-reason-api), a [privacy label](https://developer.apple.com/app-store/app-privacy-details/) and [encryption answers](https://developer.apple.com/documentation/security/complying-with-encryption-export-regulations), because Spoke includes SQLCipher | Review of the bundled manifest, privacy answers and the encryption entry in `Info.plist` |
+| Android APK | [Release signing](https://developer.android.com/studio/publish/app-signing) and the Google and Microsoft registrations for that certificate | Sign-in and updates on a device |
 | Google Play | [Play signing](https://support.google.com/googleplay/android-developer/answer/9842756), a [Data safety form](https://support.google.com/googleplay/android-developer/answer/10787469) and [reviewer access](https://support.google.com/googleplay/android-developer/answer/9859455). Personal accounts opened after 13 November 2023 also need [12 testers for 14 days](https://support.google.com/googleplay/android-developer/answer/14151465). | Release signing |
 | Android download | Your own signing key and [developer verification](https://developer.android.com/developer-verification), which is starting region by region. Losing the key ends updates. | Release signing |
 | Windows download | A [trusted certificate](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/code-signing-options). New files can still show a [SmartScreen warning](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation). | A signing step |
@@ -267,7 +262,7 @@ Use **Sign in again** in Settings. Do not remove the account as a fix, because t
 | AADSTS7000218 | Microsoft expects a secret, probably because the redirect is registered as Web | Move it to the platform in the table |
 | Sign-in ends after a password change or a long break | Google drops access [unused for six months](https://developers.google.com/identity/protocols/oauth2), Microsoft [after 90 days](https://learn.microsoft.com/en-us/entra/identity-platform/refresh-tokens) | Sign in again |
 | `deleted_client` | Google [deletes clients](https://support.google.com/cloud/answer/15549257) unused for six months | Restore it within 30 days. After that, ship a build with a new one. |
-| Google sign-in works in a local Android build but not from Play | Play's certificates are not registered | Add a Google client for each fingerprint |
+| Android sign-in works in debug only | The installed certificate differs from the registered one | Verify the signed APK and add the matching Google client and Entra redirect |
 | A registered Mac build cannot open its mail | The signature does not allow the keychain group | Fix the signature. Never create a new key for existing mail. |
 | Google rejects the review | The reasons are in Google's email | Gmail access stops, and saved mail stays on the device. Correct the points and submit again. |
 | A signing key or client secret leaks | | Replace it. Report exposed mail to `security@google.com` or `secure@microsoft.com`. |
@@ -284,4 +279,4 @@ Run these for both providers on every system, with the signed and installed app 
 - Withdraw access at the provider and sign in again. Drafts must still be there.
 - Remove the account. Its mail and saved sign-in must be gone from the device.
 - Use a Workspace account, a Microsoft 365 tenant with the default consent policy, and one that requires a managed device.
-- On Android, install the same release from a Play test track on Android 16 and 17. Record the OS version and installed signing certificates, compare them with Play Console and check the Google registrations. Match the MSAL redirect to the registered package and hash. Test return from the browser and silent renewal on both. Hold distribution if either version fails. A locally signed APK cannot establish this.
+- Install the signed APK on an arm64 device, confirm the certificate, and test both providers. Check return from the browser, silent renewal, and an update signed with the same key. Repeat for each distribution channel that uses a different certificate.

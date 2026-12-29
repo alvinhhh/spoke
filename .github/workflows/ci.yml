@@ -118,6 +118,8 @@ jobs:
       - run: rustup update stable && rustup default stable && rustup target add aarch64-linux-android
       - run: cargo install cargo-ndk --locked --version 4.1.2
       - run: '"$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358"'
+      - name: Check APK signing and release certificate matching
+        run: python3 -B scripts/test_package_android.py -v
       - run: scripts/build-rust.sh android
       - working-directory: native/android
         run: |

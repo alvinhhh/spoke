@@ -40,7 +40,7 @@ Use the full checks below before release. `verifyReleaseNative` builds both rele
 
 `verifyDebugNative` fails unless the debug APK contains an ARM64 ELF library and nothing for other ABIs. The engine is built for `arm64-v8a` only, so other devices refuse the APK. The JVM tests can run without an engine. `verifyReleaseNative` checks both the unsigned APK and the Android App Bundle. These checks reject test libraries and verify the 16 KiB alignment of every native library, following the [Android page size guide](https://developer.android.com/guide/practices/page-sizes). The base build copies [notices/android/ThirdPartyNotices.txt](../../notices/android/ThirdPartyNotices.txt) into the app's assets and stops if it is missing. People open it from **Settings > Open-source licenses**. The Gradle wrapper script downloads Gradle 8.13 and checks its SHA-256. It needs curl, shasum and unzip. Dependencies come from Google, Maven Central and the plugin portal.
 
-APKs are written to `app/build/outputs/apk/`, bundles to `app/build/outputs/bundle/` and test and lint reports to `app/build/reports/`. Release builds are unsigned.
+APKs are written to `app/build/outputs/apk/`, bundles to `app/build/outputs/bundle/` and test and lint reports to `app/build/reports/`. Gradle's release builds are unsigned. To sign one for download, see [Direct-download APK](#direct-download-apk).
 
 ## On-device writing
 
@@ -149,6 +149,51 @@ For Microsoft, configure the Android redirect URI **msauth://org.spoke.mail/&lt;
 MSAL stores a sign-in before Spoke can judge it. Spoke therefore records an encrypted cleanup note first, and clears every stored sign-in that belongs to no mailbox when the attempt ends, at the next start and in background work. Removing a Google account works the same way. It clears tokens on this device. It does not revoke the grant at the provider.
 
 Production registrations, restricted-scope approval, tenant policy, release signing and checks of the device callback are prerequisites for distribution.
+
+## Direct-download APK
+
+`scripts/package-android.sh` packages the arm64 release APK without prompts. Use Python 3.11 or later. Building and verifying need no signing key. Only `sign` opens a release keystore. The version comes from `versionName` and `versionCode` in `app/build.gradle.kts`, currently 1.0.0 and 10000. Raise both for each release. The script needs `ANDROID_HOME`, `JAVA_HOME` for JDK 21, Python 3 and, unless the engine is reused, the Rust tools described under [Build](#build).
+
+Run it from the repository root. First build with the public values registered for the release certificate:
+
+```sh
+export SPOKE_MICROSOFT_CLIENT_ID="<Microsoft client ID>"
+export SPOKE_ANDROID_MICROSOFT_SIGNATURE="<Base64 SHA-1 registered with Microsoft>"
+export SPOKE_ANDROID_GOOGLE_SHA1="<SHA-1 fingerprint registered with Google>"
+scripts/package-android.sh build registered
+```
+
+This builds the engine, runs `verifyReleaseNative` with `spoke.distribution=true` and writes `dist/android/Spoke-1.0.0-android-arm64-registered-unsigned.apk`. `--reuse-engine` packages the existing library in `target` instead, so use it only when that library is current. `--offline` applies to Gradle. The build leaves out the on-device writer.
+
+Then sign, on another machine if the key is kept there:
+
+```sh
+export SPOKE_ANDROID_GOOGLE_SHA1="<SHA-1 fingerprint registered with Google>"
+export SPOKE_ANDROID_KEYSTORE="<path outside the repository>"
+export SPOKE_ANDROID_KEY_ALIAS="<alias>"
+export SPOKE_ANDROID_KEYSTORE_PASSWORD_FILE="<path outside the repository>"
+scripts/package-android.sh sign dist/android/Spoke-1.0.0-android-arm64-registered-unsigned.apk
+scripts/package-android.sh verify dist/android/Spoke-1.0.0-android-arm64.apk
+```
+
+The password file holds the password on one line. Set `SPOKE_ANDROID_KEY_PASSWORD_FILE` as well if the key has its own password. The keystore and password files must be readable only by you. Passwords are never arguments, and the script prints neither them nor the paths or alias.
+
+`sign` already runs the same checks as `verify`. They read the APK itself and stop unless it is an aligned, arm64-only release build with one signer, and the signing certificate matches the supplied Google fingerprint and the Microsoft callback in the app. Verify those values in both provider consoles separately. The script refuses to overwrite an APK or its checksum. Each APK gets a `.sha256` file. `SPOKE_ANDROID_OUTPUT` changes the folder.
+
+These are local checks. They cannot tell whether Google and Microsoft hold the same values, so complete the [live checks](../../docs/registration.md#live-checks) with the signed APK. Create the release key yourself and back it up. Without it, installed copies cannot be updated.
+
+### IMAP and POP3 test build
+
+To test release packaging before the registrations or release key exist, unset the three registration variables and run:
+
+```sh
+scripts/package-android.sh build imap-pop
+scripts/package-android.sh test-sign dist/android/Spoke-1.0.0-android-arm64-imap-pop-unsigned.apk
+```
+
+`Spoke-1.0.0-android-arm64-imap-pop-test.apk` offers no Google or Microsoft sign-in. Each run signs with a new key and discards it, so remove the installed app, including its saved mail, before installing another build. Do not distribute it. `sign` refuses this build and `test-sign` refuses a registered one.
+
+`python3 -B scripts/test_package_android.py` tests the script with a synthetic APK and temporary keys. It skips without the Android SDK and JDK.
 
 ## Data and scheduling
 

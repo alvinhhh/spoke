@@ -46,8 +46,9 @@ android {
         applicationId = "org.spoke.mail"
         minSdk = 28
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1"
+        // Raise the code with every release: major * 10000 + minor * 100 + patch.
+        versionCode = 10000
+        versionName = "1.0.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // The engine is built for this ABI only. Other devices refuse the APK instead of opening it without an engine.
         ndk { abiFilters += "arm64-v8a" }

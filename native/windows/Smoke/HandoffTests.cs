@@ -15,7 +15,6 @@ internal static class HandoffTests
         ("edits end a handoff and stay", Edits), ("handoff answers about something else", Unfit), ("stopping a handoff", Stopping),
         ("how a handoff can end", Endings), ("returned text that can't be used", Refused)
     ];
-    public static readonly (string Name, string Op, Func<Task> Run) Newer = ("handoff preview in sample mail", "handoff", Native);
 
     private const string Kim = "kim@client.example", Returned = "When can you deliver?", Signed = "\n\n-- \nBest,\nSam";
     private static readonly Account Work = new("w", "graph", "sam@work.example", "Sam", ["studio@work.example"], "Best,\nSam", true);
@@ -504,7 +503,7 @@ internal static class HandoffTests
     }
 
     // The library on this computer, except for the approval. That opens the channel a running Spoke uses.
-    private static async Task Native()
+    internal static async Task Native()
     {
         await using var store = await Store.Sample();
         var mail = store.Mail;

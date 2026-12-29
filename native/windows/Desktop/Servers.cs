@@ -32,9 +32,10 @@ internal sealed partial class Workspace
             DefaultButton = ContentDialogButton.Primary, IsPrimaryButtonEnabled = false
         };
         form.Opened += (_, _) => address.Focus(FocusState.Programmatic);
+        string? rejectedAddress = null;
         address.TextChanged += (_, _) =>
         {
-            note.IsOpen = false;
+            if (address.Text != rejectedAddress) note.IsOpen = false;
             form.IsPrimaryButtonEnabled = !string.IsNullOrWhiteSpace(address.Text);
         };
         (string Email, MailSettings Found)? known = null;
@@ -50,6 +51,7 @@ internal sealed partial class Workspace
             known = (email, found);
         }, problem =>
         {
+            rejectedAddress = address.Text;
             address.IsReadOnly = false;
             ServerError(form, note, address, Explain(problem));
         });
@@ -213,6 +215,7 @@ internal sealed partial class Workspace
             sendUser = Field("User name for outgoing mail", "User name", send.Username);
         var note = DialogNote();
         TextBox? invalid = null;
+        string? rejected = null;
         ComboBox? mismatch = null;
         void ClearProblem()
         {
@@ -221,11 +224,13 @@ internal sealed partial class Workspace
             AutomationProperties.SetHelpText(invalid, "");
             if (mismatch?.Header is TextBlock mode) mismatch.Header = mode.Text;
             invalid = null;
+            rejected = null;
             mismatch = null;
             note.IsOpen = false;
         }
+        // Enter can validate the final keystroke before WinUI delivers its TextChanged event.
         foreach (var field in new[] { host, port, user, sendHost, sendPort, sendUser })
-            field.TextChanged += (_, _) => { if (field == invalid) ClearProblem(); };
+            field.TextChanged += (_, _) => { if (field == invalid && field.Text != rejected) ClearProblem(); };
         // A port never changes the encryption by itself. This button does, and names the mode it selects.
         static Button ModeButton(ComboBox encryption, string mail)
         {
@@ -323,6 +328,7 @@ internal sealed partial class Workspace
                 "serverInvalid" => next.PortProblem ?? Explain(problem),
                 _ => Explain(problem)
             };
+            rejected = invalid.Text;
             if (invalid.Header is string label) invalid.Header = ServerText(label, "InvalidFieldLabel");
             if (code == "serverInvalid" && next.IncomingPort != 0 && next.SmtpPort != 0 && next.PortProblem != null)
             {

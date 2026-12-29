@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Text;
 using Spoke;
 using Spoke.Smoke;
 
@@ -32,20 +31,11 @@ tests.Add(("follow-ups across mailboxes", FollowUpTests.Page));
 tests.Add(("follow-up edit and undo requests", FollowUpTests.Edits));
 tests.Add(("stale follow-up edits", FollowUpTests.Stale));
 tests.AddRange(SendUndoTests.All);
-int skipped = 0;
 if (args is [var path] && path != "--contract-only")
 {
     var library = Path.GetFullPath(path);
     NativeLibrary.SetDllImportResolver(typeof(Mail).Assembly, (name, _, _) => name == "spoke" ? NativeLibrary.Load(library) : 0);
     tests.AddRange(LibraryTests.All);
-    var engine = File.ReadAllBytes(library);
-    foreach (var (name, op, run) in LibraryTests.Newer.Append(HandoffTests.Newer).Append(DeviceModelTests.Newer).Append(ReminderAlertTests.Newer).Append(PictureTests.Newer).Concat(SendUndoTests.Newer))
-        if (engine.AsSpan().IndexOf(Encoding.ASCII.GetBytes(op)) >= 0) tests.Add((name, run));
-        else
-        {
-            skipped++;
-            Console.WriteLine($"NOT RUN {name}: this engine does not know {op}. Build it from the current source.");
-        }
 }
 else if (args is not ["--contract-only"])
 {
@@ -73,5 +63,5 @@ void Run((string Name, Func<Task> Run) test)
     }
     Console.WriteLine("Passed  " + test.Name);
 }
-Console.WriteLine($"{tests.Count - failed} of {tests.Count} passed in {started.Elapsed.TotalSeconds:0.0} s." + (skipped > 0 ? $" {skipped} not run." : ""));
+Console.WriteLine($"{tests.Count - failed} of {tests.Count} passed in {started.Elapsed.TotalSeconds:0.0} s.");
 return failed == 0 ? 0 : 1;

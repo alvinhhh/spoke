@@ -19,33 +19,34 @@ internal static class LibraryTests
         ("outbox across restarts", OutboxRestart), ("reminders", Reminders), ("searches and filters", Searches),
         ("search match ranges and labels", MatchDetails),
         ("suggestion review", Suggestions), ("attachments", Files), ("mailbox state", State),
-        ("snippets of one mailbox", Snippets), ("snippet limits", SnippetLimits)
-    ];
-    // Need an engine that already has the call.
-    public static readonly (string Name, string Op, Func<Task> Run)[] Newer =
-    [
-        ("unread inbox membership", "unreadInbox", UnreadInbox),
-        ("opened mail in the sample inbox", "markViewedRead", ReaderVisitTests.Native),
-        ("model setup and preview in sample mail", "inferenceEndpoint", EndpointTests.Native),
-        ("mail providers by address", "mailSettings", Providers),
-        ("search matches in sample mail", "searchMatch", Matches),
-        ("saved reply in sample mail", "beginReply", SavedReply),
-        ("reschedule, complete and restore a follow-up", "followUps", FollowUps),
-        ("open a draft in one conversation", "openThreadDraft", ThreadDrafts),
-        ("undo discard and resume a reply in sample mail", "undoDiscard", UndoReply),
-        // The field that arrived together with previews.
-        ("draft previews in sample mail", "hasBcc", DraftPreviews),
-        ("mailbox overview in sample mail", "mailboxOverview", Overview),
-        ("unseen draft versions in sample mail", "expectedRevision", UnseenVersions),
-        ("original of a reply in sample mail", "replySource", Original),
-        ("conversation of a reply in sample mail", "replyConversation", ReplyConversationTests.Native),
-        ("empty reply refused in sample mail", "emptyReply", EmptyReply),
-        ("local rules in a sample mailbox", "cleanupArchive", LocalRules),
-        ("sample inbox achievements", "achievements", InboxDays),
-        ("tracking choices in sample mail", "tracking_choices", TrackingTests.Native),
-        ("sample mail sent without an image", "tracking_choices", TrackingTests.NativeSend),
-        ("writing style in sample mail", "editStyle", WritingTests.Native),
-        ("prepared replies in sample mail", "checkSuggestion", WritingTests.NativeReplies)
+        ("snippets of one mailbox", Snippets), ("snippet limits", SnippetLimits),
+        ("unread inbox membership", UnreadInbox),
+        ("opened mail in the sample inbox", ReaderVisitTests.Native),
+        ("model setup and preview in sample mail", EndpointTests.Native),
+        ("mail providers by address", Providers),
+        ("search matches in sample mail", Matches),
+        ("saved reply in sample mail", SavedReply),
+        ("reschedule, complete and restore a follow-up", FollowUps),
+        ("open a draft in one conversation", ThreadDrafts),
+        ("undo discard and resume a reply in sample mail", UndoReply),
+        ("draft previews in sample mail", DraftPreviews),
+        ("mailbox overview in sample mail", Overview),
+        ("unseen draft versions in sample mail", UnseenVersions),
+        ("original of a reply in sample mail", Original),
+        ("conversation of a reply in sample mail", ReplyConversationTests.Native),
+        ("empty reply refused in sample mail", EmptyReply),
+        ("local rules in a sample mailbox", LocalRules),
+        ("sample inbox achievements", InboxDays),
+        ("tracking choices in sample mail", TrackingTests.Native),
+        ("sample mail sent without an image", TrackingTests.NativeSend),
+        ("writing style in sample mail", WritingTests.Native),
+        ("prepared replies in sample mail", WritingTests.NativeReplies),
+        ("handoff preview in sample mail", HandoffTests.Native),
+        ("device model with sample mail", DeviceModelTests.Native),
+        ("alert opt-in in sample mail", ReminderAlertTests.Native),
+        ("reader image settings in sample mail", PictureTests.Native),
+        ("send undo across two accounts in sample mail", SendUndoTests.TwoAccounts),
+        ("a new send time in sample mail", SendUndoTests.RescheduledSample)
     ];
 
     private static readonly ThreadKey Quote = new("work", "quote");

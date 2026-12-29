@@ -13,7 +13,6 @@ internal static class DeviceModelTests
         ("device model editor changes", Editor), ("device model warning previews", Previews),
         ("device model preview validation", PreviewValidation), ("device model preview cancellation", PreviewCancellation)
     ];
-    public static readonly (string Name, string Op, Func<Task> Run) Newer = ("device model with sample mail", "deviceModel", Native);
 
     private const string Signed = "\n\n-- \nSam", Answer = "Friday works.", Edited = "Friday works for me.";
     private static readonly Draft Reply = new("d", "w", "t", "kim@client.example", "", "", "Delivery", "My message" + Signed,
@@ -290,7 +289,7 @@ internal static class DeviceModelTests
         That(!await form.Session.ApplyDeviceModel(client, original, proposal, Edited, default) && checks == 1, "Stale review cannot replace the edit");
     }
 
-    private static async Task Native()
+    internal static async Task Native()
     {
         await using var store = await Store.Sample();
         var mail = store.Mail;

@@ -1358,9 +1358,14 @@ function Test-ServerReview {
     Wait-Until 'the address error with the entry still focused' $StepSeconds {
         $script:ui.ShowsParts($text, 'Enter a complete email address.') -and $script:ui.FocusedEdit('Email address', 'invalid')
     }
+    Send-SpokeKeys '^amissingdomain@{ENTER}'
+    Wait-Until 'a second rejection when typing and submitting together' $StepSeconds {
+        $script:ui.ShowsParts($text, 'Enter a complete email address.') -and $script:ui.FocusedEdit('Email address', 'missingdomain@')
+    }
     Send-SpokeKeys '^a{BACKSPACE}'
     Wait-Until 'the cleared address' $StepSeconds {
-        $script:ui.FocusedEdit('Email address', '') -and $script:ui.Disabled('Continue')
+        $script:ui.FocusedEdit('Email address', '') -and $script:ui.Disabled('Continue') -and
+        $script:ui.HiddenParts($text, 'Enter a complete email address.')
     }
     Wait-Until 'the email address form' $StepSeconds { $script:ui.EnterSetupAddress() }
     Wait-Until 'the example address' $StepSeconds {

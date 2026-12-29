@@ -1,13 +1,13 @@
 # Verification matrix
 
-28 December 2026. The tests used fictional mail on an Apple M2 Mac with 24 GB of memory and on GitHub Actions. Earlier simulator and emulator runs are listed separately from the latest host tests.
+29 December 2026. The tests used fictional mail on an Apple M2 Mac with 24 GB of memory and on GitHub Actions. Earlier simulator and emulator runs are listed separately from the latest host tests.
 
 | Platform | Implemented | Built | Tested on device or host | Still required |
 |---|---|---|---|---|
-| macOS arm64 | SwiftUI, keyboard navigation, inline replies, split view and follow-ups | Gatekeeper accepted the disk image and the app extracted from the ZIP on 63e1d2d8. Both have stapled notarization tickets. | 1,036 local tests passed, including stale summary links, deletion after a draft changes revision, keyboard focus, text selection after resizing and scheduled mail across accounts. The [hosted suite](https://github.com/alvinhhh/spoke/actions/runs/52445452716/job/162238476158) passed 1,010 tests on 2167d69f. Return, the command palette and the reply button open the same editor. Tests cover account switching, caret position, Undo history, correct sending identity, draft recovery, double-clicking Done and returning to search results. | Clean Mac install, provider grants, notifications, VoiceOver and latency during sync |
-| iOS arm64 | SwiftUI, keyboard shortcuts, gestures, attachments, refresh and alerts | Release simulator build and Apple Distribution IPA for the App Store | The [iPhone simulator](https://github.com/alvinhhh/spoke/actions/runs/52450397171/job/162254844999) passed 80 tests on 4c9c5985. [Inbox tests](../native/apple/MobileTests/InboxFlowTests.swift) cover late search results, reply identity, background saves and swipes. The IPA passed signature and profile checks. | Physical device, provider grants, locked launch, scheduling, Dynamic Type, VoiceOver and latency |
-| Android arm64 | Compose, JNI, Keystore, gestures, offline drafts, WorkManager and alerts | Signed APK for direct installation | 1,147 release unit tests and lint passed locally. [Lint and native library checks](https://github.com/alvinhhh/spoke/actions/runs/52450397171/job/162254844971) passed. The APK signer matches the configured Google fingerprint and Microsoft callback. Packaging checks the engine for embedded compiler paths before signing. The [emulator run](https://github.com/alvinhhh/spoke/actions/runs/52450397176/job/162258464727) passed 15 distinct tests, including reopening the encrypted mailbox and recovering queued work. Two optional model tests were skipped. | Test sign-in with the registered release certificate, upgrade, process death, background restrictions, TalkBack and latency on hardware |
-| Windows x64 | WinUI 3, DPAPI adapter, command palette, reply review and alerts | Unsigned per-user installer and portable ZIP | The release cross-build passed. On macOS, 379 managed contract tests and 425 checks with the native library passed. The installer matched all 535 ZIP files. The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52450397171/job/162254844895) passed 359 contract and 404 native library tests, the desktop walkthrough, MSIX registration, direct installation, recovery, repair and removal. The test profile survived uninstall. | Upgrade and removal on a clean PC, redistribution terms, trusted signing, saved-account DPAPI, notifications, Narrator and latency on hardware |
+| macOS arm64 | SwiftUI, keyboard navigation, inline replies, split view and follow-ups | Gatekeeper accepted the disk image and the app extracted from the ZIP on 63e1d2d8. Both have stapled notarization tickets. | 1,038 local tests passed, including stale summary links, deletion after a draft changes revision, keyboard focus, text selection after resizing and scheduled mail across accounts. The [hosted suite](https://github.com/alvinhhh/spoke/actions/runs/52471281517/job/162323289718) passed 1,036 tests on d2914910. Return, the command palette and the reply button open the same editor. Tests cover account switching, caret position, Undo history, correct sending identity, draft recovery, double-clicking Done and returning to search results. | Clean Mac install, provider grants, notifications, VoiceOver and latency during sync |
+| iOS arm64 | SwiftUI, keyboard shortcuts, gestures, attachments, refresh and alerts | Release simulator build and Apple Distribution IPA for the App Store | The [iPhone simulator](https://github.com/alvinhhh/spoke/actions/runs/52471281517/job/162323289943) passed 82 tests on d2914910. [Inbox tests](../native/apple/MobileTests/InboxFlowTests.swift) cover late search results, reply identity, background saves and swipes. The IPA passed signature and profile checks. | Physical device, provider grants, locked launch, scheduling, Dynamic Type, VoiceOver and latency |
+| Android arm64 | Compose, JNI, Keystore, gestures, offline drafts, WorkManager and alerts | Signed APK for direct installation | 1,150 release unit tests and lint passed locally. [Lint and native library checks](https://github.com/alvinhhh/spoke/actions/runs/52450397171/job/162254844971) passed. The APK signer matches the configured Google fingerprint and Microsoft callback. Packaging checks the engine for embedded compiler paths before signing. The [emulator run](https://github.com/alvinhhh/spoke/actions/runs/52450397176/job/162258464727) passed 15 distinct tests, including reopening the encrypted mailbox and recovering queued work. Two optional model tests were skipped. | Test sign-in with the registered release certificate, upgrade, process death, background restrictions, TalkBack and latency on hardware |
+| Windows x64 | WinUI 3, DPAPI adapter, command palette, reply review and alerts | Unsigned per-user installer and portable ZIP | The release cross-build passed. On macOS, 381 managed contract tests and 427 checks with the native library passed. The installer matched all 535 ZIP files. The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52450397171/job/162254844895) passed 359 contract and 404 native library tests, the desktop walkthrough, MSIX registration, direct installation, recovery, repair and removal. The test profile survived uninstall. | Upgrade and removal on a clean PC, redistribution terms, trusted signing, saved-account DPAPI, notifications, Narrator and latency on hardware |
 
 [Build instructions](build.md) · [Mobile sign-in](mobile-authorization.md) · [Android tests](../native/android/README.md#checks) · [Windows installation](windows-installation.md) · [CI](../.github/workflows/ci.yml)
 
@@ -74,6 +74,7 @@ The hosted Mac runs used a 1024 × 674 window. Times are p95 in milliseconds dur
 
 | Build | Four-message thread | 120-message thread | Done | Undo |
 |---|---:|---:|---:|---:|
+| [d2914910](https://github.com/alvinhhh/spoke/actions/runs/52471281542/job/162323289919) | 157.1 | 155.1 | 119.4 | 105.9 |
 | [2167d69f](https://github.com/alvinhhh/spoke/actions/runs/52445452652/job/162238475637) | 168.9 | 186.7 | 117.7 | 117.8 |
 | [b8cdef03](https://github.com/alvinhhh/spoke/actions/runs/52435382704/job/162205040357) | 235.2 | 192.2 | 149.6 | 94.4 |
 | [59e928c4](https://github.com/alvinhhh/spoke/actions/runs/52430013117/job/162186834791) | 254.7 | 270.7 | 181.7 | 109.1 |
@@ -89,7 +90,7 @@ The hosted Mac runs used a 1024 × 674 window. Times are p95 in milliseconds dur
 | [1795a57b](https://github.com/alvinhhh/spoke/actions/runs/52317114253/job/161802123634) | 170.2 | 177.4 | — | — |
 | [e2a1a501](https://github.com/alvinhhh/spoke/actions/runs/52310855147) | 261.0 | 238.5 | 136.1 | 86.6 |
 
-On 2167d69f, the hosted Mac missed the 100 ms target for cached opens, Done and Undo during sync. The slowest of six local searches took 128.7 ms at p95. For a four-message thread, dispatch took 51.2 ms, Rust 1.3 ms and the binding 0.4 ms at p95. Response to first draw took 78.7 ms. The estimated wait from draw to display took 100.5 ms. These percentiles come from different samples.
+On d2914910 the Mac missed the 100 ms target for cached opens, Done and Undo during sync. Across cached opens, p95 was 27.7 ms for dispatch, 5.0 ms in Rust, 3.7 ms in the binding, 56.4 ms from response to first draw and 92.3 ms from draw to estimated display. These percentiles come from different samples. Local search took 145.9 ms at p95 during sync and 132.9 ms at idle.
 
 ### iPhone simulator
 
@@ -121,6 +122,7 @@ The [Windows benchmark](windows-benchmark.md#windows-desktop-runs) used 50,000 m
 
 | Build | Four-message thread | Done | Undo | Submitted search | Typed search |
 |---|---:|---:|---:|---:|---:|
+| [d2914910](https://github.com/alvinhhh/spoke/actions/runs/52471281524/job/162323289830) | 57.0–113.4 | 101.1 | 81.5 | 155.6 | 173.8 |
 | [2167d69f](https://github.com/alvinhhh/spoke/actions/runs/52445452564/job/162238475690) | 24.7–89.8 | 87.2 | 77.7 | 122.9 | 145.5 |
 | [59e928c4](https://github.com/alvinhhh/spoke/actions/runs/52430013109/job/162186834981) | 29.1–84.7 | 92.7 | 88.1 | 133.1 | 165.7 |
 | [cde49074](https://github.com/alvinhhh/spoke/actions/runs/52375990441/job/162004026773) | 62.5–92.9 | 92.7 | 82.3 | 122.0 | 154.4 |
@@ -129,6 +131,8 @@ The [Windows benchmark](windows-benchmark.md#windows-desktop-runs) used 50,000 m
 | [248fa6e9](https://github.com/alvinhhh/spoke/actions/runs/52340988698/job/161883978239) | 33.2–91.9 | 97.3 | 95.8 | 124.3 | — |
 | [3d9070a5](https://github.com/alvinhhh/spoke/actions/runs/52330441058/job/161847836077) | 58.2–101.6 | 93.2 | 83.4 | 135.7 | 171.6 |
 | [1795a57b](https://github.com/alvinhhh/spoke/actions/runs/52317114472/job/161802465536) | 70.7–111.6 | 104.5 | 92.9 | 169.6 | 170.7 |
+
+On d2914910 the upper bound for the slowest thread was 98.3 ms at idle and 140.5 ms during sync. The sync results for four of the five thread sizes and Done straddled the 100 ms target. Undo and both types of search met their targets.
 
 On 2167d69f, the slowest thread p95 upper bound was 85.8 ms at idle and 97.0 ms during sync. The 120-message conversation took 27.1–86.3 ms during sync. Both workloads met the visible response targets on this VM. Undo restored the row within 1.5 ms at p95. Confirming the write and refresh took up to 350.9 ms at p95.
 

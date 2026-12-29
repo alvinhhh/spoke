@@ -25,12 +25,6 @@ internal static class SendUndoTests
         ("a new send time names one ticket and keeps the message queued", Rescheduled),
         ("a stale ticket cannot change the send time", StaleReschedule)
     ];
-    // Need the real engine and its sample mail, so they are left out of --contract-only.
-    public static readonly (string Name, string Op, Func<Task> Run)[] Newer =
-    [
-        ("send undo across two accounts in sample mail", "sendState", TwoAccounts),
-        ("a new send time in sample mail", "rescheduleSend", RescheduledSample)
-    ];
 
     private const long Start = 2_000_000_000;
     private static readonly Draft Letter = new("d1", "work", "thread", "kim@client.example", "lee@client.example",
@@ -521,7 +515,7 @@ internal static class SendUndoTests
     }
 
     // A scheduled reply moves to a later time without leaving the queue, and only its current ticket can move or withdraw it.
-    private static async Task RescheduledSample()
+    internal static async Task RescheduledSample()
     {
         await using var store = await Store.Sample();
         var mail = store.Mail;
@@ -554,7 +548,7 @@ internal static class SendUndoTests
     }
 
     // Two replies wait, Undo takes back the later one, and the other is reopened from Outbox after changing folders.
-    private static async Task TwoAccounts()
+    internal static async Task TwoAccounts()
     {
         foreach (bool scheduled in new[] { true, false })
         {

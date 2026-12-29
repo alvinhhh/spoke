@@ -26,7 +26,6 @@ internal static class ReminderAlertTests
         ("withdrawn follow-up is not checked", ReplyWithdrawn), ("refresh interrupts a reply check", ReplyInterrupted),
         ("reply check while the store closes", ReplyClosing)
     ];
-    public static readonly (string Name, string Op, Func<Task> Run) Newer = ("alert opt-in in sample mail", "reminderAlerts", Native);
 
     private static readonly string A = new('a', 32), B = new('b', 32), C = new('c', 32), R1 = new('1', 32), R2 = new('2', 32);
 
@@ -1035,7 +1034,7 @@ internal static class ReminderAlertTests
         That(gone.Checks == 0 && gone.Secrets == 1 && !gone.Pump.Running, "A closed store is not checked");
     }
 
-    private static async Task Native()
+    internal static async Task Native()
     {
         await using var store = await Store.Sample();
         var port = new Port();

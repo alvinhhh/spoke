@@ -27,7 +27,6 @@ internal static class PictureTests
         ("remote images wait for the window", Inactive)
     ];
 
-    public static readonly (string Name, string Op, Func<Task> Run) Newer = ("reader image settings in sample mail", "readerImages", Native);
 
     private const string Body = "Hi 📬 there";
 
@@ -459,7 +458,7 @@ internal static class PictureTests
         return Task.CompletedTask;
     }
 
-    private static async Task Native()
+    internal static async Task Native()
     {
         await using var store = await Store.Sample();
         var mail = store.Mail;

@@ -579,8 +579,23 @@ final class InboxFlowTests: XCTestCase {
             let reopened = try await launch(directory)
             XCTAssertEqual(reopened.drafts.map(\.id), [session.id])
             XCTAssertTrue(reopened.outbox.isEmpty)
-            let recovered = try await reply(to: quote, in: reopened)
+            // Adding Cc changes the recipients. Reply must review the saved
+            // envelope before putting the draft back in the editor.
+            reopened.open(quote, showMobile: true)
+            try await settle(reopened)
+            MailCommand.reply.run(in: reopened)
+            try await until { !reopened.working }
+            XCTAssertNil(reopened.editor)
+            let review = try XCTUnwrap(reopened.replyReview)
+            XCTAssertEqual(review.key, quote)
+            XCTAssertTrue(review.draft.matchesWrite(expected))
+            reopened.resolveReply(review, continueDraft: true)
+            try await until { !reopened.working }
+            let recovered = try XCTUnwrap(reopened.editor)
+            XCTAssertNil(reopened.replyReview)
             XCTAssertTrue(recovered.draft.matchesWrite(expected))
+            XCTAssertEqual(reopened.drafts.map(\.id), [session.id])
+            XCTAssertTrue(reopened.outbox.isEmpty)
             XCTAssertNil(reopened.failure)
             await reopened.engine?.shutdown()
         }

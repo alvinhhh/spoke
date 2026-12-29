@@ -1,22 +1,22 @@
 # Verification matrix
 
-29 December 2026. The private Mac and iOS packages use [309cd74e](https://github.com/alvinhhh/spoke/tree/309cd74e25652bd68b3426cfc99d75f889e2b3c0). The Android update uses [d53198b1](https://github.com/alvinhhh/spoke/tree/d53198b185709ca2810de5141b58f16faeff5761). The Windows installer and portable ZIP use [ded40452](https://github.com/alvinhhh/spoke/tree/ded404523ada4907d2f7b2869e7bee813886f54d). Tests used synthetic mail. No production mailbox was connected.
+29 December 2026. All four private builds use [7afcc709](https://github.com/alvinhhh/spoke/tree/7afcc709d671aed30cc3590357478d411713da6a). The automated tests used synthetic mail. Outlook sign-in was also confirmed on an earlier Mac build. The current packages still need a live sign-in check.
 
 | Platform | Package | Verified | Still to test |
 |---|---|---|---|
-| macOS arm64 | Developer ID ZIP | Apple notarized the app. Gatekeeper accepted the copy extracted from the ZIP. The disk image still needs its own ticket. | Clean install, sign-in, notifications, VoiceOver, latency during sync |
+| macOS arm64 | Developer ID ZIP | Apple notarized the app. Gatekeeper accepted the copy extracted from the ZIP. | Clean install, sign-in, notifications, VoiceOver, latency during sync |
 | iOS arm64 | App Store IPA | Signature, profile, sign-in callbacks and bundled privacy manifest passed inspection. The IPA has not been uploaded. | Physical device, sign-in, locked launch, scheduling, Dynamic Type, VoiceOver, latency |
-| Android arm64 | Signed APK | Upgraded in place on an Android 16 emulator. The app ID and first install time stayed the same. The installed APK matched the signed file. | Sign-in with the release key, process death, TalkBack, background limits, hardware timing |
+| Android arm64 | Signed APK | Upgraded from d53198b1 on an Android 16 emulator. The app ID and first install time stayed the same. The installed APK matched the signed file. | Sign-in with the release key, recovery with real accounts, TalkBack, background limits, hardware timing |
 | Windows x64 | Unsigned per-user installer and portable ZIP | All 535 payload files matched. The installer and uninstaller manifests passed validation. | Clean PC, upgrade, saved credentials, notifications, Narrator, hardware timing |
 
 ## Native tests
 
-[All five CI jobs](https://github.com/alvinhhh/spoke/actions/runs/52508078295) passed on ded40452. The runners built their own copies from source.
+The [hosted builds](https://github.com/alvinhhh/spoke/actions/runs/52511974833) used the same source revision. The iOS run exposed a wrong expectation in a new test. The corrected test passed in the simulator without an app change.
 
-- **Mac** — [1,053 tests](https://github.com/alvinhhh/spoke/actions/runs/52508078295/job/162446549996) passed. Return, the command palette and the reply button open the same editor. Tests cover keyboard focus, sender selection, draft recovery and rapid clicks on Done.
-- **iOS** — [82 simulator tests](https://github.com/alvinhhh/spoke/actions/runs/52508078295/job/162446550207) passed. [Inbox tests](../native/apple/MobileTests/InboxFlowTests.swift) cover late search results, background saves, swipes and reply identity.
-- **Android** — 1,167 release unit tests and lint passed locally. The [Android emulator](https://github.com/alvinhhh/spoke/actions/runs/52503110879/job/162429771297) passed 15 instrumented tests on d53198b1. On the signed APK, switching from IMAP to POP3 changed the incoming TLS port from 993 to 995 and kept SMTP on 465. The signer matched the registered Google fingerprint and Microsoft callback.
-- **Windows** — The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52508078295/job/162446550026) passed 397 contract tests and two runs of 444 native tests, plus the desktop walkthrough, MSIX registration, installation, repair, downgrade protection and removal.
+- **Mac** — [1,053 tests](https://github.com/alvinhhh/spoke/actions/runs/52511974833/job/162459734344) passed. Return, the command palette and the reply button open the same editor. Tests cover keyboard focus, sender selection, draft recovery and rapid clicks on Done.
+- **iOS** — All 83 tests passed on an iPhone 16e simulator running iOS 26.3. The new [background save test](../native/apple/MobileTests/InboxFlowTests.swift) adds a Cc address and finishes editing while a file is importing. After a restart, Reply asks for recipient review before opening the draft. The test checks the attachment, recipients and final text on both sides of that prompt.
+- **Android** — 1,167 release unit tests and lint passed locally. The [Android emulator](https://github.com/alvinhhh/spoke/actions/runs/52511974981/job/162459734448) passed 16 instrumented tests, including recovery after process termination. In the signed APK, an outlook.jp address prompted for Microsoft sign-in. Replacing it with an unknown domain returned to manual setup. The signer matched the registered Google fingerprint and Microsoft callback.
+- **Windows** — The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52511974833/job/162459734679) passed 397 contract tests and two runs of 445 native tests, plus the desktop walkthrough, MSIX registration, installation, repair, downgrade protection and removal.
 
 A Windows token refresh used to overwrite a newer sign-in. The regression test failed before the fix. It covers sign-in during refresh, overlapping refreshes, cancellation and removal using synthetic credentials.
 
@@ -28,7 +28,7 @@ On Mac, selecting Maya’s Work quote and then her Personal invitation changed t
 
 - [Attachment selection](../crates/store/tests/cache.rs) checks the file before saving, even after replacement with the same name and size. The Mac save panel exported the 23-byte quote unchanged. The iPhone simulator and Android emulator showed the same file size and receiving account.
 
-The Rust workspace passed 1,676 tests on d53198b1, plus formatting and Clippy. A separate [build and packaging suite](https://github.com/alvinhhh/spoke/actions/runs/52503110875/job/162429773389) passed 66 tests. Six entries were excluded from that count. Two tests passed separately against [GreenMail](build.md#test-mail-delivery) over TLS. In earlier runs, two passed with a temporary macOS Keychain and a fifth fetched public sign-in metadata and signing keys without signing in. The sixth is a subprocess launched by the pairing test.
+The [Rust workspace](https://github.com/alvinhhh/spoke/actions/runs/52511974833/job/162459734661) passed 1,676 tests on Linux, plus formatting, Clippy and 66 build and packaging tests. Of four excluded tests, two passed separately against [GreenMail](build.md#test-mail-delivery) over TLS. One checks public sign-in metadata and signing keys. The other runs as a subprocess of the pairing test. Two macOS-only tests passed in earlier runs with a temporary Keychain.
 
 A Mac test process saved a reply with an attachment, archived another thread and scheduled a message in each of four synthetic accounts (Gmail, Outlook, IMAP and POP3). After a forced exit, the release engine recovered all four replies, attachments and scheduled messages. Undo restored the archived mail. Changing each send time invalidated its old cancellation ticket. Canceling with the replacement ticket restored the draft. Both the upgrade from an earlier build and a restart on the same build passed with networking blocked.
 

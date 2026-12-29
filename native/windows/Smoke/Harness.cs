@@ -246,7 +246,7 @@ internal sealed class Store : IAsyncDisposable
     public Mail Mail { get; private set; } = null!;
     public Account[] Accounts { get; private set; } = [];
     public Account Work => Accounts.Single(a => a.Id == "work");
-    private readonly string key = Convert.ToBase64String(RandomNumberGenerator.GetBytes(32));
+    private readonly byte[] key = RandomNumberGenerator.GetBytes(32);
 
     public static async Task<Store> Sample()
     {
@@ -258,7 +258,7 @@ internal sealed class Store : IAsyncDisposable
 
     private async Task Open()
     {
-        var handle = await Task.Run(() => Native.spoke_open(Folder, key));
+        var handle = await Native.WithKey(key, bytes => Native.spoke_open(Folder, bytes));
         if (handle == 0) throw new MailException("storage");
         Engine = new(new NativeEngine(handle));
         Mail = new(Engine);
@@ -273,6 +273,7 @@ internal sealed class Store : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        CryptographicOperations.ZeroMemory(key);
         await Mail.DisposeAsync();
         Directory.Delete(Folder, true);
     }

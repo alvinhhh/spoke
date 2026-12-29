@@ -1,3 +1,5 @@
+using System.Buffers;
+using System.Buffers.Text;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -8,14 +10,36 @@ namespace Spoke;
 internal static class Native
 {
     const string Lib = "spoke";
+    internal static readonly int PageLockError;
+    static Native()
+    {
+        if (OperatingSystem.IsWindows()) PageLockError = WindowsPageLocks.Prepare();
+    }
+
+    // The C API takes 44 Base64 bytes followed by a NUL. Encode before queuing
+    // so the caller can immediately clear its copy. Keep the buffer in one place
+    // until the native call returns, then wipe it even if loading the DLL failed.
+    internal static async Task<T> WithKey<T>(byte[] key, Func<byte[], T> open)
+    {
+        var buffer = GC.AllocateArray<byte>(45, pinned: true);
+        try
+        {
+            if (key.Length != 32 || Base64.EncodeToUtf8(key, buffer.AsSpan(0, 44),
+                out _, out int written) != OperationStatus.Done || written != 44)
+                throw new ArgumentException("Expected a 32-byte key.", nameof(key));
+            return await Task.Run(() => open(buffer)).ConfigureAwait(false);
+        }
+        finally { CryptographicOperations.ZeroMemory(buffer); }
+    }
+
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     internal static extern nint spoke_build();
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     internal static extern ulong spoke_open([MarshalAs(UnmanagedType.LPUTF8Str)] string path,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string key);
+        [In] byte[] key);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     internal static extern ulong spoke_open_connected([MarshalAs(UnmanagedType.LPUTF8Str)] string path,
-        [MarshalAs(UnmanagedType.LPUTF8Str)] string key);
+        [In] byte[] key);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl)]
     internal static extern nint spoke_call(ulong handle, ulong id, [MarshalAs(UnmanagedType.LPUTF8Str)] string json);
     [DllImport(Lib, CallingConvention = CallingConvention.Cdecl, EntryPoint = "spoke_call")]
@@ -68,22 +92,16 @@ public sealed partial class Mail : IAsyncDisposable
     {
         if (!Path.IsPathFullyQualified(path) || path.Contains('\0') || key.Length != 32)
             throw new ArgumentException("Expected absolute path and 32-byte key.");
-        var copy = key.ToArray();
-        return Task.Run(() =>
+        return Native.WithKey(key, secret =>
         {
-            try
-            {
 #if SPOKE_BENCHMARK
-                const string expected = "spoke.v1.benchmark";
+            const string expected = "spoke.v1.benchmark";
 #else
-                const string expected = "spoke.v1.mail";
+            const string expected = "spoke.v1.mail";
 #endif
-                if (Marshal.PtrToStringUTF8(Native.spoke_build()) != expected) throw new MailException("native");
-                var secret = Convert.ToBase64String(copy);
-                var h = sample ? Native.spoke_open(path, secret) : Native.spoke_open_connected(path, secret);
-                return h == 0 ? throw new MailException("storage") : new Mail(new NativeEngine(h));
-            }
-            finally { CryptographicOperations.ZeroMemory(copy); }
+            if (Marshal.PtrToStringUTF8(Native.spoke_build()) != expected) throw new MailException("native");
+            var h = sample ? Native.spoke_open(path, secret) : Native.spoke_open_connected(path, secret);
+            return h == 0 ? throw new MailException("storage") : new Mail(new NativeEngine(h));
         });
     }
 

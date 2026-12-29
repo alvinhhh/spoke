@@ -151,7 +151,14 @@ jobs:
       - name: Exercise the desktop launcher without opening mail
         run: ./native/windows/run.ps1 -BuildOnly
       - run: ./native/windows/build.ps1 -CompileOnly
-      - run: ./native/windows/build.ps1
+      - name: Build Windows and run the binding tests
+        run: |
+          $failedLocks = 0
+          ./native/windows/build.ps1 2>&1 | ForEach-Object {
+            if ("$_" -match 'sqlcipher_mlock: VirtualLock\(\) returned 0') { $failedLocks++ }
+            $_
+          }
+          "failedLocks=$failedLocks" >> $env:GITHUB_OUTPUT
         id: windows_build
       - name: Verify Windows dependencies against the published files
         run: ./native/windows/verify-package.ps1
@@ -221,6 +228,12 @@ jobs:
             param($zip)
             ./native/windows/installer/direct/test.ps1 -Archive $zip -MakeNSIS "$env:NSISDIR/makensis.exe" -Install
           }
+      - name: Check for SQLCipher page lock failures
+        if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
+        env:
+          FAILED_LOCKS: ${{ steps.windows_build.outputs.failedLocks }}
+        run: |
+          if ($env:FAILED_LOCKS -ne '0') { throw "SQLCipher page lock failures: $env:FAILED_LOCKS" }
       - name: Check keyboard and screen timing on a small synthetic mailbox
         if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
         run: ./native/windows/benchmark.ps1 run -Smoke -Launches 1

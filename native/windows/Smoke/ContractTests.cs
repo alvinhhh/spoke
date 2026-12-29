@@ -13,6 +13,7 @@ internal static class ContractTests
     public static readonly (string Name, Func<Task> Run)[] All =
     [
         ("wire format", WireFormat), ("stale responses", StaleResponses), ("error messages", ErrorMessages),
+        ("store keys are wiped after open", StoreKey), ("SQLCipher page lock allowance", PageLocks),
         ("draft recovery", DraftRecovery), ("search filters", Filters), ("search scope changes", SearchScopes), ("local search while typing", SearchTyping), ("attachment total", AttachmentTotal),
         ("date headings", DateHeadings), ("draft rows told apart", DraftLines), ("draft previews on request", DraftPreviews),
         ("return to a saved draft after reordering", SavedDraftReturn),
@@ -147,6 +148,47 @@ internal static class ContractTests
         That(!session.TakeFocus(true, waitForRows: true, input: 14), "Wait for the first matching conversation");
         session.Select(store, accounts, Home.Id, "quote");
         That(!session.WaitingForRows && !session.TakeFocus(true, input: 14), "Deferred focus belongs to one mailbox");
+    }
+
+    private static async Task StoreKey()
+    {
+        var caller = Enumerable.Range(0, 32).Select(i => (byte)i).ToArray();
+        var expected = Convert.ToBase64String(caller);
+        var pending = Native.WithKey(caller, bytes =>
+        {
+            That(bytes.Length == 45 && bytes[44] == 0, "Terminated key");
+            That(System.Text.Encoding.ASCII.GetString(bytes, 0, 44) == expected, "Store key encoding");
+            return bytes;
+        });
+        Array.Clear(caller);
+        var released = await pending;
+        That(released.All(b => b == 0), "Cleared after native open");
+        byte[]? failed = null;
+        await Fails("storage", () => Native.WithKey<int>(caller, bytes =>
+        {
+            failed = bytes;
+            throw new MailException("storage");
+        }));
+        That(failed != null && failed.All(b => b == 0), "Cleared on failure");
+    }
+
+    private static Task PageLocks()
+    {
+        const nuint mib = 1024 * 1024;
+        That(WindowsPageLocks.Request(50 * 4096, 345 * 4096, 0) == (4 * mib, 4 * mib), "Default limits");
+        That(WindowsPageLocks.Request(mib, 64 * mib, 10) == (4 * mib, 64 * mib), "Keep a larger maximum");
+        That(WindowsPageLocks.Request(8 * mib, 64 * mib, 0) == null, "Keep an existing allowance");
+        foreach (uint flags in new uint[] { 1, 4, 5, 6, 9 })
+            That(WindowsPageLocks.Request(mib, 2 * mib, flags) == null, "Leave hard limits alone");
+        if (OperatingSystem.IsWindows() && Environment.GetEnvironmentVariable("GITHUB_ACTIONS") == "true")
+        {
+            var error = Native.PageLockError;
+            That(error == 0, $"Working set request failed with Windows error {error}");
+            var limits = WindowsPageLocks.Current();
+            That(limits is { } actual && actual.Minimum >= 4 * mib,
+                $"Expected room for SQLCipher page locks, got {limits}");
+        }
+        return Task.CompletedTask;
     }
 
     private static async Task SearchTyping()

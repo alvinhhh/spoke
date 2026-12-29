@@ -2,6 +2,7 @@ import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { build } from 'esbuild';
 import sharp from 'sharp';
 import { icon } from './src/icons.mjs';
+import { guide } from './src/guide.mjs';
 import { gallery } from './src/gallery.js';
 
 process.chdir(import.meta.dirname);
@@ -19,6 +20,8 @@ const notices = [
   await read('node_modules/@chenglou/pretext/LICENSE'),
 ];
 await Promise.all([
+  ...['privacy', 'support'].map(async path =>
+    output(path + '.html', guide(path, await read('src/' + path + '.html')))),
   output('index.html', html), output('notices.txt', notices.join('\n\n')),
   output('robots.txt', 'User-agent: *\nAllow: /\n'),
   copyFile(font + '/files/inter-latin-wght-normal.woff2', 'dist/inter.woff2'),

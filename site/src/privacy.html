@@ -1,0 +1,34 @@
+<p class="lead">Spoke connects directly to your mail provider and keeps an encrypted copy of synced mail on your device. There’s no Spoke account or central mail server.</p>
+<p class="updated">Updated December 28, 2026</p>
+
+<h2 id="access">Mail and account access</h2>
+<p>Spoke uses your email address, profile and account ID to keep mailboxes separate and send replies from the right address. It reads messages, attachments, labels and folders to display and search mail. It syncs changes such as archiving a thread, saving a draft or sending a message.</p>
+<p><strong>Google.</strong> Spoke requests access to your basic identity and the Gmail permission <code>gmail.modify</code>. Spoke’s use and transfer of information received from Google APIs will adhere to the <a href="https://developers.google.com/workspace/workspace-api-user-data-developer-policy">Google Workspace API User Data and Developer Policy</a>, including the Limited Use requirements.</p>
+<p><strong>Microsoft.</strong> Spoke uses Microsoft Graph permissions <code>User.Read</code>, <code>Mail.ReadWrite</code> and <code>Mail.Send</code> to identify the signed-in account, sync its mailbox and send mail.</p>
+<p><strong>Other providers.</strong> The IMAP or POP3 server you select receives your username and password over TLS. The outgoing SMTP server receives the same credentials unless you specify different ones. Check both server addresses before connecting.</p>
+<p>Your provider sees your requests, IP address and connection times. Local search runs on the device. Searching the provider sends it the query. Recipients receive the sending address, headers, message, attachments and any receipt request you include.</p>
+
+<h2 id="storage">On this device</h2>
+<p>Spoke encrypts each local mailbox database, including synced messages, attachments, search data, drafts, pending actions, reminders and preferences. It uses Apple Keychain, Android Keystore or Windows DPAPI to protect credentials or the keys that secure them. The running app can read the data.</p>
+<p>Mail can stay cached while the account is connected. Spoke can sync changes in the background. Notifications may appear on the lock screen. Exported files, clipboard history and device backups can outlast the local mailbox.</p>
+
+<h2 id="writing">Writing tools</h2>
+<p>On-device suggestions use the selected mailbox. If you create a writing profile, Spoke uses the sent examples you select. Spoke does not sell mail, target ads with it or use it to train a general-purpose model.</p>
+<p>In the current builds, external AI services and paired computers can process sample mail only. Approved requests can include the displayed excerpts and text you enter. Their operators control retention. Downloading an optional model exposes your IP address to its file host.</p>
+
+<h2 id="tracking">Images and receipts</h2>
+<p>Spoke blocks remote images in incoming messages and never sends a read receipt automatically. Opening a link in your browser can identify your visit to the destination.</p>
+<p>If you configure image tracking and enable it for outgoing mail, Spoke adds a unique image URL. Its host can see request times and IP addresses. Spoke keeps the recipient and subject on your device when matching those requests to sent mail. A proxy or scanner can load the image. A load alone cannot tell you who read the message.</p>
+<p>The <a href="https://github.com/alvinhhh/spoke/blob/main/docs/open-service.md">reference service</a> keeps the first and latest loads for up to 14 days after registration. Other hosts set their own retention periods. A standard receipt request shares a return address with the recipient, who can decline.</p>
+
+<h2 id="remove">Remove an account and its data</h2>
+<ol>
+  <li>Check <strong>Outbox</strong> and save any unsent drafts you need. Revoke tracked images in tracking history before removing the mailbox.</li>
+  <li>In <strong>Settings → Accounts</strong>, remove the mailbox on each device. This removes its local mail, search index, writing profile and saved account credentials. If the device is locked, unlock it and finish removal.</li>
+  <li>Revoke access at <a href="https://myaccount.google.com/connections">Google</a>, <a href="https://account.live.com/consent/Manage">Microsoft personal accounts</a> or <a href="https://myapplications.microsoft.com/">Microsoft work or school accounts</a>. For other providers, revoke any app passwords for incoming and outgoing mail.</li>
+</ol>
+<p>Removing Spoke from a Mac or PC can leave its data behind. Remove the account in the app first. Mail and drafts at your provider remain there until you delete them there. Copies in backups, exported files and recipients’ inboxes are separate.</p>
+
+<h2 id="website">Website and support</h2>
+<p>Cloudflare serves this site. The inbox demo uses fictional mail. The homepage checks your platform locally and requests the public release list from GitHub to find a download. Cloudflare and GitHub receive ordinary web request information such as your IP address and browser headers.</p>
+<p>If you email support, the recipient sees your address and what you include. Please leave out private mail, credentials and authorization links. For privacy questions or help deleting data, email <a href="mailto:alvin@aurova.io">alvin@aurova.io</a>.</p>

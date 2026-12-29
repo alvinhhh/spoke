@@ -14,6 +14,10 @@ npm run build
 
 The build uses the app icon in `assets` and selected screenshots from `.github/readme`. It writes a static site to `site/dist`. Edit `src/gallery.js` to change the tour.
 
+## Privacy and support
+
+The homepage links to [Privacy](https://spoke.alvinhua.ng/privacy) and [Support](https://spoke.alvinhua.ng/support). Both are static HTML and work without JavaScript. The [account removal instructions](https://spoke.alvinhua.ng/privacy#remove) cover local deletion and provider access. Update `src/privacy.html` and `src/support.html` whenever the app’s data handling or release process changes.
+
 ## Downloads
 
 Publish a stable [GitHub release](https://github.com/alvinhhh/spoke/releases) with the files below. The site picks them up without a redeploy.
@@ -24,6 +28,8 @@ Publish a stable [GitHub release](https://github.com/alvinhhh/spoke/releases) wi
 | Windows x64 | `Spoke-Setup.exe`, `Spoke-win-x64.zip` |
 | Android arm64 | `Spoke-<major>.<minor>.<patch>-android-arm64.apk` |
 | iOS | Put `[App Store](https://apps.apple.com/…)` on its own line in the release notes, using the public listing URL without tracking parameters. |
+
+Windows downloads carry an **Unsigned** label. When both Windows packages are signed, remove `data-notice` from the Windows row and update the installation note on the support page.
 
 The homepage checks the browser’s platform locally. It offers the DMG on macOS, the installer on Windows, the APK on Android and the App Store listing on iPhone or iPad. If only a ZIP is available, the button selects it. The button shows the build’s processor architecture so visitors can check compatibility. **All downloads** lists the other formats and platforms.
 

@@ -40,7 +40,8 @@ try {
       return route.abort();
     }
     if (live) return route.continue();
-    return route.fulfill({ path: pathname === '/' ? 'dist/index.html' : 'dist' + pathname,
+    const file = ['/privacy', '/support'].includes(pathname) ? pathname + '.html' : pathname;
+    return route.fulfill({ path: pathname === '/' ? 'dist/index.html' : 'dist' + file,
       headers: { 'Content-Security-Policy': policy } });
   });
   const page = await context.newPage();
@@ -170,7 +171,9 @@ try {
     await $('.package').first().waitFor();
     assert.equal(await $('.package').count(), 6);
     assert.equal(await heroHref(), build.assets[2].browser_download_url);
-    assert.match(await $('#get-spoke').textContent(), /Download for Windows.*x64 · Installer/);
+    assert.match(await $('#get-spoke').textContent(), /Download for Windows.*x64 · Installer · Unsigned/);
+    assert.match(await $('[data-os="windows"] small').textContent(), /Unsigned/);
+    assert.equal(await $('.package[aria-label*="Unsigned"]').count(), 2);
     assert.equal(await $('#other-builds').getAttribute('href'), '#downloads');
     assert.equal(await $('[data-os="windows"] .package').last().getAttribute('href'), build.assets[3].browser_download_url);
     assert.equal(await $('[data-os="android"] .package').getAttribute('href'), build.assets[4].browser_download_url);
@@ -188,6 +191,40 @@ try {
     const report = await new AxeBuilder({page}).withTags(['wcag2a','wcag2aa','wcag21aa','wcag22aa']).analyze();
     for (const v of report.violations) errors.push([width,v.id,v.nodes.map(n=>[n.target,n.failureSummary])]);
   }
+  const priorChecks = checks;
+  for (const path of ['/privacy', '/support']) {
+    const guide = await context.newPage();
+    const destination = await $('footer a[href="' + path + '"]').getAttribute('href');
+    const response = await guide.goto(url + destination);
+    assert.equal(response.status(), 200);
+    assert.equal(response.url(), url + path);
+    assert.ok((await response.body()).equals(await readFile('dist' + path + '.html')));
+    assert.equal(await guide.locator('script').count(), 0);
+    assert.equal(await guide.locator('a[href="mailto:alvin@aurova.io"]').count(), 1);
+    assert.equal(await guide.locator('link[rel="canonical"]').getAttribute('href'), url + path);
+    await guide.evaluate(() => document.fonts.ready);
+    for (const width of [320, 390, 768, 1024, 1440]) {
+      await guide.setViewportSize({width, height: 800});
+      assert.ok(await guide.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      if (width === 320 || width === 1440) {
+        const report = await new AxeBuilder({page:guide}).withTags(['wcag2a','wcag2aa','wcag21aa','wcag22aa']).analyze();
+        for (const v of report.violations) errors.push([path,width,v.id,v.nodes.map(n=>n.target)]);
+      }
+    }
+    const lastLink = guide.locator('.contents a').last();
+    await lastLink.click();
+    const hash = await lastLink.getAttribute('href');
+    assert.equal(guide.url(), url + path + hash);
+    assert.ok(await guide.locator(hash).isVisible());
+    if (path === '/support') {
+      await guide.locator('a[href="/privacy#remove"]').click();
+      await guide.waitForURL(url + '/privacy#remove');
+      assert.ok(await guide.locator('#remove').isVisible());
+    }
+    await guide.close();
+  }
+  assert.equal(checks, priorChecks, 'Policy and support pages should never fetch GitHub releases');
+  console.log('Privacy, support, contact links and account removal passed');
   if (!live) {
     // Use a fresh document per case and stub all release data, including the mobile store link.
     for (const [platform, touches, width, files, expected] of [
@@ -218,6 +255,8 @@ try {
         : expected === 'all' ? '#downloads' : build.assets[expected].browser_download_url;
       await tab.waitForFunction(target => document.querySelector('#get-spoke').getAttribute('href') === target, href);
       await tab.evaluate(() => document.fonts.ready);
+      const label = await tab.locator('#get-spoke').textContent();
+      assert.equal(label.includes('Unsigned'), platform === 'Windows');
       assert.equal(checks - initial, expected === 'all' ? 0 : 1, platform);
       assert.equal(await tab.locator('.actions [href="#downloads"]').count(), 1);
       assert.ok(await tab.locator('.actions a').evaluateAll(links =>

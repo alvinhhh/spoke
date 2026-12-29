@@ -8,6 +8,10 @@
   Permissions-Policy: geolocation=(), microphone=(), camera=(), payment=()
 /
   Cache-Control: max-age=0, must-revalidate
+/privacy
+  Cache-Control: max-age=0, must-revalidate
+/support
+  Cache-Control: max-age=0, must-revalidate
 /site.js
   Cache-Control: max-age=0, must-revalidate
 /site.css

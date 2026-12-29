@@ -292,6 +292,7 @@ const notice = $('#release-status');
 const retry = $('#retry');
 const platforms = $$('.build-links [data-os]').map(row => ({
   id: row.dataset.os,
+  warning: row.dataset.notice,
   logo: row.querySelector('.icon'),
   name: row.querySelector('.system').firstChild.textContent,
   arch: row.querySelector('small').textContent,
@@ -308,14 +309,14 @@ const externalIcon = $('.release-links .i-external');
 
 function showSuggestion(build) {
   if (!suggested) return;
-  const { name, arch, logo, guide } = suggested;
+  const { name, arch, logo, guide, warning } = suggested;
   const file = build?.links[0];
   const label = document.createElement('span');
   label.textContent = name + ' build guide';
   if (file?.size) {
     label.textContent = 'Download for ' + name;
     const details = document.createElement('small');
-    details.textContent = [arch, file.label, (file.size / 1e6).toFixed(1) + ' MB'].join(' · ');
+    details.textContent = [arch, file.label, warning, (file.size / 1e6).toFixed(1) + ' MB'].filter(Boolean).join(' · ');
     label.append(details);
   } else if (file) {
     label.textContent = 'View on the App Store';
@@ -327,9 +328,9 @@ function showSuggestion(build) {
 
 function renderDownloads(builds) {
   showSuggestion(builds[device]);
-  for (const {id, name, arch, detail, actions, guide} of platforms) {
+  for (const {id, name, arch, detail, actions, guide, warning} of platforms) {
     const build = builds[id];
-    detail.textContent = [arch, build?.tag].filter(Boolean).join(' · ');
+    detail.textContent = [arch, build?.tag, build && warning].filter(Boolean).join(' · ');
     if (!build) {
       actions.replaceChildren(guide);
       continue;
@@ -338,7 +339,7 @@ function renderDownloads(builds) {
       const link = document.createElement('a');
       link.href = href;
       link.className = 'package';
-      link.setAttribute('aria-label', size ? 'Download ' + name + ' ' + label : 'View Spoke on the App Store');
+      link.setAttribute('aria-label', size ? ['Download', name, label, warning].filter(Boolean).join(' ') : 'View Spoke on the App Store');
       if (size) link.title = href.split('/').pop() + ' · ' + (size / 1e6).toFixed(1) + ' MB';
       link.append(label, (size ? downloadIcon : externalIcon).cloneNode(true));
       return link;

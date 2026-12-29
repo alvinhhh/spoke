@@ -173,6 +173,10 @@ struct ConversationLine {
             line.content = nil
             toolTip = nil
             setAccessibilityCustomActions([])
+            setAccessibilityLabel(nil)
+            setAccessibilityValueDescription(nil)
+            setAccessibilityIdentifier(nil)
+            setAccessibilitySelected(false)
         }
 
         func show(_ next: ConversationLine) {

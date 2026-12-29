@@ -28,6 +28,7 @@ final class InboxBenchmark {
         let serial, trial: Int
         let startNs, dispatchNs, drawNs, callbackNs, visibleNs, refreshNs: UInt64
         let predictedNs: UInt64
+        let display: DisplayTrace?
         let calls: [BenchmarkTiming.Call]
     }
     private struct Load: Codable {
@@ -238,7 +239,8 @@ final class InboxBenchmark {
         samples.append(Sample(name: name, serial: id, trial: trial, startNs: start,
                               dispatchNs: dispatched - start, drawNs: frame.draw - start,
                               callbackNs: frame.callback - start, visibleNs: frame.target - start,
-                              refreshNs: frame.refresh, predictedNs: frame.predicted, calls: calls))
+                              refreshNs: frame.refresh, predictedNs: frame.predicted,
+                              display: frame.trace, calls: calls))
     }
 
     private func settled(_ model: Workspace, _ condition: () -> Bool) async throws {

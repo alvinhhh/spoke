@@ -145,6 +145,8 @@ All raw times are nanoseconds. `startNs` is absolute uptime. `dispatchNs`, `draw
 | replyToDraw | Last required reply to marker draw, including main-actor scheduling, model updates and view work. This is an upper bound on that portion of rendering. |
 | drawToTarget | Marker draw to predicted presentation. |
 
+The CSV splits the last interval into `drawToCallbackNs` and `callbackToTargetNs`. On Mac, the optional `display` record uses absolute uptime. It records when display-link creation began, when registration finished and any callbacks rejected for an invalid or expired target. `firstCallbackWaitNs` starts after registration. `drawToWaitNs` is blank if the main run loop never reached its pre-sleep observer before the accepted callback. These observations overlap. They don’t change the score or establish when pixels appeared.
+
 Phase percentiles cannot be added. Use the CSV to inspect individual samples. Raw `calls` includes successful completions in the input-to-draw window, with absolute `beginNs` and `endNs`. `own` identifies inherited task context. The reader selects only the required call sequence, excluding auto-open reads and background work. Canceled and unfinished requests have no decoded phase breakdown. The `backfill` array records absolute page start and end, actual row-count change, cursor, total lock wait and hold, and absolute `commitStartNs` and `commitEndNs` around the Rust page commit while holding the lock. The CSV lists intersecting commit intervals and their overlap duration for every trial.
 
 ## Fixture

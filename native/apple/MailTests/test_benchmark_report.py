@@ -82,6 +82,30 @@ class ReportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             report.validate(run, True)
 
+    def test_display_link_diagnostics_keep_the_original_target(self):
+        run = receipt()
+        baseline = report.validate(run, True)[0]
+        self.assertIsNone(baseline["rejectedCallbacks"])
+        trace = dict(creationNs=1290, registeredNs=1301, beforeWaitNs=1303,
+                     rejected=[dict(callbackNs=1310, predictedNs=1309), dict(callbackNs=1315)])
+        run["raw"][0]["display"] = trace
+        row = report.validate(run, True)[0]
+        self.assertEqual(row["visibleNs"], baseline["visibleNs"])
+        self.assertEqual(row["drawToCallbackNs"] + row["callbackToTargetNs"], row["drawToTargetNs"])
+        self.assertEqual((row["linkCreationNs"], row["linkRegistrationNs"], row["firstCallbackWaitNs"],
+                          row["drawToWaitNs"], row["rejectedCallbacks"]), (10, 1, 9, 3, 2))
+        del trace["beforeWaitNs"]
+        trace["rejected"] = []
+        row = report.validate(run, True)[0]
+        self.assertIsNone(row["drawToWaitNs"])
+        self.assertEqual((row["firstCallbackWaitNs"], row["rejectedCallbacks"]), (19, 0))
+        for change in (dict(creationNs=1302), dict(registeredNs=1299), dict(beforeWaitNs=1321),
+                       dict(rejected=[dict(callbackNs=1310, predictedNs=1311)]),
+                       dict(rejected=[dict(callbackNs=1310), dict(callbackNs=1309)])):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                run["raw"][0]["display"] = trace | change
+                report.validate(run, True)
+
     def test_half_open_intervals(self):
         run = receipt(sync=True)
         pages = run["backfill"]

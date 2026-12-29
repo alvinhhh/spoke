@@ -305,9 +305,9 @@ struct DesktopMail: View {
             let needsRoom = replying && DesktopColumns.narrowReply(width: layout.size.width, mailboxes: mailboxes)
             let mode: ContactVisibility.Layout = needsRoom ? .narrowReply : (narrow ? .narrowSplit : .standard)
             let contact = contacts.binding(for: mode)
-            // No selection means no reader or contact to show. Keep both layout
-            // preferences and the mailbox-wide Opens tab when tracking is on.
-            let empty = model.rows.isEmpty && model.selectedRow == nil && model.query.isEmpty
+            // Switching mailboxes clears the rows before the first page arrives.
+            // Keep the reader divider and contact column in place during that gap.
+            let empty = model.rows.isEmpty && !model.fetching && model.selectedRow == nil && model.query.isEmpty
                 && !activatingSearch && !replying && !model.selecting && model.marked.isEmpty
             let showReader = split && !empty
             let hideContact = empty && !activity.visible(in: model.openActivityScope(

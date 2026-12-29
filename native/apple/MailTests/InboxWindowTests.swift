@@ -3019,6 +3019,55 @@ final class InboxWindowTests: XCTestCase {
         await mail.engine?.shutdown()
     }
 
+    func testSwitchingAccountsClearsTheRowBeforeReusingIt() async throws {
+        let mail = Workspace()
+        func row(_ account: String, sender: String) -> MailRow {
+            MailRow(accountId: account, threadId: "shared", sender: sender, subject: sender,
+                    preview: sender, at: 1, unread: true, starred: false, count: 1,
+                    hasAttachments: false, category: "", reason: "", folder: "inbox")
+        }
+        let work = row("work", sender: "Theo")
+        let personal = row("personal", sender: "Maya")
+        mail.rows = [work]
+        mail.selection = work.id
+        let content = NSHostingView(rootView: ConversationTable(compact: true).environment(mail))
+        let window = InboxTestWindow(contentRect: NSRect(x: 0, y: 0, width: 680, height: 297),
+                                     styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        window.contentView = content
+        window.orderForLayout()
+        defer { window.close() }
+        try await ready { self.line(for: work.id, in: content) != nil }
+        let original = try XCTUnwrap(line(for: work.id, in: content))
+        let button = try XCTUnwrap(original.superview as? ConversationLine.RowButton)
+        let select = try XCTUnwrap(button.accessibilityCustomActions()?.first { $0.name == "Select" })
+
+        mail.fetching = true
+        mail.selection = nil
+        mail.rows = []
+        try await ready { button.window == nil }
+        XCTAssertNil(original.content)
+        XCTAssertNil(button.toolTip)
+        XCTAssertFalse(button.isAccessibilitySelected())
+        XCTAssertFalse(button.accessibilityLabel()?.contains("Theo") == true)
+        XCTAssertFalse(button.accessibilityIdentifier().contains("work"))
+        XCTAssertTrue(button.accessibilityCustomActions()?.isEmpty ?? true)
+        XCTAssertEqual(select.handler?(), false)
+
+        mail.rows = [personal]
+        mail.fetching = false
+        try await ready { self.line(for: personal.id, in: content) != nil }
+        XCTAssertTrue(line(for: personal.id, in: content) === original)
+        XCTAssertEqual(button.accessibilityIdentifier(), "thread.personal.shared")
+        XCTAssertEqual(button.toolTip, "Maya")
+        XCTAssertEqual(select.handler?(), false)
+        XCTAssertTrue(mail.marked.isEmpty)
+        let current = try XCTUnwrap(button.accessibilityCustomActions()?.first { $0.name == "Select" })
+        XCTAssertEqual(current.handler?(), true)
+        XCTAssertEqual(mail.marked, [personal.id])
+    }
+
     func testStationaryPointerKeepsQuickActionsOnTheRowUnderItAfterScrollAndRefresh() async throws {
         let mail = Workspace()
         let rows = (0..<40).map { index in

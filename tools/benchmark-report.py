@@ -142,6 +142,39 @@ def phases(sample, simulator=False):
     return dict(result, visibleNs=visible, refreshNs=refresh)
 
 
+def display_timing(sample):
+    """Decompose the existing presentation estimate, including any missed deadlines."""
+    start = sample["startNs"]
+    draw = start + sample["drawNs"]
+    callback = start + sample["callbackNs"]
+    result = dict(drawToCallbackNs=callback - draw,
+                  callbackToTargetNs=sample["visibleNs"] - sample["callbackNs"],
+                  linkCreationNs=None, linkRegistrationNs=None, firstCallbackWaitNs=None,
+                  drawToWaitNs=None, rejectedCallbacks=None)
+    if "display" not in sample:
+        return result
+    trace = sample["display"]
+    creation, registered = number(trace, "creationNs"), number(trace, "registeredNs")
+    check(start + sample["dispatchNs"] <= creation <= draw <= registered <= callback, "invalid link setup")
+    if "beforeWaitNs" in trace:
+        wait = number(trace, "beforeWaitNs")
+        check(registered <= wait <= callback, "invalid run loop observation")
+        result["drawToWaitNs"] = wait - draw
+    rejected = trace["rejected"]
+    check(isinstance(rejected, list), "invalid rejected callbacks")
+    previous = registered
+    for tick in rejected:
+        observed = number(tick, "callbackNs")
+        check(previous <= observed <= callback and
+              ("predictedNs" not in tick or number(tick, "predictedNs") <= observed),
+              "invalid rejected callback")
+        previous = observed
+    first = rejected[0]["callbackNs"] if rejected else callback
+    result.update(linkCreationNs=draw - creation, linkRegistrationNs=registered - draw,
+                  firstCallbackWaitNs=first - registered, rejectedCallbacks=len(rejected))
+    return result
+
+
 def validate(run, smoke=False):
     simulator = run["endpoint"] == "simulatorPresentation" and run["startHost"]["platform"] == "iOS Simulator"
     check(run.get("failure") is None and run["schema"] == 2 and (run["endpoint"] == "displayLinkTarget" or simulator),
@@ -184,7 +217,7 @@ def validate(run, smoke=False):
                          busyBeforeDraw=any(left < draw for left, _ in overlapping),
                          commitOverlapNs=sum(min(previous, right) - max(start, left)
                                              for left, right in overlapping),
-                         commitIntervals=json.dumps(overlapping)))
+                         commitIntervals=json.dumps(overlapping), **display_timing(sample)))
     if commits:
         check(any(r["trial"] >= 0 and r["busyBeforeDraw"] for r in rows), "no measured commit overlap")
         penultimate = next(r["startNs"] for r in rows if r["trial"] == run["rounds"] - 2)

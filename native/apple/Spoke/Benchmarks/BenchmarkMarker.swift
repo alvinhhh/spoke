@@ -53,6 +53,10 @@ private final class PaintMonitor: PlatformView {
     private var serial = -1
     private var link: CADisplayLink?
     private var drawn: UInt64 = 0
+    private var trace: DisplayTrace?
+    #if os(macOS)
+    private var observer: CFRunLoopObserver?
+    #endif
 
     func request(_ serial: Int) {
         if self.serial == serial { return }
@@ -69,6 +73,7 @@ private final class PaintMonitor: PlatformView {
         guard link == nil, serial >= 0, !rect.isEmpty else { return }
         #if os(macOS)
         guard window?.isVisible == true, !visibleRect.isEmpty, !isHiddenOrHasHiddenAncestor, alphaValue > 0 else { return }
+        let creation = BenchmarkTiming.now
         let display = displayLink(target: self, selector: #selector(displayed))
         #else
         // UIKit often pre-renders a row before attaching it or while its
@@ -79,6 +84,16 @@ private final class PaintMonitor: PlatformView {
         BenchmarkTiming.signpost("Marker draw", serial)
         link = display
         display.add(to: .main, forMode: .common)
+        #if os(macOS)
+        trace = DisplayTrace(creationNs: creation, registeredNs: BenchmarkTiming.now)
+        // Observe the next sleep boundary without posting a task that wakes the
+        // main loop. The callback and presentation deadline still set the score.
+        observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue,
+                                                      false, Int.max) { [weak self] _, _ in
+            MainActor.assumeIsolated { self?.trace?.beforeWaitNs = BenchmarkTiming.now }
+        }
+        if let observer { CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes) }
+        #endif
     }
 
     #if os(iOS)
@@ -121,18 +136,24 @@ private final class PaintMonitor: PlatformView {
         let callback = BenchmarkTiming.now
         let target = display.targetTimestamp
         let period = target - display.timestamp
-        guard target.isFinite, target > 0, period > 0, period < 1 else { return }
+        guard target.isFinite, target > 0, period > 0, period < 1 else {
+            trace?.rejected.append(.init(callbackNs: callback, predictedNs: nil))
+            return
+        }
         let predicted = UInt64((target * 1e9).rounded(.up))
         #if targetEnvironment(simulator)
         // The simulated display can deliver every callback just after its
         // deadline. Use the later observation, never a time in the past.
         let visible = max(callback, predicted)
         #else
-        guard predicted > callback else { return }
+        guard predicted > callback else {
+            trace?.rejected.append(.init(callbackNs: callback, predictedNs: predicted))
+            return
+        }
         let visible = predicted
         #endif
         let frame = BenchmarkFrame(draw: drawn, callback: callback, target: visible,
-                                   refresh: UInt64((period * 1e9).rounded()), predicted: predicted)
+                                   refresh: UInt64((period * 1e9).rounded()), predicted: predicted, trace: trace)
         BenchmarkTiming.signpost("Display callback", serial)
         stop()
         InboxBenchmark.shared.displayed(serial, frame: frame)
@@ -141,11 +162,27 @@ private final class PaintMonitor: PlatformView {
     func stop() {
         link?.invalidate()
         link = nil
+        #if os(macOS)
+        if let observer { CFRunLoopObserverInvalidate(observer) }
+        observer = nil
+        trace = nil
+        #endif
     }
+}
+
+struct DisplayTrace: Encodable {
+    struct Rejected: Encodable {
+        let callbackNs: UInt64
+        let predictedNs: UInt64?
+    }
+    let creationNs, registeredNs: UInt64
+    var beforeWaitNs: UInt64?
+    var rejected = [Rejected]()
 }
 
 struct BenchmarkFrame {
     let draw, callback, target, refresh, predicted: UInt64
+    let trace: DisplayTrace?
 }
 
 enum BenchmarkTiming {

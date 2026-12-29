@@ -480,6 +480,7 @@ private final class InboxScroll: NSScrollView {
     private var marks = [String: String]()
     private var displayedLayout: InboxLayout?
     private var rows = [MailKey: InboxRow]()
+    private var waitingRows = [InboxRow]()
     private var headings = [Date: NSHostingView<DayHeading>]()
     private var footer: NSHostingView<InboxFooter>?
     private var lastVisible: MailKey?
@@ -694,7 +695,7 @@ private final class InboxScroll: NSScrollView {
             pinned.append(header)
             for index in range {
                 let row = page.rows[index]
-                let view = rows[row.id] ?? spare.popLast() ?? InboxRow(frame: .zero)
+                let view = rows[row.id] ?? spare.popLast() ?? waitingRows.popLast() ?? InboxRow(frame: .zero)
                 let frame = NSRect(x: 0, y: layout.origin(of: index, day: day), width: width, height: layout.height(of: index))
                 if view.frame != frame { view.frame = frame }
                 view.show(TableEntry(model: page.model, row: row, due: row.followUp?.isDue(at: page.now) == true,
@@ -715,6 +716,13 @@ private final class InboxScroll: NSScrollView {
             }
         }
         for view in spare { view.detach() }
+        // A new account has a blank page while its first read is in flight.
+        // Retain at most the last visible set, without its messages or actions.
+        if !page.rows.isEmpty {
+            waitingRows.removeAll()
+        } else if !spare.isEmpty {
+            waitingRows = spare
+        }
         let dates = Set(sections.map { days[$0.day].id })
         headings = headings.filter { dates.contains($0.key) }
         paint += pinned
@@ -980,6 +988,10 @@ private final class InboxRow: NSView {
             window?.makeFirstResponder(nil)
         }
         button.invalidateActions()
+        #if SPOKE_BENCHMARK
+        marker?.removeFromSuperview()
+        marker = nil
+        #endif
         for control in controls { control.removeFromSuperview() }
         controls.removeAll()
         hover = false

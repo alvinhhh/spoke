@@ -242,6 +242,7 @@ try {
       await guide.locator('a[href="/privacy#google"]').click();
       await guide.waitForURL(url + '/privacy#google');
       assert.ok(await guide.locator('#google').isVisible());
+      assert.match(await guide.locator('#google').innerText(), /On iOS, Google Sign-In also requests your basic profile/);
       assert.equal(await guide.locator('article code').filter({hasText: 'gmail.modify'}).count(), 1);
       await guide.goBack();
       await guide.waitForURL(url + '/support#gmail');

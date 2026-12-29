@@ -1,6 +1,7 @@
 //! Blocking direct-to-provider mail adapters. See the crate README for persistence semantics.
 #![forbid(unsafe_code)]
 mod coverage;
+mod downloads;
 mod drafts;
 mod gmail;
 mod graph;
@@ -425,7 +426,11 @@ impl<T: Transport> Client<T> {
     /// Loads the content of one message, or `None` if it has to be given up. Callers
     /// then load its metadata, which shows whether the message still exists.
     fn content(&self, req: Request) -> Result<Option<Vec<u8>>> {
-        match self.transport.read_content(req) {
+        self.usable_body(self.transport.read_content(req))
+    }
+
+    fn usable_body(&self, result: Result<Option<Vec<u8>>>) -> Result<Option<Vec<u8>>> {
+        match result {
             Err(e) if self.skip_failing => match e {
                 // A broken transfer can still have readable headers. The
                 // metadata request must succeed before advancing the cursor.

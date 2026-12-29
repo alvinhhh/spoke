@@ -210,11 +210,18 @@ impl<T: Transport> Client<T> {
     }
 
     pub(super) fn gmail_message(&self, id: &str) -> Result<Message> {
-        let req = self
+        self.gmail_body(id, self.transport.read_content(self.raw_request(id)?))
+    }
+
+    fn raw_request(&self, id: &str) -> Result<Request> {
+        Ok(self
             .request(Method::GET, &["messages", id])?
-            .query("format", "raw");
+            .query("format", "raw"))
+    }
+
+    fn gmail_body(&self, id: &str, result: Result<Option<Vec<u8>>>) -> Result<Message> {
         let mut loaded = None;
-        if let Some(reply) = self.content(req)? {
+        if let Some(reply) = self.usable_body(result)? {
             let item: Value = serde_json::from_slice(&reply).map_err(|_| Error::Protocol)?;
             if required(&item, "id")? != id {
                 return Err(Error::Protocol);
@@ -256,10 +263,18 @@ impl<T: Transport> Client<T> {
         Ok(m)
     }
 
-    fn gmail_load(&self, page: &mut Page, ids: Vec<&str>) -> Result<()> {
+    fn gmail_load(&self, page: &mut Page, ids: Vec<&str>, sync: bool) -> Result<()> {
         let mut seen = HashSet::new();
         let mut ids = ids;
         ids.retain(|id| seen.insert(*id));
+        if sync && ids.len() > 1 && self.window.is_none() && self.transport.concurrent_reads() {
+            return self.download_page(
+                page,
+                &ids,
+                |id| Ok((self.raw_request(id)?, ())),
+                |id, (), body| self.gmail_body(id, body),
+            );
+        }
         self.load_ids(page, &ids, |id| self.gmail_message(id))
     }
 
@@ -314,6 +329,7 @@ impl<T: Transport> Client<T> {
                 .iter()
                 .map(|m| required(m, "id"))
                 .collect::<Result<_>>()?,
+            query.is_none(),
         )?;
         Ok(page)
     }

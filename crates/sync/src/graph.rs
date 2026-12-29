@@ -495,25 +495,25 @@ impl<T: Transport> Client<T> {
 
     fn hydrate(&self, item: &Value, folder: String, collection: bool) -> Result<Message> {
         let id = required(item, "id")?;
-        let mut inline = collection && ENVELOPE.split(',').any(|key| item.get(key).is_some());
-        let source = if inline && self.skip_failing {
-            // Client::content also skips Forbidden. A refusal still needs a
-            // separate envelope check before we can use a placeholder.
-            match self
-                .transport
-                .read_content(self.request(Method::GET, &["messages", id, "$value"])?)
-            {
-                Err(Error::Server | Error::Protocol | Error::Offline | Error::Invalid) => Ok(None),
-                Err(Error::Forbidden) => {
-                    inline = false;
-                    Ok(None)
-                }
-                result => result,
-            }
-        } else {
-            self.graph_source(id)
-        };
-        let loaded = match source {
+        let body = self
+            .transport
+            .read_content(self.request(Method::GET, &["messages", id, "$value"])?);
+        self.hydrate_body(item, folder, collection, body)
+    }
+
+    fn hydrate_body(
+        &self,
+        item: &Value,
+        folder: String,
+        collection: bool,
+        body: Result<Option<Vec<u8>>>,
+    ) -> Result<Message> {
+        let id = required(item, "id")?;
+        // A refusal still needs an envelope check before using a placeholder.
+        let mut inline = collection
+            && !matches!(body, Err(Error::Forbidden))
+            && ENVELOPE.split(',').any(|key| item.get(key).is_some());
+        let loaded = match self.usable_body(body) {
             Ok(raw) => raw.and_then(|raw| parse_mime(&raw).ok()),
             // Missing content alone is no proof that the message was deleted.
             Err(Error::NotFound) => {
@@ -742,43 +742,64 @@ impl<T: Transport> Client<T> {
                     Some(item)
                 });
         }
-        let mut resolved = HashMap::<&str, String>::new();
-        self.load_page_ids(&mut page, &ids, |id, allow_request| {
+        let current_item = |id: &str| {
             // A delta removal is scoped to a folder. A move may already have
             // arrived via its destination. Never erase it on the old folder's word.
-            if let Some(item) = listed[id]
-                && use_listed_state(item)
-                && item.get("@removed").is_none()
-                && STATE.iter().all(|field| item.get(field).is_some())
-            {
-                let parent = required(item, "parentFolderId")?;
-                if !allow_request {
-                    // The response already holds the envelope. Only reuse a
-                    // folder we've checked for visibility on this very page.
-                    if !delta
-                        && ENVELOPE.split(',').any(|key| item.get(key).is_some())
-                        && let Some(folder) = resolved.get(parent)
-                    {
-                        return self.assemble_message(
-                            item,
-                            folder.clone(),
-                            Self::envelope(item),
-                            false,
-                        );
+            listed[id].filter(|item| {
+                use_listed_state(item)
+                    && item.get("@removed").is_none()
+                    && STATE.iter().all(|field| item.get(field).is_some())
+            })
+        };
+        if delta && ids.len() > 1 && self.window.is_none() && self.transport.concurrent_reads() {
+            use std::borrow::Cow;
+            self.download_page(
+                &mut page,
+                &ids,
+                |id| {
+                    let item = match current_item(id) {
+                        Some(item) => Cow::Borrowed(item),
+                        None => Cow::Owned(self.graph_meta(id, FIELDS)?),
+                    };
+                    let folder = self.visible_folder(required(&item, "parentFolderId")?)?;
+                    let request = self.request(Method::GET, &["messages", id, "$value"])?;
+                    Ok((request, (item, folder)))
+                },
+                |_, (item, folder), body| self.hydrate_body(&item, folder, false, body),
+            )?;
+        } else {
+            let mut resolved = HashMap::<&str, String>::new();
+            self.load_page_ids(&mut page, &ids, |id, allow_request| {
+                if let Some(item) = current_item(id) {
+                    let parent = required(item, "parentFolderId")?;
+                    if !allow_request {
+                        // The response already holds the envelope. Only reuse a
+                        // folder we've checked for visibility on this very page.
+                        if !delta
+                            && ENVELOPE.split(',').any(|key| item.get(key).is_some())
+                            && let Some(folder) = resolved.get(parent)
+                        {
+                            return self.assemble_message(
+                                item,
+                                folder.clone(),
+                                Self::envelope(item),
+                                false,
+                            );
+                        }
+                        return Err(Error::WindowClosed);
                     }
-                    return Err(Error::WindowClosed);
+                    let folder = self.visible_folder(parent)?;
+                    if !delta {
+                        resolved.insert(parent, folder.clone());
+                    }
+                    self.hydrate(item, folder, !delta)
+                } else if allow_request {
+                    self.message_by_id(id, !delta)
+                } else {
+                    Err(Error::WindowClosed)
                 }
-                let folder = self.visible_folder(parent)?;
-                if !delta {
-                    resolved.insert(parent, folder.clone());
-                }
-                self.hydrate(item, folder, !delta)
-            } else if allow_request {
-                self.message_by_id(id, !delta)
-            } else {
-                Err(Error::WindowClosed)
-            }
-        })?;
+            })?;
+        }
         if delta {
             page.messages.reverse();
         }

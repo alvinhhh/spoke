@@ -1,0 +1,247 @@
+//! Synthetic body reads. No network or wall-clock ordering assumptions.
+mod support;
+
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde_json::json;
+use spoke_model::{Page, Provider, Provider::Graph};
+use spoke_sync::{Client, Error, Method, Request, Response, Result, Transport};
+use std::{
+    sync::{Arc, Condvar, Mutex, atomic::AtomicBool},
+    thread::{self, ThreadId},
+    time::Duration,
+};
+use support::{BOTH, account, ok, queries, reply};
+
+const NEXT: &str =
+    "https://graph.microsoft.com/v1.0/me/mailFolders/In/messages/delta?$skiptoken=more";
+const DELTA: &str =
+    "https://graph.microsoft.com/v1.0/me/mailFolders/In/messages/delta?$deltatoken=done";
+const IDS: [&str; 7] = ["a", "b", "c", "d", "e", "f", "g"];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Case {
+    Paged,
+    Missing,
+    Throttled,
+    Unauthorized,
+    Search,
+}
+
+#[derive(Default)]
+struct Reads {
+    active: usize,
+    finished: String,
+    checked_missing: bool,
+}
+
+struct Offline {
+    case: Case,
+    caller: ThreadId,
+    reads: Arc<Mutex<Reads>>,
+    ready: Condvar,
+}
+
+impl Offline {
+    fn finish(&self, id: &str) {
+        let mut reads = self.reads.lock().unwrap();
+        if self.case == Case::Search {
+            assert_eq!(thread::current().id(), self.caller);
+            reads.finished.push_str(id);
+            return;
+        }
+
+        // Both reads must enter before the second can return. The first
+        // waits for the second to finish, whichever thread arrived first.
+        let pair = IDS.chunks(2).nth(reads.finished.len() / 2).unwrap();
+        assert!(pair.contains(&id), "unexpected read {id} during {pair:?}");
+        reads.active += 1;
+        assert!(reads.active <= 2);
+        self.ready.notify_all();
+        if let [first, second] = pair {
+            let (guard, timeout) = self
+                .ready
+                .wait_timeout_while(reads, Duration::from_secs(2), |r| {
+                    if id == *first {
+                        !r.finished.ends_with(*second)
+                    } else {
+                        r.active < 2
+                    }
+                })
+                .unwrap();
+            assert!(!timeout.timed_out(), "no overlap for {pair:?}");
+            reads = guard;
+        }
+        reads.active -= 1;
+        reads.finished.push_str(id);
+        self.ready.notify_all();
+    }
+}
+
+impl Transport for Offline {
+    fn concurrent_reads(&self) -> bool {
+        true
+    }
+
+    fn execute(&self, request: Request) -> Result<Response> {
+        assert_eq!(request.method(), Method::GET);
+        let path = request.url().path();
+        let (id, gmail) = match path {
+            "/gmail/v1/users/me/profile" => {
+                return ok(json!({"emailAddress":"me@example.test","historyId":"100"}));
+            }
+            "/v1.0/me" => return ok(json!({"id":"work","mail":"me@example.test"})),
+            "/v1.0/me/mailFolders/inbox" => return ok(json!({"id":"In"})),
+            "/gmail/v1/users/me/messages" => {
+                let mut list = json!({"messages":IDS.map(|id| json!({"id":id}))});
+                if self.case == Case::Paged {
+                    list["nextPageToken"] = json!("more");
+                }
+                return ok(list);
+            }
+            "/v1.0/me/mailFolders/In/messages/delta" | "/v1.0/me/messages" => {
+                // Delta traverses the list backwards, then restores message order.
+                let mut rows = IDS.map(|id| {
+                    json!({
+                        "id":id, "conversationId":id, "parentFolderId":"In", "isRead":true,
+                        "categories":[], "bccRecipients":[], "changeKey":"r1", "flag":{}
+                    })
+                });
+                if self.case == Case::Search {
+                    return ok(json!({"value":rows}));
+                }
+                rows.reverse();
+                return ok(if self.case == Case::Paged {
+                    json!({"value":rows,"@odata.nextLink":NEXT})
+                } else {
+                    json!({"value":rows,"@odata.deltaLink":DELTA})
+                });
+            }
+            // A missing Graph body alone doesn't prove deletion.
+            "/v1.0/me/messages/b" if self.case == Case::Missing => {
+                assert_eq!(thread::current().id(), self.caller);
+                self.reads.lock().unwrap().checked_missing = true;
+                return reply(404, "");
+            }
+            _ if path.starts_with("/gmail/v1/users/me/messages/") => {
+                assert_eq!(queries(&request, "format"), ["raw"]);
+                (path.rsplit('/').next().unwrap(), true)
+            }
+            _ => {
+                let tail = path.strip_prefix("/v1.0/me/messages/").unwrap();
+                (tail.strip_suffix("/$value").unwrap(), false)
+            }
+        };
+        let mime = format!("From: me@example.test\r\nSubject: {id}\r\n\r\nBody {id}");
+        let response = match (self.case, id) {
+            (Case::Missing, "b") => reply(404, ""),
+            (Case::Throttled, "d") => Ok(Response {
+                status: 429,
+                retry_after: Some(37),
+                body: vec![],
+            }),
+            (Case::Unauthorized, "c") => reply(401, ""),
+            _ if gmail => ok(json!({
+                "id":id, "threadId":id, "historyId":"101", "labelIds":["INBOX"],
+                "raw":URL_SAFE_NO_PAD.encode(mime)
+            })),
+            _ => reply(200, mime),
+        };
+        self.finish(id);
+        response
+    }
+}
+
+fn fetch(provider: Provider, case: Case, expected: &str) -> Result<Page> {
+    let reads = Arc::new(Mutex::new(Reads::default()));
+    let transport = Offline {
+        case,
+        caller: thread::current().id(),
+        reads: reads.clone(),
+        ready: Condvar::new(),
+    };
+    let client = Client::with_transport(account(provider), transport)?;
+    let limit = IDS.len() as u16;
+    let result = if case == Case::Search {
+        client
+            .for_search(&AtomicBool::new(false))
+            .search("body", None, limit)
+    } else {
+        let folder = if provider == Graph { "inbox" } else { "all" };
+        client.backfill(folder, None, limit)
+    };
+    let log = reads.lock().unwrap();
+    assert_eq!(log.active, 0);
+    assert_eq!(log.finished, expected, "{provider:?}");
+    assert_eq!(
+        log.checked_missing,
+        provider == Graph && case == Case::Missing
+    );
+    result
+}
+
+fn check_messages(page: &Page, ids: &str) {
+    assert_eq!(page.messages.len(), ids.len());
+    for (msg, id) in page.messages.iter().zip(ids.chars()) {
+        assert_eq!(msg.id, id.to_string());
+        assert_eq!(msg.body, format!("Body {id}"));
+        assert_eq!(msg.folder, "inbox");
+    }
+}
+
+#[test]
+fn backfill_preserves_listing_order_and_continuation() {
+    for provider in BOTH {
+        let page = fetch(provider, Case::Paged, "badcfeg").unwrap();
+        assert!(page.removed.is_empty());
+        if provider == Graph {
+            check_messages(&page, "gfedcba");
+            assert_eq!(page.next.as_deref(), Some(NEXT));
+            assert!(page.cursor.is_none());
+        } else {
+            check_messages(&page, "abcdefg");
+            assert_eq!(page.next.as_deref(), Some(r#"["100","more"]"#));
+            assert_eq!(page.cursor.as_deref(), Some("100"));
+        }
+    }
+}
+
+#[test]
+fn a_missing_message_does_not_drop_its_sibling_or_the_checkpoint() {
+    for provider in BOTH {
+        let page = fetch(provider, Case::Missing, "badcfeg").unwrap();
+        check_messages(
+            &page,
+            if provider == Graph {
+                "gfedca"
+            } else {
+                "acdefg"
+            },
+        );
+        assert_eq!(page.removed, ["b"]);
+        assert!(page.next.is_none());
+        let cursor = if provider == Graph { DELTA } else { "100" };
+        assert_eq!(page.cursor.as_deref(), Some(cursor));
+    }
+}
+
+#[test]
+fn either_failed_read_stops_before_the_next_pair_without_returning_a_page() {
+    for provider in BOTH {
+        assert_eq!(
+            fetch(provider, Case::Throttled, "badc"),
+            Err(Error::RateLimited { retry_after: 37 })
+        );
+        assert_eq!(
+            fetch(provider, Case::Unauthorized, "badc"),
+            Err(Error::Unauthorized)
+        );
+    }
+}
+
+#[test]
+fn interactive_search_keeps_body_reads_on_the_calling_thread() {
+    for provider in BOTH {
+        let page = fetch(provider, Case::Search, "abcdefg").unwrap();
+        check_messages(&page, "abcdefg");
+    }
+}

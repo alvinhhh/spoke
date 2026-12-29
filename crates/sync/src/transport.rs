@@ -157,6 +157,24 @@ pub trait Transport: Send + Sync {
     fn read_content(&self, request: Request) -> Result<Option<Vec<u8>>> {
         content(self.execute(request))
     }
+    /// Only opt in when two independent raw message GETs can safely overlap.
+    fn concurrent_reads(&self) -> bool {
+        false
+    }
+
+    /// Start one lookahead GET. A streaming transport can leave the body on
+    /// the connection until the caller has parsed and released the first.
+    fn prefetch_content(
+        &self,
+        request: Request,
+    ) -> Result<impl FnOnce() -> Result<Option<Vec<u8>>> + Send>
+    where
+        Self: Sized,
+    {
+        let body = self.read_content(request)?;
+        Ok(move || Ok(body))
+    }
+
     fn mail_protocol(&self) -> Option<&dyn crate::standard::MailProtocol> {
         None
     }
@@ -335,11 +353,11 @@ impl Http {
     }
 }
 
-impl Transport for Http {
-    fn execute(&self, req: Request) -> Result<Response> {
+impl Http {
+    fn open(&self, req: Request) -> Result<blocking::Response> {
         let request = self.timed_request(req)?;
         let writing = request.method() != Method::GET;
-        let reply = self.inner.execute(request).map_err(|error| {
+        self.inner.execute(request).map_err(|error| {
             // Redirects and retries are disabled. A connection failure is the
             // only network error that proves a write never reached this host.
             // A timeout waiting for a response is still ambiguous.
@@ -348,7 +366,10 @@ impl Transport for Http {
             } else {
                 Error::Offline
             }
-        })?;
+        })
+    }
+
+    fn collect(reply: blocking::Response) -> Result<Response> {
         let status = reply.status().as_u16();
         let retry_after = reply
             .headers()
@@ -376,6 +397,38 @@ impl Transport for Http {
             status,
             retry_after,
             body,
+        })
+    }
+}
+
+impl Transport for Http {
+    fn execute(&self, req: Request) -> Result<Response> {
+        Self::collect(self.open(req)?)
+    }
+
+    fn concurrent_reads(&self) -> bool {
+        true
+    }
+
+    fn prefetch_content(
+        &self,
+        request: Request,
+    ) -> Result<impl FnOnce() -> Result<Option<Vec<u8>>> + Send> {
+        if request.method != Method::GET || !request.body.is_empty() {
+            return Err(Error::Unsupported);
+        }
+        let reply = self.open(request)?;
+        // Surface rate limits and authentication failures before any
+        // metadata fallback. Error bodies have their own small cap.
+        let pending = if reply.status().is_success() {
+            Some(reply)
+        } else {
+            content(Self::collect(reply))?;
+            None
+        };
+        Ok(move || match pending {
+            Some(reply) => content(Self::collect(reply)),
+            None => Ok(None),
         })
     }
 }

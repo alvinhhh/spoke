@@ -1,0 +1,99 @@
+//! Overlap two raw message GETs without changing the order in which the page
+//! admits attachments, records removals, or verifies provider metadata.
+use super::*;
+use crate::coverage::Budget;
+use std::{sync::mpsc::sync_channel, thread};
+
+// An item-level failure must not hide a provider-wide stop from its sibling.
+fn stop(a: Option<&Error>, b: Option<&Error>) -> Result<()> {
+    let errors = [a, b].into_iter().flatten();
+    if let Some(retry_after) = errors
+        .clone()
+        .filter_map(|e| match e {
+            Error::RateLimited { retry_after } => Some(*retry_after),
+            _ => None,
+        })
+        .max()
+    {
+        return Err(Error::RateLimited { retry_after });
+    }
+    for error in errors {
+        if matches!(
+            error,
+            Error::Unauthorized | Error::AccountMismatch | Error::WindowClosed
+        ) {
+            return Err(*error);
+        }
+    }
+    Ok(())
+}
+
+impl<T: Transport> Client<T> {
+    /// One worker per page. Only the second GET in each pair runs there.
+    /// Metadata and parsing stay here, so a slow read can never fan out to the
+    /// rest of the page. A streaming transport hands back an unread response.
+    pub(super) fn download_page<'a, C>(
+        &self,
+        page: &mut Page,
+        ids: &[&'a str],
+        mut prepare: impl FnMut(&'a str) -> Result<(Request, C)>,
+        mut finish: impl FnMut(&'a str, C, Result<Option<Vec<u8>>>) -> Result<Message>,
+    ) -> Result<()> {
+        let transport = &self.transport;
+        thread::scope(|scope| {
+            let (requests, work) = sync_channel::<Request>(0);
+            let (ready, replies) = sync_channel(0);
+            let helper = thread::Builder::new().spawn_scoped(scope, move || {
+                for request in work {
+                    if ready.send(transport.prefetch_content(request)).is_err() {
+                        break;
+                    }
+                }
+            });
+            let mut budget = Budget::default();
+            let mut ids = ids.iter().copied();
+            while let Some(id) = ids.next() {
+                let (request, context) = match prepare(id) {
+                    Ok(prepared) => prepared,
+                    Err(e) => {
+                        budget.add(page, id, Err(e))?;
+                        continue;
+                    }
+                };
+                let next = if helper.is_ok() { ids.next() } else { None };
+                let Some(other) = next else {
+                    budget.add(
+                        page,
+                        id,
+                        finish(id, context, transport.read_content(request)),
+                    )?;
+                    continue;
+                };
+                let (ahead, other_context) = match prepare(other) {
+                    Ok(prepared) => prepared,
+                    Err(Error::NotFound) => {
+                        budget.add(
+                            page,
+                            id,
+                            finish(id, context, transport.read_content(request)),
+                        )?;
+                        page.removed.push(other.to_owned());
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                requests.send(ahead).map_err(|_| Error::Offline)?;
+                let first = transport.read_content(request);
+                let second = replies.recv().map_err(|_| Error::Offline)?;
+                stop(first.as_ref().err(), second.as_ref().err())?;
+                budget.add(page, id, finish(id, context, first))?;
+                budget.add(
+                    page,
+                    other,
+                    finish(other, other_context, second.and_then(|read| read())),
+                )?;
+            }
+            Ok(())
+        })
+    }
+}

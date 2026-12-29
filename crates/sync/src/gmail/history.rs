@@ -130,7 +130,11 @@ impl<T: Transport> Client<T> {
             next,
             ..Default::default()
         };
-        self.gmail_load(&mut page, batch.iter().map(|c| c.id.as_str()).collect())?;
+        self.gmail_load(
+            &mut page,
+            batch.iter().map(|c| c.id.as_str()).collect(),
+            true,
+        )?;
         // A more recent read may have superseded this change. A matching
         // revision must include all the label changes at that revision.
         for message in &page.messages {

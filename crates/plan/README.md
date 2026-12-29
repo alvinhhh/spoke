@@ -2,7 +2,7 @@
 
 Direct ChatGPT plan sign-in and gated drafting for Spoke, in Rust. It follows OpenAI's [token sharing for open-source apps](https://developers.openai.com/siwc/token-sharing-open-source), as read on 24 December 2026.
 
-**Status:** tested against a synthetic OpenAI that enforces the protocol. The production client has only fetched OpenAI's public sign-in metadata. No real sign-in or model request has been made. Real mail is disabled, with no switch to enable it.
+The protocol tests use synthetic accounts, messages, and responses. They do not establish live service behavior.
 
 ## What the app supplies
 
@@ -32,7 +32,9 @@ There is a compile-checked example at the top of `src/lib.rs`.
 | `Session::models` | Yes | The account's model list, in OpenAI's order |
 | `Session::verify_model` | **Uses the plan** | One fixed request without user content |
 | `Session::preview_sample`, `approve` | No | Show the preview in full. Approve only from the user's button |
-| `Session::draft` | **Uses the plan** | Streams text for one approved preview |
+| `Session::draft` | **Uses the plan** | Streams text for one approved sample |
+| `Session::preview_mail`, `MailPreview::is_current` | No | Capture the connected mailbox request and check whether it still applies |
+| `Session::draft_mail` | **Uses the plan** | Consumes one preview and returns the completed reply text |
 | `usage`, `set_usage_controls`, `resume_after_limit` | No | Local pause switch, request cap, and limit state |
 | `sign_out`, `forget` | Yes | `forget` also deletes the registration. Use it when the Spoke account is removed |
 
@@ -45,9 +47,17 @@ Things that are easy to miss:
 - Models must be listed and checked again after each launch or sign-in.
 - Signing out waits for a renewal already in progress, so that the newest token is the one revoked. On a dead network that can take about a minute.
 
+## Connected mailboxes
+
+The host app checks mailbox opt-in and provider policy before calling `preview_mail(model, instructions, input)`. Show the destination, account, model and both exact strings for review. Keep the opaque `MailPreview` in memory. Discard it if the user edits the content, changes accounts, or withdraws permission.
+
+Only an explicit user action may call `draft_mail(preview, cancel)`. Check current policy and `preview.is_current(&session)` before accepting approval. The transport checks the login, verified model and deadline again before submission. A failed or cancelled attempt consumes the preview. Ask for a new review before trying again. Never run this in the background or switch providers automatically.
+
+Treat the returned text as an untrusted suggestion for the user to review. This crate cannot send email. Setting `store: false` makes no guarantee about retention or training.
+
 ## Serialized values
 
-Every result, event, and error implements `Serialize`. Tests pin these shapes.
+Tests pin these display shapes. The mail preview cannot be cloned or serialized.
 
 ```json
 {"connection": {"id": "plan_…", "account": {"id": "sample-inbox", "kind": "sample"},
@@ -128,17 +138,17 @@ From OpenAI's [interface guidelines](https://developers.openai.com/siwc/ui-ux-gu
 - Errors carry fixed text plus codes that match known shapes, never text written by the server.
 
 **Model requests**
-- Only `LocalAccount::sample` accounts can make them, including the access check.
-- The content is compiled in. No function accepts free text, a file, or a message.
-- Requests always set `store: false` and never include tools. A tool call in the reply ends the request.
-- Nothing is retried automatically, except once after a 401, when the first request never started.
+- Both account kinds can check a listed model with the same fixed, content-free probe.
+- Sample accounts can draft only from the built-in conversations. Connected mailboxes use the separate mail preview and draft calls.
+- Requests use a single user message in an input array, `stream: true`, `store: false` and no tools. A tool call or changed served model invalidates the reply.
+- Only catalog calls, probes and sample drafts retry once after a 401. Mail drafts make at most one submission.
 
 ## Not supported
 
 | Feature | Why |
 | --- | --- |
-| Real mail | OpenAI's plan-use pages don't state retention or training terms, and `store: false` is not a retention promise. Google's and Microsoft's mail terms also need review |
-| Tools, images, files, WebSocket, saved conversations | Not needed for the gated samples |
+| Automated drafting | Each request requires user review and approval |
+| Tools, images, files, WebSocket, saved conversations | Drafts use plain text and a single streaming request |
 | A server-side output limit | OpenAI rejects `max_output_tokens` here. This crate stops reading at 32 KB, but the plan may still be charged |
 | Remote or hosted machines | They need a different sign-in setup |
 | OpenAI's native mobile sign-in | It is a separate product with pre-registered links, and its docs don't cover plan use |

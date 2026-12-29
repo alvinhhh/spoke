@@ -10,7 +10,7 @@ use crate::{
     host::random_id,
     lock,
     oidc::{Caller, Identity, Issued, grants_plan_use},
-    sample::{DRAFT_OUTPUT_BYTES, PROBE_OUTPUT_BYTES, probe_body, sample_body},
+    sample::{DRAFT_OUTPUT_BYTES, PROBE_OUTPUT_BYTES, body, probe_body, sample_body},
     secret::Secret,
     stream::{self, Completed},
     transport::{Limits, Request, Response, read_all},
@@ -282,7 +282,9 @@ pub(crate) struct State {
     /// Cancels everything running on this connection.
     stop: CancelToken,
     models: Option<Vec<Model>>,
-    verified: HashMap<String, String>,
+    // Each allocation belongs to one live connection and one uninterrupted
+    // verification. Rechecking a removed slug cannot revive an old preview.
+    verified: HashMap<String, Arc<str>>,
     previews: HashMap<String, SamplePreview>,
     usage: Usage,
 }
@@ -377,9 +379,24 @@ impl Connection {
     /// Drop everything that belonged to the previous session.
     fn reset(state: &mut State) {
         state.models = None;
-        state.verified.clear();
-        state.previews.clear();
+        state.invalidate_checks();
         state.usage.resume();
+    }
+}
+
+impl State {
+    /// A sign-in can replace the stop signal just before cancelling the old
+    /// one. Never apply a late result to the replacement login.
+    fn check_login(&self, stop: &CancelToken) -> Result<()> {
+        if !self.stop.same_signal(stop) {
+            return Err(Error::new(ErrorKind::Cancelled));
+        }
+        Ok(())
+    }
+
+    fn invalidate_checks(&mut self) {
+        self.verified.clear();
+        self.previews.clear();
     }
 }
 
@@ -472,6 +489,11 @@ impl Core {
         state.record = next;
         state.unsaved = false;
         Connection::reset(&mut state);
+        let previous = std::mem::take(&mut state.stop);
+        drop(state);
+        drop(_writing);
+        drop(_rotation);
+        previous.cancel();
         Ok(welcome)
     }
 
@@ -593,7 +615,13 @@ impl Core {
             Ok(issued) => {
                 let next = tokens.rotated(issued, now);
                 let access = next.access.clone();
-                lock(&connection.state).record.session = Some(next);
+                {
+                    let mut state = lock(&connection.state);
+                    if !next.plan_use() {
+                        Connection::reset(&mut state);
+                    }
+                    state.record.session = Some(next);
+                }
                 // On failure the new tokens stay in memory, and `flush`
                 // retries before the next request.
                 self.save(connection)?;
@@ -648,12 +676,15 @@ impl Core {
         let Some(stored) = stored.and_then(|record| record.session) else {
             // Removed or signed out elsewhere. Do not bring it back.
             state.record.session = None;
+            Connection::reset(&mut state);
             return Err(connection.sign_in_required());
         };
         if stored.access.same(&known.access) || stored.saved_at < known.saved_at {
             return Ok(None);
         }
         let current = usable(&stored).then(|| stored.access.clone());
+        // A replacement from another process may be a fresh sign-in.
+        Connection::reset(&mut state);
         state.record.session = Some(stored);
         Ok(current)
     }
@@ -732,19 +763,24 @@ impl Core {
         Revocation::Unconfirmed
     }
 
-    /// Send with the current token. A 401 means the request never started, so
-    /// renew once and try once more.
+    /// Only catalog and synthetic requests may be retried after a 401.
     fn send_authorized(
         self: &Arc<Self>,
         connection: &Arc<Connection>,
         cancel: &CancelToken,
+        retry_401: bool,
         build: &dyn Fn(&Secret) -> Result<Request>,
     ) -> Result<Response> {
         let access = self
             .access(connection, None, cancel)?
             .ok_or_else(|| connection.sign_in_required())?;
         let refused = match accept(self.transport.send(build(&access)?, cancel)?) {
-            Err(error) if error.kind() == ErrorKind::CredentialRejected => error,
+            Err(error) if error.kind() == ErrorKind::CredentialRejected => {
+                if !retry_401 {
+                    return Err(error.on(&connection.id));
+                }
+                error
+            }
             other => return other,
         };
         match self.access(connection, Some(&access), cancel)? {
@@ -819,6 +855,90 @@ pub struct Session {
     pub(crate) connection: Arc<Connection>,
 }
 
+/// An in-memory request for one connected mailbox. Keep it only while
+/// reviewing the text. Dropping it discards the request without sending.
+///
+/// ```compile_fail
+/// fn duplicate(preview: spoke_plan::MailPreview) { let _ = preview.clone(); }
+/// ```
+/// ```compile_fail
+/// fn persist(preview: &spoke_plan::MailPreview) { let _ = serde_json::to_vec(preview); }
+/// ```
+pub struct MailPreview {
+    account: LocalAccount,
+    model: String,
+    served_model: Arc<str>,
+    instructions: &'static str,
+    input: Zeroizing<String>,
+    expires_at: i64,
+}
+
+impl std::fmt::Debug for MailPreview {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MailPreview([redacted])")
+    }
+}
+
+impl MailPreview {
+    /// Check the original login, mailbox, verified model and five-minute
+    /// deadline without I/O. This neither approves nor sends the request.
+    pub fn is_current(&self, session: &Session) -> bool {
+        let state = lock(&session.connection.state);
+        session.check_access(&state).is_ok()
+            && self.matches(&state)
+            && session.core.clock.now() < self.expires_at
+    }
+
+    fn matches(&self, state: &State) -> bool {
+        self.account.kind() == AccountKind::Real
+            && self.account == state.record.account
+            && state
+                .verified
+                .get(&self.model)
+                .is_some_and(|served| Arc::ptr_eq(served, &self.served_model))
+    }
+}
+
+enum Inference<'a> {
+    Probe(&'a str),
+    Sample(&'a ApprovedSample),
+    Mail(&'a MailPreview),
+}
+
+impl Inference<'_> {
+    fn check(&self, state: &State, now: i64) -> Result<()> {
+        let allowed = match self {
+            Self::Probe(slug) => {
+                if !state
+                    .models
+                    .iter()
+                    .flatten()
+                    .any(|model| model.slug == *slug)
+                {
+                    return Err(Error::new(ErrorKind::UnknownModel));
+                }
+                true
+            }
+            Self::Sample(approved) => {
+                let preview = &approved.preview;
+                preview.connection == state.record.connection
+                    && preview.account == state.record.account
+                    && preview.account.kind() == AccountKind::Sample
+                    && now < preview.expires_at
+                    && state
+                        .verified
+                        .get(&preview.model)
+                        .is_some_and(|served| Arc::ptr_eq(served, &approved.served_model))
+            }
+            Self::Mail(mail) => mail.matches(state) && now < mail.expires_at,
+        };
+        if !allowed {
+            return Err(Error::new(ErrorKind::ApprovalInvalid));
+        }
+        Ok(())
+    }
+}
+
 /// Clears the busy flag however the request ends.
 struct Slot<'a>(&'a Connection);
 
@@ -870,12 +990,24 @@ impl Session {
         let _links = (cancel.link(&running), stop.link(&running));
         let response = self
             .core
-            .send_authorized(&self.connection, &running, &|access| {
+            .send_authorized(&self.connection, &running, true, &|access| {
+                let state = lock(&self.connection.state);
+                state.check_login(&stop)?;
+                self.check_access(&state)?;
                 api_request(access, Method::GET, endpoints::MODELS, Vec::new())
+            })
+            .inspect_err(|error| {
+                if error.kind() == ErrorKind::CredentialRejected {
+                    let mut state = lock(&self.connection.state);
+                    if state.stop.same_signal(&stop) {
+                        state.invalidate_checks();
+                    }
+                }
             })?;
         let models = read_models(&read_all(response.body, Limits::SHORT.body_bytes)?)?;
         let mut state = lock(&self.connection.state);
         running.check()?;
+        state.check_login(&stop)?;
         state
             .verified
             .retain(|slug, _| models.iter().any(|model| model.slug == *slug));
@@ -896,7 +1028,7 @@ impl Session {
             models
                 .iter()
                 .map(|model| {
-                    let served_model = state.verified.get(&model.slug).cloned();
+                    let served_model = state.verified.get(&model.slug).map(ToString::to_string);
                     ListedModel {
                         slug: model.slug.clone(),
                         name: model.display_name.clone(),
@@ -911,25 +1043,10 @@ impl Session {
     /// Check that this account can really use a listed model.
     ///
     /// Sends one fixed request that contains no user content. It uses a little
-    /// of the user's plan, so run it from a user action. Like every model
-    /// request, it works only for a [`LocalAccount::sample`] account.
+    /// of the user's plan, so run it only from a user action. Both sample
+    /// and connected accounts use the same fixed check.
     pub fn verify_model(&self, slug: &str, cancel: &CancelToken) -> Result<VerifiedModel> {
-        if !lock(&self.connection.state)
-            .models
-            .iter()
-            .flatten()
-            .any(|model| model.slug == slug)
-        {
-            return Err(Error::new(ErrorKind::UnknownModel));
-        }
-        let done = self.infer(
-            slug,
-            None,
-            probe_body(slug),
-            PROBE_OUTPUT_BYTES,
-            cancel,
-            &mut |_| {},
-        )?;
+        let done = self.infer(Inference::Probe(slug), cancel, &mut |_| {})?;
         Ok(VerifiedModel {
             slug: slug.to_owned(),
             served_model: done.served_model,
@@ -951,7 +1068,7 @@ impl Session {
         let now = self.core.clock.now();
         let mut state = lock(&self.connection.state);
         if state.record.account.kind() != AccountKind::Sample {
-            return Err(Error::new(ErrorKind::RealMailDisabled));
+            return Err(Error::new(ErrorKind::BindingMismatch));
         }
         if !state.verified.contains_key(slug) {
             return Err(Error::new(ErrorKind::ModelNotVerified));
@@ -1016,26 +1133,7 @@ impl Session {
         cancel: &CancelToken,
         on_event: &mut dyn FnMut(Event),
     ) -> Result<Draft> {
-        let preview = &approved.preview;
-        let valid = {
-            let state = lock(&self.connection.state);
-            preview.connection == self.connection.id
-                && preview.account == state.record.account
-                && preview.account.kind() == AccountKind::Sample
-                && self.core.clock.now() < preview.expires_at
-                && state.verified.get(&preview.model) == Some(&approved.served_model)
-        };
-        if !valid {
-            return Err(Error::new(ErrorKind::ApprovalInvalid));
-        }
-        let done = self.infer(
-            &preview.model,
-            Some(&approved.served_model),
-            sample_body(&approved),
-            DRAFT_OUTPUT_BYTES,
-            cancel,
-            on_event,
-        )?;
+        let done = self.infer(Inference::Sample(&approved), cancel, on_event)?;
         let preview = approved.preview;
         Ok(Draft {
             connection: preview.connection,
@@ -1047,11 +1145,52 @@ impl Session {
         })
     }
 
+    /// Capture the exact text for a connected mailbox without I/O. The host
+    /// must check mailbox opt-in and show both strings in full for approval.
+    pub fn preview_mail(
+        &self,
+        model: &str,
+        instructions: &'static str,
+        input: &str,
+    ) -> Result<MailPreview> {
+        let state = lock(&self.connection.state);
+        self.check_access(&state)?;
+        if state.record.account.kind() != AccountKind::Real {
+            return Err(Error::new(ErrorKind::BindingMismatch));
+        }
+        let served_model = state
+            .verified
+            .get(model)
+            .ok_or_else(|| Error::new(ErrorKind::ModelNotVerified))?;
+        if instructions.trim().is_empty() || input.trim().is_empty() {
+            return Err(Error::because(ErrorKind::InvalidInput, "mail"));
+        }
+        Ok(MailPreview {
+            account: state.record.account.clone(),
+            model: model.to_owned(),
+            served_model: Arc::clone(served_model),
+            instructions,
+            input: Zeroizing::new(input.to_owned()),
+            expires_at: self.core.clock.now().saturating_add(APPROVAL_SECS),
+        })
+    }
+
+    /// Submit one reviewed request only after explicit user approval. Even
+    /// an error consumes the preview. Returns untrusted plain text only after
+    /// the stream and served model have both been checked.
+    pub fn draft_mail(&self, preview: MailPreview, cancel: &CancelToken) -> Result<String> {
+        self.infer(Inference::Mail(&preview), cancel, &mut |_| {})
+            .map(|done| done.text)
+    }
+
     /// Confirm there is a session with plan use, and return its stop signal.
     fn usable(&self) -> Result<CancelToken> {
-        let state = lock(&self.connection.state);
+        self.check_access(&lock(&self.connection.state))
+    }
+
+    fn check_access(&self, state: &State) -> Result<CancelToken> {
         match &state.record.session {
-            Some(tokens) if !state.closing => {
+            Some(tokens) if !state.closing && !state.removed => {
                 if tokens.plan_use() {
                     Ok(state.stop.clone())
                 } else {
@@ -1062,43 +1201,65 @@ impl Session {
         }
     }
 
-    /// The only path to the responses endpoint. Private, so the two fixed body
-    /// builders above are the only callers, and closed to real accounts.
+    /// The only path to the Responses endpoint.
     fn infer(
         &self,
-        model: &str,
-        verified_model: Option<&str>,
-        body: Vec<u8>,
-        cap: usize,
+        request: Inference<'_>,
         cancel: &CancelToken,
         on_event: &mut dyn FnMut(Event),
     ) -> Result<Completed> {
         cancel.check()?;
-        let stop = self.usable()?;
-        let _slot = {
+        let (model, verified_model, cap) = match request {
+            Inference::Probe(slug) => (slug, None, PROBE_OUTPUT_BYTES),
+            Inference::Sample(sample) => (
+                sample.preview.model.as_str(),
+                Some(sample.served_model.as_ref()),
+                DRAFT_OUTPUT_BYTES,
+            ),
+            Inference::Mail(mail) => (
+                mail.model.as_str(),
+                Some(mail.served_model.as_ref()),
+                DRAFT_OUTPUT_BYTES,
+            ),
+        };
+        let (stop, _slot) = {
             let mut state = lock(&self.connection.state);
-            if state.record.account.kind() != AccountKind::Sample {
-                return Err(Error::new(ErrorKind::RealMailDisabled));
-            }
-            if let Some(checked) = verified_model
-                && state.verified.get(model).map(String::as_str) != Some(checked)
-            {
-                return Err(Error::new(ErrorKind::ApprovalInvalid));
-            }
+            let stop = self.check_access(&state)?;
+            request.check(&state, self.core.clock.now())?;
             if state.busy {
                 return Err(Error::new(ErrorKind::Busy));
             }
             state.usage.admit(self.core.clock.now())?;
             state.busy = true;
-            Slot(&self.connection)
+            (stop, Slot(&self.connection))
         };
         let running = CancelToken::new();
         let _links = (cancel.link(&running), stop.link(&running));
         let result = self
             .core
-            .send_authorized(&self.connection, &running, &|access| {
-                api_request(access, Method::POST, endpoints::RESPONSES, body.clone())
-            })
+            .send_authorized(
+                &self.connection,
+                &running,
+                !matches!(request, Inference::Mail(_)),
+                &|access| {
+                    // Token renewal can block, narrow the grant or load a different login.
+                    let payload = match request {
+                        Inference::Probe(slug) => probe_body(slug),
+                        Inference::Sample(sample) => sample_body(sample),
+                        Inference::Mail(mail) => {
+                            body(&mail.model, Some(mail.instructions), &mail.input)
+                        }
+                    };
+                    let outgoing =
+                        api_request(access, Method::POST, endpoints::RESPONSES, payload)?;
+                    let state = lock(&self.connection.state);
+                    state.check_login(&stop)?;
+                    self.check_access(&state)?;
+                    request.check(&state, self.core.clock.now())?;
+                    running.check()?;
+                    Ok(outgoing)
+                },
+            )
             .and_then(|response| {
                 let detail = HttpDetail::read(response.status, &response.headers, b"");
                 let streaming = response
@@ -1127,6 +1288,17 @@ impl Session {
             .map_err(|error| running.check().err().unwrap_or(error));
         let mut state = lock(&self.connection.state);
         running.check()?;
+        state.check_login(&stop)?;
+        if result.is_ok()
+            && let Inference::Mail(mail) = request
+        {
+            // Expiry limits submission time. A slow response must still
+            // belong to the same live login and verification.
+            self.check_access(&state)?;
+            if !mail.matches(&state) {
+                return Err(Error::new(ErrorKind::ApprovalInvalid));
+            }
+        }
         match &result {
             Ok(done) => {
                 if verified_model.is_none()
@@ -1136,17 +1308,21 @@ impl Session {
                         .iter()
                         .flatten()
                         .any(|listed| listed.slug == model)
-                    && state
-                        .verified
-                        .insert(model.to_owned(), served.clone())
-                        .is_some_and(|old| old != *served)
+                    && state.verified.get(model).map(AsRef::as_ref) != Some(served.as_str())
                 {
+                    state
+                        .verified
+                        .insert(model.to_owned(), Arc::from(served.as_str()));
                     state.previews.retain(|_, preview| preview.model != model);
                 }
                 state.usage.succeeded(done.tokens);
             }
             Err(error) => {
-                if error.reason() == Some("served_model") {
+                if error.kind() == ErrorKind::CredentialRejected {
+                    state.invalidate_checks();
+                } else if error.reason() == Some("served_model")
+                    || error.kind() == ErrorKind::ModelUnavailable
+                {
                     state.verified.remove(model);
                     state.previews.retain(|_, preview| preview.model != model);
                 }

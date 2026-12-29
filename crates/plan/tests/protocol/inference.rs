@@ -99,27 +99,6 @@ fn nothing_is_sent_without_a_listed_and_checked_model() {
 }
 
 #[test]
-fn a_real_mailbox_cannot_reach_a_model() {
-    let world = World::new();
-    let account = LocalAccount::real("alex@work.example").unwrap();
-    let id = world.sign_in_as(account.clone());
-    let session = world.client.session(&account, &id).unwrap();
-    session.models(&never()).unwrap();
-    let error = session.verify_model("model-a", &never()).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::RealMailDisabled);
-    assert_eq!(error.recovery(), Recovery::Explain);
-    for thread in SampleThread::ALL {
-        let error = session
-            .preview_sample(thread, SampleGoal::Accept, "model-a")
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::RealMailDisabled);
-    }
-    assert!(world.api.requests("/v1/responses").is_empty());
-    assert_eq!(session.usage().requests_started, 0);
-    assert!(!real_mail_gate().enabled);
-}
-
-#[test]
 fn approvals_are_single_use_expiring_and_bound() {
     let world = World::new();
     let session = world.ready();

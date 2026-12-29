@@ -76,6 +76,11 @@ impl CancelToken {
         }
     }
 
+    /// Identify the same signal even before cancellation hooks have run.
+    pub(crate) fn same_signal(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Cancel `child` whenever this token is cancelled.
     pub(crate) fn link(&self, child: &CancelToken) -> Subscription {
         let child = child.clone();

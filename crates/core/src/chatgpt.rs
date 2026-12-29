@@ -1,4 +1,4 @@
-//! ChatGPT plan drafting for sample mailboxes. `docs/chatgpt-api.md` describes the interface.
+//! ChatGPT sign-in and plan use. Connected mail uses the composer's reviewed request.
 //!
 //! `spoke_plan` talks to OpenAI and `spoke_plan_vault` protects the sign-in. This module ties both
 //! to one mailbox. Sign-ins and drafts run on their own threads and never keep the engine open.
@@ -8,6 +8,7 @@
 mod failure;
 mod jobs;
 mod ledger;
+pub(super) mod mail;
 
 use self::{
     failure::{Failure, Problem, camel},
@@ -20,7 +21,7 @@ use serde_json::{Value, json};
 use spoke_plan::{
     CancelToken, Connected, ConnectionId, ConnectionStatus, ErrorKind, HostId, LocalAccount,
     PendingSignIn, PlanClient, Revocation, SampleGoal, SamplePreview, SampleThread, SecretStore,
-    Session, SignIn, StoreError, UsageControls, UsageSnapshot, UsageStatus, real_mail_gate,
+    Session, SignIn, StoreError, UsageControls, UsageSnapshot, UsageStatus,
 };
 // Test builds never call it. Naming it keeps Cargo from reporting an unused dependency.
 #[cfg(feature = "synthetic-chatgpt")]
@@ -38,7 +39,7 @@ use std::{
 const MAX_REQUESTS: u32 = 100;
 /// How long signing out waits for OpenAI. The tokens are erased here either way.
 const REVOKE_LIMIT: Duration = Duration::from_secs(10);
-const COST: &str = "One ChatGPT plan request. It may use credits if your personal or workspace settings allow it. \
+pub(super) const COST: &str = "One ChatGPT plan request. It may use credits if your personal or workspace settings allow it. \
     No API key is used.";
 
 /// `{"op":"chatgpt","accountId":…,"action":…}`
@@ -321,12 +322,16 @@ impl Service {
         command: Command,
         cancel: &Cancel,
     ) -> super::Result<Value> {
-        let (call, sample) = self.call(engine, command.account_id, cancel)?;
+        let (call, eligible) = self.call(engine, command.account_id, cancel)?;
         match command.action {
-            Action::Poll { id, cursor } => call.poll(&id, cursor.unwrap_or(0)),
-            // Refused before anything is read, stored or sent.
-            _ if !sample => Ok(call.unavailable("realMailbox")),
+            _ if !eligible => Ok(call.unavailable("localOnly")),
             _ if self.0.vault().is_none() => Ok(call.unavailable("unsupportedPlatform")),
+            Action::Preview { .. } | Action::Approve { .. } | Action::Poll { .. }
+                if call.account.kind() != spoke_plan::AccountKind::Sample =>
+            {
+                Err(Error::Denied)
+            }
+            Action::Poll { id, cursor } => call.poll(&id, cursor.unwrap_or(0)),
             action => call.run(action),
         }
     }
@@ -358,15 +363,21 @@ impl Service {
         let call = Call {
             shared: &self.0,
             state: &engine.local,
+            endpoint: &engine.endpoint,
             // Sealed to the mailbox, so its successor under the same ID can't open the record.
-            account: LocalAccount::sample(&mailbox.generation).map_err(|_| Error::Internal)?,
+            account: if mailbox.account.sample {
+                LocalAccount::sample(&mailbox.generation)
+            } else {
+                LocalAccount::real(&mailbox.generation)
+            }
+            .map_err(|_| Error::Internal)?,
             owner: Owner {
                 generation: mailbox.generation.clone(),
                 account_id,
             },
             host,
         };
-        Ok((call, mailbox.account.sample))
+        Ok((call, mailbox.account.sample || mail::supported(mailbox)))
     }
 }
 
@@ -374,6 +385,7 @@ impl Service {
 struct Call<'a> {
     shared: &'a Arc<Shared>,
     state: &'a Arc<Mutex<State>>,
+    endpoint: &'a crate::endpoint::Service,
     owner: Owner,
     account: LocalAccount,
     host: &'a Cancel,
@@ -556,7 +568,11 @@ impl Call<'_> {
         plan.ledger.installation().map_err(Failure::from)?;
         let unfinished = self.live(|live| live.unfinished.clone());
         let account = self.account.clone();
-        let request = match self.saved()?.connection.or(unfinished) {
+        let connection = self.owner.update(self.state, |saved| {
+            self.endpoint.cancel_plan(&self.owner.account_id);
+            saved.connection.clone()
+        })?;
+        let request = match connection.or(unfinished) {
             Some(id) if enable_plan => SignIn::enable_plan_use(account, id),
             Some(id) => SignIn::again(account, id),
             None => SignIn::new(account),
@@ -650,6 +666,9 @@ impl Call<'_> {
             return Err(Error::Invalid.into());
         }
         self.owner.update(self.state, |saved| {
+            // Revoke under the engine lock, including transitions from preview to call
+            // and from call to proposal. Neither transition may restore a revoked ticket.
+            self.endpoint.cancel_plan(&self.owner.account_id);
             saved.controls = UsageControls {
                 paused,
                 max_requests: Some(max_requests),
@@ -719,6 +738,7 @@ impl Call<'_> {
         let leaving = self.live(|live| Arc::clone(&live.leaving));
         let _leaving = lock(&leaving);
         let begun = self.owner.update(self.state, |saved| {
+            self.endpoint.cancel_plan(&self.owner.account_id);
             let id = saved.connection.clone()?;
             let interrupted = saved.ending.is_some();
             // Deleting outranks signing out, and both outrank nothing.
@@ -807,16 +827,8 @@ impl Call<'_> {
     }
 
     fn unavailable(&self, reason: &str) -> Value {
-        let pending = if reason == "realMailbox" {
-            real_mail_gate().pending
-        } else {
-            &[]
-        };
         let mut view = self.blank("unavailable");
-        view["unavailable"] = json!({
-            "reason": reason,
-            "pending": pending.iter().map(camel).collect::<Vec<_>>(),
-        });
+        view["unavailable"] = json!({ "reason": reason, "pending": [] });
         view
     }
 

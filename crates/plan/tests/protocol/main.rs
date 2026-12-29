@@ -8,6 +8,7 @@ mod binding;
 mod cancel;
 mod identity;
 mod inference;
+mod mail;
 mod renewal;
 mod secrets;
 mod sign_in;

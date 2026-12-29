@@ -24,6 +24,14 @@ pub(super) struct Ticket {
     pub expires: i64,
     until: Instant,
     pub stage: Stage,
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    pub plan: Option<Box<PlanRequest>>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+pub(super) struct PlanRequest {
+    pub route: std::sync::Arc<crate::chatgpt::mail::Route>,
+    pub preview: Option<spoke_plan::MailPreview>,
 }
 
 pub(super) enum Stage {
@@ -44,7 +52,22 @@ impl Ticket {
             expires: now() + APPROVAL.as_secs() as i64,
             until: Instant::now() + APPROVAL,
             stage: Stage::Preview(order, content(prompt)),
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            plan: None,
         }
+    }
+
+    pub fn current<'a>(&self, mailbox: &'a Mailbox, draft: &'a Draft) -> Result<Live<'a>> {
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+        if let Some(plan) = &self.plan {
+            plan.route.verify(mailbox)?;
+            let (live, snapshot) = current(mailbox, draft, plan.route.as_ref())?;
+            self.verify(snapshot)?;
+            return Ok(live);
+        }
+        let (live, snapshot) = current(mailbox, draft, &Route::selected(mailbox)?)?;
+        self.verify(snapshot)?;
+        Ok(live)
     }
 
     pub fn start(&mut self, cancel: &Cancel) -> Result<(Order, [u8; 32])> {
@@ -109,6 +132,17 @@ impl Pending {
                 t.stop();
             }
             !end
+        });
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    pub fn cancel_plan(&self, account: &str) {
+        self.open().retain(|ticket| {
+            if ticket.account == account && ticket.plan.is_some() {
+                ticket.stop();
+                return false;
+            }
+            true
         });
     }
 

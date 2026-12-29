@@ -89,7 +89,7 @@ fn is_thumbprint(text: &str) -> bool {
 pub enum AccountKind {
     /// The built-in synthetic inbox.
     Sample,
-    /// A connected mailbox. Drafting on this route stays disabled.
+    /// A connected mailbox.
     Real,
 }
 

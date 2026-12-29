@@ -176,10 +176,6 @@ fn results_serialize_for_the_native_app() {
         json!([{"state": "limit_reached"}, {"state": "wait_until", "unix": 5}])
     );
     assert_eq!(
-        json!(real_mail_gate()),
-        json!({"enabled": false, "pending": ["retention", "training", "mail_provider_terms"]})
-    );
-    assert_eq!(
         json!(world.client.sign_out(&sample(), &id, &never()).unwrap()),
         json!({"revocation": "confirmed"})
     );

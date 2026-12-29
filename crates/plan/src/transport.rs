@@ -239,6 +239,7 @@ impl HttpTransport {
     fn builder() -> reqwest::ClientBuilder {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .referer(false)
             .connect_timeout(Duration::from_secs(10))
             .user_agent(concat!("Spoke/", env!("CARGO_PKG_VERSION")))

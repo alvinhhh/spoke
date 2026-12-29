@@ -57,13 +57,11 @@ pub use client::{
 };
 pub use error::{BodyShape, Error, ErrorKind, HttpDetail, Recovery, Result};
 pub use host::{AccountKind, ConnectionId, HostId, LocalAccount};
-pub use sample::{
-    ApprovedSample, Draft, PendingReview, RealMailGate, SampleGoal, SamplePreview, SampleThread,
-    real_mail_gate,
-};
+pub use sample::{ApprovedSample, Draft, SampleGoal, SamplePreview, SampleThread};
 pub use secret::{SecretBytes, SecretStore, StoreError};
 pub use session::{
-    ConnectionInfo, ConnectionStatus, ListedModel, Model, Revocation, Session, VerifiedModel,
+    ConnectionInfo, ConnectionStatus, ListedModel, MailPreview, Model, Revocation, Session,
+    VerifiedModel,
 };
 pub use stream::Event;
 pub use transport::{Body, HttpTransport, Limits, Request, Response, Transport, TransportError};
@@ -104,6 +102,6 @@ mod tests {
         fn shared<T: Send + Sync>() {}
         fn movable<T: Send>() {}
         shared::<(PlanClient, Session, CancelToken, HttpTransport)>();
-        movable::<(PendingSignIn, ApprovedSample, Error)>();
+        movable::<(PendingSignIn, ApprovedSample, MailPreview, Error)>();
     }
 }

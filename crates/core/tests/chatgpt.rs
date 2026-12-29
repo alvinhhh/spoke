@@ -8,6 +8,8 @@
 #[allow(dead_code)]
 #[path = "../../plan/tests/protocol/fixture.rs"]
 mod fixture;
+#[path = "chatgpt/mail.rs"]
+mod mail;
 
 use fixture::{
     Gate, HOST_ID, PATIENCE, PROMPT, Reply, Step, World, answer, arm, created, delta,
@@ -351,13 +353,14 @@ fn a_sample_goes_from_sign_in_to_editable_text() {
 }
 
 #[test]
-fn a_real_mailbox_reaches_neither_the_store_nor_the_network() {
+fn a_gmail_mailbox_reaches_neither_the_plan_store_nor_the_network() {
     let mut app = App::new();
     app.engine = None;
     {
         let mut store = spoke_store::Store::open(app.dir.path(), &KEY).unwrap();
         let mut account = store.mailbox("work").unwrap().account.clone();
         account.id = "real".into();
+        account.provider = spoke_model::Provider::Gmail;
         account.email = "someone@real.example".into();
         account.sample = false;
         store.register(account).unwrap();
@@ -378,11 +381,8 @@ fn a_real_mailbox_reaches_neither_the_store_nor_the_network() {
         action["accountId"] = "real".into();
         let state = app.call("status", action.clone());
         assert_eq!(state["status"], "unavailable", "{action}");
-        assert_eq!(state["unavailable"]["reason"], "realMailbox");
-        assert_eq!(
-            state["unavailable"]["pending"],
-            json!(["retention", "training", "mailProviderTerms"])
-        );
+        assert_eq!(state["unavailable"]["reason"], "localOnly");
+        assert_eq!(state["unavailable"]["pending"], json!([]));
     }
     assert_eq!(app.wallet.calls.load(Ordering::SeqCst), 0);
     assert!(app.world.api.server().seen.is_empty());

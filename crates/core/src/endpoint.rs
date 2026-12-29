@@ -68,6 +68,20 @@ enum Action {
         confirm_cloud: bool,
         confirm_billing: bool,
     },
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    PreviewPlan {
+        model: String,
+        draft: Draft,
+        task: Task,
+        instruction: Option<String>,
+    },
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    SubmitPlan {
+        request_id: String,
+        draft: Draft,
+        confirm_cloud: bool,
+        confirm_billing: bool,
+    },
     Check {
         proposal_id: String,
         draft: Draft,
@@ -91,7 +105,11 @@ pub struct Service {
 
 /// The device model already binds the mailbox generation, sending identity and usable thread
 /// content. Add the entire draft, exact provider revisions and the selected model here.
-fn current<'a>(m: &'a Mailbox, draft: &'a Draft, route: &Route) -> Result<(Live<'a>, [u8; 32])> {
+fn current<'a>(
+    m: &'a Mailbox,
+    draft: &'a Draft,
+    route: &impl serde::Serialize,
+) -> Result<(Live<'a>, [u8; 32])> {
     let live = Live::load(m, draft)?;
     if !live.keeps_files()
         || live
@@ -125,6 +143,11 @@ impl Service {
     /// Called while removing a mailbox, under the engine lock.
     pub fn forget(&self, account_id: &str) {
         self.pending.cancel(account_id, None);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    pub(super) fn cancel_plan(&self, account_id: &str) {
+        self.pending.cancel_plan(account_id);
     }
 
     fn run(
@@ -187,21 +210,10 @@ impl Service {
             } => {
                 let route = Route::selected(m)?;
                 route.verify(&endpoint_id)?;
-                let (live, snapshot) = current(m, &draft, &route)?;
-                let order = Order::new(task, instruction.as_deref().unwrap_or_default());
-                let context = Context::gather(&live, &order)?;
-                let prompt = context.prompt(&order);
-                let ticket = Ticket::preview(&draft, snapshot, order, &prompt);
-                let reply = json!({
-                    "accountId": draft.account_id, "threadId": draft.thread_id,
-                    "draftId": draft.id, "sources": context.excerpts(),
-                    "requestId": ticket.id, "expiresAt": ticket.expires,
-                    "endpoint": route.endpoint, "endpointId": endpoint_id,
-                    "loopback": route.endpoint.local(),
-                    "instructions": INSTRUCTIONS, "prompt": prompt,
-                    "sourceIds": context.sources, "omitted": context.omitted,
-                    "withheld": context.withheld, "shortened": context.shortened,
-                });
+                let (ticket, mut reply) = preview(m, &draft, task, instruction, &route)?;
+                reply["loopback"] = route.endpoint.local().into();
+                reply["endpoint"] = value(&route.endpoint)?;
+                reply["endpointId"] = endpoint_id.into();
                 check(cancel)?;
                 self.pending.add(ticket);
                 Ok(reply)
@@ -214,53 +226,74 @@ impl Service {
                 confirm_cloud,
                 confirm_billing,
             } => {
-                // Spend the approval even when validation or the call fails. A concurrent submit
-                // cannot take the in-flight marker. Cancel, setup and disconnect can revoke it.
-                let mut ticket = self.pending.take(&account_id, &request_id, |s| {
-                    matches!(s, Stage::Preview(..))
-                })?;
+                let mut ticket = self.spend(&account_id, &request_id)?;
+                #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+                if ticket.plan.is_some() {
+                    return Err(Error::Denied);
+                }
                 let route = Route::selected(m)?;
                 route.confirm(m, confirm_cloud, confirm_billing)?;
                 route.verify(&endpoint_id)?;
-                let (order, digest) = ticket.start(cancel)?;
-                let prompt = {
-                    let (live, snapshot) = current(m, &draft, &route)?;
-                    let prompt = Context::gather(&live, &order)?.prompt(&order);
-                    ticket.verify(snapshot)?;
-                    if digest != content(&prompt) {
-                        return Err(Error::Conflict);
-                    }
-                    prompt
-                };
-                check(cancel)?;
+                let (order, prompt) = start(&mut ticket, m, &draft, &route, cancel)?;
                 self.pending.add(ticket);
                 drop(state);
                 let result = backend.call(&route.endpoint, api_key, INSTRUCTIONS, &prompt, cancel);
-
+                self.finish(engine, &draft, &request_id, order, result, cancel)
+            }
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            Action::PreviewPlan {
+                model,
+                draft,
+                task,
+                instruction,
+            } => {
+                let route = std::sync::Arc::new(crate::chatgpt::mail::Route::load(m, &model)?);
+                let (mut ticket, mut reply) =
+                    preview(m, &draft, task, instruction, route.as_ref())?;
+                // Reserve this draft before opening the credential store. A newer request or
+                // sign-out can then revoke the reservation while preparation is in progress.
+                let id = ticket.id.clone();
+                ticket.plan = Some(Box::new(pending::PlanRequest {
+                    route: route.clone(),
+                    preview: None,
+                }));
+                let prompt = reply["prompt"].as_str().ok_or(Error::Internal)?;
+                self.pending.add(ticket);
+                drop(state);
+                let prepared = route.prepare(engine, &account_id, cancel, INSTRUCTIONS, prompt);
                 let state = engine.lock()?;
-                let running = self
-                    .pending
-                    .take(&account_id, &request_id, |s| matches!(s, Stage::Calling(_)));
+                let mut ticket = self.spend(&account_id, &id)?;
                 check(cancel)?;
-                let mut ticket = running?;
-                let text = result?;
-                let m = state.store.mailbox(&account_id)?;
-                let (live, snapshot) = current(m, &draft, &Route::selected(m)?)?;
-                ticket.verify(snapshot)?;
-                let message =
-                    review::clean(&text, &m.account, &order.marker).ok_or(Error::Invalid)?;
-                let context = Context::gather(&live, &order)?;
-                let warnings =
-                    review::warnings(&message, &context, &order, !draft.attachments.is_empty());
-                ticket.review(message.clone());
-                let reply = json!({
-                    "proposalId": ticket.id, "expiresAt": ticket.expires,
-                    "text": review::place(&message, live.parts().1), "message": message,
-                    "sourceIds": context.sources, "revision": draft.revision, "warnings": warnings,
-                });
-                check(cancel)?;
+                let (approved_text, identity) = prepared?;
+                ticket.current(state.store.mailbox(&account_id)?, &draft)?;
+                ticket.plan.as_mut().ok_or(Error::Internal)?.preview = Some(approved_text);
+                reply["service"] = "chatgpt".into();
+                reply["model"] = model.into();
+                reply["identity"] = identity;
+                reply["cost"] = crate::chatgpt::COST.into();
                 self.pending.add(ticket);
                 Ok(reply)
+            }
+            #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+            Action::SubmitPlan {
+                request_id,
+                draft,
+                confirm_cloud,
+                confirm_billing,
+            } => {
+                let mut ticket = self.spend(&account_id, &request_id)?;
+                if !confirm_cloud || !confirm_billing {
+                    return Err(Error::Denied);
+                }
+                let plan = ticket.plan.as_mut().ok_or(Error::Denied)?;
+                let route = plan.route.clone();
+                route.verify(m)?;
+                let approved = plan.preview.take().ok_or(Error::Unavailable)?;
+                let (order, _) = start(&mut ticket, m, &draft, route.as_ref(), cancel)?;
+                self.pending.add(ticket);
+                drop(state);
+                let result = route.submit(engine, &account_id, cancel, approved);
+                self.finish(engine, &draft, &request_id, order, result, cancel)
             }
             Action::Check {
                 proposal_id,
@@ -270,8 +303,7 @@ impl Service {
                 let ticket = self
                     .pending
                     .take(&account_id, &proposal_id, |s| matches!(s, Stage::Review(_)))?;
-                let (live, snapshot) = current(m, &draft, &Route::selected(m)?)?;
-                ticket.verify(snapshot)?;
+                let live = ticket.current(m, &draft)?;
                 let Stage::Review(proposed) = ticket.stage else {
                     return Err(Error::Unavailable);
                 };
@@ -294,4 +326,86 @@ impl Service {
             }
         }
     }
+
+    // Spend the approval even if validation or the request fails. A second submission
+    // cannot take the in-flight marker. Cancel, setup and disconnect can revoke it.
+    fn spend(&self, account: &str, request: &str) -> Result<Ticket> {
+        self.pending
+            .take(account, request, |s| matches!(s, Stage::Preview(..)))
+    }
+
+    fn finish(
+        &self,
+        engine: &Engine,
+        draft: &Draft,
+        request_id: &str,
+        order: Order,
+        result: Result<String>,
+        cancel: &Cancel,
+    ) -> Result<Value> {
+        let account_id = &draft.account_id;
+        let state = engine.lock()?;
+        let running = self
+            .pending
+            .take(account_id, request_id, |s| matches!(s, Stage::Calling(_)));
+        check(cancel)?;
+        let mut ticket = running?;
+        let text = result?;
+        let m = state.store.mailbox(account_id)?;
+        let live = ticket.current(m, draft)?;
+        let message = review::clean(&text, &m.account, &order.marker).ok_or(Error::Invalid)?;
+        let context = Context::gather(&live, &order)?;
+        let warnings = review::warnings(&message, &context, &order, !draft.attachments.is_empty());
+        ticket.review(message.clone());
+        let reply = json!({
+            "proposalId": ticket.id, "expiresAt": ticket.expires,
+            "text": review::place(&message, live.parts().1), "message": message,
+            "sourceIds": context.sources, "revision": draft.revision, "warnings": warnings,
+        });
+        check(cancel)?;
+        self.pending.add(ticket);
+        Ok(reply)
+    }
+}
+
+fn preview(
+    m: &Mailbox,
+    draft: &Draft,
+    task: Task,
+    instruction: Option<String>,
+    route: &impl serde::Serialize,
+) -> Result<(Ticket, Value)> {
+    let (live, snapshot) = current(m, draft, route)?;
+    let order = Order::new(task, instruction.as_deref().unwrap_or_default());
+    let context = Context::gather(&live, &order)?;
+    let prompt = context.prompt(&order);
+    let ticket = Ticket::preview(draft, snapshot, order, &prompt);
+    let reply = json!({
+        "accountId": draft.account_id, "threadId": draft.thread_id,
+        "draftId": draft.id, "sources": context.excerpts(),
+        "requestId": ticket.id, "expiresAt": ticket.expires,
+        "instructions": INSTRUCTIONS, "prompt": prompt,
+        "sourceIds": context.sources, "omitted": context.omitted,
+        "withheld": context.withheld, "shortened": context.shortened,
+    });
+
+    Ok((ticket, reply))
+}
+
+fn start(
+    ticket: &mut Ticket,
+    m: &Mailbox,
+    draft: &Draft,
+    route: &impl serde::Serialize,
+    cancel: &Cancel,
+) -> Result<(Order, String)> {
+    let (order, digest) = ticket.start(cancel)?;
+    let (live, snapshot) = current(m, draft, route)?;
+    ticket.verify(snapshot)?;
+    let prompt = Context::gather(&live, &order)?.prompt(&order);
+    if digest != content(&prompt) {
+        return Err(Error::Conflict);
+    }
+    check(cancel)?;
+    Ok((order, prompt))
 }

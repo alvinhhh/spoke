@@ -1,45 +1,9 @@
-//! The only content this crate can send: compiled-in synthetic text.
-//!
-//! No function here accepts free text, a file, an address, or a message. The
-//! app chooses from fixed values, the user approves the exact text shown, and
-//! that same text is what gets sent.
+//! Built-in synthetic conversations and the shared Responses request format.
 
 use crate::{ConnectionId, LocalAccount, TokenUsage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-
-/// Reviews that must finish before real mail could use this route.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PendingReview {
-    /// The plan-usage docs do not say how long content is kept.
-    Retention,
-    /// The plan-usage docs do not say whether content trains models.
-    Training,
-    /// Google and Microsoft mail-data terms need review for this route.
-    MailProviderTerms,
-}
-
-/// Why real mail is unavailable on this route.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub struct RealMailGate {
-    /// Always `false`. There is no switch to enable it.
-    pub enabled: bool,
-    /// What is still unresolved.
-    pub pending: &'static [PendingReview],
-}
-
-/// The state of real-mail support, for display.
-pub const fn real_mail_gate() -> RealMailGate {
-    RealMailGate {
-        enabled: false,
-        pending: &[
-            PendingReview::Retention,
-            PendingReview::Training,
-            PendingReview::MailProviderTerms,
-        ],
-    }
-}
+use std::sync::Arc;
 
 /// A built-in synthetic conversation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -188,7 +152,7 @@ impl SamplePreview {
 #[derive(Debug)]
 pub struct ApprovedSample {
     pub(crate) preview: SamplePreview,
-    pub(crate) served_model: String,
+    pub(crate) served_model: Arc<str>,
 }
 
 /// A finished suggestion.
@@ -224,7 +188,7 @@ impl std::fmt::Debug for Draft {
 
 /// Only documented fields. This route rejects `max_output_tokens`, `metadata`,
 /// `temperature`, and others, and an absent `tools` means no tools.
-fn body(model: &str, instructions: Option<&str>, input: &str) -> Vec<u8> {
+pub(crate) fn body(model: &str, instructions: Option<&str>, input: &str) -> Vec<u8> {
     let mut body = json!({
         "model": model,
         "input": [{"role": "user", "content": input}],
@@ -311,11 +275,5 @@ mod tests {
                 assert!(host.trim_end_matches('.').ends_with(".example"), "{host}");
             }
         }
-    }
-
-    #[test]
-    fn real_mail_has_no_enabled_state() {
-        assert!(!real_mail_gate().enabled);
-        assert_eq!(real_mail_gate().pending.len(), 3);
     }
 }

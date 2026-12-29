@@ -59,7 +59,7 @@ pub enum ErrorKind {
     /// There is no usable session.
     #[error("Sign in to ChatGPT again.")]
     SignInRequired,
-    /// The API refused the credential even after renewing it.
+    /// The API refused the credential.
     #[error("ChatGPT did not accept this session.")]
     CredentialRejected,
     /// Signed in, but the user did not allow plan usage.
@@ -104,9 +104,6 @@ pub enum ErrorKind {
     /// Run the probe for this model first.
     #[error("Check access to this model first.")]
     ModelNotVerified,
-    /// Real mailbox content cannot be sent on this route.
-    #[error("ChatGPT plan drafting is not available for real mail yet.")]
-    RealMailDisabled,
     /// The approval is missing, used, expired, or for something else.
     #[error("This approval is no longer valid. Review the content again.")]
     ApprovalInvalid,
@@ -195,7 +192,7 @@ impl ErrorKind {
             UsagePaused | LocalCapReached => Recovery::AdjustControls,
             UnknownModel | ModelUnavailable | ModelNotVerified => Recovery::ChooseModel,
             ApprovalInvalid => Recovery::ReviewAgain,
-            NotEligible | Restricted | RealMailDisabled | Refused => Recovery::Explain,
+            NotEligible | Restricted | Refused => Recovery::Explain,
             InvalidInput | BindingMismatch | UnsupportedRequest | Configuration | Protocol => {
                 Recovery::Report
             }

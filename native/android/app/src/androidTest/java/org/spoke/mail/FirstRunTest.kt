@@ -1,0 +1,70 @@
+package org.spoke.mail
+
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.text.AnnotatedString
+import androidx.test.core.app.ActivityScenario
+import androidx.test.platform.app.InstrumentationRegistry
+import org.junit.Assume.assumeTrue
+import org.junit.Rule
+import org.junit.Test
+
+/** Exercise the real Activity and the local address lookup without starting authorization. */
+class FirstRunTest {
+    @get:Rule val screen = createEmptyComposeRule()
+
+    private fun field(label: String) = hasText(label) and hasSetTextAction()
+    private fun button(label: String) = screen.onNode(hasText(label) and hasClickAction())
+
+    private fun SemanticsNodeInteraction.submit(value: String) {
+        performTextReplacement(value)
+        performImeAction()
+    }
+
+    private fun awaitNode(matcher: SemanticsMatcher): SemanticsNodeInteraction {
+        screen.waitUntil(20_000) { screen.onAllNodes(matcher).fetchSemanticsNodes().size == 1 }
+        return screen.onNode(matcher)
+    }
+
+    @Test fun manualSetupSurvivesRecreationAndResetsForAnotherAddress() {
+        val target = InstrumentationRegistry.getInstrumentation().targetContext
+        assumeTrue(target.packageName == "org.spoke.mail.devicecheck")
+        check(!BuildConfig.GOOGLE_REGISTERED && BuildConfig.MS_CLIENT.isEmpty())
+
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            val address = field("Email address")
+            val incoming = field("Incoming server")
+            val outgoing = field("Outgoing server")
+            awaitNode(address and isFocused()).assertIsDisplayed()
+            button("Continue").assertIsNotEnabled()
+            screen.onNodeWithText("Try sample inbox").assertDoesNotExist()
+
+            screen.onNode(address).submit("lee@studio")
+            awaitNode(address and SemanticsMatcher.keyIsDefined(SemanticsProperties.Error)).assertIsFocused()
+            screen.onNode(address).submit("lee@studio.example")
+            awaitNode(incoming and isFocused()).submit("imap.studio.example")
+            awaitNode(outgoing and isFocused()).performTextReplacement("smtp.studio.example")
+
+            activity.recreate()
+            awaitNode(incoming).assertTextContains("imap.studio.example")
+            screen.onNode(outgoing).assertTextContains("smtp.studio.example")
+            button("Continue").assertIsEnabled().performClick()
+            awaitNode(field("App password"))
+            screen.onNodeWithText("imap.studio.example").assertExists()
+            screen.onNodeWithText("smtp.studio.example").assertExists()
+            button("Connect").assertIsNotEnabled()
+
+            button("Edit servers").performScrollTo().performClick()
+            awaitNode(incoming).assertTextContains("imap.studio.example")
+            button("Edit").performScrollTo().performClick()
+            awaitNode(address and isFocused()).submit("jo@other.example")
+            val empty = SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString(""))
+            awaitNode(incoming and isFocused()).assert(empty)
+            screen.onNode(outgoing).assert(empty)
+            screen.onNodeWithText("imap.studio.example").assertDoesNotExist()
+            screen.onNodeWithText("smtp.studio.example").assertDoesNotExist()
+            button("Continue").assertIsNotEnabled()
+        }
+    }
+}

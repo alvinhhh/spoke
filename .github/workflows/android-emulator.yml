@@ -34,11 +34,13 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+          # Keep the device cache separate. It lacks the Robolectric runtime used by the JVM tests.
           cache: gradle
           cache-dependency-path: |
             native/android/**/*.gradle.kts
             native/android/gradle.properties
             native/android/gradlew
+            native/android/app/src/emulatorTest/AndroidManifest.xml
       - name: Prepare the Android 15 emulator
         run: |
           test -c /dev/kvm
@@ -58,12 +60,12 @@ jobs:
           cargo install cargo-ndk --locked --version 4.1.2
           scripts/build-rust.sh android-emulator
           test -s target/x86_64-linux-android/release/libspoke.so
-      - name: Test encrypted mail, drafts, scheduled sends and Android Keystore
+      - name: Test account setup, encrypted mail, drafts, scheduled sends and Android Keystore
         working-directory: native/android
         run: |
           ./gradlew --no-daemon --max-workers=2 -Pspoke.emulatorTests=true :app:pixelApi35DebugAndroidTest \
             -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect \
-            -Pandroid.testInstrumentationRunnerArguments.class=org.spoke.mail.SampleSmokeTest,org.spoke.mail.RecoverySmokeTest,org.spoke.mail.RecoveryProcessTest,org.spoke.mail.VaultTest
+            -Pandroid.testInstrumentationRunnerArguments.class=org.spoke.mail.SampleSmokeTest,org.spoke.mail.RecoverySmokeTest,org.spoke.mail.RecoveryProcessTest,org.spoke.mail.VaultTest,org.spoke.mail.FirstRunTest
           python3 - <<'PY'
           from pathlib import Path
           from xml.etree import ElementTree
@@ -74,6 +76,7 @@ jobs:
                   if not any(test.find(tag) is not None for tag in ("failure", "error", "skipped")):
                       passed.add(test.get("name"))
           required = {
+              "manualSetupSurvivesRecreationAndResetsForAnotherAddress",
               "draftAndScheduledSendSurviveAKilledProcessWithoutDuplicates",
               "deliveryDeadlinesSurviveReopenAndCancelIndependently",
               "restoredDeadlineEnqueuesOneNetworkWake",

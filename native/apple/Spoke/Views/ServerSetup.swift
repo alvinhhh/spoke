@@ -390,7 +390,11 @@ struct ServerSetup: View {
     private func goBack() {
         guard canGoBack else {
             if firstAccount && model.signingIn {
-                model.access.cancelSignIn()
+                if connectionInProgress {
+                    task?.cancel()
+                } else {
+                    model.access.cancelSignIn()
+                }
             } else {
                 close()
             }
@@ -424,7 +428,7 @@ struct ServerSetup: View {
             let operation = beginOperation()
             task = Task {
                 defer { if operationID == operation { loading = false } }
-                await finish(connected)
+                await finish(connected, operation: operation)
             }
         } else if addressStep {
             focus = nil
@@ -655,9 +659,10 @@ struct ServerSetup: View {
                 model.signingIn = false
             }
             do {
+                try Task.checkCancellation()
                 let account = try await model.access.connect(value, password: secret, outgoingPassword: separateSecret,
                                                              engine: engine, existing: existing)
-                await finish(account)
+                await finish(account, operation: operation)
             } catch {
                 guard !Task.isCancelled else { return }
                 credentials.clear()
@@ -687,18 +692,19 @@ struct ServerSetup: View {
         }
     }
 
-    private func finish(_ account: MailAccount) async {
-        if firstAccount { model.sheet = .firstServer }
-        // The sign-in is saved. Refresh the list even if the sheet closed during sign-in.
+    private func finish(_ account: MailAccount, operation: UUID) async {
+        if operationID == operation && firstAccount { model.sheet = .firstServer }
+        // Once saved, a late Cancel must still open the inbox. A closed or replaced form
+        // refreshes the account list without taking over navigation.
         do {
             try await Task { try await model.loadAccounts() }.value
         } catch {
-            guard !Task.isCancelled else { return }
+            guard operationID == operation else { return }
             connected = account
             issue = "Signed in, but couldn’t reload the account list."
             return
         }
-        guard !Task.isCancelled else { return }
+        guard operationID == operation else { return }
         model.syncIssues.removeValue(forKey: account.id)
         model.sheet = nil
         model.navigate(.inbox, account: account.id)

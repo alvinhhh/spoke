@@ -1434,6 +1434,23 @@ final class AccountAccessTests: XCTestCase {
         XCTAssertEqual(try secret(account), "app-password")
     }
 
+    func testCancellingTheFirstServerFormStopsTheRequestAndAllowsRetry() async throws {
+        let access = try launch()
+        desk.held = ["connectStandard"]
+        let attempt = Task { try await connect(access) }
+        await wait { desk.calls("connectStandard").count == 1 }
+        attempt.cancel()
+        let result = await code { try await attempt.value }
+        XCTAssertEqual(result, "cancelled")
+        XCTAssertTrue(desk.mailboxes.isEmpty)
+        XCTAssertEqual(keychain.names("account."), [])
+
+        desk.held = []
+        let account = try await connect(access)
+        XCTAssertEqual(desk.mailboxes, [account])
+        XCTAssertEqual(try secret(account), "app-password")
+    }
+
     func testAFailedServerSignInKeepsTheSavedPassword() async throws {
         let access = try launch()
         let ida = try await connect(access)

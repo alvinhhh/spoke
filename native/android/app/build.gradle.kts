@@ -269,8 +269,9 @@ android.sourceSets["main"].assets.srcDir(notices.map { it.destinationDir })
 tasks.named("preBuild").configure { dependsOn(notices) }
 
 dependencies {
+    val composeBom = platform("androidx.compose:compose-bom:2025.10.01")
     implementation("com.google.zxing:core:3.5.4")
-    implementation(platform("androidx.compose:compose-bom:2025.10.01"))
+    implementation(composeBom)
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-core")
     implementation("androidx.activity:activity-compose:1.11.0")
@@ -286,8 +287,10 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.10.2")
     testImplementation("org.robolectric:robolectric:4.16.1")
-    testImplementation(platform("androidx.compose:compose-bom:2025.10.01"))
+    testImplementation(composeBom)
     testImplementation("androidx.compose.ui:ui-test-junit4")
+    androidTestImplementation(composeBom)
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
     androidTestImplementation("androidx.test:runner:1.7.0")
 }

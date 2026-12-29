@@ -6,20 +6,22 @@ struct ContactLookup: ViewModifier {
     let visit: ContactVisit?
     let retry: Int
     @Binding var result: ContactResult?
+    var refreshing = false
     @State private var reading: Request?
 
     private struct Request: Equatable {
         let visit: ContactVisit
         let retry: Int
         let refresh: UInt64
+        let refreshing: Bool
     }
 
     // A sync can finish another page before the current lookup returns.
     // Finish that read and then catch up to the newest refresh.
     private var request: Request? {
         guard let visit else { return nil }
-        if let reading, reading.visit == visit, reading.retry == retry { return reading }
-        return Request(visit: visit, retry: retry, refresh: model.contactRefresh)
+        if !refreshing, let reading, reading.visit == visit, reading.retry == retry { return reading }
+        return Request(visit: visit, retry: retry, refresh: model.contactRefresh, refreshing: refreshing)
     }
 
     func body(content: Content) -> some View {
@@ -29,6 +31,10 @@ struct ContactLookup: ViewModifier {
             guard let current else {
                 reading = nil
                 result = nil
+                return
+            }
+            if current.refreshing {
+                reading = nil
                 return
             }
             let visit = current.visit

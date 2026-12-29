@@ -104,7 +104,7 @@ internal class ContactPreview(contact: ContactSelection, val message: ContactMes
 }
 
 internal class ContactSelection(val source: ContactSource, val info: ContactContext) {
-    val canCompose = validAddress(info.email) && validRecipient(info.email) &&
+    val canCompose = info.email.equals(source.email, ignoreCase = true) && validAddress(info.email) && validRecipient(info.email) &&
         source.owner.addresses.none { it.equals(info.email, ignoreCase = true) }
     val recent = info.recent.filter { it.threadId.isNotBlank() && it.threadId != source.visit.key.threadId }
         .distinctBy { it.threadId }

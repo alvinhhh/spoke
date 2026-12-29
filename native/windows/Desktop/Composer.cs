@@ -162,10 +162,11 @@ internal sealed partial class Workspace
     // Opened by a row (source), the editor leaves the focus to it. Otherwise writing starts at once.
     // Only a draft that was just composed is not stored yet. A chosen address (sender) has to be the one the draft sends from.
     private async Task Edit(Draft draft, Entry? origin = null, CancellationTokenSource? source = null, Func<bool>? here = null, bool stored = true,
-        string? sender = null, Editing? copying = null)
+        string? sender = null, Editing? copying = null, Func<Task<bool>>? confirm = null)
     {
         var store = mail;
         var session = await DraftSession.Open(mail, draft, stored, sender);
+        if (confirm != null && !await confirm()) return;
         // The store can also change while the open draft is being saved. A draft must not open over a store that is gone.
         bool Current() => !closing && store == mail && (source == null || threads.Active(source)) && here?.Invoke() != false;
         if (!Current() || !await Leave(Current, copying) || store != mail) return;

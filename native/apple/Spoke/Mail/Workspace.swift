@@ -205,9 +205,11 @@ final class Workspace {
     var marked = Set<MailKey>()
     // A replacement can retain both the message ID and the sender's display name.
     // Invalidate contact actions immediately. Resolve addresses only after lookup.
-    private var messageVersion: UInt64 = 0
+    private var correspondentVersion: UInt64 = 0
     var messages: [MailMessage] = [] {
-        didSet { messageVersion &+= 1 }
+        didSet {
+            if !ContactVisit.sameCorrespondents(oldValue, messages) { correspondentVersion &+= 1 }
+        }
     }
     private(set) var threadFailure: String?
     private(set) var loadingMessage: MessageLoad?
@@ -3060,6 +3062,15 @@ extension Workspace {
         readerVisible && pendingRead == key && threadFailure == nil && contactSource(for: key) != nil
     }
 
+    // The reader keeps the previous messages on screen during a refresh.
+    // Keep their sidebar in place too, without authorizing any actions.
+    func contactDisplayVisit(for key: MailKey) -> ContactVisit? {
+        if let visit = contactVisit(for: key) { return visit }
+        guard editor == nil, readerVisible, pendingRead == key, threadFailure == nil,
+              !messages.isEmpty else { return nil }
+        return rowContactVisit(for: key)
+    }
+
     func contactVisit(for key: MailKey) -> ContactVisit? {
         #if os(macOS)
         // Drafts can open over an unrelated conversation, including one with
@@ -3076,11 +3087,15 @@ extension Workspace {
         #endif
         // The reader holds its position until the user reveals new mail.
         // A new participant must not become the compose target in the meantime.
-        guard !readerVisible || (pendingRead != key && threadFailure == nil),
-              let (engine, row, account) = contactSource(for: key) else { return nil }
+        guard !readerVisible || (pendingRead != key && threadFailure == nil) else { return nil }
+        return rowContactVisit(for: key)
+    }
+
+    private func rowContactVisit(for key: MailKey) -> ContactVisit? {
+        guard let (engine, row, account) = contactSource(for: key) else { return nil }
         return ContactVisit(store: ObjectIdentifier(engine), account: account, key: key,
                             selection: selectionVersion, source: .row(readerVisible: readerVisible,
-                                sender: row.sender, at: row.at, count: row.count, version: messageVersion))
+                                sender: row.sender, at: row.at, count: row.count, version: correspondentVersion))
     }
 
     // Once opened, a related thread has its own lifetime. Changes to the
@@ -3097,6 +3112,19 @@ extension Workspace {
         contactVisit(for: visit.key) == visit && !selecting && marked.isEmpty && !signingIn &&
             editor == nil && pendingEditor == nil && replyReview == nil && threadDraftIssue == nil &&
             sheet == nil && afterSheet == nil && failure == nil
+    }
+
+    // An accepted click can race the refresh triggered by marking a message read.
+    // Wait for that read, including any newer read that replaced it, before
+    // checking the original recipient and selection again.
+    func validateContactCompose(_ visit: ContactVisit) async throws {
+        while pendingRead == visit.key, readerVisible, let read = threadTask,
+              contactDisplayVisit(for: visit.key) == visit {
+            try Task.checkCancellation()
+            await read.value
+            if read == threadTask { break }
+        }
+        guard !Task.isCancelled, canActOnContact(visit) else { throw CancellationError() }
     }
 
     private func readyForThreadDraft(_ key: MailKey) -> Bool {
@@ -3408,14 +3436,14 @@ extension Workspace {
     func present(_ d: ComposeDraft, existing: Bool = true, prepared: MailProposal? = nil,
                  selectionAtStart: UInt64? = nil, expectedSender: String? = nil, isForward: Bool = false,
                  trackDraftVisit: Bool = false, origin: DraftLocation? = nil,
-                 validate: @MainActor () throws -> Void = {}) async throws {
+                 validate: @MainActor () async throws -> Void = {}) async throws {
         guard let engine, let account = accounts.first(where: { $0.id == d.accountId }), editor == nil else {
             throw MailFailure(code: "wrongAccount")
         }
         let visit = sheetGeneration
         let scope = scopeGeneration
         let sender: String = try await engine.call(.init(op: "identity", accountId: d.accountId, draft: d))
-        try validate()
+        try await validate()
         let options = try await senders(for: account, engine: engine, draftId: existing ? d.id : nil)
         let revoked = options.previousSender?.caseInsensitiveCompare(sender) == .orderedSame
         guard (revoked || options.includes(sender)),
@@ -3432,7 +3460,7 @@ extension Workspace {
                 session.prepared = prepared
             }
         }
-        try validate()
+        try await validate()
         guard self.engine === engine, editor == nil, pendingEditor == nil,
               visit == sheetGeneration, scope == scopeGeneration, accounts.contains(account),
               canPresentEditor(selectionAtStart, savedDraft: trackDraftVisit),

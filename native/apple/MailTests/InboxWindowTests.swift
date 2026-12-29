@@ -1470,6 +1470,55 @@ final class InboxWindowTests: XCTestCase {
         }
     }
 
+    func testEscapeCannotCloseTheReaderWhileTheSenderPickerHandsOffAReply() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let account = try XCTUnwrap(mail.currentAccount)
+        let original = try XCTUnwrap(mail.selection)
+        mail.readSelection()
+
+        // Hold the picker dismissal callback until the key has reached the window.
+        let suite = "reply-handoff-" + UUID().uuidString
+        let settings = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { settings.removePersistentDomain(forName: suite) }
+        settings.set(false, forKey: "readerBesideList")
+        let window = InboxTestWindow(contentRect: NSRect(x: 0, y: 0, width: 1216, height: 772),
+                                     styleMask: [.titled, .closable, .resizable, .fullSizeContentView],
+                                     backing: .buffered, defer: false)
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: DesktopMail().environment(mail).defaultAppStorage(settings))
+        window.orderForLayout()
+        defer { window.close() }
+        try await ready { mail.drawsReader && !mail.messages.isEmpty }
+        let monitor = KeyMonitor.Events()
+        monitor.model = mail
+        let escape = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+            windowNumber: window.windowNumber, context: nil, characters: "\u{1B}", charactersIgnoringModifiers: "\u{1B}",
+            isARepeat: false, keyCode: 53))
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertTrue(window.performKeyEquivalent(with: escape))
+        XCTAssertFalse(mail.readerPresented)
+        mail.readSelection()
+        mail.pendingMode = .reply
+        mail.sheet = .chooseFrom
+        mail.compose(.reply, from: account, address: account.email)
+        try await ready { !mail.working }
+        let pending = try XCTUnwrap(mail.pendingEditor)
+        XCTAssertNil(mail.sheet)
+        try await Task.sleep(for: .milliseconds(120))
+        if let event = monitor.handle(escape, firstResponder: window.firstResponder) {
+            _ = window.performKeyEquivalent(with: event)
+        }
+        XCTAssertTrue(mail.readerPresented)
+        XCTAssertEqual(mail.selection, original)
+        mail.sheetDismissed()
+        XCTAssertTrue(mail.editor === pending.session)
+        await mail.engine?.shutdown()
+    }
+
     func testPendingReplyCannotSurviveLeavingAndReturningDuringDismissal() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -4794,6 +4843,15 @@ final class InboxWindowTests: XCTestCase {
         try await ready { scroll.isHiddenOrHasHiddenAncestor }
         XCTAssertTrue(mail.readerVisible)
         XCTAssertEqual(position, column)
+        try await ready { !mail.messages.isEmpty && mail.contactVisit(for: key) != nil }
+        let before = mail.messages
+        let generation = try XCTUnwrap(mail.beginThreadRead(key, showMobile: false))
+        XCTAssertNil(mail.contactVisit(for: key))
+        try await Task.sleep(for: .milliseconds(120))
+        controller.view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(position, column)
+        mail.finishThreadRead(.success(before), for: key, generation: generation)
+        try await ready { position == column && mail.contactVisit(for: key) != nil }
         XCTAssertTrue(mail.escapeInbox())
         try await ready { !scroll.isHiddenOrHasHiddenAncestor }
         XCTAssertEqual(mail.selection, key)

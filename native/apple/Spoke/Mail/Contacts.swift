@@ -11,6 +11,22 @@ struct ContactVisit: Equatable, Sendable {
     }
     let source: Source
 
+    // Read and star changes can replace a message without changing who it
+    // belongs to. Sender, recipient and folder changes require a fresh lookup.
+    static func sameCorrespondents(_ old: [MailMessage], _ new: [MailMessage]) -> Bool {
+        func isDraft(_ message: MailMessage) -> Bool {
+            message.labels.contains { $0.caseInsensitiveCompare("DRAFT") == .orderedSame }
+        }
+        return old.count == new.count && old.elementsEqual(new) { lhs, rhs in
+            lhs.id == rhs.id && lhs.accountId == rhs.accountId && lhs.threadId == rhs.threadId &&
+                lhs.internetId == rhs.internetId && lhs.at == rhs.at && lhs.folder == rhs.folder &&
+                lhs.from == rhs.from && lhs.senderName == rhs.senderName && lhs.to == rhs.to &&
+                lhs.cc == rhs.cc && lhs.bcc == rhs.bcc &&
+                (lhs.labels == rhs.labels ||
+                    (lhs.labels.contains("SENT") == rhs.labels.contains("SENT") && isDraft(lhs) == isDraft(rhs)))
+        }
+    }
+
     #if os(macOS)
     // The original can supply its own sender immediately. History must come
     // from a separate lookup in the draft's account, even for the same address.
@@ -170,10 +186,10 @@ extension Workspace {
         Task {
             defer { working = false }
             do {
-                guard canActOnContact(visit) else { return }
+                try await validateContactCompose(visit)
                 var draft: ComposeDraft = try await engine.call(.init(op: "compose", accountId: account.id,
                     mode: .new, sender: account.email), lane: .write)
-                guard canActOnContact(visit) else { return }
+                try await validateContactCompose(visit)
                 guard draft.accountId == account.id, draft.threadId == nil, draft.revision == 0,
                       !draft.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                       draft.to.isEmpty, draft.cc.isEmpty, draft.bcc.isEmpty else {
@@ -182,8 +198,10 @@ extension Workspace {
                 draft.to = recipient.address
                 try await present(draft, existing: false, selectionAtStart: visit.selection,
                                   expectedSender: account.email) {
-                    guard self.canActOnContact(visit) else { throw CancellationError() }
+                    try await self.validateContactCompose(visit)
                 }
+            } catch is CancellationError {
+                return
             } catch {
                 if canActOnContact(visit) { show(error, fallback: "Couldn’t start a new message.") }
             }

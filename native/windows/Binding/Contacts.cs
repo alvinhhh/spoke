@@ -75,6 +75,19 @@ public readonly record struct ContactSpeaker(string? Email, string? Name)
     }
 }
 
+// An action that is still being prepared belongs to one view of a contact. Showing the same row
+// with a new read or star state continues that view. Any other change starts another, and so does coming back.
+public sealed class ContactView(Row row, ContactSpeaker? speaker, long generation, long selection, bool reading)
+{
+    public ContactView Continue(Row next, ContactSpeaker? contact, long page, long version, bool inReader)
+    {
+        if (speaker == contact && generation == page && selection == version && reading == inReader &&
+            (ReferenceEquals(row, next) || row with { Unread = next.Unread, Starred = next.Starred } == next))
+            return this;
+        return new(next, contact, page, version, inReader);
+    }
+}
+
 public sealed partial class Mail
 {
     public async Task<Message[]> RelatedMessages(ThreadKey source, ContactProfile profile, ContactThread item,

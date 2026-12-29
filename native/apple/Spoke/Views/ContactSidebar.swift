@@ -53,7 +53,8 @@ struct ContactSidebar: View {
 
     @ViewBuilder private var selectionSidebar: some View {
         let row = model.marked.isEmpty && !model.selecting ? model.selectedRow : nil
-        let visit = pane == .opens ? nil : row.flatMap { model.contactVisit(for: $0.id) }
+        let visit = pane == .opens ? nil : row.flatMap { model.contactDisplayVisit(for: $0.id) }
+        let refreshing = visit.map { model.isOpeningContact($0.key) } ?? false
         let showContact = pane == .contact && result?.canDisplay(for: visit, messages: model.messages) == true
         let scope = model.openActivityScope(accountId: model.accountId, revision: activity.revision)
         VStack(spacing: 0) {
@@ -108,6 +109,7 @@ struct ContactSidebar: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .id(row.id)
+                .disabled(refreshing)
             } else if model.rows.isEmpty, activity.visible(in: scope) {
                 Button("Recent opens") { pane = .opens }
                     .buttonStyle(QuietButton()).padding(.top, 12)
@@ -120,7 +122,8 @@ struct ContactSidebar: View {
         .background(MailColor.sidebar)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Conversation sidebar")
-        .modifier(ContactLookup(visit: pane == .contact ? visit : nil, retry: retry, result: $result))
+        .modifier(ContactLookup(visit: pane == .contact ? visit : nil, retry: retry, result: $result,
+                                refreshing: refreshing))
         .modifier(OpenActivityLookup(session: activity, accountId: model.accountId,
                                      opened: pane == .opens, refresh: activityRefresh))
         .onChange(of: activity.visible(in: scope)) { _, visible in
@@ -188,6 +191,7 @@ struct ContactSidebar: View {
                     .padding(.bottom, 2)
             }
             Button {
+                guard model.contactVisit(for: visit.key) == visit else { return }
                 NSPasteboard.general.clearContents()
                 NSPasteboard.general.setString(contact.email, forType: .string)
                 model.announce("Email address copied")

@@ -70,7 +70,8 @@ struct MobileContact: View {
 
     var body: some View {
         let row = model.marked.isEmpty && !model.selecting ? model.selectedRow : nil
-        let visit = row.flatMap { model.contactVisit(for: $0.id) }
+        let visit = row.flatMap { model.contactDisplayVisit(for: $0.id) }
+        let refreshing = visit.map { model.isOpeningContact($0.key) } ?? false
         let current = result?.visit == visit ? result : nil
         let contact = current?.contact
         let failed = current?.failed == true
@@ -136,8 +137,9 @@ struct MobileContact: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .id(visit?.key)
+            .disabled(!opens && refreshing)
             if !opens, pinCompose, let visit, let contact {
-                compose(contact, visit: visit).disabled(failed)
+                compose(contact, visit: visit).disabled(failed || refreshing)
                     .padding(.horizontal, 18).padding(.vertical, 8)
             }
         }
@@ -145,7 +147,8 @@ struct MobileContact: View {
         .background(MailColor.paper)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Contact")
-        .modifier(ContactLookup(visit: opens ? nil : visit, retry: retry, result: $result))
+        .modifier(ContactLookup(visit: opens ? nil : visit, retry: retry, result: $result,
+                                refreshing: refreshing))
         .modifier(OpenActivityLookup(session: activity, accountId: model.accountId,
                                      opened: showingOpens, refresh: activityRefresh))
         .onChange(of: activity.visible(in: scope)) { _, visible in

@@ -300,6 +300,8 @@ struct DesktopMail: View {
         let drafts = model.sheet == .drafts
         let reading = !split && (model.drawsReader || model.readerEditor != nil) && model.selectedRow != nil
         let replying = model.editor?.replyThread != nil
+        // The sender sheet can return focus to the window before its dismissal opens the editor.
+        let composing = replying || model.pendingEditor != nil
         let detached = replying && model.readerEditor == nil
         GeometryReader { layout in
             // Preserve the user's wide layout when a smaller window needs the room for the message.
@@ -334,12 +336,12 @@ struct DesktopMail: View {
                         .background(MailColor.sidebar)
                         .overlay(alignment: .trailing) { sidebarEdge }
                         .padding(.top, columns.rail ? DesktopColumns.bar : 0)
-                        .disabled(replying)
+                        .disabled(composing)
                     }
                     VStack(spacing: 0) {
                         if !showReader || columns.center < DesktopColumns.sideBySide {
                             navigation(reading, columns: columns, contact: contact, empty: empty)
-                                .disabled(replying)
+                                .disabled(composing)
                             if activatingSearch && !reading && !replying {
                                 SearchRefinements(editingSender: $editingSender, onApply: activateSearch, onLeave: leaveSearch)
                                     .frame(maxWidth: .infinity, alignment: .trailing)
@@ -396,13 +398,13 @@ struct DesktopMail: View {
                     if contact.wrappedValue && !drafts {
                         ContactSidebar(activity: activity) { contact.wrappedValue = false }
                             .frame(width: columns.right)
-                            .disabled(replying || hideContact)
+                            .disabled(composing || hideContact)
                             .overlay(alignment: .leading) { if !hideContact { sidebarEdge } }
                             .opacity(hideContact ? 0 : 1)
                             .accessibilityHidden(hideContact)
                     }
                 }
-                if showShortcuts && !replying && !drafts && model.marked.isEmpty && !model.selecting {
+                if showShortcuts && !composing && !drafts && model.marked.isEmpty && !model.selecting {
                     shortcuts(reading)
                 }
             }
@@ -593,14 +595,16 @@ struct DesktopMail: View {
             if columns.rail { sidebarControls }
             if !mailboxes { mailboxToggle }
             if reading {
-                Button { model.readerPresented = false } label: {
+                Button {
+                    if model.pendingEditor == nil { model.readerPresented = false }
+                } label: {
                     HStack(spacing: 7) {
                         Image(systemName: "chevron.left").font(.system(size: 11, weight: .semibold))
                         Text(model.heading).font(.system(size: 13, weight: .medium))
                     }.padding(.horizontal, 8).frame(height: 28).contentShape(Rectangle())
                 }
                 .buttonStyle(QuietButton()).accessibilityLabel("Back to " + model.heading)
-                .keyboardShortcut(model.editor == nil ? KeyboardShortcut(.escape, modifiers: []) : nil)
+                .keyboardShortcut(model.editor == nil && model.pendingEditor == nil ? KeyboardShortcut(.escape, modifiers: []) : nil)
                 .help("Back  Esc")
             } else if inboxViews && width >= 410 {
                 InboxViewMenu().padding(.leading, min(22, max(10, floor(columns.center * 0.01) + 10)))

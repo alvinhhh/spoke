@@ -407,6 +407,96 @@ final class ContactTests: XCTestCase {
         XCTAssertTrue(mail.canActOnContact(try XCTUnwrap(current?.visit)))
     }
 
+    func testNewMessageClickSurvivesAnUnchangedReadButNotAChangeOfRecipient() async throws {
+        let (mail, engine) = try await sample()
+        mail.messages = try await engine.call(.init(op: "thread", accountId: quote.accountId,
+                                                    threadId: quote.threadId))
+        mail.readerPresented = true
+        let loaded = try await mail.contactContext(quote)
+        let contact = try XCTUnwrap(loaded)
+        mail.writeTo(contact, for: quote)
+        XCTAssertTrue(mail.working)
+        mail.open(quote)
+        XCTAssertNil(mail.contactVisit(for: quote))
+        try await settle(mail)
+        let editor = try XCTUnwrap(mail.editor)
+        XCTAssertEqual(editor.draft.to, contact.email)
+        XCTAssertEqual(editor.draft.accountId, quote.accountId)
+        XCTAssertNil(editor.draft.threadId)
+        mail.editor = nil
+
+        mail.writeTo(contact, for: quote)
+        XCTAssertTrue(mail.working)
+        let generation = try XCTUnwrap(mail.beginThreadRead(quote, showMobile: false))
+        let replacement = try mail.messages.map { message in
+            let data = try JSONEncoder().encode(message)
+            var record = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            record["from"] = "replacement@paper.example"
+            return try JSONDecoder().decode(MailMessage.self, from: JSONSerialization.data(withJSONObject: record))
+        }
+        mail.finishThreadRead(.success(replacement), for: quote, generation: generation)
+        try await settle(mail)
+        XCTAssertNil(mail.editor)
+    }
+
+    func testVisibleContactSurvivesRefreshButCantActUntilTheReadSucceeds() async throws {
+        let (mail, engine) = try await sample()
+        mail.messages = try await engine.call(.init(op: "thread", accountId: quote.accountId,
+                                                    threadId: quote.threadId))
+        mail.readerPresented = true
+        let loaded = try await mail.contactContext(quote)
+        let contact = try XCTUnwrap(loaded)
+        let visit = try XCTUnwrap(contact.visit)
+        let first = try XCTUnwrap(mail.beginThreadRead(quote, showMobile: false))
+        XCTAssertEqual(mail.contactDisplayVisit(for: quote), visit)
+        XCTAssertNil(mail.contactDisplayVisit(for: MailKey(accountId: "personal", threadId: quote.threadId)))
+        XCTAssertNil(mail.contactVisit(for: quote))
+        XCTAssertFalse(mail.canActOnContact(visit))
+        mail.writeTo(contact, for: quote)
+        mail.openRelated(try XCTUnwrap(contact.recent.first), for: quote)
+        XCTAssertFalse(mail.working)
+        XCTAssertNil(mail.relatedThread)
+
+        let next = try XCTUnwrap(mail.beginThreadRead(quote, showMobile: false))
+        mail.finishThreadRead(.success(mail.messages), for: quote, generation: first)
+        XCTAssertEqual(mail.contactDisplayVisit(for: quote), visit)
+        XCTAssertFalse(mail.canActOnContact(visit))
+        var updated = mail.messages
+        updated[0].unread.toggle()
+        mail.finishThreadRead(.success(updated), for: quote, generation: next)
+        XCTAssertEqual(mail.contactVisit(for: quote), visit)
+        XCTAssertTrue(mail.canActOnContact(visit))
+
+        let retry = try XCTUnwrap(mail.beginThreadRead(quote, showMobile: false))
+        mail.finishThreadRead(.failure(MailFailure(code: "storage")), for: quote, generation: retry)
+        XCTAssertNil(mail.contactDisplayVisit(for: quote))
+        XCTAssertFalse(mail.canActOnContact(visit))
+    }
+
+    func testContactIdentityTracksParticipantsAndDeliveryLabelsButIgnoresStars() async throws {
+        let (mail, engine) = try await sample()
+        let rows: [MailMessage] = try await engine.call(.init(op: "thread", accountId: quote.accountId,
+                                                              threadId: quote.threadId))
+        let original = try XCTUnwrap(rows.first)
+        let encoded = try JSONEncoder().encode(original)
+        func changed(_ field: String, to value: Any) throws -> MailMessage {
+            var record = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+            record[field] = value
+            return try JSONDecoder().decode(MailMessage.self, from: JSONSerialization.data(withJSONObject: record))
+        }
+        let plain = try changed("labels", to: ["INBOX"])
+        XCTAssertTrue(ContactVisit.sameCorrespondents([original], [try changed("starred", to: !original.starred)]))
+        XCTAssertTrue(ContactVisit.sameCorrespondents([plain], [try changed("labels", to: ["STARRED"])]))
+        for value in ["SENT", "Draft", "DRAFT"] {
+            XCTAssertFalse(ContactVisit.sameCorrespondents([plain], [try changed("labels", to: [value])]))
+        }
+        for field in ["to", "cc", "bcc"] {
+            XCTAssertFalse(ContactVisit.sameCorrespondents([original], [try changed(field, to: ["other@paper.example"])]))
+        }
+        XCTAssertFalse(ContactVisit.sameCorrespondents([plain], [try changed("folder", to: "trash")]))
+        XCTAssertNil(mail.contactDisplayVisit(for: MailKey(accountId: "personal", threadId: quote.threadId)))
+    }
+
     func testNewMessageMustBeRevealedBeforeContactActionsResume() async throws {
         let (mail, engine) = try await sample()
         let rows: [MailMessage] = try await engine.call(.init(op: "thread", accountId: quote.accountId,
@@ -425,6 +515,7 @@ final class ContactTests: XCTestCase {
         XCTAssertFalse(mail.isOpeningContact(quote))
         XCTAssertEqual(mail.messages.count, 1)
         XCTAssertNil(mail.contactVisit(for: quote))
+        XCTAssertNil(mail.contactDisplayVisit(for: quote))
         mail.writeTo(old, for: quote)
         XCTAssertFalse(mail.working)
         mail.revealLatest()

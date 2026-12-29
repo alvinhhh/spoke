@@ -31,6 +31,27 @@ internal static class ContactTests
         That(ContactSpeaker.From(owner, listed, null)?.Matches(changed, profile.Email) == false &&
             ContactSpeaker.From(owner, listed with { Sender = profile.Email }, null)?.Matches(changed) == false,
             "A name-only refresh cannot replace a presented address, and a listed address must match");
+        var view = new ContactView(listed, original, 1, 1, true);
+        ContactView View(Row row, ContactSpeaker? speaker, long generation = 1, long selection = 1, bool reading = true) =>
+            view.Continue(row, speaker, generation, selection, reading);
+        var flagged = View(listed with { Unread = true }, original);
+        That(ReferenceEquals(flagged, view) &&
+            ReferenceEquals(flagged.Continue(listed with { Starred = true }, original, 1, 1, true), view),
+            "Read and star refreshes continue the same contact view");
+        foreach (var (next, change) in new[]
+        {
+            (View(listed, refreshed), "sender"), (View(listed, null), "unidentified sender"),
+            (View(listed with { AccountId = "home" }, original), "account"),
+            (View(listed with { ThreadId = "other" }, original), "conversation"),
+            (View(listed with { Sender = "Other" }, original), "listed name"),
+            (View(listed with { At = 11, Count = 2 }, original), "new message"),
+            (View(listed, original, generation: 2), "list"), (View(listed, original, selection: 2), "selection"),
+            (View(listed, original, reading: false), "reader")
+        })
+        {
+            That(!ReferenceEquals(view, next) && !ReferenceEquals(next.Continue(listed, original, 1, 1, true), view),
+                $"A changed {change} ends the contact view, even after returning to the same details");
+        }
         That(changed.Recent[0] == other && profile.Owns(other) && !changed.Owns(other),
             "A delayed history action cannot transfer to another contact sharing the same conversation");
         var sent = open with { From = owner.Email, Labels = ["SENT"], To = [owner.Aliases[0], replacement.From] };

@@ -1484,27 +1484,43 @@ internal class Mailbox(
         if (key != null && filter != null && filter != accountId) return
         clearCompose(keepReminder = true)
         val version = composeVersion
+        var verifiedVersion = contact?.source?.version
         fun current() = scope.isActive && version == composeVersion && editor == null &&
             this.account(accountId) == account && (key == null || opened == key) &&
-            (contact == null || contact.source == contactSource())
-        fun ask(options: List<String>) {
-            if (!current()) return
+            (contact == null || contact.source.copy(version = page?.version) == contactSource())
+        // Only an accepted tap may outlive its list version. The store can be ahead
+        // of the reader, so confirm the original address without taking a new target.
+        suspend fun confirmed(): Boolean {
+            if (!current()) return false
+            if (contact == null) return true
+            while (verifiedVersion != page?.version) {
+                val source = contact.source.copy(version = page?.version)
+                val checked = readContact(source)
+                if (!current()) return false
+                if (source.version != page?.version) continue
+                if (checked == null) return false
+                verifiedVersion = source.version
+            }
+            return true
+        }
+        suspend fun ask(options: List<String>) {
+            if (!confirmed()) return
             senderChoice = SenderChoice(options, newMessage = mode == Mode.new) {
                 if (current() && it in options) startEditor(accountId, mode, it, contact = contact)
             }
         }
         prepareEditor(version) {
-            if (!current()) return@prepareEditor
+            if (!confirmed()) return@prepareEditor
             if ((mode == Mode.new || choose) && sender == null && account.usesGmailSenders) {
                 val options = engine.senderOptions(account).addresses
-                if (!current()) return@prepareEditor
                 if (choose || options.size > 1) { ask(options); return@prepareEditor }
+                if (!confirmed()) return@prepareEditor
             }
             try {
                 val reply = if (!fresh && key != null && (mode == Mode.reply || mode == Mode.replyAll))
                     engine.beginReply(key, mode, sender) else null
                 val created = reply?.draft ?: engine.compose(accountId, mode, key?.threadId, sender)
-                if (!current()) return@prepareEditor
+                if (!confirmed()) return@prepareEditor
                 val draft = if (contact == null) created else {
                     if (created.threadId != null || created.to.isNotBlank() || created.cc.isNotBlank() || created.bcc.isNotBlank())
                         throw MailError("conflict")

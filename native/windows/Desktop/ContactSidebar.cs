@@ -22,15 +22,17 @@ internal sealed partial class Workspace
     private (ThreadKey Key, ContentDialog? Viewer)? contactPreview;
     private bool contactVisible;
     private ContactVisit? contactVisit;
+    private Task contactLoad = Task.CompletedTask;
     private (long Generation, long Selection, ThreadKey Key)? contactFocus;
 
-    private sealed class ContactVisit(Mail store, CancellationToken lifetime, long generation, Row row, ContactSpeaker? speaker)
+    private sealed class ContactVisit(Mail store, CancellationToken lifetime, long generation, Row row, ContactSpeaker? speaker, ContactView view)
     {
         public readonly Mail Store = store;
         public readonly CancellationToken Lifetime = lifetime;
         public readonly long Generation = generation;
         public readonly Row Row = row;
         public readonly ContactSpeaker? Speaker = speaker;
+        public ContactView View = view;
         public string? PresentedEmail;
         public ContactProfile? Profile;
         public FollowUp[]? Reminders;
@@ -106,11 +108,11 @@ internal sealed partial class Workspace
         }
     }
 
-    private ContactSpeaker? DisplayedSpeaker(Row row)
-    {
-        bool readingThread = (panes || detail) && shown?.Thread == row.Key && (!panes || list.SelectedItems.Count <= 1);
-        return ContactSpeaker.From(Owner(row.AccountId), row, readingThread ? ContactMessages() : null);
-    }
+    private bool ReadingContact(Row row) =>
+        (panes || detail) && shown?.Thread == row.Key && (!panes || list.SelectedItems.Count <= 1);
+
+    private ContactSpeaker? DisplayedSpeaker(Row row) =>
+        ContactSpeaker.From(Owner(row.AccountId), row, ReadingContact(row) ? ContactMessages() : null);
 
     private bool OnContact(ContactVisit visit) => contactVisit == visit && visit.Store == mail &&
         !visit.Lifetime.IsCancellationRequested && visit.Generation == results.Generation &&
@@ -133,10 +135,12 @@ internal sealed partial class Workspace
         }
         var row = ContactRow();
         var speaker = row == null ? null : DisplayedSpeaker(row);
+        ContactView? view = null;
         string? presentedEmail = null;
         if (row != null && contactVisit is { } current && current.Store == mail && !current.Lifetime.IsCancellationRequested &&
             current.Generation == results.Generation && current.Row.Key == row.Key && current.Speaker == speaker)
         {
+            view = current.View = current.View.Continue(row, speaker, results.Generation, results.SelectionVersion, ReadingContact(row));
             if (ReferenceEquals(current.Row, row))
             {
                 if (current.Reminders != null && current.Editable != (Conversation == row.Key)) DrawContact(current);
@@ -153,7 +157,8 @@ internal sealed partial class Workspace
         if (contactScroll.VerticalOffset > 0) contactScroll.ChangeView(null, 0, null, true);
         contactScroll.Content = null;
         if (row == null) return;
-        contactVisit = new(mail, work.Token, results.Generation, row, speaker) { PresentedEmail = presentedEmail };
+        view ??= new(row, speaker, results.Generation, results.SelectionVersion, ReadingContact(row));
+        contactVisit = new(mail, work.Token, results.Generation, row, speaker, view) { PresentedEmail = presentedEmail };
         InvalidateContactContext();
     }
 
@@ -161,7 +166,7 @@ internal sealed partial class Workspace
     {
         if (contactVisit is not { } visit || !OnContact(visit)) return;
         var source = contactReads.Start();
-        _ = Run(() => LoadContact(visit, source));
+        contactLoad = Run(() => LoadContact(visit, source));
     }
 
     private async Task LoadContact(ContactVisit visit, CancellationTokenSource source)
@@ -366,7 +371,19 @@ internal sealed partial class Workspace
     {
         if (preparing || !OnContact(visit) || visit.Profile != profile) return;
         var account = Owner(visit.Row.AccountId);
-        bool Here() => OnContact(visit) && visit.Profile?.Email == profile.Email && accounts.Contains(account);
+        var view = visit.View;
+        var place = (results.Generation, results.SelectionVersion, panes, detail);
+        // A new read or star state replaces the visit, but not its view.
+        bool Here() => contactVisit is { } now && now.View == view && OnContact(now) && accounts.Contains(account) &&
+            place == (results.Generation, results.SelectionVersion, panes, detail);
+        bool Ready() => Here() && contactLoad.IsCompleted && contactVisit?.Profile?.Email == profile.Email;
+        // Until it is read again, a refreshed contact is neither confirmed nor changed.
+        async Task<bool> Confirmed()
+        {
+            while (Here() && !contactLoad.IsCompleted) await contactLoad;
+            return Ready();
+        }
+        bool declined = false;
         preparing = true;
         draftReads.Cancel();
         try
@@ -376,13 +393,25 @@ internal sealed partial class Workspace
             {
                 if (!Here()) return null;
                 var address = choices.Length == 1 ? choices[0] : await ChooseSender(choices);
+                declined = address == null;
                 return Here() ? sender = address : null;
             }
-            if (account.LooksUpSenders && await ChooseAddress((await visit.Store.SenderOptions(account)).Addresses) == null) return;
-            var draft = await Composition.Start(visit.Store, account, ComposeMode.New, null, sender, ChooseAddress);
-            if (draft == null || !Here()) return;
-            await Edit(draft with { To = profile.Email }, Under, here: Here, stored: false, sender: sender);
-            if (composer?.Session.Current.Id == draft.Id && visit.Store == mail) CloseSidebarOverlays();
+            Draft? draft = null;
+            if (!account.LooksUpSenders || await ChooseAddress((await visit.Store.SenderOptions(account)).Addresses) != null)
+                draft = await Composition.Start(visit.Store, account, ComposeMode.New, null, sender, ChooseAddress);
+            if (draft != null && await Confirmed())
+            {
+                await Edit(draft with { To = profile.Email }, Under, here: Ready, stored: false, sender: sender, confirm: Confirmed);
+                if (composer?.Session.Current.Id == draft.Id && visit.Store == mail)
+                {
+                    CloseSidebarOverlays();
+                    return;
+                }
+            }
+            // Leaving or canceling needs no explanation. A contact that changed or failed to load does.
+            if (!declined && visit.Store == mail && ContactRow()?.Key == visit.Row.Key &&
+                place == (results.Generation, results.SelectionVersion, panes, detail))
+                Notify("Couldn’t confirm this contact. Try again.");
         }
         finally { preparing = false; }
     }

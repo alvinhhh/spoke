@@ -1,5 +1,7 @@
 package org.spoke.mail
 
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -7,6 +9,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
@@ -360,6 +363,108 @@ class ContactsTest {
         assertTrue(host.fake.operations("queue").isEmpty())
     }
 
+    // Contact decoding runs off the test dispatcher. Join only the work started by this tap.
+    private suspend fun TestScope.finishTap(tap: () -> Unit) {
+        val scope = backgroundScope.coroutineContext.job
+        val existing = scope.children.toSet()
+        tap()
+        scope.children.filterNot { it in existing }.toList().joinAll()
+        runCurrent()
+    }
+
+    @Test fun acceptedSenderChoiceSurvivesAnUnrelatedRefreshButAnOldTapDoesNot() = runTest {
+        val host = testHost()
+        val vm = mailbox(host, gmail = true)
+        val contact = vm.readContact(vm.contactSource()!!)!!
+        vm.composeContact(contact); runCurrent()
+        val choice = vm.senderChoice!!
+        host.fake.changed(listOf(other))
+        vm.reload(); runCurrent()
+        assertNotEquals(contact.source.version, vm.contactSource()!!.version)
+        vm.composeContact(contact); runCurrent()
+        assertSame(choice, vm.senderChoice)
+        finishTap { choice.choose(alternate) }
+        val editor = checkNotNull(vm.editor)
+        assertEquals(work.accountId, editor.draft.accountId)
+        assertEquals(alternate, editor.from)
+        assertEquals(recipient, editor.draft.to)
+        choice.choose(choice.options.first()); runCurrent()
+        assertSame(editor, vm.editor)
+        assertEquals(1, host.fake.operations("compose").size)
+    }
+
+    @Test fun senderChoiceRejectsAChangedAddressBeforeTheReaderCatchesUp() = runTest {
+        val host = testHost()
+        val vm = mailbox(host, gmail = true)
+        val contact = vm.readContact(vm.contactSource()!!)!!
+        vm.composeContact(contact); runCurrent()
+        val choice = vm.senderChoice!!
+        val original = vm.messages.last()
+        val replacement = "another@example.org"
+        host.fake.deliver(original.copy(from = "Jo <$replacement>"))
+        host.fake.answers["contactContext"] = JsonObject(context.jsonObject + ("email" to JsonPrimitive(replacement)))
+        vm.reload(); runCurrent()
+        assertEquals(original, vm.messages.last())
+        assertNotEquals(contact.source.version, vm.contactSource()!!.version)
+        finishTap { choice.choose(alternate) }
+        assertNull(vm.editor)
+        assertTrue(host.fake.operations("compose").isEmpty())
+    }
+
+    @Test fun sameMessageAndDisplayNameCannotMoveASenderChoiceToAnotherAddress() = runTest {
+        val host = testHost()
+        val vm = mailbox(host, gmail = true)
+        val contact = vm.readContact(vm.contactSource()!!)!!
+        vm.composeContact(contact); runCurrent()
+        val choice = vm.senderChoice!!
+        val visible = launch { vm.foreground() }
+        runCurrent()
+        val original = vm.messages.last()
+        host.fake.deliver(original.copy(from = "Jo <another@example.org>"))
+        advanceTimeBy(2500); runCurrent()
+        visible.cancelAndJoin()
+        val current = vm.contactSource()!!
+        assertSame(contact.source.visit, current.visit)
+        assertEquals(contact.source.messageId, current.messageId)
+        assertEquals(original.senderName, vm.messages.last().senderName)
+        assertNotEquals(contact.source.email, current.email)
+        finishTap { choice.choose(alternate) }
+        assertNull(vm.editor)
+        assertTrue(host.fake.operations("compose").isEmpty())
+    }
+
+    @Test fun composeWaitingForADraftRechecksTheTargetAfterRefreshOrReopening() = runTest {
+        val io = object : CoroutineDispatcher() {
+            var holdNext = false
+            lateinit var pending: Runnable
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                if (holdNext) { holdNext = false; pending = block } else block.run()
+            }
+        }
+        for (reopen in listOf(false, true)) {
+            val host = TestHost(backgroundScope, io) { 0 }
+            val vm = mailbox(host)
+            val contact = vm.readContact(vm.contactSource()!!)!!
+            finishTap {
+                io.holdNext = true
+                vm.composeContact(contact); runCurrent()
+                assertFalse(io.holdNext)
+                assertTrue(host.fake.operations("compose").isEmpty())
+                host.fake.changed(listOf(other))
+                vm.reload(); runCurrent()
+                assertNotEquals(contact.source.version, vm.contactSource()!!.version)
+                if (reopen) {
+                    vm.open(other); runCurrent()
+                    vm.open(work); runCurrent()
+                    assertNotSame(contact.source.visit, vm.visit)
+                }
+                io.pending.run()
+            }
+            assertEquals(1, host.fake.operations("compose").size)
+            if (reopen) assertNull(vm.editor) else assertEquals(recipient, vm.editor?.draft?.to)
+        }
+    }
+
     @Test fun composeRejectsAnUnexpectedEnvelopeOrAccount() = runTest {
         val host = testHost()
         val vm = mailbox(host)
@@ -383,7 +488,8 @@ class ContactsTest {
         val host = testHost()
         val vm = mailbox(host, gmail = true)
         val source = vm.contactSource()!!
-        for (address in listOf(source.owner.email.uppercase(), "a@example.org,b@example.org", "Jo <jo@example.org>", "x\r\nBcc: a@example.org")) {
+        for (address in listOf("another@example.org", source.owner.email.uppercase(), "a@example.org,b@example.org",
+            "Jo <jo@example.org>", "x\r\nBcc: a@example.org")) {
             vm.composeContact(ContactSelection(source, ContactContext("Jo", address, emptyList(), emptyList())))
             runCurrent()
             assertNull(vm.senderChoice)
@@ -391,7 +497,8 @@ class ContactsTest {
         vm.composeContact(vm.readContact(source)!!)
         runCurrent()
         val choice = vm.senderChoice!!
-        vm.open(other)
+        vm.open(other); runCurrent()
+        vm.open(work); runCurrent()
         choice.choose(alternate); runCurrent()
         assertNull(vm.editor)
         assertTrue(host.fake.operations("compose").isEmpty())

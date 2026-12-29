@@ -1,6 +1,6 @@
 # Verification matrix
 
-29 December 2026. The private Mac, iOS and Windows packages use [309cd74e](https://github.com/alvinhhh/spoke/tree/309cd74e25652bd68b3426cfc99d75f889e2b3c0). The Android update uses [d53198b1](https://github.com/alvinhhh/spoke/tree/d53198b185709ca2810de5141b58f16faeff5761). Tests used synthetic mail. No production mailbox was connected.
+29 December 2026. The private Mac and iOS packages use [309cd74e](https://github.com/alvinhhh/spoke/tree/309cd74e25652bd68b3426cfc99d75f889e2b3c0). The Android update uses [d53198b1](https://github.com/alvinhhh/spoke/tree/d53198b185709ca2810de5141b58f16faeff5761). The Windows installer and portable ZIP use [ded40452](https://github.com/alvinhhh/spoke/tree/ded404523ada4907d2f7b2869e7bee813886f54d). Tests used synthetic mail. No production mailbox was connected.
 
 | Platform | Package | Verified | Still to test |
 |---|---|---|---|
@@ -11,14 +11,14 @@
 
 ## Native tests
 
-[All five CI jobs](https://github.com/alvinhhh/spoke/actions/runs/52503110875) passed on d53198b1. The runners built their own copies from source.
+[All five CI jobs](https://github.com/alvinhhh/spoke/actions/runs/52508078295) passed on ded40452. The runners built their own copies from source.
 
-- **Mac** — [1,053 tests](https://github.com/alvinhhh/spoke/actions/runs/52503110875/job/162429772330) passed. Return, the command palette and the reply button open the same editor. Tests cover keyboard focus, sender selection, draft recovery and rapid clicks on Done.
-- **iOS** — [82 simulator tests](https://github.com/alvinhhh/spoke/actions/runs/52503110875/job/162429772883) passed. [Inbox tests](../native/apple/MobileTests/InboxFlowTests.swift) cover late search results, background saves, swipes and reply identity.
+- **Mac** — [1,053 tests](https://github.com/alvinhhh/spoke/actions/runs/52508078295/job/162446549996) passed. Return, the command palette and the reply button open the same editor. Tests cover keyboard focus, sender selection, draft recovery and rapid clicks on Done.
+- **iOS** — [82 simulator tests](https://github.com/alvinhhh/spoke/actions/runs/52508078295/job/162446550207) passed. [Inbox tests](../native/apple/MobileTests/InboxFlowTests.swift) cover late search results, background saves, swipes and reply identity.
 - **Android** — 1,167 release unit tests and lint passed locally. The [Android emulator](https://github.com/alvinhhh/spoke/actions/runs/52503110879/job/162429771297) passed 15 instrumented tests on d53198b1. On the signed APK, switching from IMAP to POP3 changed the incoming TLS port from 993 to 995 and kept SMTP on 465. The signer matched the registered Google fingerprint and Microsoft callback.
-- **Windows** — The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52503110875/job/162429773282) passed 396 contract tests and 443 native tests, plus the desktop walkthrough, MSIX registration, installation, repair, downgrade protection and removal.
+- **Windows** — The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52508078295/job/162446550026) passed 397 contract tests and two runs of 444 native tests, plus the desktop walkthrough, MSIX registration, installation, repair, downgrade protection and removal.
 
-The Windows reconnect regression failed with the previous credential writer. With the fix, 397 contract tests and 444 checks with the native library passed on the Mac host. The test covers sign-in during refresh, overlapping refreshes, cancellation and removal. It uses synthetic credentials.
+A Windows token refresh used to overwrite a newer sign-in. The regression test failed before the fix. It covers sign-in during refresh, overlapping refreshes, cancellation and removal using synthetic credentials.
 
 [Build instructions](build.md) · [Mobile sign-in](mobile-authorization.md) · [Android tests](../native/android/README.md#checks) · [Windows installation](windows-installation.md) · [CI](../.github/workflows/ci.yml)
 
@@ -28,9 +28,11 @@ On Mac, selecting Maya’s Work quote and then her Personal invitation changed t
 
 - [Attachment selection](../crates/store/tests/cache.rs) checks the file before saving, even after replacement with the same name and size. The Mac save panel exported the 23-byte quote unchanged. The iPhone simulator and Android emulator showed the same file size and receiving account.
 
-The Rust workspace passed 1,676 tests, plus formatting and Clippy. A separate [build and packaging suite](https://github.com/alvinhhh/spoke/actions/runs/52503110875/job/162429773389) passed 66 tests. Six entries were excluded from that count. Two tests passed separately against [GreenMail](build.md#test-mail-delivery) over TLS. In earlier runs, two passed with a temporary macOS Keychain and a fifth fetched public sign-in metadata and signing keys without signing in. The sixth is a subprocess launched by the pairing test.
+The Rust workspace passed 1,676 tests on d53198b1, plus formatting and Clippy. A separate [build and packaging suite](https://github.com/alvinhhh/spoke/actions/runs/52503110875/job/162429773389) passed 66 tests. Six entries were excluded from that count. Two tests passed separately against [GreenMail](build.md#test-mail-delivery) over TLS. In earlier runs, two passed with a temporary macOS Keychain and a fifth fetched public sign-in metadata and signing keys without signing in. The sixth is a subprocess launched by the pairing test.
 
 A Mac test process saved a reply with an attachment, archived another thread and scheduled a message in each of four synthetic accounts (Gmail, Outlook, IMAP and POP3). After a forced exit, the release engine recovered all four replies, attachments and scheduled messages. Undo restored the archived mail. Changing each send time invalidated its old cancellation ticket. Canceling with the replacement ticket restored the draft. Both the upgrade from an earlier build and a restart on the same build passed with networking blocked.
+
+The [Windows recovery test](../native/windows/Smoke/CrashRecoveryTests.cs) terminates a child process with its mail store open. It checks that the first account keeps its draft and sender alias and the second has one scheduled message. Cancelling that message must restore its attachment, Cc and Bcc. The [Android test](../native/android/app/src/androidTest/java/org/spoke/mail/RecoveryProcessTest.kt) also retries the original request and checks for duplicates. Both tests interrupt a process after the writes complete. They do not simulate power loss.
 
 Switching inboxes leaves scheduled mail in its original account. The [delivery schedule](../crates/core/src/online.rs) accounts for provider and message retry times. A rejected SMTP password stops outgoing retries until the account is repaired. Messages awaiting confirmation after a lost connection stay out of automatic retries. Delivery still requires the app to run and reach the provider. Mobile operating systems can postpone background work.
 

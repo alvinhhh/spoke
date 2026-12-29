@@ -1,0 +1,6 @@
+<!-- Added to the debug app only with -Pspoke.emulatorTests=true. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <service android:name="org.spoke.mail.RecoveryProcessService" android:exported="false" android:process=":recovery" />
+    </application>
+</manifest>

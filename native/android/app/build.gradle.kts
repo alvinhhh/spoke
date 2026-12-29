@@ -179,6 +179,9 @@ if (emulatorTests) {
     }
     android.sourceSets["main"].jniLibs.setSrcDirs(listOf(emulatorJni.map { it.destinationDir }))
     tasks.matching { it.name == "mergeDebugJniLibFolders" }.configureEach { dependsOn(emulatorJni) }
+    // RecoveryProcessTest kills this helper's process. No other build contains it.
+    android.sourceSets["debug"].java.srcDir("src/emulatorTest/java")
+    android.sourceSets["debug"].manifest.srcFile("src/emulatorTest/AndroidManifest.xml")
 } else if (!benchmarking && !probing && !staged.exists()) {
     android.sourceSets["main"].jniLibs.srcDir(cargoJni.map { it.destinationDir })
     tasks.named("preBuild").configure { dependsOn(cargoJni) }

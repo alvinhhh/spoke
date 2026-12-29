@@ -3,6 +3,17 @@ using System.Runtime.InteropServices;
 using Spoke;
 using Spoke.Smoke;
 
+static void UseLibrary(string library) =>
+    NativeLibrary.SetDllImportResolver(typeof(Mail).Assembly, (name, _, _) => name == "spoke" ? NativeLibrary.Load(library) : 0);
+
+if (args is ["--crash-writer", var nativePath, var folder] && Console.IsInputRedirected && Console.IsOutputRedirected)
+{
+    UseLibrary(nativePath);
+    try { await CrashRecoveryTests.Write(folder); }
+    catch (Exception e) { Console.Error.WriteLine(e); }
+    return 1;
+}
+
 var tests = ContractTests.All.Concat(ServerTests.All).Concat(RuleTests.All).Concat(EndpointTests.All).Concat(TrackingTests.All).Concat(OpenActivityTests.All)
     .Concat(WritingTests.All).Concat(BodyTests.All).Concat(PictureTests.All).Concat(MessageLinksTests.All).Concat(ReaderPreparationTests.All).Concat(SearchMatchTests.All).Concat(AddressTests.All).Concat(HandoffTests.All)
     .Concat(ChatGptTests.All).Concat(PlanTests.All).Concat(DeviceModelTests.All).Concat(ReminderAlertTests.All).Concat(ChangeTests.All).Concat(DraftSessionTests.All)
@@ -34,8 +45,9 @@ tests.AddRange(SendUndoTests.All);
 if (args is [var path] && path != "--contract-only")
 {
     var library = Path.GetFullPath(path);
-    NativeLibrary.SetDllImportResolver(typeof(Mail).Assembly, (name, _, _) => name == "spoke" ? NativeLibrary.Load(library) : 0);
+    UseLibrary(library);
     tests.AddRange(LibraryTests.All);
+    tests.Add(("offline draft and scheduled send after abrupt termination", () => CrashRecoveryTests.Run(library)));
 }
 else if (args is not ["--contract-only"])
 {

@@ -63,7 +63,7 @@ jobs:
         run: |
           ./gradlew --no-daemon --max-workers=2 -Pspoke.emulatorTests=true :app:pixelApi35DebugAndroidTest \
             -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect \
-            -Pandroid.testInstrumentationRunnerArguments.class=org.spoke.mail.SampleSmokeTest,org.spoke.mail.RecoverySmokeTest,org.spoke.mail.VaultTest
+            -Pandroid.testInstrumentationRunnerArguments.class=org.spoke.mail.SampleSmokeTest,org.spoke.mail.RecoverySmokeTest,org.spoke.mail.RecoveryProcessTest,org.spoke.mail.VaultTest
           python3 - <<'PY'
           from pathlib import Path
           from xml.etree import ElementTree
@@ -74,6 +74,7 @@ jobs:
                   if not any(test.find(tag) is not None for tag in ("failure", "error", "skipped")):
                       passed.add(test.get("name"))
           required = {
+              "draftAndScheduledSendSurviveAKilledProcessWithoutDuplicates",
               "deliveryDeadlinesSurviveReopenAndCancelIndependently",
               "restoredDeadlineEnqueuesOneNetworkWake",
               "appPasswordsAreEncryptedAndLeaveWithTheirMailbox",

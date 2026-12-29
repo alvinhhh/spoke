@@ -87,14 +87,14 @@ JVM tests need neither a device nor the engine. `FakeEngine` keeps the mail from
   -Pandroid.testInstrumentationRunnerArguments.class=org.spoke.mail.SampleSmokeTest,org.spoke.mail.RecoverySmokeTest,org.spoke.mail.VaultTest
 ```
 
-On Linux with KVM, run the same tests on a disposable [Gradle-managed device](https://developer.android.com/studio/test/managed-devices). Install the Android emulator and the API 35 x86_64 default system image first. The tests reopen each encrypted store with a fresh lookup of its key. On this device they also check that WorkManager queues one network job per deadline and cancel it before it can run. The debug app uses `org.spoke.mail.devicecheck`, has no provider registrations and writes to `app/build/emulator`.
+On Linux with KVM, install the Android emulator and the API 35 x86_64 default system image. The [Gradle-managed device](https://developer.android.com/studio/test/managed-devices) runs two additional checks. One kills a test process with the store open, recovers a draft and a scheduled reply, and checks that retrying cannot queue a duplicate. The other checks that WorkManager queues one network job per deadline and cancels it before it runs. The debug app uses `org.spoke.mail.devicecheck`, has no provider registrations and writes to `app/build/emulator`.
 
 ```sh
 rustup target add x86_64-linux-android
 ../../scripts/build-rust.sh android-emulator
 ./gradlew -Pspoke.emulatorTests=true :app:pixelApi35DebugAndroidTest \
   -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect \
-  -Pandroid.testInstrumentationRunnerArguments.class=org.spoke.mail.SampleSmokeTest,org.spoke.mail.RecoverySmokeTest,org.spoke.mail.VaultTest
+  -Pandroid.testInstrumentationRunnerArguments.class=org.spoke.mail.SampleSmokeTest,org.spoke.mail.RecoverySmokeTest,org.spoke.mail.RecoveryProcessTest,org.spoke.mail.VaultTest
 ```
 
 With the writer build, include both `org.spoke.mail.IsolatedWriterTest` and `org.spoke.mail.SampleSmokeTest` in the instrumentation class list. `IsolatedWriterTest` checks missing and invalid input, process separation and idle cancellation. Model generation, cancellation during inference and the corrected-quote workflow are skipped unless `spokeTestModel=1` is set. With the [exact test model](../../docs/device-model.md#android) at `no_backup/spoke-test.litertlm` in the debug app's private directory, run:

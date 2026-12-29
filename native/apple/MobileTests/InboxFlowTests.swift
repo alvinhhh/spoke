@@ -533,6 +533,59 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testBackgroundSaveWaitsForAttachmentAndRecoversFinalEditsAfterRestart() async throws {
+        try await withInbox { mail, directory in
+            let session = try await reply(to: quote, in: mail)
+            let editor = DraftEditor(identity: DraftIdentity(session.draft),
+                                     draft: Binding(get: { session.draft }, set: { session.draft = $0 }),
+                                     autosave: session.autosave)
+            let file = ComposeAttachment(name: "quote.txt", mime: "text/plain",
+                                         data: Data("USD 650".utf8).base64EncodedString())
+            let (files, loader) = AsyncStream<ComposeAttachment>.makeStream()
+            defer { loader.finish() }
+            let load: AttachmentImport.Loader = { _, _, _ in
+                for await attachment in files { return attachment }
+                throw CancellationError()
+            }
+            session.input.imports.start([directory.appendingPathComponent(file.name)], into: editor,
+                                        limit: 1024, load: load, onFailure: { XCTFail($0) })
+
+            // Only the background flush can save this revision while the file is pending.
+            write("Merci, à bient", in: session)
+            var outcome: EditingOutcome?
+            let save = Task {
+                outcome = await mail.finishEditing()
+                XCTAssertFalse(session.input.imports.isLoading)
+                XCTAssertEqual(session.status.save, .saved)
+                XCTAssertEqual(session.draft.attachments, [file])
+            }
+            defer { save.cancel() }
+            try await until { session.status.save == .saved || outcome != nil }
+            XCTAssertNil(outcome)
+            var expected = session.draft
+            expected.body = "Merci, à bientôt"
+            expected.cc = "proof@paper.example"
+            expected.attachments = [file]
+            expected.revision += 2
+            editor.apply {
+                $0.body += "ôt"
+                $0.cc = expected.cc
+            }
+            loader.yield(file)
+            try await until { outcome != nil }
+            XCTAssertEqual(outcome, .finished)
+            await mail.engine?.shutdown()
+
+            let reopened = try await launch(directory)
+            XCTAssertEqual(reopened.drafts.map(\.id), [session.id])
+            XCTAssertTrue(reopened.outbox.isEmpty)
+            let recovered = try await reply(to: quote, in: reopened)
+            XCTAssertTrue(recovered.draft.matchesWrite(expected))
+            XCTAssertNil(reopened.failure)
+            await reopened.engine?.shutdown()
+        }
+    }
+
     func testOpenDraftReturnsToTheSavedReplyInTheSameConversation() async throws {
         try await withInbox { mail, _ in
             let session = try await reply(to: quote, in: mail)

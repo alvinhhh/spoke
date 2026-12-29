@@ -17,21 +17,26 @@ internal sealed partial class Workspace
 
     private static string ProviderName(ModelEndpoint endpoint) => ModelProviders.Single(p => p.Id == endpoint.Provider).Label;
 
-    private static string ModelServer(Account account) => account.Sample ? "Model endpoint" : "Local model server";
-    private static string AskModelLabel(Account account) => account.Sample ? "Ask a model" : "Ask a local model";
+    // The service that the user approves. A compatible server has only its address for a name.
+    private static string ServiceName(ModelEndpoint endpoint) => endpoint.Provider is "openaiCompatible" or "anthropicCompatible"
+        ? new Uri(endpoint.BaseUrl!).Authority : ProviderName(endpoint);
+
+    private static string ModelServer(Account account) => ModelEndpoint.LocalOnly(account) ? "Local model server" : "Model provider";
+    private static string AskModelLabel(Account account) => ModelEndpoint.LocalOnly(account) ? "Ask a local model" : "Ask a model";
 
     private static string ModelError(Exception problem, Account account) => problem is MailException e ? e.Code switch
     {
         "cloudModel" => "This is a cloud model. Choose one that runs on this PC.",
-        "denied" when !account.Sample => "This mailbox can use only a model server on this PC. Check it in Settings.",
-        "offline" when !account.Sample => "Couldn’t reach the model server. Check that it is running on this PC.",
-        "unauthorized" => "Check the API key for this model endpoint in Settings.",
+        "denied" when ModelEndpoint.LocalOnly(account) => "This mailbox can use only a model server on this PC. Check it in Settings.",
+        "denied" when !account.Sample => "The model request was refused. Check the provider and API key in Settings.",
+        "offline" when ModelEndpoint.LocalOnly(account) => "Couldn’t reach the model server. Check that it is running on this PC.",
+        "unauthorized" => "Check the provider’s API key in Settings.",
         "invalid" => "Check the model, API base and text length. A model can also return unusable text.",
-        "conflict" or "changed" => "The draft, conversation or endpoint changed, or the review expired. Start a new preview.",
+        "conflict" or "changed" => "The draft, conversation or model provider changed, or the review expired. Start a new preview.",
         "denied" => "Check the model permissions and sample mailbox settings.",
-        "offline" => "Couldn’t reach the model endpoint. Check its address and connection.",
+        "offline" => "Couldn’t reach the model provider. Check its address and connection.",
         "rateLimited" => "The model provider has reached its request limit. Try again later.",
-        _ => "The model request couldn’t finish. Check the endpoint and model in Settings."
+        _ => "The model request couldn’t finish. Check the provider and model in Settings."
     } : Explain(problem);
 
     private static TextBlock ModelText(string text)
@@ -55,7 +60,8 @@ internal sealed partial class Workspace
         if (endpoint.Model.Length > 0) content.Children.Add(ModelText("Model · " + endpoint.Model));
         content.Children.Add(Theme.Text(loopback
             ? "The first connection is to this PC. The server can forward text to the cloud and incur charges."
-            : "This server can process text in the cloud and charge for requests."));
+            : account.Sample ? "This server can process text in the cloud and charge for requests."
+            : "Text you approve leaves this PC. The service can keep it and charge for requests."));
         return content;
     }
 
@@ -67,10 +73,14 @@ internal sealed partial class Workspace
     }
 
     // Each dialog starts unchecked, including for loopback. Only a deliberate primary action grants approval.
-    private async Task<ModelApproval?> ApproveModel(Account account, string title, string action, StackPanel content, CancellationToken session = default)
+    // Share says what a server outside this PC receives from a connected mailbox.
+    private async Task<ModelApproval?> ApproveModel(Account account, bool loopback, string share, string title, string action,
+        StackPanel content, CancellationToken session = default)
     {
-        var cloud = new CheckBox { Content = Theme.Text(account.Sample
-            ? "Allow possible cloud processing" : "The model runs on this PC with cloud forwarding off") };
+        var permission = Theme.Text(account.Sample ? "Allow possible cloud processing"
+            : loopback ? "The model runs on this PC with cloud forwarding off" : share);
+        permission.TextWrapping = TextWrapping.Wrap;
+        var cloud = new CheckBox { Content = permission };
         var billing = new CheckBox { Content = Theme.Text("Accept possible charges") };
         content.Children.Add(cloud);
         content.Children.Add(billing);
@@ -91,12 +101,15 @@ internal sealed partial class Workspace
     {
         var owner = mail;
         var client = owner.Models(account, vault);
-        var summary = account.Sample ? "Off" : "Write with Ollama, LM Studio or another server on this PC.";
+        bool localOnly = ModelEndpoint.LocalOnly(account);
+        var summary = account.Sample ? "Off" : localOnly ? "Write with Ollama, LM Studio or another server on this PC."
+            : "Off. Write with a cloud service or a server on this PC.";
         var title = ModelServer(account);
         try
         {
             var saved = await client.Status();
-            if (!saved.Eligible) summary = "Blocked. Choose a server on this PC or disconnect.";
+            if (!saved.Eligible) summary = localOnly ? "Blocked. Choose a server on this PC or disconnect."
+                : "Set up this provider again or disconnect it.";
             else if (saved.Endpoint is ModelEndpoint endpoint)
                 summary = $"{ProviderName(endpoint)} · {endpoint.Model}\n{endpoint.BaseUrl}";
         }
@@ -138,17 +151,21 @@ internal sealed partial class Workspace
         var saved = await client.Status(session);
         var selected = saved.Enabled ? saved.Endpoint : null;
         var title = ModelServer(account);
-        var providers = account.Sample ? ModelProviders : [.. ModelProviders.Where(p => ModelEndpoint.LocalProviders.Contains(p.Id))];
+        bool localOnly = ModelEndpoint.LocalOnly(account);
+        var allowed = ModelEndpoint.ProvidersFor(account);
+        (string Id, string Label)[] providers = [.. ModelProviders.Where(p => allowed.Contains(p.Id))];
+        // Start with a server on this PC for real mail.
+        var first = account.Sample ? providers[0].Id : "ollama";
         while (current())
         {
             var provider = new ComboBox
             {
                 Header = "Provider", ItemsSource = providers.Select(p => p.Label).ToArray(),
-                SelectedIndex = selected == null ? 0 : Array.FindIndex(providers, p => p.Id == selected.Provider),
+                SelectedIndex = Array.FindIndex(providers, p => p.Id == (selected?.Provider ?? first)),
                 HorizontalAlignment = HorizontalAlignment.Stretch
             };
             var url = Input("API base URL");
-            if (!account.Sample) url.PlaceholderText = "http://127.0.0.1:8080/v1";
+            if (!account.Sample) url.PlaceholderText = localOnly ? "http://127.0.0.1:8080/v1" : "https://models.example.com/v1";
             var model = Input("Model ID");
             var note = DialogNote();
             model.IsSpellCheckEnabled = url.IsSpellCheckEnabled = false;
@@ -166,7 +183,8 @@ internal sealed partial class Workspace
             };
             var content = Column(10, Theme.Text(account.Email), Theme.Text(account.Sample
                 ? "Use fictional sample mail only. Enter API keys on the next screen."
-                : "Use a model that runs on this PC, with cloud forwarding off in the server. Spoke can’t check this."),
+                : localOnly ? "Use a model that runs on this PC, with cloud forwarding off in the server. Spoke can’t check this."
+                : "Cloud services receive the mail text you approve. For a server on this PC, turn off cloud forwarding. Spoke can’t check this."),
                 provider, url, model, note);
             var form = new ContentDialog
             {
@@ -203,7 +221,7 @@ internal sealed partial class Workspace
                 {
                     if (!current()) return;
                     Say(note, e is not MailException problem ? Explain(e) : problem.Code == "cloudModel" ? ModelError(problem, account)
-                        : account.Sample ? "Check the model ID and API base. Remote servers require HTTPS."
+                        : !localOnly ? Custom() ? "Check the model ID and API base. Remote servers require HTTPS." : "Check the model ID."
                         : Custom() ? "Check the model ID and API base. Use a server on this PC, such as http://127.0.0.1:8080/v1."
                         : "Check the model ID. Use a model that runs on this PC.", InfoBarSeverity.Error);
                     (Custom() ? url : model).Focus(FocusState.Programmatic);
@@ -229,7 +247,7 @@ internal sealed partial class Workspace
                 {
                     Title = $"Disconnect {title.ToLowerInvariant()}?", PrimaryButtonText = "Disconnect", CloseButtonText = "Cancel",
                     DefaultButton = ContentDialogButton.Close, Content = Column(8, ModelAddress(account, saved.Endpoint!),
-                        Theme.Text($"Remove this {(account.Sample ? "endpoint" : "server")} and its saved key from this mailbox?"))
+                        Theme.Text($"Remove this {(localOnly ? "server" : "provider")} and its saved key from this mailbox?"))
                 };
                 if (await ShowModelDialog(confirm, session) != ContentDialogResult.Primary || !current()) return false;
                 await (modelChange = client.Disconnect(saved));
@@ -240,8 +258,8 @@ internal sealed partial class Workspace
             var review = Destination(account, target.Endpoint, target.Loopback);
             review.Children.Add(Theme.Text(listing
                 ? "Request model names once. No mail is sent. A key entered here is used only for this request."
-                : account.Sample ? "Save this endpoint and key for sample mail. Each request needs separate approval."
-                : "Save this server for this mailbox only. Each request needs separate approval."));
+                : account.Sample ? "Save this provider and key for sample mail. Each request needs separate approval."
+                : $"Save this {(localOnly ? "server" : "provider")} for this mailbox only. Each request needs separate approval."));
             var same = saved.Enabled && saved.EndpointId == target.EndpointId;
             var password = new PasswordBox { Header = same ? "API key (blank uses the saved key, if any)" :
                 target.Loopback ? "API key (optional)" : "API key" };
@@ -257,7 +275,10 @@ internal sealed partial class Workspace
             ModelApproval? approval;
             try
             {
-                approval = await ApproveModel(account, listing ? "Request model list?" : $"Save {title.ToLowerInvariant()}?", listing ? "List models" : "Save", review, session);
+                var service = ServiceName(target.Endpoint);
+                approval = await ApproveModel(account, target.Loopback,
+                    listing ? $"Request model names from {service}" : $"Allow {service} to process mail text I approve",
+                    listing ? "Request model list?" : $"Save {title.ToLowerInvariant()}?", listing ? "List models" : "Save", review, session);
                 if (approval == null || !current()) return false;
                 key = clear.IsChecked == true ? [] : password.Password is { Length: > 0 } value ? Encoding.UTF8.GetBytes(value) : null;
             }

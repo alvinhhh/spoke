@@ -269,7 +269,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
                     if (editor.canAskComputer && editor.canStartWriting)
                         Item("Write with paired computer") { withSettledText(editor::askComputer) } else null,
                     if (editor.canUseEndpoint && editor.canStartWriting)
-                        Item("Write with endpoint") { withSettledText(editor::startWriting) } else null,
+                        Item("Ask a model") { withSettledText(editor::startWriting) } else null,
                     if (!showDelivery && later != null) Item(if (draft.sendAt == null) "Send later" else "Change send time") { scheduling = true } else null,
                     if (!editor.recoveryPending) Item(if (draft.remindAt == null) "Remind me if no one replies" else "Change reminder") { reminding = true } else null,
                     Item("Insert snippet") { withSettledText { inserting = true } },
@@ -852,7 +852,7 @@ internal fun composerLayout(available: Dp, suggestion: Dp, delivery: Dp, later: 
     }
     if (editor.writer != null || editor.deviceWriter != null) {
         ActionBar(Arrangement.SpaceBetween) {
-            Text(if (editor.deviceWriter != null) "Writing on this device…" else "Writing with endpoint…", Modifier.weight(1f).padding(horizontal = 12.dp), style = MaterialTheme.typography.bodyMedium)
+            Text(if (editor.deviceWriter != null) "Writing on this device…" else "Requesting a suggestion…", Modifier.weight(1f).padding(horizontal = 12.dp), style = MaterialTheme.typography.bodyMedium)
             TextButton(onClick = editor::stopWriting) { Text("Stop") }
         }
         return

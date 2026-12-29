@@ -153,7 +153,7 @@ struct EndpointPanel: View {
         excerpt("Instructions", preview.instructions)
         if let scope = scope(of: preview) { note(scope) }
         Divider()
-        EndpointApproval(consent: $writer.consent, isLocalOnly: writer.client.isLocalOnly)
+        EndpointApproval(consent: $writer.consent, loopback: preview.route.loopback)
         WrappingLayout(spacing: 8) {
             // No shortcut, so that nobody sends a request by pressing Return.
             Button("Request suggestion", action: writer.submit)
@@ -280,13 +280,18 @@ struct EndpointPanel: View {
 /// Where requests go. Shows only what the engine will use, never the address as it was typed.
 struct EndpointSummary: View {
     static func caution(for account: MailAccount) -> String {
-        account.sample ? "Use made-up text only. Don’t enter real mail, passwords or other private details."
-            : "Use a model that runs on this Mac, with cloud forwarding off in the server. Spoke can’t check this."
+        if account.sample { return "Use made-up text only. Don’t enter real mail, passwords or other private details." }
+        if Endpoint.localOnly(account) { return "Use a local model with cloud forwarding off. Spoke can’t verify that setting." }
+        return "Review the provider and the text before each request."
     }
 
     static func introduction(for account: MailAccount) -> String {
-        account.sample ? "Write with your own API key or a local server. You review every request before it’s sent."
-            : "Write with a model in Ollama, LM Studio or another server on this Mac. You review every request before it’s sent."
+        if Endpoint.localOnly(account) { return "For Gmail, use Ollama, LM Studio or another local server with cloud forwarding off." }
+        #if os(macOS)
+        return "Use a provider API key or a model on this Mac."
+        #else
+        return "Use a provider API key for writing suggestions."
+        #endif
     }
 
     /// What is known about a server on this device, which is only where it is.
@@ -313,11 +318,11 @@ struct EndpointSummary: View {
 /// Two separate decisions. Both start out off for every operation.
 struct EndpointApproval: View {
     @Binding var consent: Endpoint.Consent
-    let isLocalOnly: Bool
+    let loopback: Bool
 
     var body: some View {
         Group {
-            Toggle(isLocalOnly ? "The model runs on this Mac with cloud forwarding off" : "Allow cloud processing",
+            Toggle(loopback ? "The model runs on this device with cloud forwarding off" : "Allow cloud processing",
                    isOn: $consent.cloud)
             Toggle("Accept possible charges", isOn: $consent.charges)
         }
@@ -328,9 +333,8 @@ struct EndpointApproval: View {
 }
 
 extension EndpointWriter {
-    private var tool: String { client.isLocalOnly ? "local model" : "model provider" }
-    var title: String { "Write with " + tool }
-    var menuTitle: String { isOpen ? "Hide " + tool : title }
+    var title: String { client.isLocalOnly ? "Ask a local model" : "Ask a model" }
+    var menuTitle: String { isOpen ? "Hide suggestion panel" : title }
 }
 
 extension ComposerNotice where Trailing == EmptyView {

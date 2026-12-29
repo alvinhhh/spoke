@@ -1,7 +1,7 @@
 //! Only scripted provider calls. Exercise the same JSON decoder as the native bridge.
 use super::*;
 use crate::Request;
-use spoke_model::{Attachment, Message, Page};
+use spoke_model::{Attachment, Message, Page, Provider};
 use std::cell::Cell;
 
 const KEY: &str = "synthetic-test-value";
@@ -94,6 +94,13 @@ impl App {
     fn connect(&self, account: &str) {
         let mut state = self.engine.lock().unwrap();
         state.store.mailbox_mut(account).unwrap().account.sample = false;
+    }
+
+    fn connect_work(&self, provider: Provider) {
+        let mut state = self.engine.lock().unwrap();
+        let mailbox = state.store.mailbox_mut("work").unwrap();
+        mailbox.account.provider = provider;
+        mailbox.account.sample = false;
     }
 
     fn run(&self, input: Value) -> Result<Value> {
@@ -414,7 +421,7 @@ fn cancel_disconnect_replacement_and_expiry_discard_pending_work() {
 #[test]
 fn connected_loopback_requires_both_confirmations_and_exact_review() {
     let app = App::new();
-    app.connect("work");
+    app.connect_work(Provider::Gmail);
     let empty = app.run(json!({"action":"status"})).unwrap();
     assert_eq!(empty["eligible"], true);
     assert_eq!(empty["enabled"], false);
@@ -491,7 +498,7 @@ fn connected_loopback_requires_both_confirmations_and_exact_review() {
 }
 
 #[test]
-fn connected_accounts_cannot_use_remote_candidates_or_saved_routes() {
+fn gmail_cannot_use_general_cloud_candidates_or_saved_routes() {
     let app = App::new();
     let saved = app.run(setup()).unwrap();
     assert_eq!(saved["sampleOnly"], true);
@@ -500,7 +507,7 @@ fn connected_accounts_cannot_use_remote_candidates_or_saved_routes() {
     let proposal = app.answer(&app.preview(&draft), &draft, "Agreed.");
     let second = app.reply();
     let preview = app.preview(&second);
-    app.connect("work");
+    app.connect_work(Provider::Gmail);
     let status = app.run(json!({"action":"status"})).unwrap();
     assert_eq!(status["eligible"], false);
     assert_eq!(status["enabled"], false);
@@ -531,6 +538,102 @@ fn connected_accounts_cannot_use_remote_candidates_or_saved_routes() {
     let mut local = setup();
     local["endpoint"] = json!({"provider":"ollama","model":"small"});
     assert_eq!(app.run(local).unwrap()["enabled"], true);
+}
+
+#[test]
+fn connected_cloud_uses_only_the_approved_provider_and_exact_review() {
+    for provider in [Provider::Graph, Provider::Imap, Provider::Pop3] {
+        let app = App::new();
+        app.connect_work(provider);
+        let status = json!({"action":"status"});
+        let empty = app.run(status.clone()).unwrap();
+        assert_eq!(empty["enabled"], false);
+        assert_eq!(empty["localOnly"], false);
+        assert_eq!(empty["sampleOnly"], false);
+        let mut choose = setup();
+        choose["endpoint"] = json!({
+            "provider":"openaiCompatible", "baseUrl":"https://Model.example/v1", "model":"chosen"
+        });
+        let inspected = app
+            .run(json!({"action":"inspect","endpoint":choose["endpoint"]}))
+            .unwrap();
+        assert_eq!(inspected["eligible"], true);
+        assert_eq!(inspected["enabled"], false);
+        assert_eq!(inspected["loopback"], false);
+        let mut discover = choose.clone();
+        discover["action"] = "discover".into();
+        discover["endpointId"] = inspected["endpointId"].clone();
+        discover["apiKey"] = KEY.into();
+        for field in ["confirmCloud", "confirmBilling"] {
+            for mut action in [choose.clone(), discover.clone()] {
+                action[field] = false.into();
+                assert_eq!(app.run(action), Err(Error::Denied));
+            }
+        }
+        let lookup = Script {
+            discovery: Some("https://model.example/v1"),
+            ..Default::default()
+        };
+        assert_eq!(
+            app.with(discover, &lookup).unwrap()["models"],
+            json!(["test"])
+        );
+        assert_eq!(app.run(status.clone()).unwrap(), empty);
+        let saved = app.run(choose.clone()).unwrap();
+        assert_eq!(saved["enabled"], true);
+        assert_eq!(saved["endpointId"], inspected["endpointId"]);
+        assert_eq!(saved, app.run(status.clone()).unwrap());
+        let draft = app.reply();
+        for field in ["confirmCloud", "confirmBilling"] {
+            let preview = app.preview(&draft);
+            let mut denied = submit(&preview, &draft);
+            denied[field] = false.into();
+            assert_eq!(app.run(denied), Err(Error::Denied));
+            assert_eq!(app.run(submit(&preview, &draft)), Err(Error::Unavailable));
+        }
+        let preview = app.preview(&draft);
+        assert_eq!(preview["endpoint"], saved["endpoint"]);
+        assert_eq!(preview["loopback"], false);
+        assert_eq!(preview["sourceIds"], json!(["plan-0", "plan-1"]));
+        let answer = app.answer(&preview, &draft, "Thanks for the correction.");
+        assert_eq!(app.run(submit(&preview, &draft)), Err(Error::Unavailable));
+        let revised = app.run(accept(&answer, &draft)).unwrap();
+        assert_eq!(revised["body"], answer["text"]);
+        assert_eq!(revised["accountId"], "work");
+        let pending = app.preview(&draft);
+        choose["endpoint"]["model"] = "different".into();
+        app.run(choose).unwrap();
+        assert_eq!(app.run(submit(&pending, &draft)), Err(Error::Unavailable));
+        assert_eq!(app.run(json!({"action":"disconnect"})).unwrap(), empty);
+    }
+}
+
+#[test]
+fn an_old_remote_address_or_different_mail_service_needs_fresh_setup() {
+    let app = App::new();
+    let old = app.run(setup()).unwrap();
+    app.connect_work(Provider::Graph);
+    let status = json!({"action":"status"});
+    let blocked = app.run(status.clone()).unwrap();
+    assert_eq!(blocked["enabled"], false);
+    assert_eq!(blocked["eligible"], false);
+    assert_eq!(blocked["localOnly"], false);
+    assert_eq!(blocked["endpointId"], old["endpointId"]);
+    let candidate = app
+        .run(json!({"action":"inspect","endpoint":old["endpoint"]}))
+        .unwrap();
+    assert_eq!(candidate["eligible"], true);
+    assert_eq!(candidate["enabled"], false);
+    let draft = app.reply();
+    let prepare =
+        json!({"action":"preview","endpointId":old["endpointId"],"task":"write","draft":draft});
+    assert_eq!(app.run(prepare.clone()), Err(Error::Denied));
+    assert_eq!(app.run(setup()).unwrap()["enabled"], true);
+    let preview = app.preview(&draft);
+    app.connect_work(Provider::Imap);
+    assert_eq!(app.run(status).unwrap()["enabled"], false);
+    assert_eq!(app.run(prepare), Err(Error::Denied));
+    assert_eq!(app.run(submit(&preview, &draft)), Err(Error::Denied));
 }
 
 #[test]

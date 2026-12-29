@@ -12,18 +12,25 @@ internal static class EndpointTests
         ("model interruption before and during submission", Interruption),
         ("endpoint review, unsaved changes and cancellation", Review),
         ("model sources stay bound to the approved request", Sources),
-        ("connected mail reaches only a model server on this PC", Connected),
-        ("connected mail refuses other providers, addresses and cloud models", LocalOnly),
+        ("connected mail reaches a model server on this PC", Connected),
+        ("Gmail refuses other providers, addresses and cloud models", LocalOnly),
         ("blocked saved endpoints can be disconnected or replaced locally", BlockedRoute),
+        ("each mail provider has its own model destinations", Providers),
+        ("connected cloud endpoints need setup and approval", ConnectedCloud),
+        ("connected cloud endpoints refuse mismatched engine answers", Mismatched),
+        ("stale cloud endpoints on connected mail need a new setup", StaleCloud),
+        ("disconnecting a cloud endpoint stops prepared requests", CloudDisconnect),
         ("local model keys follow their connected mailbox", ConnectedKeys)
     ];
     private static readonly Account Work = new("work", "sample", "me@example.invalid", "Me", [], "", true);
     private static readonly ModelEndpoint Remote = new("openaiCompatible", "https://example.invalid/v1", "example");
     private static readonly EndpointStatus Off = new(true, true, false, false, null, null, false);
     private static readonly Account Real = new("real", "graph", "real@example.invalid", "Real", [], "", false);
+    private static readonly Account Google = Real with { Id = "google", Provider = "gmail" };
     private static readonly ModelEndpoint Local = new("ollama", null, "small");
     private const string LocalBase = "http://127.0.0.1:11434/v1";
-    private static readonly EndpointStatus RealOff = new(true, false, true, false, null, null, false);
+    private static readonly EndpointStatus GoogleOff = new(true, false, true, false, null, null, false);
+    private static readonly EndpointStatus RealOff = GoogleOff with { LocalOnly = false };
     private static readonly ModelApproval Yes = new(true, true);
     private static readonly Draft Original = new("draft", Work.Id, null, "", "", "", "Example", "Original", [], null, null, 1);
     private static long Later => DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 90;
@@ -32,7 +39,7 @@ internal static class EndpointTests
     {
         public EndpointStatus Saved = Off;
         public string Generation = "a";
-        // As the engine answers: connected mail needs loopback, sample mail can use any server.
+        // As the engine answers: Gmail needs loopback, any other mailbox can use any server.
         public Account Owner = Work;
         public string? Key = "synthetic-key";
         public string[] Models = ["one", "two"];
@@ -46,12 +53,12 @@ internal static class EndpointTests
         private EndpointStatus Route(ModelEndpoint target, bool enabled)
         {
             var address = target.Provider == "ollama" ? LocalBase : target.BaseUrl!.Replace("//localhost", "//127.0.0.1");
-            bool loopback = address.StartsWith("http://127.0.0.1"), eligible = Owner.Sample || loopback;
+            bool loopback = address.StartsWith("http://127.0.0.1"), localOnly = Owner.Provider == "gmail", eligible = !localOnly || loopback;
             var id = Generation + address;
             // Only the canonical form of a local server differs from what was asked for.
             if (loopback) target = target with { BaseUrl = address };
-            return OnRoute(new(eligible, Owner.Sample || !eligible, !Owner.Sample,
-                eligible && (enabled || target == Saved.Endpoint && id == Saved.EndpointId), target, id, loopback));
+            return OnRoute(new(eligible, Owner.Sample || !eligible, localOnly,
+                eligible && (enabled || Saved.Enabled && target == Saved.Endpoint && id == Saved.EndpointId), target, id, loopback));
         }
         private object? Endpoint(JsonElement request)
         {
@@ -89,7 +96,7 @@ internal static class EndpointTests
                     OnCheck?.Invoke();
                     var text = request.TryGetProperty("message", out var edit) ? edit.GetString() : "Hello";
                     return Original with { AccountId = Owner.Id, Body = text + "\n\nSignature", Revision = 2 };
-                case "disconnect": return Saved = Owner.Sample ? Off : RealOff;
+                case "disconnect": return Saved = Owner.Sample ? Off : Owner.Provider == "gmail" ? GoogleOff : RealOff;
                 case "cancel": Cancels++; return null;
                 default: throw new InvalidOperationException("Unexpected endpoint action");
             }
@@ -291,7 +298,7 @@ internal static class EndpointTests
         var client = mail.Models(Real, vault);
         That(await client.Status() == RealOff, "Available, and off until it is set up");
         var target = await client.Inspect(Local);
-        That(target is { Loopback: true, LocalOnly: true, SampleOnly: false, Enabled: false, Endpoint.BaseUrl: LocalBase }, "Canonical address on this PC");
+        That(target is { Loopback: true, LocalOnly: false, SampleOnly: false, Enabled: false, Endpoint.BaseUrl: LocalBase }, "Canonical address on this PC");
         That(await client.Inspect(new("openaiCompatible", "http://localhost:8080/v1", "small")) is
             { Endpoint.BaseUrl: "http://127.0.0.1:8080/v1" }, "Localhost becomes a numeric address");
 
@@ -333,9 +340,9 @@ internal static class EndpointTests
 
     private static Task LocalOnly() => StandIn.WithVault(async (_, vault) =>
     {
-        var provider = new Server { Owner = Real, Saved = RealOff };
+        var provider = new Server { Owner = Google, Saved = GoogleOff };
         await using var mail = new Mail(provider.Engine);
-        var client = mail.Models(Real, vault);
+        var client = mail.Models(Google, vault);
         foreach (var id in new[] { "openai", "anthropic", "gemini", "mistral", "xai", "deepseek", "unknown" })
             await Fails("denied", () => client.Inspect(new(id, null, "small")));
         foreach (var model in new[] { "large:120b-cloud", "small:cloud", "small:CLOUD" })
@@ -369,29 +376,33 @@ internal static class EndpointTests
             await Fails("denied", () => client.Inspect(Local));
         }
         provider.OnRoute = status => status;
-        provider.Saved = Off;
-        await Fails("denied", () => client.Status());
-        provider.Saved = RealOff;
-        await Fails("denied", () => mail.Models(Real with { Sample = true }, vault).Status());
+        foreach (var other in new[] { Off, RealOff })
+        {
+            provider.Saved = other;
+            await Fails("denied", () => client.Status());
+        }
+        provider.Saved = GoogleOff;
+        await Fails("denied", () => mail.Models(Google with { Sample = true }, vault).Status());
+        await Fails("denied", () => mail.Models(Google with { Provider = "graph" }, vault).Status());
         That(provider is { Setups: 0, Lists: 0, Submissions: 0 }, "Nothing was saved or sent");
     });
 
     private static Task BlockedRoute() => StandIn.WithVault(async (_, vault) =>
     {
         var blocked = new EndpointStatus(false, true, true, false, Remote, "old", false);
-        var provider = new Server { Owner = Real, Saved = blocked, Key = null };
+        var provider = new Server { Owner = Google, Saved = blocked, Key = null };
         await using var mail = new Mail(provider.Engine);
-        var client = mail.Models(Real, vault);
-        vault.StoreEndpoint(Real.Id, "old", [1]);
+        var client = mail.Models(Google, vault);
+        vault.StoreEndpoint(Google.Id, "old", [1]);
         vault.StoreEndpoint(Work.Id, "old", [2]);
         var saved = await client.Status();
         That(saved == blocked, "Settings retain the identity of the disabled route");
-        await Fails("conflict", () => client.Preview(Original with { AccountId = Real.Id }, saved, ModelTask.Write, "", default));
+        await Fails("conflict", () => client.Preview(Original with { AccountId = Google.Id }, saved, ModelTask.Write, "", default));
         await Fails("denied", () => client.Discover(saved, null, Yes, default));
         await Fails("denied", () => client.Setup(saved, saved, null, Yes));
         That(provider is { Lists: 0, Setups: 0, Submissions: 0 }, "A blocked route is never a target");
         await client.Reconcile();
-        That(vault.EndpointKey(Real.Id, "old") == null && vault.EndpointKey(Work.Id, "old") is [2],
+        That(vault.EndpointKey(Google.Id, "old") == null && vault.EndpointKey(Work.Id, "old") is [2],
             "Reconciliation retires only the affected mailbox's key");
 
         var target = await client.Inspect(Local);
@@ -399,13 +410,218 @@ internal static class EndpointTests
         await Fails("conflict", () => client.Disconnect(saved));
         await Fails("conflict", () => client.Setup(saved, target, null, Yes));
         await client.Disconnect(await client.Status());
-        That(provider.Saved == RealOff, "The blocked route can be removed");
+        That(provider.Saved == GoogleOff, "The blocked route can be removed");
         provider.Saved = blocked;
-        vault.StoreEndpoint(Real.Id, "old", [1]);
+        vault.StoreEndpoint(Google.Id, "old", [1]);
         await client.Discover(target, null, Yes, default);
         await client.Setup(saved, target, null, Yes);
-        That(await client.Status() == target with { Enabled = true } && vault.EndpointKey(Real.Id, "old") == null,
+        That(await client.Status() == target with { Enabled = true } && vault.EndpointKey(Google.Id, "old") == null,
             "A reviewed local server can replace the blocked route without reusing its key");
+    });
+
+    private static Task Providers() => StandIn.WithVault(async (_, vault) =>
+    {
+        string[] local = ["ollama", "lmStudio", "openaiCompatible", "anthropicCompatible"],
+            named = ["openai", "anthropic", "gemini", "mistral", "xai", "deepseek"];
+        foreach (var kind in new[] { "graph", "imap", "pop3" })
+        {
+            var account = Real with { Id = kind, Provider = kind };
+            That(!ModelEndpoint.LocalOnly(account) && ModelEndpoint.ProvidersFor(account).ToHashSet().SetEquals([.. local, .. named]), "Every provider");
+            var server = new Server { Owner = account, Saved = RealOff };
+            await using var opened = new Mail(server.Engine);
+            var models = opened.Models(account, vault);
+            That(await models.Status() is { Enabled: false, Endpoint: null }, "Off until it is set up");
+            That(await models.Inspect(Local) is { Loopback: true, Enabled: false }, "A server on this PC");
+            foreach (var id in named)
+                That(await models.Inspect(new(id, "https://service.invalid/v1", "large-cloud")) is
+                    { Loopback: false, LocalOnly: false, SampleOnly: false, Enabled: false }, "A named service");
+            foreach (var id in local[..2])
+                await Fails("cloudModel", () => models.Inspect(new(id, "http://localhost:1234/v1", "large:cloud")));
+            await Fails("cloudModel", () => models.Inspect(new("openaiCompatible", "http://localhost:8080/v1", "large:CLOUD")));
+            await Fails("denied", () => models.Inspect(new("unknown", "https://service.invalid/v1", "small")));
+            server.Saved = GoogleOff;
+            await Fails("denied", () => models.Status());
+            That(server is { Setups: 0, Lists: 0, Submissions: 0 }, "Reviewing saves and sends nothing");
+        }
+
+        That(ModelEndpoint.LocalOnly(Google) && ModelEndpoint.ProvidersFor(Google).SequenceEqual(local), "Gmail stays on this PC");
+        That(!ModelEndpoint.LocalOnly(Work) && ModelEndpoint.ProvidersFor(Work).Length == 10, "Sample mail can use any provider");
+        // The answer for each kind of mailbox is refused alike, so no guess can enable one.
+        var unknown = Real with { Provider = "future" };
+        That(ModelEndpoint.LocalOnly(unknown) && ModelEndpoint.ProvidersFor(unknown).Length == 0, "Nothing for an unknown provider");
+        var provider = new Server { Owner = unknown };
+        await using var mail = new Mail(provider.Engine);
+        var client = mail.Models(unknown, vault);
+        foreach (var saved in new[] { Off, RealOff, GoogleOff })
+        {
+            provider.Saved = saved;
+            await Fails("denied", () => client.Status());
+        }
+        await Fails("denied", () => client.Inspect(Local));
+        await Fails("denied", () => client.Inspect(Remote));
+        That(provider.Calls == 0, "Refused before the engine is asked");
+    });
+
+    private static Task ConnectedCloud() => StandIn.WithVault(async (root, vault) =>
+    {
+        var provider = new Server { Owner = Real, Saved = RealOff, Models = ["small", "large-cloud"] };
+        await using var mail = new Mail(provider.Engine);
+        var client = mail.Models(Real, vault);
+        var target = await client.Inspect(Remote);
+        That(target is { Eligible: true, Enabled: false, Loopback: false } && target.Endpoint == Remote, "The reviewed service, still off");
+        var draft = Original with { AccountId = Real.Id };
+        await Fails("conflict", () => client.Preview(draft, target, ModelTask.Write, "Example", default));
+        foreach (var partial in new ModelApproval[] { default, new(true, false), new(false, true) })
+        {
+            foreach (bool listing in new[] { true, false })
+            {
+                var key = "synthetic-key"u8.ToArray();
+                await Fails("denied", () => listing ? client.Discover(target, key, partial, default) : client.Setup(RealOff, target, key, partial));
+                That(key.All(b => b == 0), "Declining clears the key");
+            }
+        }
+        await Fails("unauthorized", () => client.Setup(RealOff, target, null, Yes));
+        await Fails("unauthorized", () => client.Discover(target, null, Yes, default));
+        That(provider is { Lists: 0, Setups: 0 } && await client.Status() == RealOff && !Directory.EnumerateFiles(root).Any(), "Declining changes nothing");
+
+        That((await client.Discover(target, "synthetic-key"u8.ToArray(), Yes, default)).SequenceEqual(["small", "large-cloud"]), "The service's own list");
+        That(await client.Status() == RealOff && !Directory.EnumerateFiles(root).Any(), "Listing saves nothing");
+        await client.Setup(RealOff, target, "synthetic-key"u8.ToArray(), Yes);
+        var saved = await client.Status();
+        That(saved == target with { Enabled = true } && vault.EndpointKey(Real.Id, saved.EndpointId!) is { Length: > 0 } &&
+            vault.EndpointKey("other", saved.EndpointId!) == null, "Set up for this mailbox only");
+
+        await Fails("conflict", () => client.Preview(Original, saved, ModelTask.Write, "Example", default));
+        var preview = await client.Preview(draft, saved, ModelTask.Write, "Example", default);
+        That(preview is { Instructions: "System", Prompt: "Input", Loopback: false } && preview.AccountId == Real.Id && preview.Endpoint == Remote &&
+            provider.Submissions == 0, "The exact text and destination come first");
+        foreach (var partial in new ModelApproval[] { default, new(true, false), new(false, true) })
+            await Fails("denied", () => client.Submit(draft, preview, partial, default));
+        foreach (var changed in new[]
+        {
+            preview with { Loopback = true }, preview with { EndpointId = "other" }, preview with { AccountId = "other" }, preview with { ExpiresAt = 0 },
+            preview with { Endpoint = Remote with { Model = "other" } }, preview with { Endpoint = Remote with { BaseUrl = "https://other.invalid/v1" } }
+        })
+            await Fails("conflict", () => client.Submit(draft, changed, Yes, default));
+        await Fails("conflict", () => client.Submit(draft with { AccountId = "other" }, preview, Yes, default));
+        That(provider.Submissions == 0, "Nothing is sent without approval of this request");
+        var proposal = await client.Submit(draft, preview, Yes, default);
+        That(proposal.Message == "Hello" && provider is { Submissions: 1, Checks: 0 }, "One request, which applies and sends no mail");
+
+        provider.OnSubmit = () => throw new MailException("offline");
+        await Fails("offline", () => client.Submit(draft, preview, Yes, default));
+        That(provider is { Submissions: 2, Setups: 1 } && await client.Status() == saved, "No retry and no other route");
+        // The key belongs to this destination. Neither a server on this PC nor another service gets it.
+        provider.Key = null;
+        await client.Discover(await client.Inspect(Local), null, Yes, default);
+        var elsewhere = await client.Inspect(Remote with { BaseUrl = "https://other.invalid/v1" });
+        await Fails("unauthorized", () => client.Discover(elsewhere, null, Yes, default));
+        await Fails("unauthorized", () => client.Setup(saved, elsewhere, null, Yes));
+        That(await client.Status() == saved, "The setup is unchanged");
+    });
+
+    private static Task Mismatched() => StandIn.WithVault(async (_, vault) =>
+    {
+        var provider = new Server { Owner = Real, Saved = RealOff };
+        await using var mail = new Mail(provider.Engine);
+        var client = mail.Models(Real, vault);
+        foreach (var change in new Func<EndpointStatus, EndpointStatus>[]
+        {
+            s => s with { Eligible = false }, s => s with { SampleOnly = true }, s => s with { LocalOnly = true }, s => s with { Loopback = true },
+            s => s with { EndpointId = null }, s => s with { EndpointId = "" }, s => s with { Endpoint = null },
+            s => s with { Endpoint = s.Endpoint! with { Model = "other" } }, s => s with { Endpoint = s.Endpoint! with { Provider = "openai" } },
+            s => s with { Endpoint = s.Endpoint! with { BaseUrl = null } }, s => s with { Endpoint = s.Endpoint! with { BaseUrl = LocalBase } }
+        })
+        {
+            provider.OnRoute = change;
+            await Fails("denied", () => client.Inspect(Remote));
+        }
+        foreach (var address in new[] { "http://example.invalid/v1", "https://127.0.0.1/v1", "https://localhost/v1", "https://user@example.invalid/v1",
+            "https://example.invalid/v1?key=1", "https://example.invalid/v1#part", "ftp://example.invalid/v1", "example.invalid", "" })
+        {
+            provider.OnRoute = status => status with { Endpoint = status.Endpoint! with { BaseUrl = address } };
+            await Fails("denied", () => client.Inspect(Remote));
+            provider.Saved = new(true, false, false, true, Remote with { BaseUrl = address }, "id", false);
+            await Fails("denied", () => client.Status());
+        }
+        // A server that runs only here can't be elsewhere, and a named service can't be here.
+        provider.OnRoute = status => status with { Loopback = false, Endpoint = status.Endpoint! with { BaseUrl = Remote.BaseUrl } };
+        await Fails("denied", () => client.Inspect(Local));
+        provider.OnRoute = status => status with { Loopback = true, Endpoint = status.Endpoint! with { BaseUrl = LocalBase } };
+        await Fails("denied", () => client.Inspect(Remote with { Provider = "openai" }));
+        provider.OnRoute = status => status;
+        provider.Saved = RealOff with { Enabled = true };
+        await Fails("denied", () => client.Status());
+        provider.Saved = Off;
+        await Fails("denied", () => client.Status());
+
+        provider.Saved = new(true, false, false, true, Remote, "id", false);
+        await Fails("denied", () => mail.Models(Real with { Sample = true }, vault).Status());
+        await Fails("denied", () => mail.Models(Real with { Provider = "gmail" }, vault).Status());
+        That(provider is { Setups: 0, Lists: 0, Submissions: 0 }, "Nothing was saved or sent");
+    });
+
+    private static Task StaleCloud() => StandIn.WithVault(async (_, vault) =>
+    {
+        // The address that the new setup will have, so the old key has the same name.
+        var id = "a" + Remote.BaseUrl;
+        var stale = new EndpointStatus(false, true, false, false, Remote, id, false);
+        var provider = new Server { Owner = Real, Saved = stale };
+        await using var mail = new Mail(provider.Engine);
+        var client = mail.Models(Real, vault);
+        var draft = Original with { AccountId = Real.Id };
+        vault.StoreEndpoint(Real.Id, id, "old-key"u8.ToArray());
+        That(await client.Status() == stale, "Shown as disabled");
+        foreach (var broken in new[] { stale with { Enabled = true }, stale with { LocalOnly = true }, stale with { SampleOnly = false },
+            stale with { Loopback = true }, stale with { EndpointId = null }, stale with { Endpoint = Remote with { BaseUrl = LocalBase } } })
+        {
+            provider.Saved = broken;
+            await Fails("denied", () => client.Status());
+        }
+        provider.Saved = stale;
+        await Fails("conflict", () => client.Preview(draft, stale, ModelTask.Write, "", default));
+        await Fails("conflict", () => client.Preview(draft, stale with { Eligible = true, SampleOnly = false, Enabled = true }, ModelTask.Write, "", default));
+
+        var target = await client.Inspect(Remote);
+        That(target.EndpointId == id && !target.Enabled && await client.Status() == stale, "Reviewing the same service leaves it off");
+        await Fails("denied", () => client.Setup(stale, target, "synthetic-key"u8.ToArray(), new(false, true)));
+        await Fails("unauthorized", () => client.Setup(stale, target, null, Yes));
+        await Fails("unauthorized", () => client.Discover(target, null, Yes, default));
+        That(provider is { Setups: 0, Lists: 0, Submissions: 0 }, "The old key is never used");
+        await client.Reconcile();
+        That(vault.EndpointKey(Real.Id, id) == null && await client.Status() == stale, "Opening retires the key and keeps the route off");
+        await client.Setup(stale, target, "synthetic-key"u8.ToArray(), Yes);
+        That(await client.Status() == target with { Enabled = true }, "A new setup enables it");
+        await Fails("conflict", () => client.Setup(stale, target, "synthetic-key"u8.ToArray(), Yes));
+        provider.Saved = stale;
+        await client.Disconnect(stale);
+        That(provider.Saved == RealOff && vault.EndpointKey(Real.Id, id) == null, "It can also be removed");
+    });
+
+    private static Task CloudDisconnect() => StandIn.WithVault(async (_, vault) =>
+    {
+        var provider = new Server { Owner = Real, Saved = RealOff };
+        await using var mail = new Mail(provider.Engine);
+        var client = mail.Models(Real, vault);
+        var target = await client.Inspect(Remote);
+        await client.Setup(RealOff, target, "synthetic-key"u8.ToArray(), Yes);
+        var saved = await client.Status();
+        var draft = Original with { AccountId = Real.Id };
+        var preview = await client.Preview(draft, saved, ModelTask.Write, "Example", default);
+        using var entered = new ManualResetEventSlim();
+        using var release = new ManualResetEventSlim();
+        // Hold the disconnect at its first check. The request that follows has to wait for it.
+        provider.OnStatus = () => { provider.OnStatus = null; entered.Set(); release.Wait(TimeSpan.FromSeconds(10)); };
+        var disconnecting = client.Disconnect(saved);
+        That(await Task.Run(() => entered.Wait(TimeSpan.FromSeconds(10))), "Disconnect in flight");
+        var sending = client.Submit(draft, preview, Yes, default);
+        That(!sending.IsCompleted, "The request waits");
+        release.Set();
+        await disconnecting;
+        await Fails("conflict", () => sending);
+        That(provider.Submissions == 0 && vault.EndpointKey(Real.Id, saved.EndpointId!) == null, "Nothing is sent after disconnecting");
+        await Fails("conflict", () => client.Setup(saved, target, "synthetic-key"u8.ToArray(), Yes));
+        That(await client.Status() == RealOff, "An earlier screen can't enable it again");
     });
 
     private static Task ConnectedKeys() => StandIn.WithVault(async (root, vault) =>

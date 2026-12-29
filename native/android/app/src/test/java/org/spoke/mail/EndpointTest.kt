@@ -11,6 +11,8 @@ private fun JsonObject.field(name: String) = getValue(name).jsonPrimitive.conten
 private val JsonObject.action get() = field("action")
 private val approvedEndpoint = EndpointApproval(confirmCloud = true, confirmBilling = true)
 private val localEndpoint = Endpoint(ModelProvider.openaiCompatible, "local", "http://127.0.0.1:1234/v1")
+private val cloudMailboxes = listOf(Provider.graph, Provider.imap, Provider.pop3)
+private val remoteEndpoint = Endpoint(ModelProvider.openaiCompatible, "text", "https://models.example/v1")
 private val incompleteApprovals = listOf(
     EndpointApproval(confirmCloud = false, confirmBilling = false),
     EndpointApproval(confirmCloud = true, confirmBilling = false),
@@ -38,15 +40,19 @@ private class EndpointBridge(private val fake: FakeEngine) : Bridge by fake {
         if (input.field("op") != "endpoint") return fake.call(handle, requestId, json)
         calls += input
         val id = input.field("accountId")
-        val sample = fake.accounts.single { it.id == id }.sample
-        val off = EndpointStatus(true, sample, false, loopback = false, localOnly = !sample)
+        val account = fake.accounts.single { it.id == id }
+        val localOnly = !account.sample && account.provider == Provider.gmail
+        val off = EndpointStatus(true, account.sample, false, loopback = false, localOnly = localOnly)
         val current = saved[id] ?: off
         fun draft() = codec.decodeFromJsonElement<Draft>(input.getValue("draft"))
         val data = when (input.action) {
             "status" -> codec.encodeToJsonElement(adjust(current))
             "inspect", "setup" -> {
                 val inputRoute = codec.decodeFromJsonElement<Endpoint>(input.getValue("endpoint"))
-                val endpoint = inputRoute.copy(baseUrl = inputRoute.baseUrl.ifEmpty {
+                val base = inputRoute.baseUrl.replace(Regex("(?i)^(https?://)localhost(?=[:/]|$)")) {
+                    it.groupValues[1] + "127.0.0.1"
+                }
+                val endpoint = inputRoute.copy(baseUrl = base.ifEmpty {
                     when (inputRoute.provider) {
                         ModelProvider.ollama -> "http://127.0.0.1:11434/v1"
                         ModelProvider.lmStudio -> "http://127.0.0.1:1234/v1"
@@ -54,9 +60,10 @@ private class EndpointBridge(private val fake: FakeEngine) : Bridge by fake {
                     }
                 })
                 val name = "$generation-$id-${endpoint.provider.name}-${endpoint.baseUrl.hashCode()}"
-                val loopback = endpoint.baseUrl.startsWith("http://127.") || endpoint.baseUrl.startsWith("http://[::1]")
-                val route = EndpointStatus(sample || loopback, sample || !loopback,
-                    input.action == "setup" || endpoint == current.endpoint, endpoint, name, loopback, localOnly = !sample)
+                val host = java.net.URI(endpoint.baseUrl).host
+                val loopback = host.startsWith("127.") || host == "[::1]"
+                val route = EndpointStatus(!localOnly || loopback, account.sample,
+                    input.action == "setup" || (current.enabled && endpoint == current.endpoint), endpoint, name, loopback, localOnly)
                 if (input.action == "setup") saved[id] = route
                 codec.encodeToJsonElement(adjust(route))
             }
@@ -93,14 +100,15 @@ private class EndpointBridge(private val fake: FakeEngine) : Bridge by fake {
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class EndpointTest {
-    private class Fixture(scope: TestScope, threadId: String? = null, sample: Boolean = true) {
+    private class Fixture(scope: TestScope, threadId: String? = null, sample: Boolean = true, provider: Provider = Provider.gmail) {
         val host = scope.testHost()
         val fake = host.fake.install(sample)
         val bridge = EndpointBridge(fake)
         val keys = FakeLedger().passwords
         val engine = Engine(bridge, 1, StandardTestDispatcher(scope.testScheduler), keys)
         val client = checkNotNull(engine.endpoints)
-        val account = fake.accounts.first { it.id == "work" }
+        val account = fake.accounts.first { it.id == "work" }.copy(provider = provider)
+        init { fake.accounts[fake.accounts.indexOfFirst { it.id == account.id }] = account }
         val draft = Draft("sample-draft", account.id, threadId, to = "fiction@example.org", subject = "Plans", body = "Original",
             attachments = listOf(Attachment("sample.txt", "text/plain", "YQ==")), revision = 5)
         init { if (!sample) fake.drafts[draft.id] = draft }
@@ -268,9 +276,9 @@ class EndpointTest {
         assertTrue(f.fake.operations("save").isEmpty())
     }
 
-    @Test fun connectedInspectionRejectsCloudProvidersNonliteralHostsAndCloudModels() = runTest {
+    @Test fun gmailRejectsRemoteHostsCloudProvidersAndCloudModels() = runTest {
         val f = Fixture(this, sample = false)
-        val invalid = listOf("https://mail.example/v1", "http://localhost:1234", "https://127.0.0.1.example",
+        val invalid = listOf("https://mail.example/v1", "http://localhost.example:1234", "https://127.0.0.1.example",
             "https://10.0.2.2", "https://192.168.1.1", "https://[::2]", "https://127.0.0.1@other.example",
             "https://other.example@127.0.0.1", "http://127.1", "http://127.0.0.256", "http://127.0.0.1:0",
             "https://127.0.0.1?token=value").map { localEndpoint.copy(baseUrl = it) } +
@@ -286,6 +294,220 @@ class EndpointTest {
             assertTrue(f.client.inspect(f.account, endpoint).loopback)
         }
         assertTrue(f.calls.all { it.action == "inspect" })
+    }
+
+    @Test fun localhostIsAcceptedOnlyAsInputAndReviewedAsALiteralAddress() = runTest {
+        for (provider in Provider.entries) for (sample in listOf(true, false)) {
+            val f = Fixture(this, sample = sample, provider = provider)
+            for (scheme in listOf("http", "https")) {
+                val target = localEndpoint.copy(baseUrl = "$scheme://LOCALHOST:1234/v1")
+                val reviewed = f.client.inspect(f.account, target)
+                assertTrue(reviewed.loopback)
+                assertEquals("$scheme://127.0.0.1:1234/v1", reviewed.endpoint?.baseUrl)
+
+                f.bridge.adjust = { it.copy(endpoint = target) }
+                assertEquals("denied", runCatching { f.client.inspect(f.account, target) }.exceptionOrNull()?.code)
+                f.bridge.adjust = { it.copy(endpoint = remoteEndpoint, loopback = false) }
+                assertTrue(runCatching { f.client.inspect(f.account, target) }.isFailure)
+                f.bridge.adjust = { it }
+            }
+        }
+    }
+
+    @Test fun providerMatrixKeepsSyntheticAndGmailPoliciesSeparateFromConnectedCloudMailboxes() = runTest {
+        for (provider in Provider.entries) for (sample in listOf(true, false)) {
+            val f = Fixture(this, sample = sample, provider = provider)
+            val localOnly = !sample && provider == Provider.gmail
+            val off = f.client.status(f.account)
+            assertEquals(EndpointStatus(true, sample, false, loopback = false, localOnly = localOnly), off)
+            for (modelProvider in ModelProvider.entries) {
+                val candidate = if (modelProvider.custom) remoteEndpoint.copy(provider = modelProvider)
+                    else Endpoint(modelProvider, "text")
+                val local = modelProvider == ModelProvider.ollama || modelProvider == ModelProvider.lmStudio
+                if (localOnly && !local) {
+                    assertEquals("denied", runCatching { f.client.inspect(f.account, candidate) }.exceptionOrNull()?.code)
+                } else {
+                    val route = f.client.inspect(f.account, candidate)
+                    assertTrue(route.eligible && !route.enabled)
+                    assertEquals(local, route.loopback)
+                    assertEquals(sample, route.sampleOnly)
+                    assertEquals(localOnly, route.localOnly)
+                }
+            }
+            assertEquals(off, f.client.selection(f.account))
+            assertTrue(f.calls.all { it.action in setOf("status", "inspect") })
+            assertTrue(f.keys.ids().isEmpty())
+            val local = f.configure(key = null, endpoint = localEndpoint.copy(baseUrl = "https://127.0.0.1:1234/v1"))
+            assertTrue(local.enabled && local.loopback)
+            assertEquals(localOnly, local.localOnly)
+            assertEquals(sample, local.sampleOnly)
+            f.bridge.models = listOf("text", "text:cloud", "other-CLOUD:latest")
+            assertEquals(listOf("text"), f.client.discover(f.account, local, null, approvedEndpoint))
+            for (model in f.bridge.models.drop(1)) {
+                assertEquals("denied", runCatching {
+                    f.client.inspect(f.account, localEndpoint.copy(model = model))
+                }.exceptionOrNull()?.code)
+            }
+        }
+    }
+
+    @Test fun connectedCloudWritingNeedsPreviewApprovalAndHumanAcceptanceForEachProvider() = runTest {
+        for (provider in cloudMailboxes) {
+            val f = Fixture(this, sample = false, provider = provider)
+            val writer = preview(f)
+            val request = checkNotNull(writer.preview)
+            assertEquals(f.account.id, request.accountId)
+            assertEquals(Endpoint(ModelProvider.openai, "example", "https://openai.example/v1"), request.endpoint)
+            assertFalse(request.loopback)
+            assertEquals("System\ninstructions", request.instructions)
+            assertEquals("Writing prompt\nunchanged", request.prompt)
+            assertFalse(f.calls.any { it.action in setOf("discover", "submit") || "apiKey" in it })
+            writer.submit(approvedEndpoint); runCurrent()
+            assertSame(request, writer.reviewPreview)
+            val call = f.calls.single { it.action == "submit" }
+            assertEquals(request.endpointId, call.field("endpointId"))
+            assertEquals(request.accountId, call.field("accountId"))
+            assertEquals(request.requestId, call.field("requestId"))
+            assertEquals("test-key", call.field("apiKey"))
+            assertEquals(JsonPrimitive(true), call["confirmCloud"])
+            assertEquals(JsonPrimitive(true), call["confirmBilling"])
+            assertEquals(f.draft, f.editor.draft)
+            writer.accept(); runCurrent()
+            assertEquals(f.draft.copy(body = "Proposed\n-- \nSample", revision = 6), f.editor.draft)
+            assertTrue(f.fake.operations("queue").isEmpty())
+            assertTrue(f.fake.operations("save").isEmpty())
+        }
+    }
+
+    @Test fun connectedCloudDeclinesStopSetupLookupAndSubmissionBeforeKeyAccess() = runTest {
+        for (provider in cloudMailboxes) {
+            val f = Fixture(this, sample = false, provider = provider)
+            val off = f.client.status(f.account)
+            val candidate = f.client.inspect(f.account, remoteEndpoint)
+            assertEquals("endpointKey", runCatching {
+                f.client.setup(f.account, off, candidate, null, approvedEndpoint)
+            }.exceptionOrNull()?.code)
+            assertEquals("endpointKey", runCatching {
+                f.client.discover(f.account, candidate, null, approvedEndpoint)
+            }.exceptionOrNull()?.code)
+            assertTrue(f.calls.none { it.action in setOf("setup", "discover") })
+            val saved = f.configure(endpoint = remoteEndpoint)
+            val request = f.client.preview(f.account, f.draft, WritingTask.shorten, "")
+            f.keys.unreadable += f.keys.ids()
+            val before = f.calls.toList()
+            for (approval in incompleteApprovals) {
+                assertEquals("denied", runCatching {
+                    f.client.setup(f.account, saved, saved, "different-key", approval)
+                }.exceptionOrNull()?.code)
+                assertEquals("denied", runCatching {
+                    f.client.discover(f.account, saved, null, approval)
+                }.exceptionOrNull()?.code)
+                assertEquals("denied", runCatching {
+                    f.client.submit(f.account, request, f.draft, approval)
+                }.exceptionOrNull()?.code)
+            }
+            assertEquals(before, f.calls)
+            assertEquals(listOf("test-key"), f.keys.secrets.values.toList())
+        }
+    }
+
+    @Test fun connectedCloudRejectsPolicyDestinationAndIdentityMismatchesBeforeKeyAccess() = runTest {
+        for (provider in cloudMailboxes) {
+            val f = Fixture(this, sample = false, provider = provider)
+            val route = f.configure(endpoint = remoteEndpoint)
+            val request = f.client.preview(f.account, f.draft, WritingTask.shorten, "")
+            f.keys.unreadable += f.keys.ids()
+            for (bad in listOf(route.copy(sampleOnly = true), route.copy(localOnly = true),
+                route.copy(eligible = false), route.copy(loopback = true), route.copy(endpoint = localEndpoint),
+                route.copy(endpoint = remoteEndpoint.copy(baseUrl = "http://models.example/v1")),
+                route.copy(loopback = true, endpoint = localEndpoint.copy(model = "text:cloud")))) {
+                f.bridge.adjust = { bad }
+                assertEquals("denied", runCatching {
+                    f.client.submit(f.account, request, f.draft, approvedEndpoint)
+                }.exceptionOrNull()?.code)
+                assertEquals("denied", runCatching {
+                    f.client.discover(f.account, route, null, approvedEndpoint)
+                }.exceptionOrNull()?.code)
+            }
+            for (changed in listOf(route.copy(endpointId = "other"), route.copy(endpoint = remoteEndpoint.copy(model = "other")),
+                route.copy(endpoint = remoteEndpoint.copy(baseUrl = "https://other.example/v1")))) {
+                f.bridge.adjust = { changed }
+                assertEquals("conflict", runCatching {
+                    f.client.submit(f.account, request, f.draft, approvedEndpoint)
+                }.exceptionOrNull()?.code)
+                assertEquals("conflict", runCatching {
+                    f.client.discover(f.account, route, null, approvedEndpoint)
+                }.exceptionOrNull()?.code)
+            }
+            assertFalse(f.calls.any { it.action in setOf("submit", "discover") })
+        }
+    }
+
+    @Test fun staleConnectedCloudRouteRequiresFreshSelectionAndKeyOrDisconnect() = runTest {
+        for (provider in cloudMailboxes) {
+            val f = Fixture(this, sample = false, provider = provider)
+            val original = f.configure(endpoint = remoteEndpoint)
+            val blocked = original.copy(eligible = false, enabled = false, sampleOnly = true)
+            f.bridge.saved[f.account.id] = blocked
+            f.calls.clear()
+            f.keys.unreadable += f.keys.ids()
+            assertEquals(blocked, f.client.status(f.account))
+            assertNull(f.client.selection(f.account))
+            assertEquals("endpointOff", runCatching {
+                f.client.preview(f.account, f.draft, WritingTask.shorten, "")
+            }.exceptionOrNull()?.code)
+            assertEquals("denied", runCatching {
+                f.client.discover(f.account, blocked, "fresh-key", approvedEndpoint)
+            }.exceptionOrNull()?.code)
+            assertEquals("denied", runCatching {
+                f.client.setup(f.account, blocked, blocked, "fresh-key", approvedEndpoint)
+            }.exceptionOrNull()?.code)
+            val fresh = f.client.inspect(f.account, remoteEndpoint)
+            assertFalse(fresh.enabled)
+            assertEquals("endpointKey", runCatching {
+                f.client.setup(f.account, blocked, fresh, null, approvedEndpoint)
+            }.exceptionOrNull()?.code)
+            assertEquals("endpointKey", runCatching {
+                f.client.discover(f.account, fresh, null, approvedEndpoint)
+            }.exceptionOrNull()?.code)
+            assertTrue(f.calls.none { it.action in setOf("setup", "preview", "discover", "submit") })
+            assertEquals(original, f.client.setup(f.account, blocked, fresh, "fresh-key", approvedEndpoint))
+            assertEquals(listOf("fresh-key"), f.keys.secrets.values.toList())
+            f.bridge.saved[f.account.id] = blocked
+            f.client.disconnect(f.account, blocked)
+            assertFalse(f.client.status(f.account).enabled)
+            assertTrue(f.keys.ids().isEmpty())
+        }
+    }
+
+    @Test fun cloudLookupAndDisconnectStayBoundToTheApprovedMailbox() = runTest {
+        val f = Fixture(this, sample = false, provider = Provider.graph)
+        val index = f.fake.accounts.indexOfFirst { it.id != f.account.id }
+        val other = f.fake.accounts[index].copy(provider = Provider.imap)
+        f.fake.accounts[index] = other
+        val first = f.configure(endpoint = remoteEndpoint)
+        val second = f.configure(target = other, endpoint = remoteEndpoint, key = "other-key")
+        assertNotEquals(first.endpointId, second.endpointId)
+        assertEquals("conflict", runCatching {
+            f.client.discover(other, first, null, approvedEndpoint)
+        }.exceptionOrNull()?.code)
+        val lookup = f.client.inspect(f.account, remoteEndpoint.copy(model = ""))
+        assertEquals(f.bridge.models, f.client.discover(f.account, lookup, null, approvedEndpoint))
+        val call = f.calls.single { it.action == "discover" }
+        assertEquals(first.endpointId, call.field("endpointId"))
+        assertEquals(f.account.id, call.field("accountId"))
+        assertEquals("test-key", call.field("apiKey"))
+        assertFalse("draft" in call)
+        f.editor.startWriting()
+        val writer = checkNotNull(f.editor.writer)
+        writer.prepare(); runCurrent()
+        assertNotNull(writer.preview)
+        f.client.disconnect(f.account, first)
+        writer.submit(approvedEndpoint); runCurrent()
+        assertNull(writer.preview)
+        assertFalse(f.calls.any { it.action == "submit" })
+        assertEquals(listOf("other-key"), f.keys.secrets.values.toList())
+        assertEquals(second, f.client.selection(other))
     }
 
     @Test fun connectedRoutePolicyIsRecheckedBeforeReadingKeysOrTransmitting() = runTest {

@@ -139,11 +139,10 @@ The [Microsoft API terms](https://learn.microsoft.com/en-us/legal/microsoft-apis
 
 ## Cloud AI
 
-Spoke restricts connected mailboxes to on-device writing and [model servers on the same device](endpoints.md). A local server could forward requests elsewhere. Check its configuration before use. The ChatGPT and Claude Code features accept only the sample mailbox ([gate](../crates/plan/src/sample.rs)).
+Outlook, IMAP and POP3 can use a [cloud model](endpoints.md#use-a-cloud-provider) with a separate API key. Each mailbox starts with sharing off. Users review the destination and text for each request. Spoke never uses mail for model training.
 
-- **Training is ruled out.** Google [prohibits](https://developers.google.com/workspace/workspace-api-user-data-developer-policy) training any model on Gmail data beyond that person's own. Microsoft's terms do not mention AI. They allow only what the customer has expressly permitted, so treat training the same way.
-- **Answering a request with Gmail data is unclear.** The same policy allows sending data out for a visible feature with consent, and names AI summaries as an approved use. Google's [FAQ](https://support.google.com/cloud/answer/13463817) allows only "personalized" models, which run on the device or are tailored to one person or organization. A general cloud model may not qualify.
-- **Answering a request with Microsoft data** needs the customer's specific permission. [Microsoft API terms, sections 3(c) and 5](https://learn.microsoft.com/en-us/legal/microsoft-apis/terms-of-use) cover Outlook access and data use. Treat model processing as a separate choice from mail synchronization. Ask again if the processing changes.
+- **Gmail.** Google’s [FAQ](https://support.google.com/cloud/answer/13463817) allows models running on the device or tailored exclusively to a user or organization. Spoke can’t establish that from a cloud API address. Use an on-device model or a local server with forwarding off. The [Workspace user data policy](https://developers.google.com/workspace/workspace-api-user-data-developer-policy) also restricts transfers and training.
+- **Outlook.** [Microsoft API terms, sections 3(c) and 5](https://learn.microsoft.com/en-us/legal/microsoft-apis/terms-of-use) require specific customer permission for additional uses. Approval to sync a mailbox does not cover processing by a model. Spoke requests that permission separately.
 
 ### Workspace access and optional writing tools
 

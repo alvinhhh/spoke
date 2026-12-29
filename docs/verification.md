@@ -4,10 +4,10 @@
 
 | Platform | Implemented | Built | Tested on device or host | Still required |
 |---|---|---|---|---|
-| macOS arm64 | SwiftUI, keyboard navigation, inline replies, split view and follow-ups | Gatekeeper accepted the disk image and the app extracted from the ZIP on 63e1d2d8. Both have stapled notarization tickets. | 1,038 local tests passed, including stale summary links, deletion after a draft changes revision, keyboard focus, text selection after resizing and scheduled mail across accounts. The [hosted suite](https://github.com/alvinhhh/spoke/actions/runs/52471281517/job/162323289718) passed 1,036 tests on d2914910. Return, the command palette and the reply button open the same editor. Tests cover account switching, caret position, Undo history, correct sending identity, draft recovery, double-clicking Done and returning to search results. | Clean Mac install, provider grants, notifications, VoiceOver and latency during sync |
-| iOS arm64 | SwiftUI, keyboard shortcuts, gestures, attachments, refresh and alerts | Release simulator build and Apple Distribution IPA for the App Store | The [iPhone simulator](https://github.com/alvinhhh/spoke/actions/runs/52471281517/job/162323289943) passed 82 tests on d2914910. [Inbox tests](../native/apple/MobileTests/InboxFlowTests.swift) cover late search results, reply identity, background saves and swipes. The IPA passed signature and profile checks. | Physical device, provider grants, locked launch, scheduling, Dynamic Type, VoiceOver and latency |
-| Android arm64 | Compose, JNI, Keystore, gestures, offline drafts, WorkManager and alerts | Signed APK for direct installation | 1,150 release unit tests and lint passed locally. [Lint and native library checks](https://github.com/alvinhhh/spoke/actions/runs/52450397171/job/162254844971) passed. The APK signer matches the configured Google fingerprint and Microsoft callback. Packaging checks the engine for embedded compiler paths before signing. The [emulator run](https://github.com/alvinhhh/spoke/actions/runs/52450397176/job/162258464727) passed 15 distinct tests, including reopening the encrypted mailbox and recovering queued work. Two optional model tests were skipped. | Test sign-in with the registered release certificate, upgrade, process death, background restrictions, TalkBack and latency on hardware |
-| Windows x64 | WinUI 3, DPAPI adapter, command palette, reply review and alerts | Unsigned per-user installer and portable ZIP | The release cross-build passed. On macOS, 381 managed contract tests and 427 checks with the native library passed. The installer matched all 535 ZIP files. The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52450397171/job/162254844895) passed 359 contract and 404 native library tests, the desktop walkthrough, MSIX registration, direct installation, recovery, repair and removal. The test profile survived uninstall. | Upgrade and removal on a clean PC, redistribution terms, trusted signing, saved-account DPAPI, notifications, Narrator and latency on hardware |
+| macOS arm64 | SwiftUI, keyboard navigation, inline replies, split view and follow-ups | Gatekeeper accepted the disk image and the app extracted from the ZIP on 63e1d2d8. Both have stapled notarization tickets. | 1,043 local tests passed, including stale summary links, deletion after a draft changes revision, keyboard focus, text selection after resizing and scheduled mail across accounts. The [hosted suite](https://github.com/alvinhhh/spoke/actions/runs/52477585332/job/162344008947) passed 1,038 tests on f394d877. Return, the command palette and the reply button open the same editor. Tests cover account switching, caret position, Undo history, correct sending identity, draft recovery, double-clicking Done and returning to search results. | Clean Mac install, provider grants, notifications, VoiceOver and latency during sync |
+| iOS arm64 | SwiftUI, keyboard shortcuts, gestures, attachments, refresh and alerts | Release simulator build and Apple Distribution IPA for the App Store | The [iPhone simulator](https://github.com/alvinhhh/spoke/actions/runs/52477585332/job/162344008758) passed 82 tests on f394d877. [Inbox tests](../native/apple/MobileTests/InboxFlowTests.swift) cover late search results, reply identity, background saves and swipes. The IPA passed signature and profile checks. | Physical device, provider grants, locked launch, scheduling, Dynamic Type, VoiceOver and latency |
+| Android arm64 | Compose, JNI, Keystore, gestures, offline drafts, WorkManager and alerts | Signed APK for direct installation | 1,158 release unit tests and lint passed locally. [Lint and native library checks](https://github.com/alvinhhh/spoke/actions/runs/52477585332/job/162344009039) passed. The APK signer matches the configured Google fingerprint and Microsoft callback. Packaging checks the engine for embedded compiler paths before signing. The [emulator run](https://github.com/alvinhhh/spoke/actions/runs/52477585225/job/162344011049) passed 15 distinct tests, including reopening the encrypted mailbox and recovering queued work. Two optional model tests were skipped. | Test sign-in with the registered release certificate, upgrade, process death, background restrictions, TalkBack and latency on hardware |
+| Windows x64 | WinUI 3, DPAPI adapter, command palette, reply review and alerts | Unsigned per-user installer and portable ZIP | The release cross-build passed. On macOS, 386 managed contract tests and 432 checks with the native library passed. The installer matched all 535 ZIP files. The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52477585332/job/162344008248) passed 381 contract and 427 native library tests, the desktop walkthrough, MSIX registration, direct installation, recovery, repair and removal. The test profile survived uninstall. | Upgrade and removal on a clean PC, redistribution terms, trusted signing, saved-account DPAPI, notifications, Narrator and latency on hardware |
 
 [Build instructions](build.md) · [Mobile sign-in](mobile-authorization.md) · [Android tests](../native/android/README.md#checks) · [Windows installation](windows-installation.md) · [CI](../.github/workflows/ci.yml)
 
@@ -17,7 +17,7 @@ On Mac, selecting Maya’s Work quote and then her Personal invitation changed t
 
 - [Attachment selection](../crates/store/tests/cache.rs) checks the file before saving, even after replacement with the same name and size. The Mac save panel exported the 23-byte quote unchanged. The iPhone simulator and Android emulator showed the same file size and receiving account.
 
-The Rust workspace passed 1,645 tests, plus formatting and Clippy. Six entries were excluded from that count. Two tests passed separately against [GreenMail](build.md#test-mail-delivery) over TLS. In earlier runs, two passed with a temporary macOS Keychain and a fifth fetched public sign-in metadata and signing keys without signing in. The sixth is a subprocess launched by the pairing test.
+The Rust workspace passed 1,647 tests, plus formatting and Clippy. Six entries were excluded from that count. Two tests passed separately against [GreenMail](build.md#test-mail-delivery) over TLS. In earlier runs, two passed with a temporary macOS Keychain and a fifth fetched public sign-in metadata and signing keys without signing in. The sixth is a subprocess launched by the pairing test.
 
 Switching inboxes leaves scheduled mail in its original account. The [delivery schedule](../crates/core/src/online.rs) accounts for provider and message retry times. A rejected SMTP password stops outgoing retries until the account is repaired. Messages awaiting confirmation after a lost connection stay out of automatic retries. Delivery still requires the app to run and reach the provider. Mobile operating systems can postpone background work.
 
@@ -38,6 +38,7 @@ The [delivery test](../crates/core/src/online/standard/tests/greenmail.rs) sends
 - Cancelling a reminder after a reply on a different device, including a reply on a later change page. A receive-only refresh leaves queued mail, pending provider changes and drafts alone.
 - Refusing injected instructions, preserving the original draft after cancellation, and keeping mail available when optional model routes are unavailable.
 - [Incoming images](../crates/core/src/reader_images/tests.rs) cover offline attachments, a one-time load, new image hosts, revocation during a request and moves into Junk or Trash. The [Mac reader tests](../native/apple/MailTests/ReaderActionFlowTests.swift) distinguish opening a message from prefetching it.
+- [Cloud writing](endpoints.md#use-a-cloud-provider) was checked offline with synthetic Outlook, IMAP and POP3 accounts. The tests covered six provider presets, two compatible APIs, missing approvals, stale settings, mailbox changes and reopening the store. No real mail or live provider calls were used.
 - [Local model requests](endpoints.md#use-a-local-model) used synthetic Gmail, Microsoft, IMAP and POP3 accounts with a test server on the same Mac. The checks covered consent, cancellation, restart, keeping attachments out of requests and rejecting a suggestion after another editor changed the reply. No request sent mail.
 
 The local server checks do not cover delivery to an external provider or synchronization between devices.
@@ -74,6 +75,7 @@ The hosted Mac runs used a 1024 × 674 window. Times are p95 in milliseconds dur
 
 | Build | Four-message thread | 120-message thread | Done | Undo |
 |---|---:|---:|---:|---:|
+| [f394d877](https://github.com/alvinhhh/spoke/actions/runs/52477585426/job/162344008313) | 308.1 | 407.8 | 257.3 | 108.0 |
 | [d2914910](https://github.com/alvinhhh/spoke/actions/runs/52471281542/job/162323289919) | 157.1 | 155.1 | 119.4 | 105.9 |
 | [2167d69f](https://github.com/alvinhhh/spoke/actions/runs/52445452652/job/162238475637) | 168.9 | 186.7 | 117.7 | 117.8 |
 | [b8cdef03](https://github.com/alvinhhh/spoke/actions/runs/52435382704/job/162205040357) | 235.2 | 192.2 | 149.6 | 94.4 |
@@ -89,6 +91,8 @@ The hosted Mac runs used a 1024 × 674 window. Times are p95 in milliseconds dur
 | [3d9070a5](https://github.com/alvinhhh/spoke/actions/runs/52330440997/job/161847836900) | 217.8 | 192.3 | — | — |
 | [1795a57b](https://github.com/alvinhhh/spoke/actions/runs/52317114253/job/161802123634) | 170.2 | 177.4 | — | — |
 | [e2a1a501](https://github.com/alvinhhh/spoke/actions/runs/52310855147) | 261.0 | 238.5 | 136.1 | 86.6 |
+
+On f394d877, cached opens across all thread sizes took 377.8 ms at p95. In that sample, 316.3 ms elapsed between the reply and the first draw. Local search took 239.3 ms at p95 during sync. The runs used separate hosted machines. They do not isolate the effect of the reader changes.
 
 On d2914910 the Mac missed the 100 ms target for cached opens, Done and Undo during sync. Across cached opens, p95 was 27.7 ms for dispatch, 5.0 ms in Rust, 3.7 ms in the binding, 56.4 ms from response to first draw and 92.3 ms from draw to estimated display. These percentiles come from different samples. Local search took 145.9 ms at p95 during sync and 132.9 ms at idle.
 
@@ -122,6 +126,7 @@ The [Windows benchmark](windows-benchmark.md#windows-desktop-runs) used 50,000 m
 
 | Build | Four-message thread | Done | Undo | Submitted search | Typed search |
 |---|---:|---:|---:|---:|---:|
+| [f394d877](https://github.com/alvinhhh/spoke/actions/runs/52477585419/job/162344008351) | 27.3–108.3 | 94.8 | 82.8 | 168.3 | 153.9 |
 | [d2914910](https://github.com/alvinhhh/spoke/actions/runs/52471281524/job/162323289830) | 57.0–113.4 | 101.1 | 81.5 | 155.6 | 173.8 |
 | [2167d69f](https://github.com/alvinhhh/spoke/actions/runs/52445452564/job/162238475690) | 24.7–89.8 | 87.2 | 77.7 | 122.9 | 145.5 |
 | [59e928c4](https://github.com/alvinhhh/spoke/actions/runs/52430013109/job/162186834981) | 29.1–84.7 | 92.7 | 88.1 | 133.1 | 165.7 |
@@ -131,6 +136,8 @@ The [Windows benchmark](windows-benchmark.md#windows-desktop-runs) used 50,000 m
 | [248fa6e9](https://github.com/alvinhhh/spoke/actions/runs/52340988698/job/161883978239) | 33.2–91.9 | 97.3 | 95.8 | 124.3 | — |
 | [3d9070a5](https://github.com/alvinhhh/spoke/actions/runs/52330441058/job/161847836077) | 58.2–101.6 | 93.2 | 83.4 | 135.7 | 171.6 |
 | [1795a57b](https://github.com/alvinhhh/spoke/actions/runs/52317114472/job/161802465536) | 70.7–111.6 | 104.5 | 92.9 | 169.6 | 170.7 |
+
+On f394d877, the four-message and 120-message thread measurements straddled the 100 ms target during sync. The other three thread sizes, Done, Undo and both types of search met their targets.
 
 On d2914910 the upper bound for the slowest thread was 98.3 ms at idle and 140.5 ms during sync. The sync results for four of the five thread sizes and Done straddled the 100 ms target. Undo and both types of search met their targets.
 

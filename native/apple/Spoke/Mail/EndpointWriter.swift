@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-/// Writes with the model endpoint of a sample mailbox, one approved request at a time.
+/// Writes with the model endpoint of one mailbox, one approved request at a time.
 ///
 /// The user first sees exactly what a request contains and where it goes, then approves it, and
 /// reviews the answer apart from the draft. The draft stays editable all along. Any change to it
@@ -22,7 +22,7 @@ final class EndpointWriter {
         static let stopped = Self(cause: "Stopped.", isProblem: false)
         static let edited = Self(cause: "Your message changed.")
         static let answered = Self(cause: "This conversation changed.")
-        static let replaced = Self(cause: "The endpoint changed.")
+        static let replaced = Self(cause: "The model provider changed.")
         static let expired = Self(cause: "Time ran out.")
     }
 

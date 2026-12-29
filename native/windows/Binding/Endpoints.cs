@@ -1,3 +1,4 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Security.Cryptography;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -8,8 +9,20 @@ namespace Spoke;
 public enum ModelTask { Write, Shorten, Expand, ChangeTone, Translate }
 public sealed record ModelEndpoint(string Provider, string? BaseUrl, string Model)
 {
-    // What a connected mailbox can use. Its mail only ever goes to a server on this PC.
-    public static readonly string[] LocalProviders = ["ollama", "lmStudio", "openaiCompatible", "anthropicCompatible"];
+    // These two always run on this PC. A compatible server can be here or elsewhere.
+    private static readonly string[] OnlyLocal = ["ollama", "lmStudio"], Compatible = ["openaiCompatible", "anthropicCompatible"],
+        Named = ["openai", "anthropic", "gemini", "mistral", "xai", "deepseek"];
+
+    // Google's rules keep Gmail text on this PC. A provider this version doesn't know gets no more than that.
+    public static bool LocalOnly(Account account) => !account.Sample &&
+        account.Kind is not (Spoke.Provider.Graph or Spoke.Provider.Imap or Spoke.Provider.Pop3);
+
+    // What a mailbox can use. Nothing for a mailbox of an unknown provider.
+    public static string[] ProvidersFor(Account account) => !account.Sample && account.Kind == null ? []
+        : LocalOnly(account) ? [.. OnlyLocal, .. Compatible] : [.. Named, .. OnlyLocal, .. Compatible];
+
+    internal bool Hosted => Named.Contains(Provider);
+    internal bool RunsHere => OnlyLocal.Contains(Provider);
 
     // Ollama's names for models that its local server runs in the cloud. Other servers can forward
     // requests without saying so, which is why the user confirms it as well.
@@ -20,9 +33,14 @@ public sealed record ModelEndpoint(string Provider, string? BaseUrl, string Mode
     internal bool OnThisPC() => BaseUrl != null && Regex.IsMatch(BaseUrl,
         @"\Ahttps?://(127(\.(25[0-5]|2[0-4][0-9]|1[0-9][0-9]|[1-9]?[0-9])){3}|\[::1\])(:[0-9]{1,5})?(/|\z)", RegexOptions.CultureInvariant);
 
+    // A server elsewhere needs HTTPS. Another spelling of an address on this PC isn't one.
+    internal bool Elsewhere() => !OnThisPC() && BaseUrl != null && BaseUrl.StartsWith("https://", StringComparison.Ordinal) &&
+        BaseUrl.AsSpan().IndexOfAny("@?#\\") < 0 && Uri.TryCreate(BaseUrl, UriKind.Absolute, out var uri) && uri.Host.Length > 0 && !uri.IsLoopback;
+
     public override string ToString() => Provider;
 }
-// LocalOnly marks a connected mailbox and SampleOnly fictional mail. An eligible status has exactly one of them.
+// SampleOnly marks fictional mail and LocalOnly a Gmail mailbox. An eligible status of any other connected mailbox has neither.
+// A saved route that is no longer allowed is ineligible, disabled and SampleOnly.
 public sealed record EndpointStatus(bool Eligible, bool SampleOnly, bool LocalOnly, bool Enabled, ModelEndpoint? Endpoint,
     string? EndpointId, bool Loopback);
 // One excerpt exactly as the prompt contains it. The ID is opaque and never shown.
@@ -51,7 +69,8 @@ public sealed record ModelProposal(string ProposalId, string Message, string Tex
 {
     public override string ToString() => nameof(ModelProposal);
 }
-// For a connected mailbox, Cloud says that the model runs on this PC with forwarding off. Spoke can't check that.
+// Cloud allows the reviewed destination to receive the text. For a connected mailbox and a server on this PC, it says
+// that the model runs here with forwarding off. Spoke can't check that.
 public readonly record struct ModelApproval(bool Cloud, bool Billing)
 {
     internal void Require()
@@ -85,41 +104,61 @@ public sealed partial class Mail
     {
         private readonly Mail mail;
         private readonly string accountId;
-        private readonly bool sample;
+        private readonly bool sample, localOnly;
+        private readonly string[] providers;
         private readonly Vault vault;
-        internal Endpoints(Mail mail, Account account, Vault vault) =>
+        internal Endpoints(Mail mail, Account account, Vault vault)
+        {
             (this.mail, accountId, sample, this.vault) = (mail, account.Id, account.Sample, vault);
+            (localOnly, providers) = (ModelEndpoint.LocalOnly(account), ModelEndpoint.ProvidersFor(account));
+        }
+
+        private static void Allow([DoesNotReturnIf(false)] bool valid)
+        {
+            if (!valid) throw new MailException("denied");
+        }
 
         private void Permit(ModelEndpoint endpoint)
         {
-            if (sample) return;
-            if (!ModelEndpoint.LocalProviders.Contains(endpoint.Provider)) throw new MailException("denied");
-            if (ModelEndpoint.IsCloud(endpoint.Model)) throw new MailException("cloudModel");
+            Allow(providers.Contains(endpoint.Provider) && endpoint.Model != null);
+            if ((localOnly || endpoint.RunsHere) && ModelEndpoint.IsCloud(endpoint.Model)) throw new MailException("cloudModel");
         }
 
-        // The engine decides. A connected mailbox also needs an address on this PC here, whatever the engine says.
+        // The engine decides. Its answer also has to fit the mailbox's provider and the address itself.
         private EndpointStatus Eligible(EndpointStatus status)
         {
-            if (status is not { Eligible: true } || status.SampleOnly != sample || status.LocalOnly == sample) throw new MailException("denied");
-            if (sample || status.Endpoint is not { } endpoint) return status;
+            Allow(status is { Eligible: true } && status.SampleOnly == sample && status.LocalOnly == localOnly);
+            if (status.Endpoint is not { } endpoint)
+            {
+                Allow(status is { Enabled: false, EndpointId: null, Loopback: false });
+                return status;
+            }
             Permit(endpoint);
-            return status.Loopback && endpoint.OnThisPC() ? status : throw new MailException("denied");
+            Allow(!string.IsNullOrWhiteSpace(status.EndpointId) && (status.Loopback
+                ? endpoint.OnThisPC() && !endpoint.Hosted
+                : endpoint.Elsewhere() && !endpoint.RunsHere && !localOnly));
+            if (status.Loopback && ModelEndpoint.IsCloud(endpoint.Model)) throw new MailException("cloudModel");
+            return status;
         }
 
         public async Task<EndpointStatus> Status(CancellationToken ct = default)
         {
+            Allow(providers.Length > 0);
             var saved = await mail.EndpointStatus(accountId, ct).ConfigureAwait(false);
-            // Rust reports a remote route left on a connected mailbox as disabled. Keep its
+            // Rust reports a remote route that this mailbox never approved as disabled. Keep its
             // identity for stale-settings checks. Inspect still requires an eligible target.
-            if (!sample && saved is { Eligible: false, Enabled: false, SampleOnly: true, LocalOnly: true,
-                Loopback: false, Endpoint: not null } && !string.IsNullOrWhiteSpace(saved.EndpointId)) return saved;
+            if (!sample && saved is { Eligible: false, Enabled: false, SampleOnly: true, Loopback: false, Endpoint: { } old } &&
+                saved.LocalOnly == localOnly && !old.OnThisPC() && !string.IsNullOrWhiteSpace(saved.EndpointId)) return saved;
             return Eligible(saved);
         }
 
         public async Task<EndpointStatus> Inspect(ModelEndpoint endpoint, CancellationToken ct = default)
         {
             Permit(endpoint);
-            return Eligible(await mail.Call<EndpointStatus>(new { op = "endpoint", accountId, action = "inspect", endpoint }, ct).ConfigureAwait(false));
+            var found = Eligible(await mail.Call<EndpointStatus>(new { op = "endpoint", accountId, action = "inspect", endpoint }, ct).ConfigureAwait(false));
+            // Only the address has a canonical form.
+            Allow(found.Endpoint is { } target && target.Provider == endpoint.Provider && target.Model == endpoint.Model);
+            return found;
         }
 
         private static void Require(bool valid)
@@ -281,7 +320,7 @@ public sealed partial class Mail
                     confirmCloud = approval.Cloud, confirmBilling = approval.Billing, apiKey = Secret(key)
                 }, ct, sensitive: true).ConfigureAwait(false);
                 Require(list.EndpointId == target.EndpointId && await Status(ct).ConfigureAwait(false) == saved);
-                return sample ? list.Models : [.. list.Models.Where(m => !ModelEndpoint.IsCloud(m))];
+                return target.Loopback ? [.. list.Models.Where(m => !ModelEndpoint.IsCloud(m))] : list.Models;
             }
             finally { Clear(key); }
         }
@@ -309,7 +348,7 @@ public sealed partial class Mail
         {
             approval.Require();
             Require(draft.AccountId == accountId && preview.Fits(draft) && preview.ExpiresAt > DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-            var selected = new EndpointStatus(true, sample, !sample, true, preview.Endpoint, preview.EndpointId, preview.Loopback);
+            var selected = new EndpointStatus(true, sample, localOnly, true, preview.Endpoint, preview.EndpointId, preview.Loopback);
             var (_, key) = await Prepare(selected, null, false, ct).ConfigureAwait(false);
             try
             {

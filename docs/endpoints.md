@@ -1,27 +1,28 @@
 # Composer endpoints
 
 The native command uses `op: "endpoint"`, an `accountId` and an `action`. Run it on a worker.
-Connected mailboxes can use a model running on the same computer. Choose a trusted local
-daemon with forwarding disabled. Remote endpoints are limited to sample mailboxes. Use
-fictional content there, including drafts, instructions and edits. The engine cannot tell
-whether a person pasted real mail.
+The user chooses a provider for each mailbox. A mail sign-in never grants permission
+to share text with a model.
+
+## Use a cloud provider
+
+1. In Settings, choose the Outlook, IMAP or POP3 mailbox and open **Model provider**.
+   On Android, select the mailbox under **Model providers**.
+2. Choose the service. Enter a model name or request a model list. Check the address
+   before entering an API key. Listing models contacts the service without sending mail.
+3. Save the provider for this mailbox. Each writing request has its own preview. Check
+   the destination, text and possible charges. The provider can retain the text under
+   its own terms. Use an approved service for work mail.
+4. In a draft, choose **Ask a model**. Review the suggestion before inserting it.
+   Only the sender can send the message.
+
+An API key can incur charges even if you pay for a chat subscription. Spoke never
+switches to a paid API on its own. For Gmail, see [model restrictions](registration.md#cloud-ai).
 
 An endpoint has a `provider`, a `baseUrl` and a `model`. The built-in providers are
 `openai`, `anthropic`, `gemini`, `mistral`, `xai`, `deepseek`, `ollama` and `lmStudio`.
 Omit the base for a built-in provider. For `openaiCompatible` or `anthropicCompatible`, supply
 the API prefix. A bare origin defaults to `/v1`. Remote bases require HTTPS.
-
-For connected mailboxes, choose Ollama, LM Studio or a compatible API on loopback.
-Spoke converts `localhost` to `127.0.0.1` before connecting. It accepts literal loopback
-addresses (`127.0.0.0/8` or `[::1]`) without DNS, proxies or redirects. Private network
-addresses and other hostnames are ineligible, even over HTTPS. Model names containing
-`:cloud` or `-cloud` are rejected on loopback.
-
-`loopback` describes the first connection. A local daemon can forward text and incur
-charges. Spoke cannot verify its configuration. Do not use a forwarding service with
-connected mail. The [provider review requirements](registration.md#cloud-ai) also apply
-to cloud processing through another program. Obtain separate permission for writing in
-each mailbox. Mail access alone does not grant permission for model processing.
 
 ## Use a local model
 
@@ -29,15 +30,21 @@ each mailbox. Mail access alone does not grant permission for model processing.
 2. In Settings, select the mailbox and open the local model settings. Choose the server, then select an installed model. A phone's localhost refers to the phone itself.
 3. In a draft, choose the local model from the writing tools. Review the text and the destination before approving the request. Edit the result before inserting it.
 
-Disconnect a server in the same mailbox's settings. If an old selection points outside the device, replace or remove it there.
+Spoke converts `localhost` to `127.0.0.1` before connecting. Local servers use literal
+loopback addresses (`127.0.0.0/8` or `[::1]`) without DNS, proxies or redirects. A model
+name containing `:cloud` or `-cloud` is rejected on loopback. `loopback` describes only
+the first connection. A local program can forward requests or incur charges. Check its
+settings and turn off forwarding before use.
 
 ## Setup and vault access
 
-1. Call `status` before setup. A connected mailbox has `localOnly: true`. With no selection
-   or a loopback endpoint it has `eligible: true` and `sampleOnly: false`. A remote selection
-   has `eligible: false`, `sampleOnly: true` and `enabled: false` on a connected mailbox.
-   Sample mailboxes retain `sampleOnly: true` and `localOnly: false` for all endpoints.
-   The `endpoint` and `endpointId` are null until configured. Mail works without setup.
+1. Call `status` before setup. `localOnly` is true for connected Gmail accounts. Outlook,
+   IMAP and POP3 return `localOnly: false` and `sampleOnly: false` for eligible routes.
+   A saved remote address without approval for this mailbox’s provider returns
+   `eligible: false`, `enabled: false` and `sampleOnly: true`. Show it only for removal
+   or replacement. Require a fresh key and approval to enable it. Test mailboxes always
+   have `sampleOnly: true`. The `endpoint` and `endpointId` are null until configured.
+   Mail works without setup.
 2. Call `inspect` with an `endpoint` to validate a candidate without connecting. The model
    may be empty. The same fields describe the canonical candidate. Here `enabled` means it
    matches the saved selection and is eligible. Stop before vault access or discovery if
@@ -47,15 +54,15 @@ Disconnect a server in the same mailbox's settings. If an old selection points o
    The result contains `models` and `endpointId`. Discard it if the user changed endpoints.
    The list does not establish generation access.
 4. Call `setup` with the chosen `endpoint` including its model and both confirmations.
-   Only the validated endpoint and its identifier are saved. Setup returns status and makes
+   Save the address, model, identifier and the mail provider covered by cloud consent. Setup returns status and makes
    no network request. Replacing a selection invalidates outstanding approvals and proposals.
 5. Call `disconnect` to clear the selection and pending composer work. It returns status.
    The host must also delete the corresponding vault entry on disconnect, replacement with
    a different endpoint ID or mailbox removal. Capture the old identifier before clearing it.
 
 Both confirmations mean `confirmCloud: true` and `confirmBilling: true`. Obtain explicit
-approval for possible cloud processing and charges at setup and again for each network action,
-including loopback. No operation tries a second provider, switches models or retries a failure.
+approval for processing and possible charges at setup and again for each network action.
+For a local server, ask the user to confirm that the model runs locally without forwarding. No operation tries a second provider, switches models or retries a failure.
 
 The host owns credential storage. Bind vault entries to the mailbox and opaque `endpointId`,
 which covers the mailbox generation, account, provider and canonical base across model changes.

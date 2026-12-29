@@ -303,7 +303,7 @@ struct ModelServerControls: View {
     @State private var reads = 0
     @State private var start: Endpoint.Start?
 
-    static func title(for account: MailAccount) -> String { account.sample ? "Model provider" : "Local model server" }
+    static func title(for account: MailAccount) -> String { Endpoint.localOnly(account) ? "Local model server" : "Model provider" }
 
     private var client: EndpointClient? {
         model.engine.map { EndpointClient(account: account, engine: $0, keys: model.access.endpointKeys) }
@@ -322,9 +322,6 @@ struct ModelServerControls: View {
         } else if problem != nil {
             button("Try again", "arrow.clockwise") { reads += 1 }
         }
-        if !account.sample {
-            details("ChatGPT, Claude and other cloud providers work only with the sample inbox.")
-        }
     }
 
     private var status: some View {
@@ -338,7 +335,7 @@ struct ModelServerControls: View {
                 Text(verbatim: "\(route.target.provider.title) · \(route.target.model)").fontWeight(.medium)
                 Text(verbatim: route.target.baseUrl).font(.callout.monospaced())
                 if saved.isUsable {
-                    details("In the composer, choose Writing tools, then \(account.sample ? "Write with model provider" : "Write with local model").")
+                    details("In the composer, choose Writing tools, then \(Endpoint.localOnly(account) ? "Ask a local model" : "Ask a model").")
                     details(route.loopback ? EndpointSummary.localWarning : "Requests leave this device.")
                 } else {
                     ComposerNotice(symbol: "exclamationmark.triangle", text: Endpoint.unusable, isProblem: true)

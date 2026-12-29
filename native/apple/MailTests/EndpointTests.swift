@@ -1139,9 +1139,9 @@ final class EndpointTests: XCTestCase {
             ("Stopped.", { self.writer.stop() }),
             ("This conversation changed.", { self.writer.conversationChanged() }),
             // The composer reads the endpoint again when its settings close.
-            ("The endpoint changed.", { try await self.connect(self.target("model-b"), key: nil); self.writer.reload() }),
+            ("The model provider changed.", { try await self.connect(self.target("model-b"), key: nil); self.writer.reload() }),
             // Without that, the engine still refuses the answer.
-            ("The endpoint changed.", { try await self.client().disconnect(); self.server.release() }),
+            ("The model provider changed.", { try await self.client().disconnect(); self.server.release() }),
             ("Your message changed.", { self.editor.busy = true; self.writer.editorChanged() }),
         ]
         for (index, (cause, happen)) in reasons.enumerated() {
@@ -1241,7 +1241,7 @@ final class EndpointTests: XCTestCase {
         writer.consent = Self.approved
         writer.submit()
         text = await ended()
-        XCTAssertEqual(text, "This endpoint has no saved API key. Enter one in its settings." + Self.notSent)
+        XCTAssertEqual(text, "Enter an API key for this provider in Settings." + Self.notSent)
         XCTAssertTrue(wire.sent("submit").isEmpty)
 
         try await connect(Self.remote)
@@ -1251,7 +1251,7 @@ final class EndpointTests: XCTestCase {
         try await client().disconnect()
         writer.reload()
         text = await ended()
-        XCTAssertEqual(text, "The endpoint changed." + Self.notSent)
+        XCTAssertEqual(text, "The model provider changed." + Self.notSent)
         await wait { writer.route == nil }
     }
 
@@ -1620,11 +1620,12 @@ final class ConnectedEndpointTests: XCTestCase {
         answer("status")
     }
 
-    private func makeClient(sample: Bool) -> EndpointClient {
-        let account = MailAccount(id: "real", provider: .gmail, email: "real@example.test", name: "", aliases: [], signature: "", sample: sample)
-        // Nothing is ever saved here, so this folder is never made.
+    private func makeClient(sample: Bool, provider: MailProvider = .gmail) -> EndpointClient {
+        let account = MailAccount(id: "real", provider: provider, email: "real@example.test", name: "", aliases: [], signature: "", sample: sample)
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("spoke-connected-" + UUID().uuidString, isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: folder) }
         let vault = KeyVault(bundle: "org.spoke.test", keychain: FakeKeychain(), usesDataProtection: true, isOnlyInstallation: false) { _ in folder }
+        XCTAssertNoThrow(try vault.rootKey(createIfMissing: true))
         return EndpointClient(account: account, engine: script, keys: EndpointKeys(vault: vault))
     }
 
@@ -1654,6 +1655,93 @@ final class ConnectedEndpointTests: XCTestCase {
         let deadline = Date().addingTimeInterval(10)
         while !condition(), Date() < deadline { try? await Task.sleep(for: .milliseconds(2)) }
         XCTAssertTrue(condition(), "Timed out", file: file, line: line)
+    }
+
+    func testCloudWritingRequiresTheSelectedMailboxKeyAndEachApproval() async throws {
+        let url = "https://api.openai.com/v1"
+        for service: MailProvider in [.graph, .imap, .pop3] {
+            let user = makeClient(sample: false, provider: service)
+            XCTAssertTrue(EndpointClient.isOffered(for: user.account))
+            XCTAssertEqual(user.providers, Endpoint.Provider.allCases)
+            XCTAssertEqual(Endpoint.starts(for: user.account, isSetUp: false).map(\.provider), [.openai])
+            let remote: JSON = ["localOnly": false, "loopback": false]
+            answer("status", changing: remote)
+            answer("inspect", "openai", at: url, changing: remote.merging(["enabled": false]) { $1 })
+            let route = try await user.inspect(.init(provider: .openai, model: "m"))
+            let missing = await failure { try await user.setUp(route, key: nil, consent: Self.approved) }
+            XCTAssertEqual(missing, "noKey")
+            let declined: [Endpoint.Consent] = [.init(), .init(cloud: true), .init(charges: true)]
+            let calls = script.sent.count
+            for consent in declined {
+                let refused = await failure { try await user.setUp(route, key: "fixture", consent: consent) }
+                XCTAssertEqual(refused, "denied")
+            }
+            XCTAssertEqual(script.sent.count, calls)
+            answer("setup", "openai", at: url, changing: remote)
+            try await user.setUp(route, key: "fixture", consent: Self.approved)
+            script.answers["status"] = script.answers["setup"]
+            let draft = ComposeDraft(id: "d", accountId: "real", to: "recipient@example.test", body: "Hello")
+            script.answers["preview"] = [
+                "accountId": "real", "draftId": "d", "sources": [], "sourceIds": [],
+                "requestId": "r", "endpointId": "e", "endpoint": try XCTUnwrap(script.answers["setup"]?["endpoint"]),
+                "loopback": false, "instructions": "Write.", "prompt": "Hello", "omitted": 0, "withheld": 0,
+                "shortened": false, "expiresAt": Int(Date().timeIntervalSince1970) + 180,
+            ]
+            let preview = try await user.preview(draft, .write, "Say hello")
+            XCTAssertEqual(preview.route, route)
+            XCTAssertNil(script.sent("preview").last?["apiKey"])
+            let submits = script.sent("submit").count
+            for consent in declined {
+                let rejected = await failure { try await user.submit(preview, draft: draft, consent: consent) }
+                XCTAssertEqual(rejected, "denied")
+            }
+            XCTAssertEqual(script.sent("submit").count, submits)
+            script.answers["submit"] = [
+                "proposalId": "p", "message": "Hello!", "text": "Hello!", "sourceIds": [], "revision": draft.revision,
+                "expiresAt": Int(Date().timeIntervalSince1970) + 900, "warnings": [],
+            ]
+            let proposal = try await user.submit(preview, draft: draft, consent: Self.approved)
+            XCTAssertEqual(proposal.message, "Hello!")
+            XCTAssertEqual(script.sent("submit").count, submits + 1)
+            XCTAssertEqual(script.sent("submit").last?["apiKey"] as? String, "fixture")
+            XCTAssertEqual(draft.body, "Hello")
+        }
+    }
+
+    func testCloudAccessRejectsDisabledRoutesAndContradictoryStatus() async throws {
+        let user = makeClient(sample: false, provider: .graph)
+        let url = "https://models.example/v1"
+        for fields: JSON in [["sampleOnly": true], ["localOnly": NSNull()], ["localOnly": true], ["loopback": true], ["enabled": false]] {
+            let remote: JSON = ["localOnly": false, "loopback": false]
+            answer("status", "openaiCompatible", at: url, changing: remote.merging(fields) { $1 })
+            let result = await failure { try await user.current() }
+            XCTAssertEqual(result, "denied", "\(fields)")
+        }
+        for bad in ["http://models.example/v1", "https://user@models.example/v1", "https://localhost/v1", "https://127.0.0.1/v1"] {
+            answer("status", "openaiCompatible", at: bad, changing: ["localOnly": false, "loopback": false])
+            let result = await failure { try await user.current() }
+            XCTAssertEqual(result, "denied", bad)
+        }
+        answerWithABlockedRoute()
+        script.answers["status"]?["localOnly"] = false
+        let stale = try await user.saved()
+        XCTAssertEqual(stale?.isUsable, false)
+        let current = await failure { try await user.current() }
+        XCTAssertEqual(current, "denied")
+        XCTAssertEqual(Set(script.sent.compactMap { $0["action"] as? String }), ["status"])
+    }
+
+    func testLocalModelsStayLocalWhenTheMailboxAlsoAllowsCloud() async throws {
+        let user = makeClient(sample: false, provider: .pop3)
+        answer("inspect", at: Self.local, model: "", changing: ["localOnly": false])
+        answer("status", at: Self.local, changing: ["localOnly": false])
+        let route = try await user.inspect(.init(provider: .ollama))
+        script.answers["discover"] = ["endpointId": "e", "models": ["local", "large:cloud", "large-cloud"]]
+        let models = try await user.models(at: route, key: nil, consent: Self.approved)
+        XCTAssertEqual(models, ["local"])
+        answer("status", at: Self.local, model: "other:cloud", changing: ["localOnly": false])
+        let result = await failure { try await user.current() }
+        XCTAssertEqual(result, "cloudModel")
     }
 
     func testOnlyACanonicalAddressOnThisDeviceIsAccepted() async {

@@ -1,6 +1,7 @@
 //! The only persistent value for this feature. The vault key does not depend on model choice.
 use super::*;
 use serde::Serialize;
+use spoke_model::Provider;
 use spoke_sync::inference;
 
 const SETTING: &str = "inferenceEndpoint";
@@ -10,6 +11,9 @@ const SETTING: &str = "inferenceEndpoint";
 pub(super) struct Route {
     pub endpoint: Endpoint,
     pub endpoint_id: String,
+    // A saved address alone never enables sharing mail after an upgrade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cloud_for: Option<Provider>,
 }
 
 impl Route {
@@ -26,6 +30,7 @@ impl Route {
             ),
         )?;
         Ok(Self {
+            cloud_for: (!m.account.sample && !endpoint.local()).then_some(m.account.provider),
             endpoint,
             endpoint_id: format!("{:x}", hash.finalize()),
         })
@@ -38,8 +43,17 @@ impl Route {
         Ok(())
     }
 
+    fn local_only(m: &Mailbox) -> bool {
+        // Gmail requires a personalized model. A general API URL cannot establish that.
+        !m.account.sample && m.account.provider == Provider::Gmail
+    }
+
     fn eligible(&self, m: &Mailbox) -> bool {
-        m.account.sample || self.endpoint.local()
+        if self.endpoint.local() || m.account.sample {
+            self.cloud_for.is_none()
+        } else {
+            !Self::local_only(m) && self.cloud_for == Some(m.account.provider)
+        }
     }
 
     pub fn confirm(&self, m: &Mailbox, cloud: bool, billing: bool) -> Result<()> {
@@ -66,7 +80,8 @@ impl Route {
         let Ok(endpoint) = saved.endpoint.validated() else {
             return Ok(None);
         };
-        let route = Self::new(m, endpoint)?;
+        let mut route = Self::new(m, endpoint)?;
+        route.cloud_for = saved.cloud_for;
         Ok((route.endpoint_id == saved.endpoint_id).then_some(route))
     }
 
@@ -85,8 +100,8 @@ impl Route {
         Ok(json!({
             "eligible": eligible,
             "sampleOnly": m.account.sample || !eligible,
-            "localOnly": !m.account.sample,
-            "enabled": eligible && saved.as_ref().is_some_and(|s| Some(&s.endpoint) == shown.map(|r| &r.endpoint)),
+            "localOnly": Self::local_only(m),
+            "enabled": eligible && saved.as_ref().is_some_and(|s| s.eligible(m) && Some(&s.endpoint) == shown.map(|r| &r.endpoint)),
             "endpoint": shown.map(|r| &r.endpoint),
             "endpointId": shown.map(|r| &r.endpoint_id),
             "loopback": shown.is_some_and(|r| r.endpoint.local()),

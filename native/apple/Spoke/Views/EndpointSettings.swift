@@ -1,7 +1,7 @@
 import Observation
 import SwiftUI
 
-/// Chooses the model endpoint of one mailbox. Connected mailboxes only get servers on this device.
+/// Chooses the model endpoint of one mailbox.
 ///
 /// Listing a server's models and saving an endpoint are both reviewed first, with the address in
 /// its canonical form. A typed key belongs to that address and is dropped along with it.
@@ -366,7 +366,7 @@ struct EndpointSettings: View {
         .disabled(setup.isBusy)
         feedback
         Section {
-            EndpointApproval(consent: $setup.consent, isLocalOnly: setup.client.isLocalOnly).disabled(setup.isBusy)
+            EndpointApproval(consent: $setup.consent, loopback: review.route.loopback).disabled(setup.isBusy)
             // No shortcut, so that nobody approves by pressing Return.
             Button(lists ? "Request model list" : "Save", action: setup.approve).disabled(!setup.canApprove)
             Button(setup.provider.isCustom && lists ? "Edit address" : "Back") {

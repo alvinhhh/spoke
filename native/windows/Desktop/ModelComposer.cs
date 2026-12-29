@@ -245,8 +245,8 @@ internal sealed partial class Workspace
             if (!Current()) return;
             if (!saved.Enabled || saved.Endpoint == null)
             {
-                Notify(open.Account.Sample ? "Set up a model endpoint for this sample mailbox in Settings first."
-                    : "Set up a local model server for this mailbox in Settings first.");
+                Notify(open.Account.Sample ? "Set up a model provider for this sample mailbox in Settings first."
+                    : $"Set up a {ModelServer(open.Account).ToLowerInvariant()} for this mailbox in Settings first.");
                 return;
             }
             var choice = await ChooseWritingTask(AskModelLabel(open.Account), $"{ProviderName(saved.Endpoint)} · {saved.Endpoint.Model}",
@@ -267,7 +267,8 @@ internal sealed partial class Workspace
             content.Children.Add(Theme.Text("Prompt", Theme.Strong));
             content.Children.Add(ModelText(preview.Prompt));
             content.Children.Add(Theme.Text("Check both inputs for private text. Canceling after submission can’t undo transmission or charges."));
-            var approval = await ApproveModel(open.Account, "Review model request", "Send once", content);
+            var approval = await ApproveModel(open.Account, preview.Loopback,
+                $"Send the instructions and prompt above to {ServiceName(preview.Endpoint)}", "Review model request", "Send once", content);
             if (approval == null || !Current(preview.ExpiresAt)) return;
 
             void StopRequest()

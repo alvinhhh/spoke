@@ -106,7 +106,7 @@ Press <kbd>Enter</kbd> to open a conversation. Press it again to reply. In the e
 
 Spoke shows embedded images offline. For [remote images](docs/privacy.md#remote-content-and-read-receipts), choose **Load images once** or save an exception in the message. Remove exceptions in the mailbox's **Images** settings.
 
-Use an [on-device model](docs/device-model.md) or [connect a local server](docs/endpoints.md#use-a-local-model) such as Ollama or LM Studio. Writing tools are optional and configured per mailbox.
+Writing tools are optional. Choose an [on-device model](docs/device-model.md) or [local server](docs/endpoints.md#use-a-local-model) for each mailbox. Outlook, IMAP and POP3 also support [cloud providers](docs/endpoints.md#use-a-cloud-provider) with an API key. Spoke shows the text and destination for approval before each request.
 
 ## Development
 

@@ -5,20 +5,23 @@ import androidx.compose.runtime.*
 import kotlinx.coroutines.*
 
 internal fun Throwable.endpointProblem(account: Account) = when (code) {
-    "invalid" -> if (account.sample) "Check the endpoint, model and input. Use fictional text only."
-        else "Check the local service address, model and input."
-    "endpointOff" -> if (account.sample) "Choose a composer endpoint in Settings first."
-        else "Choose a local composer endpoint in Settings first."
-    "endpointKey", "unauthorized" -> if (account.sample) "Check the API key in composer endpoint settings."
-        else "Check the local service key in Settings."
+    "invalid" -> if (account.sample) "Check the service address, model and input. Use fictional text only."
+        else "Check the service address, model and input."
+    "endpointOff" -> if (account.localEndpointsOnly) "Choose a local model in Settings first."
+        else "Choose a model provider in Settings first."
+    "endpointKey", "unauthorized" -> if (account.localEndpointsOnly) "Check the local service key in Settings."
+        else "Check the API key in Settings under Model providers."
     "endpointVault" -> "Couldn’t replace the saved key. Reopen settings before trying again."
-    "offline" -> if (account.sample) "Couldn’t reach the endpoint. Check the address and connection."
-        else "Check that the service is running on this Android device at the selected address."
-    "denied" -> if (account.sample) "Access denied. Check the sample mailbox and provider permissions."
-        else "Use a local model on this device at a loopback address such as 127.0.0.1 or [::1]."
+    "offline" -> if (account.localEndpointsOnly) "Check that the service is running on this device."
+        else "Couldn’t reach the provider. Check the address and connection."
+    "denied" -> when {
+        account.sample -> "Access denied. Check the sample mailbox and provider permissions."
+        account.localEndpointsOnly -> "Gmail requires a local model at a loopback address such as 127.0.0.1 or [::1]."
+        else -> "Check the provider and permissions. A server on this device must run the model locally."
+    }
     "rateLimited" -> "Provider limit reached. Try again later."
     "conflict", "unavailable" -> "The request expired, changed or is unavailable. Start a new preview."
-    else -> "Couldn’t complete the endpoint operation. Check settings and try again."
+    else -> "Check the model provider in Settings and try again."
 }
 
 internal enum class WriterStep { Task, Preparing, Preview, Requesting, Review, Checking }
@@ -65,9 +68,9 @@ internal class EndpointWriter(
         run(WriterStep.Preparing) {
             val prepared = client.preview(account, basis, task, text)
             selection = client.selection(account)
-            if (editor.from != sender || editor.draft !== basis) {
+            if (editor.from != sender || editor.draft !== basis || selection?.let { prepared.matches(it) } != true) {
                 preview = prepared
-                invalidate("The draft or sending identity changed. Review a new request.")
+                invalidate("The draft, sender or model provider changed. Review a new request.")
                 return@run
             }
             preview = prepared
@@ -84,7 +87,7 @@ internal class EndpointWriter(
     private fun current(at: Long): Boolean {
         if (editor.draft === basis && editor.from == sender && client.selection(account) == selection &&
             !editor.busy && host.now() < at) return true
-        invalidate("The draft, sending identity or endpoint changed, or the request expired. Review a new request.")
+        invalidate("The draft, sender or model provider changed, or the request expired. Review a new request.")
         return false
     }
 

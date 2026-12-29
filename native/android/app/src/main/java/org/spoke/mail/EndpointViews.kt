@@ -20,7 +20,8 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 
 private const val fictional = "Use fictional text only. Don’t paste real mail or credentials."
-private const val localService = "Use a trusted service running on this Android device. It must process requests here with forwarding disabled."
+private const val localService = "Use a service on this device with cloud forwarding off."
+private const val localApproval = "I’ve checked that forwarding is off and accept the risk of cloud processing"
 
 @Composable private fun Detail(text: String) =
     Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -33,18 +34,15 @@ private const val localService = "Use a trusted service running on this Android 
     Heading(account.email)
     Text(listOf(endpoint.provider.title, endpoint.model).filter { it.isNotEmpty() }.joinToString(" · "))
     Text(endpoint.baseUrl, style = MaterialTheme.typography.bodyMedium)
-    if (!account.sample) {
+    if (loopback) {
         Detail(localService)
-        Detail("Spoke can’t verify the service’s settings. It could forward text to the cloud or incur charges.")
-    } else if (loopback) Detail("Loopback server on this device. It may forward text to the cloud. Charges depend on its configuration.")
-    else Detail("Remote server. Requests send text off this device. Provider charges may apply.")
+        Detail("Spoke can’t verify whether this service forwards text or incurs charges.")
+    } else Detail("This service processes requests off this device. Charges may apply.")
 }
 
 /** A new, unchecked approval for each operation. */
-@Composable private fun Approval(account: Account, action: String, enabled: Boolean, approve: (EndpointApproval) -> Unit) {
+@Composable private fun Approval(processing: String, action: String, enabled: Boolean, approve: (EndpointApproval) -> Unit) {
     var approval by remember { mutableStateOf(EndpointApproval(false, false)) }
-    val processing = if (account.sample) "Allow possible cloud processing"
-        else "I’ve confirmed on-device processing with forwarding off. I accept the risk of cloud processing."
     ApprovalCheck(processing, approval.confirmCloud, enabled) {
         approval = approval.copy(confirmCloud = it)
     }
@@ -85,8 +83,8 @@ private const val localService = "Use a trusted service running on this Android 
     val status = saved
     val label = when {
         status == null -> "Checking…"
-        !status.eligible -> "Blocked. Choose a local server or disconnect."
-        status.endpoint == null -> "Off"
+        !status.eligible -> "Blocked. Replace or disconnect."
+        !status.enabled || status.endpoint == null -> if (account.localEndpointsOnly) "Off · Local only" else "Off"
         else -> "${status.endpoint.provider.title} · ${status.endpoint.model}"
     }
     Line(account.email, detail = failure ?: label, trailing = {
@@ -97,10 +95,10 @@ private const val localService = "Use a trusted service running on this Android 
 
 @Composable private fun EndpointForm(client: Endpoints, account: Account, saved: EndpointStatus, close: () -> Unit) {
     val scope = rememberCoroutineScope()
-    val providers = ModelProvider.entries.filter { account.sample || it.supportsLocal }
+    val providers = ModelProvider.entries.filter { !account.localEndpointsOnly || it.supportsLocal }
     val selected = saved.endpoint.takeIf { saved.enabled }
     var provider by remember { mutableStateOf(selected?.provider ?:
-        if (account.sample) ModelProvider.openai else ModelProvider.openaiCompatible) }
+        if (account.localEndpointsOnly) ModelProvider.openaiCompatible else ModelProvider.openai) }
     var choosing by remember { mutableStateOf(false) }
     var base by remember { mutableStateOf(TextFieldState(selected?.baseUrl.orEmpty())) }
     var model by remember { mutableStateOf(TextFieldState(selected?.model.orEmpty())) }
@@ -111,7 +109,7 @@ private const val localService = "Use a trusted service running on this Android 
     var removing by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     // Never use a saveable field for credentials. Changing destinations drops the pending key.
-    val secret = remember(candidate?.endpointId) { TextFieldState() }
+    val secret = remember(candidate?.endpointId, candidate?.endpoint?.provider, candidate?.endpoint?.baseUrl) { TextFieldState() }
     DisposableEffect(secret) { onDispose { secret.clearText() } }
 
     fun work(onFailure: () -> Unit = {}, block: suspend () -> Unit) {
@@ -135,7 +133,7 @@ private const val localService = "Use a trusted service running on this Android 
     val endpoint = route?.endpoint
     val lookup = endpoint?.model?.isEmpty() == true
     key(account, route, client.selection(account)) {
-        Sheet(close, if (route == null) "Composer endpoint" else if (lookup) "Review model lookup" else "Review setup") {
+        Sheet(close, if (route == null) "Model provider" else if (lookup) "Review model lookup" else "Review setup") {
             val focus = LocalFocusManager.current
             Panel {
                 if (route == null || endpoint == null) {
@@ -150,15 +148,19 @@ private const val localService = "Use a trusted service running on this Android 
                         inspect()
                     }
                     Heading(account.email)
-                    if (!account.sample) Detail(localService)
+                    if (!saved.eligible) saved.endpoint?.let {
+                        Detail("Blocked · ${it.provider.title} · ${it.model}")
+                        Detail(it.baseUrl)
+                    }
+                    if (account.localEndpointsOnly) Detail("Gmail supports local models only. $localService")
                     Line("Provider", inset = 0.dp, detail = provider.title, onClick = if (busy) null else ({
                         focus.clearFocus()
                         choosing = true
                     }))
                     if (provider.custom) OutlinedTextField(base, Modifier.fillMaxWidth().focusRequester(urlFocus), enabled = !busy,
                         label = { Text("API base URL") }, supportingText = {
-                            Text(if (account.sample) "Use HTTPS outside loopback. Leave credentials out."
-                                else "Use a loopback address such as http://127.0.0.1:8080/v1. Leave credentials out.")
+                            Text(if (account.localEndpointsOnly) "Use loopback, such as http://127.0.0.1:8080/v1. Leave credentials out."
+                                else "Use HTTPS outside loopback. Leave credentials out.")
                         },
                         lineLimits = TextFieldLineLimits.SingleLine, keyboardOptions = KeyboardOptions(
                             autoCorrectEnabled = false, keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next))
@@ -173,21 +175,25 @@ private const val localService = "Use a trusted service running on this Android 
                 } else {
                     Destination(account, endpoint, route.loopback)
                     Detail(if (lookup) "Requests the model list once. No mail is included. A listed model may still deny access."
-                        else "Saves this endpoint without contacting it. Each request needs separate approval.")
+                        else "Saving sends no mail. You approve each request separately.")
                     if (account.sample) Detail(fictional)
-                    val reuse = saved.enabled && saved.endpointId == route.endpointId
+                    val reuse = saved.canReuseKeyFor(route)
                     OutlinedSecureTextField(secret, Modifier.fillMaxWidth(), enabled = !busy,
-                        label = { Text(if (account.sample) "API key" else "Local service key (optional)") },
+                        label = { Text(if (route.loopback) "Local service key (optional)" else "API key") },
                         textObfuscationMode = TextObfuscationMode.Hidden,
                         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
                         onKeyboardAction = { focus.clearFocus() },
                         supportingText = { Text(when {
-                            !account.sample -> if (reuse) "Leave blank to keep the saved local key." else "Don’t enter a cloud provider key."
                             reuse -> "Leave blank to keep the saved key, if any."
-                            route.loopback -> "Optional for loopback."
-                            else -> "Required for remote endpoints."
+                            route.loopback -> "Don’t enter a cloud provider key."
+                            else -> "Required for cloud providers."
                         }) })
-                    Approval(account, if (lookup) "Request models" else "Save endpoint",
+                    val processing = when {
+                        route.loopback -> localApproval
+                        lookup -> "Allow this cloud service to receive the model list request"
+                        else -> "Allow cloud processing of text I approve for this mailbox"
+                    }
+                    Approval(processing, if (lookup) "Request models" else "Save provider",
                         !busy && (reuse || route.loopback || secret.text.isNotBlank())) { approval ->
                         focus.clearFocus()
                         work {
@@ -199,7 +205,7 @@ private const val localService = "Use a trusted service running on this Android 
                             } else { client.setup(account, saved, route, key, approval); close() }
                         }
                     }
-                    if (!busy) TextButton(onClick = { focus.clearFocus(); candidate = null; error = null }) { Text("Edit endpoint") }
+                    if (!busy) TextButton(onClick = { focus.clearFocus(); candidate = null; error = null }) { Text("Edit provider") }
                 }
                 error?.let { Problem(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -216,7 +222,7 @@ private const val localService = "Use a trusted service running on this Android 
             inspect()
         }
     }
-    if (removing) Confirm("Disconnect endpoint?", "Remove the saved key for ${account.email} and cancel pending suggestions. Charges may still apply.",
+    if (removing) Confirm("Disconnect provider?", "Remove the saved key for ${account.email} and cancel pending suggestions. Charges may still apply.",
         "Disconnect", { removing = false }) { work { client.disconnect(account, saved); close() } }
 }
 
@@ -224,7 +230,7 @@ private const val localService = "Use a trusted service running on this Android 
     val step = writer.step
     if (step == WriterStep.Requesting) return // The draft stays editable while the provider works.
     val title = when (step) {
-        WriterStep.Task, WriterStep.Preparing -> "Write with endpoint"
+        WriterStep.Task, WriterStep.Preparing -> "Ask a model"
         WriterStep.Preview -> "Review request"
         else -> "Review suggestion"
     }
@@ -244,7 +250,9 @@ private const val localService = "Use a trusted service running on this Android 
                         SourceCounts(preview)
                         Detail("Expires ${clock.full(preview.expiresAt)}. Stopping after submission can’t reverse transmission or charges.")
                         key(preview.requestId, editor.account, editor.from, editor.draft, writer.currentEndpoint) {
-                            Approval(editor.account, "Request suggestion", true, writer::submit)
+                            val processing = if (preview.loopback) localApproval
+                                else "Share these instructions and prompt with this cloud service"
+                            Approval(processing, "Request suggestion", true, writer::submit)
                         }
                         TextButton(onClick = writer::restart) { Text("Edit instructions") }
                     }
@@ -262,7 +270,8 @@ private const val localService = "Use a trusted service running on this Android 
     val task = writer.task
     val ready = writer.step == WriterStep.Task
     Heading(editor.account.email)
-    Detail(if (editor.account.sample) fictional else localService)
+    if (editor.account.sample) Detail(fictional)
+    else if (editor.account.localEndpointsOnly || writer.currentEndpoint?.loopback == true) Detail(localService)
     Line("Task", inset = 0.dp, detail = task.title) { if (ready) choosing = true }
     if (choosing) Choice("Task", WritingTask.entries.map { it to it.title }, task, dismiss = { choosing = false }) { writer.task = it }
     val required = task == WritingTask.changeTone || task == WritingTask.translate
@@ -325,7 +334,7 @@ private const val localService = "Use a trusted service running on this Android 
         Problem("$label — ${it.text}")
     }
     if (preview != null) ApprovedSources(preview)
-    else if (writer.problem == null) Problem("The draft or endpoint changed. Review a new request.")
+    else if (writer.problem == null) Problem("The draft or model provider changed. Review a new request.")
     OutlinedTextField(writer.message, Modifier.fillMaxWidth(), readOnly = !ready,
         label = { Text("Edit suggested message") }, supportingText = { Text("Signature and quoted text stay in the draft.") })
     if (preview != null) {

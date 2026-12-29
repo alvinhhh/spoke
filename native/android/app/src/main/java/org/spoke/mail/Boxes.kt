@@ -290,7 +290,7 @@ private val Outbox.actionLabel: String
             vm.device?.let { DeviceModelSettings(it, vm.accounts, vm.writerInstallation) }
             if (vm.sample) PairingLine { pairing = true }
             vm.endpoints?.let { client ->
-                Section(if (vm.sample) "Composer endpoints" else "Local composer endpoints")
+                Section("Model providers")
                 vm.accounts.filter { it.sample == vm.sample }.forEach { account -> EndpointSettings(client, account) }
             }
             Section("Delivery tracking")

@@ -304,14 +304,30 @@ const platforms = $$('.build-links [data-os]').map(row => ({
 const device = detectOS(navigator);
 const suggested = platforms.find(item => item.id === device);
 const mainLink = $('#get-spoke');
+const other = $('#other-builds');
+const source = $('#source-zip');
 const downloadIcon = mainLink.querySelector('.i-download');
 const externalIcon = $('.release-links .i-external');
+const githubIcon = other.querySelector('.i-github');
 
-function showSuggestion(build) {
+function showSuggestion(builds) {
   if (!suggested) return;
   const { name, arch, logo, guide, warning } = suggested;
-  const file = build?.links[0];
+  const file = builds[device]?.links[0];
   const label = document.createElement('span');
+  if (!Object.keys(builds).length) {
+    label.textContent = 'Download source code';
+    const detail = document.createElement('small');
+    detail.textContent = 'ZIP · Build required';
+    label.append(detail);
+    mainLink.href = source.href;
+    mainLink.replaceChildren(githubIcon.cloneNode(true), label, downloadIcon.cloneNode(true));
+    other.href = guide.href;
+    other.replaceChildren(logo.cloneNode(true), 'Build for ' + name);
+    return;
+  }
+  other.href = '#downloads';
+  other.replaceChildren(downloadIcon.cloneNode(true), 'All downloads');
   label.textContent = name + ' build guide';
   if (file?.size) {
     label.textContent = 'Download for ' + name;
@@ -327,7 +343,7 @@ function showSuggestion(build) {
 }
 
 function renderDownloads(builds) {
-  showSuggestion(builds[device]);
+  showSuggestion(builds);
   for (const {id, name, arch, detail, actions, guide, warning} of platforms) {
     const build = builds[id];
     detail.textContent = [arch, build?.tag, build && warning].filter(Boolean).join(' · ');
@@ -364,7 +380,7 @@ async function checkDownloads() {
     if (!response.ok) throw new Error('Unable to load releases');
     const builds = selectDownloads(await response.json());
     renderDownloads(builds);
-    notice.textContent = Object.keys(builds).length ? '' : 'No public builds yet.';
+    notice.textContent = Object.keys(builds).length ? '' : 'No stable release yet. To run Spoke, build it from source.';
     nextCheck = Date.now() + 5 * 60_000;
   } catch {
     renderDownloads({});
@@ -381,14 +397,9 @@ retry.onclick = () => {
   checkDownloads();
 };
 if (suggested) {
-  const other = $('#other-builds');
-  other.href = '#downloads';
-  other.replaceChildren(downloadIcon.cloneNode(true), 'All downloads');
-  mainLink.replaceChildren(suggested.logo.cloneNode(true), suggested.name + ' downloads',
-    mainLink.querySelector('.i-down'));
   checkDownloads();
 }
-for (const link of $$('a[href="#downloads"]')) {
+for (const link of $$('a[href="#downloads"], #other-builds')) {
   link.addEventListener('click', () => {
     if (link.hash === '#downloads') checkDownloads();
   });

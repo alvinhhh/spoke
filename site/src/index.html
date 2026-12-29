@@ -140,9 +140,10 @@
         <img src="/icon.svg" width="66" height="66" alt="">
         <h2 id="build-title">Downloads<span>.</span></h2>
         <p id="release-status" role="status"></p>
+        <noscript><p>Check GitHub Releases for installers or build Spoke from source.</p></noscript>
         <div class="release-links">
-          <a class="text-link" href="https://github.com/alvinhhh/spoke/releases">Releases {{external}}</a>
-          <a class="text-link" href="https://github.com/alvinhhh/spoke/blob/main/docs/build.md">Build from source {{external}}</a>
+          <a class="text-link" id="source-zip" href="https://github.com/alvinhhh/spoke/archive/refs/heads/main.zip">{{download}} Source code (ZIP)</a>
+          <a class="text-link" href="https://github.com/alvinhhh/spoke/releases">GitHub Releases {{external}}</a>
           <button id="retry" hidden>Try again</button>
         </div>
         <div class="clone"><code>git clone https://github.com/alvinhhh/spoke.git</code><button title="Copy clone command" aria-label="Copy clone command">{{copy}}</button></div>

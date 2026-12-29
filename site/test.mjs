@@ -42,7 +42,7 @@ try {
     if (live) return route.continue();
     const file = ['/privacy', '/support'].includes(pathname) ? pathname + '.html' : pathname;
     return route.fulfill({ path: pathname === '/' ? 'dist/index.html' : 'dist' + file,
-      headers: { 'Content-Security-Policy': policy } });
+      headers: { 'Content-Security-Policy': policy, 'Referrer-Policy': 'no-referrer' } });
   });
   const page = await context.newPage();
   // Use a known desktop for deterministic tests regardless of the test machine.
@@ -146,25 +146,45 @@ try {
     assert.ok(await $('dialog').isHidden());
   }
   const guide = 'https://github.com/alvinhhh/spoke/blob/main/docs/build.md#windows';
+  const sourceZip = 'https://github.com/alvinhhh/spoke/archive/refs/heads/main.zip';
   const heroHref = () => $('#get-spoke').getAttribute('href');
+  const checkSource = async () => {
+    assert.equal(await heroHref(), sourceZip);
+    assert.match(await $('#get-spoke').textContent(), /Download source code.*ZIP · Build required/);
+    assert.equal(await $('#other-builds').getAttribute('href'), guide);
+  };
+  assert.equal(await $('#source-zip').getAttribute('href'), sourceZip);
   assert.equal(checks, 1);
   await click('nav [href="#downloads"]');
   assert.equal(checks, 1, 'The hero and full list share a request');
   if (live) {
     assert.ok(releaseResponse.ok(), 'GitHub release list unavailable');
     const published = selectDownloads(await releaseResponse.json());
-    assert.equal(await heroHref(), published.windows?.links[0]?.href ?? guide);
+    if (Object.keys(published).length) assert.equal(await heroHref(), published.windows?.links[0]?.href ?? guide);
+    else await checkSource();
     const expected = Object.values(published).flatMap(x => x.links.map(a => a.href));
     assert.deepEqual((await $('.package').evaluateAll(nodes => nodes.map(a => a.href))).sort(), expected.sort());
     assert.ok(await $('#retry').isHidden());
   } else {
     assert.equal(await $('.build-links a[href*="build.md"]').count(), 4);
     assert.equal(await $('.package').count(), 0);
+    await checkSource();
+    await page.route(sourceZip, route => route.fulfill({
+      contentType: 'application/zip', headers: {'Content-Disposition': 'attachment; filename="spoke-main.zip"'},
+      body: Buffer.from('504b0506' + '00'.repeat(18), 'hex'),
+    }));
+    for (const selector of ['#get-spoke', '#source-zip']) {
+      const [download, request] = await Promise.all([
+        page.waitForEvent('download'), page.waitForRequest(sourceZip), click(selector),
+      ]);
+      assert.equal(download.suggestedFilename(), 'spoke-main.zip');
+      assert.equal((await request.allHeaders()).referer, undefined);
+      assert.equal(checks, 1);
+    }
     releaseList = {message: 'Unexpected response'};
-    assert.equal(await heroHref(), guide);
     await page.goto(url);
     await $('#retry').waitFor();
-    assert.equal(await heroHref(), guide);
+    await checkSource();
     assert.equal(await $('.build-links a').count(), 4);
     releaseList = [build];
     await click('#retry');
@@ -180,7 +200,7 @@ try {
     assert.ok(await $('#retry').isHidden());
   }
   const before = checks;
-  await click('.actions [href="#downloads"]');
+  await click(await $('#other-builds').getAttribute('href') === '#downloads' ? '#other-builds' : 'nav [href="#downloads"]');
   assert.equal(checks, before, 'Reopening Downloads should reuse the result');
   console.log('Download links and request policy passed');
   await click('.clone button');

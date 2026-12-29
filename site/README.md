@@ -35,7 +35,9 @@ The homepage checks the browser’s platform locally. It offers the DMG on macOS
 
 On a recognized platform the browser requests the [public release list](https://docs.github.com/en/rest/releases/releases#list-releases) when the page opens. Other browsers wait until Downloads comes into view. The site uses the same URL for every OS, without credentials, cookies or a referrer. GitHub receives standard request information such as the visitor’s IP address and browser headers. Returning to Downloads within five minutes reuses the result.
 
-The site checks the 100 most recent entries and selects the newest published stable release with a matching build for each platform. Upload the installer and ZIP together if both should appear. Drafts, prereleases and incomplete uploads are skipped. If GitHub is unavailable or there’s no matching build, the platform links to its build guide.
+The site checks the 100 most recent entries and selects the newest published stable release with a matching build for each platform. Upload the installer and ZIP together if both should appear. Drafts, prereleases and incomplete uploads are skipped. If one platform is missing, its build guide stays available.
+
+Before the first stable release, the homepage offers the [source ZIP](https://github.com/alvinhhh/spoke/archive/refs/heads/main.zip) and the build guide for the detected platform. The ZIP follows the public `main` branch and requires a local build. It also stays available in Downloads when JavaScript is disabled or the release lookup fails.
 
 ## Test
 

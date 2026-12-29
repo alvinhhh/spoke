@@ -1,5 +1,5 @@
 import { prepare, layout } from '@chenglou/pretext';
-import { releasesURL, selectDownloads } from './releases.js';
+import { detectOS, releasesURL, selectDownloads } from './releases.js';
 import { gallery } from './gallery.js';
 
 const $ = selector => document.querySelector(selector);
@@ -286,12 +286,13 @@ $('.clone button').onclick = async () => {
   timer = setTimeout(() => { note.textContent = ''; }, 2600);
 };
 
-// Only check GitHub when someone reaches Downloads. The guides work without JavaScript.
+// The homepage and the full list share one release lookup.
 const downloads = $('#downloads');
 const notice = $('#release-status');
 const retry = $('#retry');
 const platforms = $$('.build-links [data-os]').map(row => ({
   id: row.dataset.os,
+  logo: row.querySelector('.icon'),
   name: row.querySelector('.system').firstChild.textContent,
   arch: row.querySelector('small').textContent,
   detail: row.querySelector('small'),
@@ -299,7 +300,33 @@ const platforms = $$('.build-links [data-os]').map(row => ({
   guide: row.querySelector('a'),
 }));
 
+const device = detectOS(navigator);
+const suggested = platforms.find(item => item.id === device);
+const mainLink = $('#get-spoke');
+const downloadIcon = mainLink.querySelector('.i-download');
+const externalIcon = $('.release-links .i-external');
+
+function showSuggestion(build) {
+  if (!suggested) return;
+  const { name, arch, logo, guide } = suggested;
+  const file = build?.links[0];
+  const label = document.createElement('span');
+  label.textContent = name + ' build guide';
+  if (file?.size) {
+    label.textContent = 'Download for ' + name;
+    const details = document.createElement('small');
+    details.textContent = [arch, file.label, (file.size / 1e6).toFixed(1) + ' MB'].join(' · ');
+    label.append(details);
+  } else if (file) {
+    label.textContent = 'View on the App Store';
+  }
+  mainLink.href = file?.href ?? guide.href;
+  mainLink.replaceChildren(logo.cloneNode(true), label,
+    (file?.size ? downloadIcon : externalIcon).cloneNode(true));
+}
+
 function renderDownloads(builds) {
+  showSuggestion(builds[device]);
   for (const {id, name, arch, detail, actions, guide} of platforms) {
     const build = builds[id];
     detail.textContent = [arch, build?.tag].filter(Boolean).join(' · ');
@@ -313,7 +340,7 @@ function renderDownloads(builds) {
       link.className = 'package';
       link.setAttribute('aria-label', size ? 'Download ' + name + ' ' + label : 'View Spoke on the App Store');
       if (size) link.title = href.split('/').pop() + ' · ' + (size / 1e6).toFixed(1) + ' MB';
-      link.append(label, $(size ? '.actions .i-download' : '.release-links .i-external').cloneNode(true));
+      link.append(label, (size ? downloadIcon : externalIcon).cloneNode(true));
       return link;
     });
     actions.replaceChildren(...links);
@@ -352,7 +379,19 @@ retry.onclick = () => {
   nextCheck = 0;
   checkDownloads();
 };
-$$('a[href="#downloads"]').forEach(link => link.addEventListener('click', checkDownloads));
+if (suggested) {
+  const other = $('#other-builds');
+  other.href = '#downloads';
+  other.replaceChildren(downloadIcon.cloneNode(true), 'All downloads');
+  mainLink.replaceChildren(suggested.logo.cloneNode(true), suggested.name + ' downloads',
+    mainLink.querySelector('.i-down'));
+  checkDownloads();
+}
+for (const link of $$('a[href="#downloads"]')) {
+  link.addEventListener('click', () => {
+    if (link.hash === '#downloads') checkDownloads();
+  });
+}
 if ('IntersectionObserver' in window) {
   new IntersectionObserver(([entry]) => {
     if (entry.isIntersecting) checkDownloads();

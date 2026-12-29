@@ -25,7 +25,9 @@ Publish a stable [GitHub release](https://github.com/alvinhhh/spoke/releases) wi
 | Android arm64 | `Spoke-<major>.<minor>.<patch>-android-arm64.apk` |
 | iOS | Put `[App Store](https://apps.apple.com/…)` on its own line in the release notes, using the public listing URL without tracking parameters. |
 
-The browser requests the [public release list](https://docs.github.com/en/rest/releases/releases#list-releases) when Downloads comes into view. GitHub receives the visitor’s network request without cookies, credentials, or a referrer. Returning to Downloads within five minutes reuses the result. Reload the page to check again.
+The homepage checks the browser’s platform locally. It offers the DMG on macOS, the installer on Windows, the APK on Android and the App Store listing on iPhone or iPad. If only a ZIP is available, the button selects it. The button shows the build’s processor architecture so visitors can check compatibility. **All downloads** lists the other formats and platforms.
+
+On a recognized platform the browser requests the [public release list](https://docs.github.com/en/rest/releases/releases#list-releases) when the page opens. Other browsers wait until Downloads comes into view. The site uses the same URL for every OS, without credentials, cookies or a referrer. GitHub receives standard request information such as the visitor’s IP address and browser headers. Returning to Downloads within five minutes reuses the result.
 
 The site checks the 100 most recent entries and selects the newest published stable release with a matching build for each platform. Upload the installer and ZIP together if both should appear. Drafts, prereleases and incomplete uploads are skipped. If GitHub is unavailable or there’s no matching build, the platform links to its build guide.
 

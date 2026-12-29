@@ -44,6 +44,11 @@ try {
       headers: { 'Content-Security-Policy': policy } });
   });
   const page = await context.newPage();
+  // Use a known desktop for deterministic tests regardless of the test machine.
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, 'userAgentData', {value: {platform: 'Windows'}});
+  });
+  const firstCheck = page.waitForResponse(releasesURL);
   page.on('pageerror', error => errors.push(error.message));
   page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
   page.setDefaultTimeout(live ? 15000 : 4500);
@@ -64,6 +69,8 @@ try {
   } else {
     await page.goto(url);
   }
+  const releaseResponse = await firstCheck;
+  await page.waitForFunction(() => !document.querySelector('#release-status').textContent.startsWith('Checking'));
   await page.evaluate(() => document.fonts.ready);
   const $ = selector => page.locator(selector);
   const click = selector => $(selector).click();
@@ -88,7 +95,7 @@ try {
   }
   console.log('16 responsive layouts and internal links passed');
   await page.setViewportSize({width:1280, height:800});
-  await click('.primary');
+  await click('.actions a[href="#inbox"]');
   assert.equal(await page.evaluate(() => document.activeElement.className), 'sample');
   const original = await $('.mail-list b').allTextContents();
   assert.equal(original.length, 5);
@@ -137,31 +144,34 @@ try {
     await key('Escape');
     assert.ok(await $('dialog').isHidden());
   }
-  assert.equal(checks, 0, 'Downloads should be lazy');
-  const openDownloads = async () => {
-    const result = page.waitForResponse(releasesURL);
-    await click('nav [href="#downloads"]');
-    const response = await result;
-    await page.waitForFunction(() => !document.querySelector('#release-status').textContent.startsWith('Checking'));
-    return response;
-  };
-  const releaseResponse = await openDownloads();
+  const guide = 'https://github.com/alvinhhh/spoke/blob/main/docs/build.md#windows';
+  const heroHref = () => $('#get-spoke').getAttribute('href');
+  assert.equal(checks, 1);
+  await click('nav [href="#downloads"]');
+  assert.equal(checks, 1, 'The hero and full list share a request');
   if (live) {
     assert.ok(releaseResponse.ok(), 'GitHub release list unavailable');
-    const expected = Object.values(selectDownloads(await releaseResponse.json())).flatMap(x => x.links.map(a => a.href));
+    const published = selectDownloads(await releaseResponse.json());
+    assert.equal(await heroHref(), published.windows?.links[0]?.href ?? guide);
+    const expected = Object.values(published).flatMap(x => x.links.map(a => a.href));
     assert.deepEqual((await $('.package').evaluateAll(nodes => nodes.map(a => a.href))).sort(), expected.sort());
     assert.ok(await $('#retry').isHidden());
   } else {
     assert.equal(await $('.build-links a[href*="build.md"]').count(), 4);
     assert.equal(await $('.package').count(), 0);
     releaseList = {message: 'Unexpected response'};
+    assert.equal(await heroHref(), guide);
     await page.goto(url);
-    await openDownloads();
+    await $('#retry').waitFor();
+    assert.equal(await heroHref(), guide);
     assert.equal(await $('.build-links a').count(), 4);
     releaseList = [build];
     await click('#retry');
     await $('.package').first().waitFor();
     assert.equal(await $('.package').count(), 6);
+    assert.equal(await heroHref(), build.assets[2].browser_download_url);
+    assert.match(await $('#get-spoke').textContent(), /Download for Windows.*x64 · Installer/);
+    assert.equal(await $('#other-builds').getAttribute('href'), '#downloads');
     assert.equal(await $('[data-os="windows"] .package').last().getAttribute('href'), build.assets[3].browser_download_url);
     assert.equal(await $('[data-os="android"] .package').getAttribute('href'), build.assets[4].browser_download_url);
     assert.ok(await $('#retry').isHidden());
@@ -177,6 +187,44 @@ try {
     await page.setViewportSize({width,height:850});
     const report = await new AxeBuilder({page}).withTags(['wcag2a','wcag2aa','wcag21aa','wcag22aa']).analyze();
     for (const v of report.violations) errors.push([width,v.id,v.nodes.map(n=>[n.target,n.failureSummary])]);
+  }
+  if (!live) {
+    // Use a fresh document per case and stub all release data, including the mobile store link.
+    for (const [platform, touches, width, files, expected] of [
+      ['macOS', 0, 1440, build.assets, 0],
+      ['macOS', 0, 768, build.assets.slice(1), 1],
+      ['Windows', 5, 320, build.assets.slice(3), 3],
+      ['Android', 5, 360, build.assets, 4],
+      ['iOS', 5, 390, [], 'store'],
+      ['MacIntel', 5, 820, build.assets, 'store'],
+      ['Android', 5, 375, build.assets.slice(0, 2), 'guide'],
+      ['Linux', 0, 1000, build.assets, 'all'],
+    ]) {
+      releaseList = [{...build, assets: files}];
+      const tab = await context.newPage();
+      tab.on('pageerror', err => errors.push(err.message));
+      await tab.setViewportSize({width, height: 844});
+      await tab.addInitScript(([platform, touches]) => {
+        Object.defineProperties(navigator, {
+          userAgentData: {value: platform === 'MacIntel' ? undefined : {platform}},
+          platform: {value: platform}, maxTouchPoints: {value: touches},
+          userAgent: {value: platform === 'MacIntel' ? 'Mozilla/5.0 (Macintosh; Intel Mac OS X)' : ''},
+        });
+      }, [platform, touches]);
+      const initial = checks;
+      await tab.goto(url);
+      const href = expected === 'store' ? 'https://apps.apple.com/us/app/spoke/id1234567890'
+        : expected === 'guide' ? guide.replace('#windows', '#android')
+        : expected === 'all' ? '#downloads' : build.assets[expected].browser_download_url;
+      await tab.waitForFunction(target => document.querySelector('#get-spoke').getAttribute('href') === target, href);
+      await tab.evaluate(() => document.fonts.ready);
+      assert.equal(checks - initial, expected === 'all' ? 0 : 1, platform);
+      assert.equal(await tab.locator('.actions [href="#downloads"]').count(), 1);
+      assert.ok(await tab.locator('.actions a').evaluateAll(links =>
+        links.every(link => link.scrollWidth <= link.clientWidth + 1 && link.scrollHeight <= link.clientHeight + 1)));
+      await tab.close();
+    }
+    console.log('Desktop, tablet, mobile, archive-only and unsupported platform suggestions passed');
   }
   assert.deepEqual(errors, []);
   console.log('No page errors, unexpected requests, or automated accessibility violations');

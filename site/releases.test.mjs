@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { selectDownloads } from './src/releases.js';
+import { detectOS, selectDownloads } from './src/releases.js';
 
 function release(tag, day, names) {
   return {
@@ -46,4 +46,28 @@ test('Android uses the versioned APK and iOS uses the App Store link from releas
   const builds = selectDownloads([mobile]);
   assert.deepEqual(builds.ios.links, [{label: 'App Store', href: url}]);
   assert.deepEqual(builds.android.links, [{label: 'APK', href: mobile.assets[0].browser_download_url, size: 23456789}]);
+});
+
+test('client hints, including touch Windows and Macs with an Intel-style user agent', () => {
+  for (const [platform, expected] of [['macOS', 'macos'], ['Android', 'android'], ['Windows', 'windows'],
+    ['iOS', 'ios'], ['iPadOS', 'ios'], ['Chrome OS', null], ['Linux', null]]) {
+    assert.equal(detectOS({userAgentData: {platform}, maxTouchPoints: platform === 'Windows' ? 5 : 0}), expected);
+  }
+});
+
+test('fallback identifies mobile Apple browsers before macOS and Android before Linux', () => {
+  for (const [userAgent, expected] of [
+    ['Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)', 'ios'],
+    ['Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X)', 'ios'],
+    ['Mozilla/5.0 (Linux; Android 10; K)', 'android'],
+    ['Mozilla/5.0 (Windows NT 10.0; Win64; x64)', 'windows'],
+    ['Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', 'macos'],
+    ['Mozilla/5.0 (X11; Linux x86_64)', null],
+    ['Mozilla/5.0 (Windows Phone 10.0; Android 6.0)', null],
+    ['Mozilla/5.0 (X11; CrOS x86_64)', null],
+    ['', null],
+  ]) assert.equal(detectOS({userAgent}), expected, userAgent);
+  assert.equal(detectOS({platform: 'Win32'}), 'windows');
+  assert.equal(detectOS({platform: 'MacIntel', maxTouchPoints: 5}), 'ios');
+  assert.equal(detectOS({platform: 'MacIntel', maxTouchPoints: 0}), 'macos');
 });

@@ -1,5 +1,22 @@
 export const releasesURL = 'https://api.github.com/repos/alvinhhh/spoke/releases?per_page=100';
 
+// Use only the platform hints the browser already exposes. iPadOS can present a Mac user agent.
+export function detectOS({ userAgentData, userAgent = '', platform = '', maxTouchPoints = 0 }) {
+  const hint = userAgentData?.platform?.toLowerCase();
+  const agent = userAgent + ' ' + platform;
+  if (/Windows Phone|Xbox|CrOS/i.test(agent)) return null;
+  if (hint === 'ios' || hint === 'ipados' || /iPhone|iPad|iPod/i.test(agent)) return 'ios';
+  if (hint === 'android') return 'android';
+  if (hint === 'windows') return 'windows';
+  if (hint === 'macos') return maxTouchPoints > 1 ? 'ios' : 'macos';
+  if (hint && hint !== 'unknown') return null;
+  if (/Android/i.test(agent)) return 'android';
+  if (/Windows NT|Win32|Win64/i.test(agent)) return 'windows';
+  if (/Macintosh|MacIntel|Mac OS X/i.test(agent)) return maxTouchPoints > 1 ? 'ios' : 'macos';
+  return null;
+}
+
+// First match for each platform is the homepage default. Prefer installers to archives.
 const files = [
   ['macos', 'DMG', /^Spoke(?:-mac-arm64)?\.dmg$/],
   ['macos', 'ZIP', /^Spoke-mac-arm64\.zip$/],

@@ -390,6 +390,7 @@ internal class Engine internal constructor(
     }.also {
         if (it.accountId != draft.accountId || it.draftId != draft.id) throw MailError("wrongAccount")
     }
+    suspend fun deliverySchedule() = request<Map<String, Long>>("deliverySchedule")
     suspend fun outbox(id: String? = null) = request<List<Outbox>>("outbox") { account(id) }.also { items ->
         if (id != null && items.any { it.accountId != id }) throw MailError("wrongAccount")
     }

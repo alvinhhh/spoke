@@ -293,6 +293,8 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
                 ?: (now() + (request["undoSeconds"]?.jsonPrimitive?.int ?: 10))
             json(Outbox(draft.accountId, draft.id, draft.subject, due, "queued", "send-" + ++tickets).also { outbox[draft.id] = it })
         }
+        "deliverySchedule" -> json(outbox.values.filter { it.state == "queued" }
+            .groupBy { it.accountId }.mapValues { (_, items) -> maxOf(items.minOf { it.due }, retryAfter ?: 0L) })
         "outbox" -> json(outbox.values.filter { request.maybe("accountId") in setOf(null, it.accountId) })
         "cancelSend" -> {
             if (outbox[request.text("draftId")]?.ticket != request.text("ticket")) throw MailError("conflict")
@@ -380,7 +382,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
         "status" -> {
             val id = request.text("accountId")
             val next = outbox.values.filter { it.accountId == id && it.state == "queued" }.minOfOrNull { it.due }
-            json(Status(0, id in assisted, retryAfter, nextSendAt = next))
+            json(Status(0, id in assisted, retryAfter, nextSendAt = next?.let { maxOf(it, retryAfter ?: 0L) }))
         }
         "retry" -> JsonNull
         "classify" -> {

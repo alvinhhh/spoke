@@ -120,6 +120,51 @@ class SyncTest {
         visible.cancelAndJoin()
     }
 
+    @Test fun shortProviderPauseOnRestartDoesNotPostponeTheSend() = runTest {
+        val host = testHost()
+        host.fake.retryAfter = NOW + 10
+        host.fake.outbox["staged"] = Outbox("home", "staged", "Proof", NOW + 15, "queued", "ticket")
+        val sync = sync(host) {
+            if (host.now() < NOW + 10) throw MailError("rateLimited")
+            host.fake.outbox.remove("staged")
+            SyncResult(false, 0)
+        }
+        val visible = launch { sync.run() }
+        advance(14)
+        assertEquals(listOf(0L), starts)
+        advance(1)
+        assertEquals(listOf(0L, 15L), starts)
+        assertTrue(host.fake.outbox.isEmpty())
+        visible.cancelAndJoin()
+    }
+
+    @Test fun windowHandsAPausedSendBackToWorkManagerBeforeItLeaves() = runTest {
+        val host = testHost()
+        host.fake.retryAfter = NOW + 900
+        host.fake.outbox["staged"] = Outbox("home", "staged", "Proof", NOW, "queued", "ticket")
+        val sync = sync(host) { throw MailError("rateLimited") }
+        val visible = launch { sync.run() }
+        runCurrent()
+        assertFalse(host.catchUp(false))
+        visible.cancelAndJoin()
+        assertEquals(listOf(NOW + 900), host.scheduled)
+        assertEquals(listOf(0L), starts)
+        assertTrue(host.fake.operations("backgroundSync").isEmpty())
+    }
+
+    @Test fun aProviderHoldDuringBackgroundSyncKeepsAnEligibleWake() = runTest {
+        val host = testHost()
+        host.fake.accounts += account
+        host.fake.outbox["staged"] = Outbox("home", "staged", "Proof", NOW, "queued", "ticket")
+        host.fake.sync = {
+            host.fake.retryAfter = NOW + 600
+            throw MailError("rateLimited")
+        }
+        host.catchUp(false)
+        assertEquals(listOf(NOW + 600), host.scheduled)
+        assertEquals("queued", host.fake.outbox.getValue("staged").state)
+    }
+
     @Test fun reopensWithAScheduledSendAndDrainsTwoAtTheSameDeadline() = runTest {
         val host = testHost()
         val sync = sync(host) {

@@ -112,15 +112,15 @@ internal class Sync(
         turn.blockedUntil = now + ((status?.retryAfter ?: 0) - wall).coerceAtLeast(0)
         turn.due = now + pause
         turn.mail.removeAll { it <= started }
-        if (problem == null) {
-            // After a restart the store still knows the schedule. Each call can
-            // submit just one message, even when several share the same time.
-            status?.nextSendAt?.let { due ->
+        // The store accounts for provider pauses even on the first pass after
+        // restart. Only successful pulls may accelerate a message already due.
+        status?.nextSendAt?.let { due ->
+            if (problem == null || (problem == "rateLimited" && due > wall)) {
                 val wait = if (due <= wall) MORE else due - wall
                 turn.due = minOf(turn.due, now + wait)
             }
-            turn.due = minOf(turn.due, turn.mail.minOrNull() ?: turn.due)
         }
+        if (problem == null) turn.due = minOf(turn.due, turn.mail.minOrNull() ?: turn.due)
         health = health + (account.id to Health(problem ?: status?.outgoingError, status))
     }
 }

@@ -54,6 +54,7 @@ internal interface Host {
     suspend fun settings(): Settings
     fun save(settings: Settings)
     fun schedule(sample: Boolean, due: Long? = null)
+    suspend fun keepDeliveryWake(due: Long) = schedule(false, due)
     fun unschedule(sample: Boolean)
     /** Seconds since 1970. */
     fun now(): Long
@@ -138,10 +139,19 @@ internal class Spoke : Application(), Host {
         val network = Constraints(requiredNetworkType = NetworkType.CONNECTED)
         if (due == null) work.enqueueUniquePeriodicWork(name(sample), ExistingPeriodicWorkPolicy.UPDATE,
             PeriodicWorkRequestBuilder<MailWorker>(30, TimeUnit.MINUTES).setConstraints(network).build())
-        else work.enqueueUniqueWork("${name(sample)}-$due", ExistingWorkPolicy.KEEP,
-            OneTimeWorkRequestBuilder<MailWorker>().setInitialDelay((due - now()).coerceAtLeast(0), TimeUnit.SECONDS)
-                .setConstraints(network).build())
+        else enqueueWake(due)
     }
+
+    private fun enqueueWake(due: Long) = WorkManager.getInstance(this).enqueueUniqueWork(
+        "${name(false)}-$due", ExistingWorkPolicy.KEEP,
+        OneTimeWorkRequestBuilder<MailWorker>().setInitialDelay((due - now()).coerceAtLeast(0), TimeUnit.SECONDS)
+            .setConstraints(Constraints(requiredNetworkType = NetworkType.CONNECTED)).build())
+
+    override suspend fun keepDeliveryWake(due: Long) {
+        // Let WorkManager persist the replacement before this worker can finish.
+        enqueueWake(due).await()
+    }
+
     override fun unschedule(sample: Boolean) {
         WorkManager.getInstance(this).cancelUniqueWork(name(sample))
         if (sample && supportsAlerts) scope.launch(Dispatchers.IO) {
@@ -197,6 +207,15 @@ internal suspend fun Host.catchUp(sample: Boolean): Boolean {
     return try { catchUpMail(engine, alerts) } finally { alerts?.reconcile() }
 }
 
+// A provider pause can outlast every retry of the original job. The engine
+// also excludes sends that need confirmation or a new SMTP password.
+private suspend fun Host.keepDeliveryWakes(engine: Engine): Boolean {
+    val times = engine.deliverySchedule().values
+    val now = now()
+    times.filter { it > now }.distinct().forEach { keepDeliveryWake(it) }
+    return times.any { it <= now }
+}
+
 private suspend fun Host.catchUpMail(engine: Engine, alerts: ReminderAlerts?): Boolean {
     engine.tick()
     var again = !auth.settle(engine)
@@ -205,8 +224,7 @@ private suspend fun Host.catchUpMail(engine: Engine, alerts: ReminderAlerts?): B
             engine.windows.emit(Unit)
             // Leaving the window can cancel a send before it reaches the server.
             // Keep the worker's bounded retry until the foreground attempt settles.
-            val now = now()
-            return again || engine.outbox().any { it.due <= now && (it.state == "queued" || it.state == "sending") }
+            return keepDeliveryWakes(engine) || again || engine.outbox().any { it.state == "sending" }
         }
         try {
             alerts.syncPass(account.id) {
@@ -218,5 +236,6 @@ private suspend fun Host.catchUpMail(engine: Engine, alerts: ReminderAlerts?): B
         catch (e: MailError) { if (e.code !in NEEDS_PERSON) again = true }
     }
     if (!again && engine.accounts().isEmpty()) unschedule(false)
+    else keepDeliveryWakes(engine)
     return again
 }

@@ -493,6 +493,20 @@ function Test-DoneShortcut([bool] $Visible) {
 }
 
 function Test-SearchAndReturn {
+    Send-SpokeKeys '^k' -OnRow $quote
+    Send-SpokeKeys 'search filters' -InPalette
+    Wait-Until 'Search filters in the palette' $StepSeconds {
+        $script:ui.RowSelected([string[]] @('Search filters'))
+    }
+    Send-SpokeKeys '{ENTER}' -InPalette
+    Wait-Until 'Cancel in Search filters' $StepSeconds {
+        $script:ui.Shows($edit, 'From') -and $script:ui.Press('Cancel')
+    }
+    Wait-Until 'the selected message after dismissing filters' $StepSeconds {
+        $script:ui.Absent($button, 'Close search') -and $script:ui.RowSelected($quote) -and
+            $script:ui.FocusedQuote($false, $quote)
+    }
+
     Wait-Until 'the Search button' $StepSeconds { $script:ui.Press('Search') }
     Wait-Until 'keyboard focus in the empty search field' $StepSeconds { $script:ui.SearchQuote($false, $false) }
     Wait-Until 'local results while typing' $StepSeconds {

@@ -137,6 +137,40 @@ class WritingScreenTest {
         assertEquals("from:maya quote", vm.query)
     }
 
+    @Test fun changingTheDescriptionRemovesTheOldSearch() {
+        answer("searchFilters", """{"from":"maya","unread":true,"starred":false,"hasAttachment":false,"text":""}""")
+        show { Column { DescribeSearch(vm, vm.writing.search) } }
+        tap("Describe a search")
+        field("Describe a search").performTextInput("unread from maya")
+        tap("Show filters")
+        field("From").assertTextContains("maya")
+        rule.runOnIdle { vm.narrow(vm.filter) }
+        field("Describe a search").assertTextContains("unread from maya")
+        field("From").assertTextContains("maya")
+        field("Describe a search").performTextReplacement("starred from lee")
+        field("From").assertDoesNotExist()
+        button("Search").assertDoesNotExist()
+        field("Describe a search").performTextReplacement("unread from maya")
+        button("Search").assertDoesNotExist()
+        assertEquals("", vm.query)
+    }
+
+    @Test fun changingMailboxesDismissesConsentForThePreviousSearch() {
+        show(allowed = false) { Column { DescribeSearch(vm, vm.writing.search) } }
+        tap("Describe a search")
+        field("Describe a search").performTextInput("unread")
+        tap("Show filters")
+        tap("alex@harbor.example")
+        shown("Turn on suggestions?")
+        rule.runOnIdle {
+            vm.narrow("work")
+            vm.narrow(null)
+        }
+        gone("Turn on suggestions?")
+        assertEquals("", vm.writing.search.words)
+        assertTrue(fake.assisted.isEmpty() && fake.operations("searchFilters").isEmpty())
+    }
+
     @Test fun describedSearchAsksForConsentFirst() {
         answer("searchFilters", """{"from":null,"unread":true,"starred":false,"hasAttachment":false,"text":""}""")
         show(allowed = false) { Column { DescribeSearch(vm, writing.search) } }

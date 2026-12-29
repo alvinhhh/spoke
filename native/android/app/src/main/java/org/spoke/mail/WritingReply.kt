@@ -21,7 +21,7 @@ internal class Writing(
     private val host: Host, private val engine: Engine, private val scope: CoroutineScope,
     private val account: (String) -> Account?, private val notify: (Notice) -> Unit, private val open: (Draft, String?) -> Unit,
 ) {
-    val search = SearchDescription(engine, scope)
+    val search = SearchDescription(scope, engine::readSearch)
 
     /** The page for one mailbox in Settings, while it is open. */
     var page by mutableStateOf<WritingPreferences?>(null); private set

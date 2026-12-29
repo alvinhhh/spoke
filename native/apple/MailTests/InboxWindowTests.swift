@@ -359,6 +359,42 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertNil(reply.previous(in: [newer, reply.message]))
     }
 
+    func testRefreshingDuringTypingKeepsOnlyTheLastProviderLookup() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        var calls = [String]()
+        mail.readProviderPage = { account, _, request in
+            XCTAssertEqual(account.id, "extra")
+            calls.append(request.query ?? "")
+            throw MailFailure(code: "offline")
+        }
+        mail.accounts.append(searchAccount("extra", .graph))
+
+        // No suspension between keystrokes and refreshes. Each replaces the pending list read.
+        mail.search("650")
+        mail.reload()
+        mail.search("800")
+        mail.reload()
+        mail.reload()
+        try await ready { !mail.fetching && mail.messages.last?.id == "q2" }
+        XCTAssertNotEqual(mail.providerSearch, .idle)
+        try await ready { mail.providerSearch != .searching }
+        XCTAssertEqual(calls, ["800"])
+        XCTAssertEqual(mail.providerSearch, .interrupted)
+        mail.reload()
+        try await ready { !mail.fetching }
+        XCTAssertEqual(mail.providerSearch, .interrupted)
+        XCTAssertEqual(calls, ["800"])
+
+        mail.search("650")
+        mail.reload()
+        mail.navigate(.inbox, account: "personal")
+        try await ready { !mail.fetching && mail.selectedRow?.accountId == "personal" }
+        XCTAssertEqual(mail.providerSearch, .idle)
+        XCTAssertEqual(calls, ["800"])
+    }
+
     func testInterruptedOnlineSearchKeepsLocalResultsUntilThePersonRetriesOrLeaves() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

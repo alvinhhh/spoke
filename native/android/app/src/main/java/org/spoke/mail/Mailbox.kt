@@ -552,7 +552,10 @@ internal class Mailbox(
         closeThread(); restart()
     }
     /** Shows one account or all of them, and keeps the view and the search. */
-    fun narrow(account: String?) { stopProvider(); selectAccount(account); updateDraftView(); closeThread(); restart() }
+    fun narrow(account: String?) {
+        stopProvider(clearDescription = account != filter)
+        selectAccount(account); updateDraftView(); closeThread(); restart()
+    }
     /** Switches the inbox between unread and all mail. The account and an open thread stay. */
     fun toggleUnread() {
         if (place != Place.Mail || folder != Folder.inbox || searching) return
@@ -592,7 +595,11 @@ internal class Mailbox(
     }
 
     fun openSearch() { searching = true; selected = null }
-    fun closeSearch() { searching = false; if (query.isNotEmpty()) search("", 0) }
+    fun closeSearch() {
+        searching = false
+        writing.search.clear()
+        if (query.isNotEmpty()) search("", 0)
+    }
     // Losing focus can deliver a final selection or composition event for the old field.
     fun editSearch(previous: String, next: String) = editSearch(previous, TextFieldValue(next, TextRange(next.length)))
     fun editSearch(previous: String, next: TextFieldValue): Boolean {
@@ -676,7 +683,8 @@ internal class Mailbox(
     val searchingProvider get() = remote != null
     // Null before the first request. A missing answer after that can be retried.
     private var providerResults by mutableStateOf<Map<String, SyncResult>?>(null)
-    private fun stopProvider() {
+    private fun stopProvider(clearDescription: Boolean = true) {
+        if (clearDescription) writing.search.clear()
         remote?.cancel()
         remote = null
         providerResults = null
@@ -2211,6 +2219,7 @@ internal class Mailbox(
             engine.suggestionsDisabled.collect { id ->
                 checks[id]?.cancel()
                 assisted = assisted - id
+                writing.search.disabled(id)
                 if (opened?.accountId == id) closeSummary()
                 editor?.takeIf { it.account.id == id }?.dismiss()
             }

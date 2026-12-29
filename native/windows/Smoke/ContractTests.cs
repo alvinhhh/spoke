@@ -316,6 +316,46 @@ internal static class ContractTests
         var saved = search.Saved.Start();
         var server = search.Provider.Start();
         var first = search.Pages.Start();
+        var dates = new SearchFilters(After: new(2026, 1, 1), Before: new(2027, 1, 1));
+        var found = new ParsedSearch("kim", null, "quote", null, true, false, false);
+        var form = dates;
+        await search.SuggestFilters(form, _ => Task.FromResult(found), next => form = next);
+        That(form == (dates with { From = "kim", Subject = "quote", Attachment = true }),
+            "Filling filters leaves manual date bounds in place");
+        var before = dates with { To = "lee", Words = "notes", Starred = true };
+        var suggestion = new SuggestedFilters(before, form);
+        That(suggestion.Manual(form) == before, "Editing a description restores the original filter values");
+        var revised = form with { From = "sam", Subject = "", Unread = true, Before = null };
+        var manual = before with { From = "sam", Subject = "", Unread = true, Before = null };
+        That(suggestion.Manual(revised) == manual, "Manual edits survive removing a suggested search");
+        var filledAgain = revised;
+        await search.SuggestFilters(revised, _ => Task.FromResult(found), next => filledAgain = next);
+        var repeated = new SuggestedFilters(suggestion.Manual(revised), filledAgain);
+        That(repeated.Manual(filledAgain) == manual, "Filling the same description twice cannot restore a stale suggestion");
+
+        var late = new TaskCompletionSource<ParsedSearch>();
+        var fill = search.SuggestFilters(form, _ => late.Task, next => form = next);
+        search.FilterSuggestions.Cancel();
+        var typed = form with { Subject = "revised", After = new(2026, 2, 2) };
+        form = typed;
+        late.SetResult(found);
+        await fill;
+        That(form == typed, "An edit beats a suggestion even if the parser ignores cancellation");
+
+        var dismissed = new TaskCompletionSource<ParsedSearch>();
+        var closing = search.SuggestFilters(form, _ => dismissed.Task, next => form = next);
+        search.FilterSuggestions.Cancel();
+        var reopened = new TaskCompletionSource<ParsedSearch>();
+        var reopenedFill = search.SuggestFilters(form, _ => reopened.Task, next => form = next);
+        dismissed.SetResult(found);
+        await closing;
+        That(form == typed && !search.FilterSuggestions.IsIdle, "Closing filters cannot fill a new dialog or end its request");
+        reopened.SetResult(found with { Subject = "new" });
+        await reopenedFill;
+        That(form == (typed with { Subject = "new" }), "The new dialog keeps its own suggestions");
+        form = typed;
+        var pending = new TaskCompletionSource<ParsedSearch>();
+        var leaving = search.SuggestFilters(form, _ => pending.Task, next => form = next);
         That(!search.Select(store, accounts, Work.Id, "quote"), "Polling the same search preserves paging");
         var refresh = search.Pages.Start();
         That(first.IsCancellationRequested && search.Provider.Active(server), "A page refresh keeps the server request");
@@ -323,6 +363,9 @@ internal static class ContractTests
 
         search.Select(store, accounts, Work.Id, "quotes");
         search.Select(store, accounts, Work.Id, "quote");
+        pending.SetException(new MailException("offline"));
+        await leaving;
+        That(form == typed && search.FilterSuggestions.IsIdle, "An abandoned query cannot show a late error after returning");
         That(refresh.IsCancellationRequested && server.IsCancellationRequested && search.Saved.Active(saved),
             "Typing and undoing an edit invalidate both responses but keep saved searches");
         search.Pages.Finish(refresh);

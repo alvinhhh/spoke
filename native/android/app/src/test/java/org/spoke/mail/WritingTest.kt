@@ -1,7 +1,10 @@
 package org.spoke.mail
 
-import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import java.time.Instant
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import kotlin.coroutines.suspendCoroutine
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -396,7 +399,7 @@ class WritingTest {
     @Test fun describedSearchIsCorrectedBeforeItRuns() = runTest {
         val f = Fixture(this)
         val search = f.writing.search
-        search.words.setTextAndPlaceCursorAtEnd("Unread mail from Maya, about the quote?")
+        search.describe("Unread mail from Maya, about the quote?")
         search.read("work"); runCurrent()
         assertEquals("Unread mail from Maya about the quote", f.bridge.asked("searchFilters").single().text("text"))
         assertEquals(f.bridge.understood, search.filters)
@@ -406,12 +409,79 @@ class WritingTest {
         runCurrent()
         assertEquals("from:\"Maya Patel\" quote", search.take())
         assertNull(search.filters)
-        assertTrue(search.words.text.isEmpty() && f.bridge.asked("list").isEmpty())
+        assertTrue(search.words.isEmpty() && f.bridge.asked("list").isEmpty())
 
         f.bridge.failures["searchFilters"] = "denied"
-        search.words.setTextAndPlaceCursorAtEnd("quote")
+        search.describe("quote")
         search.read("personal"); runCurrent()
         assertEquals("Suggestions are off for this account.", search.problem)
+    }
+
+    @Test fun oldSearchAnswersCannotReplaceNewerWordsOrCorrections() = runTest {
+        // These callbacks can finish after cancellation, just like a native call.
+        val pending = mutableListOf<Continuation<SearchFilters>>()
+        val search = SearchDescription(this) { _, _ -> suspendCoroutine { pending.add(it) } }
+        val maya = SearchFilters("maya", unread = true)
+        val lee = SearchFilters("lee", starred = true)
+        fun request() { search.read("work"); runCurrent() }
+        search.describe("unread from maya")
+        request()
+        search.describe("starred from lee")
+        request()
+        search.describe("unread from maya")
+        request()
+        pending[2].resume(maya)
+        pending[1].resume(lee)
+        pending[0].resumeWithException(MailError("denied"))
+        runCurrent()
+        assertEquals(maya, search.filters)
+        assertNull(search.problem)
+
+        request()
+        search.correct { copy(from = "maya patel") }
+        pending[3].resumeWithException(MailError("denied"))
+        runCurrent()
+        assertNull(search.problem)
+        assertEquals("from:\"maya patel\" is:unread", search.take())
+        assertTrue(search.words.isEmpty())
+    }
+
+    @Test fun disablingSuggestionsOrSubmittingEndsPendingSearches() = runTest {
+        val pending = mutableListOf<Continuation<SearchFilters>>()
+        val search = SearchDescription(this) { _, _ -> suspendCoroutine { pending.add(it) } }
+        val first = SearchFilters(text = "quote")
+        search.describe("quote")
+        search.read("work"); runCurrent()
+        pending.single().resume(first); runCurrent()
+        search.disabled("personal")
+        assertEquals(first, search.filters)
+        search.read("work"); runCurrent()
+        assertEquals(first.query, search.take())
+        pending[1].resumeWithException(MailError("denied")); runCurrent()
+        assertNull(search.problem)
+        assertNull(search.filters)
+
+        search.describe("quote")
+        search.read("work"); runCurrent()
+        search.disabled("work")
+        pending.last().resume(first); runCurrent()
+        assertNull(search.filters)
+        assertTrue(search.words.isEmpty())
+    }
+
+    @Test fun failedSearchHidesAnEarlierAnswerAndEditingClearsTheError() = runTest {
+        val f = Fixture(this)
+        val search = f.writing.search
+        search.describe("quote")
+        search.read("work"); runCurrent()
+        assertNotNull(search.filters)
+        f.bridge.failures["searchFilters"] = "denied"
+        search.read("work"); runCurrent()
+        assertNull(search.filters)
+        assertNotNull(search.problem)
+        search.describe("different")
+        assertNull(search.problem)
+        assertTrue(search.take().isEmpty())
     }
 
     @Test fun queryKeepsToWhatTheEngineAccepts() {

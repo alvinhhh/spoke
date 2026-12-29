@@ -1,12 +1,29 @@
 namespace Spoke;
 
-// All three operations belong to the UI thread. A refresh of the same list can
+// A description can fill part of the form. If it changes, put the manual
+// values back, including corrections made since the form was filled.
+public sealed record SuggestedFilters(SearchFilters Before, SearchFilters Filled)
+{
+    public SearchFilters Manual(SearchFilters current) => current with
+    {
+        From = current.From == Filled.From ? Before.From : current.From,
+        To = current.To == Filled.To ? Before.To : current.To,
+        Subject = current.Subject == Filled.Subject ? Before.Subject : current.Subject,
+        Words = current.Words == Filled.Words ? Before.Words : current.Words,
+        Attachment = current.Attachment == Filled.Attachment ? Before.Attachment : current.Attachment,
+        Unread = current.Unread == Filled.Unread ? Before.Unread : current.Unread,
+        Starred = current.Starred == Filled.Starred ? Before.Starred : current.Starred
+    };
+}
+
+// Search operations belong to the UI thread. A refresh of the same list can
 // replace a page without interrupting an explicit server search.
 public sealed class SearchSession
 {
     public QuerySlot Pages { get; } = new();
     public QuerySlot Provider { get; } = new();
     public QuerySlot Saved { get; } = new();
+    public QuerySlot FilterSuggestions { get; } = new();
 
     // A refresh stays on the same list. Editing and then returning to the same
     // text starts a new one, even if both lists were empty.
@@ -91,6 +108,28 @@ public sealed class SearchSession
     public bool Matches(Mail store, Account[] accounts, string? accountId, string query) =>
         InMailbox(store, accounts, accountId) && text == query;
 
+    public async Task SuggestFilters(SearchFilters original, Func<CancellationToken, Task<ParsedSearch>> describe,
+        Action<SearchFilters> apply, CancellationToken stop = default)
+    {
+        var source = FilterSuggestions.Start();
+        SearchFilters suggestion;
+        try
+        {
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(source.Token, stop);
+            var found = await describe(linked.Token);
+            if (!FilterSuggestions.Active(source) || stop.IsCancellationRequested) return;
+            // The description parser has no date fields. Keep the dates the person chose.
+            suggestion = original with
+            {
+                From = found.From ?? "", To = found.To ?? "", Subject = found.Subject ?? "", Words = found.Text ?? "",
+                Attachment = found.HasAttachment, Unread = found.Unread, Starred = found.Starred
+            };
+        }
+        catch (Exception) when (!FilterSuggestions.Active(source) || stop.IsCancellationRequested) { return; }
+        finally { FilterSuggestions.Finish(source); }
+        apply(suggestion);
+    }
+
     // Claim the page before yielding. Enter, Escape, an explicit refresh, or
     // a change of scope can all replace it while the person is still typing.
     public async Task AfterEdit(TimeSpan delay, Func<Task> load)
@@ -129,6 +168,7 @@ public sealed class SearchSession
         text = query;
         Pages.Cancel();
         Provider.Cancel();
+        FilterSuggestions.Cancel();
         return true;
     }
 }

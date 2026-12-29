@@ -302,6 +302,8 @@ final class Workspace {
         var incomplete = false
     }
     private var onlinePages = [MailAccount: OnlinePage]()
+    @ObservationIgnored private var pendingProviderSearch = false
+    @ObservationIgnored var readProviderPage: ProviderPage?
     enum SearchControl: Hashable { case more, retry }
     private struct OnlineRequest {
         let controls: [SearchControl]
@@ -1339,6 +1341,9 @@ final class Workspace {
                                  visible: returning ? max(previousPageSize, rows.count) : rows.count,
                                  adding: adding, retaining: retain, marked: markedRows, dueOnly: dueOnly, reveal: reveal)
         let deadline: ContinuousClock.Instant? = searchChange && !query.isEmpty ? .now.advanced(by: .milliseconds(15)) : nil
+        // A refresh can replace the debounced read. Keep the provider request
+        // with the query until the first usable local result arrives.
+        if searchChange { pendingProviderSearch = !query.isEmpty && !isSample }
         if !fetching { fetching = true }
         let finish: @MainActor @Sendable (Result<MailPage, Error>) -> Void = { [weak self] response in
             guard let self else { return }
@@ -1438,7 +1443,10 @@ final class Workspace {
                     if !candidates.isEmpty { open(candidates[min(preferred ?? 0, candidates.count - 1)].id) }
                 }
                 #endif
-                if searchChange && !query.isEmpty && !isSample { remoteSearch() }
+                if pendingProviderSearch {
+                    pendingProviderSearch = false
+                    if onlinePages.isEmpty { remoteSearch() }
+                }
                 prepareReplies()
             } catch { if expected == sequence { show(error) } }
         }
@@ -2835,31 +2843,36 @@ extension Workspace {
     }
 
     private func resetOnlineSearch() {
+        pendingProviderSearch = false
         remoteTask?.cancel()
         if !onlinePages.isEmpty { onlinePages.removeAll() }
         if onlineRequest != nil { onlineRequest = nil }
     }
 
-    func remoteSearch(more: Bool = false) {
-        remoteSearch(more: more) { [self] account, engine, request in
-            var request = request
-            request.token = try await access.access(account, engine: engine)
-            for attempt in 0..<5 {
-                // Renewal can finish after cancellation or a mailbox reconnect.
-                try Task.checkCancellation()
-                guard accounts.contains(account) else { throw MailFailure(code: "wrongAccount") }
-                do { return try await engine.call(request, lane: .sync) }
-                catch let error as MailFailure where error.code == "conflict" && attempt < 4 {
-                    try await Task.sleep(for: .milliseconds(500))
-                }
+    typealias ProviderPage = @MainActor (MailAccount, MailEngine, MailRequest) async throws -> ProviderResult
+
+    private func loadProviderPage(_ account: MailAccount, _ engine: MailEngine, _ request: MailRequest) async throws -> ProviderResult {
+        var request = request
+        request.token = try await access.access(account, engine: engine)
+        for attempt in 0..<5 {
+            // Renewal can finish after cancellation or a mailbox reconnect.
+            try Task.checkCancellation()
+            guard accounts.contains(account) else { throw MailFailure(code: "wrongAccount") }
+            do { return try await engine.call(request, lane: .sync) }
+            catch let error as MailFailure where error.code == "conflict" && attempt < 4 {
+                try await Task.sleep(for: .milliseconds(500))
             }
-            throw MailFailure(code: "conflict")
         }
+        throw MailFailure(code: "conflict")
+    }
+
+    func remoteSearch(more: Bool = false) {
+        remoteSearch(more: more, readPage: readProviderPage ?? loadProviderPage)
     }
 
     func remoteSearch(
         more: Bool = false,
-        readPage: @escaping @MainActor (MailAccount, MailEngine, MailRequest) async throws -> ProviderResult
+        readPage: @escaping ProviderPage
     ) {
         guard !searchingOnline, !query.isEmpty else { return }
         let eligible = onlineAccounts

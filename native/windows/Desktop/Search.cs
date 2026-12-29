@@ -228,6 +228,8 @@ internal sealed partial class Workspace
     {
         var scope = SearchMailbox;
         TextBox from = Input("From"), to = Input("To"), subject = Input("Subject"), words = Input("Contains");
+        foreach (var field in new[] { from, to, subject, words })
+            AutomationProperties.SetName(field, (string)field.Header);
         var today = DateOnly.FromDateTime(DateTime.Today);
         DateOnly first = today.AddYears(-100), last = today.AddYears(100);
         CalendarDatePicker Picker(string name) => new() { Header = name, MinDate = Noon(first), MaxDate = Noon(last) };
@@ -243,34 +245,92 @@ internal sealed partial class Workspace
             before.Date = filters.Before is DateOnly end ? Noon(end) : null;
         }
         static DateOnly? Chosen(CalendarDatePicker picker) => picker.Date is DateTimeOffset day ? DateOnly.FromDateTime(day.Date) : null;
-        Set(SearchFilters.Parse(Query));
+        SearchFilters Read() => new(from.Text, to.Text, subject.Text, words.Text, Chosen(after), Chosen(before),
+            files.IsChecked == true, unread.IsChecked == true, starred.IsChecked == true);
+        var query = Query;
+        var generation = results.Generation;
+        var editing = searching;
+        bool Current() => !closing && scope == SearchMailbox && editing == searching && generation == results.Generation && query == Query;
+        Set(SearchFilters.Parse(query));
         var form = Column(12);
-        string? local = null;
-        foreach (var account in Scope.ToArray())
-        {
-            var status = await mail.Status(account.Id);
-            if (scope != SearchMailbox) return;
-            if (status.LocalAI) { local = account.Id; break; }
-        }
-        if (local != null)
-        {
-            var wish = Input("Describe the mail");
-            wish.PlaceholderText = "Unread mail from Kim with attachments";
-            form.Children.Add(wish);
-            form.Children.Add(Action("Fill in filters", async () =>
-            {
-                if (wish.Text.Trim().Length == 0 || scope != SearchMailbox) return;
-                var found = await mail.DescribeSearch(local, wish.Text.Trim(), work.Token);
-                if (scope != SearchMailbox) return;
-                Set(new(found.From ?? "", found.To ?? "", found.Subject ?? "", found.Text ?? "", null, null, found.HasAttachment, found.Unread, found.Starred));
-            }));
-        }
-        foreach (var item in new UIElement[] { from, to, subject, words, Line(after, before), Theme.Text("Dates are UTC days.", Theme.Secondary),
+        foreach (var item in new UIElement[] { from, to, subject, words, Line(after, before), Theme.Text("Dates use UTC.", Theme.Secondary),
             files, unread, starred }) form.Children.Add(item);
-        if (!await Ask("Search filters", new ScrollViewer { Content = form, Padding = new(0, 0, 16, 0) }, "Search")) return;
-        if (scope != SearchMailbox) return;
-        await Find(new SearchFilters(from.Text.Trim(), to.Text.Trim(), subject.Text.Trim(), words.Text.Trim(), Chosen(after), Chosen(before),
-            files.IsChecked == true, unread.IsChecked == true, starred.IsChecked == true).ToQuery());
+
+        // The ordinary filters are usable while the mailbox settings load.
+        if (dialog != null) return;
+        var panel = new ContentDialog
+        {
+            Title = "Search filters",
+            Content = new ScrollViewer { Content = form, Padding = new(0, 0, 16, 0) },
+            PrimaryButtonText = "Search", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary
+        };
+        // The dialog can remain on screen briefly after Enter or Escape.
+        var open = true;
+        bool Editing() => open && Current();
+        panel.Closing += (_, _) =>
+        {
+            open = false;
+            results.FilterSuggestions.Cancel();
+        };
+        var answer = Show(panel);
+        async Task OfferDescription()
+        {
+            foreach (var account in Scope.ToArray())
+            {
+                if (!Editing()) return;
+                MailStatus status;
+                try { status = await mail.Status(account.Id); }
+                catch (MailException) { continue; }
+                if (!Editing()) return;
+                if (!status.LocalAI) continue;
+                var wish = Input("Describe the mail");
+                wish.PlaceholderText = "Unread mail from Kim with attachments";
+                AutomationProperties.SetName(wish, "Describe the mail");
+                SuggestedFilters? suggestion = null;
+                wish.TextChanging += (_, _) =>
+                {
+                    results.FilterSuggestions.Cancel();
+                    if (suggestion == null) return;
+                    var manual = suggestion.Manual(Read());
+                    suggestion = null;
+                    Set(manual);
+                };
+                foreach (var input in new[] { from, to, subject, words })
+                    input.TextChanging += (_, _) => results.FilterSuggestions.Cancel();
+                foreach (var flag in new[] { files, unread, starred })
+                {
+                    flag.Checked += (_, _) => results.FilterSuggestions.Cancel();
+                    flag.Unchecked += (_, _) => results.FilterSuggestions.Cancel();
+                }
+                foreach (var date in new[] { after, before })
+                    date.DateChanged += (_, _) => results.FilterSuggestions.Cancel();
+                form.Children.Add(wish);
+                form.Children.Add(Action("Fill in filters", async () =>
+                {
+                    var text = wish.Text.Trim();
+                    if (text.Length == 0 || !Editing()) return;
+                    var original = Read();
+                    await results.SuggestFilters(original, ct => mail.DescribeSearch(account.Id, text, ct), filters =>
+                    {
+                        if (!Editing() || wish.Text.Trim() != text || Read() != original) return;
+                        suggestion = new(suggestion?.Manual(original) ?? original, filters);
+                        Set(filters);
+                    }, work.Token);
+                }));
+                return;
+            }
+        }
+        _ = Run(OfferDescription);
+        try
+        {
+            if (await answer != ContentDialogResult.Primary || !Current()) return;
+        }
+        finally
+        {
+            if (open) results.FilterSuggestions.Cancel();
+            open = false;
+        }
+        await Find(Read().ToQuery());
     }
 
     private void ShowProviderProgress()

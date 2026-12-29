@@ -129,8 +129,8 @@ public sealed class SpokeTestWindow
     {
         return Try(delegate
         {
-            if (Find(Edit, n => n == "SMTP app password", true) != null) return true;
-            var choice = Find(CheckBox, n => n == "Use a different password for SMTP", true);
+            if (Find(Edit, n => n == "Outgoing app password", true) != null) return true;
+            var choice = Find(CheckBox, n => n == "Use a different password for sending", true);
             if (choice == null) return false;
             choice.SetFocus();
             return Key(choice, 0x20);
@@ -143,8 +143,8 @@ public sealed class SpokeTestWindow
         return Try(delegate
         {
             var root = automation.ElementFromHandle(window);
-            var password = Find(root, Edit, n => n == (separate ? "IMAP app password" : "App password"), true);
-            if (separate != (Find(root, Edit, n => n == "SMTP app password", true) != null)) return false;
+            var password = Find(root, Edit, n => n == (separate ? "Incoming app password" : "App password"), true);
+            if (separate != (Find(root, Edit, n => n == "Outgoing app password", true) != null)) return false;
             var buttons = root.FindAll(Descendants, automation.CreatePropertyCondition(Name, "Edit servers"));
             IUIAutomationElement edit = null;
             for (int i = 0, count = buttons == null ? 0 : buttons.GetLength(); i < count; i++)

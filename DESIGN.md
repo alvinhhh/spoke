@@ -4,7 +4,7 @@ The inbox supports fast triage across work and personal mail. Sender, subject an
 
 ## Sign-in
 
-Start with one email field and Continue. Do the lookup on the device. For Gmail or Outlook, offer the matching sign-in button and wait for a click before giving the address to the provider. For a known IMAP service, show the server details. For a custom domain, offer Google, Microsoft and Other email account when available. Keep the address on Back and when switching methods.
+Start with one email field and Continue. Do the lookup on the device. For Gmail or Outlook, offer the matching sign-in button and wait for a click before giving the address to the provider. For a known IMAP service, show the server details. For custom domains, show the available Google and Microsoft sign-ins alongside Use IMAP or POP3. Go straight to server setup when that’s the only choice. Keep the address on Back and when switching methods.
 
 Keep the first account in the main window. Focus the email field, look up settings locally and show the destination servers, usernames and encryption before requesting a password. Keep errors beside the controls that need attention. When a destination changes, clear the passwords.
 

@@ -280,6 +280,11 @@ struct ConnectionRoutes: Equatable {
     let providers: [MailProvider]
     init(offers: (MailProvider) -> Bool) { providers = [.gmail, .graph].filter(offers) }
 
+    var supportedMail: String {
+        let services = providers.map { $0 == .gmail ? "Gmail" : "Outlook" }
+        return (services + ["iCloud", "IMAP or POP3"]).joined(separator: ", ")
+    }
+
     enum Destination: Equatable {
         case signIn(MailProvider), choose, manual, unavailable(String)
     }

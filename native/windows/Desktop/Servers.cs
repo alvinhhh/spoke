@@ -330,11 +330,11 @@ internal sealed partial class Workspace
         var password = new PasswordBox();
         var separatePassword = new CheckBox
         {
-            Content = ServerText("Use a different password for SMTP"), MinHeight = 32, Padding = new(8, 4, 0, 4), IsChecked = preferSeparate
+            Content = ServerText("Use a different password for sending"), MinHeight = 32, Padding = new(8, 4, 0, 4), IsChecked = preferSeparate
         };
-        AutomationProperties.SetName(separatePassword, "Use a different password for SMTP");
-        var outgoingPassword = new PasswordBox { Header = "SMTP app password" };
-        AutomationProperties.SetName(outgoingPassword, "SMTP app password");
+        AutomationProperties.SetName(separatePassword, "Use a different password for sending");
+        var outgoingPassword = new PasswordBox { Header = "Outgoing app password" };
+        AutomationProperties.SetName(outgoingPassword, "Outgoing app password");
         // The focus starts in this field, so a screen reader names both servers and user names there.
         var destinations = string.Join(" ", servers.Select(s => $"{s.Server}. {s.User}."));
         var guidance = ServerText("", Theme.Secondary);
@@ -375,7 +375,7 @@ internal sealed partial class Workspace
             bool separate = separatePassword.IsChecked == true;
             var routing = separate ? "Each server receives only its own password." : "Both servers receive the same password.";
             guidance.Text = routing + " Create an app password in your provider’s security settings.";
-            var label = !separate ? "App password" : settings.Provider == Provider.Pop3 ? "POP3 app password" : "IMAP app password";
+            var label = separate ? "Incoming app password" : "App password";
             password.Header = label;
             AutomationProperties.SetName(password, label);
             AutomationProperties.SetHelpText(password, routing + " " + destinations);

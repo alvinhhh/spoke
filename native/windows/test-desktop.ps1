@@ -1373,8 +1373,12 @@ function Test-ServerReview {
     Wait-Until 'focus in the empty email field' $StepSeconds {
         $script:ui.FocusedEdit('Email address', '') -and $script:ui.Disabled('Continue') -and
         $script:ui.Absent($button, 'Sign in with Google') -and $script:ui.Absent($button, 'Sign in with Microsoft') -and
-        $script:ui.Absent($button, 'Other email account')
+        $script:ui.Absent($button, 'Use IMAP or POP3')
     }
+    Wait-Until 'available mail services' $StepSeconds {
+        $script:ui.ShowsParts($text, 'iCloud, IMAP or POP3')
+    }
+    $manualOnly = $script:ui.Shows($text, 'iCloud, IMAP or POP3')
     Send-SpokeKeys ' '
     Wait-Until 'Continue disabled for whitespace' $StepSeconds {
         $script:ui.FocusedEdit('Email address', ' ') -and $script:ui.Disabled('Continue')
@@ -1396,19 +1400,28 @@ function Test-ServerReview {
         $script:ui.HiddenParts($text, 'Enter a complete email address.')
     }
     Send-SpokeKeys 'sam@mail.example{ENTER}'
-    Wait-Until 'custom address awaiting a provider choice' $StepSeconds {
-        $script:ui.Shows($text, 'sam@mail.example') -and $script:ui.Absent($button, 'Connect') -and
-        $script:ui.Shows($button, 'Other email account')
+    if ($manualOnly) {
+        Wait-Until 'manual setup without a provider choice' $StepSeconds {
+            $script:ui.FocusedEdit('Incoming server', '') -and $script:ui.Absent($button, 'Use IMAP or POP3')
+        }
+        Save-Screenshot 'server-email'
+    } else {
+        Wait-Until 'custom address awaiting a provider choice' $StepSeconds {
+            $script:ui.Shows($text, 'sam@mail.example') -and $script:ui.Absent($button, 'Connect') -and
+            $script:ui.Shows($button, 'Use IMAP or POP3')
+        }
+        Save-Screenshot 'server-email'
+        Wait-Until 'Use IMAP or POP3' $StepSeconds { $script:ui.Press('Use IMAP or POP3') }
     }
-    Save-Screenshot 'server-email'
-    Wait-Until 'Other email account' $StepSeconds { $script:ui.Press('Other email account') }
     Wait-Until 'manual setup with the typed address and no guessed server' $StepSeconds {
         $script:ui.FocusedEdit('Incoming server', '') -and
         $script:ui.PreviewHolds('User name for incoming mail', 'sam@mail.example') -and
         $script:ui.PreviewHolds('User name for outgoing mail', 'sam@mail.example') -and $script:ui.Press('Back')
     }
-    Wait-Until 'the provider choices after leaving manual setup' $StepSeconds {
-        $script:ui.Shows($button, 'Other email account') -and $script:ui.Press('Back')
+    if (!$manualOnly) {
+        Wait-Until 'the provider choices after leaving manual setup' $StepSeconds {
+            $script:ui.Shows($button, 'Use IMAP or POP3') -and $script:ui.Press('Back')
+        }
     }
     Wait-Until 'Back preserving the custom address' $StepSeconds { $script:ui.FocusedEdit('Email address', 'sam@mail.example') }
     Send-SpokeKeys '^a{BACKSPACE}'
@@ -1420,7 +1433,7 @@ function Test-ServerReview {
         $script:ui.ShowsParts($text, 'imap.web.de', '993', 'IMAP') -and
         $script:ui.ShowsParts($text, 'smtp.web.de', '587', 'STARTTLS') -and
         $script:ui.ShowsParts($text, 'User name for both servers', 'sample@web.de') -and $script:ui.Disabled('Connect') -and
-        $script:ui.HiddenParts($button, 'Other email account')
+        $script:ui.HiddenParts($button, 'Use IMAP or POP3')
     }
     Wait-Until 'one Edit servers button above the focused password field' $StepSeconds { $script:ui.EditBeforePassword() }
     Save-Screenshot 'server-review'
@@ -1479,7 +1492,7 @@ function Test-ServerReview {
     }
     Wait-Until 'separate incoming and outgoing sign-in' $StepSeconds { $script:ui.ChooseSeparatePasswords() }
     Wait-Until 'editing with both password fields empty' $StepSeconds {
-        $script:ui.Shows([SpokeTestWindow]::Edit, 'SMTP app password') -and
+        $script:ui.Shows([SpokeTestWindow]::Edit, 'Outgoing app password') -and
         $script:ui.Disabled('Connect') -and $script:ui.Press('Edit servers')
     }
     Wait-Until 'the custom port to survive another edit' $StepSeconds {
@@ -1489,9 +1502,11 @@ function Test-ServerReview {
         $script:ui.ShowsParts($text, 'smtp.web.de', '2525', 'SMTP, TLS') -and
         $script:ui.Disabled('Connect') -and $script:ui.EditBeforePassword($true) -and $script:ui.Press('Back')
     }
-    Wait-Until 'a provider override after leaving review' $StepSeconds {
-        $script:ui.Absent($button, 'Edit servers') -and $script:ui.Shows($button, 'Other email account') -and
-            $script:ui.Press('Back')
+    if (!$manualOnly) {
+        Wait-Until 'a provider override after leaving review' $StepSeconds {
+            $script:ui.Absent($button, 'Edit servers') -and $script:ui.Shows($button, 'Use IMAP or POP3') -and
+                $script:ui.Press('Back')
+        }
     }
     Wait-Until 'a return to the same email address' $StepSeconds {
         $script:ui.FocusedEdit('Email address', 'sample@web.de') -and $script:ui.Absent($button, 'Try sample inbox')

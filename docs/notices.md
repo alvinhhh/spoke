@@ -79,7 +79,7 @@ Run the offline regression tests from the project root with `python3 -B -m unitt
 
 - **Windows, terms for users.** The [Windows App SDK](https://www.nuget.org/packages/Microsoft.WindowsAppSDK/2.7.2/License), the [Windows SDK](https://learn.microsoft.com/en-us/legal/windows-sdk/license) and [.NET's `coreclr.dll`](https://github.com/dotnet/core/blob/main/license-information-windows.md) may be passed on only if distributors and users accept terms that protect them at least as much as Microsoft's own. All three licenses also ask the distributor to indemnify Microsoft. The project has no such terms.
 
-Not covered at all: a Windows library built with the GNU toolchain, which contains mingw-w64 and GCC code, and the startup code that Microsoft's linker adds.
+The Windows installer and portable ZIP use the MSVC build of the engine. The inventory does not cover startup code added by the linker. A build using GNU would also need a review of mingw-w64 and GCC components.
 
 ## In the apps
 

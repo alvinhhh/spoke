@@ -13,7 +13,7 @@
 - On Android, if Google can’t select an account, choose **Add Google account**. Finish in Android Settings, return to Spoke and select **Sign in with Google**. If Google Play services is disabled or out of date, enable or update it first.
 - Missing a Google or Microsoft button? The build needs the corresponding [provider registration](registration.md). Ask whoever built the app for a configured copy.
 - For other services, check that the provider supports IMAP or POP3 over TLS and permits SMTP submission. Check both [server names, ports and encryption settings](mail-servers.md) against the provider’s instructions. Use an app password if required. Stop on certificate errors.
-- For custom IMAP and POP3 accounts, Spoke uses the incoming app password for SMTP by default, even when the usernames differ. If outgoing mail needs a separate app password, select **Use a different password for SMTP** and enter it. **Connect** checks incoming access and SMTP sign-in without sending a message.
+- For custom IMAP and POP3 accounts, Spoke uses the incoming app password for SMTP by default, even when the usernames differ. If outgoing mail needs a separate app password, select **Use a different password for sending** and enter it. **Connect** checks incoming access and SMTP sign-in without sending a message.
 - An organization can restrict sign-in or require an administrator. Review any prompt from the provider with your administrator. Do not give support an authorization link, a password or a one-time code.
 
 ## Missing mail

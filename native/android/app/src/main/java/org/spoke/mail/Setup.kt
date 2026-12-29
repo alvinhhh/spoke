@@ -168,6 +168,12 @@ internal class Setup(
     private val typed get() = address.text.trim().toString()
 
     private val signIns get() = listOf(Provider.gmail, Provider.graph).filter(host.auth::available)
+    val supportedMail: String get() = buildString {
+        val available = signIns
+        if (Provider.gmail in available) append("Gmail, ")
+        if (Provider.graph in available) append("Outlook, ")
+        append("iCloud, IMAP or POP3")
+    }
     /** Provider sign-ins to show for the address. The one its domain belongs to comes first. */
     val offers: List<Provider> get() {
         val lookup = found?.takeIf { it.email == typed } ?: return emptyList()
@@ -580,7 +586,7 @@ private const val INCOMPLETE_ADDRESS = "email"
                 setup.addressFor(provider)?.let { vm.signIn(activity!!, provider, address = it) }
             }
         }
-        if (route.settings != null) ConnectionButton("Other email account", Modifier.weight(1f),
+        if (route.settings != null) ConnectionButton("Use IMAP or POP3", Modifier.weight(1f),
             icon = { Icon(Icons.Outlined.Email, null, Modifier.size(20.dp)) }, onClick = setup::useServers)
     }
     if (setup.moreOffers) OtherSignIns(onClick = setup::showAllOffers)
@@ -636,6 +642,7 @@ private fun MailSettings.unavailableReason() = when {
 
 @Composable private fun AddressStep(setup: Setup, find: () -> Unit) {
     val focus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
     LaunchedEffect(setup) {
         // Returning to the choices must not cover them with a keyboard.
         if (setup.route == null) focus.requestFocus()
@@ -656,7 +663,15 @@ private fun MailSettings.unavailableReason() = when {
     setup.route?.let { route ->
         val explanation = Modifier.padding(top = 16.dp).semantics { liveRegion = LiveRegionMode.Polite }
         if (setup.offers.isNotEmpty()) Note(MAIL_ACCESS, explanation)
-        else Text(route.unavailableReason(), explanation, style = MaterialTheme.typography.bodyLarge)
+        else {
+            Text(route.unavailableReason(), explanation, style = MaterialTheme.typography.bodyLarge)
+            TextButton({
+                if (setup.route == route && setup.back()) {
+                    focus.requestFocus()
+                    keyboard?.show()
+                }
+            }, Modifier.fillMaxWidth().padding(top = 4.dp)) { Text("Edit address") }
+        }
     }
 }
 
@@ -845,7 +860,7 @@ private fun encryption(startTls: Boolean, incoming: Provider? = null) = when {
     Row(Modifier.fillMaxWidth().padding(top = 8.dp).toggleable(separate, enabled = !setup.connecting, role = Role.Checkbox,
         onValueChange = setup::useDifferentSmtpPassword).heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
         Checkbox(separate, onCheckedChange = null, enabled = !setup.connecting)
-        Text("Use a different password for SMTP", Modifier.weight(1f).padding(start = 8.dp, top = 12.dp, bottom = 12.dp),
+        Text("Use a different password for sending", Modifier.weight(1f).padding(start = 8.dp, top = 12.dp, bottom = 12.dp),
             style = MaterialTheme.typography.bodyMedium)
     }
     // Says where the passwords go before there is a field to type one in.
@@ -860,7 +875,7 @@ private fun encryption(startTls: Boolean, incoming: Provider? = null) = when {
         PasswordInput(field, if (separate) "Incoming app password" else "App password", !setup.connecting,
             if (separate) ImeAction.Next else ImeAction.Done, Modifier.focusRequester(passwordFocus), showKeyboard = false,
             next = if (separate) { { outgoingFocus.requestFocus() } } else null)
-        if (separate) PasswordInput(outgoingField, "SMTP app password", !setup.connecting, ImeAction.Done,
+        if (separate) PasswordInput(outgoingField, "Outgoing app password", !setup.connecting, ImeAction.Done,
             Modifier.focusRequester(outgoingFocus))
     }
     if (setup.canChooseSignIn) OtherSignIns(!setup.connecting, setup::chooseSignIn)

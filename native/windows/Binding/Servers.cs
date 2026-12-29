@@ -133,6 +133,13 @@ public sealed record AccountSetup(string Email, MailSettings Found, bool Google,
 {
     public bool Manual => !Found.Browser && Found.Restriction == null;
     // Unknown domains also come back with settings, but their server names are empty.
+    public bool ServersOnly => Manual && !Google && !Microsoft;
+
+    public static string SupportedMail(Func<Provider, bool> configured) =>
+        (configured(Provider.Gmail) ? "Gmail, " : "") +
+        (configured(Provider.Graph) ? "Outlook, " : "") +
+        "iCloud, IMAP or POP3";
+
     public bool ReviewServers => Manual && Found is { Provider: Provider.Imap or Provider.Pop3, Settings.Problem: null };
     public bool CanOverride => Found.Browser && Google && Microsoft;
 

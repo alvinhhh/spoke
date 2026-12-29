@@ -177,7 +177,7 @@ struct ServerSetup: View {
     private func addressEntry(compact: Bool) -> some View {
         VStack(spacing: compact ? 16 : 26) {
             if firstAccount {
-                SignInHeading(introduction: true, compact: compact)
+                SignInHeading(introduction: methods, compact: compact)
             } else {
                 Text("Add account").font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
             }
@@ -220,7 +220,7 @@ struct ServerSetup: View {
                         .keyboardShortcut(!showChoices && !busy ? .defaultAction : nil)
                 }
                 if settings != nil {
-                    ConnectionPane.option("Other email account", icon: Image(systemName: "envelope"), secondary: true) {
+                    ConnectionPane.option("Use IMAP or POP3", icon: Image(systemName: "envelope"), secondary: true) {
                         guard !busy, choosing else { return }
                         editingAddress = false
                         if !reviewing { pendingField = .host(incoming: true) }
@@ -254,23 +254,37 @@ struct ServerSetup: View {
         .padding(14)
         .background(MailColor.sidebar, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         VStack(alignment: .leading, spacing: 10) {
-            let passwordTitle = value.usesICloudServers ? "App-specific password" : "App password"
+            if !value.usesICloudServers || credentials.separateSMTP || existing != nil {
+                Toggle(isOn: Binding(
+                    get: { credentials.separateSMTP },
+                    set: { credentials.selectSeparateSMTP($0); issue = nil }
+                )) {
+                    Text("Use a different password for sending")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .toggleStyle(.switch).controlSize(.small)
+                .touchTarget()
+                .accessibilityIdentifier("server-separate-smtp-password")
+                .accessibilityHint("Changing this clears the password fields.")
+            }
+            let passwordTitle = credentials.separateSMTP ? "Incoming app password" :
+                (value.usesICloudServers ? "App-specific password" : "App password for both servers")
             SecureField("", text: passwordBinding($credentials.password))
                 .focused($focus, equals: .password)
                 .accessibilityIdentifier("server-password")
                 .accessibilityHint(Text(verbatim: value.passwordDestinations(separateSMTP: credentials.separateSMTP)))
                 .submitLabel(credentials.separateSMTP ? .next : .go)
                 .onSubmit { submitPassword(.password, for: value) }
-                .serverField(.password, $focus, caption: credentials.separateSMTP ? "\(value.provider.title) app password" : passwordTitle)
-                .accessibilityLabel(credentials.separateSMTP ? "\(value.provider.title) app password" : passwordTitle)
+                .serverField(.password, $focus, caption: passwordTitle)
+                .accessibilityLabel(passwordTitle)
             if credentials.separateSMTP {
                 SecureField("", text: passwordBinding($credentials.outgoingPassword))
-                    .accessibilityLabel("SMTP app password")
+                    .accessibilityLabel("Outgoing app password")
                     .focused($focus, equals: .smtpPassword)
                     .accessibilityIdentifier("server-smtp-password")
                     .submitLabel(.go)
                     .onSubmit { submitPassword(.smtpPassword, for: value) }
-                    .serverField(.smtpPassword, $focus, caption: "SMTP app password")
+                    .serverField(.smtpPassword, $focus, caption: "Outgoing app password")
             }
             if value.usesICloudServers, let help = URL(string: "https://support.apple.com/en-us/102654") {
                 Link(destination: help) {
@@ -279,19 +293,6 @@ struct ServerSetup: View {
                         Image(systemName: "arrow.up.right").imageScale(.small).accessibilityHidden(true)
                     }.touchTarget()
                 }.font(.callout).foregroundStyle(MailColor.accent)
-            }
-            if !value.usesICloudServers || credentials.separateSMTP || existing != nil {
-                Toggle(isOn: Binding(
-                    get: { credentials.separateSMTP },
-                    set: { credentials.selectSeparateSMTP($0); issue = nil }
-                )) {
-                    Text("Use a different SMTP password")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .toggleStyle(.switch).controlSize(.small)
-                .touchTarget()
-                .accessibilityIdentifier("server-separate-smtp-password")
-                .accessibilityHint("Changing this clears the password fields.")
             }
             if value.provider == .pop3 {
                 Text("POP3 leaves mail on the server. Folders, read status, stars and drafts stay on this device.")
@@ -340,8 +341,13 @@ struct ServerSetup: View {
     private var actions: some View {
         VStack(spacing: 12) {
             if let issue {
-                Text(verbatim: issue).foregroundStyle(.red).accessibilityIdentifier("server-error")
+                Text(verbatim: issue).foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
+                    #if os(macOS)
+                    .desktopIdentifier("server-error")
+                    #else
+                    .accessibilityIdentifier("server-error")
+                    #endif
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
             if !choosing {
@@ -615,12 +621,12 @@ struct ServerSetup: View {
     private func submitPassword(_ field: ServerEntryField, for value: MailServerSettings) {
         guard !busy, reviewing, connected == nil, settings == value else { return }
         if credentials.needsIncomingPassword {
-            issue = credentials.separateSMTP ? "Enter the \(value.provider.title) app password." : "Enter the app password."
+            issue = credentials.separateSMTP ? "Enter the incoming app password." : "Enter the app password."
             focus = .password
         } else if credentials.separateSMTP && field == .password {
             focus = .smtpPassword
         } else if !credentials.ready {
-            issue = "Enter the SMTP app password."
+            issue = "Enter the outgoing app password."
             focus = .smtpPassword
         } else {
             connect(value)
@@ -1064,8 +1070,19 @@ private struct ServerFields: View {
             }
             pair {
                 let example = incoming ? (server.provider == .pop3 ? "pop.example.com" : "imap.example.com") : "smtp.example.com"
-                TextField("", text: host, prompt: Text(verbatim: example))
-                    .accessibilityLabel("\(name) server")
+                #if os(macOS)
+                // AppKit brightens the inactive prompt until it looks like an entered server.
+                let field = TextField("", text: host)
+                    .background(alignment: .leading) {
+                        if host.wrappedValue.isEmpty {
+                            Text(verbatim: example).foregroundStyle(MailColor.secondary)
+                                .lineLimit(1).allowsHitTesting(false).accessibilityHidden(true)
+                        }
+                    }
+                #else
+                let field = TextField("", text: host, prompt: Text(verbatim: example))
+                #endif
+                field.accessibilityLabel("\(name) server")
                     .focused($focus, equals: .host(incoming: incoming))
                     #if os(iOS)
                     .keyboardType(.URL)

@@ -127,36 +127,36 @@ private struct MailPreview: View {
 }
 
 struct SignInHeading: View {
-    var introduction = false
+    var introduction: ConnectionRoutes?
     var compact = false
     @ScaledMetric(relativeTo: .largeTitle) private var headline: CGFloat = 49
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
-        VStack(alignment: introduction ? .leading : .center, spacing: compact ? 10 : 22) {
+        VStack(alignment: introduction != nil ? .leading : .center, spacing: compact ? 10 : 22) {
             HStack(spacing: 9) {
                 Emblem().frame(width: 32, height: 32).accessibilityHidden(true)
                 Text("Spoke").font(.title2.bold()).tracking(-0.6)
             }
             .accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
-            if introduction {
+            if let introduction {
                 VStack(alignment: .leading, spacing: 14) {
                     if !compact && !typeSize.isAccessibilitySize {
                         let dot = Text(".").foregroundColor(SignInStyle.coral)
-                        Text("One inbox for\nall your mail\(dot)")
+                        Text("Set up email\(dot)")
                             .font(.system(size: headline, weight: .bold))
                             .tracking(-headline * 0.045)
                             .minimumScaleFactor(0.65).lineLimit(2)
                             .accessibilityAddTraits(.isHeader)
                     }
-                    Text("Spoke is an open-source email app for Gmail, Outlook, iCloud and more.")
+                    Text(verbatim: introduction.supportedMail)
                         .font(.body).lineSpacing(3).foregroundStyle(MailColor.muted)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .multilineTextAlignment(.leading)
             }
         }
-        .frame(maxWidth: .infinity, alignment: introduction ? .leading : .center)
+        .frame(maxWidth: .infinity, alignment: introduction != nil ? .leading : .center)
     }
 }
 

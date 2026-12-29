@@ -4638,16 +4638,14 @@ final class InboxWindowTests: XCTestCase {
         window.appearance = NSAppearance(named: .aqua)
         try await ready(waitingFor: "email address focus") { window.firstResponder is NSTextView }
         try await record(window, "server-email")
-        let addressField = try XCTUnwrap((window.firstResponder as? NSTextView)?.delegate as? NSTextField)
-        let initialY = addressField.convert(addressField.bounds, to: nil).midY
+        XCTAssertNil(controls["server-error"])
         try await typeAndContinue("incomplete")
-        // The centered form grows when the error appears. Checking just the text
-        // also matched the old editor before the address check even started.
         try await ready(waitingFor: "refused address to show its error and regain focus") {
             guard let editor = window.firstResponder as? NSTextView,
                   let field = editor.delegate as? NSTextField else { return false }
+            guard let error = controls["server-error"], !error.isEmpty,
+                  window.contentView?.bounds.contains(error) == true else { return false }
             return field.isEnabled && editor.string == "incomplete"
-                && abs(field.convert(field.bounds, to: nil).midY - initialY) > 1
         }
         try await record(window, "server-incomplete")
         XCTAssertEqual((window.firstResponder as? NSTextView)?.string, "incomplete")

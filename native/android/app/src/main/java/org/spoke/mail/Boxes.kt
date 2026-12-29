@@ -490,16 +490,16 @@ private const val PREVIEW_TAG = "welcome-preview"
     }
 }
 
-/** What Spoke is. Small windows keep the [headline] longer than the [summary]. */
-@Composable private fun WelcomeIntro(headline: Boolean, summary: Boolean, size: TextUnit, modifier: Modifier = Modifier) {
+/** Leave room for the address and Continue on short screens. */
+@Composable private fun WelcomeIntro(headline: Boolean, summary: String?, size: TextUnit, modifier: Modifier = Modifier) {
     Column(modifier) {
         Wordmark(headline)
         if (headline) Text(buildAnnotatedString {
-            append("One inbox for all your mail")
+            append("Set up email")
             withStyle(SpanStyle(LocalPalette.current.unreadMarker)) { append(".") }
         }, Modifier.padding(top = 20.dp).semantics { heading() }, style = MaterialTheme.typography.headlineMedium.copy(
             fontSize = size, lineHeight = 1.06.em, letterSpacing = (-0.035).em, fontWeight = FontWeight.Bold))
-        if (summary) Text("Spoke is an open-source email app for Gmail, Outlook, iCloud and more.", Modifier.padding(top = 12.dp),
+        if (summary != null) Text(summary, Modifier.padding(top = 12.dp),
             color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge)
     }
 }
@@ -604,7 +604,8 @@ private suspend fun Context.preview(id: Int, pixels: Int, shown: Float): ImageBi
             // The choices that follow the address matter more than what came before them.
             val choosing = setup.route != null || vm.signingIn != null
             val headline = beside || height >= if (largeText) 540.dp else 360.dp
-            val summary = (wide || !choosing) && height >= if (beside) 300.dp else if (largeText) 800.dp else 440.dp
+            val summaryHeight = if (beside) 300.dp else if (largeText) 800.dp else 440.dp
+            val summary = if ((wide || !choosing) && height >= summaryHeight) setup.supportedMail else null
             if (wide) WelcomePreview(images, below = false,
                 Modifier.align(Alignment.CenterEnd).width(width - margin - entry - Edge).fillMaxHeight())
             BoxWithConstraints(Modifier.fillMaxSize().imePadding(), contentAlignment = Alignment.Center) {
@@ -630,9 +631,9 @@ private suspend fun Context.preview(id: Int, pixels: Int, shown: Float): ImageBi
                             })
                             AddressEntry(vm, setup)
                         }
-                        // What the controls and the keyboard leave. A sliver would only be clutter.
+                        // A shallow crop shows only the toolbar.
                         val room = with(LocalDensity.current) { (visible - filled).toDp() }
-                        if (!wide && !choosing && !largeText && filled > 0 && room >= 160.dp) {
+                        if (!wide && !choosing && !largeText && filled > 0 && room >= maxOf(160.dp, width * 0.6f)) {
                             WelcomePreview(images, below = true, Modifier.fillMaxWidth().height(room))
                         }
                     }

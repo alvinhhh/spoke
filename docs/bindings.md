@@ -115,7 +115,7 @@ The encrypted mailbox retains a rolling minute of page costs across restarts. Th
 
 ## Standard mailbox credentials
 
-For custom IMAP and POP3 providers, review the incoming and SMTP server names, usernames, ports and encryption choices before accepting either credential. The default is one shared app password. **Use a different password for SMTP** lets the user supply a separate SMTP app password.
+For custom IMAP and POP3 providers, review the incoming and SMTP server names, usernames, ports and encryption choices before accepting either credential. The default is one shared app password. **Use a different password for sending** lets the user supply a separate SMTP app password.
 
 Only `connectStandard` and `syncStandard` accept both forms of `appPassword`: a plain `String` for a shared password, or an object `{incoming:String,outgoing:String}` for separate passwords. Keep the shared form as a plain string on the wire. In the object form, `incoming` is the IMAP or POP3 app password and `outgoing` is the SMTP app password. `checkReplies` and `loadMessage` receive only the incoming password as a plain `appPassword:String`, including when SMTP uses a separate password.
 

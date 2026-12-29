@@ -43,7 +43,7 @@ class WindowsSetupTests(unittest.TestCase):
             self.assertIn(f'Art("{mark}", 20)', self.form)
             self.assertIn(f"SignIn(Provider.{provider}, email: route.Email)", self.form)
         self.assertIn('if (route.Manual)', self.form)
-        self.assertIn('Option("Other email account", "I", envelope, () => Servers(route), browser: false)', self.form)
+        self.assertIn('Option("Use IMAP or POP3", "I", envelope, () => Servers(route), browser: false)', self.form)
         self.assertEqual(self.form.count("Option("), 4)
         option = between(self.form, "Button Option(", "void Providers(")
         self.assertIn("button.Resources = Theme.Outline();", option)
@@ -64,11 +64,11 @@ class WindowsSetupTests(unittest.TestCase):
         title = parts["Headline"]
         self.assertEqual(title.get("TextAlignment"), "Left")
         self.assertEqual(title.get("AutomationProperties.HeadingLevel"), "Level1")
-        self.assertEqual(title.get("AutomationProperties.Name"), "One inbox for all your mail.")
+        self.assertEqual(title.get("AutomationProperties.Name"), "Set up email.")
         self.assertEqual("".join(item.get("Text", " ") for item in title), title.get("AutomationProperties.Name"))
         self.assertEqual(title[-1].get("Foreground"), "{ThemeResource WelcomePeriod}")
-        self.assertEqual(parts["Intro"][1].get("Text"),
-                         "Spoke is an open-source email app for Gmail, Outlook, iCloud and more.")
+        self.assertIs(parts["Intro"][1], parts["Services"])
+        self.assertIn('page.FindName("Services")).Text = AccountSetup.SupportedMail(Accounts.Configured);', self.welcome)
         self.assertIn('AccountForm(intro: intro)', self.welcome)
         self.assertIn('form.Children.Add(fields);', self.welcome)
         self.assertIn('StartPage("Sign in", page, double.PositiveInfinity, address)', self.welcome)
@@ -192,7 +192,8 @@ class WindowsSetupTests(unittest.TestCase):
         self.assertNotIn("AccountSetup.Find(", typing)
         self.assertIn("await AccountSetup.Find(", lookup)
         self.assertIn("!lookup.Active(request) || !Current()", lookup)
-        self.assertIn("Providers(route);", lookup)
+        self.assertIn("if (!route.ServersOnly) Providers(route);", lookup)
+        self.assertIn("if (route.ServersOnly || route.ReviewServers) await Servers(route);", lookup)
         self.assertNotIn("SignIn(", lookup)
         self.assertIn("if (!e.KeyStatus.WasKeyDown) await Run(Continue);", self.form)
 

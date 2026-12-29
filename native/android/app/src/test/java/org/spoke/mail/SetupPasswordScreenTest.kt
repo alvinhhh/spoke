@@ -26,7 +26,7 @@ import org.robolectric.annotation.GraphicsMode
 class SetupPasswordScreenTest {
     @get:Rule val rule = createEmptyComposeRule()
     private val host get() = (RuntimeEnvironment.getApplication() as TestApp).host
-    private val separate = "Use a different password for SMTP"
+    private val separate = "Use a different password for sending"
     private fun button(text: String) = rule.onNode(hasText(text) and hasClickAction())
     private fun choice() = rule.onNode(hasText(separate) and isToggleable())
 
@@ -87,7 +87,7 @@ class SetupPasswordScreenTest {
             reconnect()
             choice().performScrollTo().assertIsOn()
             password("App password").assertDoesNotExist()
-            for (label in listOf("Incoming app password", "SMTP app password")) {
+            for (label in listOf("Incoming app password", "Outgoing app password")) {
                 emptyPassword(label)
                 visibility("Show", label).assertExists()
                 visibility("Hide", label).assertDoesNotExist()
@@ -118,7 +118,7 @@ class SetupPasswordScreenTest {
             rule.waitForIdle()
             assertTrue(host.fake.operations("connectStandard").isEmpty())
             assertEquals(record, host.ledger.passwords.read(account.id))
-            val other = if (label == "Incoming app password") "SMTP app password" else "Incoming app password"
+            val other = if (label == "Incoming app password") "Outgoing app password" else "Incoming app password"
             emptyPassword(other)
             type(other, if (other == "Incoming app password") host.fake.accepted else host.fake.smtpPassword!!)
             button("Connect").assertIsEnabled().performClick()
@@ -135,7 +135,7 @@ class SetupPasswordScreenTest {
     }
 
     @Test fun reconnectingWithOnlyAnSmtpReplacementCannotReuseTheSavedIncomingPassword() {
-        partialPairCannotReconnect("SMTP app password")
+        partialPairCannotReconnect("Outgoing app password")
     }
 
     @Test fun failedSavedPairRetryKeepsBothFieldsEmptyAndAllowsAnotherExplicitRetry() {
@@ -147,7 +147,7 @@ class SetupPasswordScreenTest {
             button("Connect").performClick()
             choice().performScrollTo().assertIsOn()
             emptyPassword("Incoming app password")
-            emptyPassword("SMTP app password")
+            emptyPassword("Outgoing app password")
             button("Connect").assertIsEnabled()
             assertEquals(1, host.fake.operations("connectStandard").size)
             assertSavedPairRequest(account)
@@ -173,7 +173,7 @@ class SetupPasswordScreenTest {
             choice().assertIsOff()
             emptyPassword("App password")
             visibility("Show", "App password").assertExists()
-            password("SMTP app password").assertDoesNotExist()
+            password("Outgoing app password").assertDoesNotExist()
             rule.onNodeWithText("retry the saved password", substring = true).assertDoesNotExist()
             button("Connect").assertIsNotEnabled()
             type("App password", host.fake.accepted)
@@ -181,7 +181,7 @@ class SetupPasswordScreenTest {
             visibility("Show", "App password").performScrollTo().performClick()
             choice().performScrollTo().performClick()
             choice().assertIsOn()
-            for (label in listOf("Incoming app password", "SMTP app password")) {
+            for (label in listOf("Incoming app password", "Outgoing app password")) {
                 emptyPassword(label)
                 visibility("Show", label).assertExists()
                 visibility("Hide", label).assertDoesNotExist()
@@ -209,14 +209,14 @@ class SetupPasswordScreenTest {
             choice().performScrollTo().assertIsOff().performClick()
             choice().assertIsOn()
             emptyPassword("Incoming app password")
-            emptyPassword("SMTP app password")
+            emptyPassword("Outgoing app password")
             rule.onNodeWithText("retry the saved password", substring = true).assertDoesNotExist()
             button("Connect").assertIsNotEnabled()
             type("Incoming app password", host.fake.accepted)
             button("Connect").assertIsNotEnabled()
             assertTrue(host.fake.operations("connectStandard").isEmpty())
             host.fake.smtpPassword = "replacement-smtp-only"
-            type("SMTP app password", host.fake.smtpPassword!!)
+            type("Outgoing app password", host.fake.smtpPassword!!)
             button("Connect").assertIsEnabled().performClick()
             button("Connect").assertDoesNotExist()
             assertEquals(1, host.fake.operations("connectStandard").size)
@@ -238,7 +238,7 @@ class SetupPasswordScreenTest {
                 .assertIsOff().performClick()
             choice().assertIsOn()
             button("Connect").assertIsDisplayed().assertIsNotEnabled()
-            type("SMTP app password", "compact-outgoing-only")
+            type("Outgoing app password", "compact-outgoing-only")
             button("Connect").assertIsNotEnabled()
             type("Incoming app password", "compact-incoming-only")
             button("Connect").assertIsDisplayed().assertIsEnabled()
@@ -253,8 +253,8 @@ class SetupPasswordScreenTest {
             for (leave in listOf("Back", "Edit servers")) {
                 choice().performScrollTo().performClick()
                 type("Incoming app password", "previous-incoming-$leave")
-                type("SMTP app password", "previous-outgoing-$leave")
-                for (label in listOf("Incoming app password", "SMTP app password")) {
+                type("Outgoing app password", "previous-outgoing-$leave")
+                for (label in listOf("Incoming app password", "Outgoing app password")) {
                     visibility("Show", label).performScrollTo().performClick()
                     visibility("Hide", label).assertExists()
                 }
@@ -267,13 +267,13 @@ class SetupPasswordScreenTest {
                 visibility("Hide", "App password").assertDoesNotExist()
                 button("Connect").assertIsNotEnabled()
                 choice().performClick()
-                for (label in listOf("Incoming app password", "SMTP app password")) {
+                for (label in listOf("Incoming app password", "Outgoing app password")) {
                     visibility("Show", label).assertExists()
                     visibility("Hide", label).assertDoesNotExist()
                 }
                 // With only one fresh entry, neither old pair can make Connect usable.
-                val first = if (leave == "Back") "Incoming app password" else "SMTP app password"
-                val second = if (leave == "Back") "SMTP app password" else "Incoming app password"
+                val first = if (leave == "Back") "Incoming app password" else "Outgoing app password"
+                val second = if (leave == "Back") "Outgoing app password" else "Incoming app password"
                 type(first, "fresh-first-$leave")
                 button("Connect").assertIsNotEnabled()
                 type(second, "fresh-second-$leave")
@@ -298,13 +298,13 @@ class SetupPasswordScreenTest {
                 choice().assertIsOn()
                 type("Incoming app password", "large-text-incoming")
                 button("Connect").assertIsDisplayed().assertIsNotEnabled()
-                type("SMTP app password", "large-text-outgoing")
-                visibility("Show", "SMTP app password").performScrollTo().assertIsDisplayed().performClick()
-                visibility("Hide", "SMTP app password").assertIsDisplayed().performClick()
+                type("Outgoing app password", "large-text-outgoing")
+                visibility("Show", "Outgoing app password").performScrollTo().assertIsDisplayed().performClick()
+                visibility("Hide", "Outgoing app password").assertIsDisplayed().performClick()
                 button("Connect").assertIsDisplayed().assertIsEnabled()
                 choice().performScrollTo().assertIsDisplayed().performClick()
                 choice().assertIsOff()
-                password("SMTP app password").assertDoesNotExist()
+                password("Outgoing app password").assertDoesNotExist()
                 type("App password", "large-text-shared")
                 button("Connect").assertIsDisplayed().assertIsEnabled()
                 assertTrue(host.fake.operations("connectStandard").isEmpty())

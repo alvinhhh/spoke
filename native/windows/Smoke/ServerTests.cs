@@ -213,6 +213,10 @@ internal static class ServerTests
         foreach (var invalid in new[] { "   ", "missing@", "name", "Sam <sam@mail.example>" })
             await Fails("address", () => Find(invalid));
         That(asked.Count == 0, "Invalid input stays in the address field");
+        That(AccountSetup.SupportedMail(_ => false) == "iCloud, IMAP or POP3", "Server setup only");
+        That(AccountSetup.SupportedMail(p => p == Provider.Gmail) == "Gmail, iCloud, IMAP or POP3", "Google and servers");
+        That(AccountSetup.SupportedMail(p => p == Provider.Graph) == "Outlook, iCloud, IMAP or POP3", "Microsoft and servers");
+        That(AccountSetup.SupportedMail(_ => true) == "Gmail, Outlook, iCloud, IMAP or POP3", "Both sign-ins and servers");
         foreach (var (provider, email, other) in new[]
         {
             (Provider.Gmail, "sam@gmail.com", Provider.Graph),
@@ -232,15 +236,17 @@ internal static class ServerTests
         {
             answer = new(null, blank, null);
             var route = await Find(Email);
-            That(route.Email == Email && route.Manual && !route.ReviewServers && route.Offers(Provider.Gmail) && route.Offers(Provider.Graph),
+            That(route.Email == Email && route.Manual && !route.ServersOnly && !route.ReviewServers && route.Offers(Provider.Gmail) && route.Offers(Provider.Graph),
                 "A custom domain waits for an explicit choice even with an empty server template");
             var limited = await Find(Email, false);
-            That(!limited.Offers(Provider.Gmail, true) && limited.Offers(Provider.Graph) && limited.Manual, "Only registered browsers are offered");
+            That(!limited.Offers(Provider.Gmail, true) && limited.Offers(Provider.Graph) && limited.Manual && !limited.ServersOnly, "Only registered browsers are offered");
             var manual = await Find(Email, false, false);
-            That(!manual.Offers(Provider.Gmail) && !manual.Offers(Provider.Graph) && manual.Manual && !manual.ReviewServers,
-                "An unregistered build still asks before opening manual setup");
+            That(!manual.Offers(Provider.Gmail) && !manual.Offers(Provider.Graph) && manual.ServersOnly && !manual.ReviewServers,
+                "Skip the provider choice if the only option is a mail server");
         }
         answer = new(Provider.Imap, Servers, null, PopServers);
+        var direct = await Find(Email, false, false);
+        That(direct.ServersOnly && direct.ReviewServers, "Back from server review returns to the address when no browsers are configured");
         var known = await Find(Email);
         That(known.ReviewServers && known.Found.Settings == Servers && known.Found.Pop3Settings == PopServers &&
             known.Offers(Provider.Gmail) && known.Offers(Provider.Graph), "Review known servers first and allow provider choice on Back");

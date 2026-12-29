@@ -344,7 +344,7 @@ public sealed class MailException(string code) : Exception(code switch
     "snippetChanged" => "This snippet changed in the meantime. Choose another name to keep your text as well.",
     "snippetGone" => "This snippet was deleted in the meantime. Save again to keep your text.",
     "address" => "Enter a complete email address.",
-    "unregistered" => "This address signs in with Google or Microsoft, which this version of Spoke doesn’t offer yet.",
+    "unregistered" => "Sign-in for this provider is unavailable.",
     "providerBridge" => "This provider needs its own bridge app, so Spoke can’t connect to it directly.",
     "providerClosed" => "This provider doesn’t let other mail apps connect.",
     "providerSignIn" => "This provider only allows a sign-in that Spoke doesn’t support yet.",

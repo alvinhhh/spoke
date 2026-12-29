@@ -30,7 +30,7 @@ Omit the test names for the full Mac suite. To run directly in Xcode, build the 
 Enter your email address and choose **Continue**. Spoke looks up the domain on your device.
 
 - For Gmail or Outlook, choose **Sign in with Google** or **Sign in with Microsoft**. A build needs the corresponding [provider ID](registration.md#building-with-client-ids).
-- For a custom domain, choose the service that hosts the mailbox. Choose **Other email account** to enter IMAP or POP3 and SMTP settings.
+- For a custom domain, choose the service that hosts the mailbox. Choose **Use IMAP or POP3** to enter server settings. If no other method is available, Spoke goes straight to those settings.
 - For supported mail servers, confirm the [server settings](mail-servers.md) before entering an app password. **Connect** checks incoming and outgoing authentication without sending mail.
 
 On a Mac with a saved mailbox, choose **Open inbox**. To add another account, open **Settings → Accounts**.

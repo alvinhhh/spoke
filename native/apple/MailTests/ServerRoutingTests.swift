@@ -41,6 +41,10 @@ final class ServerRoutingTests: XCTestCase {
         let both = ConnectionRoutes { _ in true }
         let microsoftOnly = ConnectionRoutes { $0 == .graph }
         let manual = ConnectionRoutes { _ in false }
+        XCTAssertEqual(both.supportedMail, "Gmail, Outlook, iCloud, IMAP or POP3")
+        XCTAssertEqual(microsoftOnly.supportedMail, "Outlook, iCloud, IMAP or POP3")
+        XCTAssertEqual(ConnectionRoutes { $0 == .gmail }.supportedMail, "Gmail, iCloud, IMAP or POP3")
+        XCTAssertEqual(manual.supportedMail, "iCloud, IMAP or POP3")
         for (email, expected) in [
             ("  ada@GOOGLEMAIL.COM  ", ConnectionRoutes.Destination.signIn(.gmail)),
             ("ada@hotmail.com", .signIn(.graph)), ("ada@unit.onmicrosoft.com", .signIn(.graph)),

@@ -49,15 +49,15 @@ class WelcomeScreenTest {
         field().performImeAction()
     }
     private fun preview() = rule.onNodeWithTag("welcome-preview")
-    private val title = "One inbox for all your mail."
-    private val summary = "Spoke is an open-source email app for Gmail, Outlook, iCloud and more."
+    private val title = "Set up email."
+    private val summary = "Gmail, Outlook, iCloud, IMAP or POP3"
     private fun noChoices() { for (choice in choices + "Other sign-in options") button(choice).assertDoesNotExist() }
     private fun nothingSent() {
         for (operation in listOf("connect", "connectStandard")) assertTrue(host.fake.operations(operation).isEmpty())
     }
-    private val choices = listOf("Sign in with Google", "Sign in with Microsoft", "Other email account")
+    private val choices = listOf("Sign in with Google", "Sign in with Microsoft", "Use IMAP or POP3")
 
-    @Test fun welcomeSaysWhatSpokeIsAboveTheFocusedAddress() {
+    @Test fun welcomeShowsAvailableServicesAboveTheFocusedAddress() {
         start()
         val name = rule.onNodeWithText("Spoke").assertIsDisplayed().getBoundsInRoot()
         val headline = heading(title).assertIsDisplayed().getBoundsInRoot()
@@ -140,7 +140,7 @@ class WelcomeScreenTest {
         field().performTextReplacement("sam@studio.examples")
         noChoices()
         button("Continue").assertIsEnabled().performClick()
-        button("Other email account").performClick()
+        button("Use IMAP or POP3").performClick()
         heading("Mail servers").assertIsDisplayed()
         rule.onNodeWithText("sam@studio.examples").assertIsDisplayed()
         repeat(2) { activity.onActivity { it.onBackPressedDispatcher.onBackPressed() }; rule.waitForIdle() }
@@ -159,14 +159,14 @@ class WelcomeScreenTest {
         enter("sam@outlook.com")
         button("Sign in with Microsoft").assertIsDisplayed()
         button("Sign in with Google").assertDoesNotExist()
-        button("Other email account").assertDoesNotExist()
+        button("Use IMAP or POP3").assertDoesNotExist()
         assertEquals(null, host.microsoft.asked)
         enter("sam@gmail.com")
         button("Sign in with Google").assertIsDisplayed()
         button("Sign in with Microsoft").assertDoesNotExist()
         button("Other sign-in options").performScrollTo().performClick()
         button("Sign in with Google").assertIsDisplayed()
-        button("Other email account").assertDoesNotExist()
+        button("Use IMAP or POP3").assertDoesNotExist()
         button("Other sign-in options").assertDoesNotExist()
         assertEquals(null, host.google.asked)
         button("Sign in with Microsoft").assertIsDisplayed().performClick()
@@ -185,7 +185,7 @@ class WelcomeScreenTest {
         button("Other sign-in options").performScrollTo().performClick()
         field().assertTextContains(FASTMAIL.email)
         for (choice in choices) button(choice).assertIsDisplayed()
-        button("Other email account").performClick()
+        button("Use IMAP or POP3").performClick()
         password.assertExists()
         button("Connect").assertIsNotEnabled()
         assertEquals(null, host.google.asked)
@@ -209,6 +209,8 @@ class WelcomeScreenTest {
 
     @Test fun buildWithoutSignInsGoesFromTheAddressToItsServers() {
         start { google.available = false; microsoft.available = false }
+        rule.onNodeWithText("iCloud, IMAP or POP3").assertIsDisplayed()
+        rule.onNodeWithText(summary).assertDoesNotExist()
         heading(title).assertIsDisplayed()
         rule.onNodeWithText("in this build", substring = true).assertDoesNotExist()
         noSamples()
@@ -220,6 +222,20 @@ class WelcomeScreenTest {
         enter(FASTMAIL.email)
         rule.onNodeWithText(FASTMAIL.incomingHost).assertIsDisplayed()
         button("Other sign-in options").assertDoesNotExist()
+        nothingSent()
+    }
+
+    @Test @Config(qualifiers = "w320dp-h420dp-320dpi")
+    fun unavailableSignInCanReturnToTheAddressOnASmallPhone() {
+        start { google.available = false; microsoft.available = false }
+        enter("sam@gmail.com")
+        noChoices()
+        button("Edit address").performScrollTo().assertIsDisplayed().performClick()
+        field().assertIsFocused().assertTextContains("sam@gmail.com")
+        button("Edit address").assertDoesNotExist()
+        assertEquals(1, host.fake.operations("mailSettings").size)
+        enter("sam@studio.example")
+        rule.onNode(hasText("Incoming server") and hasSetTextAction()).assertIsFocused()
         nothingSent()
     }
 
@@ -313,8 +329,20 @@ class WelcomeScreenTest {
         }
     }
 
+    @Test fun microsoftOnlyBuildOffersTheSameServicesItLists() {
+        start { google.available = false }
+        rule.onNodeWithText("Outlook, iCloud, IMAP or POP3").assertIsDisplayed()
+        enter("sam@studio.example")
+        button("Sign in with Microsoft").assertIsDisplayed()
+        button("Use IMAP or POP3").assertIsDisplayed()
+        button("Sign in with Google").assertDoesNotExist()
+        button("Edit address").assertDoesNotExist()
+        nothingSent()
+    }
+
     @Test fun manualSetupCannotBypassAnUnavailableMicrosoftSignIn() {
         start { microsoft.available = false }
+        rule.onNodeWithText("Gmail, iCloud, IMAP or POP3").assertIsDisplayed()
         enter("sam@outlook.com")
         rule.onNodeWithText("This address requires Microsoft sign-in, which is unavailable.").assertIsDisplayed()
         noChoices()
@@ -328,7 +356,7 @@ class WelcomeScreenTest {
         enter("sam@studio.example")
         button("Sign in with Google").assertIsDisplayed()
         button("Sign in with Microsoft").assertDoesNotExist()
-        button("Other email account").assertIsDisplayed()
+        button("Use IMAP or POP3").assertIsDisplayed()
         nothingSent()
     }
 

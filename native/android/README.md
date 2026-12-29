@@ -1,6 +1,6 @@
 # Spoke for Android
 
-Jetpack Compose client for Android 9 and later. Mail, search, sending and suggestions come from the shared Rust engine through [the binding contract](../../docs/bindings.md). Enter your email address and choose **Continue**. Spoke looks up the domain on this device. For a custom domain, choose **Google**, **Microsoft** or **Other email account** (IMAP or POP3 with SMTP). Only configured sign-in methods appear. To connect another address, use **Add account** in Settings.
+Jetpack Compose client for Android 9 and later. Mail, search, sending and suggestions come from the shared Rust engine through [the binding contract](../../docs/bindings.md). Enter your email address and choose **Continue**. Spoke looks up the domain on this device. For a custom domain, choose the service that hosts the mailbox or **Use IMAP or POP3** to enter server settings. If that’s the only option, Spoke opens the settings directly. To connect another address, use **Add account** in Settings.
 
 Tap **More → Commands** in a mailbox or conversation, or press **Ctrl K**. Use **Enter** to open a conversation and **Enter** again to reply. **E** marks it Done. Use **S** to star it and **U** to switch between read and unread. **H** snoozes, **V** moves and **L** opens Labels. In the inbox, select a conversation with **J** or **K** first. **G** then **E** opens Done, **G** then **D** opens Drafts and **G** then **L** opens Outbox.
 
@@ -123,17 +123,17 @@ By hand, check what these tests cannot see: TalkBack order, scrolling, swipes wi
 
 ## IMAP and POP3
 
-Choose **Add email account** or **Other email account**. From the accounts list, choose **Add account** and then **IMAP or POP3**. Spoke checks the domain on the device before contacting a mail server.
+Enter the email address and choose **Continue**. If Spoke asks for a provider, choose **Use IMAP or POP3**. To add another mailbox, choose **Add account** in Settings.
 
 - Google and Microsoft addresses go on to their own sign-in. Services without IMAP or POP3 get an explanation.
 - Servers that are not known are typed in, with a choice between IMAP and POP3.
-- The last page shows both servers with port and encryption, and takes the app password. By default both servers receive it. **Use a different password for SMTP** adds a separate outgoing app password; each server then receives only its own password. **Connect** signs in at both before the engine stores the mailbox.
+- The last page shows both servers with port and encryption, and takes the app password. By default both servers receive it. **Use a different password for sending** lets you enter an outgoing app password. Each server receives only its own password. **Connect** signs in at both before the engine stores the mailbox.
 
 The shared password or both separate passwords are encrypted in one credential record under the mailbox's ID once both servers have accepted them. Neither password is part of saved window state or a log, and no other sign-in stands in for them. A credential record that belongs to no mailbox is deleted after a removal, at the next start and in background work.
 
 If a server refuses a password, the engine stops signing in by itself, because repeated failures can lock an account. The inbox then offers **Sign in again**, which shows the stored servers and takes replacement passwords or tries the saved credentials. A mailbox belongs to its servers and user names. To change them, remove it and add it again.
 
-To verify reconnect, connect a test mailbox with separate incoming and SMTP app passwords, then restart the app. In Settings, choose **Sign in again** for that mailbox, leave the password field empty and **Use a different password for SMTP** off, then choose **Connect** to retry both saved credentials. Confirm that the connection succeeds and mail refreshes; this checks both server sign-ins without sending a message. Repeat with a shared-password test mailbox. Record only the result and any error code, without copying passwords or credential records into logs.
+To verify reconnect, connect a test mailbox with separate incoming and SMTP app passwords, then restart the app. In Settings, choose **Sign in again** for that mailbox, leave the password field empty and **Use a different password for sending** off, then choose **Connect** to retry both saved credentials. Check that mail refreshes. Spoke checks both server sign-ins without sending a message. Repeat with a shared-password test mailbox. Record only the result and any error code, without copying passwords or credential records into logs.
 
 Drafts of these mailboxes stay on this device. So do all changes in a POP3 mailbox. Search covers only downloaded mail. An IMAP label is a keyword without spaces or accents, and the label dialog says so. Mail servers need not keep a copy in Sent, so the outbox does not send people there to check an unconfirmed message.
 

@@ -1966,7 +1966,7 @@ class ScreenTest {
         tap("Continue")
     }
     private fun chooseServers() =
-        rule.onNode(hasText("Other email account") and hasClickAction()).performScrollTo().performClick()
+        rule.onNode(hasText("Use IMAP or POP3") and hasClickAction()).performScrollTo().performClick()
 
     @Test fun finishingTheScreenDuringConsentReleasesTheNextSignIn() {
         val abandoned = kotlinx.coroutines.CompletableDeferred<Grant>()
@@ -1979,7 +1979,7 @@ class ScreenTest {
         assertFalse(started)
         tap("Sign in with Google")
         assertTrue(started)
-        rule.onNodeWithText("Other email account").assertDoesNotExist()
+        rule.onNodeWithText("Use IMAP or POP3").assertDoesNotExist()
         rule.onNodeWithText("Open sample mail").assertDoesNotExist()
         activity.recreate()
         rule.waitForIdle()
@@ -2001,7 +2001,7 @@ class ScreenTest {
         enterAddress("sam@studio.example")
         rule.onNodeWithText("Sign in with Google").assertDoesNotExist()
         shown("Sign in with Microsoft")
-        shown("Other email account")
+        shown("Use IMAP or POP3")
         tap("Sign in with Microsoft")
         shown("Sign-in canceled.")
         rule.onNodeWithText("Open sample mail").assertDoesNotExist()
@@ -2053,7 +2053,7 @@ class ScreenTest {
         rule.onNodeWithContentDescription("Switch account").assert(hasStateDescription("All accounts")).performClick()
         tap("Add account")
         enterAddress("sam@studio.example")
-        for (choice in listOf("Sign in with Google", "Sign in with Microsoft", "Other email account")) explainedBefore(choice)
+        for (choice in listOf("Sign in with Google", "Sign in with Microsoft", "Use IMAP or POP3")) explainedBefore(choice)
         rule.onNodeWithText("Open sample mail").assertDoesNotExist()
         back()
         input("Email address").onFirst().assertTextContains("sam@studio.example")
@@ -2240,7 +2240,7 @@ class ScreenTest {
         shown("did not accept the user name or app password")
         back(); back()
         input("Email address").onFirst().assertTextContains("sam@studio.example")
-        rule.onNode(hasText("Other email account") and hasClickAction()).assertIsDisplayed()
+        rule.onNode(hasText("Use IMAP or POP3") and hasClickAction()).assertIsDisplayed()
         back()
         input("Email address").onFirst().assertTextContains("sam@studio.example")
         rule.onNode(hasText("Continue") and hasClickAction()).assertIsDisplayed().assertIsEnabled()

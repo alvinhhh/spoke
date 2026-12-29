@@ -34,7 +34,7 @@ class SetupScreenTest {
     private fun input(label: String) = rule.onNode(hasText(label) and hasSetTextAction())
     private fun next() = rule.onNode(hasText("Continue") and hasClickAction())
     private fun connect() = rule.onNode(hasText("Connect") and hasClickAction())
-    private val separate = "Use a different password for SMTP"
+    private val separate = "Use a different password for sending"
 
     private fun review() {
         input("Email address").performTextInput(FASTMAIL.email)
@@ -49,7 +49,7 @@ class SetupScreenTest {
 
     /** A custom domain asks how to sign in before its servers. */
     private fun chooseServers() =
-        rule.onNode(hasText("Other email account") and hasClickAction()).performScrollTo().performClick()
+        rule.onNode(hasText("Use IMAP or POP3") and hasClickAction()).performScrollTo().performClick()
 
     private fun blankAddressIsRefusedInView() {
         host.settings = Settings(sample = false)
@@ -377,7 +377,7 @@ class SetupScreenTest {
             rule.onNodeWithText(FASTMAIL.incomingHost).assertIsDisplayed()
             rule.onNodeWithText(FASTMAIL.smtpHost).assertIsDisplayed()
             rule.onNode(hasText(separate) and isToggleable()).assertIsOff()
-            input("SMTP app password").assertDoesNotExist()
+            input("Outgoing app password").assertDoesNotExist()
             input("App password").performScrollTo().performTextInput("old-shared")
             connect().assertIsEnabled()
             tap(separate)
@@ -386,10 +386,10 @@ class SetupScreenTest {
             input("Incoming app password").performScrollTo().performTextInput(host.fake.accepted)
             connect().assertIsNotEnabled()
             input("Incoming app password").performImeAction()
-            input("SMTP app password").assertIsFocused().performScrollTo().performTextInput("smtp-only")
+            input("Outgoing app password").assertIsFocused().performScrollTo().performTextInput("smtp-only")
             connect().assertIsEnabled()
             assertTrue(host.fake.operations("connectStandard").isEmpty())
-            input("SMTP app password").performImeAction()
+            input("Outgoing app password").performImeAction()
             rule.waitForIdle()
             assertTrue(host.fake.operations("connectStandard").isEmpty())
             tap("Connect")
@@ -403,22 +403,22 @@ class SetupScreenTest {
             review()
             tap(separate)
             input("Incoming app password").performScrollTo().performTextInput("incoming-only")
-            input("SMTP app password").performScrollTo().performTextInput("outgoing-only")
-            rule.onNodeWithContentDescription("Show SMTP app password", ignoreCase = true)
+            input("Outgoing app password").performScrollTo().performTextInput("outgoing-only")
+            rule.onNodeWithContentDescription("Show Outgoing app password", ignoreCase = true)
                 .performScrollTo().performClick()
             tap(separate)
             connect().assertIsNotEnabled()
-            input("SMTP app password").assertDoesNotExist()
+            input("Outgoing app password").assertDoesNotExist()
             tap(separate)
-            rule.onNodeWithContentDescription("Show SMTP app password", ignoreCase = true).assertExists()
+            rule.onNodeWithContentDescription("Show Outgoing app password", ignoreCase = true).assertExists()
             input("Incoming app password").performScrollTo().performTextInput("incoming-again")
             connect().assertIsNotEnabled()
-            input("SMTP app password").performScrollTo().performTextInput("outgoing-again")
+            input("Outgoing app password").performScrollTo().performTextInput("outgoing-again")
             connect().assertIsEnabled()
             tap("Edit servers")
             tap("Continue")
             input("App password").assertExists()
-            input("SMTP app password").assertDoesNotExist()
+            input("Outgoing app password").assertDoesNotExist()
             rule.onNode(hasText(separate) and isToggleable()).assertIsOff()
             connect().assertIsNotEnabled()
             assertTrue(host.fake.operations("connectStandard").isEmpty())
@@ -432,7 +432,7 @@ class SetupScreenTest {
             tap(separate)
             val secrets = listOf("incoming-secret", "outgoing-secret")
             input("Incoming app password").performScrollTo().performTextInput(secrets[0])
-            input("SMTP app password").performScrollTo().performTextInput(secrets[1])
+            input("Outgoing app password").performScrollTo().performTextInput(secrets[1])
             activity.onActivity { current ->
                 val state = Bundle().also { InstrumentationRegistry.getInstrumentation().callActivityOnSaveInstanceState(current, it) }
                 val bytes = Parcel.obtain().run { writeBundle(state); marshall().also { recycle() } }

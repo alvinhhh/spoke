@@ -142,9 +142,8 @@ internal sealed partial class Workspace
                 if (lookup.Active(request)) next.IsEnabled = !string.IsNullOrWhiteSpace(address.Text);
                 lookup.Finish(request);
             }
-            Providers(route);
-            // A known server pair can be reviewed immediately. Back leaves the other options available.
-            if (route.ReviewServers) await Servers(route);
+            if (!route.ServersOnly) Providers(route);
+            if (route.ServersOnly || route.ReviewServers) await Servers(route);
         }
 
         void Back()
@@ -159,8 +158,19 @@ internal sealed partial class Workspace
         async Task Servers(AccountSetup route)
         {
             if (!Current() || !route.Manual) return;
-            await ConnectServers(owner, route.Found.Settings ?? MailServerSettings.Blank(route.Email), pop3: route.Found.Pop3Settings);
-            if (Current() && connect.Children.OfType<Button>().FirstOrDefault() is { } first) Enter(first);
+            if (route.ServersOnly) entry.Visibility = Visibility.Collapsed;
+            try
+            {
+                await ConnectServers(owner, route.Found.Settings ?? MailServerSettings.Blank(route.Email), pop3: route.Found.Pop3Settings);
+            }
+            finally
+            {
+                if (Current())
+                {
+                    if (route.ServersOnly) Back();
+                    else if (connect.Children.OfType<Button>().FirstOrDefault() is { } first) Enter(first);
+                }
+            }
         }
 
         var progress = new ProgressBar();
@@ -253,7 +263,7 @@ internal sealed partial class Workspace
             {
                 var envelope = Theme.Icon("\uE715");
                 AutomationProperties.SetAccessibilityView(envelope, AccessibilityView.Raw);
-                var other = Option("Other email account", "I", envelope, () => Servers(route), browser: false);
+                var other = Option("Use IMAP or POP3", "I", envelope, () => Servers(route), browser: false);
                 AutomationProperties.SetHelpText(other, "IMAP or POP3 with SMTP");
                 ToolTipService.SetToolTip(other, "IMAP or POP3 with SMTP");
                 connect.Children.Add(other);
@@ -360,11 +370,11 @@ internal sealed partial class Workspace
             <StackPanel x:Name="Intro" Spacing="16">
               <TextBlock x:Name="Headline" FontSize="56" FontWeight="Bold" CharacterSpacing="-36"
                          TextAlignment="Left" TextWrapping="Wrap" AutomationProperties.HeadingLevel="Level1"
-                         AutomationProperties.Name="One inbox for all your mail.">
-                <Run Text="One inbox for"/><LineBreak/><Run Text="all your mail"/><Run Text="." Foreground="{ThemeResource WelcomePeriod}"/>
+                         AutomationProperties.Name="Set up email.">
+                <Run Text="Set up email"/><Run Text="." Foreground="{ThemeResource WelcomePeriod}"/>
               </TextBlock>
               <TextBlock FontSize="17" Foreground="{ThemeResource MutedBrush}" TextWrapping="Wrap"
-                         Text="Spoke is an open-source email app for Gmail, Outlook, iCloud and more." />
+                         x:Name="Services" />
             </StackPanel>
           </StackPanel>
         </Grid>
@@ -377,6 +387,7 @@ internal sealed partial class Workspace
         var wordmark = (StackPanel)page.FindName("Wordmark");
         var intro = (StackPanel)page.FindName("Intro");
         var headline = (TextBlock)page.FindName("Headline");
+        ((TextBlock)page.FindName("Services")).Text = AccountSetup.SupportedMail(Accounts.Configured);
         var name = Theme.Text("Spoke");
         (name.FontSize, name.FontWeight, name.VerticalAlignment) = (21, FontWeights.SemiBold, VerticalAlignment.Center);
         wordmark.Children.Add(Art("icon.svg", 32));

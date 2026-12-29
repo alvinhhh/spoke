@@ -1,26 +1,24 @@
 # Verification matrix
 
-29 December 2026. The five private packages use [0e5bc19d](https://github.com/alvinhhh/spoke/tree/0e5bc19d781ccf26030f42cb0f40c3e2c2690c4b). Gmail sign-in and inbox import worked on an earlier Mac build. Outlook sign-in was also confirmed on Mac. Both providers still need to be checked on the packaged builds.
+29 December 2026. The five private packages use [f81c9eaa](https://github.com/alvinhhh/spoke/tree/f81c9eaa236ee43abda500082f2b1198b8c4c226). Gmail sign-in and inbox import worked on an earlier Mac build. Outlook sign-in was also confirmed on Mac. Both providers still need to be checked on the packaged builds.
 
 | Platform | Package | Verified | Still to test |
 |---|---|---|---|
 | macOS arm64 | Developer ID ZIP | Apple notarized the app. Gatekeeper accepted the copy extracted from the ZIP. | Clean install, sign-in, notifications, VoiceOver, latency during sync |
 | iOS arm64 | App Store IPA | Signature, profile, sign-in callbacks and bundled privacy manifest passed inspection. The IPA has not been uploaded. | Physical device, sign-in, locked launch, scheduling, Dynamic Type, VoiceOver, latency |
 | Android arm64 | Signed APK | The signing certificate matched the Google fingerprint and Microsoft callback. | Installation, upgrade, sign-in, TalkBack, background limits and hardware timing |
-| Windows x64 | Unsigned per-user installer and portable ZIP | Both use the GNU build of the engine. All 535 payload files matched. The installer and uninstaller manifests passed validation. | Clean PC, upgrade, saved credentials, notifications, Narrator, hardware timing |
+| Windows x64 | Unsigned per-user installer and portable ZIP | All 535 payload files matched. The engine DLL and handoff executable match the SHA-256 hashes from the [Windows MSVC build](https://github.com/alvinhhh/spoke/actions/runs/52599518526/job/162761495194). The installer and uninstaller manifests passed validation. | Clean PC, upgrade, saved credentials, notifications, Narrator, hardware timing |
 
 ## Native tests
 
-The [native jobs](https://github.com/alvinhhh/spoke/actions/runs/52593876676) used synthetic mail on 0e5bc19d. The installation tests used test registrations. Windows CI builds the engine with MSVC.
+The [native jobs](https://github.com/alvinhhh/spoke/actions/runs/52599451263) used synthetic mail on f81c9eaa. The installation tests used test registrations. The Rust tests included a local SMTP server and retrieval over IMAP and POP3.
 
-- **Mac** — [1,090 tests](https://github.com/alvinhhh/spoke/actions/runs/52593876676/job/162742084316) passed. Return, the command palette and the reply button open the same editor. Tests cover keyboard focus, sender selection, draft recovery and rapid clicks on Done.
-- **iOS** — [85 tests](https://github.com/alvinhhh/spoke/actions/runs/52593876676/job/162742085076) passed in the simulator. The [background save test](../native/apple/MobileTests/InboxFlowTests.swift) adds a Cc address while importing a file. After a restart, Reply asks for recipient review before opening the draft. The test checks the attachment, recipients and final text.
-- **Android** — 1,223 release unit tests and lint passed locally. The [hosted emulator](https://github.com/alvinhhh/spoke/actions/runs/52593876627/job/162742083342) passed 16 distinct tests, including recovery after process termination. On a separate emulator, an earlier signed APK offered to add a Google account when none were on the device.
-- **Windows** — The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52593876676/job/162742084663) passed 414 contract tests and two runs of 462 native tests. The desktop walkthrough covered manual server setup, selecting and clearing multiple messages, Reply, Done and Undo. MSIX registration, installation, repair, downgrade protection and removal passed.
+- **Mac** — [1,090 tests](https://github.com/alvinhhh/spoke/actions/runs/52599451263/job/162761256473) passed. Return, the command palette and the reply button open the same editor. Tests cover keyboard focus, sender selection, draft recovery and rapid clicks on Done.
+- **iOS** — [85 tests](https://github.com/alvinhhh/spoke/actions/runs/52599451263/job/162761256388) passed in the simulator. The [background save test](../native/apple/MobileTests/InboxFlowTests.swift) adds a Cc address while importing a file. After a restart, Reply asks for recipient review before opening the draft. The test checks the attachment, recipients and final text.
+- **Android** — 1,230 release unit tests and lint passed locally. The [hosted emulator](https://github.com/alvinhhh/spoke/actions/runs/52599451721/job/162761257243) passed 16 distinct tests, including recovery after process termination. On a separate emulator, an earlier signed APK offered to add a Google account when none were on the device.
+- **Windows** — The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52599451263/job/162761256228) passed 416 contract tests and two runs of 464 native tests. The desktop walkthrough covered manual server setup, selecting and clearing multiple messages, Reply, Done and Undo. MSIX registration, installation, repair, downgrade protection and removal passed.
 
 The [Windows contact tests](../native/windows/Smoke/ContactTests.cs) cover two contact refreshes during a click on **New message**, with both immediate and delayed cancellation. The composer waits for the current address. Switching tabs cancels the click without an error.
-
-After the fixes below, 1,230 Android release tests and lint passed locally. On Mac, 416 Windows contract tests and 464 tests against the native engine passed.
 
 On [Windows](../native/windows/Smoke/SendUndoTests.cs), closing waits for pending Outbox changes. If the user chooses **Keep open**, the window reports a withdrawal even while the editor is still opening. If a file import fails during shutdown, the editor stays open with the error. On [Android](../native/android/app/src/test/java/org/spoke/mail/SendUndoTest.kt), a replacement window refreshes Drafts and Outbox after the original window closes during a send, a time change, a cancellation or a retry. The [startup test](../native/android/app/src/test/java/org/spoke/mail/ScreenTest.kt) opens a thread when background scheduling fails. A separate test checks that Undo still works after the queue accepts a message.
 
@@ -34,7 +32,7 @@ On Mac, selecting Maya’s Work quote and then her Personal invitation changed t
 
 - [Attachment selection](../crates/store/tests/cache.rs) checks the file before saving, even after replacement with the same name and size. The Mac save panel exported the 23-byte quote unchanged. The iPhone simulator and Android emulator showed the same file size and receiving account.
 
-On Linux, [1,700 Rust tests](https://github.com/alvinhhh/spoke/actions/runs/52593876676/job/162742085048), formatting and Clippy passed. Two of the four excluded tests ran separately against [GreenMail](build.md#test-mail-delivery) over TLS. The others cover live sign-in discovery and a subprocess used by the pairing test. All 69 packaging checks and 9 benchmark report tests passed.
+On Linux, [1,700 Rust tests](https://github.com/alvinhhh/spoke/actions/runs/52599451263/job/162742085048), formatting and Clippy passed. Two of the four excluded tests ran separately against [GreenMail](build.md#test-mail-delivery) over TLS. The others cover live sign-in discovery and a subprocess used by the pairing test. All 69 packaging checks and 9 benchmark report tests passed.
 
 A [Gmail history test](../crates/core/src/online/tests/throttle.rs) interrupts a message download twice across a restart. Spoke keeps the headers visible and imports the next message. It retries the missing body later. The test uses a local provider fixture.
 

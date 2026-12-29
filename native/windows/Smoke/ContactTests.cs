@@ -6,6 +6,8 @@ internal static class ContactTests
 {
     public static async Task Run()
     {
+        await ContactRefresh(inline: true);
+        await ContactRefresh(inline: false);
         var key = new ThreadKey("work", "current");
         var other = new ContactThread("previous", "Plans", 4_000_000_000, true);
         var reminder = new FollowUp("draft", "revision", 1234, 1, "Sam");
@@ -135,5 +137,51 @@ internal static class ContactTests
         finally { finish.Set(); }
         That(await pending is { } delayed && current?.Matches(delayed) == false,
             "A late contact result is stale even when the thread key and row are unchanged and cancellation lost the race");
+    }
+
+    private static async Task ContactRefresh(bool inline)
+    {
+        var reads = new QuerySlot();
+        var first = reads.Start();
+        async Task Load(CancellationTokenSource source)
+        {
+            try
+            {
+                if (inline)
+                {
+                    // A pending read can finish synchronously in Cancel.
+                    var stopped = new TaskCompletionSource();
+                    using var registration = source.Token.Register(() => stopped.TrySetResult());
+                    await stopped.Task;
+                }
+                else await Task.Delay(Timeout.Infinite, source.Token);
+            }
+            catch (OperationCanceledException) when (source.IsCancellationRequested) { }
+            finally { reads.Finish(source); }
+        }
+        var previous = Load(first);
+        var here = true;
+        var click = reads.WaitForIdle(() => here);
+        var replacement = reads.Start();
+        var replaced = Load(replacement);
+        await previous;
+        await Dispatcher.Settle();
+        That(!click.IsCompleted, "A second refresh cannot confirm the contact while cancelling the first");
+        here = false;
+        reads.Cancel();
+        here = true;
+        var last = reads.Start();
+        await replaced;
+        That(!click.IsCompleted, "A replaced row cannot lose the click during the dispatcher turn");
+        await Dispatcher.Settle();
+        That(!click.IsCompleted, "The click waits for the new row to confirm its address");
+        reads.Finish(last);
+        That(await click, "An unchanged contact can open after the final refresh");
+        var another = reads.Start();
+        var left = reads.WaitForIdle(() => here);
+        here = false;
+        reads.Cancel();
+        reads.Finish(another);
+        That(!await left, "Leaving the contact tab cancels the pending action");
     }
 }

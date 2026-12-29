@@ -1,22 +1,24 @@
 # Verification matrix
 
-29 December 2026. All four private packages use [b953bdbb](https://github.com/alvinhhh/spoke/tree/b953bdbbb6243e3efc0965fe2c39ab75c94763b0). Gmail sign-in and the first inbox import worked on an earlier Mac build. Outlook sign-in was also confirmed on Mac. Both providers still need to be checked on the packaged builds.
+29 December 2026. All four private packages use [2c22af19](https://github.com/alvinhhh/spoke/tree/2c22af1956b205395f30afbacd3d2bbe407f23fe). Gmail sign-in and the first inbox import worked on an earlier Mac build. Outlook sign-in was also confirmed on Mac. Both providers still need to be checked on the packaged builds.
 
 | Platform | Package | Verified | Still to test |
 |---|---|---|---|
 | macOS arm64 | Developer ID ZIP | Apple notarized the app. Gatekeeper accepted the copy extracted from the ZIP. | Clean install, sign-in, notifications, VoiceOver, latency during sync |
 | iOS arm64 | App Store IPA | Signature, profile, sign-in callbacks and bundled privacy manifest passed inspection. The IPA has not been uploaded. | Physical device, sign-in, locked launch, scheduling, Dynamic Type, VoiceOver, latency |
-| Android arm64 | Signed APK | The signing certificate matched the Google fingerprint and Microsoft callback. Android 16 accepted the update from 1e3be4c7 and kept the original install time. | The emulator went offline before the installed file could be compared or launched. Sign-in, TalkBack, background limits and hardware timing remain open. |
+| Android arm64 | Signed APK | The signing certificate matched the Google fingerprint and Microsoft callback. | Installation, upgrade, sign-in, TalkBack, background limits and hardware timing |
 | Windows x64 | Unsigned per-user installer and portable ZIP | All 535 payload files matched. The installer and uninstaller manifests passed validation. | Clean PC, upgrade, saved credentials, notifications, Narrator, hardware timing |
 
 ## Native tests
 
-The [test run](https://github.com/alvinhhh/spoke/actions/runs/52556195164) used synthetic mail. The install tests ran on hosted machines with test registrations.
+The [test run](https://github.com/alvinhhh/spoke/actions/runs/52573503145) used synthetic mail on 2c22af19. The install tests ran on hosted machines with test registrations.
 
-- **Mac** — [1,075 tests](https://github.com/alvinhhh/spoke/actions/runs/52556195164/job/162611159278) passed. Return, the command palette and the reply button open the same editor. Tests cover keyboard focus, sender selection, draft recovery and rapid clicks on Done.
-- **iOS** — [84 tests](https://github.com/alvinhhh/spoke/actions/runs/52556195164/job/162611159072) passed in the simulator. The [background save test](../native/apple/MobileTests/InboxFlowTests.swift) adds a Cc address while importing a file. After a restart, Reply asks for recipient review before opening the draft. The test checks the attachment, recipients and final text.
-- **Android** — 1,201 release unit tests and lint passed locally. The [hosted emulator](https://github.com/alvinhhh/spoke/actions/runs/52556195146/job/162611159539) passed 16 distinct tests, including recovery after process termination. On a separate emulator, an earlier signed APK offered to add a Google account when none were on the device.
-- **Windows** — The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52556195164/job/162611158931) passed 401 contract tests and two runs of 449 native tests. The desktop walkthrough covered manual server setup, selecting and clearing multiple messages, Reply, Done and Undo. MSIX registration, installation, repair, downgrade protection and removal passed.
+- **Mac** — [1,085 tests](https://github.com/alvinhhh/spoke/actions/runs/52573503145/job/162671481572) passed. Return, the command palette and the reply button open the same editor. Tests cover keyboard focus, sender selection, draft recovery and rapid clicks on Done.
+- **iOS** — [85 tests](https://github.com/alvinhhh/spoke/actions/runs/52573503145/job/162671480971) passed in the simulator. The [background save test](../native/apple/MobileTests/InboxFlowTests.swift) adds a Cc address while importing a file. After a restart, Reply asks for recipient review before opening the draft. The test checks the attachment, recipients and final text.
+- **Android** — 1,216 release unit tests and lint passed locally. The [hosted emulator](https://github.com/alvinhhh/spoke/actions/runs/52573503363/job/162671481181) passed 16 distinct tests, including recovery after process termination. On a separate emulator, an earlier signed APK offered to add a Google account when none were on the device.
+- **Windows** — The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52573503145/job/162671481441) passed 408 contract tests and two runs of 456 native tests. The desktop walkthrough covered manual server setup, selecting and clearing multiple messages, Reply, Done and Undo. MSIX registration, installation, repair, downgrade protection and removal passed.
+
+A later Windows fix handles two contact refreshes during a click on **New message**. The [contact tests](../native/windows/Smoke/ContactTests.cs) cover both inline and delayed cancellation. The composer waits for the current address. Switching tabs cancels the click without an error.
 
 A Windows token refresh used to overwrite a newer sign-in. The regression test failed before the fix. It covers sign-in during refresh, overlapping refreshes, cancellation and removal using synthetic credentials.
 
@@ -28,7 +30,7 @@ On Mac, selecting Maya’s Work quote and then her Personal invitation changed t
 
 - [Attachment selection](../crates/store/tests/cache.rs) checks the file before saving, even after replacement with the same name and size. The Mac save panel exported the 23-byte quote unchanged. The iPhone simulator and Android emulator showed the same file size and receiving account.
 
-The [Rust workspace](https://github.com/alvinhhh/spoke/actions/runs/52556195164/job/162611159066) passed 1,694 tests on Linux. Formatting, Clippy, 69 packaging and build tests and 9 benchmark report tests passed. Two of the four excluded Rust tests ran separately against [GreenMail](build.md#test-mail-delivery) over TLS. The others cover live sign-in discovery and a subprocess used by the pairing test.
+The [Rust workspace](https://github.com/alvinhhh/spoke/actions/runs/52573503145/job/162671481651) passed 1,695 tests on Linux. Formatting, Clippy, 69 packaging and build tests and 9 benchmark report tests passed. Two of the four excluded Rust tests ran separately against [GreenMail](build.md#test-mail-delivery) over TLS. The others cover live sign-in discovery and a subprocess used by the pairing test.
 
 A [Gmail history test](../crates/core/src/online/tests/throttle.rs) interrupts a message download twice across a restart. Spoke keeps the headers visible and imports the next message. It retries the missing body later. The test uses a local provider fixture.
 
@@ -95,6 +97,16 @@ The hosted Mac runs used a 1024 × 674 window. Times are p95 in milliseconds dur
 
 | Build | Four-message thread | 120-message thread | Done | Undo |
 |---|---:|---:|---:|---:|
+| [2c22af19](https://github.com/alvinhhh/spoke/actions/runs/52573503289/job/162671480741) | 162.5 | 169.5 | 118.1 | 87.4 |
+| [7a66157e](https://github.com/alvinhhh/spoke/actions/runs/52566547827/job/162647246112) | 173.5 | 172.4 | 110.6 | 92.3 |
+
+On 2c22af19, all five thread sizes exceeded 100 ms during sync. The slowest search p95 was 149.2 ms. At idle, the slowest cached open took 186.5 ms and the slowest search took 133.0 ms. Runs on different hosts do not isolate the effect of a code change.
+
+<details>
+<summary>Earlier Mac runs</summary>
+
+| Build | Four-message thread | 120-message thread | Done | Undo |
+|---|---:|---:|---:|---:|
 | [91c9804f](https://github.com/alvinhhh/spoke/actions/runs/52549869574/job/162589096837) | 194.5 | 195.5 | 137.2 | 100.4 |
 | [309cd74e](https://github.com/alvinhhh/spoke/actions/runs/52498957687/job/162415644789) | 185.3 | 169.4 | 124.3 | 99.4 |
 | [b1932727](https://github.com/alvinhhh/spoke/actions/runs/52492941524/job/162395398481) | 171.6 | 189.6 | 147.2 | 103.7 |
@@ -124,6 +136,8 @@ On b1932727, cached opens across all thread sizes took 193.5 ms at p95 during sy
 On f394d877, cached opens across all thread sizes took 377.8 ms at p95. In that sample, 316.3 ms elapsed between the reply and the first draw. Local search took 239.3 ms at p95 during sync. The runs used separate hosted machines. They do not isolate the effect of the reader changes.
 
 On d2914910 the Mac missed the 100 ms target for cached opens, Done and Undo during sync. Across cached opens, p95 was 27.7 ms for dispatch, 5.0 ms in Rust, 3.7 ms in the binding, 56.4 ms from response to first draw and 92.3 ms from draw to estimated display. These percentiles come from different samples. Local search took 145.9 ms at p95 during sync and 132.9 ms at idle.
+
+</details>
 
 ### iPhone simulator
 
@@ -155,6 +169,15 @@ The [Windows benchmark](windows-benchmark.md#windows-desktop-runs) used 50,000 m
 
 | Build | Four-message thread | Done | Undo | Submitted search | Typed search |
 |---|---:|---:|---:|---:|---:|
+| [7a66157e](https://github.com/alvinhhh/spoke/actions/runs/52566547825/job/162651138857) | 28.7–94.9 | 95.1 | 82.8 | 128.4 | 167.6 |
+
+On 7a66157e, the 120-message thread took 48.2–101.4 ms during sync. The interval includes the 100 ms target.
+
+<details>
+<summary>Earlier Windows runs</summary>
+
+| Build | Four-message thread | Done | Undo | Submitted search | Typed search |
+|---|---:|---:|---:|---:|---:|
 | [1e3be4c7](https://github.com/alvinhhh/spoke/actions/runs/52544704514/job/162576195281) | 25.4–94.0 | 86.2 | 82.6 | 126.4 | 159.9 |
 | [f394d877](https://github.com/alvinhhh/spoke/actions/runs/52477585419/job/162344008351) | 27.3–108.3 | 94.8 | 82.8 | 168.3 | 153.9 |
 | [d2914910](https://github.com/alvinhhh/spoke/actions/runs/52471281524/job/162323289830) | 57.0–113.4 | 101.1 | 81.5 | 155.6 | 173.8 |
@@ -174,6 +197,8 @@ On f394d877, the four-message and 120-message thread measurements straddled the 
 On d2914910 the upper bound for the slowest thread was 98.3 ms at idle and 140.5 ms during sync. The sync results for four of the five thread sizes and Done straddled the 100 ms target. Undo and both types of search met their targets.
 
 On 2167d69f, the slowest thread p95 upper bound was 85.8 ms at idle and 97.0 ms during sync. The 120-message conversation took 27.1–86.3 ms during sync. Both workloads met the visible response targets on this VM. Undo restored the row within 1.5 ms at p95. Confirming the write and refresh took up to 350.9 ms at p95.
+
+</details>
 
 An [earlier Windows run](https://github.com/alvinhhh/spoke/actions/runs/52262894420/job/161620865991) logged SQLCipher `VirtualLock` failures (1453). Neither the [Windows suite](https://github.com/alvinhhh/spoke/actions/runs/52445452716/job/162238475722) nor the [50,000-message run](https://github.com/alvinhhh/spoke/actions/runs/52445452564/job/162238475690) on 2167d69f logged this warning. Memory locking still needs a direct check on a Windows PC. The cache encryption tests cover files on disk.
 

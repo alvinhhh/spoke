@@ -241,6 +241,19 @@ public sealed class QuerySlot
         previous?.Cancel();
     }
 
+    // A superseded request may complete synchronously inside Cancel. Wait for
+    // the slot to clear and let the dispatcher finish replacing the row first.
+    public bool IsIdle => current == null;
+    public async Task<bool> WaitForIdle(Func<bool> active)
+    {
+        while (active())
+        {
+            if (IsIdle) return true;
+            await (idle ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+        }
+        return false;
+    }
+
     // All callers run on the UI thread. A background refresh must not cancel
     // a page the person just requested, including the wait after a keypress.
     public async Task<bool> RefreshWhenIdle(Func<bool> active, Func<Task<bool>> reload)
@@ -249,7 +262,7 @@ public sealed class QuerySlot
         // already fetching. Retry after it finishes, unless the store left.
         while (active())
         {
-            if (current != null) await (idle ??= new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+            if (!IsIdle) await WaitForIdle(active);
             else if (await reload()) return true;
         }
         return false;

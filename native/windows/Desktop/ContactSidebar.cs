@@ -22,7 +22,6 @@ internal sealed partial class Workspace
     private (ThreadKey Key, ContentDialog? Viewer)? contactPreview;
     private bool contactVisible;
     private ContactVisit? contactVisit;
-    private Task contactLoad = Task.CompletedTask;
     private (long Generation, long Selection, ThreadKey Key)? contactFocus;
 
     private sealed class ContactVisit(Mail store, CancellationToken lifetime, long generation, Row row, ContactSpeaker? speaker, ContactView view)
@@ -166,7 +165,7 @@ internal sealed partial class Workspace
     {
         if (contactVisit is not { } visit || !OnContact(visit)) return;
         var source = contactReads.Start();
-        contactLoad = Run(() => LoadContact(visit, source));
+        _ = Run(() => LoadContact(visit, source));
     }
 
     private async Task LoadContact(ContactVisit visit, CancellationTokenSource source)
@@ -376,13 +375,9 @@ internal sealed partial class Workspace
         // A new read or star state replaces the visit, but not its view.
         bool Here() => contactVisit is { } now && now.View == view && OnContact(now) && accounts.Contains(account) &&
             place == (results.Generation, results.SelectionVersion, panes, detail);
-        bool Ready() => Here() && contactLoad.IsCompleted && contactVisit?.Profile?.Email == profile.Email;
+        bool Ready() => Here() && contactReads.IsIdle && contactVisit?.Profile?.Email == profile.Email;
         // Until it is read again, a refreshed contact is neither confirmed nor changed.
-        async Task<bool> Confirmed()
-        {
-            while (Here() && !contactLoad.IsCompleted) await contactLoad;
-            return Ready();
-        }
+        async Task<bool> Confirmed() => await contactReads.WaitForIdle(Here) && Ready();
         bool declined = false;
         preparing = true;
         draftReads.Cancel();
@@ -409,8 +404,7 @@ internal sealed partial class Workspace
                 }
             }
             // Leaving or canceling needs no explanation. A contact that changed or failed to load does.
-            if (!declined && visit.Store == mail && ContactRow()?.Key == visit.Row.Key &&
-                place == (results.Generation, results.SelectionVersion, panes, detail))
+            if (!declined && Here())
                 Notify("Couldn’t confirm this contact. Try again.");
         }
         finally { preparing = false; }

@@ -66,13 +66,12 @@ function Build-Engine {
     Push-Location $source
     try {
         if ($IsWindows) {
-            Invoke-Tool cargo @('build', '--release', '--locked', '-p', 'spoke-bridge', '--features', 'spoke-bridge/benchmark',
-                '--target-dir', $target)
+            & (Join-Path $PSScriptRoot 'build-engine.ps1') -Benchmark | Out-Host
         }
         else { Invoke-Tool env @('SPOKE_BENCHMARK=1', "CARGO_TARGET_DIR=$target", 'bash', 'scripts/build-rust.sh', 'windows') }
     }
     finally { Pop-Location }
-    $library = Join-Path $target ($IsWindows ? 'release/spoke.dll' : 'x86_64-pc-windows-gnu/release/spoke.dll')
+    $library = Join-Path $target ($IsWindows ? 'x86_64-pc-windows-msvc/release/spoke.dll' : 'x86_64-pc-windows-gnu/release/spoke.dll')
     $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($library))
     if (-not $text.Contains('benchmarkSeed') -or -not $text.Contains('spoke.v1.benchmark')) { throw "$library is not a benchmark engine." }
     $library
@@ -111,24 +110,35 @@ function Get-App {
     (Resolve-Path -LiteralPath $App).Path
 }
 
-function Invoke-App([string] $Folder, [string[]] $Arguments, [switch] $Timed) {
+function Wait-Benchmark([Diagnostics.Process] $Child, [timespan] $Limit, [string] $Phase) {
+    if ($Child.WaitForExit($Limit)) { return $Child.ExitCode }
+    # A blocked UI thread can't run the app's own timeout handler.
+    try { $Child.Kill($true) }
+    catch [InvalidOperationException] { if (-not $Child.HasExited) { throw } }
+    if (-not $Child.WaitForExit(10000)) { throw "Could not stop $Phase (PID $($Child.Id))." }
+    throw [TimeoutException]::new("$Phase (PID $($Child.Id)) exceeded $Limit.")
+}
+
+function Invoke-App([string] $Folder, [string[]] $Arguments, [switch] $Timed, [switch] $Small) {
     $start = [Diagnostics.ProcessStartInfo]::new((Join-Path $Folder 'SpokeBenchmark.exe'))
     $start.UseShellExecute = $false
     # Runtime switches and profilers from this session would change what is measured.
     foreach ($name in @($start.Environment.Keys) -match '^(DOTNET|COMPlus|CORECLR)_') { [void] $start.Environment.Remove($name) }
     foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
     if ($Timed) { $start.ArgumentList.Add([Diagnostics.Stopwatch]::GetTimestamp().ToString()) }
-    $process = [Diagnostics.Process]::Start($start)
-    if (-not $process.WaitForExit([timespan]::FromHours(1))) {
-        $process.Kill()
-        throw 'The app did not finish within an hour.'
+    $child = [Diagnostics.Process]::Start($start)
+    try {
+        $phase = $Timed ? $Arguments[2] : 'seed'
+        $limit = $Small ? [timespan]::FromMinutes(5) : [timespan]::FromHours(1)
+        Write-Host "Running $phase (PID $($child.Id), limit $limit)."
+        Wait-Benchmark $child $limit $phase
     }
-    $process.ExitCode
+    finally { $child.Dispose() }
 }
 
 function Initialize-Store([string] $Folder, [string] $Name, [string] $Size) {
     Write-Host 'Preparing the synthetic mailbox.'
-    $code = Invoke-App $Folder @('seed', $Name, $Size)
+    $code = Invoke-App $Folder @('seed', $Name, $Size) -Small:($Size -ceq 'smoke')
     if ($code -eq 0) { return }
     $reason = Join-Path $stores "$Name/failure.txt"
     throw "The mailbox was not prepared (exit code $code). $((Test-Path -LiteralPath $reason) ? (Get-Content -Raw -LiteralPath $reason) : '')"
@@ -136,11 +146,22 @@ function Initialize-Store([string] $Folder, [string] $Name, [string] $Size) {
 
 # Keeps the receipt and the pictures, also of a launch that failed.
 function Measure-Launch([string] $Folder, [string] $Name, [string] $Scenario, [string] $Size, [string] $Build, [string] $Receipt) {
-    $code = Invoke-App $Folder @('run', $Name, $Scenario, $Size, $Build) -Timed
     $store = Join-Path $stores $Name
-    if (Test-Path -LiteralPath "$store/receipt.json") { Copy-Item -LiteralPath "$store/receipt.json" -Destination $Receipt }
-    if (Test-Path -LiteralPath "$store/pictures") {
-        [IO.Compression.ZipFile]::CreateFromDirectory("$store/pictures", [IO.Path]::ChangeExtension($Receipt, 'zip'))
+    try {
+        $code = Invoke-App $Folder @('run', $Name, $Scenario, $Size, $Build) -Timed -Small:($Size -ceq 'smoke')
+    }
+    finally {
+        # The app writes the receipt before shutdown. Keep it even if shutdown hangs.
+        if (Test-Path -LiteralPath "$store/receipt.json") {
+            Copy-Item -LiteralPath "$store/receipt.json" -Destination $Receipt
+            Write-Host "Saved $Scenario receipt to $Receipt."
+        }
+        if (Test-Path -LiteralPath "$store/fault.txt") {
+            Copy-Item -LiteralPath "$store/fault.txt" -Destination ([IO.Path]::ChangeExtension($Receipt, 'fault.txt'))
+        }
+        if (Test-Path -LiteralPath "$store/pictures") {
+            [IO.Compression.ZipFile]::CreateFromDirectory("$store/pictures", [IO.Path]::ChangeExtension($Receipt, 'zip'))
+        }
     }
     if ($code -eq 0 -and (Test-Path -LiteralPath $Receipt)) { return }
     $reason = if (Test-Path -LiteralPath "$store/fault.txt") {
@@ -1245,7 +1266,56 @@ function Test-PageTiming($Report) {
     Assert-That ($reason.Contains('exceed the page write')) "Self-test: timing outside the call gave '$reason'."
 }
 
+function Test-LaunchDeadline {
+    $program = Join-Path $PSHOME ($IsWindows ? 'pwsh.exe' : 'pwsh')
+    foreach ($slow in $false, $true) {
+        $start = [Diagnostics.ProcessStartInfo]::new($program)
+        $start.UseShellExecute = $false
+        $start.CreateNoWindow = $true
+        foreach ($arg in '-NoProfile', '-NonInteractive', '-Command', ($slow ? 'Start-Sleep -Seconds 30' : 'exit 7')) {
+            $start.ArgumentList.Add($arg)
+        }
+        $child = [Diagnostics.Process]::Start($start)
+        try {
+            if ($slow) {
+                $expired = $false
+                try { [void] (Wait-Benchmark $child ([timespan]::FromMilliseconds(50)) 'idle') }
+                catch [TimeoutException] { $expired = $_.Exception.Message.StartsWith('idle (PID ') }
+                Assert-That ($expired -and $child.HasExited) 'Smoke test left its child running or missed a timeout.'
+            } else {
+                $exit = Wait-Benchmark $child ([timespan]::FromSeconds(20)) 'seed'
+                Assert-That ($exit -eq 7) 'Lost the benchmark exit code.'
+            }
+        }
+        finally {
+            if (-not $child.HasExited) { $child.Kill($true) }
+            $child.Dispose()
+        }
+    }
+}
+
+function Test-InterruptedLaunch {
+    # A receipt on disk is not a successful launch if the app failed to exit.
+    function Invoke-App { throw [TimeoutException]::new('Shutdown timed out.') }
+    $stores = [IO.Directory]::CreateTempSubdirectory('spoke-timeout-').FullName
+    try {
+        $folder = [IO.Directory]::CreateDirectory((Join-Path $stores 'trial')).FullName
+        $receipt = Join-Path $stores 'idle.json'
+        [IO.File]::WriteAllText((Join-Path $folder 'receipt.json'), '{}')
+        [IO.File]::WriteAllText((Join-Path $folder 'fault.txt'), 'shutdown')
+        $failed = $false
+        try { Measure-Launch $stores trial idle smoke 'local' $receipt }
+        catch [TimeoutException] { $failed = $true }
+        Assert-That $failed 'A timeout was counted as a successful launch.'
+        Assert-That ([IO.File]::ReadAllText($receipt) -ceq '{}') 'Lost the interrupted receipt.'
+        Assert-That ([IO.File]::ReadAllText((Join-Path $stores 'idle.fault.txt')) -ceq 'shutdown') 'Lost the fault report.'
+    }
+    finally { Remove-Item -LiteralPath $stores -Recurse -Force }
+}
+
 function Test-Script {
+    Test-LaunchDeadline
+    Test-InterruptedLaunch
     $script:made = 0L
     Test-Observer
     $idle = @(Test-Receipt (New-Receipt idle) $true)

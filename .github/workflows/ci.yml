@@ -235,5 +235,15 @@ jobs:
         run: |
           if ($env:FAILED_LOCKS -ne '0') { throw "SQLCipher page lock failures: $env:FAILED_LOCKS" }
       - name: Check keyboard and screen timing on a small synthetic mailbox
+        timeout-minutes: 35
         if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
-        run: ./native/windows/benchmark.ps1 run -Smoke -Launches 1
+        env:
+          # Reuse compiled dependencies. Cargo puts the benchmark DLL in its own target directory.
+          CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}\target
+        run: |
+          $engine = './target/x86_64-pc-windows-msvc/release/spoke.dll'
+          $shipping = (Get-FileHash -LiteralPath $engine).Hash
+          ./native/windows/benchmark.ps1 run -Smoke -Launches 1
+          if ((Get-FileHash -LiteralPath $engine).Hash -ne $shipping) {
+            throw 'The benchmark replaced the Windows mail engine.'
+          }

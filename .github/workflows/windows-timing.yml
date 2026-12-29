@@ -7,6 +7,7 @@ on:
       - .github/workflows/windows-timing.yml
       - crates/bridge/src/lib.rs
       - native/windows/benchmark.ps1
+      - native/windows/build-engine.ps1
       - native/windows/**/Benchmark*.cs
       - native/windows/Desktop/Actions.cs
       - native/windows/Desktop/ContactSidebar.cs

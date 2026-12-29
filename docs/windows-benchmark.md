@@ -412,7 +412,9 @@ pwsh native/windows/benchmark.ps1                          # 5 idle and 5 sync l
 pwsh native/windows/benchmark.ps1 report target/windows-benchmark/receipts/<time> -RequireTargets
 ```
 
-The fixed waits of ten launches alone take about 40 minutes.
+The Windows benchmark uses the same x64 target and static runtime as the regular build. On the native checks runner, the two builds share [Cargo's intermediate files](https://doc.rust-lang.org/cargo/reference/build-cache.html). The benchmark DLL goes into a separate directory. The job checks that the packaged engine's hash stays the same.
+
+The fixed waits of ten launches alone take about 40 minutes. Each smoke test process has five minutes to exit. Full runs allow an hour per process. If the app hangs during shutdown, the script fails the run and preserves any receipt, fault report and screen captures in the local output folder.
 
 ### Smaller screens
 

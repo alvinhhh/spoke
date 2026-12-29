@@ -165,6 +165,11 @@ impl Channel {
             return Err(Error::Offline);
         }
         while !bytes.is_empty() || self.tls.wants_write() {
+            // A handshake or partial write can also read a refusal. Preserve
+            // it before rustls rejects the next write with a generic I/O error.
+            if let Some(error) = self.fault {
+                return Err(error);
+            }
             if !bytes.is_empty() {
                 let taken = self.tls.writer().write(bytes).map_err(|_| Error::Offline)?;
                 bytes = &bytes[taken..];

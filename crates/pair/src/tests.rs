@@ -408,6 +408,23 @@ fn pairing_and_drafts_do_not_mix() {
     assert_eq!(failure(pair.host.next()), Error::NotPaired);
 }
 
+#[test]
+fn rejection_received_before_a_status_write_is_still_a_refusal() {
+    let pair = paired();
+    pair.host.desktop.revoke(&pair.from.id).unwrap();
+    let mut channel = rogue_phone(&pair, DRAFT);
+    let cancel = go();
+    let wait = Wait::new(&cancel).within(PATIENCE);
+
+    // The final handshake write can also read the desktop's alert. Drive the
+    // read first so the status write always encounters that same condition.
+    let answer = channel.reply::<()>(PAIRING_FRAME, &wait);
+    assert_eq!(answer, Err(Error::NotPaired));
+    assert_eq!(channel.send(&Ask::Status, &wait), Err(Error::NotPaired));
+    drop(channel);
+    assert_eq!(failure(pair.host.next()), Error::NotPaired);
+}
+
 /// Anyone at the desktop's address can say that a protocol is unknown or that
 /// access is denied. That must not read as word from the desktop.
 #[test]

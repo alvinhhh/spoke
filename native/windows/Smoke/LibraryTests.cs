@@ -1129,7 +1129,8 @@ internal static class LibraryTests
     {
         await using var store = await Store.Sample();
         That(await MailSettings.Find(store.Mail, "sam@gmail.com") is { Browser: true, Provider: Provider.Gmail }, "Google signs in in the browser");
-        That(await MailSettings.Find(store.Mail, "sam@outlook.com") is { Browser: true, Provider: Provider.Graph }, "So does Microsoft");
+        foreach (var address in new[] { "sam@outlook.com", "sam@Outlook.JP" })
+            That(await MailSettings.Find(store.Mail, address) is { Browser: true, Provider: Provider.Graph }, "Microsoft addresses use browser sign-in");
         var web = await MailSettings.Find(store.Mail, "ada@web.de");
         That(web.Settings is { Provider: Provider.Imap, IncomingHost: "imap.web.de", IncomingStartTls: false, StartTls: true },
             "The packaged library knows the IMAP host and separate SMTP upgrade");

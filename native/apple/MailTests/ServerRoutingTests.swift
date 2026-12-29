@@ -93,6 +93,11 @@ final class ServerRoutingTests: XCTestCase {
     }
 
     func testUnknownDomainsAndProviderSignInNeverSuggestAPasswordDestination() async throws {
+        let microsoft: MailSettingsResult = try await engine.call(.init(op: "mailSettings", email: "ada@Outlook.JP"))
+        XCTAssertEqual(microsoft.provider, .graph)
+        XCTAssertEqual(microsoft.restriction, "oauth")
+        XCTAssertNil(microsoft.settings)
+        XCTAssertNil(microsoft.pop3Settings)
         for email in ["ada@other.web.de", "ada@gmail.com", "ada@outlook.com"] {
             let route: MailSettingsResult = try await engine.call(.init(op: "mailSettings", email: email))
             XCTAssertNil(route.pop3Settings)

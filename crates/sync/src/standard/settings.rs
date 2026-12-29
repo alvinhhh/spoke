@@ -71,7 +71,8 @@ pub fn mail_settings(email: &str) -> Result<MailSettingsResult> {
             ));
         }
         "outlook.com" | "hotmail.com" | "hotmail.co.uk" | "live.com" | "msn.com"
-        | "outlook.co.uk" | "outlook.de" | "outlook.fr" | "hotmail.fr" | "live.co.uk" => {
+        | "outlook.co.uk" | "outlook.de" | "outlook.fr" | "hotmail.fr" | "live.co.uk"
+        | "outlook.jp" | "live.jp" | "hotmail.co.jp" => {
             return Ok(Route::without_servers(
                 Some(Provider::Graph),
                 Restriction::Oauth,
@@ -608,6 +609,37 @@ mod tests {
                     .validated()
                     .is_ok()
             );
+        }
+    }
+
+    #[test]
+    fn japanese_microsoft_addresses_require_sign_in_even_with_manual_servers() {
+        let manual = mail_settings("name@fastmail.com")
+            .unwrap()
+            .settings
+            .unwrap();
+        for email in ["name@Outlook.JP", "name@live.jp", "name@HOTMAIL.co.jp"] {
+            let route = mail_settings(email).unwrap();
+            assert_eq!(route.provider, Some(Provider::Graph));
+            assert!(route.restriction == Some(Restriction::Oauth));
+            assert!(route.settings.is_none() && route.pop3_settings.is_none());
+            for provider in [Provider::Imap, Provider::Pop3] {
+                let settings = MailServerSettings {
+                    provider,
+                    email: email.into(),
+                    ..manual.clone()
+                };
+                assert!(matches!(settings.validated(), Err(Error::Unsupported)));
+            }
+        }
+        for email in [
+            "name@notoutlook.jp",
+            "name@live.jp.example",
+            "name@sub.hotmail.co.jp",
+        ] {
+            let route = mail_settings(email).unwrap();
+            assert!(route.provider.is_none() && route.restriction.is_none());
+            assert!(route.settings.unwrap().incoming_host.is_empty());
         }
     }
 

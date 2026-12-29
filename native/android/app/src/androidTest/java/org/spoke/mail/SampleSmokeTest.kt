@@ -50,6 +50,11 @@ class SampleSmokeTest {
         assertEquals(imap.copy(provider = Provider.pop3, incomingHost = "pop3.web.de", incomingPort = 995), form.settings)
         form.choose(Provider.imap)
         assertEquals(imap, form.settings)
+        val microsoft = engine.mailSettings("ada@Outlook.JP")
+        assertEquals(Provider.graph, microsoft.provider)
+        assertEquals("oauth", microsoft.restriction)
+        assertNull(microsoft.settings)
+        assertNull(microsoft.pop3Settings)
         for (email in listOf("ada@other.web.de", "ada@gmail.com", "ada@outlook.com")) {
             val other = engine.mailSettings(email)
             assertNull(other.pop3Settings)

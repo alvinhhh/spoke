@@ -402,25 +402,37 @@ internal sealed partial class Workspace
             commands.Insert(5, ("Reply all from another address…", "", () => ReplyToAll(true)));
             commands.Insert(3, (ReplyLabel(rows, all: true, compact: false), "A or Shift+R", () => ReplyToAll()));
         }
-        if (MailShown && listPane.Visibility == Visibility.Visible && (FocusedRow ?? Selected) is Entry target)
+        // The palette takes keyboard focus. Selection can be empty after the
+        // command, or span many rows, so keep the original cursor separately.
+        var anchor = FocusedRow ?? Selected;
+        bool fromReader = HasFocus(readerPane);
+        Entry? Current() => anchor == null ? null : Rows.FirstOrDefault(r => r.Key == anchor.Key);
+        Func<Task> SelectionCommand(Action change) => Do(() =>
         {
-            Entry? Current() => Rows.FirstOrDefault(r => r.Key == target.Key);
+            change();
+            if (!fromReader && MailShown && listPane.Visibility == Visibility.Visible &&
+                !OverlayOpen && dialog == null && composer == null &&
+                (anchor == null ? Selected : Current()) is Entry row)
+                FocusList(row, tryRealized: true);
+        });
+        if (MailShown && listPane.Visibility == Visibility.Visible && anchor is Entry target)
+        {
             if (!readingNow || target.Thread != shown?.Thread)
                 commands.Add(("Open message", "Enter", () => Current() is Entry row ? OpenEntry(row) : Task.CompletedTask));
             commands.Add((list.SelectedItems.Contains(target) ? "Deselect row" : "Select row", "X",
-                Do(() => { if (Current() is Entry row) ToggleSelection(row); })));
+                SelectionCommand(() => { if (Current() is Entry row) ToggleSelection(row); })));
         }
         if (CanSelectLoaded && LoadedRows() is { } loaded)
         {
             long generation = results.Generation;
-            commands.Add((loaded.Label, "Ctrl+A", Do(() =>
+            commands.Add((loaded.Label, "Ctrl+A", SelectionCommand(() =>
             {
                 if (CanSelectLoaded && generation == results.Generation &&
                     loaded.Matches(list.Items.Count, Rows.Select(row => row.Thread))) SelectLoaded(loaded);
                 else Notify("The conversation list changed. Select again.");
             })));
             if (rows.Length > 0)
-                commands.Add(("Clear selection", "Ctrl+Shift+A", Do(() =>
+                commands.Add(("Clear selection", "Ctrl+Shift+A", SelectionCommand(() =>
                 {
                     if (CanSelectLoaded && generation == results.Generation) list.SelectedItems.Clear();
                 })));

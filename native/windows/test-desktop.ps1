@@ -114,7 +114,8 @@ function Save-Screenshot([string] $Name) {
             return
         } catch {
             if ($attempt -lt $tries) { Start-Sleep -Milliseconds 250; continue }
-            if ($Name -in 'first-connect','inbox','contact-history','quote','preview','reply','split','layout-message','link-review','wide-inbox','matched-price','earlier-match','archived-quote','reopened-draft',
+            if ($Name -in 'first-connect','server-email','server-review','server-settings','server-port-error',
+                'inbox','contact-history','quote','preview','reply','split','layout-message','link-review','wide-inbox','matched-price','earlier-match','archived-quote','reopened-draft',
                 'follow-ups','follow-up-done','follow-up-undone') { throw }
             Write-Warning "No screenshot of $Name. $($_.Exception.Message)"
         }
@@ -375,24 +376,52 @@ function Test-InboxSidebars {
     if (-not $folded) { Assert-ContactHistory }
 }
 
-function Test-LoadedSelection {
-    Send-SpokeKeys '^k' -OnRow $quote
+function Select-LoadedConversations([string[]] $Cursor) {
+    Send-SpokeKeys '^k' -OnRow $Cursor
     Send-SpokeKeys 'select all' -InPalette
     Wait-Until 'the command for loaded conversations' $StepSeconds {
         $script:ui.RowSelected([string[]] @('Select all loaded conversations', 'Ctrl+A'))
     }
     Send-SpokeKeys '{ENTER}' -InPalette
-    Wait-Until 'both sample mailboxes selected' $StepSeconds {
-        $script:ui.RowSelected($quote) -and $script:ui.RowSelected($weekend)
+    Wait-Until 'both mailboxes selected with focus on the original row' $StepSeconds {
+        $script:ui.RowSelected($quote) -and $script:ui.RowSelected($weekend) -and
+            $script:ui.FocusedQuote($false, $Cursor)
     }
+}
+
+function Test-LoadedSelection {
+    Select-LoadedConversations $quote
     Send-SpokeKeys '^+a' -OnRow $quote
     Wait-Until 'Ctrl+Shift+A to leave focus without an actionable selection' $StepSeconds {
         $script:ui.FocusedQuote($false, $quote) -and $script:ui.ShowsParts($row, $weekend) -and
             -not $script:ui.RowSelected($quote) -and -not $script:ui.RowSelected($weekend)
     }
-    Send-SpokeKeys 'x'
+    Send-SpokeKeys 'x' -FocusOnly $quote
     Wait-Until 'X to select only the focused conversation' $StepSeconds {
         $script:ui.RowSelected($quote) -and -not $script:ui.RowSelected($weekend)
+    }
+
+    # A fallback to the first row would also pass the first case.
+    Send-SpokeKeys 'j' -OnRow $quote
+    Select-LoadedConversations $weekend
+    Send-SpokeKeys '^k' -OnRow $weekend
+    Send-SpokeKeys 'clear selection' -InPalette
+    Wait-Until 'Clear selection in the palette' $StepSeconds {
+        $script:ui.RowSelected([string[]] @('Clear selection', 'Ctrl+Shift+A'))
+    }
+    Send-SpokeKeys '{ENTER}' -InPalette
+    Wait-Until 'the empty selection with focus on the second row' $StepSeconds {
+        $script:ui.FocusedQuote($false, $weekend) -and $script:ui.ShowsParts($row, $quote) -and
+            -not $script:ui.RowSelected($quote) -and -not $script:ui.RowSelected($weekend)
+    }
+    Send-SpokeKeys 'x' -FocusOnly $weekend
+    Wait-Until 'X to select only the second row' $StepSeconds {
+        $script:ui.RowSelected($weekend) -and -not $script:ui.RowSelected($quote)
+    }
+    Send-SpokeKeys 'k' -OnRow $weekend
+    Wait-Until 'the work conversation to regain focus' $StepSeconds {
+        $script:ui.RowSelected($quote) -and $script:ui.FocusedQuote($false, $quote) -and
+            -not $script:ui.RowSelected($weekend)
     }
 }
 
@@ -1346,7 +1375,6 @@ function Test-ServerReview {
         $script:ui.Absent($button, 'Sign in with Google') -and $script:ui.Absent($button, 'Sign in with Microsoft') -and
         $script:ui.Absent($button, 'Other email account')
     }
-    Save-Screenshot 'server-email'
     Send-SpokeKeys ' '
     Wait-Until 'Continue disabled for whitespace' $StepSeconds {
         $script:ui.FocusedEdit('Email address', ' ') -and $script:ui.Disabled('Continue')
@@ -1370,8 +1398,10 @@ function Test-ServerReview {
     Send-SpokeKeys 'sam@mail.example{ENTER}'
     Wait-Until 'custom address awaiting a provider choice' $StepSeconds {
         $script:ui.Shows($text, 'sam@mail.example') -and $script:ui.Absent($button, 'Connect') -and
-        $script:ui.Press('Other email account')
+        $script:ui.Shows($button, 'Other email account')
     }
+    Save-Screenshot 'server-email'
+    Wait-Until 'Other email account' $StepSeconds { $script:ui.Press('Other email account') }
     Wait-Until 'manual setup with the typed address and no guessed server' $StepSeconds {
         $script:ui.FocusedEdit('Incoming server', '') -and
         $script:ui.PreviewHolds('User name for incoming mail', 'sam@mail.example') -and

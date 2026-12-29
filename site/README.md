@@ -26,4 +26,6 @@ Use a Cloudflare account with access to the project and the alvinhua.ng zone. Fr
 npx wrangler@4.175.0 deploy --config wrangler.jsonc
 ```
 
+After deployment, run `npm run test:live` with the same build. Chrome checks the public home and 404 pages against the local files and runs the interaction tests on the live site. Keep `no-transform` on HTML responses to prevent [automatic beacon injection](https://developers.cloudflare.com/web-analytics/get-started/).
+
 Cloudflare serves only the contents of `dist`. There is no backend, form submission, or runtime configuration. See [third-party notices](https://spoke.alvinhua.ng/notices.txt) for the font, icons and text layout library.

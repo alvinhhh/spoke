@@ -6,30 +6,45 @@ import { gallery } from './src/gallery.js';
 
 process.chdir(import.meta.dirname);
 const url = 'https://spoke.alvinhua.ng';
+const live = process.argv.includes('--live');
 const browser = await chromium.launch({ channel: 'chrome', headless: true,
   args: ['--use-mock-keychain', '--password-store=basic', '--disable-background-networking'] });
 const errors = [];
 try {
   const context = await browser.newContext({ reducedMotion: 'reduce' });
   const policy = (await readFile('dist/_headers', 'utf8')).match(/Content-Security-Policy: (.*)/)[1];
-  // Serve only the local build output, without contacting the live site.
+  // Keep the regular test offline. Block third-party requests in both modes.
   await context.route('**/*', async route => {
     const {origin, pathname} = new URL(route.request().url());
     if (origin !== url) {
       errors.push('Unexpected external request: ' + origin);
       return route.abort();
     }
+    if (live) return route.continue();
     return route.fulfill({ path: pathname === '/' ? 'dist/index.html' : 'dist' + pathname,
       headers: { 'Content-Security-Policy': policy } });
   });
   const page = await context.newPage();
   page.on('pageerror', error => errors.push(error.message));
   page.on('console', msg => { if (msg.type() === 'error') errors.push(msg.text()); });
-  page.setDefaultTimeout(4500);
+  page.setDefaultTimeout(live ? 15000 : 4500);
   await page.addInitScript(() => {
     Object.defineProperty(navigator, 'clipboard', { value: { writeText: async text => { window.copied = text; } } });
   });
-  await page.goto(url);
+  if (live) {
+    const missing = await context.request.get(url + '/test-missing-page', { maxRedirects: 0 });
+    const home = await page.goto(url);
+    for (const [response, file, status] of [[missing, '404.html', 404], [home, 'index.html', 200]]) {
+      assert.equal(response.status(), status);
+      assert.equal(response.headers()['content-security-policy'], policy);
+      assert.match(response.headers()['cache-control'], /\bno-transform\b/);
+      const expected = await readFile('dist/' + file);
+      assert.ok((await response.body()).equals(expected), 'Unexpected changes to ' + file);
+    }
+    console.log('Live home and 404 pages match the build and security policy');
+  } else {
+    await page.goto(url);
+  }
   await page.evaluate(() => document.fonts.ready);
   const $ = selector => page.locator(selector);
   const click = selector => $(selector).click();

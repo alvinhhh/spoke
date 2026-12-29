@@ -237,6 +237,14 @@ try {
     assert.equal(guide.url(), url + path + hash);
     assert.ok(await guide.locator(hash).isVisible());
     if (path === '/support') {
+      await guide.locator('.contents a[href="#gmail"]').click();
+      assert.ok(await guide.locator('#gmail').isVisible());
+      await guide.locator('a[href="/privacy#google"]').click();
+      await guide.waitForURL(url + '/privacy#google');
+      assert.ok(await guide.locator('#google').isVisible());
+      assert.equal(await guide.locator('article code').filter({hasText: 'gmail.modify'}).count(), 1);
+      await guide.goBack();
+      await guide.waitForURL(url + '/support#gmail');
       await guide.locator('a[href="/privacy#remove"]').click();
       await guide.waitForURL(url + '/privacy#remove');
       assert.ok(await guide.locator('#remove').isVisible());
@@ -244,7 +252,7 @@ try {
     await guide.close();
   }
   assert.equal(checks, priorChecks, 'Policy and support pages should never fetch GitHub releases');
-  console.log('Privacy, support, contact links and account removal passed');
+  console.log('Privacy, support, Gmail permissions, contact links and account removal passed');
   if (!live) {
     // Use a fresh document per case and stub all release data, including the mobile store link.
     for (const [platform, touches, width, files, expected] of [

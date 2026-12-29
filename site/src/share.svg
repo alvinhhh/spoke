@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1200" height="630" viewBox="0 0 1200 630">
+  <defs>
+    <clipPath id="desktop"><rect width="820" height="521" rx="14"/></clipPath>
+    <clipPath id="phone"><rect width="218" height="474" rx="30"/></clipPath>
+  </defs>
+  <rect width="1200" height="630" fill="#030303"/>
+  <image x="72" y="76" width="58" height="58" xlink:href="BRAND_ICON"/>
+  <g font-family="Helvetica Neue, Arial, sans-serif" fill="#f5f5f5">
+    <text x="144" y="119" font-size="40" font-weight="700" letter-spacing="-2">Spoke</text>
+    <g font-size="76" font-weight="700" letter-spacing="-4">
+      <text x="68" y="291">One inbox for</text>
+      <text x="68" y="370">all your mail<tspan fill="#ff6748">.</tspan></text>
+    </g>
+    <g font-size="27" letter-spacing="-.8" fill="#bcbcc2">
+      <text x="72" y="474">Open-source email for macOS,</text>
+      <text x="72" y="512">Windows, iOS, and Android.</text>
+    </g>
+  </g>
+  <g transform="translate(570 184) rotate(-5)">
+    <rect x="-2" y="-2" width="824" height="525" rx="16" fill="#3b3b40"/>
+    <image clip-path="url(#desktop)" width="820" height="521" xlink:href="MAC_SHOT"/>
+  </g>
+  <g transform="translate(935 51) rotate(7)">
+    <rect x="-10" y="-10" width="238" height="494" rx="39" fill="#070709" stroke="#505056" stroke-width="4"/>
+    <image clip-path="url(#phone)" width="218" height="474" xlink:href="PHONE_SHOT"/>
+  </g>
+</svg>

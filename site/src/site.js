@@ -1,0 +1,286 @@
+import { prepare, layout } from '@chenglou/pretext';
+import { gallery } from './gallery.js';
+
+const $ = selector => document.querySelector(selector);
+const $$ = selector => Array.from(document.querySelectorAll(selector));
+const motion = matchMedia('(prefers-reduced-motion: no-preference)');
+
+const nav = $('.nav');
+const updateNav = () => nav.classList.toggle('scrolled', scrollY > 12);
+updateNav();
+addEventListener('scroll', updateNav, { passive: true });
+
+// The marks spring back so they never stay in front of links or screenshots.
+for (const mark of $$('.mark')) {
+  let start;
+  mark.addEventListener('pointerdown', event => {
+    if (event.button !== 0 || !event.isPrimary) return;
+    mark.getAnimations().forEach(anim => anim.cancel());
+    mark.setPointerCapture(event.pointerId);
+    start = event;
+    mark.classList.add('drag');
+  });
+  mark.addEventListener('pointermove', event => {
+    if (!start || event.pointerId !== start.pointerId) return;
+    mark.style.setProperty('--dx', (event.clientX - start.clientX) + 'px');
+    mark.style.setProperty('--dy', (event.clientY - start.clientY) + 'px');
+  });
+  mark.addEventListener('lostpointercapture', () => {
+    start = null;
+    const transform = getComputedStyle(mark).transform;
+    mark.style.removeProperty('--dx');
+    mark.style.removeProperty('--dy');
+    mark.classList.remove('drag');
+    if (motion.matches) mark.animate([{ transform }, { transform: getComputedStyle(mark).transform }],
+      { duration: 540, easing: 'cubic-bezier(.2,1.42,.46,1)' });
+  });
+}
+
+// A local exercise with the same navigation, Done, and Undo keys as the app.
+const examples = [
+  ['MP', 'Maya Patel', 'Revised quote for the print run', '10:17', 'mint'],
+  ['TG', 'Theo Grant', 'Field Notes · launch checklist', '9:34', 'plum'],
+  ['LO', 'Lena Ortiz', 'Studio visit on Thursday', '8:31', 'peach'],
+  ['HL', 'Harbor Library', 'Your hold is ready to collect', '7:42', 'blue'],
+  ['SR', 'Sam Rivera', 'Page layouts for review', '6:28', 'purple'],
+];
+const bodies = [
+  'Hi Alex,\n\nThe new quote is USD 650 for all 400 copies, including delivery. Can you confirm by Friday?\n\nMaya',
+  'Hi Alex,\n\nThe proof looks great. I have the photos and I’ll check the captions. Could you send the final cover on Wednesday?\n\nTheo',
+  'Thursday at three works for me. The gallery team will arrive a little early to hang the prints. See you there!\n\nLena',
+  'The Architecture of Trees is ready for pickup at the front desk. We’ll hold it for you until Saturday afternoon.',
+  'Hi Alex,\n\nI tried both grid options. The wider margins work well with the landscape photos. Do you have a favorite?\n\nSam',
+];
+const sample = $('.sample');
+const list = $('.mail-list');
+const status = $('#announcement');
+const rows = examples.map(([initials, name, subject, time, color]) => {
+  const row = document.createElement('button');
+  row.innerHTML = `<span class="avatar ${color}" aria-hidden="true">${initials}</span>
+    <span class="sender"><b>${name}</b><small>${subject}</small></span><time datetime="${time.padStart(5,'0')}">${time}</time>`;
+  row.addEventListener('click', () => openMessage(visible.indexOf(row)));
+  return row;
+});
+const backToList = $('#list-view');
+const archived = [];
+let visible;
+let selected;
+let reading = false;
+
+function openMessage(index) {
+  reading = true;
+  select(index);
+  sample.focus({ preventScroll: true });
+}
+
+function renderList() {
+  if (visible.length) {
+    list.replaceChildren(...visible);
+    return;
+  }
+  const empty = document.createElement('div');
+  empty.className = 'cleared';
+  empty.append($('#done svg').cloneNode(true), 'Inbox zero');
+  const again = document.createElement('button');
+  again.textContent = 'Try again';
+  again.onclick = () => { reset(); sample.focus({preventScroll:true}); };
+  empty.append(again);
+  list.replaceChildren(empty);
+}
+
+function renderMessage(row) {
+  const article = document.createElement('article');
+  article.className = 'message';
+  const title = document.createElement('h3');
+  title.textContent = row.querySelector('small').textContent;
+  const from = document.createElement('div');
+  from.className = 'from';
+  from.append(row.firstElementChild.cloneNode(true), row.querySelector('b').cloneNode(true));
+  const body = document.createElement('p');
+  body.textContent = bodies[rows.indexOf(row)];
+  article.append(title, from, body);
+  list.replaceChildren(article);
+}
+
+function select(index, feedback = '') {
+  selected = Math.min(Math.max(0, index), Math.max(visible.length - 1, 0));
+  const active = visible[selected];
+  visible.forEach((row, i) => row.setAttribute('aria-current', String(i === selected)));
+  if (!active) reading = false;
+  backToList.hidden = !reading;
+  if (reading) renderMessage(active);
+  else if (!active || !active.isConnected || list.children.length !== visible.length) renderList();
+  $('#count').textContent = visible.length;
+  $('#undo').disabled = !archived.length;
+  $('#done').disabled = !active;
+  $('#prev').disabled = selected === 0;
+  $('#next').disabled = selected >= visible.length - 1;
+  status.textContent = feedback + (active ? active.querySelector('small').textContent + (reading ? ' opened.' : ' selected.') : 'Inbox zero.');
+}
+
+function closeMessage() {
+  reading = false;
+  select(selected);
+  visible[selected]?.focus({preventScroll:true});
+}
+backToList.onclick = closeMessage;
+function reset() {
+  archived.length = 0;
+  reading = false;
+  visible = rows.slice();
+  select(0);
+}
+function done() {
+  if (!visible.length) return;
+  const [row] = visible.splice(selected, 1);
+  archived.push({ row, index: selected });
+  row.remove();
+  reading = false;
+  select(selected, row.querySelector('small').textContent + ' marked done. ');
+}
+function undo() {
+  if (!archived.length) return;
+  const { row, index } = archived.pop();
+  visible.splice(index, 0, row);
+  reading = false;
+  select(index, 'Restored. ');
+  if (motion.matches) row.animate([{opacity: .45, translate: '12px'}, {opacity: 1, translate: '0px'}], 180);
+}
+const actions = {
+  j: ['next', () => select(selected + 1)], k: ['prev', () => select(selected - 1)],
+  e: ['done', done], z: ['undo', undo],
+};
+function apply(action) {
+  const from = document.activeElement;
+  action();
+  if (rows.includes(from) && visible.length && !reading) visible[selected].focus({ preventScroll: true });
+  else if (from?.disabled || from?.hidden || !from?.isConnected) sample.focus({ preventScroll: true });
+}
+for (const [id, action] of Object.values(actions)) {
+  $('#' + id).onclick = () => apply(action);
+}
+$('#reset').onclick = reset;
+reset();
+sample.addEventListener('keydown', event => {
+  if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
+  const key = event.key.toLowerCase();
+  if (key === 'enter' && event.target === sample && visible.length && !reading) {
+    event.preventDefault();
+    openMessage(selected);
+    return;
+  }
+  if (key === 'escape' && reading) {
+    closeMessage();
+    return;
+  }
+  if (!Object.hasOwn(actions, key)) return;
+  event.preventDefault();
+  if (!event.repeat || key === 'j' || key === 'k') apply(actions[key][1]);
+});
+
+// Screenshot navigation shares position between the page and its full-size view.
+const dialog = $('dialog');
+const slide = $('.slide');
+const photo = $('.slide img');
+const options = $$('.switcher button');
+const description = $('#description');
+let platform = 'mac';
+let position = 0;
+function show() {
+  const collection = gallery[platform];
+  const [file, title, detail] = collection[position];
+  const label = options.find(tab => tab.dataset.platform === platform).textContent.trim();
+  const mobile = platform === 'ios' || platform === 'android';
+  $('.screens').classList.toggle('mobile', mobile);
+  slide.classList.toggle('mobile', mobile);
+  $$('.side-shot').forEach((side, i) => {
+    side.hidden = !mobile;
+    if (!mobile) return;
+    const index = (position + (i ? 1 : -1) + collection.length) % collection.length;
+    side.firstElementChild.src = '/images/' + collection[index][0] + '.webp';
+  });
+  slide.href = photo.src = '/images/' + file + '.webp';
+  photo.alt = label + ' — ' + title + '. ' + detail;
+  $('#caption').textContent = title;
+  description.textContent = detail;
+  $('#progress').textContent = (position + 1) + ' / ' + collection.length;
+  options.forEach(tab => tab.setAttribute('aria-pressed', String(tab.dataset.platform === platform)));
+  if (dialog.open) {
+    $('dialog img').src = photo.src;
+    $('dialog img').alt = photo.alt;
+    $('dialog div span').textContent = label + ' · ' + title;
+  }
+}
+function advance(delta) {
+  const total = gallery[platform].length;
+  position = (position + delta + total) % total;
+  show();
+}
+$$('[data-platform]').forEach(tab => tab.addEventListener('click', () => {
+  platform = tab.dataset.platform;
+  position = 0;
+  show();
+}));
+$('.previous').onclick = $('#back').onclick = $('dialog div button:first-child').onclick = () => advance(-1);
+$('.following').onclick = $('#forward').onclick = $('dialog div button:last-child').onclick = () => advance(1);
+slide.addEventListener('click', event => {
+  if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+  event.preventDefault();
+  dialog.showModal();
+  show();
+});
+$('dialog > button').onclick = () => dialog.close();
+dialog.onclick = event => { if (event.target === dialog) dialog.close(); };
+for (const scope of [$('.apps'), dialog]) {
+  scope.addEventListener('keydown', e => {
+    if (e.altKey || e.ctrlKey || e.metaKey) return;
+    const step = {ArrowLeft: -1, ArrowRight: 1}[e.key];
+    if (!step) return;
+    e.preventDefault();
+    if (options.includes(e.target)) {
+      const tab = options[(options.indexOf(e.target) + step + options.length) % options.length];
+      tab.focus({preventScroll:true});
+      tab.click();
+    } else advance(step);
+  });
+  let touch;
+  const surface = scope === dialog ? $('dialog img') : slide;
+  surface.addEventListener('touchstart', e => { touch = e.touches.length === 1 ? e.touches[0] : null; }, {passive:true});
+  surface.addEventListener('touchend', e => {
+    if (!touch) return;
+    const x = touch.clientX - e.changedTouches[0].clientX;
+    const y = touch.clientY - e.changedTouches[0].clientY;
+    if (Math.abs(x) > 46 && Math.abs(x) > 1.5 * Math.abs(y)) {
+      if (e.cancelable) e.preventDefault();
+      advance(Math.sign(x));
+    }
+    touch = null;
+  }, {passive:false});
+}
+
+// Reserve the longest caption at this width. The gallery controls stay put.
+document.fonts.ready.then(() => {
+  const style = getComputedStyle(description);
+  const line = parseFloat(style.lineHeight);
+  const texts = Object.values(gallery).flat().map(([, , text]) =>
+    prepare(text, style.fontWeight + ' ' + style.fontSize + ' ' + style.fontFamily));
+  new ResizeObserver(([entry]) => {
+    const width = Math.floor(entry.contentRect.width);
+    if (width > 0) description.style.minHeight = Math.max(...texts.map(t => layout(t, width, line).height)) + 'px';
+  }).observe(description);
+});
+
+let timer;
+$('.clone button').onclick = async () => {
+  const text = $('.clone code');
+  const note = $('.copy-status');
+  clearTimeout(timer);
+  try {
+    await navigator.clipboard.writeText(text.textContent);
+    note.textContent = 'Copied';
+  } catch {
+    getSelection().selectAllChildren(text);
+    note.textContent = 'Select Copy to copy the command.';
+  }
+  timer = setTimeout(() => { note.textContent = ''; }, 2600);
+};

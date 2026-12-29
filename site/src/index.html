@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Spoke — Open-source email for desktop and mobile</title>
+  <meta name="description" content="One inbox for work and personal mail. Spoke connects directly to your mail server, searches offline, and runs natively on macOS, Windows, iOS, and Android.">
+  <meta name="theme-color" content="#030303">
+  <link rel="canonical" href="https://spoke.alvinhua.ng/">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Spoke — One inbox for all your mail">
+  <meta property="og:description" content="Open-source email for macOS, Windows, iOS, and Android. Try the sample inbox in your browser.">
+  <meta property="og:url" content="https://spoke.alvinhua.ng/">
+  <meta property="og:image" content="https://spoke.alvinhua.ng/share.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Spoke — One inbox for all your mail. Desktop inbox and mobile message reader.">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+  <link rel="preload" as="font" type="font/woff2" href="/inter.woff2" crossorigin>
+  <link rel="stylesheet" href="/site.css">
+  <script src="/site.js" defer></script>
+</head>
+<body id="top">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="nav">
+    <nav class="wrap" aria-label="Main">
+      <a class="brand" href="#top"><img src="/icon.svg" alt="" width="30" height="30">Spoke</a>
+      <a href="#apps">Screenshots</a>
+      <a href="https://github.com/alvinhhh/spoke/tree/main/docs">Docs</a>
+      <a class="nav-source" href="https://github.com/alvinhhh/spoke">{{github}} GitHub {{external}}</a>
+    </nav>
+  </header>
+  <main id="main">
+    <section class="hero" aria-labelledby="headline">
+      <div class="wrap hero-inner">
+        <div class="marks" aria-hidden="true">
+          <span class="mark gmail"><span>{{gmail}}</span></span>
+          <span class="mark outlook"><span>{{outlook}}</span></span>
+          <span class="mark icloud"><span>{{icloud}}</span></span>
+          <span class="mark yahoo"><span>{{yahoo}}</span></span>
+          <span class="mark custom"><span>{{at}}</span></span>
+          <span class="mark mail"><span>{{send}}</span></span>
+        </div>
+        <div class="intro">
+          <h1 id="headline">One inbox for<br>all your mail<span>.</span></h1>
+          <p>Spoke is an <strong>open-source email client</strong> for macOS, Windows, iOS, and Android. It connects directly to your mail server.</p>
+          <div class="actions">
+            <a class="button primary" href="#inbox">{{inbox}} Try the inbox {{down}}</a>
+            <a class="button" href="#build">{{code}} Build from source</a>
+            <a class="button" href="https://github.com/alvinhhh/spoke">{{github}} GitHub {{external}}</a>
+          </div>
+        </div>
+        <div class="stage">
+          <a href="#apps" data-platform="mac" class="desktop" aria-label="View the Mac screenshots">
+            <img src="/images/mac-inbox-dark.webp" width="2432" height="1544" alt="Spoke on Mac with work and personal messages in the same inbox" fetchpriority="high">
+          </a>
+          <a href="#apps" data-platform="android" class="phone" aria-label="View the Android screenshots">
+            <div class="glass">
+              <div class="status" aria-hidden="true"><span>9:41</span><span></span>{{status}}</div>
+              <img src="/images/android-thread-dark.webp" alt="An Android conversation about a print quote" width="1078" height="2338" fetchpriority="high">
+            </div>
+          </a>
+        </div>
+      </div>
+    </section>
+    <section class="wrap accounts" id="accounts" aria-labelledby="account-title">
+      <h2 id="account-title">Use the accounts<br><span>you already have.</span></h2>
+      <div class="providers">
+        <a href="https://github.com/alvinhhh/spoke/blob/main/docs/registration.md" class="gmail"><span>{{gmail}}</span>Gmail</a>
+        <a href="https://github.com/alvinhhh/spoke/blob/main/docs/registration.md" class="outlook"><span>{{outlook}}</span>Outlook</a>
+        <a href="https://github.com/alvinhhh/spoke/blob/main/docs/mail-servers.md" class="icloud"><span>{{icloud}}</span>iCloud</a>
+        <a href="https://github.com/alvinhhh/spoke/blob/main/docs/mail-servers.md" class="yahoo"><span>{{yahoo}}</span>Yahoo</a>
+        <a href="https://github.com/alvinhhh/spoke/blob/main/docs/mail-servers.md" class="custom"><span>{{at}}</span>IMAP</a>
+        <a href="https://github.com/alvinhhh/spoke/blob/main/docs/mail-servers.md" class="mail"><span>{{send}}</span>POP3</a>
+      </div>
+      <p>Gmail and Outlook need a build with <a href="https://github.com/alvinhhh/spoke/blob/main/docs/registration.md">provider sign‑in</a>. For other accounts, check your <a href="https://github.com/alvinhhh/spoke/blob/main/docs/mail-servers.md">mail server settings</a>.</p>
+    </section>
+    <section class="wrap demo" aria-labelledby="demo-title">
+      <div class="explain">
+        <h2 id="demo-title">Clear the <br>inbox<span>.</span></h2>
+        <p class="key-how">Press <kbd>J</kbd> or <kbd>K</kbd> to select a message and <kbd>Enter</kbd> to read it. Archive it with <kbd>E</kbd> or undo with <kbd>Z</kbd>.</p>
+        <p class="touch-how">Tap a sample message to read it. Choose <strong>Done</strong> to archive it or <strong>Undo</strong> to bring it back.</p>
+        <a class="text-link" href="https://github.com/alvinhhh/spoke/blob/main/docs/gallery.md#commands-and-search">More shortcuts {{external}}</a>
+      </div>
+      <div class="sample" id="inbox" role="region" aria-label="Sample inbox" tabindex="0" aria-describedby="demo-help">
+        <div class="sample-head"><button id="list-view" aria-label="Back to inbox" title="Back to inbox (Esc)" hidden>{{left}}</button><b>Inbox <span id="count"></span></b><span>Sample mail</span><button id="reset" aria-label="Reset sample inbox" title="Reset inbox">{{reset}}</button></div>
+        <div class="mail-list"></div>
+        <noscript><p><a href="#apps">View screenshots</a> or enable JavaScript to try the inbox.</p></noscript>
+        <div class="toolbar" id="demo-help">
+          <button id="prev" aria-label="Previous message" aria-keyshortcuts="K" title="Previous (K)">{{up}} <kbd>K</kbd></button>
+          <button id="next" aria-label="Next message" aria-keyshortcuts="J" title="Next (J)">{{down}} <kbd>J</kbd></button>
+          <button id="undo" aria-keyshortcuts="Z" disabled>{{undo}} Undo <kbd>Z</kbd></button>
+          <button id="done" aria-keyshortcuts="E">{{check}} Done <kbd>E</kbd></button>
+        </div>
+        <div class="sr" role="status" id="announcement"></div>
+      </div>
+    </section>
+    <section id="apps" class="wrap apps" aria-labelledby="apps-title">
+      <div class="apps-head">
+        <div><h2 id="apps-title">Inside Spoke<span>.</span></h2><p>Native apps for desktop and mobile.</p></div>
+        <div class="switcher" role="group" aria-label="Screenshots by platform">
+          <button data-platform="mac" aria-pressed="true">{{apple}} macOS</button>
+          <button data-platform="windows" aria-pressed="false">{{windows}} Windows</button>
+          <button data-platform="ios" aria-pressed="false">{{apple}} iOS</button>
+          <button data-platform="android" aria-pressed="false">{{android}} Android</button>
+        </div>
+      </div>
+      <figure class="gallery">
+        <div class="screens">
+          <button class="side-shot previous" aria-label="Show previous screenshot" hidden><img alt=""></button>
+          <a class="slide" href="/images/mac-split.webp" aria-label="Enlarge screenshot">
+            <img src="/images/mac-split.webp" alt="Work and personal mail side by side with the selected conversation on Mac" width="2700" height="1610" loading="lazy">
+            <span>{{expand}}</span>
+          </a>
+          <button class="side-shot following" aria-label="Show next screenshot" hidden><img alt=""></button>
+        </div>
+        <figcaption>
+          <div aria-live="polite" aria-atomic="true"><strong id="caption">Unified inbox</strong><span id="description">See messages from both accounts and read a thread alongside them.</span></div>
+          <div class="controls">
+            <button id="back" aria-label="Previous screenshot">{{left}}</button>
+            <span id="progress">1 / 3</span>
+            <button id="forward" aria-label="Next screenshot">{{right}}</button>
+          </div>
+        </figcaption>
+      </figure>
+      <div class="gallery-links"><a class="text-link" href="https://github.com/alvinhhh/spoke/blob/main/docs/gallery.md">Full gallery {{external}}</a></div>
+    </section>
+    <section class="wrap privacy" aria-labelledby="privacy-title">
+      <h2 id="privacy-title">Search your mail <br>even offline<span>.</span></h2>
+      <div>
+        <p>Spoke keeps an encrypted copy of synced mail and its search index on your device. You can search by sender, subject, or a phrase in a message, even in airplane mode.</p>
+        <p>Spoke blocks remote images in incoming mail. You don’t need a Spoke account or a server of your own.</p>
+        <a class="text-link" href="https://github.com/alvinhhh/spoke/blob/main/docs/privacy.md">How Spoke handles mail {{external}}</a>
+      </div>
+    </section>
+    <section id="build" class="wrap build" aria-labelledby="build-title">
+      <div>
+        <img src="/icon.svg" width="66" height="66" alt="">
+        <h2 id="build-title">Build Spoke<span>.</span></h2>
+        <p>Spoke is available from source. Choose your platform for setup instructions.</p>
+        <div class="clone"><code>git clone https://github.com/alvinhhh/spoke.git</code><button title="Copy clone command" aria-label="Copy clone command">{{copy}}</button></div>
+        <span class="copy-status" role="status"></span>
+      </div>
+      <div class="build-links">
+        <a href="https://github.com/alvinhhh/spoke/blob/main/docs/build.md#macos">{{apple}} macOS {{external}}</a>
+        <a href="https://github.com/alvinhhh/spoke/blob/main/docs/build.md#windows">{{windows}} Windows {{external}}</a>
+        <a href="https://github.com/alvinhhh/spoke/blob/main/docs/build.md#ios">{{apple}} iOS {{external}}</a>
+        <a href="https://github.com/alvinhhh/spoke/blob/main/docs/build.md#android">{{android}} Android {{external}}</a>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap">
+    <a class="brand" href="#top"><img src="/icon.svg" width="23" height="23" alt="">Spoke</a>
+    <a href="https://github.com/alvinhhh/spoke/blob/main/docs/privacy.md">Privacy</a>
+    <a href="https://github.com/alvinhhh/spoke/blob/main/docs/support.md">Support</a>
+    <a href="/notices.txt">Licenses</a>
+    <a href="https://github.com/alvinhhh/spoke" aria-label="Spoke on GitHub">{{github}}</a>
+  </footer>
+  <dialog aria-label="Expanded screenshot">
+    <button aria-label="Close screenshot" autofocus>{{close}}</button>
+    <img alt="">
+    <div><button aria-label="Previous screenshot">{{left}}</button><span aria-live="polite"></span><button aria-label="Next screenshot">{{right}}</button></div>
+  </dialog>
+</body>
+</html>

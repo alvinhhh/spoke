@@ -5,14 +5,15 @@ import UIKit
 typealias IdentityPresenter = UIViewController
 #elseif os(macOS)
 import AppKit
-typealias IdentityPresenter = NSViewController
+typealias IdentityPresenter = NSWindow
 #endif
 
 #if canImport(MSAL)
 import MSAL
 #endif
-#if os(iOS) && canImport(GoogleSignIn)
+#if canImport(GoogleSignIn)
 import GoogleSignIn
+import GTMAppAuth
 #endif
 
 struct NativeToken: Sendable, CustomStringConvertible, CustomDebugStringConvertible {
@@ -39,10 +40,8 @@ protocol IdentityProviding {
     func microsoftSubjects(clientId: String) throws -> [String]
     func disconnectMicrosoft(clientId: String, subject: String) throws
     func discardGoogleSession()
-    #if os(iOS)
-    func signInGoogle(clientId: String, hint: String?, presenting: UIViewController) async throws -> NativeToken
-    func renewGoogle(clientId: String, subject: String, credential: Data) async throws -> NativeToken
-    #endif
+    func signInGoogle(clientId: String, hint: String?, presenting: IdentityPresenter) async throws -> NativeToken
+    func renewGoogle(clientId: String, subject: String, credential: Data, forceRefresh: Bool) async throws -> NativeToken
 }
 
 @MainActor
@@ -58,7 +57,7 @@ final class NativeIdentity: IdentityProviding {
             )
         }
         #endif
-        #if os(iOS) && canImport(GoogleSignIn)
+        #if canImport(GoogleSignIn)
         if let scheme = googleCallbackScheme, url.scheme?.lowercased() == scheme {
             return GIDSignIn.sharedInstance.handle(url)
         }
@@ -91,11 +90,14 @@ final class NativeIdentity: IdentityProviding {
             }
         }
         #endif
-        #if os(iOS) && canImport(GoogleSignIn)
+        #if canImport(GoogleSignIn)
         if failure.domain == GIDSignInError.errorDomain {
             switch failure.code {
             case GIDSignInError.canceled.rawValue: return .cancelled
-            case GIDSignInError.refreshTokenExpired.rawValue: return .interactionRequired
+            case GIDSignInError.keychain.rawValue: return .locked
+            case GIDSignInError.hasNoAuthInKeychain.rawValue, GIDSignInError.refreshTokenExpired.rawValue:
+                return .interactionRequired
+            case GIDSignInError.mismatchWithCurrentUser.rawValue: return .wrongAccount
             default: break
             }
         }
@@ -166,15 +168,31 @@ final class NativeIdentity: IdentityProviding {
     }
     #endif
 
+    #if os(macOS)
+    // MSAL needs an attached controller, but SwiftUI sheets can have just a content view.
+    static func microsoftPresenter(in window: NSWindow) throws
+        -> (viewController: NSViewController, detach: () -> Void) {
+        if let existing = window.contentViewController, existing.viewIfLoaded?.window === window {
+            return (existing, {})
+        }
+        guard let content = window.contentView else { throw MailFailure(code: "signInWindow") }
+        let anchor = NSViewController()
+        let view = NSView(frame: .zero)
+        anchor.view = view
+        content.addSubview(view, positioned: .below, relativeTo: nil)
+        return (anchor, { view.removeFromSuperview() })
+    }
+    #endif
+
     func signInMicrosoft(clientId: String, hint: String? = nil, presenting: IdentityPresenter) async throws -> NativeToken {
         #if os(macOS) && SPOKE_LOCAL_MAC
         guard Self.interactive == nil else { throw NativeIdentityError.busy }
-        guard Self.registered(LocalMicrosoft.scheme), let window = presenting.view.window else {
+        guard Self.registered(LocalMicrosoft.scheme) else {
             throw NativeIdentityError.configuration
         }
         Self.interactive = UUID()
         defer { Self.interactive = nil }
-        return try await LocalMicrosoft().signIn(clientId: clientId, hint: hint, window: window)
+        return try await LocalMicrosoft().signIn(clientId: clientId, hint: hint, window: presenting)
         #elseif canImport(MSAL)
         guard Self.interactive == nil else { throw NativeIdentityError.busy }
         let attempt = UUID()
@@ -183,7 +201,13 @@ final class NativeIdentity: IdentityProviding {
         do {
             try Task.checkCancellation()
             let app = try microsoft(clientId)
+            #if os(macOS)
+            let controller = try Self.microsoftPresenter(in: presenting)
+            defer { controller.detach() }
+            let web = MSALWebviewParameters(authPresentationViewController: controller.viewController)
+            #else
             let web = MSALWebviewParameters(authPresentationViewController: presenting)
+            #endif
             web.webviewType = .authenticationSession
             let request = MSALInteractiveTokenParameters(scopes: Self.graphScopes, webviewParameters: web)
             request.promptType = hint == nil ? .selectAccount : .promptIfNecessary
@@ -257,15 +281,14 @@ final class NativeIdentity: IdentityProviding {
         #endif
     }
 
-    // MARK: Google on iOS
+    // MARK: Google
 
     func discardGoogleSession() {
-        #if os(iOS) && canImport(GoogleSignIn)
-        if Self.interactive == nil { GIDSignIn.sharedInstance.signOut() }
+        #if canImport(GoogleSignIn)
+        if Self.googleCallbackScheme == nil { GIDSignIn.sharedInstance.signOut() }
         #endif
     }
 
-    #if os(iOS)
     #if canImport(GoogleSignIn)
     private static let gmailScope = "https://www.googleapis.com/auth/gmail.modify"
     private static var googleCallbackScheme: String?
@@ -291,19 +314,15 @@ final class NativeIdentity: IdentityProviding {
     }
     #endif
 
-    func signInGoogle(clientId: String, hint: String? = nil, presenting: UIViewController) async throws -> NativeToken {
+    func signInGoogle(clientId: String, hint: String? = nil, presenting: IdentityPresenter) async throws -> NativeToken {
         #if canImport(GoogleSignIn)
-        guard Self.interactive == nil else { throw NativeIdentityError.busy }
+        guard Self.googleCallbackScheme == nil else { throw NativeIdentityError.busy }
         let scheme = clientId.split(separator: ".").reversed().joined(separator: ".").lowercased()
         guard clientId.hasSuffix(".apps.googleusercontent.com"), Self.registered(scheme) else {
             throw NativeIdentityError.configuration
         }
-        Self.interactive = UUID()
         Self.googleCallbackScheme = scheme
-        defer {
-            Self.googleCallbackScheme = nil
-            Self.interactive = nil
-        }
+        defer { Self.googleCallbackScheme = nil }
         do {
             try Task.checkCancellation()
             let sdk = GIDSignIn.sharedInstance
@@ -321,14 +340,31 @@ final class NativeIdentity: IdentityProviding {
         #endif
     }
 
-    func renewGoogle(clientId: String, subject: String, credential: Data) async throws -> NativeToken {
+    func renewGoogle(clientId: String, subject: String, credential: Data, forceRefresh: Bool) async throws -> NativeToken {
         #if canImport(GoogleSignIn)
         do {
             try Task.checkCancellation()
-            guard let user = try NSKeyedUnarchiver.unarchivedObject(
+            guard let user = try? NSKeyedUnarchiver.unarchivedObject(
                 ofClass: GIDGoogleUser.self, from: credential
             ) else { throw NativeIdentityError.interactionRequired }
             try checkGoogle(user, clientId: clientId, subject: subject)
+            if forceRefresh {
+                // After a 401, the token's expiry alone cannot tell us whether it is valid.
+                // Refresh only the session decoded for this mailbox.
+                guard let session = user.fetcherAuthorizer as? GTMAppAuth.AuthSession else {
+                    throw NativeIdentityError.interactionRequired
+                }
+                session.authState.setNeedsTokenRefresh()
+                try await withCheckedThrowingContinuation { (done: CheckedContinuation<Void, Error>) in
+                    session.authState.performAction(freshTokens: { access, _, error in
+                        if let error { done.resume(throwing: error) }
+                        else if access?.isEmpty == false { done.resume() }
+                        else { done.resume(throwing: NativeIdentityError.interactionRequired) }
+                    }, additionalRefreshParameters: nil)
+                }
+                try Task.checkCancellation()
+                return try googleToken(user, clientId: clientId, subject: subject)
+            }
             let refreshed = try await user.refreshTokensIfNeeded()
             try Task.checkCancellation()
             return try googleToken(refreshed, clientId: clientId, subject: subject)
@@ -337,5 +373,4 @@ final class NativeIdentity: IdentityProviding {
         throw NativeIdentityError.unavailable
         #endif
     }
-    #endif
 }

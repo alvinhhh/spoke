@@ -109,13 +109,13 @@ private final class Desk: IdentityProviding, AccountEngine {
 
     var now = Date(timeIntervalSince1970: 1_000_000)
     var pick = "ana"
+    var googleRefreshes: [Bool] = []
     var cached = [String]()
     var perAccountCache = false
     var renewals: [Data?] = []
     var mailboxes = [MailAccount]()
     var rejected = Set<String>()
     var canForce = true
-    var address = "https://accounts.google.com/o/oauth2/v2/auth"
     var password = "app-password"
     var outgoingPassword: String?
     var servers = [String: MailServerSettings]()
@@ -149,7 +149,7 @@ private final class Desk: IdentityProviding, AccountEngine {
         let deadline = Date().addingTimeInterval(5)
         while held.contains(op) {
             guard Date() < deadline else { throw MailFailure(code: "stuck") }
-            if op != "renew" { try Task.checkCancellation() }
+            if op != "renew", op != "googleFinish" { try Task.checkCancellation() }
             await Task { try? await Task.sleep(for: .milliseconds(1)) }.value
         }
         try Task.checkCancellation()
@@ -165,9 +165,24 @@ private final class Desk: IdentityProviding, AccountEngine {
         return token
     }
 
-    private func grant(_ subject: String) -> AuthorizationTokens {
+    private func grant(_ subject: String) -> NativeToken {
         let token = issue(subject)
-        return AuthorizationTokens(accessToken: token.accessToken, refreshToken: "\(subject).refresh.\(issued)", expiresAt: token.expiresAt)
+        return NativeToken(accessToken: token.accessToken, subject: subject, expiresAt: token.expiresAt,
+                           credential: Data("\(subject).refresh.\(issued)".utf8))
+    }
+
+    func signInGoogle(clientId: String, hint: String?, presenting: IdentityPresenter) async throws -> NativeToken {
+        try await perform("googleStart", hint ?? "")
+        try await perform("googleFinish")
+        return grant(pick)
+    }
+
+    func renewGoogle(clientId: String, subject: String, credential: Data, forceRefresh: Bool) async throws -> NativeToken {
+        let cache = String(decoding: credential, as: UTF8.self)
+        googleRefreshes.append(forceRefresh)
+        try await perform("googleRefresh", cache)
+        guard cache.hasPrefix("\(subject).refresh.") else { throw NativeIdentityError.wrongAccount }
+        return grant(subject)
     }
 
     func signInMicrosoft(clientId: String, hint: String?, presenting: IdentityPresenter) async throws -> NativeToken {
@@ -234,10 +249,6 @@ private final class Desk: IdentityProviding, AccountEngine {
             mailboxes.removeAll { $0.id == detail }
             try refuse("removed")
             return Done()
-        case "googleStart": return ["url": address, "session": "session-\(calls(op).count)"]
-        case "googleFinish": return grant(pick)
-        case "googleRefresh": return grant(String(detail.prefix { $0 != "." }))
-        case "googleCancel": return Done()
         case "connectStandard":
             var settings = try JSONDecoder().decode(MailServerSettings.self, from: JSONSerialization.data(withJSONObject: request["settings"]!))
             settings.incomingHost = settings.incomingHost.lowercased()
@@ -273,8 +284,6 @@ final class AccountAccessTests: XCTestCase {
         smtpUsername: "ida", smtpHost: "smtp.example.test", smtpPort: 465, startTls: false)
     private let sample = MailAccount(
         id: "work", provider: .graph, email: "alex@example.test", name: "", aliases: [], signature: "", sample: true)
-    private var opened = [URL]()
-    private var canOpen = true
 
     override func tearDown() async throws { try? FileManager.default.removeItem(at: folder) }
 
@@ -289,8 +298,7 @@ final class AccountAccessTests: XCTestCase {
         _ = try vault.rootKey(createIfMissing: true)
         return AccountAccess(host: AccountHost(
             identity: desk, vault: vault,
-            client: { $0 == .gmail ? "google-client" : "microsoft-client" }, presenter: { NSViewController() }, now: { self.desk.now },
-            open: { self.opened.append($0); return self.canOpen }))
+            client: { $0 == .gmail ? "google-client" : "microsoft-client" }, presenter: { Self.hiddenWindow() }, now: { self.desk.now }))
     }
 
     @discardableResult
@@ -722,6 +730,41 @@ final class AccountAccessTests: XCTestCase {
         XCTAssertEqual(desk.cached, ["ana"])
     }
 
+    private static func hiddenWindow() -> NSWindow {
+        NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: true)
+    }
+
+    func testSignInCanUseTheSetupWindowWithoutAKeyWindowOrRootController() throws {
+        let setup = Self.hiddenWindow()
+        let other = Self.hiddenWindow()
+        XCTAssertTrue(try AccountHost.signInWindow(key: setup, main: other, visible: []) === setup)
+        XCTAssertTrue(try AccountHost.signInWindow(key: nil, main: setup, visible: [other]) === setup)
+        XCTAssertTrue(try AccountHost.signInWindow(key: nil, main: nil, visible: [setup]) === setup)
+        XCTAssertThrowsError(try AccountHost.signInWindow(key: nil, main: nil, visible: [])) {
+            XCTAssertEqual(($0 as? MailFailure)?.code, "signInWindow")
+        }
+        let root = try XCTUnwrap(setup.contentView)
+        let before = root.subviews
+        let anchor = try NativeIdentity.microsoftPresenter(in: setup)
+        XCTAssertTrue(anchor.viewController.view.window === setup)
+        XCTAssertTrue(setup.contentView === root)
+        anchor.detach()
+        XCTAssertEqual(root.subviews, before)
+        XCTAssertFalse(setup.isVisible)
+    }
+
+    func testSignInKeepsAnAttachedController() throws {
+        let setup = Self.hiddenWindow()
+        let controller = NSViewController()
+        controller.view = NSView(frame: setup.frame)
+        setup.contentViewController = controller
+        let anchor = try NativeIdentity.microsoftPresenter(in: setup)
+        XCTAssertTrue(anchor.viewController === controller)
+        anchor.detach()
+        XCTAssertTrue(controller.view.window === setup)
+        XCTAssertFalse(setup.isVisible)
+    }
+
     // MARK: Signing in through the browser
 
     func testCancellingABrowserSignInMakesRoomForTheNext() async throws {
@@ -738,26 +781,49 @@ final class AccountAccessTests: XCTestCase {
             let result = await code { try await attempt.value }
             XCTAssertEqual(result, "cancelled")
         }
-        XCTAssertEqual(opened.count, 1, "The first attempt ended before the browser opened")
+        XCTAssertEqual(desk.calls("googleFinish").count, 1)
+        XCTAssertTrue(desk.calls("connect").isEmpty)
 
         desk.held = []
         let gus = try await signIn(access, "gus")
         XCTAssertEqual(try record(gus)?["client"] as? String, "google-client")
-        XCTAssertEqual(desk.calls("googleCancel"), ["session-1", "session-2"])
+        XCTAssertEqual(try subject(gus), "gus")
+        XCTAssertTrue(desk.requests("googleStart").isEmpty)
+        XCTAssertTrue(desk.requests("googleFinish").isEmpty)
     }
 
-    func testABrowserThatCannotOpenEndsTheAttempt() async throws {
+    func testLegacyGoogleCredentialRequiresReconnectAndKeepsMail() async throws {
         let access = try launch()
-        let attempts = [("https://accounts.google.com/auth", false), ("https://accounts.google.test/auth", true), ("http://accounts.google.com/auth", true)]
-        for (address, opens) in attempts {
-            desk.address = address
-            canOpen = opens
-            let result = await code { try await signIn(access, "gus") }
-            XCTAssertEqual(result, "unavailable")
-        }
-        XCTAssertEqual(opened.map(\.absoluteString), ["https://accounts.google.com/auth"])
-        XCTAssertEqual(desk.calls("googleCancel"), ["session-1", "session-2", "session-3"])
-        XCTAssertEqual(desk.calls("googleFinish"), [])
+        let gus = try await signIn(access, "gus")
+        var old = try XCTUnwrap(record(gus))
+        old["client"] = "previous-desktop-client"
+        old["subject"] = ""
+        old["credential"] = Data("legacy-refresh".utf8).base64EncodedString()
+        try vault().store(accountId: gus.id, value: JSONSerialization.data(withJSONObject: old))
+        let again = try launch()
+        let failure = await code { try await again.access(gus, engine: desk) }
+        XCTAssertEqual(failure, "unauthorized")
+        XCTAssertTrue(desk.calls("googleRefresh").isEmpty)
+        XCTAssertEqual(try secret(gus), "legacy-refresh")
+        let other = await code { try await signIn(again, "hal", existing: gus) }
+        XCTAssertEqual(other, "wrongAccount")
+        XCTAssertEqual(try secret(gus), "legacy-refresh")
+        let same = try await signIn(again, "gus", existing: gus)
+        XCTAssertEqual(same, gus)
+        XCTAssertEqual(try subject(gus), "gus")
+        XCTAssertEqual(desk.mailboxes, [gus])
+        XCTAssertTrue(desk.requests("googleRefresh").isEmpty)
+    }
+
+    func testGoogleSignInRejectsAnUnexpectedSubjectBeforeContactingMail() async throws {
+        let access = try launch()
+        let gus = try await signIn(access, "gus")
+        let old = try secret(gus)
+        let attempts = desk.calls("connect")
+        let failure = await code { try await signIn(access, "hal", existing: gus) }
+        XCTAssertEqual(failure, "wrongAccount")
+        XCTAssertEqual(desk.calls("connect"), attempts)
+        XCTAssertEqual(try secret(gus), old)
     }
 
     func testServerSetupHintsTheAddressButOnlyBindsTheAuthorizedMailbox() async throws {
@@ -770,6 +836,22 @@ final class AccountAccessTests: XCTestCase {
             _ = try await access.connect(provider, engine: desk, existing: account, loginHint: "ignored@example.test")
             XCTAssertEqual(desk.calls(operation), ["alias@example.test", account.email])
         }
+    }
+
+    func testGoogleChoosingAnExistingAccountDoesNotReplaceItsSession() async throws {
+        let access = try launch()
+        let gus = try await signIn(access, "gus")
+        let first = try secret(gus)
+        let duplicate = await code {
+            try await access.connect(.gmail, engine: desk, loginHint: "hal@example.test")
+        }
+        XCTAssertEqual(duplicate, "googleAlreadyConnected")
+        XCTAssertEqual(desk.mailboxes, [gus])
+        XCTAssertEqual(try secret(gus), first)
+        XCTAssertTrue(desk.calls("remove").isEmpty)
+        let hal = try await signIn(access, "hal")
+        XCTAssertEqual(desk.mailboxes, [gus, hal])
+        XCTAssertEqual(try secret(gus), first)
     }
 
     func testReconnectingStaysWithTheSameGoogleAccount() async throws {
@@ -1366,7 +1448,7 @@ final class AccountAccessTests: XCTestCase {
 
     func testRequestsNeverPrintTheirSecrets() throws {
         let password = try XCTUnwrap(MailPassword(incoming: "secret-in", outgoing: "secret-out"))
-        let request = MailRequest(op: "syncStandard", token: "secret", refreshToken: "secret", appPassword: password)
+        let request = MailRequest(op: "syncStandard", token: "secret", appPassword: password)
         var dumped = ""
         dump(request, to: &dumped)
         for text in ["\(request)", String(reflecting: request), dumped] {
@@ -1484,6 +1566,19 @@ final class AccountAccessTests: XCTestCase {
         XCTAssertNil(try record(gus))
         let result = await code { try await access.access(gus, engine: desk) }
         XCTAssertEqual(result, "unauthorized")
+    }
+
+    func testOnlyARefusedGoogleTokenForcesRenewal() async throws {
+        let access = try launch()
+        let account = try await signIn(access, "gus")
+        access.invalidate(account.id)
+        let refreshed = try await access.access(account, engine: desk)
+        XCTAssertEqual(refreshed, "gus.2")
+        _ = try await access.access(account, engine: desk)
+        expireTokens()
+        _ = try await access.access(account, engine: desk)
+        XCTAssertEqual(desk.googleRefreshes, [true, false])
+        XCTAssertEqual(try secret(account), "gus.refresh.3")
     }
 
     func testARefusedTokenIsRefreshedOnce() async throws {

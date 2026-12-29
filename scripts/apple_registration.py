@@ -50,13 +50,11 @@ def check(platform, configuration, env, app=None):
     if google:
         require(len(google) <= 256 and re.fullmatch(r"[0-9]+-[A-Za-z0-9_-]+\.apps\.googleusercontent\.com", google),
                 "Invalid public Google client ID.")
-    if ios and (google or reverse):
+    if google or reverse:
         require(google and reverse == ".".join(reversed(google.split("."))),
-                "The iOS callback scheme must be the Google client ID with its components reversed.")
+                "The Google callback scheme must be the client ID with its components reversed.")
         require(re.fullmatch(r"[A-Za-z][A-Za-z0-9+.-]*", reverse),
-                "The Google client ID produces an invalid iOS callback scheme.")
-    if not ios:
-        require(not reverse, "Only iOS builds use a reversed Google client ID.")
+                "The Google client ID produces an invalid callback scheme.")
     if app is None:
         return
     bundle = Path(app) if ios else Path(app) / "Contents"
@@ -64,12 +62,14 @@ def check(platform, configuration, env, app=None):
         info = plistlib.load(file)
     identifier = "org.spoke.mail" if ios else "org.spoke.mail.mac"
     require(info.get("CFBundleIdentifier") == identifier, "Unexpected application identifier.")
-    require(info.get("SpokeMicrosoftClientID") == microsoft and info.get("SpokeGoogleClientID") == google,
+    require(info.get("SpokeMicrosoftClientID") == microsoft and info.get("SpokeGoogleClientID") == google
+            and info.get("GIDClientID", "") == google,
             "The built application did not receive the expected public client IDs.")
     schemes = [s for item in info.get("CFBundleURLTypes", []) for s in item.get("CFBundleURLSchemes", [])]
     require(schemes.count("msauth." + identifier) == 1, "Missing or repeated Microsoft callback scheme.")
-    if ios and google:
-        require(schemes.count(reverse) == 1, "Missing or repeated iOS Google callback scheme.")
+    google_schemes = [s for s in schemes if s.lower().startswith("com.googleusercontent.apps.")]
+    require(google_schemes == ([reverse] if google else []),
+            "Missing, repeated or unexpected Google callback scheme.")
     require((bundle / "Frameworks/MSAL.framework/MSAL").is_file(), "The MSAL framework is missing.")
     if not ios:
         helper = bundle / "MacOS/spoke-signin"

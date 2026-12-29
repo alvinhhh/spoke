@@ -4,6 +4,9 @@ packages:
   MSAL:
     url: https://github.com/AzureAD/microsoft-authentication-library-for-objc.git
     exactVersion: 2.19.2
+  GTMAppAuth:
+    url: https://github.com/google/GTMAppAuth.git
+    exactVersion: 6.1.0
   GoogleSignIn:
     url: https://github.com/google/GoogleSignIn-iOS.git
     exactVersion: 10.1.0
@@ -18,6 +21,10 @@ targets:
     dependencies:
       - package: MSAL
         product: MSAL
+      - package: GoogleSignIn
+        product: GoogleSignIn
+      - package: GTMAppAuth
+        product: GTMAppAuth
   SpokeMobile:
     settings:
       base:
@@ -27,3 +34,5 @@ targets:
         product: MSAL
       - package: GoogleSignIn
         product: GoogleSignIn
+      - package: GTMAppAuth
+        product: GTMAppAuth

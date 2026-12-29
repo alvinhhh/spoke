@@ -305,7 +305,12 @@ fn parse_token(status: u16, data: &[u8], previous: Option<&str>) -> Result<Value
             let problem = serde_json::from_slice::<Value>(data).unwrap_or(Value::Null);
             return Err(match problem["error"].as_str() {
                 Some("invalid_client" | "unauthorized_client") => Error::GoogleClient,
-                Some("invalid_request") => Error::GoogleRequest,
+                Some("invalid_request") => match problem["error_description"].as_str() {
+                    Some("client_secret is missing" | "client_secret is missing.") => {
+                        Error::GoogleClient
+                    }
+                    _ => Error::GoogleRequest,
+                },
                 Some("invalid_grant") => Error::Unauthorized,
                 Some("access_denied" | "insufficient_scope") => Error::Denied,
                 Some("temporarily_unavailable" | "server_error") => Error::Offline,
@@ -516,6 +521,29 @@ mod tests {
             .unwrap();
             for previous in [None, Some("previous")] {
                 let error = parse_token(status, &data, previous).unwrap_err();
+                assert_eq!(error.to_string(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn both_grants_recognize_only_exact_missing_client_secret_descriptions() {
+        for (description, expected) in [
+            ("client_secret is missing", "googleClient"),
+            ("client_secret is missing.", "googleClient"),
+            ("client_id is missing.", "googleRequest"),
+            ("client_secret is missing..", "googleRequest"),
+            ("client_secret is missing ", "googleRequest"),
+            ("client_secret is missing.\nprivate detail", "googleRequest"),
+            ("private detail: client_secret is missing", "googleRequest"),
+        ] {
+            let data = serde_json::to_vec(&json!({
+                "error": "invalid_request",
+                "error_description": description,
+            }))
+            .unwrap();
+            for previous in [None, Some("previous")] {
+                let error = parse_token(400, &data, previous).unwrap_err();
                 assert_eq!(error.to_string(), expected);
             }
         }

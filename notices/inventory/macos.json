@@ -2,7 +2,7 @@
   "app": "macos",
   "target": "aarch64-apple-darwin",
   "license": "Apache-2.0",
-  "bundle_sha256": "80fdee12dfa50e2c67bd96656e8d27579067bd4057de661d73eb42c21b4b7a65",
+  "bundle_sha256": "0d2d429ecc3fc2db4571e0e0254a52e6eeaa0400f5e206abcac929979ad01020",
   "open": [],
   "parts": [
     {"kind": "native", "name": "SQLCipher", "version": "4.14.0", "license": "BSD-3-Clause", "used": "BSD-3-Clause", "note": "Copyright (c) 2008-2026, ZETETIC, LLC", "source": "https://www.zetetic.net/sqlcipher/license/", "texts": ["69ae5d997c788cd0", "a99e30ce1e4a77e2", "1f047ef96b4cb5a2"]},
@@ -200,6 +200,13 @@
     {"kind": "std", "name": "object", "version": "0.39.1", "license": "Apache-2.0 OR MIT", "used": "Apache-2.0", "source": "https://github.com/gimli-rs/object", "texts": ["0ffddef9e48f8a09"], "pinned": false},
     {"kind": "std", "name": "rustc-demangle", "version": "0.1.28", "license": "MIT/Apache-2.0", "used": "Apache-2.0", "source": "https://github.com/rust-lang/rustc-demangle", "texts": ["0ffddef9e48f8a09"], "pinned": false},
     {"kind": "std", "name": "std", "version": "1.100.0", "license": "MIT OR Apache-2.0", "used": "Apache-2.0 AND MIT AND Apache-2.0 WITH LLVM-exception AND Unicode-3.0", "note": "Includes compiler-builtins, libm and Unicode character tables, which carry their own licenses.", "source": "https://github.com/rust-lang/rust/tree/1.100.0/library", "texts": ["0ffddef9e48f8a09", "202b023c381ca3ea", "d6ef68a38b1b79c8", "49ecbe41bbc86dc1"], "pinned": false},
-    {"kind": "swift", "name": "MSAL", "version": "2.19.2", "license": "MIT", "used": "MIT", "note": "Includes IdentityCore at 6690a6aa4210ed84dbaebabdbc84c182ca47b9bc.", "source": "https://github.com/AzureAD/microsoft-authentication-library-for-objc", "texts": ["50da1661589023a2", "4ba5a40d46aac411"]}
+    {"kind": "swift", "name": "AppAuth", "version": "3.1.0", "license": "Apache-2.0", "used": "Apache-2.0", "source": "https://github.com/openid/AppAuth-iOS", "texts": ["0ffddef9e48f8a09"]},
+    {"kind": "swift", "name": "AppCheckCore", "version": "12.1.0", "license": "Apache-2.0", "used": "Apache-2.0", "source": "https://github.com/google/app-check", "texts": ["0ffddef9e48f8a09"]},
+    {"kind": "swift", "name": "GoogleSignIn", "version": "10.1.0", "license": "Apache-2.0", "used": "Apache-2.0", "source": "https://github.com/google/GoogleSignIn-iOS", "texts": ["0ffddef9e48f8a09"]},
+    {"kind": "swift", "name": "GoogleUtilities", "version": "8.1.6", "license": "Apache-2.0 AND MIT", "used": "Apache-2.0 AND MIT", "source": "https://github.com/google/GoogleUtilities", "texts": ["0ffddef9e48f8a09", "9aa4903cf7835a02"]},
+    {"kind": "swift", "name": "GTMAppAuth", "version": "6.1.0", "license": "Apache-2.0", "used": "Apache-2.0", "source": "https://github.com/google/GTMAppAuth", "texts": ["0ffddef9e48f8a09"]},
+    {"kind": "swift", "name": "GTMSessionFetcher", "version": "5.3.1", "license": "Apache-2.0", "used": "Apache-2.0", "source": "https://github.com/google/gtm-session-fetcher", "texts": ["0ffddef9e48f8a09"]},
+    {"kind": "swift", "name": "MSAL", "version": "2.19.2", "license": "MIT", "used": "MIT", "note": "Includes IdentityCore at 6690a6aa4210ed84dbaebabdbc84c182ca47b9bc.", "source": "https://github.com/AzureAD/microsoft-authentication-library-for-objc", "texts": ["50da1661589023a2", "4ba5a40d46aac411"]},
+    {"kind": "swift", "name": "RecaptchaInterop", "version": "101.0.0", "license": "Apache-2.0", "used": "Apache-2.0", "source": "https://github.com/google/interop-ios-for-google-sdks", "texts": ["0ffddef9e48f8a09"]}
   ]
 }

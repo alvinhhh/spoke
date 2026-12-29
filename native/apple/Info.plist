@@ -24,6 +24,7 @@
     <key>SpokeBenchmarkBuild</key><string>$(SPOKE_BENCHMARK_BUILD)</string>
     <key>SpokeBenchmarkFixture</key><string>$(SPOKE_BENCHMARK_FIXTURE)</string>
     <key>SpokeGoogleClientID</key><string>$(SPOKE_GOOGLE_CLIENT_ID)</string>
+    <key>GIDClientID</key><string>$(SPOKE_GOOGLE_CLIENT_ID)</string>
     <key>SpokeMicrosoftClientID</key><string>$(SPOKE_MICROSOFT_CLIENT_ID)</string>
     <key>CFBundleURLTypes</key>
     <array>

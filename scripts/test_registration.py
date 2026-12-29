@@ -9,17 +9,33 @@ from apple_registration import check
 
 
 def settings(ios=False):
-    google = "123456-" + "example.apps.googleusercontent.com"
-    values = dict(
+    suffix = "mobile" if ios else "mac"
+    google = f"123456-{suffix}.apps.googleusercontent.com"
+    return dict(
         SPOKE_DISTRIBUTION="1",
         SPOKE_APPLE_SPEC="registered.yml",
         SPOKE_GOOGLE_CLIENT_ID=google,
+        SPOKE_GOOGLE_REVERSE_ID=f"com.googleusercontent.apps.123456-{suffix}",
         SPOKE_MICROSOFT_CLIENT_ID="a0000000-0000-4000-8000-000000000001",
         DEVELOPMENT_TEAM="TESTSIGN01",
     )
-    if ios:
-        values["SPOKE_GOOGLE_REVERSE_ID"] = ".".join(reversed(google.split(".")))
-    return values
+
+
+def app_info(ios, env):
+    template = (Path(__file__).resolve().parents[1] / "native/apple/Info.plist").read_text()
+    values = {
+        "PRODUCT_BUNDLE_IDENTIFIER": "org.spoke.mail" if ios else "org.spoke.mail.mac",
+        "EXECUTABLE_NAME": "Spoke",
+        "SPOKE_GOOGLE_CLIENT_ID": "",
+        "SPOKE_GOOGLE_REVERSE_ID": "org.spoke.mail.unregistered",
+        "SPOKE_MICROSOFT_CLIENT_ID": "",
+        "SPOKE_BENCHMARK_BUILD": "",
+        "SPOKE_BENCHMARK_FIXTURE": "",
+        **env,
+    }
+    for key, value in values.items():
+        template = template.replace(f"$({key})", value)
+    return plistlib.loads(template.encode())
 
 
 class RegistrationTests(unittest.TestCase):
@@ -73,18 +89,54 @@ class RegistrationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             check("macos", "Debug", {"SPOKE_GOOGLE_CLIENT_ID": settings()["SPOKE_GOOGLE_CLIENT_ID"]})
 
-    def test_callbacks_are_platform_specific(self):
-        with self.assertRaises(ValueError):
-            check("ios", "Release", settings())
-        with self.assertRaises(ValueError):
-            check("ios", "Release", {**settings(True), "SPOKE_GOOGLE_REVERSE_ID": "com.example.wrong"})
-        env = settings(True)
-        env["SPOKE_GOOGLE_CLIENT_ID"] = "123-invalid_scheme.apps.googleusercontent.com"
-        env["SPOKE_GOOGLE_REVERSE_ID"] = ".".join(reversed(env["SPOKE_GOOGLE_CLIENT_ID"].split(".")))
-        with self.assertRaisesRegex(ValueError, "scheme"):
-            check("ios", "Release", env)
-        with self.assertRaises(ValueError):
-            check("macos", "Release", settings(True))
+    def test_google_callback_must_match_the_selected_client(self):
+        for platform in ("macos", "ios", "simulator"):
+            ios = platform != "macos"
+            env = {**settings(ios), "SPOKE_DISTRIBUTION": "0"}
+            check(platform, "Debug", env)
+            for change in (
+                {"SPOKE_GOOGLE_REVERSE_ID": ""},
+                {"SPOKE_GOOGLE_REVERSE_ID": settings(not ios)["SPOKE_GOOGLE_REVERSE_ID"]},
+                {"SPOKE_GOOGLE_CLIENT_ID": ""},
+                {"SPOKE_GOOGLE_CLIENT_ID": "123-invalid_scheme.apps.googleusercontent.com",
+                 "SPOKE_GOOGLE_REVERSE_ID": "com.googleusercontent.apps.123-invalid_scheme"},
+            ):
+                with self.subTest(platform=platform, change=change), self.assertRaisesRegex(ValueError, "scheme"):
+                    check(platform, "Debug", {**env, **change})
+
+    def test_single_provider_development_bundles(self):
+        for platform in ("macos", "ios", "simulator"):
+            ios = platform != "macos"
+            for google in (True, False):
+                env = settings(ios)
+                if google:
+                    del env["SPOKE_MICROSOFT_CLIENT_ID"]
+                else:
+                    del env["SPOKE_GOOGLE_CLIENT_ID"], env["SPOKE_GOOGLE_REVERSE_ID"]
+                with self.subTest(platform=platform, google=google), self.assertRaisesRegex(ValueError, "Both"):
+                    check("ios" if ios else "macos", "Release", env)
+                env["SPOKE_DISTRIBUTION"] = "0"
+                with self.subTest(platform=platform, google=google), tempfile.TemporaryDirectory() as directory:
+                    app = Path(directory) / "Spoke.app"
+                    bundle = app if ios else app / "Contents"
+                    framework = bundle / "Frameworks/MSAL.framework/MSAL"
+                    framework.parent.mkdir(parents=True)
+                    framework.write_bytes(b"test")
+                    if not ios and not google:
+                        helper = bundle / "MacOS/spoke-signin"
+                        helper.parent.mkdir()
+                        helper.write_bytes(b"test")
+                        helper.chmod(0o755)
+                        (bundle / "Resources").mkdir()
+                        (bundle / "Resources/LocalSignInNotices.txt").write_bytes(b"test")
+                    info = app_info(ios, env)
+                    (bundle / "Info.plist").write_bytes(plistlib.dumps(info))
+                    check(platform, "Debug", env, app)
+                    stale = settings(not ios)["SPOKE_GOOGLE_REVERSE_ID"]
+                    info["CFBundleURLTypes"].append({"CFBundleURLSchemes": [stale]})
+                    (bundle / "Info.plist").write_bytes(plistlib.dumps(info))
+                    with self.assertRaisesRegex(ValueError, "Google callback"):
+                        check(platform, "Debug", env, app)
 
     def test_check_finished_app_not_just_build_settings(self):
         for ios in (False, True):
@@ -94,17 +146,8 @@ class RegistrationTests(unittest.TestCase):
                 bundle = app if ios else app / "Contents"
                 resources = bundle if ios else bundle / "Resources"
                 resources.mkdir(parents=True)
-                identifier = "org.spoke.mail" if ios else "org.spoke.mail.mac"
-                schemes = ["msauth." + identifier]
-                if ios:
-                    schemes.append(env["SPOKE_GOOGLE_REVERSE_ID"])
-                info = dict(
-                    CFBundleIdentifier=identifier,
-                    CFBundleExecutable="Spoke",
-                    CFBundleURLTypes=[dict(CFBundleURLSchemes=schemes)],
-                    SpokeGoogleClientID=env["SPOKE_GOOGLE_CLIENT_ID"],
-                    SpokeMicrosoftClientID=env["SPOKE_MICROSOFT_CLIENT_ID"],
-                )
+                info = app_info(ios, env)
+                schemes = ["msauth." + info["CFBundleIdentifier"], env["SPOKE_GOOGLE_REVERSE_ID"]]
 
                 def verify(**replace):
                     (bundle / "Info.plist").write_bytes(plistlib.dumps({**info, **replace}))
@@ -160,9 +203,11 @@ class RegistrationTests(unittest.TestCase):
                 for patch in (
                     {"CFBundleExecutable": "Test"},
                     {"SpokeGoogleClientID": ""}, {"SpokeMicrosoftClientID": "unexpected"},
+                    {"GIDClientID": settings(not ios)["SPOKE_GOOGLE_CLIENT_ID"]},
                     {"SpokeBenchmarkBuild": "test"}, {"SpokeBenchmarkFixture": "test"},
                     {"CFBundleIdentifier": "org.spoke.mail.sample"},
                     {"CFBundleURLTypes": [{"CFBundleURLSchemes": schemes + schemes}]},
+                    {"CFBundleURLTypes": [{"CFBundleURLSchemes": schemes + schemes[1:]}]},
                     {"CFBundleURLTypes": [{"CFBundleURLSchemes": schemes[:-1]}]},
                 ):
                     with self.subTest(patch=patch), self.assertRaises(ValueError):

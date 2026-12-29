@@ -221,6 +221,8 @@ private struct NoIdentity: IdentityProviding {
     func microsoftSubjects(clientId: String) throws -> [String] { [] }
     func disconnectMicrosoft(clientId: String, subject: String) throws {}
     func discardGoogleSession() {}
+    func signInGoogle(clientId: String, hint: String?, presenting: IdentityPresenter) async throws -> NativeToken { throw MailFailure(code: "unavailable") }
+    func renewGoogle(clientId: String, subject: String, credential: Data, forceRefresh: Bool) async throws -> NativeToken { throw MailFailure(code: "unavailable") }
 }
 
 /// Uses the real library with sample mail in a folder of its own. The only server is the one above.

@@ -1066,11 +1066,46 @@ std 1.100.0
 Swift packages, in builds with Google or Microsoft sign-in
 ----------------------------------------------------------
 
+AppAuth 3.1.0
+  License: Apache-2.0
+  https://github.com/openid/AppAuth-iOS
+  Texts: 1
+
+AppCheckCore 12.1.0
+  License: Apache-2.0
+  https://github.com/google/app-check
+  Texts: 1
+
+GoogleSignIn 10.1.0
+  License: Apache-2.0
+  https://github.com/google/GoogleSignIn-iOS
+  Texts: 1
+
+GoogleUtilities 8.1.6
+  License: Apache-2.0 AND MIT
+  https://github.com/google/GoogleUtilities
+  Texts: 1, 58
+
+GTMAppAuth 6.1.0
+  License: Apache-2.0
+  https://github.com/google/GTMAppAuth
+  Texts: 1
+
+GTMSessionFetcher 5.3.1
+  License: Apache-2.0
+  https://github.com/google/gtm-session-fetcher
+  Texts: 1
+
 MSAL 2.19.2
   License: MIT
   Includes IdentityCore at 6690a6aa4210ed84dbaebabdbc84c182ca47b9bc.
   https://github.com/AzureAD/microsoft-authentication-library-for-objc
-  Texts: 58-59
+  Texts: 59-60
+
+RecaptchaInterop 101.0.0
+  License: Apache-2.0
+  https://github.com/google/interop-ios-for-google-sdks
+  Texts: 1
 
 Texts
 ========================================================================
@@ -3019,7 +3054,35 @@ Additionally, some source files may contain comments with specific copyrights
 or licenses.
 
 
-Text 58: microsoft-mit license
+Text 58: googleutilities license
+------------------------------------------------------------------------
+
+[The Apache License, Version 2.0 stands here. It is reproduced as text 1.]
+
+================================================================================
+
+Copyright (c) 2017 Landon J. Fuller <landon@landonf.org>
+All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR
+COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
+IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
+CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+
+Text 59: microsoft-mit license
 ------------------------------------------------------------------------
 
 MIT License
@@ -3045,7 +3108,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 
-Text 59: msal-common license
+Text 60: msal-common license
 ------------------------------------------------------------------------
 
     MIT License

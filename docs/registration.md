@@ -8,7 +8,7 @@ Source builds omit OAuth client IDs by default. [IMAP, POP3 and SMTP](mail-serve
 
 1. In [Google Cloud](https://console.cloud.google.com/), enable the [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com) in a development project. In [Google Auth Platform](https://console.cloud.google.com/auth/overview), enter the support and developer contact addresses. Select **External**, keep the project in **Testing**, and add the test accounts. Configure [scopes and clients](#clients).
 2. In [Microsoft Entra](https://entra.microsoft.com/), create one [public client](#registration) for all four platforms. Use the **Application (client) ID**. Check the saved redirects against the [platform table](#registration-values).
-3. Configure the [build](#building-with-client-ids) with the two Google desktop client IDs, the iOS client ID and its reversed scheme, the registered Android signing certificate hash and the Microsoft client ID. Keep signing keys and credential downloads out of the repository.
+3. Configure the [build](#building-with-client-ids) with the Windows desktop client ID, separate Apple client IDs and their reversed schemes, the registered Android signing certificate hash and the Microsoft client ID. Keep signing keys and credential downloads out of the repository.
 4. Use dedicated test mailboxes for [sign-in and renewal](#live-checks). The [test matrix](verification.md) distinguishes simulated callbacks from live provider tests.
 
 The [privacy](privacy.md) and [support](support.md) pages on GitHub cover development builds. Public verification requires project-owned URLs.
@@ -29,14 +29,14 @@ The [privacy](privacy.md) and [support](support.md) pages on GitHub cover develo
 | | macOS | iPhone and iPad | Android | Windows |
 | --- | --- | --- | --- | --- |
 | App identifier | `org.spoke.mail.mac` | `org.spoke.mail` | `org.spoke.mail` | None |
-| Google client type | Desktop app | iOS | Android | Desktop app |
-| Google redirect | `http://127.0.0.1:<random port>/`, not registered | Reversed client ID as a URL scheme | None. Google checks the package name and certificate | Same as macOS |
+| Google client type | iOS | iOS | Android | Desktop app |
+| Google redirect | Reversed Mac client ID | Reversed iOS client ID | None. Google checks the package name and certificate | `http://127.0.0.1:<random port>/`, assigned at sign-in |
 | Microsoft platform | iOS / macOS | iOS / macOS | Android | Mobile and desktop applications |
 | Microsoft redirect | `msauth.org.spoke.mail.mac://auth` | `msauth.org.spoke.mail://auth` | `msauth://org.spoke.mail/<URL-encoded signature>` | `http://localhost` |
 | Certificate that sign-in depends on | Team signature with a provisioning profile, for the keychain | Same | SHA-1 of the key that signs the installed app | None |
 
 - Every app uses the same Microsoft client ID. One registration can hold all four redirects.
-- Google wants [a client for each platform](https://developers.google.com/identity/protocols/oauth2/policies), so macOS and Windows each get a Desktop client.
+- Choose the [iOS application type](https://developers.google.com/identity/sign-in/ios/start-integrating) for each Apple bundle. Enter its exact bundle ID and team. Reverse the components of each client ID for its URL scheme.
 - For a direct [Android download](../native/android/README.md#direct-download-apk), use the SHA-1 of the certificate that signs the APK. Register a Google Android client for that fingerprint and package. Keep the debug client separate. Back up the [release keystore](https://developer.android.com/studio/publish/app-signing) and its password separately. Future updates use this key.
 - In Microsoft Entra, add an Android platform with the same package and the Base64 signature hash. Keep the other redirects. Spoke uses one [MSAL](https://learn.microsoft.com/en-us/entra/msal/android/msal-configuration) redirect per build and disables broker sign-in. Use the raw Base64 value in the build settings. Encode it once in the redirect URI.
 - If using [Play App Signing](https://support.google.com/googleplay/android-developer/answer/9842756), register the certificate on the installed app. It can differ from the upload certificate.
@@ -54,18 +54,18 @@ For the code behind these values, see [Apple](../native/apple/Identity.md), [And
 ### Clients
 
 1. Create a production project and a separate development project. Google [requires the split](https://developers.google.com/identity/protocols/oauth2/policies).
-2. Enable the Gmail API, choose **External**, and declare `openid`, `email` and `https://www.googleapis.com/auth/gmail.modify`. The iOS SDK also requests `profile`. Google lists the email and profile scopes as `userinfo.email` and `userinfo.profile` in [Data Access](https://developers.google.com/workspace/guides/configure-oauth-consent).
-3. Create the clients from the table. Google shows a client secret [only once](https://support.google.com/cloud/answer/15549257), so keep the Desktop ones in the project's password manager. Spoke does not use them today.
+2. Enable the Gmail API, choose **External**, and declare `openid`, `email` and `https://www.googleapis.com/auth/gmail.modify`. The Google SDK on Apple devices also requests `profile`. Google lists the email and profile scopes as `userinfo.email` and `userinfo.profile` in [Data Access](https://developers.google.com/workspace/guides/configure-oauth-consent).
+3. Create the clients from the table. Google shows a client secret [only once](https://support.google.com/cloud/answer/15549257), so keep the Windows client secret in the project's password manager. Spoke does not use it.
 
-`gmail.modify` covers reading, changing, drafting and sending mail, and the mailbox address. `openid` lets the engine read the permanent account ID, `sub`, because [an address can change](https://developers.google.com/identity/openid-connect/openid-connect). The desktop and Android flows ask for `email` alongside `openid` as in Google's [basic request](https://developers.google.com/identity/openid-connect/openid-connect#sendauthrequest). On iPhone, Google's library requests the basic profile. Test each platform with a reassigned address and a denied mail scope.
+`gmail.modify` covers reading, changing, drafting and sending mail, and the mailbox address. `openid` lets the engine read the permanent account ID, `sub`, because [an address can change](https://developers.google.com/identity/openid-connect/openid-connect). The Windows and Android flows ask for `email` alongside `openid` as in Google's [basic request](https://developers.google.com/identity/openid-connect/openid-connect#sendauthrequest). On Apple devices, Google's library requests the basic profile. Test each platform with a reassigned address and a denied mail scope.
 
 Together they bring up Google's [checkbox screen](https://developers.google.com/identity/protocols/oauth2/resources/granular-permissions), where someone can continue without ticking Gmail. Spoke treats that as denied access. Its message should say to sign in again and tick the box.
 
 ### Desktop client secret
 
-**Open.** On macOS and Windows, Spoke uses PKCE and sends no `client_secret`. Google's [installed-app guide](https://developers.google.com/identity/protocols/oauth2/native-app) marks the field optional. For renewal, it exempts Android, iOS and Chrome clients by name, but not Desktop ones. Developers [report](https://discuss.google.dev/t/desktop-oauth-pkce-exchange-returns-invalid-request-after-successful-loopback-callback-with-no-client-secret/390526) that new Desktop clients fail with `client_secret is missing`.
+**Open.** On Windows, Spoke uses PKCE and sends no `client_secret`. Google's [installed-app guide](https://developers.google.com/identity/protocols/oauth2/native-app) marks the field optional. For renewal, it exempts Android, iOS and Chrome clients by name, but not Desktop ones. Developers [report](https://discuss.google.dev/t/desktop-oauth-pkce-exchange-returns-invalid-request-after-successful-loopback-callback-with-no-client-secret/390526) that new Desktop clients fail with `client_secret is missing`.
 
-Test initial authorization and renewal separately on both platforms with a dedicated test mailbox. If Google rejects a request, record the platform, the failing step and the provider error code. Leave the affected sign-in flow out of the release until both steps work. Keep client secrets out of the apps, build configuration and repository. Do not include a callback URL, request body, grant or token in a bug report.
+Test initial authorization and renewal separately on Windows with a dedicated test mailbox. If Google rejects a request, record the platform, the failing step and the provider error code. Leave the affected sign-in flow out of the release until both steps work. Keep client secrets out of the apps, build configuration and repository. Do not include a callback URL, request body, grant or token in a bug report.
 
 ### Sending addresses
 
@@ -173,18 +173,18 @@ All clients describe mail access and the local copy before sign-in. Verify the d
 
 Keep the IDs in a private build environment. Google's [API terms](https://developers.google.com/terms) do not allow them in open source projects. Build the engine first with `scripts/build-rust.sh` for Apple and Android, or `native/windows/build-engine.ps1` on Windows. Configured development builds have been packaged for all four platforms. Live sign-in and renewal still need provider test accounts.
 
-For development, omit `SPOKE_DISTRIBUTION=1`, `-Pspoke.distribution=true` and `-Distribution`. Use `:app:assembleDebug` for the Android debug certificate. Both desktop launchers accept the public client IDs through `SPOKE_GOOGLE_CLIENT_ID` and `SPOKE_MICROSOFT_CLIENT_ID`. Use the Google client for the target platform.
+For development, omit `SPOKE_DISTRIBUTION=1`, `-Pspoke.distribution=true` and `-Distribution`. Use `:app:assembleDebug` for the Android debug certificate. Pass public client IDs to the build through `SPOKE_GOOGLE_CLIENT_ID` and `SPOKE_MICROSOFT_CLIENT_ID`. Use the Google client for the target platform.
 
 ### Local Mac build
 
-With the Mac desktop Google ID and the Microsoft application ID in the build environment, install the .NET 11 SDK and run
+For Microsoft sign-in, set `SPOKE_MICROSOFT_CLIENT_ID` and install the .NET 11 SDK. Leave both Google settings unset for an ad hoc build.
 
 ```sh
 scripts/build-rust.sh macos release
 SPOKE_APPLE_SPEC=registered.yml SPOKE_DISTRIBUTION=0 scripts/build-apple.sh macos Release
 ```
 
-Open `target/apple-Release/Build/Products/Release/Spoke.app`. This build uses the [local sign-in helper](../native/apple/Identity.md#local-mac-builds) and the login Keychain. The helper is only included when Microsoft sign-in is configured. No client secret, signing team or server is required to build it. The Google project must allow the test account.
+Open `target/apple-Release/Build/Products/Release/Spoke.app`. This build uses the [local sign-in helper](../native/apple/Identity.md#local-mac-builds) and the login Keychain. The helper is only included when Microsoft sign-in is configured. No client secret, signing team or server is required to build it. Google sign-in requires a team-signed app with the Keychain group below.
 
 ### Distribution builds
 
@@ -197,7 +197,8 @@ out="$PWD/dist/apple"
 mkdir -p "$out"
 
 # Mac app and drag-to-Applications disk image
-export SPOKE_GOOGLE_CLIENT_ID="<macOS client ID>"
+export SPOKE_GOOGLE_CLIENT_ID="<Mac client ID, type iOS>"
+export SPOKE_GOOGLE_REVERSE_ID="<reversed Mac client ID>"
 scripts/build-rust.sh macos release
 SPOKE_ARCHIVE_PATH="$out/Mac.xcarchive" scripts/build-apple.sh macos Release
 python3 scripts/apple_export.py macos "$out/Mac.xcarchive" "$out/Mac"
@@ -287,7 +288,7 @@ Use **Sign in again** in Settings. Do not remove the account as a fix, because t
 | The mailbox address changed | The same provider account has a new primary address | Confirm both addresses in Settings, sign in again and review held drafts before sending |
 | Spoke says sign-in is not set up | The build has no ID for that provider | Build again with the values above |
 | `redirect_uri_mismatch`, AADSTS50011, AADSTS700016 or AADSTS50194 | The redirect, signature, client ID or account type differs from the registration | Compare it with the [table](#registration-values) |
-| On Mac or Windows, the browser says to return to Spoke, then Spoke says the action is unavailable | Google refused to exchange the code | See [Desktop client secret](#desktop-client-secret) |
+| On Windows, the browser returns to Spoke but Google rejects the app | Google refused the desktop client or the code exchange | See [Desktop client secret](#desktop-client-secret) |
 | Access is denied although the person agreed | Gmail was not ticked | Sign in again and tick it |
 | Gmail asks for sign-in every 7 days | The Google project is in Testing | Expected in development |
 | `admin_policy_enforced` | A Workspace administrator restricts Gmail | Ask them to trust the client ID |

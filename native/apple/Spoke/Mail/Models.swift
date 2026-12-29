@@ -437,8 +437,6 @@ struct ProviderResult: Decodable, Sendable {
     var limited: Bool?
     var outgoingError: String?
 }
-struct AuthorizationStart: Decodable, Sendable { let url: URL; let session: String }
-struct AuthorizationTokens: Codable, Sendable { let accessToken, refreshToken: String; let expiresAt: Int64 }
 struct MailFilters: Decodable, Sendable {
     let from: String?
     let unread, starred, hasAttachment: Bool
@@ -615,7 +613,7 @@ struct MailRequest: Encodable, Sendable {
     var since: UInt64?
     var enabled, discardUnsent: Bool?
     var provider: MailProvider?
-    var token, expectedId, session, clientId, refreshToken, instruction, category, name, text: String?
+    var token, expectedId, instruction, category, name, text: String?
     var sender, proposalId, editedBody, internetId: String?
     var hasAttachments: Bool?
     var confirmed: Bool?
@@ -661,6 +659,9 @@ struct MailFailure: LocalizedError, Equatable, Sendable {
         case "rateLimited": return "The provider asked Spoke to wait. Refresh will resume later."
         case "unavailable": return "That action is unavailable for this account."
         case "registration": return "This build isn’t configured for this provider. Install a build with sign-in enabled."
+        case "signInWindow": return "Bring Spoke to the front and try signing in again."
+        case "googleAlreadyConnected": return "That Google account is already in Spoke. Choose another account or reconnect in Settings."
+        case "googleWindow": return "Close the previous Google sign-in window and try again."
         case "signInTimeout": return "Sign-in timed out. Try again."
         case "googleClient": return "Google didn’t recognize this app. Check for an update to Spoke."
         case "googleRequest": return "Google couldn’t complete sign-in. Try again or check for an update."

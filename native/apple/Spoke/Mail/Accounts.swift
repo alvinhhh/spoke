@@ -22,11 +22,8 @@ struct AccountHost {
     var identity: any IdentityProviding = NativeIdentity()
     var vault = KeyVault.system
     var client: @MainActor (MailProvider) throws -> String = { try AccountHost.registeredClient($0) }
-    var presenter: @MainActor () throws -> IdentityPresenter = { try AccountHost.visibleController() }
+    var presenter: @MainActor () throws -> IdentityPresenter = { try AccountHost.presenterForSignIn() }
     var now: @MainActor () -> Date = { Date() }
-    #if os(macOS)
-    var open: @MainActor (URL) -> Bool = { NSWorkspace.shared.open($0) }
-    #endif
 
     static func registeredClient(_ provider: MailProvider) throws -> String {
         #if SPOKE_DEVELOPMENT
@@ -34,7 +31,12 @@ struct AccountHost {
         #else
         let key: String
         switch provider {
-        case .gmail: key = "SpokeGoogleClientID"
+        case .gmail:
+            #if os(macOS) && SPOKE_LOCAL_MAC
+            // GoogleSignIn writes its session to the signed app's Keychain group.
+            guard KeyVault.useDataProtection else { throw MailFailure(code: "registration") }
+            #endif
+            key = "SpokeGoogleClientID"
         case .graph: key = "SpokeMicrosoftClientID"
         case .imap, .pop3: throw MailFailure(code: "unavailable")
         }
@@ -45,17 +47,31 @@ struct AccountHost {
         #endif
     }
 
-    private static func visibleController() throws -> IdentityPresenter {
+    #if os(macOS)
+    static func signInWindow(key: NSWindow?, main: NSWindow?, visible: [NSWindow]) throws -> NSWindow {
+        // An accessibility action or a browser switch can leave the app without a key window.
+        let front = key.flatMap { $0 is NSPanel && $0.sheetParent == nil ? nil : $0 }
+        guard var window = front ?? main ?? visible.first(where: {
+            !($0 is NSPanel) && !$0.isMiniaturized && ($0.canBecomeMain || $0.styleMask.contains(.titled))
+        }) else {
+            throw MailFailure(code: "signInWindow")
+        }
+        while let sheet = window.attachedSheet { window = sheet }
+        return window
+    }
+    #endif
+
+    private static func presenterForSignIn() throws -> IdentityPresenter {
         #if os(macOS)
-        guard let view = NSApp.keyWindow?.contentViewController else { throw MailFailure(code: "unavailable") }
+        return try signInWindow(key: NSApp.keyWindow, main: NSApp.mainWindow, visible: NSApp.orderedWindows.filter(\.isVisible))
         #else
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         guard var view = scenes.first(where: { $0.activationState == .foregroundActive })?.keyWindow?.rootViewController else {
             throw MailFailure(code: "unavailable")
         }
         while let presented = view.presentedViewController { view = presented }
-        #endif
         return view
+        #endif
     }
 }
 
@@ -88,12 +104,6 @@ final class AccountAccess {
             self.client = client.lowercased()
             self.subject = subject.lowercased()
         }
-    }
-
-    private struct GoogleStart: Encodable, Sendable {
-        let op = "googleStart"
-        let clientId: String
-        let loginHint: String?
     }
 
     @MainActor
@@ -157,7 +167,11 @@ final class AccountAccess {
                 return try await self.connectMicrosoft(self.host.client(provider), existing, engine, hint: hint)
             case .gmail:
                 let client = try self.host.client(provider)
-                let token = try await self.signInGoogle(client, hint: hint, engine)
+                let token = try await self.googleConsent(client, hint: hint)
+                try Task.checkCancellation()
+                guard !token.subject.isEmpty, token.credential?.isEmpty == false else {
+                    throw NativeIdentityError.interactionRequired
+                }
                 return try await self.bind(token, provider, client, existing, engine)
             case .imap, .pop3:
                 throw MailFailure(code: "unavailable")
@@ -304,6 +318,27 @@ final class AccountAccess {
         } catch { throw Self.failure(for: error) ?? error }
     }
 
+    // Google's system sheet owns its close button. Stop waiting immediately if
+    // the user leaves setup and discard any later grant from that sheet.
+    private func googleConsent(_ client: String, hint: String?) async throws -> NativeToken {
+        let presenter = try host.presenter()
+        let (results, sender) = AsyncThrowingStream<NativeToken, Error>.makeStream()
+        let attempt = Task { [identity = host.identity] in
+            do {
+                try Task.checkCancellation()
+                let token = try await identity.signInGoogle(clientId: client, hint: hint, presenting: presenter)
+                sender.yield(token)
+                sender.finish()
+            } catch NativeIdentityError.busy {
+                sender.finish(throwing: MailFailure(code: "googleWindow"))
+            } catch { sender.finish(throwing: error) }
+        }
+        defer { attempt.cancel() }
+        var iterator = results.makeAsyncIterator()
+        guard let token = try await iterator.next() else { throw CancellationError() }
+        return token
+    }
+
     private func connectMicrosoft(_ client: String, _ existing: MailAccount?, _ engine: any AccountEngine,
                                   hint: String?) async throws -> MailAccount {
         let presenter = try host.presenter()
@@ -328,29 +363,6 @@ final class AccountAccess {
         try await vault { try $0.delete(entry) }
     }
 
-    #if os(macOS)
-    private func signInGoogle(_ client: String, hint: String?, _ engine: any AccountEngine) async throws -> NativeToken {
-        let start: AuthorizationStart = try await Task {
-            try await engine.extensionCall(GoogleStart(clientId: client, loginHint: hint), lane: .sync) as AuthorizationStart
-        }.value
-        do {
-            try Task.checkCancellation()
-            guard start.url.scheme == "https", start.url.host == "accounts.google.com", host.open(start.url) else {
-                throw MailFailure(code: "unavailable")
-            }
-            let fresh: AuthorizationTokens = try await engine.extensionCall(MailRequest(op: "googleFinish", session: start.session), lane: .sync)
-            return NativeToken(accessToken: fresh.accessToken, subject: "", expiresAt: fresh.expiresAt, credential: Data(fresh.refreshToken.utf8))
-        } catch {
-            await Task { try? await engine.extensionPerform(MailRequest(op: "googleCancel", session: start.session), lane: .sync) }.value
-            throw error
-        }
-    }
-    #else
-    private func signInGoogle(_ client: String, hint: String?, _ engine: any AccountEngine) async throws -> NativeToken {
-        try await host.identity.signInGoogle(clientId: client, hint: hint, presenting: host.presenter())
-    }
-    #endif
-
     private func bind(_ token: NativeToken, _ provider: MailProvider, _ client: String, _ existing: MailAccount?,
                       _ engine: any AccountEngine) async throws -> MailAccount {
         let request = MailRequest(op: "connect", provider: provider, token: token.accessToken, expectedId: existing?.id)
@@ -371,6 +383,9 @@ final class AccountAccess {
             }
             try await queue(account.id) {
                 try await self.check(subject, for: account.id)
+                if provider == .gmail, existing == nil, before.contains(account.id) {
+                    throw MailFailure(code: "googleAlreadyConnected")
+                }
                 try await self.save(record(account.id), for: account.id)
                 self.forget(account.id)
                 self.active[account.id] = token
@@ -440,8 +455,12 @@ final class AccountAccess {
         if let token = current(id) { return token }
         let stored = try await load(id)
         guard let record = unsaved[id] ?? stored else { throw MailFailure(code: "unauthorized") }
-        guard record.provider == account.provider, record.client == (try host.client(account.provider)) else { throw MailFailure(code: "wrongAccount") }
-        let token = try await renewed(record, force: refused.contains(id), engine)
+        guard record.provider == account.provider else { throw MailFailure(code: "wrongAccount") }
+        // Earlier Mac builds stored a desktop refresh token. Reconnect those
+        // mailboxes before attempting to decode an Apple SDK credential.
+        if record.provider == .gmail, record.subject.isEmpty { throw MailFailure(code: "unauthorized") }
+        guard record.client == (try host.client(account.provider)) else { throw MailFailure(code: "wrongAccount") }
+        let token = try await renewed(record, force: refused.contains(id))
         guard token.subject == record.subject else { throw MailFailure(code: "wrongAccount") }
         let request = MailRequest(op: "connect", provider: record.provider, token: token.accessToken, expectedId: id)
         do {
@@ -460,20 +479,14 @@ final class AccountAccess {
         return token.accessToken
     }
 
-    private func renewed(_ record: Credential, force: Bool, _ engine: any AccountEngine) async throws -> NativeToken {
+    private func renewed(_ record: Credential, force: Bool) async throws -> NativeToken {
         if record.provider == .graph {
             return try await host.identity.renewMicrosoft(clientId: record.client, subject: record.subject,
                                                           credential: record.credential, forceRefresh: force)
         }
         guard record.provider == .gmail else { throw MailFailure(code: "unavailable") }
         guard let secret = record.credential else { throw MailFailure(code: "unauthorized") }
-        #if os(macOS)
-        let request = MailRequest(op: "googleRefresh", clientId: record.client, refreshToken: String(decoding: secret, as: UTF8.self))
-        let fresh: AuthorizationTokens = try await engine.extensionCall(request, lane: .sync)
-        return NativeToken(accessToken: fresh.accessToken, subject: record.subject, expiresAt: fresh.expiresAt, credential: Data(fresh.refreshToken.utf8))
-        #else
-        return try await host.identity.renewGoogle(clientId: record.client, subject: record.subject, credential: secret)
-        #endif
+        return try await host.identity.renewGoogle(clientId: record.client, subject: record.subject, credential: secret, forceRefresh: force)
     }
 
     // MARK: Removal and cleanup

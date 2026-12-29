@@ -125,31 +125,31 @@
       "source": "https://github.com/AzureAD/microsoft-authentication-library-for-objc"
     },
     {
-      "identity": "googlesignin-ios", "name": "GoogleSignIn", "version": "10.1.0", "apps": ["ios"],
+      "identity": "googlesignin-ios", "name": "GoogleSignIn", "version": "10.1.0", "apps": ["macos", "ios"],
       "license": "Apache-2.0", "source": "https://github.com/google/GoogleSignIn-iOS"
     },
     {
-      "identity": "appauth-ios", "name": "AppAuth", "version": "3.1.0", "apps": ["ios"],
+      "identity": "appauth-ios", "name": "AppAuth", "version": "3.1.0", "apps": ["macos", "ios"],
       "license": "Apache-2.0", "source": "https://github.com/openid/AppAuth-iOS"
     },
     {
-      "identity": "app-check", "name": "AppCheckCore", "version": "12.1.0", "apps": ["ios"],
+      "identity": "app-check", "name": "AppCheckCore", "version": "12.1.0", "apps": ["macos", "ios"],
       "license": "Apache-2.0", "source": "https://github.com/google/app-check"
     },
     {
-      "identity": "gtmappauth", "name": "GTMAppAuth", "version": "6.1.0", "apps": ["ios"],
+      "identity": "gtmappauth", "name": "GTMAppAuth", "version": "6.1.0", "apps": ["macos", "ios"],
       "license": "Apache-2.0", "source": "https://github.com/google/GTMAppAuth"
     },
     {
-      "identity": "gtm-session-fetcher", "name": "GTMSessionFetcher", "version": "5.3.1", "apps": ["ios"],
+      "identity": "gtm-session-fetcher", "name": "GTMSessionFetcher", "version": "5.3.1", "apps": ["macos", "ios"],
       "license": "Apache-2.0", "source": "https://github.com/google/gtm-session-fetcher"
     },
     {
-      "identity": "interop-ios-for-google-sdks", "name": "RecaptchaInterop", "version": "101.0.0", "apps": ["ios"],
+      "identity": "interop-ios-for-google-sdks", "name": "RecaptchaInterop", "version": "101.0.0", "apps": ["macos", "ios"],
       "license": "Apache-2.0", "source": "https://github.com/google/interop-ios-for-google-sdks"
     },
     {
-      "identity": "googleutilities", "name": "GoogleUtilities", "version": "8.1.6", "apps": ["ios"],
+      "identity": "googleutilities", "name": "GoogleUtilities", "version": "8.1.6", "apps": ["macos", "ios"],
       "license": "Apache-2.0 AND MIT", "texts": ["googleutilities.txt"],
       "source": "https://github.com/google/GoogleUtilities"
     }

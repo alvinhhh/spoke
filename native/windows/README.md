@@ -34,7 +34,7 @@ The verifier restores a separate `win-x64` graph to a temporary directory. That 
 
 | Parameter | Default |
 |---|---|
-| `-Library` | `target/x86_64-pc-windows-msvc/release/spoke.dll` on Windows, elsewhere `target/x86_64-pc-windows-gnu/release/spoke.dll` |
+| `-Library` | `target/x86_64-pc-windows-msvc/release/spoke.dll` on Windows and for [distribution](../../docs/windows-installation.md#using-the-engine-tested-on-windows). Development builds on other hosts use `target/x86_64-pc-windows-gnu/release/spoke.dll`. |
 | `-HostLibrary` | On Windows the library above. Elsewhere `target/debug/libspoke.dylib` or `.so`, because only Windows can load the DLL |
 | `-GoogleClientId`, `-MicrosoftClientId` | None. See Registration |
 

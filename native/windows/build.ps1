@@ -51,7 +51,10 @@ if ($CompileOnly) {
 }
 
 $built = Join-Path $PSScriptRoot '../../target'
-if (-not $Library) { $Library = Join-Path $built ($IsWindows ? 'x86_64-pc-windows-msvc/release/spoke.dll' : 'x86_64-pc-windows-gnu/release/spoke.dll') }
+if (-not $Library) {
+    $target = ($IsWindows -or $Distribution) ? 'x86_64-pc-windows-msvc' : 'x86_64-pc-windows-gnu'
+    $Library = Join-Path $built "$target/release/spoke.dll"
+}
 if (-not $HostLibrary) { $HostLibrary = $IsWindows ? $Library : (Join-Path $built ($IsMacOS ? 'debug/libspoke.dylib' : 'debug/libspoke.so')) }
 $Library = (Resolve-Path -LiteralPath $Library).Path
 $connector = Join-Path (Split-Path -Parent $Library) 'spoke-handoff.exe'

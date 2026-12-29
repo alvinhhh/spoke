@@ -1,9 +1,17 @@
 name: Native mail checks
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      windows_engine_certificate:
+        description: 'Windows engine only. Base64 of the public RSA certificate in DER format. Leave blank for all platforms.'
+        required: false
+        type: string
 permissions:
   contents: read
 concurrency:
-  group: checks-${{ github.ref }}
+  group: checks-${{ github.ref }}${{ inputs.windows_engine_certificate && '-engine' || '' }}
   cancel-in-progress: true
 
 env:
@@ -14,6 +22,7 @@ env:
 
 jobs:
   rust:
+    if: ${{ !inputs.windows_engine_certificate }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -39,6 +48,7 @@ jobs:
       - run: python3 -B native/apple/MailTests/test_benchmark_report.py
 
   macos:
+    if: ${{ !inputs.windows_engine_certificate }}
     runs-on: macos-26
     timeout-minutes: 45
     steps:
@@ -67,6 +77,7 @@ jobs:
           done
 
   ios:
+    if: ${{ !inputs.windows_engine_certificate }}
     runs-on: macos-26
     timeout-minutes: 45
     steps:
@@ -101,6 +112,7 @@ jobs:
           done
 
   android:
+    if: ${{ !inputs.windows_engine_certificate }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -144,13 +156,25 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - name: Check the engine recipient
+        if: ${{ inputs.windows_engine_certificate }}
+        env:
+          RECIPIENT: ${{ inputs.windows_engine_certificate }}
+        run: |
+          if ($env:GITHUB_REF -ne 'refs/heads/main') { throw 'Run the engine export on main.' }
+          ./native/windows/installer/export-engine.ps1 -CheckRecipient -Recipient $env:RECIPIENT
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: '11.0.x'
       - run: rustup update stable
       - run: rustup default stable-x86_64-pc-windows-msvc
       - name: Exercise the desktop launcher without opening mail
-        run: ./native/windows/run.ps1 -BuildOnly
+        id: engine
+        run: |
+          ./native/windows/run.ps1 -BuildOnly
+          $folder = './target/x86_64-pc-windows-msvc/release'
+          "library=$((Get-FileHash $folder/spoke.dll).Hash)" >> $env:GITHUB_OUTPUT
+          "helper=$((Get-FileHash $folder/spoke-handoff.exe).Hash)" >> $env:GITHUB_OUTPUT
       - run: ./native/windows/build.ps1 -CompileOnly
       - name: Build Windows and run the binding tests
         run: |
@@ -242,9 +266,31 @@ jobs:
           # Reuse compiled dependencies. Cargo puts the benchmark DLL in its own target directory.
           CARGO_BUILD_BUILD_DIR: ${{ github.workspace }}\target
         run: |
-          $engine = './target/x86_64-pc-windows-msvc/release/spoke.dll'
-          $shipping = (Get-FileHash -LiteralPath $engine).Hash
           ./native/windows/benchmark.ps1 run -Smoke -Launches 1
-          if ((Get-FileHash -LiteralPath $engine).Hash -ne $shipping) {
-            throw 'The benchmark replaced the Windows mail engine.'
+      - name: Verify both engine files are unchanged
+        if: ${{ !cancelled() && steps.engine.outcome == 'success' }}
+        env:
+          LIBRARY_HASH: ${{ steps.engine.outputs.library }}
+          HELPER_HASH: ${{ steps.engine.outputs.helper }}
+        run: |
+          $folder = './target/x86_64-pc-windows-msvc/release'
+          if ((Get-FileHash $folder/spoke.dll).Hash -ne $env:LIBRARY_HASH -or
+              (Get-FileHash $folder/spoke-handoff.exe).Hash -ne $env:HELPER_HASH) {
+            throw 'The engine changed during the test run.'
           }
+      - name: Encrypt the tested Windows engine
+        id: export_engine
+        if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.windows_engine_certificate }}
+        env:
+          RECIPIENT: ${{ inputs.windows_engine_certificate }}
+        run: |
+          $folder = './target/x86_64-pc-windows-msvc/release'
+          ./native/windows/installer/export-engine.ps1 -Folder $folder -Commit $env:GITHUB_SHA -Recipient $env:RECIPIENT -Output "$env:RUNNER_TEMP/engine.cms"
+      - name: Save encrypted Windows engine
+        if: ${{ steps.export_engine.outcome == 'success' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-engine-${{ github.sha }}
+          path: ${{ runner.temp }}/engine.cms
+          if-no-files-found: error
+          retention-days: 1

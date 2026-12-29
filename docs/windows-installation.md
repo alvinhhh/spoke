@@ -29,6 +29,37 @@ Pass `-MakeNSIS` to the packager or `-SevenZip` to the verifier if the tools are
 
 Before release, test on a clean x64 Windows desktop as a standard user with a disposable profile. Check both shortcuts, repair, an upgrade that drops an obsolete file, refusal of an older build, and an update while Spoke is open. Confirm that uninstall removes the shortcuts and Installed apps entry and preserves the test profile. Reinstall and verify that the profile opens. Check the portable build separately.
 
+### Using the engine tested on Windows
+
+When packaging on another host, you can reuse the DLL and handoff program from a successful Windows CI run. Only a manual run on `main` with a recipient certificate saves them. [Anyone with repository read access can download artifacts](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts), so the job encrypts the two binaries and source revision with [OpenSSL CMS](https://docs.openssl.org/3.5/man1/openssl-cms/) before upload. The artifact expires after one day. Keep the private key and sign-in configuration on the packaging machine.
+
+From a clean checkout of `main`, use GitHub CLI and OpenSSL 3.5 or later. The workflow input accepts only the public certificate.
+
+```sh
+umask 077
+d=$(mktemp -d)
+openssl req -x509 -newkey rsa:3072 -noenc -days 2 -subj '/CN=Spoke engine' \
+  -keyout "$d/key.pem" -out "$d/cert.pem"
+openssl x509 -in "$d/cert.pem" -outform DER | openssl base64 -A > "$d/public.txt"
+gh workflow run ci.yml --ref main -F windows_engine_certificate=@"$d/public.txt"
+```
+
+Set `run` to the successful run ID. Check its revision against the local checkout before extracting the files.
+
+```sh
+set -eu
+sha=$(git rev-parse HEAD)
+test "$(gh run view "$run" --json headSha,conclusion --jq '.headSha + " " + .conclusion')" = "$sha success"
+gh run download "$run" --name "windows-engine-$sha" --dir "$d"
+openssl cms -decrypt -binary -inform DER -in "$d/engine.cms" \
+  -inkey "$d/key.pem" -recip "$d/cert.pem" -out "$d/engine.zip"
+unzip -n "$d/engine.zip" -d "$d/engine"
+test "$(tr -d '\r\n' < "$d/engine/SOURCE")" = "$sha"
+shasum -a 256 "$d/engine/spoke.dll" "$d/engine/spoke-handoff.exe"
+```
+
+Compare both hashes with **Encrypt the tested Windows engine** in the Windows job log. If either differs, stop. Pass `-Library "$d/engine/spoke.dll"` to `build.ps1 -Distribution` with a host library built from the same revision. Remove the temporary directory after verifying the packages.
+
 ## MSIX installation
 
 For a signed x64 MSIX, open the file in App Installer, check the publisher and select **Install**. Launch **Spoke** from Start. An update needs the same package identity and a higher version. Use **Settings → Apps → Installed apps** to uninstall. Back up any local-only data first.

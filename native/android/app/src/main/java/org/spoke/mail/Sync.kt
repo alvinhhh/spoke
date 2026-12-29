@@ -27,7 +27,15 @@ internal class Sync(
         const val PAGES = 3
     }
     /** [mail] holds the times at which queued mail goes out. */
-    private class Turn(var due: Long = 0, var failures: Int = 0, val mail: MutableSet<Long> = mutableSetOf())
+    private class Turn {
+        var due = 0L
+        var blockedUntil = 0L
+        var requested = false
+        var failures = 0
+        val mail = mutableSetOf<Long>()
+        // A manual refresh or a delivery deadline can shorten local backoff only.
+        val next get() = maxOf(due, blockedUntil)
+    }
     private val turns = mutableMapOf<String, Turn>()
     private val wake = Channel<Unit>(Channel.CONFLATED)
     private fun turn(id: String) = turns.getOrPut(id) { Turn() }
@@ -48,7 +56,7 @@ internal class Sync(
         refreshing = true; hurry()
     }
     private fun hurry() {
-        turns.values.forEach { it.due = 0; it.failures = 0 }
+        turns.values.forEach { it.requested = true; it.due = 0; it.failures = 0 }
         wake.trySend(Unit)
     }
     /** Brings a mailbox's next sync forward to when its queued mail goes out. */
@@ -65,17 +73,19 @@ internal class Sync(
         launch { engine.windows.collect { hurry() } }
         try {
             while (true) {
-                for (account in connected) if (turn(account.id).due <= host.elapsed()) {
+                for (account in connected) if (turn(account.id).next <= host.elapsed()) {
                     alerts.syncPass(account.id) { pass(account) }
                 }
                 refreshing = false
-                val next = connected.minOfOrNull { turn(it.id).due - host.elapsed() } ?: IDLE
+                val next = connected.minOfOrNull { turn(it.id).next - host.elapsed() } ?: IDLE
                 withTimeoutOrNull(next.coerceIn(1, LONGEST) * 1000) { wake.receive() }
             }
         } finally { refreshing = false }
     }
 
     private suspend fun pass(account: Account) {
+        val turn = turn(account.id)
+        turn.requested = false
         val started = host.elapsed()
         var problem: String? = null
         var more = false
@@ -89,16 +99,28 @@ internal class Sync(
         catch (e: Exception) { problem = e.code }
         if (connected.none { it.id == account.id }) return
         val status = try { engine.status(account.id) } catch (_: MailError) { null }
-        val turn = turn(account.id)
-        turn.failures = if (problem == null) 0 else turn.failures + 1
+        turn.failures = if (problem == null || turn.requested) 0 else turn.failures + 1
         val pause = when {
+            // A reconnect may have arrived while the previous pull was in flight.
+            turn.requested -> 0L
             problem != null -> (IDLE shl (turn.failures - 1).coerceAtMost(4)).coerceAtMost(LONGEST)
             more -> MORE
             else -> IDLE
         }
-        turn.due = host.elapsed() + maxOf(pause, (status?.retryAfter ?: 0) - host.now())
+        val now = host.elapsed()
+        val wall = host.now()
+        turn.blockedUntil = now + ((status?.retryAfter ?: 0) - wall).coerceAtLeast(0)
+        turn.due = now + pause
         turn.mail.removeAll { it <= started }
-        if (problem == null) turn.due = minOf(turn.due, turn.mail.minOrNull() ?: turn.due)
+        if (problem == null) {
+            // After a restart the store still knows the schedule. Each call can
+            // submit just one message, even when several share the same time.
+            status?.nextSendAt?.let { due ->
+                val wait = if (due <= wall) MORE else due - wall
+                turn.due = minOf(turn.due, now + wait)
+            }
+            turn.due = minOf(turn.due, turn.mail.minOrNull() ?: turn.due)
+        }
         health = health + (account.id to Health(problem ?: status?.outgoingError, status))
     }
 }

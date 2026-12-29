@@ -63,12 +63,34 @@ class SyncTest {
         visible.cancelAndJoin()
     }
 
+    @Test fun reconnectDuringAFailedPullSchedulesAnotherPass() = runTest {
+        val host = testHost()
+        lateinit var runner: Sync
+        runner = sync(host) {
+            if (starts.size == 1) {
+                runner.refresh()
+                runner.refresh()
+                throw MailError("offline")
+            }
+            SyncResult(false, 0)
+        }
+        val visible = launch { runner.run() }
+        advance(2)
+        assertEquals(listOf(0L, 0L), starts)
+        assertNull(runner.health.getValue("home").problem)
+        assertFalse(runner.refreshing)
+        visible.cancelAndJoin()
+    }
+
     @Test fun waitsAsLongAsTheProviderAsks() = runTest {
         val host = testHost()
         val sync = sync(host) { throw MailError("rateLimited") }
         host.fake.retryAfter = NOW + 900
         val visible = launch { sync.run() }
-        advance(890)
+        advance(1)
+        sync.refresh()
+        sync.expect("home", host.now() + 2)
+        advance(889)
         assertEquals(1, starts.size)
         advance(20)
         assertEquals(listOf(0L, 900L), starts)
@@ -95,6 +117,28 @@ class SyncTest {
         sync.expect("home", host.now() + 30)
         advance(40)
         assertEquals(listOf(0L, 60L, 66L, 86L), starts)
+        visible.cancelAndJoin()
+    }
+
+    @Test fun reopensWithAScheduledSendAndDrainsTwoAtTheSameDeadline() = runTest {
+        val host = testHost()
+        val sync = sync(host) {
+            host.fake.outbox.values.find { it.accountId == account.id && it.state == "queued" && it.due <= host.now() }
+                ?.let { host.fake.outbox -= it.draftId }
+            SyncResult(false, 0)
+        }
+        for (id in listOf("a", "b")) {
+            host.fake.outbox[id] = Outbox("home", id, "Proof", NOW + 10, "queued", "ticket-$id")
+        }
+        host.fake.outbox["unknown"] = Outbox("home", "unknown", "Old", NOW, "uncertain", "ticket-c")
+        host.fake.outbox["work"] = Outbox("work", "work", "Other", NOW + 30, "queued", "ticket-d")
+        // Nothing called expect in this process. The schedule lives in the mailbox.
+        val visible = launch { sync.run() }
+        advance(9)
+        assertEquals(listOf(0L), starts)
+        advance(35)
+        assertEquals(listOf(0L, 10L, 15L), starts)
+        assertEquals(setOf("unknown", "work"), host.fake.outbox.keys)
         visible.cancelAndJoin()
     }
 
@@ -139,6 +183,43 @@ class SyncTest {
         visible.cancelAndJoin()
         assertFalse(host.catchUp(sample = false))
         assertEquals(1, host.fake.operations("backgroundSync").size)
+    }
+
+    @Test fun aWindowLeavingBeforeDeliveryDoesNotConsumeTheWorkersOnlyWake() = runTest {
+        val host = testHost()
+        val sync = sync(host) { throw MailError("offline") }
+        val visible = launch { sync.run() }
+        runCurrent()
+        val due = Outbox("home", "d1", "Proof", NOW, "queued", "ticket")
+        host.fake.outbox[due.draftId] = due
+        assertTrue(host.catchUp(sample = false))
+        runCurrent()
+        assertTrue(host.fake.operations("backgroundSync").isEmpty())
+        visible.cancelAndJoin()
+
+        host.fake.sync = { id ->
+            assertEquals(account.id, id)
+            host.fake.outbox.remove(due.draftId)
+            SyncResult(false, 0)
+        }
+        assertFalse(host.catchUp(sample = false))
+        assertTrue(host.fake.outbox.isEmpty())
+        assertEquals(1, host.fake.operations("backgroundSync").size)
+    }
+
+    @Test fun aVisibleWindowNeedsARetryOnlyForOutstandingDelivery() = runTest {
+        val host = testHost()
+        val sync = sync(host)
+        val visible = launch { sync.run() }
+        runCurrent()
+        val due = Outbox("home", "d1", "Proof", NOW, "sending", "ticket")
+        host.fake.outbox[due.draftId] = due
+        assertTrue(host.catchUp(sample = false))
+        host.fake.outbox[due.draftId] = due.copy(state = "uncertain")
+        assertFalse(host.catchUp(sample = false))
+        host.fake.outbox[due.draftId] = due.copy(state = "queued", due = NOW + 600)
+        assertFalse(host.catchUp(sample = false))
+        visible.cancelAndJoin()
     }
 
     @Test fun mixedStoreStopsBeforeTickOrProviderAccess() = runTest {

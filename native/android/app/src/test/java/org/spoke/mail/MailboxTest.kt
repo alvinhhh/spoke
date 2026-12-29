@@ -1275,6 +1275,16 @@ class MailboxTest {
         assertEquals("important", row().category)
     }
 
+    @Test fun manualRetryAlsoWakesDeliveryAfterTheWindowCloses() = runTest {
+        val host = testHost()
+        val vm = open(host, sample = false)
+        host.scheduled.clear()
+        vm.retry("work")
+        runCurrent()
+        assertEquals(1, host.fake.operations("retry").size)
+        assertEquals(listOf(host.now()), host.scheduled)
+    }
+
     @Test fun visibleWindowSyncsConnectedMailAndShowsWhatArrives() = runTest {
         val host = testHost()
         val vm = open(host, sample = false)

@@ -201,7 +201,7 @@ enum class Group(val title: String) {
 /** [failed] counts changes the provider refused. [retryAfter] is when the provider accepts requests again. */
 @Serializable data class Status(
     val failed: Int, val localAI: Boolean, val retryAfter: Long? = null, val outgoingError: String? = null,
-    val lostEdits: Int = 0, val addressChange: AddressChange? = null,
+    val lostEdits: Int = 0, val addressChange: AddressChange? = null, val nextSendAt: Long? = null,
 )
 @Serializable data class FollowUp(
     val draftId: String, val revision: String, val due: Long, val recipient: String? = null, val count: Int = 1,

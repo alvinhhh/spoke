@@ -1904,7 +1904,7 @@ internal class Mailbox(
         engine.abandon(send)
     }
     fun dismissLostEdits(accountId: String) = work { engine.dismissLostEdits(accountId); sync.reread(accountId) }
-    fun retry(accountId: String) = work { engine.retry(accountId); sync.expect(accountId, now()) }
+    fun retry(accountId: String) = work { engine.retry(accountId); expectSend(accountId, now()) }
 
     fun allowSuggestions(accountId: String, allow: Boolean) = work {
         engine.setLocalAI(accountId, allow)

@@ -201,7 +201,13 @@ private suspend fun Host.catchUpMail(engine: Engine, alerts: ReminderAlerts?): B
     engine.tick()
     var again = !auth.settle(engine)
     for (account in engine.accountsForStore(false)) {
-        if (engine.windows.subscriptionCount.value > 0) { engine.windows.emit(Unit); return again }
+        if (engine.windows.subscriptionCount.value > 0) {
+            engine.windows.emit(Unit)
+            // Leaving the window can cancel a send before it reaches the server.
+            // Keep the worker's bounded retry until the foreground attempt settles.
+            val now = now()
+            return again || engine.outbox().any { it.due <= now && (it.state == "queued" || it.state == "sending") }
+        }
         try {
             alerts.syncPass(account.id) {
                 // Each call sends one message at most, and only a plain sync leaves enough time for large files.

@@ -377,7 +377,11 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             if (request.text("accountId") !in assisted) throw MailError("denied")
             json(Summary("Maya Patel (maya@paper.example)\n- The new quote is USD 650.", listOf(thread(request.thread()).last().id)))
         }
-        "status" -> json(Status(0, request.text("accountId") in assisted, retryAfter))
+        "status" -> {
+            val id = request.text("accountId")
+            val next = outbox.values.filter { it.accountId == id && it.state == "queued" }.minOfOrNull { it.due }
+            json(Status(0, id in assisted, retryAfter, nextSendAt = next))
+        }
         "retry" -> JsonNull
         "classify" -> {
             val category = request.maybe("category")

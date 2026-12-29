@@ -275,6 +275,18 @@ private final class Desk: IdentityProviding, AccountEngine {
 
 @MainActor
 final class AccountAccessTests: XCTestCase {
+    func testSignInDoesNotAssumeThereIsAlreadyAMailbox() {
+        for code in ["offline", "rateLimited", "conflict", "unauthorized", "denied"] {
+            let failure = MailFailure(code: code)
+            XCTAssertNotEqual(failure.signInDescription, failure.errorDescription)
+            XCTAssertTrue(failure.signInDescription.localizedCaseInsensitiveContains("sign"))
+        }
+        for code in ["signInWindow", "signInBrowser", "signInTimeout", "googleClient", "wrongAccount"] {
+            let failure = MailFailure(code: code)
+            XCTAssertEqual(failure.signInDescription, failure.errorDescription)
+        }
+    }
+
     private let keychain = FakeKeychain()
     private let desk = Desk()
     private let folder = FileManager.default.temporaryDirectory

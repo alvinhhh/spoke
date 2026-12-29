@@ -545,6 +545,7 @@ internal class Mailbox(
     fun show(next: Place) {
         selected = null
         if (next == Place.Settings) {
+            if (place != next) reconnectProblem = null
             recentOpens.select(filter, accounts, force = true)
             clearCompose()
             if (place != next) beneath = place
@@ -1944,6 +1945,8 @@ internal class Mailbox(
     // Accounts
 
     var signingIn by mutableStateOf<Provider?>(null); private set
+    private var reconnectProblem by mutableStateOf<Pair<Account, String>?>(null)
+    fun reconnectProblem(account: Account) = reconnectProblem?.takeIf { it.first == account }?.second
     private var refreshingAccounts by mutableStateOf(false)
     /** The first mailbox is connected, but its inbox is not here yet. Leaving the page now would lose it. */
     val openingFirst get() = refreshingAccounts && accounts.isEmpty()
@@ -1963,6 +1966,7 @@ internal class Mailbox(
     fun available(provider: Provider) = host.auth.available(provider)
     fun takeConsent() = consent.also { consent = null }
     fun answer(intent: Intent?) { answer?.complete(intent) }
+    fun consentUnavailable() { answer?.completeExceptionally(MailError("signinUnavailable")) }
 
     /** Adds a mailbox, starting with its address, or takes a new app password for [expected]. */
     fun connectServers(expected: Account? = null) {
@@ -1978,11 +1982,20 @@ internal class Mailbox(
             host.schedule(false)
             choose(account.id, Folder.inbox); loadSearches()
             sync.refresh()
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) {
+            // Enrollment already committed. Retry opening the store, never
+            // ask the dismissed setup screen to request another grant.
+            currentCoroutineContext().ensureActive()
+            reopen(Notice("Account connected."))
         } finally { refreshingAccounts = false }
     }
 
     fun signIn(activity: Activity, provider: Provider, expected: Account? = null, address: String? = expected?.email) {
         if (signingIn != null || sample || changingAddress) return
+        val picker = if (expected == null) adding ?: welcome.takeIf { accounts.isEmpty() } else null
+        picker?.signInProblem(provider, address, null)
+        if (expected != null) reconnectProblem = null
         signingIn = provider
         // Consent results belong to this mailbox's activity launcher. Retain
         // them over rotation and release the lock when the view model is destroyed.
@@ -2003,12 +2016,21 @@ internal class Mailbox(
                     accounts.filter { it.provider == provider && (expected == null || it.id == expected.id) }
                         .forEach { work { sync.reread(it.id) } }
                 }
-                notice = Notice(when (e.code) {
-                    "cancelled" -> "Sign-in canceled."
-                    // Nothing has expired this soon.
-                    "unauthorized" -> MailError("signin").description
-                    else -> e.description()
-                })
+                // An authorization refusal during setup isn't an expired session.
+                val code = when (e.code) {
+                    "unauthorized" -> "signin"
+                    "offline" -> "signinOffline"
+                    "rateLimited" -> "tooManyLogins"
+                    else -> e.code
+                }
+                if (code == "cancelled") notice = Notice("Sign-in canceled.")
+                else if (expected != null && expected in accounts && place == Place.Settings && code != "addressChanged") {
+                    reconnectProblem = expected to code
+                }
+                else if (picker == null || picker !== (adding ?: welcome.takeIf { accounts.isEmpty() }) ||
+                    !picker.signInProblem(provider, address, code)) {
+                    notice = Notice(MailError(code).description)
+                }
             } finally { signingIn = null; consent = null; answer = null }
         }
     }

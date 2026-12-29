@@ -709,6 +709,17 @@ struct MailRequest: Encodable, Sendable {
 }
 struct MailFailure: LocalizedError, Equatable, Sendable {
     let code: String
+    var signInDescription: String {
+        switch code {
+        case "offline": return "Check your connection and try signing in again."
+        case "rateLimited": return "Wait a few minutes, then try signing in again."
+        case "conflict": return "Wait for the account change to finish, then try signing in again."
+        case "unauthorized": return "Sign-in failed. Try again."
+        case "denied": return "Mail access was denied. Sign in again and allow access to mail, or contact your administrator."
+        default: return errorDescription ?? "Sign-in failed. Try again."
+        }
+    }
+
     var errorDescription: String? {
         switch code {
         case "invalid": return "Check the address, dates and attachment size."

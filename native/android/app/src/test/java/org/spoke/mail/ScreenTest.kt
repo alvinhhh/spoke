@@ -2081,6 +2081,28 @@ class ScreenTest {
         assertEquals(2, fake.accounts.size)
     }
 
+    @Test fun failedReloadAfterAddingAMailboxRetriesOpeningWithoutAnotherGrant() {
+        start {
+            fake.install(sample = false)
+            settings = Settings(sample = false)
+            google.asking = {
+                // The store changes while consent is open. The next read must refuse a mixed list.
+                fake.accounts[0] = fake.accounts[0].copy(sample = true)
+                Grant("home")
+            }
+        }
+        touch("Switch account"); tap("Add account")
+        enterAddress("sam@gmail.com")
+        tap("Sign in with Google")
+        shown(MailError("wrongAccount").description)
+        input("Email address").assertCountEquals(0)
+        fake.accounts[0] = fake.accounts[0].copy(sample = false)
+        tap("Try again")
+        rule.onNode(hasText("Inbox") and isHeading()).assertIsDisplayed()
+        assertEquals(1, fake.operations("connect").size)
+        assertEquals(1, fake.accounts.count { it.id == "home" })
+    }
+
     @Test fun anotherMailboxAddedByItsAddressClosesThePage() {
         start { fake.install(sample = false); settings = Settings(sample = false); google.asking = { Grant("home") } }
         touch("Switch account"); tap("Add account")
@@ -2223,6 +2245,27 @@ class ScreenTest {
         assertEquals("sam@gmail.com", host.google.asked)
         assertEquals("home", fake.accounts.single().id)
         assertTrue(fake.operations("connectStandard").isEmpty())
+    }
+
+    @Test fun reconnectKeepsTheProblemOnTheRightAccountUntilRetry() {
+        start {
+            fake.install(sample = false)
+            settings = Settings(sample = false)
+            google.asking = { throw MailError("playServicesOutdated") }
+        }
+        touch("More"); tap("Settings")
+        val retry = rule.onAllNodes(hasText("Sign in again") and hasClickAction())[1]
+        retry.performScrollTo().performClick()
+        assertEquals("alex@harbor.example", host.google.asked)
+        rule.mainClock.advanceTimeBy(12_000)
+        val issue = rule.onNodeWithText(MailError("playServicesOutdated").description)
+        issue.performScrollTo().assertIsDisplayed()
+        host.google.asking = { throw MailError("offline") }
+        retry.performScrollTo().performClick()
+        issue.assertDoesNotExist()
+        rule.onNodeWithText(MailError("signinOffline").description).performScrollTo().assertIsDisplayed()
+        assertEquals(2, fake.accounts.size)
+        assertTrue(fake.operations("connect").isEmpty())
     }
 
     @Test fun failedServerSettingsLoadOffersARetryBeforeAskingForAPassword() {

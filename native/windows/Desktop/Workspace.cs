@@ -658,7 +658,7 @@ internal sealed partial class Workspace : Window
         if (!CanConnect(owner)) return;
         online.Cancel();
         var source = login.Start();
-        Notify("Finish signing in in your browser.", action: "Cancel", run: () => { login.Cancel(); return Task.CompletedTask; });
+        Notify("Continue in your browser.", action: "Cancel", run: () => { login.Cancel(); return Task.CompletedTask; });
         Account account;
         try
         {
@@ -668,7 +668,12 @@ internal sealed partial class Workspace : Window
         }
         catch (OperationCanceledException)
         {
-            Notify(source.IsCancellationRequested ? "Sign-in canceled." : "Sign-in took too long. Try again.");
+            Notify("Sign-in canceled.");
+            return;
+        }
+        catch (MailException e)
+        {
+            Notify(e.SignInMessage, InfoBarSeverity.Error);
             return;
         }
         finally { login.Finish(source); }

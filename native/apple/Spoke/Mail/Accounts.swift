@@ -67,7 +67,7 @@ struct AccountHost {
         #else
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         guard var view = scenes.first(where: { $0.activationState == .foregroundActive })?.keyWindow?.rootViewController else {
-            throw MailFailure(code: "unavailable")
+            throw MailFailure(code: "signInWindow")
         }
         while let presented = view.presentedViewController { view = presented }
         return view

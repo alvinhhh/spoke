@@ -414,7 +414,12 @@ private val Account.access get() = when {
         }
         if (access != null && !below) Text(access, color = quiet, style = type.bodyMedium)
     }
-    if (problem != null && problem != "addressChanged") Problem(MailError(problem).description, Modifier.padding(horizontal = Edge))
+    val reconnect = vm.reconnectProblem(account)
+    if (reconnect != null) SignInProblem(reconnect, Modifier.padding(horizontal = Edge))
+    if (problem != null && problem != "addressChanged" && (reconnect == null ||
+        problem !in setOf("unauthorized", "denied", "otherAccount", reconnect))) {
+        Problem(MailError(problem).description, Modifier.padding(horizontal = Edge))
+    }
     if (account.canChangeAddress) AddressChangeSettings(vm, account)
     if (!account.sample) FlowRow(CellInset) {
         val ready = vm.signingIn == null
@@ -454,9 +459,9 @@ internal const val MAIL_ACCESS = "Spoke reads, organizes and sends mail. A copy 
     val browser = LocalUriHandler.current
     fun read(page: String) {
         try {
-            browser.openUri("https://github.com/alvinhhh/spoke/blob/main/docs/$page.md")
+            browser.openUri("https://spoke.alvinhua.ng/$page")
         } catch (_: IllegalArgumentException) {
-            vm.notice = Notice("No browser found. See github.com/alvinhhh/spoke.")
+            vm.notice = Notice("No browser found. Visit spoke.alvinhua.ng/$page.")
         } catch (_: SecurityException) {
             vm.notice = Notice("This device blocks browser links.")
         }

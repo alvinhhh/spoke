@@ -191,6 +191,14 @@ internal class Setup(
     val problem get() = failure.takeIf { failedLookup == null || failedLookup == typed }
     private var job: Job? = null
 
+    /** Only the picker that started this attempt can show its result. */
+    fun signInProblem(provider: Provider, email: String?, code: String?): Boolean {
+        if (email == null || addressFor(provider) != email) return false
+        failedLookup = email
+        failure = code
+        return true
+    }
+
     fun clearObsoleteLookup() {
         if (step != Step.Address) return
         if (failedLookup != null && failedLookup != typed) {
@@ -496,7 +504,24 @@ private val SetupWidth = 420.dp
 
 @Composable private fun SetupProblem(setup: Setup) {
     setup.problem?.takeUnless { setup.incompleteAddress }?.let {
-        Problem(MailError(it).description, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        SignInProblem(it)
+    }
+}
+
+@Composable internal fun SignInProblem(code: String, modifier: Modifier = Modifier) {
+    val activity = LocalActivity.current
+    var unavailable by remember(code) { mutableStateOf(false) }
+    val action = if (code == "googleAccount" && activity != null && !unavailable) "Add Google account" else null
+    val text = if (unavailable) "Add a Google account in Android Settings, then try again." else MailError(code).description
+    Problem(text, modifier.semantics { liveRegion = LiveRegionMode.Polite }, action) {
+        try {
+            activity?.startActivity(android.content.Intent(android.provider.Settings.ACTION_ADD_ACCOUNT)
+                .putExtra(android.provider.Settings.EXTRA_ACCOUNT_TYPES, arrayOf("com.google")))
+        } catch (_: android.content.ActivityNotFoundException) {
+            unavailable = true
+        } catch (_: SecurityException) {
+            unavailable = true
+        }
     }
 }
 

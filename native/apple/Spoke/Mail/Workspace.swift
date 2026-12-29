@@ -939,9 +939,9 @@ final class Workspace {
                     sheet = .options
                     if addressChanges.isEmpty { show(error) }
                 } catch { show(error) }
-            } catch let error as MailFailure where error.code == "denied" {
-                failure = "Mail access was denied. Sign in again and allow access to mail, or contact your administrator."
-            } catch { show(error, fallback: "Sign-in failed. Check that this account allows access to mail.") }
+            } catch let error as MailFailure {
+                failure = error.signInDescription
+            } catch { show(error, fallback: "Sign-in failed. Try again.") }
         }
     }
 

@@ -271,8 +271,8 @@ struct MailAlert: ViewModifier {
 }
 
 enum HelpPages {
-    static let privacy = URL(string: "https://github.com/alvinhhh/spoke/blob/main/docs/privacy.md")!
-    static let support = URL(string: "https://github.com/alvinhhh/spoke/blob/main/docs/support.md")!
+    static let privacy = URL(string: "https://spoke.alvinhua.ng/privacy")!
+    static let support = URL(string: "https://spoke.alvinhua.ng/support")!
 }
 
 /// The browser sign-ins this build is configured for. Manual accounts are always available.

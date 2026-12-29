@@ -62,7 +62,7 @@ internal sealed partial class Workspace
         Theme.Text("Review the draft, instructions and conversation excerpts before sharing them with OpenAI. Don’t include children’s personal data."),
         Theme.Text("OpenAI handles the text under your account’s terms and data settings. Requests use your ChatGPT plan and may use paid credits."),
         Line(new HyperlinkButton { Content = "OpenAI privacy policy", NavigateUri = new Uri("https://openai.com/policies/privacy-policy/") },
-            new HyperlinkButton { Content = "Spoke privacy", NavigateUri = new Uri("https://github.com/alvinhhh/spoke/blob/main/docs/privacy.md") }));
+            new HyperlinkButton { Content = "Spoke privacy", NavigateUri = PrivacyPage }));
 
     private static string ChatGptHeld(ChatGptUsageState? why, long? until) => why switch
     {

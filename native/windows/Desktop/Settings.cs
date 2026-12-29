@@ -12,11 +12,13 @@ internal sealed partial class Workspace
     // Mailboxes the user opened or closed on the page. It is rebuilt after every change and keeps them that way.
     private readonly Dictionary<string, bool> mailboxFolds = [];
 
+    private static readonly Uri PrivacyPage = new("https://spoke.alvinhua.ng/privacy");
+    private static readonly Uri SupportPage = new("https://spoke.alvinhua.ng/support");
+
     private static Flow HelpLinks(params UIElement[] more)
     {
-        const string docs = "https://github.com/alvinhhh/spoke/blob/main/docs/";
-        var links = Line([new HyperlinkButton { Content = "Privacy", NavigateUri = new Uri(docs + "privacy.md") },
-            new HyperlinkButton { Content = "Support", NavigateUri = new Uri(docs + "support.md") }, .. more]);
+        var links = Line([new HyperlinkButton { Content = "Privacy", NavigateUri = PrivacyPage },
+            new HyperlinkButton { Content = "Support", NavigateUri = SupportPage }, .. more]);
         links.Margin = QuietEdge;
         return links;
     }

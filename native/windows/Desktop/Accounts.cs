@@ -47,8 +47,15 @@ internal sealed class Accounts(Mail mail, Vault vault)
         using (var browser = CancellationTokenSource.CreateLinkedTokenSource(ct))
         {
             browser.CancelAfter(BrowserTime);
-            (token, credential) = await (provider == Provider.Gmail
-                ? GoogleBrowser(email, browser.Token) : Mapped(() => MicrosoftBrowser(email, browser.Token)));
+            try
+            {
+                (token, credential) = await (provider == Provider.Gmail
+                    ? GoogleBrowser(email, browser.Token) : Mapped(() => MicrosoftBrowser(email, browser.Token)));
+            }
+            catch (OperationCanceledException) when (browser.IsCancellationRequested && !ct.IsCancellationRequested)
+            {
+                throw new MailException("signInTimeout");
+            }
         }
         try
         {

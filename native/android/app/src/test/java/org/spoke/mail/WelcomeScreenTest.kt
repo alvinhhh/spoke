@@ -223,6 +223,65 @@ class WelcomeScreenTest {
         nothingSent()
     }
 
+    @Test fun invalidPlayServicesLeavesAVisibleErrorAndWorkingAlternatives() {
+        start { google.asking = { throw MailError("playServicesInvalid") } }
+        val address = "sam@studio.example"
+        val error = MailError("playServicesInvalid").description
+        enter(address)
+        button("Sign in with Google").performTouchInput { click() }
+        rule.mainClock.advanceTimeBy(12_000)
+        rule.onNodeWithText(error).assertIsDisplayed()
+        field().assertTextContains(address)
+        for (choice in choices) button(choice).assertIsDisplayed()
+        button("Sign in with Microsoft").performClick()
+        assertEquals(address, host.microsoft.asked)
+        rule.onNodeWithText(error).assertDoesNotExist()
+        nothingSent()
+    }
+
+    @Test fun googleWithoutAChooserOffersAndroidSettingsOnlyAfterATap() {
+        start { google.asking = { throw MailError("googleAccount") } }
+        enter("sam@gmail.com")
+        button("Sign in with Google").performClick()
+        rule.mainClock.advanceTimeBy(12_000)
+        rule.onNodeWithText(MailError("googleAccount").description).assertIsDisplayed()
+        activity.onActivity { assertEquals(null, org.robolectric.Shadows.shadowOf(it).nextStartedActivity) }
+        button("Add Google account").performClick()
+        activity.onActivity {
+            val settings = org.robolectric.Shadows.shadowOf(it).nextStartedActivity
+            assertEquals(android.provider.Settings.ACTION_ADD_ACCOUNT, settings.action)
+            assertEquals(listOf("com.google"), settings.getStringArrayExtra(android.provider.Settings.EXTRA_ACCOUNT_TYPES)?.toList())
+            assertEquals(1, settings.extras?.size())
+        }
+        field().assertTextContains("sam@gmail.com")
+        nothingSent()
+    }
+
+    @Test fun signInFailuresDoNotPromiseCachedMailOrAutomaticRetries() {
+        start { google.asking = { throw MailError("offline") } }
+        enter("sam@gmail.com")
+        for ((error, shown) in listOf("offline" to "signinOffline", "rateLimited" to "tooManyLogins",
+                "signinUnavailable" to "signinUnavailable")) {
+            host.google.asking = { throw MailError(error) }
+            button("Sign in with Google").performClick()
+            rule.onNodeWithText(MailError(shown).description).assertIsDisplayed()
+            button("Add Google account").assertDoesNotExist()
+        }
+        nothingSent()
+    }
+
+    @Test fun editingTheAddressClearsThePreviousSignInError() {
+        start { google.asking = { throw MailError("playServicesDisabled") } }
+        enter("sam@gmail.com")
+        button("Sign in with Google").performClick()
+        val issue = rule.onNodeWithText(MailError("playServicesDisabled").description)
+        issue.assertIsDisplayed()
+        field().performTextReplacement("other@studio.example")
+        issue.assertDoesNotExist()
+        noChoices()
+        nothingSent()
+    }
+
     @Test fun cancelAndBackBothRestoreTheChoicesWithoutConnecting() {
         start { google.asking = { awaitCancellation() } }
         enter("sam@studio.example")

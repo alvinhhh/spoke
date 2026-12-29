@@ -356,7 +356,11 @@ public static class Connection
             ct.ThrowIfCancellationRequested();
             var page = new Uri(flow.Url);
             if (page.Scheme != Uri.UriSchemeHttps || page.Host != "accounts.google.com" || !page.IsDefaultPort) throw new MailException("unauthorized");
-            browse(page);
+            try { browse(page); }
+            catch (Exception e) when (e is System.ComponentModel.Win32Exception or InvalidOperationException or NotSupportedException)
+            {
+                throw new MailException("signInBrowser");
+            }
             var tokens = await mail.GoogleFinish(flow.Session, ct);
             return string.IsNullOrEmpty(tokens.RefreshToken) ? throw new MailException("unauthorized") : tokens;
         }

@@ -10,6 +10,8 @@ import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.ClearTokenRequest
 import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.ConnectionResult
+import com.google.android.gms.common.GoogleApiAvailability
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
@@ -263,8 +265,24 @@ internal class Authorization(
     }
 }
 
-internal class Google(private val client: () -> AuthorizationClient) : SignIn {
-    constructor(app: Context) : this({ Identity.getAuthorizationClient(app) })
+/** Only ConnectionResult uses these values. The same numbers in an API status can mean something else. */
+private fun playServicesError(result: Int?): String? = when (result) {
+    ConnectionResult.SERVICE_INVALID -> "playServicesInvalid"
+    ConnectionResult.SERVICE_MISSING -> "playServicesMissing"
+    ConnectionResult.SERVICE_DISABLED -> "playServicesDisabled"
+    ConnectionResult.SERVICE_VERSION_UPDATE_REQUIRED -> "playServicesOutdated"
+    ConnectionResult.SERVICE_UPDATING -> "playServicesUpdating"
+    else -> null
+}
+
+internal class Google(
+    private val availability: suspend () -> Int,
+    private val client: () -> AuthorizationClient,
+) : SignIn {
+    constructor(app: Context) : this(
+        { withContext(Dispatchers.IO) { GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(app) } },
+        { Identity.getAuthorizationClient(app) },
+    )
 
     private val mail = "https://www.googleapis.com/auth/gmail.modify"
     /** Google's standard pair for identifying an account. The engine needs its permanent ID, because an address can pass to someone else. */
@@ -289,13 +307,29 @@ internal class Google(private val client: () -> AuthorizationClient) : SignIn {
         client().clearToken(ClearTokenRequest.builder().setToken(token).build()).await()
     }
 
+    // A device without a Google account can return CANCELED before it has
+    // presented a chooser. A dismissal of the consent window is separate.
+    private suspend fun chooseAccount(email: String?): AuthorizationResult {
+        try {
+            return authorize(email)
+        } catch (e: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            throw MailError("googleAccount")
+        } catch (e: ApiException) {
+            val failure = signInError(e, "signin")
+            if (email != null && failure.code in setOf("signin", "unauthorized")) return chooseAccount(null)
+            if (failure.code in setOf("cancelled", "unauthorized") ||
+                e.statusCode == CommonStatusCodes.INVALID_ACCOUNT) throw MailError("googleAccount")
+            throw failure
+        }
+    }
+
     override suspend fun ask(activity: Activity, email: String?, resolve: suspend (PendingIntent) -> Intent?, late: () -> Unit) =
         translate("signin") {
-            val result = try { authorize(email) } catch (e: ApiException) {
-                // The address can have changed or left this device. The engine checks whichever account is chosen instead.
-                if (email == null || signInError(e, "signin").code in setOf("offline", "cancelled")) throw e
-                authorize(null)
-            }
+            // Check each attempt before creating the client. Only account consent may open a window.
+            val status = availability()
+            if (status != ConnectionResult.SUCCESS) throw MailError(playServicesError(status) ?: "signin")
+            val result = chooseAccount(email)
             grant(if (!result.hasResolution()) result else client().getAuthorizationResultFromIntent(
                 resolve(requireNotNull(result.pendingIntent)) ?: throw MailError("cancelled")))
         }
@@ -381,7 +415,8 @@ internal fun signInError(error: Throwable, otherwise: String): MailError = when 
         CommonStatusCodes.NETWORK_ERROR, CommonStatusCodes.TIMEOUT, CommonStatusCodes.CONNECTION_SUSPENDED_DURING_CALL -> "offline"
         CommonStatusCodes.CANCELED -> "cancelled"
         CommonStatusCodes.SIGN_IN_REQUIRED, CommonStatusCodes.RESOLUTION_REQUIRED -> "unauthorized"
-        else -> otherwise
+        // Play services can fail to connect after the initial availability check.
+        else -> playServicesError(error.status.connectionResult?.errorCode) ?: otherwise
     })
     is MsalUserCancelException -> MailError("cancelled")
     is MsalDeclinedScopeException -> MailError("denied")

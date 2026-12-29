@@ -216,9 +216,12 @@ class MainActivity : ComponentActivity() {
 
 /** Google shows its own window. The answer can arrive after this screen has been recreated. */
 @Composable private fun GoogleConsent(vm: Mailbox) {
-    val window = rememberLauncherForActivityResult(StartIntentSenderForResult()) { vm.answer(it.data) }
+    val window = rememberLauncherForActivityResult(StartIntentSenderForResult()) {
+        if (it.data?.hasExtra(StartIntentSenderForResult.EXTRA_SEND_INTENT_EXCEPTION) == true) vm.consentUnavailable()
+        else vm.answer(it.data)
+    }
     LaunchedEffect(vm.consent) {
         val request = vm.takeConsent() ?: return@LaunchedEffect
-        try { window.launch(IntentSenderRequest.Builder(request).build()) } catch (_: RuntimeException) { vm.answer(null) }
+        try { window.launch(IntentSenderRequest.Builder(request).build()) } catch (_: RuntimeException) { vm.consentUnavailable() }
     }
 }

@@ -305,6 +305,7 @@ public sealed class MailException(string code) : Exception(code switch
     "smtpLogin" => "Sending paused. Sign in again to the outgoing server.",
     "smtpUnavailable" => "Outgoing server unavailable. Queued messages will retry.",
     "signInTimeout" => "Sign-in timed out. Try again.",
+    "signInBrowser" => "Couldn’t open the browser. Check your default browser and try again.",
     "googleClient" => "Google didn’t recognize this app. Check for an update to Spoke.",
     "googleRequest" => "Google couldn’t complete sign-in. Try again or check for an update.",
     "unauthorized" => "Reconnect this account to refresh mail.",
@@ -366,6 +367,13 @@ public sealed class MailException(string code) : Exception(code switch
 })
 {
     public string Code { get; } = code;
+    public string SignInMessage => Code switch
+    {
+        "offline" => "Check your connection and try signing in again.",
+        "rateLimited" => "Wait a few minutes, then try signing in again.",
+        "unauthorized" => "Sign-in failed. Try again.",
+        _ => Message
+    };
 }
 
 internal static class Wire

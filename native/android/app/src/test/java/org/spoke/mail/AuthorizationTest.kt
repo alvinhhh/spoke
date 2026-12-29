@@ -1,5 +1,6 @@
 package org.spoke.mail
 
+import com.google.android.gms.common.ConnectionResult
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Status as GoogleStatus
@@ -488,6 +489,16 @@ class AuthorizationTest {
         assertEquals(mapOf("work" to "w"), host.ledger.microsoft.secrets)
         assertEquals(listOf("w"), host.microsoft.kept)
         assertTrue(host.google.refused.isEmpty() && host.ledger.debts == Cleanup())
+    }
+
+    @Test fun onlyAConnectionResultIdentifiesAPlayServicesFailure() {
+        val outdated = ConnectionResult(ConnectionResult.SERVICE_VERSION_UPDATE_REQUIRED)
+        val failure = ApiException(GoogleStatus(outdated, "Unavailable"))
+        assertEquals("playServicesOutdated", signInError(failure, "signin").code)
+        assertEquals("playServicesOutdated", signInError(failure, "unauthorized").code)
+        // The raw API status alone is in a different namespace.
+        val unrelated = ApiException(GoogleStatus(ConnectionResult.SERVICE_INVALID))
+        assertEquals("signin", signInError(unrelated, "signin").code)
     }
 
     @Test fun libraryErrorsBecomeSomethingAPersonCanActOn() {

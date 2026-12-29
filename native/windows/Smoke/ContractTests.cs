@@ -1452,6 +1452,15 @@ internal static class ContractTests
             Calls() == "start sam@home.example, finish", "Signing in again names the account");
         await SignIn(null);
         That(Calls() == "start any, finish", "A new account is chosen in the browser");
+        await Fails("signInBrowser", () => Connection.Google(mail, "id", null,
+            _ => throw new System.ComponentModel.Win32Exception(1155), default));
+        That(Calls() == "start any, cancel s", "A missing browser closes the listener immediately");
+        foreach (var code in new[] { "offline", "rateLimited", "unauthorized" })
+        {
+            var error = new MailException(code);
+            That(error.SignInMessage != error.Message && error.SignInMessage.Contains("sign", StringComparison.OrdinalIgnoreCase),
+                "Account setup explains how to sign in without assuming a connected mailbox");
+        }
         refreshToken = "";
         await Fails("unauthorized", () => SignIn(null));
         That(Calls() == "start any, finish, cancel s", "Without a lasting sign-in nothing is connected");

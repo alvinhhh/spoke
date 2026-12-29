@@ -471,7 +471,8 @@ public sealed partial class Mail : IAsyncDisposable
     public Task<SyncPage> Sync(string accountId, string token, CancellationToken ct = default) =>
         Call<SyncPage>(new { op = "sync", accountId, token }, ct, refresh);
     // What the engine knows about the provider of an address. Nothing connects yet.
-    public Task<MailSettings> MailSettings(string email) => Call<MailSettings>(new { op = "mailSettings", email });
+    public Task<MailSettings> MailSettings(string email, CancellationToken ct = default) =>
+        Call<MailSettings>(new { op = "mailSettings", email }, ct);
     // For IMAP and POP3. The engine signs in at both servers before it stores anything.
     public Task<Account> ConnectStandard(MailServerSettings settings, string appPassword, string? expectedId, CancellationToken ct = default) =>
         ConnectStandard(settings, ServerPassword.Supplied(appPassword), expectedId, ct);

@@ -92,7 +92,7 @@ struct MailSheet: View {
         case .shortcuts: SettingsPane()
         #endif
         case .firstServer, .servers: ServerSetup(existing: model.serverAccount)
-        case .connect: SheetFrame("Add account", done: close) { ConnectionPane() }
+        case .connect: ConnectionPane()
         case .drafts: SheetFrame("Drafts", done: close) { DraftList() }
         case .threadDrafts: ThreadDraftSheet()
         case .related: SheetFrame("Conversation", done: close) { RelatedConversation().id(model.relatedRefresh) }

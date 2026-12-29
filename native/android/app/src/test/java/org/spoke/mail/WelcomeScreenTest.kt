@@ -1,6 +1,7 @@
 package org.spoke.mail
 
-import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -22,7 +23,7 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
-/** The first screen, and what Settings and the address step show of the same choices. */
+/** The first screen, from the address to the choices it leads to. */
 @RunWith(RobolectricTestRunner::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(application = TestApp::class, qualifiers = "w411dp-h891dp-420dpi")
@@ -42,29 +43,153 @@ class WelcomeScreenTest {
     private fun button(text: String) = rule.onNode(hasText(text) and hasClickAction())
     private fun heading(text: String) = rule.onNode(hasText(text) and isHeading())
     private val access = "Spoke reads, organizes and sends mail. A copy stays on this device."
+    private fun field() = rule.onNode(hasText("Email address") and hasSetTextAction())
+    private fun enter(address: String) {
+        field().performTextReplacement(address)
+        field().performImeAction()
+    }
+    private fun preview() = rule.onNodeWithTag("welcome-preview")
+    private val title = "One inbox for all your mail."
+    private val summary = "Spoke is an open-source email app for Gmail, Outlook, iCloud and more."
+    private fun noChoices() { for (choice in choices + "Other sign-in options") button(choice).assertDoesNotExist() }
+    private fun nothingSent() {
+        for (operation in listOf("connect", "connectStandard")) assertTrue(host.fake.operations(operation).isEmpty())
+    }
     private val choices = listOf("Sign in with Google", "Sign in with Microsoft", "Other email account")
 
-    @Test fun welcomeOffersOnlyTheThreeAccountChoices() {
+    @Test fun welcomeSaysWhatSpokeIsAboveTheFocusedAddress() {
         start()
-        val letter = rule.onNodeWithTag("welcome-letter").assertIsDisplayed()
-            .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.ContentDescription)).getBoundsInRoot()
-        val title = heading("Spoke").assertIsDisplayed().getBoundsInRoot()
-        assertTrue(letter.width in 180.dp..235.dp && letter.bottom < title.top)
-        (letter.left + letter.right).assertIsEqualTo(title.left + title.right, "centered illustration", 2.dp)
-        rule.onNodeWithText("Add account").assertDoesNotExist()
-        rule.onNodeWithText(access).assertDoesNotExist()
-        val places = choices.map { button(it).assertIsDisplayed().getBoundsInRoot() }
-        assertTrue(title.bottom <= places.first().top)
-        val (google, microsoft) = places
-        (title.left + title.right).assertIsEqualTo(google.left + google.right, "centered heading", 2.dp)
-        google.left.assertIsEqualTo(microsoft.left, "left edge", 1.dp)
-        google.right.assertIsEqualTo(microsoft.right, "right edge", 1.dp)
-        google.height.assertIsEqualTo(microsoft.height, "height", 1.dp)
-        for (link in listOf("Privacy", "Support", "Paired computer")) {
-            rule.onNodeWithText(link).assertDoesNotExist()
+        val name = rule.onNodeWithText("Spoke").assertIsDisplayed().getBoundsInRoot()
+        val headline = heading(title).assertIsDisplayed().getBoundsInRoot()
+        val sentence = rule.onNodeWithText(summary).assertIsDisplayed().getBoundsInRoot()
+        val address = field().assertIsDisplayed().assertIsFocused().getBoundsInRoot()
+        val next = button("Continue").assertIsDisplayed().assertIsNotEnabled().getBoundsInRoot()
+        val preview = preview().assertIsDisplayed().getBoundsInRoot()
+        for ((above, below) in listOf(name, headline, sentence, address, next, preview).zipWithNext()) {
+            assertTrue("$above is not above $below", above.bottom <= below.top)
         }
-        for ((above, below) in places.zipWithNext()) assertTrue("$above is not above $below", above.bottom <= below.top)
+        for (place in listOf(sentence, address, next)) headline.left.assertIsEqualTo(place.left, "left edge", 1.dp)
+        address.right.assertIsEqualTo(next.right, "right edge", 1.dp)
+        // One heading, and nothing to read out or press in the picture.
+        rule.onAllNodes(isHeading()).assertCountEquals(1)
+        rule.onAllNodes(hasTestTag("welcome-preview") or hasAnyAncestor(hasTestTag("welcome-preview")), useUnmergedTree = true)
+            .assertAll(hasClickAction().not() and SemanticsMatcher.keyNotDefined(SemanticsProperties.ContentDescription)
+                and SemanticsMatcher.keyNotDefined(SemanticsProperties.Text))
+        noChoices()
+        for (text in listOf("Add account", access, "Privacy", "Support", "Paired computer")) {
+            rule.onNodeWithText(text).assertDoesNotExist()
+        }
         noSamples()
+    }
+
+    @Test fun firstScreenColorsStayReadable() {
+        fun contrast(a: Color, b: Color) = listOf(a.luminance(), b.luminance()).sortedDescending().let { (x, y) -> (x + 0.05f) / (y + 0.05f) }
+        for ((palette, least) in listOf(LightPalette to 4.5f, DarkPalette to 4.5f, LightContrastPalette to 7f, DarkContrastPalette to 7f)) with(palette.welcome) {
+            for (text in listOf(onBackground, onSurface, onSurfaceVariant, primary, error)) assertTrue(contrast(text, background) >= least)
+            assertTrue(contrast(onSecondary, secondary) >= least)
+            for (mark in listOf(palette.unreadMarker, secondary, outline)) assertTrue(contrast(mark, background) >= 3f)
+            assertEquals(background, surface)
+        }
+        for (palette in listOf(LightPalette, DarkPalette)) assertEquals(Color(0xffd23e20) to Color.White, palette.welcome.run { secondary to onSecondary })
+        assertEquals(Color(0xff080808), DarkPalette.welcome.background)
+    }
+
+    // About what a phone has left above its keyboard.
+    @Config(qualifiers = "w411dp-h520dp-420dpi")
+    @Test fun previewLeavesBeforeTheControlsDo() {
+        start()
+        preview().assertDoesNotExist()
+        heading(title).assertIsDisplayed()
+        rule.onNodeWithText(summary).assertIsDisplayed()
+        field().assertIsDisplayed()
+        button("Continue").assertIsDisplayed()
+    }
+
+    @Config(qualifiers = "w320dp-h340dp-420dpi")
+    @Test fun smallestWindowKeepsTheNameAndTheControls() {
+        start()
+        preview().assertDoesNotExist()
+        heading("Spoke").assertIsDisplayed()
+        rule.onNodeWithText(title).assertDoesNotExist()
+        rule.onNodeWithText(summary).assertDoesNotExist()
+        field().assertIsDisplayed().assertIsFocused()
+        button("Continue").assertIsDisplayed()
+    }
+
+    @Test fun customDomainIsLookedUpOnlyAfterContinueAndKeepsItsAddress() {
+        start()
+        field().performTextInput("sam@studio.example")
+        assertTrue(host.fake.operations("mailSettings").isEmpty())
+        noChoices()
+        button("Continue").assertIsEnabled().performClick()
+        assertEquals("sam@studio.example", host.fake.operations("mailSettings").single().getValue("email").jsonPrimitive.content)
+        button("Continue").assertDoesNotExist()
+        // The choices take the place of the sentence and the picture.
+        rule.onNodeWithText(summary).assertDoesNotExist()
+        preview().assertDoesNotExist()
+        rule.onNodeWithText(access).assertIsDisplayed()
+        val places = choices.map { button(it).assertIsDisplayed().getBoundsInRoot() }
+        for ((above, below) in places.zipWithNext()) {
+            assertTrue("$above is not above $below", above.bottom <= below.top)
+            above.left.assertIsEqualTo(below.left, "left edge", 1.dp)
+            above.right.assertIsEqualTo(below.right, "right edge", 1.dp)
+            above.height.assertIsEqualTo(below.height, "height", 1.dp)
+        }
+        field().assertTextContains("sam@studio.example")
+        // Typing over the address takes its choices away.
+        field().performTextReplacement("sam@studio.examples")
+        noChoices()
+        button("Continue").assertIsEnabled().performClick()
+        button("Other email account").performClick()
+        heading("Mail servers").assertIsDisplayed()
+        rule.onNodeWithText("sam@studio.examples").assertIsDisplayed()
+        repeat(2) { activity.onActivity { it.onBackPressedDispatcher.onBackPressed() }; rule.waitForIdle() }
+        heading(title).assertIsDisplayed()
+        rule.onNodeWithText(summary).assertIsDisplayed()
+        preview().assertIsDisplayed()
+        noChoices()
+        field().assertTextContains("sam@studio.examples")
+        assertEquals(null, host.google.asked)
+        assertEquals(null, host.microsoft.asked)
+        nothingSent()
+    }
+
+    @Test fun recognizedAddressShowsItsOwnSignInAndTheOtherOnRequest() {
+        start()
+        enter("sam@outlook.com")
+        button("Sign in with Microsoft").assertIsDisplayed()
+        button("Sign in with Google").assertDoesNotExist()
+        button("Other email account").assertDoesNotExist()
+        assertEquals(null, host.microsoft.asked)
+        enter("sam@gmail.com")
+        button("Sign in with Google").assertIsDisplayed()
+        button("Sign in with Microsoft").assertDoesNotExist()
+        button("Other sign-in options").performScrollTo().performClick()
+        button("Sign in with Google").assertIsDisplayed()
+        button("Other email account").assertDoesNotExist()
+        button("Other sign-in options").assertDoesNotExist()
+        assertEquals(null, host.google.asked)
+        button("Sign in with Microsoft").assertIsDisplayed().performClick()
+        assertEquals("sam@gmail.com", host.microsoft.asked)
+        assertEquals(null, host.google.asked)
+        field().assertTextContains("sam@gmail.com")
+        nothingSent()
+    }
+
+    @Test fun knownServersAreShownFirstAndCanBeLeftForAProviderSignIn() {
+        start()
+        enter(FASTMAIL.email)
+        rule.onNodeWithText(FASTMAIL.incomingHost).assertIsDisplayed()
+        val password = rule.onNode(hasText("App password") and hasSetTextAction())
+        password.performScrollTo().performTextInput("first")
+        button("Other sign-in options").performScrollTo().performClick()
+        field().assertTextContains(FASTMAIL.email)
+        for (choice in choices) button(choice).assertIsDisplayed()
+        button("Other email account").performClick()
+        password.assertExists()
+        button("Connect").assertIsNotEnabled()
+        assertEquals(null, host.google.asked)
+        nothingSent()
     }
 
     @Test fun noMailboxStillAllowsRemovingAPreviouslyPairedComputer() {
@@ -82,31 +207,38 @@ class WelcomeScreenTest {
         button("Scan code").assertDoesNotExist()
     }
 
-    @OptIn(ExperimentalTestApi::class)
-    @Test fun buildWithoutSignInsOpensServerSetupFromTheKeyboard() {
+    @Test fun buildWithoutSignInsGoesFromTheAddressToItsServers() {
         start { google.available = false; microsoft.available = false }
-        heading("Spoke").assertIsDisplayed()
-        rule.onNodeWithText(access).assertDoesNotExist()
+        heading(title).assertIsDisplayed()
         rule.onNodeWithText("in this build", substring = true).assertDoesNotExist()
-        for (choice in choices.take(2)) button(choice).assertDoesNotExist()
-        val add = button("Add email account").assertIsDisplayed()
         noSamples()
-        activity.onActivity { it.window.decorView.requestFocusFromTouch() }
-        add.requestFocus().assertIsFocused().performKeyInput { pressKey(Key.Enter) }
-        rule.onNode(hasText("Email address") and hasSetTextAction()).assertIsFocused()
+        field().assertIsFocused()
+        enter("sam@studio.example")
+        noChoices()
+        rule.onNode(hasText("Incoming server") and hasSetTextAction()).assertIsFocused()
+        activity.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+        enter(FASTMAIL.email)
+        rule.onNodeWithText(FASTMAIL.incomingHost).assertIsDisplayed()
+        button("Other sign-in options").assertDoesNotExist()
+        nothingSent()
     }
 
     @Test fun cancelAndBackBothRestoreTheChoicesWithoutConnecting() {
         start { google.asking = { awaitCancellation() } }
+        enter("sam@studio.example")
+        assertEquals(null, host.google.asked)
         repeat(2) { attempt ->
             button("Sign in with Google").performTouchInput { click() }
+            assertEquals("sam@studio.example", host.google.asked)
             rule.onNodeWithText("Waiting for Google…").assertIsDisplayed()
+            rule.onNodeWithText("sam@studio.example").assertIsDisplayed()
             rule.onNodeWithText(access).assertIsDisplayed()
             for (choice in choices) button(choice).assertDoesNotExist()
             if (attempt == 0) button("Cancel").performClick()
             else activity.onActivity { it.onBackPressedDispatcher.onBackPressed() }
             for (choice in choices) button(choice).assertIsDisplayed()
-            assertTrue(host.fake.operations("connect").isEmpty())
+            field().assertTextContains("sam@studio.example")
+            nothingSent()
         }
     }
 
@@ -124,15 +256,21 @@ class WelcomeScreenTest {
 
     @Test fun manualSetupCannotBypassAnUnavailableMicrosoftSignIn() {
         start { microsoft.available = false }
+        enter("sam@outlook.com")
+        rule.onNodeWithText("This address requires Microsoft sign-in, which is unavailable.").assertIsDisplayed()
+        noChoices()
+        rule.onNode(hasText("App password") and hasSetTextAction()).assertDoesNotExist()
+        for ((address, reason) in listOf("sam@pm.me" to "This provider requires a desktop bridge.",
+            "sam@tuta.com" to "This provider only supports its own apps.")) {
+            enter(address)
+            rule.onNodeWithText(reason).assertIsDisplayed()
+            noChoices()
+        }
+        enter("sam@studio.example")
         button("Sign in with Google").assertIsDisplayed()
         button("Sign in with Microsoft").assertDoesNotExist()
-        button("Other email account").assertIsDisplayed().performClick()
-        rule.onNode(hasText("Email address") and hasSetTextAction()).performTextInput("sam@outlook.com")
-        button("Continue").performClick()
-        rule.onNodeWithText("This address requires Microsoft sign-in, which is unavailable.").assertIsDisplayed()
-        button("Sign in with Microsoft").assertDoesNotExist()
-        rule.onNode(hasText("App password") and hasSetTextAction()).assertDoesNotExist()
-        assertTrue(host.fake.operations("connectStandard").isEmpty())
+        button("Other email account").assertIsDisplayed()
+        nothingSent()
     }
 
     private fun noSamples() {
@@ -143,29 +281,34 @@ class WelcomeScreenTest {
     }
 
     @Config(qualifiers = "w1024dp-h768dp-land-320dpi")
-    @Test fun tabletCentersTheHeadingAndChoicesBesideTheLetter() {
+    @Test fun tabletShowsThePreviewToTheRightOfTheAddress() {
         start()
-        val letter = rule.onNodeWithTag("welcome-letter").assertIsDisplayed().getBoundsInRoot()
-        val title = heading("Spoke").assertIsDisplayed().getBoundsInRoot()
-        val buttons = choices.map { button(it).assertIsDisplayed().getBoundsInRoot() }
-        assertTrue(letter.width in 300.dp..400.dp)
-        assertTrue(title.bottom < buttons.first().top)
-        for (place in buttons) {
-            assertTrue(place.width in 316.dp..344.dp && place.left > letter.right)
-            (title.left + title.right).assertIsEqualTo(place.left + place.right, "centered heading", 2.dp)
+        val headline = heading(title).assertIsDisplayed().getBoundsInRoot()
+        val entry = listOf(field(), button("Continue")).map { it.assertIsDisplayed().getBoundsInRoot() }
+        val preview = preview().assertIsDisplayed().getBoundsInRoot()
+        assertTrue(headline.bottom < entry.first().top)
+        for (place in entry) {
+            assertTrue("${place.width} wide", place.width in 360.dp..400.dp)
+            assertTrue(place.right <= preview.left)
+            headline.left.assertIsEqualTo(place.left, "left edge", 1.dp)
         }
-        (letter.top + letter.bottom).assertIsEqualTo(title.top + buttons.last().bottom, "aligned columns", 2.dp)
+        assertTrue(preview.width >= 320.dp)
+        // Beside the choices the picture is in nobody's way.
+        enter("sam@studio.example")
+        for (choice in choices) button(choice).assertIsDisplayed()
+        rule.onNodeWithText(summary).assertIsDisplayed()
+        preview().assertIsDisplayed()
     }
 
     @Config(qualifiers = "w800dp-h360dp-land-420dpi")
-    @Test fun phoneOnItsSideShowsTheChoicesBesideTheIntroduction() {
+    @Test fun phoneOnItsSideShowsTheAddressBesideTheIntroduction() {
         start()
-        rule.onNodeWithTag("welcome-letter").assertDoesNotExist()
-        val title = heading("Spoke").assertIsDisplayed().getBoundsInRoot()
+        preview().assertDoesNotExist()
+        val headline = heading(title).assertIsDisplayed().getBoundsInRoot()
         rule.onNodeWithText(access).assertDoesNotExist()
-        for (choice in choices) {
-            val place = button(choice).assertIsDisplayed().getBoundsInRoot()
-            assertTrue("$choice starts at ${place.left}", place.left >= title.right)
+        for (node in listOf(field(), button("Continue"))) {
+            val place = node.assertIsDisplayed().getBoundsInRoot()
+            assertTrue("Starts at ${place.left}", place.left >= headline.right)
         }
         noSamples()
     }
@@ -174,8 +317,12 @@ class WelcomeScreenTest {
     @Test fun everyChoiceStaysReachableInTheDarkAtTheLargestTextSize() {
         RuntimeEnvironment.setFontScale(2f)
         start()
-        rule.onNodeWithTag("welcome-letter").assertDoesNotExist()
+        preview().assertDoesNotExist()
+        heading(title).assertExists()
+        field().assertIsDisplayed().assertIsFocused()
+        button("Continue").assertIsDisplayed()
         rule.onNodeWithText(access).assertDoesNotExist()
+        enter("sam@studio.example")
         val google = button("Sign in with Google").getUnclippedBoundsInRoot()
         val microsoft = button("Sign in with Microsoft").getUnclippedBoundsInRoot()
         google.height.assertIsEqualTo(microsoft.height, "wrapped button heights", 1.dp)
@@ -187,15 +334,14 @@ class WelcomeScreenTest {
 
     @Test fun incompleteAddressIsMarkedOnItsOwnField() {
         start()
-        button("Other email account").performClick()
-        val field = rule.onNode(hasText("Email address") and hasSetTextAction())
-        field.performTextInput("sam@studio")
+        val address = field()
+        address.performTextInput("sam@studio")
         button("Continue").performClick()
         val refusal = "Enter a complete email address."
-        field.assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Error))
+        address.assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Error))
         // It is said once, under the field, and not again above the button.
         rule.onAllNodesWithText(refusal, useUnmergedTree = true).assertCountEquals(1)
-        field.performTextReplacement(FASTMAIL.email)
+        address.performTextReplacement(FASTMAIL.email)
         button("Continue").performClick()
         rule.onNodeWithText("Spoke can read, organize and send mail. Drafts stay on this device.").assertIsDisplayed()
         rule.onNodeWithText(FASTMAIL.incomingHost).assertIsDisplayed()
@@ -207,7 +353,8 @@ class WelcomeScreenTest {
         rule.onNode(hasContentDescription("More") and hasClickAction()).performClick()
         button("Settings").performClick()
         noSamples()
-        for (choice in listOf("Add Google account", "Add Microsoft account", "IMAP or POP3")) button(choice).assertExists()
+        button("Add account").assertExists()
+        noChoices()
         for ((name, address, company) in listOf(Triple("Northwind", "alex@northwind.example", "Microsoft"), Triple("Harbor", "alex@harbor.example", "Google"))) {
             rule.onNode(hasText(name) and hasText(address) and hasText(company)).assertIsDisplayed()
             button("Review $company access").assertIsDisplayed()

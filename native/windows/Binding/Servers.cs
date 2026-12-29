@@ -26,11 +26,30 @@ public sealed record MailServerSettings(Provider Provider, string Email, string 
             : SmtpPort == 465 && StartTls ? "Outgoing port 465 needs TLS. For STARTTLS, try port 587."
             : SmtpPort == 587 && !StartTls ? "Outgoing port 587 needs STARTTLS. For TLS, try port 465." : null;
 
+    // Mirror the engine's full DNS names and OAuth-only hosts before requesting a password.
+    public static string? HostProblem(string host)
+    {
+        if (host.Length is < 3 or > 253) return "serverNames";
+        var labels = host.Split('.');
+        if (labels.Length < 2 || !labels[^1].Any(char.IsAsciiLetter) ||
+            labels.Any(label => label.Length is < 1 or > 63 || label[0] == '-' || label[^1] == '-' ||
+                                label.Any(c => c != '-' && !char.IsAsciiLetterOrDigit(c))))
+            return "serverNames";
+        foreach (string domain in OAuthHosts)
+            if (host.Equals(domain, StringComparison.OrdinalIgnoreCase) ||
+                host.EndsWith("." + domain, StringComparison.OrdinalIgnoreCase))
+                return "serverSignIn";
+        return null;
+    }
+
+    private static readonly string[] OAuthHosts = ["gmail.com", "googlemail.com", "outlook.com",
+        "office365.com", "microsoftonline.com", "google.com", "googleapis.com"];
+
     // What is missing before both servers can be shown. The engine checks everything again.
     [JsonIgnore] public string? Problem =>
         PortProblem != null ? "serverInvalid"
-            : Uri.CheckHostName(IncomingHost) == UriHostNameType.Unknown || Uri.CheckHostName(SmtpHost) == UriHostNameType.Unknown ? "serverNames"
-            : string.IsNullOrWhiteSpace(Username) || string.IsNullOrWhiteSpace(SmtpUsername) ? "serverUsers" : null;
+            : HostProblem(IncomingHost) ?? HostProblem(SmtpHost) ??
+              (string.IsNullOrWhiteSpace(Username) || string.IsNullOrWhiteSpace(SmtpUsername) ? "serverUsers" : null);
 }
 
 // One server as typed. The port stays text, so that nothing typed gets lost before it is checked.
@@ -99,12 +118,34 @@ public sealed record MailSettings(Provider? Provider, MailServerSettings? Settin
     };
 
     // Asks nobody but the engine. Fails with the reason if Spoke cannot connect to this provider.
-    public static async Task<MailSettings> Find(Mail mail, string email)
+    public static async Task<MailSettings> Find(Mail mail, string email, CancellationToken ct = default)
     {
         if (!MailAddress.TryCreate(email, out var address) || address.Address != email) throw new MailException("address");
         MailSettings found;
-        try { found = await mail.MailSettings(email); }
+        try { found = await mail.MailSettings(email, ct); }
         catch (MailException e) when (e.Code == "invalid") { throw new MailException("address"); }
         return found.Refusal is string reason ? throw new MailException(reason) : found;
+    }
+}
+
+// Continue only resolves the address. A browser provider still needs an explicit button press.
+public sealed record AccountSetup(string Email, MailSettings Found, bool Google, bool Microsoft)
+{
+    public bool Manual => !Found.Browser && Found.Restriction == null;
+    // Unknown domains also come back with settings, but their server names are empty.
+    public bool ReviewServers => Manual && Found is { Provider: Provider.Imap or Provider.Pop3, Settings.Problem: null };
+    public bool CanOverride => Found.Browser && Google && Microsoft;
+
+    public bool Offers(Provider browser, bool all = false) =>
+        (!Found.Browser || all || Found.Provider == browser) &&
+        (browser == Provider.Gmail ? Google : browser == Provider.Graph && Microsoft);
+
+    public static async Task<AccountSetup> Find(Mail mail, string input, Func<Provider, bool> configured, CancellationToken ct)
+    {
+        var email = input.Trim();
+        var found = await MailSettings.Find(mail, email, ct);
+        ct.ThrowIfCancellationRequested();
+        if (found.Browser && !configured(found.Provider!.Value)) throw new MailException("unregistered");
+        return new(email, found, configured(Provider.Gmail), configured(Provider.Graph));
     }
 }

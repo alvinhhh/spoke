@@ -29,7 +29,10 @@ internal class Palette(
     val unreadMarker: Color = colors.primary,
     private val microsoft: Color = colors.onSurfaceVariant,
     private val other: Color = colors.onSurfaceVariant,
+    onWelcome: ColorScheme.() -> ColorScheme = { this },
 ) {
+    /** The first screen looks like the website. Its main button uses the secondary colors, as it does elsewhere. */
+    val welcome: ColorScheme = colors.onWelcome()
     val unread: Color get() = colors.primary
     fun senderTint(sender: String): SenderTone {
         val hash = sender.hashCode()
@@ -92,10 +95,16 @@ private val darkTints = listOf(
     SenderTone(Color(0xff293f35), Color(0xffc7eed8)),
 )
 
+private val Tomato = Color(0xffd23e20)
+private val NearBlack = Color(0xff080808)
+
 internal val LightPalette = Palette(light, star = Color(0xffac6700), senderTints = lightTints,
-    unreadMarker = Color(0xffe35333), microsoft = Color(0xff48516a), other = Color(0xff51535b))
+    unreadMarker = Color(0xffe35333), microsoft = Color(0xff48516a), other = Color(0xff51535b),
+    onWelcome = { copy(secondary = Tomato, onSecondary = Color.White, onBackground = NearBlack, onSurface = NearBlack) })
 internal val DarkPalette = Palette(dark, star = Color(0xffffc165), senderTints = darkTints,
-    unreadMarker = Color(0xffff8769), microsoft = Color(0xffc1cbe1), other = Color(0xffc9cbd2))
+    unreadMarker = Color(0xffff8769), microsoft = Color(0xffc1cbe1), other = Color(0xffc9cbd2),
+    onWelcome = { copy(secondary = Tomato, onSecondary = Color.White, background = NearBlack, surface = NearBlack,
+        onBackground = Color.White, onSurface = Color.White) })
 /** Used when the system contrast setting is raised. Text reaches 7:1 and dividers become visible lines. */
 internal val LightContrastPalette = Palette(light.copy(
     primary = Color(0xff0e0f10), onPrimaryContainer = Color(0xff0e0f10),
@@ -112,7 +121,8 @@ internal val DarkContrastPalette = Palette(dark.copy(
     error = Color(0xffffd9d2), onError = Color(0xff3a0703), onErrorContainer = Color(0xfffff0ed),
     onBackground = Color.White, onSurface = Color.White, onSurfaceVariant = Color(0xffdcdde1),
     outline = Color(0xffc4c6cb), outlineVariant = Color(0xff8a8d93)),
-    senderTints = darkTints, star = Color(0xffffe0a2))
+    senderTints = darkTints, star = Color(0xffffe0a2),
+    onWelcome = { copy(background = NearBlack, surface = NearBlack) })
 
 internal val LocalPalette = staticCompositionLocalOf { LightPalette }
 

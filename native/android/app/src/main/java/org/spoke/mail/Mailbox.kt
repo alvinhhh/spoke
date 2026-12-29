@@ -553,7 +553,7 @@ internal class Mailbox(
     val inside get() = setup != null || editor != null || labeling != null || opened != null || selected != null || searching || place != Place.Mail || folder != Folder.inbox || unreadOnly
     fun back() {
         when {
-            setup != null -> if (setup?.back() == false) setup = null
+            setup != null -> if (signingIn != null) cancelSignIn() else if (setup?.back() == false) adding = null
             editor != null -> closeEditor()
             labeling != null -> if (labeling?.back() == false) labeling = null
             place == Place.Settings -> { recentOpens.select(filter, accounts, force = true); place = beneath; updateDraftView() }
@@ -1938,9 +1938,14 @@ internal class Mailbox(
 
     var signingIn by mutableStateOf<Provider?>(null); private set
     private var refreshingAccounts by mutableStateOf(false)
+    /** The first mailbox is connected, but its inbox is not here yet. Leaving the page now would lose it. */
+    val openingFirst get() = refreshingAccounts && accounts.isEmpty()
     var changingAddress by mutableStateOf(false); private set
-    /** The page for an account at its own mail servers, while it is open. */
-    var setup by mutableStateOf<Setup?>(null); private set
+    /** The first screen's address. It stays when someone comes back from the servers or a sign-in. */
+    val welcome = Setup(host, engine, scope) { connected(it) }
+    private var adding by mutableStateOf<Setup?>(null)
+    /** The page that adds an account or renews an app password, while it is open. */
+    val setup: Setup? get() = adding ?: welcome.takeIf { accounts.isEmpty() && !refreshingAccounts && it.step != Setup.Step.Address }
     var removal by mutableStateOf<Removal?>(null)
     var removing by mutableStateOf(false); private set
     /** Google's own consent window, waiting to be opened. */
@@ -1952,11 +1957,11 @@ internal class Mailbox(
     fun takeConsent() = consent.also { consent = null }
     fun answer(intent: Intent?) { answer?.complete(intent) }
 
-    /** Adds a mailbox at its own mail servers, or takes a new app password for [expected]. */
+    /** Adds a mailbox, starting with its address, or takes a new app password for [expected]. */
     fun connectServers(expected: Account? = null) {
         if (signingIn == null && !sample) {
             cancelThreadDraft()
-            setup = Setup(host, engine, scope, expected) { setup = null; connected(it) }
+            adding = Setup(host, engine, scope, expected) { adding = null; connected(it) }
         }
     }
     private suspend fun connected(account: Account) {
@@ -1971,17 +1976,19 @@ internal class Mailbox(
 
     fun signIn(activity: Activity, provider: Provider, expected: Account? = null, address: String? = expected?.email) {
         if (signingIn != null || sample || changingAddress) return
-        setup = null
         signingIn = provider
         // Consent results belong to this mailbox's activity launcher. Retain
         // them over rotation and release the lock when the view model is destroyed.
         attempt = scope.launch {
             try {
-                connected(host.auth.connect(engine, provider, expected) { late ->
+                val account = host.auth.connect(engine, provider, expected) { late ->
                     ask(activity, address, { window ->
                         CompletableDeferred<Intent?>().also { answer = it; consent = window }.await()
                     }, late)
-                })
+                }
+                // Until then the page keeps its address for another try.
+                adding = null
+                connected(account)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (e.code == "addressChanged") {

@@ -1,9 +1,13 @@
 package org.spoke.mail
 
 import android.app.Activity
+import android.content.Context
+import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.Row as HStack
@@ -15,17 +19,34 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.Add
-import androidx.compose.material.icons.outlined.Email
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -37,13 +58,20 @@ import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.em
+import androidx.compose.ui.unit.sp
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -272,7 +300,7 @@ private val Outbox.actionLabel: String
         Column(Modifier.fillMaxSize().padding(padding).verticalScroll(scroll).padding(bottom = 24.dp)) {
             Section("Accounts")
             vm.accounts.forEach { AccountSettings(vm, it, activity) }
-            if (!vm.sample) SignInOptions(vm, activity)
+            if (!vm.sample) AddAccount(vm)
             // What covers every mailbox comes first. Each section after it has one line for each mailbox.
             Section("Mail list")
             keyboardHelpItem()?.let { Line(it.text, onClick = it.action) }
@@ -402,14 +430,10 @@ private val Account.access get() = when {
 // Adding a mailbox
 
 internal const val MAIL_ACCESS = "Spoke reads, organizes and sends mail. A copy stays on this device."
-private const val SERVERS = "IMAP or POP3"
-
-/** The providers whose own sign-in this build can open. */
-private fun Mailbox.signIns() = listOf(Provider.gmail, Provider.graph).filter { available(it) }
 
 /** A provider's own window is open. Nothing else starts until it answers or someone cancels. */
-@Composable private fun SignInProgress(vm: Mailbox, provider: Provider) {
-    HStack(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(start = Edge, end = Edge - 12.dp),
+@Composable internal fun SignInProgress(vm: Mailbox, provider: Provider, inset: Dp = Edge) {
+    HStack(Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(start = inset, end = (inset - 12.dp).coerceAtLeast(0.dp)),
         Arrangement.spacedBy(16.dp), Alignment.CenterVertically) {
         // The text beside it already says what is happening.
         CircularProgressIndicator(Modifier.size(24.dp).clearAndSetSemantics {}, strokeWidth = 2.5.dp)
@@ -419,18 +443,11 @@ private fun Mailbox.signIns() = listOf(Provider.gmail, Provider.graph).filter { 
     }
 }
 
-/** Ways to add a mailbox beside the ones that are here already, in Settings and in the account switcher. */
-@Composable internal fun SignInOptions(vm: Mailbox, activity: Activity?) {
-    val providers = vm.signIns()
-    Text(MAIL_ACCESS, Modifier.padding(horizontal = Edge, vertical = 8.dp),
-        color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+/** Adds a mailbox beside the ones in Settings, or shows the sign-in that one of them is waiting for. */
+@Composable private fun AddAccount(vm: Mailbox) {
     val pending = vm.signingIn
-    if (pending != null) SignInProgress(vm, pending) else {
-        providers.forEach { Line("Add ${it.company} account", icon = Icons.Outlined.Add) { if (activity != null) vm.signIn(activity, it) } }
-        Line(SERVERS, icon = Icons.Outlined.Add) {
-            vm.connectServers()
-        }
-    }
+    if (pending != null) SignInProgress(vm, pending)
+    else Line("Add account", icon = Icons.Outlined.Add) { vm.connectServers() }
 }
 
 @Composable private fun HelpLinks(vm: Mailbox) {
@@ -452,17 +469,84 @@ private fun Mailbox.signIns() = listOf(Provider.gmail, Provider.graph).filter { 
 
 // First run
 
-@Composable private fun Wordmark() {
-    Text("Spoke", Modifier.semantics { heading() }, style = MaterialTheme.typography.displaySmall,
-        fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+private const val PREVIEW_TAG = "welcome-preview"
+
+/** The launcher icon at text size, then the name. It is the page's heading only where there is no room for the [headline]. */
+@Composable private fun Wordmark(headline: Boolean) {
+    HStack(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.size(28.dp).clip(RoundedCornerShape(8.dp)), contentAlignment = Alignment.Center) {
+            // A launcher shows the middle two thirds of these layers.
+            for (layer in listOf(R.drawable.icon_background, R.drawable.icon_foreground)) {
+                Image(painterResource(layer), contentDescription = null, modifier = Modifier.requiredSize(42.dp))
+            }
+        }
+        Text("Spoke", if (headline) Modifier else Modifier.semantics { heading() },
+            style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+    }
 }
 
-@Composable private fun WelcomeLetter(size: Dp) {
-    Image(painterResource(R.drawable.welcome_letter), contentDescription = null,
-        modifier = Modifier.size(size).testTag("welcome-letter"))
+/** What Spoke is. Small windows keep the [headline] longer than the [summary]. */
+@Composable private fun WelcomeIntro(headline: Boolean, summary: Boolean, size: TextUnit, modifier: Modifier = Modifier) {
+    Column(modifier) {
+        Wordmark(headline)
+        if (headline) Text(buildAnnotatedString {
+            append("One inbox for all your mail")
+            withStyle(SpanStyle(LocalPalette.current.unreadMarker)) { append(".") }
+        }, Modifier.padding(top = 20.dp).semantics { heading() }, style = MaterialTheme.typography.headlineMedium.copy(
+            fontSize = size, lineHeight = 1.06.em, letterSpacing = (-0.035).em, fontWeight = FontWeight.Bold))
+        if (summary) Text("Spoke is an open-source email app for Gmail, Outlook, iCloud and more.", Modifier.padding(top = 12.dp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyLarge)
+    }
 }
 
-@Composable private fun ConnectionButton(text: String, modifier: Modifier = Modifier, enabled: Boolean = true,
+/** Real screens at about the size they are shown, because at full size both take 25 MB. */
+private suspend fun Context.preview(id: Int, pixels: Int, shown: Float): ImageBitmap? = withContext(Dispatchers.IO) {
+    var sample = 1
+    while (pixels / (sample * 2) >= shown) sample *= 2
+    BitmapFactory.decodeResource(resources, id, BitmapFactory.Options().apply { inSampleSize = sample })?.asImageBitmap()
+}
+
+/**
+ * The app on a desk and a phone, only to look at. The edges fade where the window cuts it off.
+ * [images] outlives this preview, which comes and goes with the keyboard.
+ */
+@Composable private fun WelcomePreview(images: MutableMap<Int, ImageBitmap>, below: Boolean, modifier: Modifier = Modifier) {
+    val end = if (LocalLayoutDirection.current == LayoutDirection.Rtl) Brush.horizontalGradient(0f to Color.Transparent, 0.12f to Color.Black)
+        else Brush.horizontalGradient(0.88f to Color.Black, 1f to Color.Transparent)
+    BoxWithConstraints(modifier.testTag(PREVIEW_TAG).clipToBounds()
+        .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+        .drawWithContent {
+            drawContent()
+            drawRect(end, blendMode = BlendMode.DstIn)
+            drawRect(Brush.verticalGradient(0.86f to Color.Black, 1f to Color.Transparent), blendMode = BlendMode.DstIn)
+        }) {
+        val context = LocalContext.current
+        @Composable fun Screen(id: Int, pixels: Int, aspect: Float, x: Dp, y: Dp, width: Dp, tilt: Float, corner: Dp) {
+            val shown = with(LocalDensity.current) { width.toPx() }
+            LaunchedEffect(id) { if (id !in images) context.preview(id, pixels, shown)?.let { images[id] = it } }
+            val line = DarkPalette.colors.outlineVariant
+            Box(Modifier.wrapContentSize(Alignment.TopStart, unbounded = true).offset(x, y).size(width, width / aspect).graphicsLayer {
+                rotationZ = tilt
+                shadowElevation = 16.dp.toPx()
+                shape = RoundedCornerShape(corner)
+                clip = true
+            }.background(DarkPalette.colors.surface).border(1.5.dp, line, RoundedCornerShape(corner))) {
+                images[id]?.let { Image(it, contentDescription = null, modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop,
+                    filterQuality = FilterQuality.Medium) }
+            }
+        }
+        val desk = if (below) maxWidth * 1.2f else minOf(maxWidth * 1.3f, maxHeight * 1.2f)
+        val deskAspect = 2432f / 1544
+        // Tilting lifts one corner by about a twenty-fifth of the width.
+        val top = if (below) desk * 0.05f + 8.dp else (maxHeight - desk / deskAspect) / 2 - 24.dp
+        Screen(R.drawable.welcome_inbox, 2432, deskAspect, Edge, top, desk, -4.6f, 14.dp)
+        val phone = minOf(maxWidth * 0.3f, desk * 0.26f)
+        Screen(R.drawable.welcome_thread, 1078, 1078f / 2338, minOf(maxWidth - phone - 32.dp, Edge + desk - phone * 0.7f),
+            top + desk / deskAspect * 0.4f, phone, 6f, 20.dp)
+    }
+}
+
+@Composable internal fun ConnectionButton(text: String, modifier: Modifier = Modifier, enabled: Boolean = true,
                                         icon: @Composable () -> Unit, onClick: () -> Unit) {
     OutlinedButton(onClick, modifier.fillMaxWidth().heightIn(min = 48.dp), enabled = enabled,
         shape = MaterialTheme.shapes.medium, contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
@@ -482,70 +566,71 @@ private fun Mailbox.signIns() = listOf(Provider.gmail, Provider.graph).filter { 
     }, onClick = onClick)
 }
 
-@Composable private fun WelcomeChoices(vm: Mailbox) {
-    val pending = vm.signingIn
-    if (pending != null) {
-        BackHandler(onBack = vm::cancelSignIn)
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            SignInProgress(vm, pending)
-            Text(MAIL_ACCESS, Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodyMedium, textAlign = TextAlign.Center)
-        }
-        return
-    }
-    val activity = LocalActivity.current
-    val providers = vm.signIns()
-    // Keep the provider marks and labels aligned when any of the choices wraps.
-    Column(Modifier.fillMaxWidth().height(IntrinsicSize.Max), Arrangement.spacedBy(12.dp)) {
-        providers.forEach { provider ->
-            ProviderButton(provider, enabled = activity != null, modifier = Modifier.weight(1f)) {
-                vm.signIn(activity!!, provider)
-            }
-        }
-        ConnectionButton(if (providers.isEmpty()) "Add email account" else "Other email account", modifier = Modifier.weight(1f),
-            icon = { Icon(Icons.Outlined.Email, null, Modifier.size(20.dp)) }) { vm.connectServers() }
-    }
-}
-
 @Composable internal fun Welcome(vm: Mailbox, messages: SnackbarHostState, modifier: Modifier = Modifier) {
     var pairing by rememberSaveable { mutableStateOf(false) }
     if (pairing) { PairingPage(vm.pairing, messages, modifier, close = { pairing = false }); return }
+    MaterialTheme(LocalPalette.current.welcome) { WelcomePage(vm, messages, modifier) { pairing = true } }
+}
+
+@Composable private fun WelcomePage(vm: Mailbox, messages: SnackbarHostState, modifier: Modifier, openPairing: () -> Unit) {
+    val setup = vm.welcome
+    BackHandler(vm.signingIn != null || setup.route != null) { if (vm.signingIn != null) vm.cancelSignIn() else setup.back() }
+    val scroll = rememberScrollState()
+    RevealSetup(setup, scroll)
+    val images = remember { mutableStateMapOf<Int, ImageBitmap>() }
     val showPairing by produceState(false, vm) { value = vm.pairing.needsRemovalControls() }
-    Scaffold(modifier, bottomBar = {
+    val ground = MaterialTheme.colorScheme.background
+    // Also cover the strips beside this page that a display cutout leaves to the window.
+    Scaffold(modifier.drawBehind { drawRect(ground, Offset(-size.width, 0f), Size(size.width * 3, size.height)) }, bottomBar = {
         if (showPairing && vm.signingIn == null) Box(Modifier.fillMaxWidth().navigationBarsPadding(), contentAlignment = Alignment.Center) {
-            TextButton(onClick = { pairing = true }) { Text("Paired computer") }
+            TextButton(onClick = openPairing) { Text("Paired computer") }
         }
     }, snackbarHost = { SnackbarHost(messages) }) { padding ->
-        BoxWithConstraints(Modifier.fillMaxSize().padding(padding), contentAlignment = Alignment.Center) {
-            val page = Modifier.verticalScroll(rememberScrollState()).heightIn(min = maxHeight).padding(horizontal = Edge, vertical = 16.dp)
+        BoxWithConstraints(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
+            // Arrange by the size without the keyboard. Switching layouts as it opens would drop the focused field.
+            val width = maxWidth
+            val height = maxHeight
             val largeText = LocalDensity.current.fontScale >= 1.3f
-            val short = maxHeight < 480.dp
-            val spacing = Arrangement.spacedBy(24.dp, Alignment.CenterVertically)
-            if (!largeText && short && maxWidth >= 560.dp) {
-                // Keep all three choices in view on a landscape phone.
-                HStack(page, Arrangement.spacedBy(32.dp), Alignment.CenterVertically) {
-                    Wordmark()
-                    Box(Modifier.widthIn(max = 344.dp)) { WelcomeChoices(vm) }
-                }
-            } else if (!largeText && !short && maxWidth >= 720.dp) {
-                val gap = (maxWidth * 0.06f).coerceIn(40.dp, 72.dp)
-                val available = maxWidth - Edge * 2 - gap
-                val choices = minOf(344.dp, available - 300.dp)
-                val letter = minOf(400.dp, available - choices, maxHeight - 96.dp)
-                HStack(page, Arrangement.spacedBy(gap), Alignment.CenterVertically) {
-                    WelcomeLetter(letter)
-                    Column(Modifier.width(choices), spacing, Alignment.CenterHorizontally) {
-                        Wordmark()
-                        WelcomeChoices(vm)
+            val short = height < 480.dp
+            val entry = if (largeText) 440.dp else 392.dp
+            val margin = (width * 0.05f).coerceIn(Edge, 72.dp)
+            val beside = !largeText && short && width >= 560.dp
+            val wide = !short && width - margin - entry - Edge >= 320.dp
+            // The choices that follow the address matter more than what came before them.
+            val choosing = setup.route != null || vm.signingIn != null
+            val headline = beside || height >= if (largeText) 540.dp else 360.dp
+            val summary = (wide || !choosing) && height >= if (beside) 300.dp else if (largeText) 800.dp else 440.dp
+            if (wide) WelcomePreview(images, below = false,
+                Modifier.align(Alignment.CenterEnd).width(width - margin - entry - Edge).fillMaxHeight())
+            BoxWithConstraints(Modifier.fillMaxSize().imePadding(), contentAlignment = Alignment.Center) {
+                val page = Modifier.verticalScroll(scroll).fillMaxWidth().heightIn(min = maxHeight)
+                val visible = constraints.maxHeight
+                if (beside) {
+                    // Keep the address and its button in view on a landscape phone.
+                    HStack(page.padding(horizontal = Edge, vertical = 16.dp), Arrangement.spacedBy(32.dp), Alignment.CenterVertically) {
+                        WelcomeIntro(headline, summary, 30.sp, Modifier.weight(1f))
+                        Box(Modifier.width(minOf(344.dp, (width - Edge * 2 - 32.dp) * 0.55f))) { AddressEntry(vm, setup) }
                     }
-                }
-            } else {
-                val width = if (largeText) 440.dp else 344.dp
-                val letter = minOf(232.dp, maxWidth * 0.56f, maxHeight * 0.32f, maxHeight - 360.dp)
-                Column(Modifier.widthIn(max = width + Edge * 2).then(page), spacing, Alignment.CenterHorizontally) {
-                    if (!largeText && !short) WelcomeLetter(letter)
-                    Wordmark()
-                    WelcomeChoices(vm)
+                } else {
+                    var filled by remember { mutableIntStateOf(0) }
+                    Column(page, if (wide) Arrangement.Center else Arrangement.Top, if (wide) Alignment.Start else Alignment.CenterHorizontally) {
+                        Column(Modifier.onSizeChanged { filled = it.height }
+                            .padding(start = if (wide) margin else Edge, end = Edge, top = if (short) 16.dp else 24.dp, bottom = 16.dp)
+                            .widthIn(max = entry).fillMaxWidth(), Arrangement.spacedBy(if (short) 16.dp else 24.dp)) {
+                            WelcomeIntro(headline, summary, when {
+                                wide -> if (largeText) 36.sp else 48.sp
+                                largeText -> 24.sp
+                                width < 360.dp -> 34.sp
+                                else -> 40.sp
+                            })
+                            AddressEntry(vm, setup)
+                        }
+                        // What the controls and the keyboard leave. A sliver would only be clutter.
+                        val room = with(LocalDensity.current) { (visible - filled).toDp() }
+                        if (!wide && !choosing && !largeText && filled > 0 && room >= 160.dp) {
+                            WelcomePreview(images, below = true, Modifier.fillMaxWidth().height(room))
+                        }
+                    }
                 }
             }
         }

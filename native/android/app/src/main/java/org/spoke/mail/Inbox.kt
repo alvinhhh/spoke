@@ -1,6 +1,5 @@
 package org.spoke.mail
 
-import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -464,7 +463,6 @@ private fun LazyListScope.end(vm: Mailbox) {
 @Composable private fun AccountSwitch(vm: Mailbox, current: String?, name: String) {
     // A successful connection changes the account list and returns to the new inbox.
     var choosing by rememberSaveable(vm.accounts.size) { mutableStateOf(false) }
-    var adding by rememberSaveable(vm.accounts.size) { mutableStateOf(false) }
     val action = if (vm.accounts.size > 1) "Switch account" else "Accounts"
     val colors = MaterialTheme.colorScheme
     Hint(action) {
@@ -482,13 +480,9 @@ private fun LazyListScope.end(vm: Mailbox) {
         AccountChoices(vm, leave)
         if (!vm.sample && vm.signingIn == null) {
             HorizontalDivider(Modifier.padding(horizontal = Edge, vertical = 8.dp))
-            Column(CellInset) { Cell("Add account") { leave { adding = true; choosing = false } } }
+            Column(CellInset) { Cell("Add account") { leave { choosing = false; vm.connectServers() } } }
         }
     }
-    if (adding && !vm.sample) Sheet({
-        if (vm.signingIn != null) vm.cancelSignIn()
-        adding = false
-    }, "Add account") { SignInOptions(vm, LocalActivity.current) }
 }
 
 @Composable private fun ComposeButton(vm: Mailbox, choosing: Boolean, floating: Boolean, setChoosing: (Boolean) -> Unit) {

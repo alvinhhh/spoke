@@ -8,6 +8,7 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
+import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.*
@@ -36,7 +37,6 @@ class SetupScreenTest {
     private val separate = "Use a different password for SMTP"
 
     private fun review() {
-        tap("Other email account")
         input("Email address").performTextInput(FASTMAIL.email)
         tap("Continue")
     }
@@ -47,20 +47,19 @@ class SetupScreenTest {
         assertEquals(getUnclippedBoundsInRoot().height.value, getBoundsInRoot().height.value, 1f)
     }
 
-    private fun openAddress() =
+    /** A custom domain asks how to sign in before its servers. */
+    private fun chooseServers() =
         rule.onNode(hasText("Other email account") and hasClickAction()).performScrollTo().performClick()
 
     private fun blankAddressIsRefusedInView() {
         host.settings = Settings(sample = false)
         ActivityScenario.launch(MainActivity::class.java).use {
-            openAddress()
             next().assertIsNotEnabled()
             input("Email address").assertIsFocused().performImeAction()
             shownRefusal()
             next().assertIsNotEnabled()
             input("Email address").assertIsFocused().assertIsDisplayed()
                 .assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Error))
-            rule.onNodeWithContentDescription("Back").assertIsDisplayed()
             input("Email address").performTextInput("s")
             next().assertIsEnabled()
             rule.onNodeWithText(refusal, useUnmergedTree = true).assertDoesNotExist()
@@ -83,18 +82,20 @@ class SetupScreenTest {
     @Test fun editMailAddressKeepsTheFormOnlyForTheSameAccount() {
         host.settings = Settings(sample = false)
         ActivityScenario.launch(MainActivity::class.java).use {
-            openAddress()
             input("Email address").performTextInput("ada@stduio.example")
             input("Email address").performImeAction()
+            chooseServers()
             rule.onNodeWithText("imap.example.com", useUnmergedTree = true).assertIsDisplayed()
             next().assertIsNotEnabled()
             input("Incoming server").performTextInput("imap.stduio.example")
             tap("Edit")
             input("Email address").assertIsFocused().performImeAction()
+            chooseServers()
             rule.onNodeWithText("imap.stduio.example").assertExists()
             tap("ada@stduio.example")
             input("Email address").performTextReplacement("ada@studio.example")
             input("Email address").performImeAction()
+            chooseServers()
             rule.onNodeWithText("ada@studio.example").assertIsDisplayed()
             rule.onNodeWithText("imap.stduio.example").assertDoesNotExist()
             input("Incoming server").assertIsFocused()
@@ -108,9 +109,9 @@ class SetupScreenTest {
     @Test fun nextRevealsInvalidServerDetailsAndKeepsTypedValuesThroughRetry() {
         host.settings = Settings(sample = false)
         ActivityScenario.launch(MainActivity::class.java).use {
-            openAddress()
             input("Email address").performTextInput("ada@studio.example")
             input("Email address").performImeAction()
+            chooseServers()
             input("Incoming server").performTextInput("imap.studio.example")
             input("Incoming server").performImeAction()
             input("Outgoing server").assertIsFocused().performTextInput("smtp.studio.example")
@@ -142,6 +143,7 @@ class SetupScreenTest {
             rule.onNodeWithText("SMTP, port 2525, TLS").assertExists()
             rule.onNodeWithText("User name ada").assertExists()
             rule.onNodeWithText("User name sender").assertExists()
+            input("App password").assertIsFocused()
             connect().assertIsNotEnabled()
             assertTrue(host.fake.operations("connectStandard").isEmpty())
         }
@@ -150,9 +152,9 @@ class SetupScreenTest {
     @Test fun keyboardMovesThroughTheServerFieldsAndStopsBeforeSignIn() {
         host.settings = Settings(sample = false)
         ActivityScenario.launch(MainActivity::class.java).use {
-            openAddress()
             input("Email address").performTextInput("ada@studio.example")
             input("Email address").performImeAction()
+            chooseServers()
             rule.onNodeWithText("ada@studio.example").assertIsDisplayed()
             input("Incoming server").assertIsFocused().performImeAction()
             input("Outgoing server").assertIsFocused().performImeAction()
@@ -164,18 +166,105 @@ class SetupScreenTest {
             input("Outgoing server").performImeAction()
             rule.onNodeWithText("imap.studio.example").assertIsDisplayed()
             rule.onNodeWithText("smtp.studio.example").assertIsDisplayed()
-            input("App password").assertExists()
+            input("App password").assertIsDisplayed().assertIsFocused()
             connect().assertIsNotEnabled()
             assertTrue(host.fake.operations("connectStandard").isEmpty())
+        }
+    }
+
+    @Test fun invalidServerNamesAreExplainedOnTheirOwnFieldAndStopReview() {
+        host.settings = Settings(sample = false)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            input("Email address").performTextInput("ada@studio.example")
+            input("Email address").performImeAction()
+            chooseServers()
+            fun issue(protocol: String) =
+                rule.onNodeWithText("Enter a full server name, such as $protocol.example.com.", useUnmergedTree = true)
+            fun refused(direction: String, protocol: String) {
+                input("$direction server").assertIsFocused().assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Error))
+                issue(protocol).assertIsDisplayed()
+                next().assertIsNotEnabled()
+                input("App password").assertDoesNotExist()
+            }
+            // A name that is still being typed is left alone until Enter or another field.
+            input("Incoming server").performTextInput("imap")
+            issue("imap").assertDoesNotExist()
+            input("Incoming server").performImeAction()
+            refused("Incoming", "imap")
+            input("Incoming server").performTextReplacement("imap.studio")
+            issue("imap").assertDoesNotExist()
+            input("Incoming server").performTextReplacement("imap.")
+            input("Outgoing server").performClick()
+            issue("imap").assertIsDisplayed()
+            input("Outgoing server").performTextInput("not a host")
+            refused("Outgoing", "smtp")
+            input("Outgoing server").performImeAction()
+            refused("Outgoing", "smtp")
+            // With both names wrong, a valid outgoing one leads back to the incoming one.
+            input("Outgoing server").performTextReplacement("smtp.studio.example")
+            issue("smtp").assertDoesNotExist()
+            input("Outgoing server").performImeAction()
+            refused("Incoming", "imap")
+            input("Incoming server").performTextReplacement("imap.gmail.com")
+            input("Incoming server").performImeAction()
+            rule.onNodeWithText("This server requires Google or Microsoft sign-in.", useUnmergedTree = true).assertIsDisplayed()
+            input("Incoming server").assertIsFocused().performTextReplacement("imap.studio.example")
+            next().assertIsEnabled()
+            input("Incoming server").performImeAction()
+            input("Outgoing server").assertIsFocused().performImeAction()
+            input("App password").assertIsFocused()
+            assertTrue(host.fake.operations("connectStandard").isEmpty())
+        }
+    }
+
+    @Test fun switchingTheProtocolFocusesItsServer() {
+        host.settings = Settings(sample = false)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            input("Email address").performTextInput("ada@studio.example")
+            input("Email address").performImeAction()
+            chooseServers()
+            fun choose(protocol: String) {
+                tap("Incoming protocol")
+                rule.onNode(hasText(protocol) and isSelectable()).performClick()
+                rule.waitForIdle()
+            }
+            input("Incoming server").performTextInput("imap.studio.example")
+            input("Outgoing server").performClick().assertIsFocused()
+            choose("POP3")
+            input("Incoming server").assertIsFocused().performTextInput("pop.studio.example")
+            choose("IMAP")
+            input("Incoming server").assertIsFocused().assertTextContains("imap.studio.example")
+            choose("POP3")
+            input("Incoming server").assertIsFocused().assertTextContains("pop.studio.example")
+        }
+    }
+
+    @Test fun lookedUpServersLeaveThePasswordFocusedWhenEverythingFits() {
+        host.settings = Settings(sample = false)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            input("Email address").performTextInput(FASTMAIL.email)
+            input("Email address").performImeAction()
+            rule.onNodeWithText(FASTMAIL.incomingHost).assertIsDisplayed()
+            input("App password").assertIsDisplayed().assertIsFocused()
+        }
+    }
+
+    @Config(qualifiers = "w320dp-h400dp-420dpi")
+    @Test fun lookedUpServersStayInViewInASmallWindow() {
+        host.settings = Settings(sample = false)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            review()
+            rule.onNodeWithText(FASTMAIL.incomingHost).assertIsDisplayed()
+            input("App password").assertIsNotFocused()
         }
     }
 
     @Test fun manualSetupKeepsServerDetailsAcrossDisclosureAndReview() {
         host.settings = Settings(sample = false)
         ActivityScenario.launch(MainActivity::class.java).use {
-            openAddress()
             input("Email address").performTextInput("ada@studio.example")
             input("Email address").performImeAction()
+            chooseServers()
             rule.onNodeWithText("Mail servers").assertIsDisplayed()
             input("Incoming port").assertDoesNotExist()
             input("Outgoing user name").assertDoesNotExist()
@@ -226,7 +315,6 @@ class SetupScreenTest {
     @Test fun anotherSignInComesIntoViewInAShortWindow() {
         host.settings = Settings(sample = false)
         ActivityScenario.launch(MainActivity::class.java).use {
-            openAddress()
             input("Email address").performTextInput("sam@gmail.com")
             input("Email address").performImeAction()
             rule.onNode(hasText("Sign in with Google") and hasClickAction()).assertWhole()
@@ -237,15 +325,16 @@ class SetupScreenTest {
     @Config(qualifiers = "w1280dp-h800dp-land-mdpi")
     @Test fun tabletKeepsFieldsNarrowAndTheirActionsClose() {
         host.settings = Settings(sample = false)
-        ActivityScenario.launch(MainActivity::class.java).use {
-            openAddress()
+        host.atServers(FASTMAIL.copy(email = "ada@fastmail.com", username = "ada@fastmail.com", smtpUsername = "ada@fastmail.com"))
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            activity.onActivity { ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!.connectServers() }
+            input("Email address").assertIsFocused()
             fun column(label: String) = input(label).getUnclippedBoundsInRoot().also {
                 assertTrue("$label is ${it.right - it.left} wide", it.right - it.left <= 412.dp)
             }
             val address = column("Email address")
             val next = next().assertIsNotEnabled().getUnclippedBoundsInRoot()
             assertTrue("Continue needs a full touch target", next.height >= 48.dp)
-            assertTrue("Address should stay near the center of a tall view", address.top in 160.dp..420.dp)
             assertTrue("Continue starts ${next.top - address.bottom} below", next.top - address.bottom in 0.dp..32.dp)
             assertEquals(address.left.value, next.left.value, 1f)
             assertEquals(address.right.value, next.right.value, 1f)

@@ -97,6 +97,7 @@ class MainActivity : ComponentActivity() {
         val page = Modifier.widthIn(max = ReadingWidth)
         when {
             vm.removing -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Waiting("Removing the account") }
+            vm.openingFirst -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Waiting("Opening mail") }
             setup != null -> key(setup) { SetupPage(vm, setup, messages, page) }
             vm.accounts.isEmpty() -> Welcome(vm, messages)
             editor != null -> key(editor) { Composer(vm, editor, messages, page) }

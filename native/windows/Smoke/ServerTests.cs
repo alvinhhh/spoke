@@ -11,6 +11,7 @@ internal static class ServerTests
     public static readonly (string Name, Func<Task> Run)[] All =
     [
         ("server requests", Requests), ("server encryption and ports", Encryption), ("servers of each protocol", Protocols), ("sign-in by address", Address), ("both servers before connecting", Destinations),
+        ("email-first account setup", Setup), ("cancel account lookup", CancelLookup),
         ("app password stays with its account", Passwords), ("server sign-in canceled or refused", Refusals), ("signing in at the servers again", Again),
         ("separate SMTP password", SeparatePasswords), ("password mode on reconnect", ReconnectMode),
         ("invalid server credentials", InvalidPasswords),
@@ -195,6 +196,73 @@ internal static class ServerTests
         That(await Find(null) is { Browser: false, Settings: null }, "Also when the engine knows nothing at all");
     }
 
+    private static async Task Setup()
+    {
+        int dispatcher = Environment.CurrentManagedThreadId;
+        var asked = new List<string>();
+        MailSettings answer = new(null, null, null);
+        await using var mail = new Mail(new Script().On("mailSettings", r =>
+        {
+            That(Environment.CurrentManagedThreadId != dispatcher, "Local provider lookup must run off the window dispatcher");
+            asked.Add(r.GetProperty("email").GetString()!);
+            return answer;
+        }));
+        Task<AccountSetup> Find(string email, bool google = true, bool microsoft = true) =>
+            AccountSetup.Find(mail, email, p => p == Provider.Gmail ? google : microsoft, default);
+
+        foreach (var invalid in new[] { "   ", "missing@", "name", "Sam <sam@mail.example>" })
+            await Fails("address", () => Find(invalid));
+        That(asked.Count == 0, "Invalid input stays in the address field");
+        foreach (var (provider, email, other) in new[]
+        {
+            (Provider.Gmail, "sam@gmail.com", Provider.Graph),
+            (Provider.Graph, "sam@outlook.com", Provider.Gmail)
+        })
+        {
+            answer = new(provider, null, "oauth");
+            var route = await Find("  " + email + " ");
+            That(asked.Last() == email && route.Email == email && route.Offers(provider) && !route.Offers(other),
+                "Only the matching browser is suggested with the typed address");
+            That(route.CanOverride && route.Offers(other, all: true) && !route.Manual && !route.ReviewServers,
+                "Changing browser provider cannot expose a password form");
+            await Fails("unregistered", () => Find(email, provider != Provider.Gmail, provider != Provider.Graph));
+            await Fails("unregistered", () => Find(email, false, false));
+        }
+        foreach (var blank in new[] { null, MailServerSettings.Blank(Email) })
+        {
+            answer = new(null, blank, null);
+            var route = await Find(Email);
+            That(route.Email == Email && route.Manual && !route.ReviewServers && route.Offers(Provider.Gmail) && route.Offers(Provider.Graph),
+                "A custom domain waits for an explicit choice even with an empty server template");
+            var limited = await Find(Email, false);
+            That(!limited.Offers(Provider.Gmail, true) && limited.Offers(Provider.Graph) && limited.Manual, "Only registered browsers are offered");
+            var manual = await Find(Email, false, false);
+            That(!manual.Offers(Provider.Gmail) && !manual.Offers(Provider.Graph) && manual.Manual && !manual.ReviewServers,
+                "An unregistered build still asks before opening manual setup");
+        }
+        answer = new(Provider.Imap, Servers, null, PopServers);
+        var known = await Find(Email);
+        That(known.ReviewServers && known.Found.Settings == Servers && known.Found.Pop3Settings == PopServers &&
+            known.Offers(Provider.Gmail) && known.Offers(Provider.Graph), "Review known servers first and allow provider choice on Back");
+        answer = new(null, null, "bridge");
+        await Fails("providerBridge", () => Find(Email));
+        answer = new(null, null, "closed");
+        await Fails("providerClosed", () => Find(Email));
+        answer = new(Provider.Imap, Servers, "oauth");
+        await Fails("providerSignIn", () => Find(Email));
+    }
+
+    private static async Task CancelLookup()
+    {
+        using var cancel = new CancellationTokenSource();
+        await using var mail = new Mail(new Script().On("mailSettings", _ =>
+        {
+            cancel.Cancel();
+            return new MailSettings(Provider.Imap, Servers, null);
+        }));
+        await Canceled(AccountSetup.Find(mail, Email, _ => true, cancel.Token));
+    }
+
     private static Task Destinations()
     {
         var blank = MailServerSettings.Blank(Email);
@@ -207,8 +275,13 @@ internal static class ServerTests
             ("Incoming mail: pop.mail.example, port 110, POP3, STARTTLS", "User name: sam-pop"),
             ("Outgoing mail: smtp.mail.example, port 2525, SMTP, TLS", "User name: sam@mail.example")], "Also for POP3 and other ports");
         That(Servers.Problem == null && PopServers.Problem == null, "Complete");
-        foreach (var wrong in new[] { "", " ", "https://mail.example", "mail.example:993", "mail example", "mail.example/inbox", "sam@mail.example" })
+        foreach (var wrong in new[] { "", " ", "https://mail.example", "mail.example:993", "mail example", "mail.example/inbox", "sam@mail.example",
+                                      "localhost", "mail..example", "-bad.example", "mail.123", "127.0.0.1", "mail.example." })
             That((Servers with { IncomingHost = wrong }).Problem == "serverNames" && (Servers with { SmtpHost = wrong }).Problem == "serverNames", $"“{wrong}” is no server name");
+        foreach (var browser in new[] { "smtp.GMAIL.com", "outlook.office365.com", "google.com", "IMAP.outlook.COM" })
+            That((Servers with { IncomingHost = browser }).Problem == "serverSignIn" &&
+                (Servers with { SmtpHost = browser }).Problem == "serverSignIn", "Choose a browser before sending a password");
+        That((Servers with { IncomingHost = "notgoogle.com" }).Problem == null, "Match whole domains only");
         That((Servers with { Username = " " }).Problem == "serverUsers" && (Servers with { SmtpUsername = "" }).Problem == "serverUsers", "Both servers need a user name");
         return Task.CompletedTask;
     }

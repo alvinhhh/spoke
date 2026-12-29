@@ -3,6 +3,7 @@
 import hashlib
 import re
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 
@@ -20,6 +21,9 @@ class WindowsSetupTests(unittest.TestCase):
         cls.setup = (DESKTOP / "Setup.cs").read_text(encoding="utf-8")
         cls.settings = (DESKTOP / "Settings.cs").read_text(encoding="utf-8")
         cls.welcome = cls.setup.split("private void Welcome()", 1)[1]
+        cls.form = between(cls.setup, "AccountForm(Action? cancel = null,", "return (choices, waiting, address);")
+        cls.frame = between(cls.setup, 'private const string WelcomeXaml = """', '""";')
+        cls.button = between(cls.setup, 'const string palette = """', '""";')
         cls.mailbox = between(
             cls.settings, "private async Task<Expander> MailboxSettings(", "private StackPanel Connections()"
         )
@@ -33,21 +37,15 @@ class WindowsSetupTests(unittest.TestCase):
         cls.theme = (DESKTOP / "Theme.cs").read_text(encoding="utf-8")
 
     def test_configured_providers_are_outlined_peers(self):
-        self.assertIn(
-            'if (google) connect.Children.Add(Option("Sign in with Google", "G", Art("GoogleSignIn.png", 20), '
-            "() => SignIn(Provider.Gmail)));",
-            self.welcome,
-        )
-        self.assertIn(
-            'if (microsoft) connect.Children.Add(Option("Sign in with Microsoft", "M", Art("Microsoft.svg", 20), '
-            "() => SignIn(Provider.Graph)));",
-            self.welcome,
-        )
-        self.assertIn(
-            'Option(google || microsoft ? "Other email account" : "Add email account", "I", envelope, ConnectOther, form: true)', self.welcome
-        )
-        self.assertEqual(self.welcome.count("Option("), 4)
-        option = between(self.welcome, "Button Option(", "bool google")
+        for provider, label, mark in (("Gmail", "Google", "GoogleSignIn.png"), ("Graph", "Microsoft", "Microsoft.svg")):
+            self.assertIn(f"if (route.Offers(Provider.{provider}, all))", self.form)
+            self.assertIn(f'Option("Sign in with {label}"', self.form)
+            self.assertIn(f'Art("{mark}", 20)', self.form)
+            self.assertIn(f"SignIn(Provider.{provider}, email: route.Email)", self.form)
+        self.assertIn('if (route.Manual)', self.form)
+        self.assertIn('Option("Other email account", "I", envelope, () => Servers(route), browser: false)', self.form)
+        self.assertEqual(self.form.count("Option("), 4)
+        option = between(self.form, "Button Option(", "void Providers(")
         self.assertIn("button.Resources = Theme.Outline();", option)
         self.assertIn("button.MinHeight = 46;", option)
         self.assertIn("button.AccessKey = key;", option)
@@ -58,15 +56,39 @@ class WindowsSetupTests(unittest.TestCase):
         for state in ("ButtonBorderBrush", "ButtonBorderBrushPointerOver", "ButtonBackgroundPointerOver"):
             self.assertEqual(outline.count(f'x:Key="{state}"'), 2, state)
 
+    def test_intro_precedes_the_same_focused_form_and_returns_on_back(self):
+        frame = ET.fromstring(self.frame)
+        name = "{http://schemas.microsoft.com/winfx/2006/xaml}Name"
+        parts = {item.get(name): item for item in frame.iter() if item.get(name)}
+        self.assertEqual([item.get(name) for item in parts["Form"]], ["Wordmark", "Intro"])
+        title = parts["Headline"]
+        self.assertEqual(title.get("TextAlignment"), "Left")
+        self.assertEqual(title.get("AutomationProperties.HeadingLevel"), "Level1")
+        self.assertEqual(title.get("AutomationProperties.Name"), "One inbox for all your mail.")
+        self.assertEqual("".join(item.get("Text", " ") for item in title), title.get("AutomationProperties.Name"))
+        self.assertEqual(title[-1].get("Foreground"), "{ThemeResource WelcomePeriod}")
+        self.assertEqual(parts["Intro"][1].get("Text"),
+                         "Spoke is an open-source email app for Gmail, Outlook, iCloud and more.")
+        self.assertIn('AccountForm(intro: intro)', self.welcome)
+        self.assertIn('form.Children.Add(fields);', self.welcome)
+        self.assertIn('StartPage("Sign in", page, double.PositiveInfinity, address)', self.welcome)
+        self.assertIn("intro.Visibility = Visibility.Collapsed", self.form.split("void Providers(", 1)[1])
+        self.assertIn("intro.Visibility = Visibility.Visible", between(self.form, "void Back()", "async Task Servers("))
+        self.assertIn("Enter(address);", between(self.form, "void Back()", "async Task Servers("))
+
     def test_the_illustration_yields_space_to_sign_in(self):
-        self.assertIn('Theme.Text("Spoke", Theme.Heading)', self.welcome)
-        self.assertRegex(self.welcome, r"choices = Column\(\d+, name, connect\)")
-        self.assertRegex(self.welcome, r"form = Column\(\d+, choices, waiting\)")
-        self.assertRegex(self.welcome, r"page = Column\(\d+, letter, form\)")
-        self.assertIn('StartPage("Sign in", page,', self.welcome)
-        self.assertIn("form.Width = Math.Min(SignInWidth * scale, width)", self.welcome)
-        self.assertIn("letter.Visibility = Shown(shown)", self.welcome)
-        self.assertIn("side ? Orientation.Horizontal : Orientation.Vertical", self.welcome)
+        self.assertIn('IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw"', self.frame)
+        self.assertIn("AutomationProperties.SetAccessibilityView(image, AccessibilityView.Raw)", self.setup)
+        self.assertIn('desktop.Child ??= Screen("mac-inbox-dark.png"', self.welcome)
+        self.assertIn('phone.Child ??= Screen("android-thread-dark.png"', self.welcome)
+        self.assertEqual([rotation.get("Angle") for rotation in ET.fromstring(self.frame).findall(".//{*}RotateTransform")],
+                         ["-4.6", "6"])
+        self.assertIn("preview.Clip = new RectangleGeometry", self.welcome)
+        self.assertEqual(self.frame.count("<LinearGradientBrush "), 2)
+        self.assertIn("Math.Min(406 * scale", self.welcome)
+        self.assertIn("height - form.ActualHeight", self.welcome)
+        self.assertIn("bool stack = room && !side", self.welcome)
+        self.assertIn("preview.Visibility = Shown(side || stack)", self.welcome)
         self.assertNotIn("form.Visibility", self.welcome)
         self.assertNotIn("HelpLinks(", self.welcome)
         # Nothing about builds, registration or what is missing.
@@ -83,16 +105,16 @@ class WindowsSetupTests(unittest.TestCase):
             self.assertEqual(hashlib.sha256(mark.read_bytes()).hexdigest(), digest, name)
             # The name in the program is the one the page asks for.
             self.assertIn(f'<EmbeddedResource Include="../Resources/{name}" LogicalName="Spoke.{name}" />', self.project)
-            self.assertIn(f'Art("{name}", 20)', self.welcome)
+            self.assertIn(f'Art("{name}", 20)', self.form)
         self.assertIn('GetManifestResourceStream("Spoke." + file)', self.setup)
 
     def test_sign_in_art_is_embedded_with_the_name_used_by_the_page(self):
-        art = DESKTOP.parent / "Resources" / "WelcomeLetter.png"
-        with art.open("rb") as image:
-            self.assertEqual(image.read(8), b"\x89PNG\r\n\x1a\n")
-        self.assertIn('<EmbeddedResource Include="../Resources/WelcomeLetter.png" '
-                      'LogicalName="Spoke.WelcomeLetter.png" />', self.project)
-        self.assertIn('Art("WelcomeLetter.png", LetterWidth)', self.welcome)
+        for path in ("assets/icon.svg", ".github/readme/mac-inbox-dark.png", ".github/readme/android-thread-dark.png"):
+            art = DESKTOP / "../../.." / path
+            self.assertTrue(art.is_file(), path)
+            self.assertIn(f'<EmbeddedResource Include="../../../{path}" LogicalName="Spoke.{art.name}" />', self.project)
+            self.assertIn(f'"{art.name}"', self.welcome)
+        self.assertNotIn("WelcomeLetter.png", self.project + self.setup)
 
     def test_setup_and_recovery_offer_real_mailboxes_only(self):
         self.assertNotIn("sample", self.setup.lower())
@@ -156,11 +178,23 @@ class WindowsSetupTests(unittest.TestCase):
         self.assertIn("$script:ui.Disabled('Send')", self.desktop_test)
 
     def test_names_used_by_the_desktop_test_remain(self):
-        self.assertIn("$script:ui.Shows($text, 'Spoke') -and $script:ui.Shows($button, 'Add email account')", self.desktop_test)
-        self.assertIn("$script:ui.Press('Add email account')", self.desktop_test)
-        self.assertIn('Theme.Text("Spoke", Theme.Heading)', self.welcome)
-        self.assertIn('var other = Option(', self.welcome)
-        self.assertIn("AutomationProperties.SetName(button, label);", self.welcome)
+        self.assertIn("$script:ui.Shows($text, 'Spoke') -and $script:ui.FocusedEdit('Email address', '')", self.desktop_test)
+        self.assertIn("$script:ui.Press('Continue')", self.desktop_test)
+        self.assertIn("$script:ui.Press('Back')", self.desktop_test)
+        self.assertIn('Theme.Text("Spoke")', self.welcome)
+        self.assertIn('AutomationProperties.SetName(address, "Email address");', self.form)
+        self.assertIn("AutomationProperties.SetName(button, label);", self.form)
+
+    def test_lookup_needs_submit_and_does_not_start_sign_in(self):
+        typing = between(self.form, "address.TextChanging +=", "async Task Continue()")
+        lookup = between(self.form, "async Task Continue()", "void Back()")
+        self.assertIn("lookup.Cancel();", typing)
+        self.assertNotIn("AccountSetup.Find(", typing)
+        self.assertIn("await AccountSetup.Find(", lookup)
+        self.assertIn("!lookup.Active(request) || !Current()", lookup)
+        self.assertIn("Providers(route);", lookup)
+        self.assertNotIn("SignIn(", lookup)
+        self.assertIn("if (!e.KeyStatus.WasKeyDown) await Run(Continue);", self.form)
 
     def test_the_desktop_test_starts_the_sample_program_itself(self):
         script = self.desktop_test
@@ -182,27 +216,25 @@ class WindowsSetupTests(unittest.TestCase):
         self.assertEqual(script.count("Start-Spoke -Sample\n"), 4)
 
     def test_work_can_be_seen_and_ends_after_an_error(self):
-        option = between(self.welcome, "Button Option(", "bool google")
-        run = option.index("try { await run(); }")
-        self.assertLess(option.index("Busy(1);"), run)
+        option = between(self.form, "Button Option(", "void Providers(")
+        run = option.index("if (cancel == null) await run();")
+        self.assertLess(option.index("Busy(true);"), run)
         self.assertLess(run, option.index("finally"))
-        self.assertLess(option.index("finally"), option.index("Busy(-1);"))
-        self.assertIn("if (button.IsLoaded && !HasFocus(stage)) Enter(button);", option)
-        self.assertNotIn("IsEnabled", option)
+        self.assertLess(option.index("finally"), option.index("Busy(false);"))
+        self.assertIn("if (Current() && button.IsLoaded && !HasFocus(stage)) Enter(button);", option)
+        self.assertIn("if (sibling != button) sibling.IsEnabled = !busy;", option)
 
     def test_access_is_explained_when_signing_in(self):
         self.assertEqual(self.setup.count(ACCESS), 1)
-        # In view only while a provider's browser is open, and on those two buttons for a screen reader.
-        self.assertEqual(self.welcome.count("MailAccess"), 2)
-        self.assertIn("var access = Theme.Text(MailAccess, Theme.Secondary);", self.welcome)
-        self.assertIn("var waiting = Column(12, progress, access);", self.welcome)
-        self.assertIn("(waiting.Visibility, waiting.VerticalAlignment) = (Visibility.Collapsed, VerticalAlignment.Top);", self.welcome)
-        self.assertIn("waiting.Visibility = Shown(working > 0);", self.welcome)
-        providers = between(self.welcome, "if (google)", 'var other = Option(')
-        self.assertIn("foreach (var provider in connect.Children) AutomationProperties.SetHelpText(provider, MailAccess);", providers)
+        self.assertEqual(self.form.count("MailAccess"), 2)
+        self.assertIn("var access = Theme.Text(MailAccess, Theme.Secondary);", self.form)
+        self.assertIn("var waiting = Column(12, progress, access);", self.form)
+        self.assertIn("(waiting.Visibility, waiting.VerticalAlignment) = (Visibility.Collapsed, VerticalAlignment.Top);", self.form)
+        self.assertIn("waiting.Visibility = Shown(busy);", self.form)
+        self.assertIn("if (browser) AutomationProperties.SetHelpText(button, MailAccess);", self.form)
         self.assertNotIn(ACCESS, self.settings)
-        self.assertEqual(self.settings.count("MailAccess"), 1)
-        self.assertIn("MailAccess", self.connections)
+        self.assertIn("AccountForm(Cancel)", self.connections)
+        self.assertIn("AccountForm(intro: intro)", self.welcome)
 
     def test_every_mailbox_setting_keeps_its_route(self):
         for route in (
@@ -225,8 +257,9 @@ class WindowsSetupTests(unittest.TestCase):
             "ChatGptSetting(account)",
         ):
             self.assertEqual(self.mailbox.count(route), 1, route)
-        for route in ("SignIn(Provider.Gmail)", "SignIn(Provider.Graph)", "ConnectOther"):
-            self.assertIn(route, self.connections)
+        self.assertIn('add = Action("Add account", Do(Expand))', self.connections)
+        self.assertIn('AccountForm(Cancel)', self.connections)
+        self.assertIn('Enter(address);', self.connections)
 
     def test_pairing_is_a_device_setting_separate_from_adding_a_mailbox(self):
         settings = between(self.settings, "private async Task ShowSettings()", "FocusedSetting()")
@@ -264,8 +297,20 @@ class WindowsSetupTests(unittest.TestCase):
         for state in ("New address to review", "changes waiting", "changes failed", "older mail is still loading"):
             self.assertIn(state, self.mailbox)
 
-    def test_pages_use_theme_colors_only(self):
-        for source in (self.setup, self.settings):
+    def test_only_welcome_uses_its_own_theme_colors(self):
+        self.assertIn('x:Key="WelcomePaper" Color="#080808"', self.frame)
+        self.assertIn('x:Key="WelcomePaper" Color="#FFFFFF"', self.frame)
+        contrast = between(self.frame, 'x:Key="HighContrast">', '</ResourceDictionary>')
+        self.assertIn('SystemColorWindowColor', contrast)
+        self.assertIn('SystemColorWindowTextColor', contrast)
+        self.assertIn('x:Key="PreviewOpacity">0', contrast)
+        self.assertIn('colors.ThemeDictionaries["HighContrast"] = new ResourceDictionary();', self.setup)
+        colors = {item.get("{http://schemas.microsoft.com/winfx/2006/xaml}Key"): item.get("Color")
+                  for item in ET.fromstring(self.button)}
+        self.assertEqual(colors["AccentButtonBackground"], "#D23E20")
+        self.assertEqual(colors["AccentButtonForeground"], "#FFFFFF")
+        self.assertIn('next.Resources = WelcomeButton();', between(self.form, 'if (intro != null)', 'var connect ='))
+        for source in (self.setup.replace(self.frame, "").replace(self.button, ""), self.settings):
             self.assertIsNone(re.search(r"SolidColorBrush|Colors\.|#[0-9A-Fa-f]{6}", source))
 
 

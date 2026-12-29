@@ -37,6 +37,35 @@ final class ServerRoutingTests: XCTestCase {
         XCTAssertEqual(workspace.serverAccount, account)
     }
 
+    func testAddressDeterminesAvailableSignInMethodsWithoutConnecting() async throws {
+        let both = ConnectionRoutes { _ in true }
+        let microsoftOnly = ConnectionRoutes { $0 == .graph }
+        let manual = ConnectionRoutes { _ in false }
+        for (email, expected) in [
+            ("  ada@GOOGLEMAIL.COM  ", ConnectionRoutes.Destination.signIn(.gmail)),
+            ("ada@hotmail.com", .signIn(.graph)), ("ada@unit.onmicrosoft.com", .signIn(.graph)),
+            ("ada@custom.example", .choose), ("ada@gmail.com.example", .choose),
+            ("ada@icloud.com", .manual), ("ada@fastmail.com", .manual)
+        ] {
+            let info: MailSettingsResult = try await engine.call(.init(op: "mailSettings", email: email))
+            XCTAssertEqual(both.destination(for: info), expected, email)
+            if expected == .choose {
+                XCTAssertEqual(manual.destination(for: info), .manual)
+                XCTAssertEqual(microsoftOnly.destination(for: info), .choose)
+            } else if expected == .signIn(.gmail) {
+                guard case .unavailable = microsoftOnly.destination(for: info) else {
+                    return XCTFail("An unconfigured OAuth provider fell back to password entry")
+                }
+            }
+        }
+        for address in ["ada@pm.me", "ada@tuta.io"] {
+            let info: MailSettingsResult = try await engine.call(.init(op: "mailSettings", email: address))
+            guard case .unavailable = both.destination(for: info) else { return XCTFail(address) }
+        }
+        let accounts: [MailAccount] = try await engine.call(.init(op: "accounts"))
+        XCTAssertTrue(accounts.isEmpty)
+    }
+
     func testSetupPointsToTheFieldToCorrect() {
         var form = MailServerSettings(provider: .imap, email: "ada@example.test", username: "",
                                       incomingHost: "", incomingPort: 0, smtpUsername: "",
@@ -55,6 +84,13 @@ final class ServerRoutingTests: XCTestCase {
         form.smtpUsername = form.email
         XCTAssertEqual(form.firstProblem?.field, .port(incoming: false))
         form.smtpPort = 587
+        XCTAssertNil(form.firstProblem)
+        for host in ["not a host", "smtp.GMAIL.com", "mail.office365.com", "google.com",
+                     "smtp.example.test:465", "s.example..test", "127.0.0.1", "mail.-invalid.test"] {
+            form.smtpHost = host
+            XCTAssertEqual(form.firstProblem?.field, .host(incoming: false), host)
+        }
+        form.smtpHost = "smtp.notgoogle.com"
         XCTAssertNil(form.firstProblem)
     }
 

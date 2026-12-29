@@ -797,10 +797,15 @@ final class Workspace {
             .appendingPathComponent(MailRun.cacheFolder, isDirectory: true)
     }
 
-    func openInbox(then provider: MailProvider? = nil) async {
+    // The local Mac build defers Keychain access until the first explicit action.
+    // Keep the form mounted while it opens so the typed address stays in the view.
+    private(set) var openingForSetup = false
+
+    func openInbox(fromSetup: Bool = false) async {
         guard !initializing, MailRun.openSaved() else { return }
+        openingForSetup = fromSetup
+        defer { openingForSetup = false }
         await start()
-        if let provider, engine != nil, accounts.isEmpty { signIn(provider) }
     }
 
     func start(background: Bool = false, retry: Bool = false) async {

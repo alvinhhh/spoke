@@ -13,53 +13,6 @@ internal sealed partial class Workspace
     private bool CanConnect(Mail owner) =>
         !closing && !sample && opening.IsCompleted && ReferenceEquals(mail, owner);
 
-    // The address decides what comes next: the browser, the servers, or the reason why Spoke cannot connect to its provider.
-    private async Task ConnectOther()
-    {
-        if (sample) throw new MailException("unavailable");
-        var owner = mail;
-        if (!CanConnect(owner) || Removing()) return;
-        const string label = "Email address";
-        var address = new TextBox { IsSpellCheckEnabled = false };
-        AutomationProperties.SetName(address, label);
-        address.InputScope = new() { Names = { new InputScopeName(InputScopeNameValue.EmailSmtpAddress) } };
-        var note = DialogNote();
-        var content = Column(12, address, note);
-        content.MinWidth = Math.Min(DialogWidth, 360);
-        var form = new ContentDialog
-        {
-            Title = label, Content = content, PrimaryButtonText = "Continue", CloseButtonText = "Cancel",
-            DefaultButton = ContentDialogButton.Primary, IsPrimaryButtonEnabled = false
-        };
-        form.Opened += (_, _) => address.Focus(FocusState.Programmatic);
-        string? rejectedAddress = null;
-        address.TextChanged += (_, _) =>
-        {
-            if (address.Text != rejectedAddress) note.IsOpen = false;
-            form.IsPrimaryButtonEnabled = !string.IsNullOrWhiteSpace(address.Text);
-        };
-        (string Email, MailSettings Found)? known = null;
-        Accept(form, async () =>
-        {
-            var email = address.Text.Trim();
-            if (email.Length == 0) throw new MailException("address");
-            // Keep the visible address in sync with the lookup until the dialog closes or the user can retry.
-            address.IsReadOnly = true;
-            var found = await MailSettings.Find(owner, email);
-            if (!CanConnect(owner)) return;
-            if (found.Browser && !Accounts.Configured(found.Provider!.Value)) throw new MailException("unregistered");
-            known = (email, found);
-        }, problem =>
-        {
-            rejectedAddress = address.Text;
-            address.IsReadOnly = false;
-            ServerError(form, note, address, Explain(problem));
-        });
-        if (await Show(form, setup: true) != ContentDialogResult.Primary || !CanConnect(owner) || known is not var (typed, provider)) return;
-        if (provider.Browser) await SignIn(provider.Provider!.Value, email: typed);
-        else await ConnectServers(owner, provider.Settings ?? MailServerSettings.Blank(typed), pop3: provider.Pop3Settings);
-    }
-
     private void ServerError(ContentDialog form, InfoBar note, TextBox field, string message, Button? action = null, bool selectValue = false)
     {
         if (closing || dialog != form) return;
@@ -294,7 +247,7 @@ internal sealed partial class Workspace
         var content = ServerPair(incoming, outgoing, 24, 472);
         var form = new ContentDialog
         {
-            PrimaryButtonText = "Continue", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary
+            PrimaryButtonText = "Continue", CloseButtonText = "Back", DefaultButton = ContentDialogButton.Primary
         };
         form.Opened += (_, _) => host.Focus(FocusState.Programmatic);
         MailServerSettings? edited = null;
@@ -317,11 +270,12 @@ internal sealed partial class Workspace
                 "serverInvalid" when next.SmtpPort == 0 => sendPort,
                 "serverInvalid" => next.IncomingStartTls && next.IncomingPort is 993 or 995 ? port : sendPort,
                 "serverUsers" => string.IsNullOrWhiteSpace(next.Username) ? user : sendUser,
-                "serverNames" => Uri.CheckHostName(next.IncomingHost) == UriHostNameType.Unknown ? host : sendHost,
+                "serverNames" or "serverSignIn" => MailServerSettings.HostProblem(next.IncomingHost) != null ? host : sendHost,
                 _ => host
             };
             var message = code switch
             {
+                "serverSignIn" => "Go back and sign in with Google or Microsoft for this server.",
                 "serverNames" => invalid == host
                     ? "Enter the incoming server name without a URL prefix or port."
                     : "Enter the outgoing server name without a URL prefix or port.",
@@ -391,7 +345,8 @@ internal sealed partial class Workspace
         var title = (expected == null ? "Connect " : "Sign in to ") + settings.Email;
         var window = new ContentDialog
         {
-            PrimaryButtonText = "Connect", IsPrimaryButtonEnabled = false, CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary
+            PrimaryButtonText = "Connect", IsPrimaryButtonEnabled = false, DefaultButton = ContentDialogButton.Primary,
+            CloseButtonText = expected == null ? "Back" : "Cancel"
         };
         Task? submission = null;
         CancellationTokenSource? active = null;
@@ -459,6 +414,7 @@ internal sealed partial class Workspace
         async Task Submit(string secret, string? outgoingSecret)
         {
             var source = active = login.Start();
+            window.CloseButtonText = "Cancel";
             password.IsEnabled = outgoingPassword.IsEnabled = separatePassword.IsEnabled = false;
             if (edit != null) edit.IsEnabled = false;
             ClearPasswords();
@@ -489,6 +445,7 @@ internal sealed partial class Workspace
                 login.Finish(source);
                 if (!dismissed && connected == null && dialog == window)
                 {
+                    if (expected == null) window.CloseButtonText = "Back";
                     password.IsEnabled = separatePassword.IsEnabled = true;
                     if (edit != null) edit.IsEnabled = true;
                     outgoingPassword.IsEnabled = separatePassword.IsChecked == true;

@@ -425,6 +425,8 @@ class SetupTest {
     @Test fun unknownServersAreTypedInAndThenShownAgain() = runTest {
         val setup = setup()
         find(setup, "sam@studio.example")
+        assertEquals(Setup.Step.Address, setup.step)
+        setup.useServers()
         assertEquals(Setup.Step.Servers, setup.step)
         val form = setup.form!!
         assertNull(form.settings)
@@ -473,6 +475,161 @@ class SetupTest {
         assertFalse(setup.incompleteAddress)
         find(setup, " ")
         assertEquals("email", setup.problem)
+    }
+
+    @Test fun customDomainOffersEverySignInAndBackKeepsTheAddress() = runTest {
+        val host = testHost()
+        val setup = setup(host)
+        setup.address.type("sam@studio.example"); runCurrent()
+        assertTrue(host.fake.operations("mailSettings").isEmpty())
+        assertTrue(setup.offers.isEmpty())
+        setup.find(); runCurrent()
+        assertEquals(listOf(Provider.gmail, Provider.graph), setup.offers)
+        assertFalse(setup.moreOffers)
+        assertNotNull(setup.route?.settings)
+        assertNull(setup.form)
+        setup.useServers()
+        val form = setup.form!!
+        form.host.type("imap.studio.example")
+        assertTrue(setup.back())
+        assertEquals(Setup.Step.Address, setup.step)
+        assertEquals(listOf(Provider.gmail, Provider.graph), setup.offers)
+        setup.useServers()
+        assertSame(form, setup.form)
+        setup.editAddress()
+        assertNull(setup.route)
+        setup.find(); runCurrent()
+        assertTrue(setup.back())
+        assertNull(setup.route)
+        assertEquals("sam@studio.example", setup.address.text.toString())
+        assertFalse(setup.back())
+        // Servers typed for one address never follow to another.
+        find(setup, "sam@another.example")
+        setup.useServers()
+        assertNotSame(form, setup.form)
+        assertEquals("", setup.form?.host?.text.toString())
+        assertTrue(host.fake.operations("connect").isEmpty() && host.fake.operations("connectStandard").isEmpty())
+        assertNull(host.google.asked)
+        assertNull(host.microsoft.asked)
+    }
+
+    @Test fun recognizedAddressOffersItsOwnSignInFirstAndTheOtherOnRequest() = runTest {
+        val setup = setup()
+        for ((address, own, other) in listOf(Triple("sam@gmail.com", Provider.gmail, Provider.graph),
+            Triple("sam@outlook.com", Provider.graph, Provider.gmail))) {
+            find(setup, address)
+            assertEquals(listOf(own), setup.offers)
+            assertTrue(setup.moreOffers)
+            assertEquals(address, setup.addressFor(own))
+            assertNull(setup.addressFor(other))
+            setup.showAllOffers()
+            assertEquals(listOf(own, other), setup.offers)
+            assertFalse(setup.moreOffers)
+            assertEquals(address, setup.addressFor(other))
+            // An app password never stands in for the provider's own sign-in.
+            setup.useServers()
+            assertEquals(Setup.Step.Address, setup.step)
+            assertNull(setup.form)
+            // A tap that arrives after an edit has nothing to suggest.
+            setup.address.type("sam@example")
+            assertTrue(setup.offers.isEmpty())
+            assertNull(setup.addressFor(own))
+        }
+    }
+
+    @Test fun restrictedBuildsOfferOnlyWhatTheyCanOpen() = runTest {
+        val host = testHost()
+        host.google.available = false
+        val setup = setup(host)
+        find(setup, "sam@gmail.com")
+        assertEquals(Provider.gmail, setup.route?.provider)
+        assertTrue(setup.offers.isEmpty())
+        assertFalse(setup.moreOffers)
+        setup.useServers()
+        assertEquals(Setup.Step.Address, setup.step)
+        find(setup, "sam@outlook.com")
+        assertEquals(listOf(Provider.graph), setup.offers)
+        assertFalse(setup.moreOffers)
+        find(setup, "sam@studio.example")
+        assertEquals(listOf(Provider.graph), setup.offers)
+        assertFalse(setup.moreOffers)
+        host.microsoft.available = false
+        val servers = this.setup(host)
+        find(servers, "sam@studio.example")
+        assertEquals(Setup.Step.Servers, servers.step)
+        val known = this.setup(host)
+        find(known, FASTMAIL.email)
+        assertEquals(FASTMAIL, known.confirmation)
+        assertFalse(known.canChooseSignIn)
+        assertTrue(host.fake.operations("connectStandard").isEmpty())
+    }
+
+    @Test fun knownServersCanBeLeftForAProviderSignInWithoutKeepingThePassword() = runTest {
+        val host = testHost()
+        val setup = setup(host)
+        find(setup, FASTMAIL.email)
+        assertTrue(setup.canChooseSignIn)
+        val field = setup.password
+        field.type("first")
+        setup.chooseSignIn()
+        assertEquals(Setup.Step.Address, setup.step)
+        assertEquals("", field.text.toString())
+        assertNull(setup.confirmation)
+        assertEquals(listOf(Provider.gmail, Provider.graph), setup.offers)
+        assertEquals(FASTMAIL.email, setup.addressFor(Provider.gmail))
+        setup.useServers()
+        assertEquals(FASTMAIL, setup.confirmation)
+        assertFalse(setup.ready)
+        setup.edit()
+        val form = setup.form!!
+        form.host.type("custom.example")
+        setup.review()
+        setup.chooseSignIn()
+        setup.useServers()
+        assertEquals(Setup.Step.Servers, setup.step)
+        assertSame(form, setup.form)
+        val saved = this.setup(host, host.atServers())
+        assertFalse(saved.canChooseSignIn)
+        saved.chooseSignIn()
+        assertEquals(Setup.Step.Connect, saved.step)
+        assertTrue(host.fake.operations("connectStandard").isEmpty())
+    }
+
+    @Test fun serverNamesFollowTheRulesOfTheEngine() {
+        val label = "a".repeat(63)
+        val longest = "$label.$label.$label.${"a".repeat(61)}"
+        assertEquals(253, longest.length)
+        for (name in listOf("", "imap.studio.example", "mail.example.co.uk", "mx-1.studio.example", "1.2.example", "xn--bcher-kva.example",
+            "mail.1a", "notgmail.com", "gmail.com.example", "imap.mail.me.com", longest)) assertNull(name, serverNameIssue(name, "IMAP"))
+        for (name in listOf("not a host", "localhost", "imap", "imap.", ".example.com", "imap..example.com", "-imap.example.com",
+            "imap-.example.com", "https://imap.example.com", "imap.example.com:993", "sam@example.com", "imap_1.example.com",
+            "192.168.1.4", "[::1]", "bücher.example", "a$label.example", "a$longest")) {
+            assertEquals(name, "Enter a full server name, such as smtp.example.com.", serverNameIssue(name, "SMTP"))
+        }
+        for (name in listOf("imap.gmail.com", "gmail.com", "smtp.office365.com", "outlook.office365.com")) {
+            assertEquals(name, "This server requires Google or Microsoft sign-in.", serverNameIssue(name, "IMAP"))
+        }
+    }
+
+    @Test fun invalidServerNamesNeverReachThePasswordStep() = runTest {
+        val setup = setup()
+        find(setup, "sam@studio.example")
+        setup.useServers()
+        val form = setup.form!!
+        form.host.type("imap.studio.example")
+        form.smtpHost.type("not a host")
+        assertNull(form.settings)
+        setup.review()
+        assertEquals(Setup.Step.Servers, setup.step)
+        assertNull(setup.confirmation)
+        form.smtpHost.type(" SMTP.Studio.example ")
+        form.host.type("imap.gmail.com")
+        setup.review()
+        assertEquals(Setup.Step.Servers, setup.step)
+        form.host.type("imap.studio.example")
+        setup.review()
+        assertEquals(Setup.Step.Connect, setup.step)
+        assertEquals("smtp.studio.example", setup.confirmation?.smtpHost)
     }
 
     @Test fun failedConnectionSaysWhyAndKeepsWhatWasTyped() = runTest {

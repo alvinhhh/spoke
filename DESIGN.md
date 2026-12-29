@@ -4,7 +4,7 @@ The inbox supports fast triage across work and personal mail. Sender, subject an
 
 ## Sign-in
 
-Show the app icon, Spoke and the sign-in methods available in the build. Google and Microsoft each get a button with the provider’s mark. Other email account leads to IMAP or POP3 and SMTP. When it is the only option, label it Add email account.
+Start with one email field and Continue. Do the lookup on the device. For Gmail or Outlook, offer the matching sign-in button and wait for a click before giving the address to the provider. For a known IMAP service, show the server details. For a custom domain, offer Google, Microsoft and Other email account when available. Keep the address on Back and when switching methods.
 
 Keep the first account in the main window. Focus the email field, look up settings locally and show the destination servers, usernames and encryption before requesting a password. Keep errors beside the controls that need attention. When a destination changes, clear the passwords.
 
@@ -19,6 +19,13 @@ Keep the first account in the main window. Focus the email field, look up settin
 - Use native controls and system type. Text, field hints and small metadata need at least 4.5 to 1 contrast. Target 44 pt for touch on Apple devices and 48 dp on Android. Retain keyboard focus indicators and assistive labels.
 
 On Mac, J/K move through conversations. Return opens a conversation from the list and replies to the sender in the reader. R also replies. The keyboard, Reply button and Commands open the same inline editor. A or Shift-R replies to all, F forwards and C composes. E marks a conversation Done, G then E opens Done, H snoozes, Z undoes and / searches. Command-K opens Commands, Command-B toggles the mailbox sidebar, Command-period toggles the contact sidebar and Shift-Command-M opens Mailboxes. In Settings → General, choose List or Reading pane. Compact rows and the shortcut bar are optional. The default is List with both options off.
+
+## Roadmap
+
+- **One-click unsubscribe.** Spoke recognizes unsubscribe links when sorting newsletters. Today those links open the sender’s page. Add **Unsubscribe** beside the sender when a valid DKIM signature covers both [one-click list headers](https://www.rfc-editor.org/rfc/rfc8058.html#section-3). Send the HTTPS request only after the user chooses it. Leave other lists on their existing link or email flow. Keep the message and report whether the list accepted the request.
+- **Contact details from mail.** Pull names, workplaces and job titles from sender headers and email signatures on the device. In the contact sidebar, link each suggestion to the message it came from. Let people correct or dismiss individual fields. Keep corrections across syncs, ignore quoted signatures and keep contacts separate by mailbox.
+
+- **Automatic updates.** Check GitHub for newer stable releases, skipping drafts and prereleases. Verify the publisher and package before installing. Use a signed Mac update, a signed Windows installer or portable update, and Android’s package installer for direct APKs. Leave App Store updates to Apple. Keep the encrypted mail cache, search index, drafts, pending sends and credentials in place. Test upgrades, interrupted installs and recovery with queued mail. Never run an unsigned download automatically.
 
 ## Color and contrast
 

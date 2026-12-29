@@ -1,6 +1,6 @@
 # Spoke for Android
 
-Jetpack Compose client for Android 9 and later. Mail, search, sending and suggestions come from the shared Rust engine through [the binding contract](../../docs/bindings.md). Choose **Add email account** to connect an IMAP or POP3 mailbox. Builds with registered OAuth clients also offer Google and Microsoft sign-in.
+Jetpack Compose client for Android 9 and later. Mail, search, sending and suggestions come from the shared Rust engine through [the binding contract](../../docs/bindings.md). Enter your email address and choose **Continue**. Spoke looks up the domain on this device. For a custom domain, choose **Google**, **Microsoft** or **Other email account** (IMAP or POP3 with SMTP). Only configured sign-in methods appear. To connect another address, use **Add account** in Settings.
 
 Tap **More → Commands** in a mailbox or conversation, or press **Ctrl K**. Use **Enter** to open a conversation and **Enter** again to reply. **E** marks it Done. Use **S** to star it and **U** to switch between read and unread. **H** snoozes, **V** moves and **L** opens Labels. In the inbox, select a conversation with **J** or **K** first. **G** then **E** opens Done, **G** then **D** opens Drafts and **G** then **L** opens Outbox.
 

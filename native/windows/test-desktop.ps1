@@ -153,7 +153,7 @@ function Test-CombinedScope {
 function Assert-SampleInbox([int] $Seconds) {
     Wait-Until 'the work quote in the sample inbox' $Seconds { $script:ui.ShowsParts($row, $quote) }
     Wait-Until 'the personal sample message' $StepSeconds { $script:ui.ShowsParts($row, $weekend) }
-    Wait-Until 'no sign-in page in the test program' $StepSeconds { $script:ui.Absent($button, 'Add email account') }
+    Wait-Until 'no sign-in page in the test program' $StepSeconds { $script:ui.Absent($edit, 'Email address') }
 }
 
 function Send-SpokeKeys([string] $Keys, [switch] $InPalette, [string[]] $OnRow,
@@ -1341,10 +1341,10 @@ function Test-FollowUps {
 }
 
 function Test-ServerReview {
-    Wait-Until 'the email option' $StepSeconds { $script:ui.Press('Add email account') }
     Wait-Until 'focus in the empty email field' $StepSeconds {
         $script:ui.FocusedEdit('Email address', '') -and $script:ui.Disabled('Continue') -and
-        $script:ui.Absent($button, 'Add email account')
+        $script:ui.Absent($button, 'Sign in with Google') -and $script:ui.Absent($button, 'Sign in with Microsoft') -and
+        $script:ui.Absent($button, 'Other email account')
     }
     Save-Screenshot 'server-email'
     Send-SpokeKeys ' '
@@ -1367,6 +1367,21 @@ function Test-ServerReview {
         $script:ui.FocusedEdit('Email address', '') -and $script:ui.Disabled('Continue') -and
         $script:ui.HiddenParts($text, 'Enter a complete email address.')
     }
+    Send-SpokeKeys 'sam@mail.example{ENTER}'
+    Wait-Until 'custom address awaiting a provider choice' $StepSeconds {
+        $script:ui.Shows($text, 'sam@mail.example') -and $script:ui.Absent($button, 'Connect') -and
+        $script:ui.Press('Other email account')
+    }
+    Wait-Until 'manual setup with the typed address and no guessed server' $StepSeconds {
+        $script:ui.FocusedEdit('Incoming server', '') -and
+        $script:ui.PreviewHolds('User name for incoming mail', 'sam@mail.example') -and
+        $script:ui.PreviewHolds('User name for outgoing mail', 'sam@mail.example') -and $script:ui.Press('Back')
+    }
+    Wait-Until 'the provider choices after leaving manual setup' $StepSeconds {
+        $script:ui.Shows($button, 'Other email account') -and $script:ui.Press('Back')
+    }
+    Wait-Until 'Back preserving the custom address' $StepSeconds { $script:ui.FocusedEdit('Email address', 'sam@mail.example') }
+    Send-SpokeKeys '^a{BACKSPACE}'
     Wait-Until 'the email address form' $StepSeconds { $script:ui.EnterSetupAddress() }
     Wait-Until 'the example address' $StepSeconds {
         $script:ui.PreviewHolds('Email address', 'sample@web.de') -and $script:ui.Press('Continue')
@@ -1375,7 +1390,7 @@ function Test-ServerReview {
         $script:ui.ShowsParts($text, 'imap.web.de', '993', 'IMAP') -and
         $script:ui.ShowsParts($text, 'smtp.web.de', '587', 'STARTTLS') -and
         $script:ui.ShowsParts($text, 'User name for both servers', 'sample@web.de') -and $script:ui.Disabled('Connect') -and
-        $script:ui.Absent($button, 'Add email account')
+        $script:ui.HiddenParts($button, 'Other email account')
     }
     Wait-Until 'one Edit servers button above the focused password field' $StepSeconds { $script:ui.EditBeforePassword() }
     Save-Screenshot 'server-review'
@@ -1442,11 +1457,14 @@ function Test-ServerReview {
     }
     Wait-Until 'review to remember both password fields and focus the first' $StepSeconds {
         $script:ui.ShowsParts($text, 'smtp.web.de', '2525', 'SMTP, TLS') -and
-        $script:ui.Disabled('Connect') -and $script:ui.EditBeforePassword($true) -and $script:ui.Press('Cancel')
+        $script:ui.Disabled('Connect') -and $script:ui.EditBeforePassword($true) -and $script:ui.Press('Back')
     }
-    Wait-Until 'a return to the empty mailbox' $StepSeconds {
-        $script:ui.Absent($button, 'Edit servers') -and $script:ui.Shows($button, 'Add email account') -and
-            $script:ui.Absent($button, 'Try sample inbox')
+    Wait-Until 'a provider override after leaving review' $StepSeconds {
+        $script:ui.Absent($button, 'Edit servers') -and $script:ui.Shows($button, 'Other email account') -and
+            $script:ui.Press('Back')
+    }
+    Wait-Until 'a return to the same email address' $StepSeconds {
+        $script:ui.FocusedEdit('Email address', 'sample@web.de') -and $script:ui.Absent($button, 'Try sample inbox')
     }
     Write-Output 'Passed: email setup showed both destinations and allowed review without connecting.'
 }
@@ -1466,7 +1484,7 @@ try {
 
     Start-Spoke
     Wait-Until 'the sign-in page' $StartSeconds {
-        $script:ui.Shows($text, 'Spoke') -and $script:ui.Shows($button, 'Add email account') -and
+        $script:ui.Shows($text, 'Spoke') -and $script:ui.FocusedEdit('Email address', '') -and
             $script:ui.Absent($button, 'Try sample inbox') -and
             $script:ui.Absent($link, 'Privacy') -and $script:ui.Absent($link, 'Support')
     }

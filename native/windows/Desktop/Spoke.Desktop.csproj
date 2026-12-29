@@ -41,8 +41,10 @@
     <PackageReference Include="Microsoft.Identity.Client" Version="4.94.0" />
     <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="11.0.1" />
     <ProjectReference Include="../Binding/Spoke.Binding.csproj" />
-    <!-- The picture on the first page. -->
-    <EmbeddedResource Include="../Resources/WelcomeLetter.png" LogicalName="Spoke.WelcomeLetter.png" />
+    <!-- First-run artwork is available offline. -->
+    <EmbeddedResource Include="../../../assets/icon.svg" LogicalName="Spoke.icon.svg" />
+    <EmbeddedResource Include="../../../.github/readme/mac-inbox-dark.png" LogicalName="Spoke.mac-inbox-dark.png" />
+    <EmbeddedResource Include="../../../.github/readme/android-thread-dark.png" LogicalName="Spoke.android-thread-dark.png" />
     <!-- The providers' own marks, as published. See Art in Setup.cs. -->
     <EmbeddedResource Include="../Resources/GoogleSignIn.png" LogicalName="Spoke.GoogleSignIn.png" />
     <EmbeddedResource Include="../Resources/Microsoft.svg" LogicalName="Spoke.Microsoft.svg" />

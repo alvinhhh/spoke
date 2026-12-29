@@ -184,11 +184,9 @@ struct RootView: View {
 
     var body: some View {
         Group {
-            if model.loading {
+            if model.loading && !model.openingForSetup {
                 ProgressView("Opening mail…").frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if model.sheet == .firstServer {
-                ServerSetup(existing: nil)
-            } else if model.accounts.isEmpty {
+            } else if model.accounts.isEmpty || model.sheet == .firstServer {
                 ConnectionPane()
             } else {
                 MailColumns()
@@ -281,11 +279,27 @@ enum HelpPages {
 struct ConnectionRoutes: Equatable {
     let providers: [MailProvider]
     init(offers: (MailProvider) -> Bool) { providers = [.gmail, .graph].filter(offers) }
+
+    enum Destination: Equatable {
+        case signIn(MailProvider), choose, manual, unavailable(String)
+    }
+
+    func destination(for result: MailSettingsResult) -> Destination {
+        if let provider = result.provider, !provider.isStandard {
+            return providers.contains(provider) ? .signIn(provider)
+                : .unavailable("\(provider.title) sign-in is unavailable.")
+        }
+        guard result.restriction == nil, result.settings?.provider.isStandard == true else {
+            return .unavailable(result.restriction == "bridge"
+                ? "Spoke doesn’t support Proton Mail Bridge yet."
+                : "This provider doesn’t offer direct IMAP or POP3 access.")
+        }
+        return result.provider == nil && !providers.isEmpty ? .choose : .manual
+    }
 }
 
 struct ConnectionPane: View {
     @Environment(Workspace.self) private var model
-    @State private var connecting: MailProvider?
     @State private var problem: String?
     #if SPOKE_TEST_HOST
     var testRoutes: ConnectionRoutes?
@@ -295,74 +309,33 @@ struct ConnectionPane: View {
         #if SPOKE_TEST_HOST
         if let testRoutes { return testRoutes }
         #endif
-        // Inspect the bundle without constructing the credential store before unlock.
+        // Do not open the credential store to find the registered providers.
         return ConnectionRoutes { (try? AccountHost.registeredClient($0).isEmpty) == false }
     }
 
     var body: some View {
-        GeometryReader { bounds in
-            ScrollView {
-                VStack(spacing: 30) {
-                    if model.accounts.isEmpty {
+        if model.engine == nil && !model.openingForSetup && (!MailRun.needsChoice || model.savedInbox) {
+            GeometryReader { bounds in
+                ScrollView {
+                    VStack(spacing: 30) {
                         SignInHeading()
-                    }
-                    if model.engine == nil && !MailRun.needsChoice {
-                        recovery
-                    } else if model.engine == nil && model.savedInbox {
-                        option("Open inbox", icon: Image(systemName: "envelope")) {
-                            Task { await model.openInbox() }
-                        }.keyboardShortcut(.defaultAction)
-                    } else {
-                        providers.disabled(model.working)
-                    }
-                    if model.signingIn {
-                        HStack(spacing: 12) {
-                            ProgressView().controlSize(.small)
-                            Button("Cancel sign-in") { model.access.cancelSignIn() }
-                                .keyboardShortcut(model.accounts.isEmpty ? KeyboardShortcut.cancelAction : nil)
-                                .buttonStyle(.plain)
+                        if MailRun.needsChoice {
+                            Self.option("Open inbox", icon: Image(systemName: "envelope")) {
+                                Task { await model.openInbox() }
+                            }.keyboardShortcut(.defaultAction)
+                        } else {
+                            recovery
                         }
-                    } else if model.working {
-                        ProgressView().controlSize(.small)
                     }
-                }
-                .multilineTextAlignment(.center)
-                .modifier(SignInPresentation(viewport: bounds.size, firstAccount: model.accounts.isEmpty))
-            }.scrollBounceBehavior(.basedOnSize)
-        }
-        .onChange(of: model.failure, initial: true) {
-            if model.engine == nil, let failure = model.failure { problem = failure }
-        }
-        .onChange(of: model.signingIn) {
-            if !model.signingIn { connecting = nil }
-        }
-    }
-
-    private var providers: some View {
-        let choices = routes.providers
-        return VStack(spacing: 12) {
-            ForEach(choices, id: \.self) { provider in
-                option("Sign in with \(provider.title)",
-                       icon: Image(provider == .gmail ? "GoogleSignIn" : "MicrosoftSignIn").renderingMode(.original),
-                       pending: model.signingIn && connecting == provider) {
-                    connect(provider)
-                }.accessibilityIdentifier("sign-in-\(provider.rawValue)")
+                    .multilineTextAlignment(.center)
+                    .modifier(SignInPresentation(viewport: bounds.size, firstAccount: true))
+                }.scrollBounceBehavior(.basedOnSize)
             }
-            option(choices.isEmpty ? "Add email account" : "Other email account",
-                   icon: Image(systemName: "envelope"), secondary: !choices.isEmpty) {
-                connect(.imap)
-            }.accessibilityIdentifier("other-account")
-                .help("IMAP or POP3 with SMTP")
-        }
-    }
-
-    private func connect(_ provider: MailProvider) {
-        guard !model.working else { return }
-        if model.engine != nil {
-            connecting = provider
-            model.signIn(provider)
+            .onChange(of: model.failure, initial: true) {
+                if let failure = model.failure { problem = failure }
+            }
         } else {
-            Task { await model.openInbox(then: provider) }
+            ServerSetup(existing: nil, routes: routes)
         }
     }
 
@@ -370,13 +343,13 @@ struct ConnectionPane: View {
         VStack(spacing: 16) {
             Text(problem ?? "Couldn’t open the inbox.")
                 .fixedSize(horizontal: false, vertical: true).lineSpacing(2)
-            option("Try again", icon: Image(systemName: "arrow.clockwise")) {
+            Self.option("Try again", icon: Image(systemName: "arrow.clockwise")) {
                 Task { await model.start(retry: true) }
             }.keyboardShortcut(.defaultAction)
         }
     }
 
-    private func option(_ title: String, icon: Image, pending: Bool = false, secondary: Bool = false,
+    static func option(_ title: String, icon: Image, pending: Bool = false, secondary: Bool = false,
                         action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 10) {
@@ -402,117 +375,6 @@ struct ConnectionPane: View {
             .frame(maxWidth: .infinity, minHeight: 46)
             .contentShape(Rectangle())
         }.buttonStyle(SignInStyle(secondary: secondary))
-    }
-}
-
-/// Measure the actual controls first. Resizing the window or showing the keyboard
-/// moves just the illustration, without replacing the focused fields.
-struct SignInPresentation: ViewModifier {
-    let viewport: CGSize
-    let firstAccount: Bool
-    var width: CGFloat = 328
-    var verticalPadding: CGFloat = 24
-    @Environment(\.dynamicTypeSize) private var typeSize
-
-    func body(content: Content) -> some View {
-        let illustrate = firstAccount && !typeSize.isAccessibilitySize
-        Layout(viewport: viewport, width: typeSize.isAccessibilitySize ? max(420, width) : width,
-               verticalPadding: verticalPadding, illustrate: illustrate) {
-            if illustrate {
-                Image("WelcomeLetter").resizable().scaledToFit()
-                    .accessibilityHidden(true).allowsHitTesting(false)
-            }
-            content
-        }
-    }
-
-    struct Arrangement: Equatable {
-        let letter: CGRect
-        let form: CGRect
-        let size: CGSize
-
-        init(viewport: CGSize, controls: CGSize, verticalPadding: CGFloat, illustrate: Bool) {
-            let height = max(viewport.height, controls.height + 2 * verticalPadding)
-            size = CGSize(width: viewport.width, height: height)
-            let gap = min(80, max(44, viewport.width * 0.065))
-            let wide = min(400, viewport.width * 0.37, viewport.height - 80, viewport.width - controls.width - gap - 64)
-            let above = min(240, viewport.width * 0.56, viewport.height * 0.36,
-                            viewport.height - controls.height - 2 * verticalPadding - 24)
-            if illustrate && wide >= 268 && height == viewport.height {
-                let left = (viewport.width - wide - controls.width - gap) / 2
-                letter = CGRect(x: left, y: (height - wide) / 2, width: wide, height: wide)
-                form = CGRect(origin: CGPoint(x: left + wide + gap, y: (height - controls.height) / 2), size: controls)
-            } else {
-                let side = illustrate && above >= 128 ? above : 0
-                let step = side > 0 ? side + 24 : 0
-                let top = (height - step - controls.height) / 2
-                letter = CGRect(x: (viewport.width - side) / 2, y: top, width: side, height: side)
-                form = CGRect(origin: CGPoint(x: (viewport.width - controls.width) / 2, y: top + step), size: controls)
-            }
-        }
-    }
-
-    private struct Layout: SwiftUI.Layout {
-        let viewport: CGSize
-        let width: CGFloat
-        let verticalPadding: CGFloat
-        let illustrate: Bool
-
-        private func arrangement(_ form: LayoutSubview) -> Arrangement {
-            let proposed = min(width, max(0, viewport.width - 48))
-            let measured = form.sizeThatFits(.init(width: proposed, height: nil))
-            return Arrangement(viewport: viewport, controls: measured, verticalPadding: verticalPadding, illustrate: illustrate)
-        }
-
-        func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-            guard let form = subviews.last else { return viewport }
-            return arrangement(form).size
-        }
-
-        func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-            guard let form = subviews.last else { return }
-            let layout = arrangement(form)
-            func place(_ view: LayoutSubview, in rect: CGRect) {
-                view.place(at: CGPoint(x: bounds.minX + rect.midX, y: bounds.minY + rect.midY),
-                           anchor: .center, proposal: .init(rect.size))
-            }
-            if illustrate { place(subviews[0], in: layout.letter) }
-            place(form, in: layout.form)
-        }
-    }
-}
-
-struct SignInHeading: View {
-    var body: some View {
-        Text("Spoke").font(.largeTitle.bold()).tracking(-0.7).accessibilityAddTraits(.isHeader)
-    }
-}
-
-struct SignInStyle: ButtonStyle {
-    var primary = false
-    var secondary = false
-    @Environment(\.isEnabled) private var enabled
-    @Environment(\.colorSchemeContrast) private var contrast
-    @State private var hovering = false
-
-    func makeBody(configuration: Configuration) -> some View {
-        let shape = RoundedRectangle(cornerRadius: 11, style: .continuous)
-        let active = hovering && enabled
-        let surface = primary ? (enabled ? MailColor.ink : MailColor.field)
-            : configuration.isPressed ? MailColor.inboxPressed : active ? MailColor.inboxHover
-            : secondary ? MailColor.sidebar : MailColor.raised
-        configuration.label
-            .foregroundStyle(!enabled ? MailColor.secondary : primary ? MailColor.paper : MailColor.ink)
-            .background(surface, in: shape)
-            .overlay {
-                if (!primary && !secondary) || contrast == .increased || (secondary && active) {
-                    shape.strokeBorder(MailColor.secondary.opacity(contrast == .increased ? 0.85 : active ? 0.6 : 0.33))
-                }
-                if primary && enabled {
-                    shape.fill(MailColor.paper.opacity(configuration.isPressed ? 0.18 : active ? 0.09 : 0))
-                }
-            }
-            .onHover { hovering = $0 }
     }
 }
 

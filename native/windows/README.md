@@ -78,7 +78,7 @@ This tests command palette search and binding contracts with synthetic responses
 dotnet run --project native/windows/Smoke -c Release -- "$PWD/target/x86_64-pc-windows-msvc/release/spoke.dll"
 ```
 
-Choose **Sign in with Google** or **Sign in with Microsoft** in a registered build. For IMAP or POP3, choose **Other email account**. A build without client IDs starts with **Add email account**.
+Enter your email address and choose **Continue**. Spoke looks up the domain on this device. For a custom domain, choose **Google**, **Microsoft** or **Other email account** (IMAP or POP3 with SMTP). Only configured sign-in methods appear. To connect another address, use **Add account** in Settings.
 
 For local UI tests, `build.ps1 -SampleApp` creates `Desktop/bin/package/sample/SpokeSample.exe` with its own store and fictional accounts. The test app cannot sync or deliver mail. Packaging rejects it. Run `test-desktop.ps1` on a disposable GitHub-hosted runner.
 

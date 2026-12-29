@@ -1961,6 +1961,13 @@ class ScreenTest {
         assertTrue(text.assertIsDisplayed().getBoundsInRoot().bottom <= rule.onNode(hasText(action) and hasClickAction()).getBoundsInRoot().top)
     }
 
+    private fun enterAddress(address: String) {
+        input("Email address").onFirst().performTextReplacement(address)
+        tap("Continue")
+    }
+    private fun chooseServers() =
+        rule.onNode(hasText("Other email account") and hasClickAction()).performScrollTo().performClick()
+
     @Test fun finishingTheScreenDuringConsentReleasesTheNextSignIn() {
         val abandoned = kotlinx.coroutines.CompletableDeferred<Grant>()
         var started = false
@@ -1968,6 +1975,8 @@ class ScreenTest {
             settings = Settings(sample = false)
             google.asking = { started = true; abandoned.await() }
         }
+        enterAddress("sam@studio.example")
+        assertFalse(started)
         tap("Sign in with Google")
         assertTrue(started)
         rule.onNodeWithText("Other email account").assertDoesNotExist()
@@ -1978,6 +1987,7 @@ class ScreenTest {
         activity.close()
         idle(100)
         start { google.asking = { Grant("home") } }
+        enterAddress("sam@gmail.com")
         tap("Sign in with Google")
         assertEquals("home", fake.accounts.single().id)
         abandoned.complete(Grant("old"))
@@ -1988,14 +1998,15 @@ class ScreenTest {
 
     @Test fun firstScreenOffersOnlyTheSignInsThisBuildHas() {
         start { settings = Settings(sample = false); google.available = false }
+        enterAddress("sam@studio.example")
         rule.onNodeWithText("Sign in with Google").assertDoesNotExist()
         shown("Sign in with Microsoft")
         shown("Other email account")
         tap("Sign in with Microsoft")
         shown("Sign-in canceled.")
         rule.onNodeWithText("Open sample mail").assertDoesNotExist()
-        tap("Other email account")
-        input("Email address").onFirst().assertIsFocused()
+        chooseServers()
+        rule.onNode(hasText("Mail servers") and isHeading()).assertIsDisplayed()
     }
 
     @Test fun buildWithoutSignInsOnlyOffersServerSetup() {
@@ -2004,8 +2015,9 @@ class ScreenTest {
         rule.onNodeWithText("Sign in with Google").assertDoesNotExist()
         rule.onNodeWithText("Sign in with Microsoft").assertDoesNotExist()
         rule.onNodeWithText("Open sample mail").assertDoesNotExist()
-        tap("Add email account")
         input("Email address").onFirst().assertIsFocused()
+        enterAddress("sam@studio.example")
+        rule.onNode(hasText("Mail servers") and isHeading()).assertIsDisplayed()
     }
 
     @Test fun addFromOneMailboxAndReturnWithoutChangingTheInbox() {
@@ -2013,14 +2025,13 @@ class ScreenTest {
         rule.onNodeWithContentDescription("Accounts").assert(hasStateDescription("Fastmail")).performClick()
         shown("sam@fastmail.com")
         tap("Add account")
-        explainedBefore("IMAP or POP3")
-        tap("IMAP or POP3")
+        rule.onNode(hasText("Add account") and isHeading()).assertIsDisplayed()
         input("Email address").onFirst().assertIsFocused()
         back()
         // An empty inbox says “Inbox” too. Only the list’s own title is a heading with exactly that name.
         rule.onNode(hasText("Inbox") and isHeading()).assertIsDisplayed()
         shown("Fastmail")
-        rule.onNodeWithText("IMAP or POP3").assertDoesNotExist()
+        input("Email address").assertCountEquals(0)
         assertEquals(1, fake.accounts.size)
         assertTrue(fake.operations("connect").isEmpty())
     }
@@ -2029,10 +2040,11 @@ class ScreenTest {
         start { fake.install(sample = false); settings = Settings(sample = false) }
         rule.onNodeWithContentDescription("Switch account").assert(hasStateDescription("All accounts")).performClick()
         tap("Add account")
-        explainedBefore("Add Google account")
-        explainedBefore("Add Microsoft account")
-        explainedBefore("IMAP or POP3")
+        enterAddress("sam@studio.example")
+        for (choice in listOf("Sign in with Google", "Sign in with Microsoft", "Other email account")) explainedBefore(choice)
         rule.onNodeWithText("Open sample mail").assertDoesNotExist()
+        back()
+        input("Email address").onFirst().assertTextContains("sam@studio.example")
         back()
         quote.assertIsDisplayed()
     }
@@ -2043,20 +2055,46 @@ class ScreenTest {
         touch("Switch account")
         shown("alex@harbor.example")
         rule.onNodeWithText("Add account").assertDoesNotExist()
-        rule.onNodeWithText("Add Google account").assertDoesNotExist()
     }
 
-    @Test fun settingsExplainAnotherSignInToo() {
-        start { fake.install(sample = false); settings = Settings(sample = false) }
+    @Test fun cancelingAnotherSignInFromSettingsKeepsTheAddressAndReturnsThere() {
+        start {
+            fake.install(sample = false); settings = Settings(sample = false)
+            google.asking = { kotlinx.coroutines.awaitCancellation() }
+        }
         touch("More"); tap("Settings")
-        explainedBefore("Add Google account")
+        rule.onNode(hasText("Add account") and hasClickAction()).performScrollTo().performClick()
+        enterAddress("sam@gmail.com")
+        explainedBefore("Sign in with Google")
+        assertNull(host.google.asked)
+        for (leave in listOf<() -> Unit>({ tap("Cancel") }, { back() }, { touch("Back") })) {
+            tap("Sign in with Google")
+            assertEquals("sam@gmail.com", host.google.asked)
+            shown("Waiting for Google…"); shown("sam@gmail.com")
+            leave()
+            input("Email address").onFirst().assertTextContains("sam@gmail.com")
+            explainedBefore("Sign in with Google")
+        }
+        back(); back()
+        rule.onNode(hasText("Settings") and isHeading()).assertIsDisplayed()
+        assertTrue(fake.operations("connect").isEmpty())
+        assertEquals(2, fake.accounts.size)
+    }
+
+    @Test fun anotherMailboxAddedByItsAddressClosesThePage() {
+        start { fake.install(sample = false); settings = Settings(sample = false); google.asking = { Grant("home") } }
+        touch("Switch account"); tap("Add account")
+        enterAddress("sam@gmail.com")
+        tap("Sign in with Google")
+        input("Email address").assertCountEquals(0)
+        assertEquals(1, fake.operations("connect").size)
+        assertTrue(fake.accounts.any { it.id == "home" })
     }
 
     private fun input(label: String) = rule.onAllNodes(hasText(label) and hasSetTextAction())
 
     @Test fun bothMailServersAreShownBeforeTheAppPasswordIsSent() {
         start { settings = Settings(sample = false) }
-        tap("Other email account")
         input("Email address").onFirst().assertIsFocused().performTextInput("sam@icloud.com")
         tap("Continue")
         for (text in listOf("imap.mail.me.com", "IMAP, port 993, TLS", "User name sam", "smtp.mail.me.com", "SMTP, port 587, STARTTLS")) shown(text)
@@ -2073,8 +2111,6 @@ class ScreenTest {
     @Test fun incomingEncryptionIsNamedSeparatelyAndShownWithItsProtocolOnReview() {
         fun pane(title: String) = rule.onNode(SemanticsMatcher.expectValue(SemanticsProperties.PaneTitle, title)).assertExists()
         start { settings = Settings(sample = false) }
-        tap("Other email account")
-        pane("Email address")
         input("Email address").onFirst().performTextInput("sam@fastmail.com")
         tap("Continue"); tap("Edit servers")
         pane("Mail servers")
@@ -2108,9 +2144,8 @@ class ScreenTest {
 
     @Test fun serverHintsDistinguishMissingHostsAndInvalidPorts() {
         start { settings = Settings(sample = false) }
-        tap("Other email account")
-        input("Email address").onFirst().performTextInput("sam@studio.example")
-        tap("Continue")
+        enterAddress("sam@studio.example")
+        chooseServers()
         rule.onNodeWithText("Enter your provider’s", substring = true, useUnmergedTree = true).assertDoesNotExist()
         input("Incoming server").onFirst().performTextInput("imap.studio.example")
         rule.onNodeWithText("Enter your provider’s SMTP server.", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
@@ -2130,7 +2165,6 @@ class ScreenTest {
 
     @Test fun editingServersOrChangingAddressRequiresANewPassword() {
         start { settings = Settings(sample = false) }
-        tap("Other email account")
         input("Email address").onFirst().performTextInput("sam@fastmail.com")
         tap("Continue")
         input("App password").onFirst().performTextInput("first")
@@ -2158,9 +2192,8 @@ class ScreenTest {
 
     @Test fun unknownMailServersAreTypedInAndConfirmed() {
         start { settings = Settings(sample = false) }
-        tap("Other email account")
-        input("Email address").onFirst().performTextInput("sam@studio.example")
-        tap("Continue")
+        enterAddress("sam@studio.example")
+        chooseServers()
         shown("sam@studio.example")
         tap("Incoming protocol"); tap("POP3")
         input("Incoming server").onFirst().performTextInput("pop.studio.example")
@@ -2173,13 +2206,14 @@ class ScreenTest {
         shown("did not accept the user name or app password")
         back(); back()
         input("Email address").onFirst().assertTextContains("sam@studio.example")
-        back()
         rule.onNode(hasText("Other email account") and hasClickAction()).assertIsDisplayed()
+        back()
+        input("Email address").onFirst().assertTextContains("sam@studio.example")
+        rule.onNode(hasText("Continue") and hasClickAction()).assertIsDisplayed().assertIsEnabled()
     }
 
     @Test fun addressesOfGoogleLeadToItsOwnSignIn() {
         start { settings = Settings(sample = false); google.asking = { Grant("home") } }
-        tap("Other email account")
         input("Email address").onFirst().performTextInput("sam@gmail.com")
         tap("Continue")
         rule.onNodeWithText("Continue").assertDoesNotExist()
@@ -2220,7 +2254,6 @@ class ScreenTest {
 
     @Test fun appPasswordSurvivesRotationButNeverEntersSavedState() {
         start { settings = Settings(sample = false) }
-        tap("Other email account")
         input("Email address").onFirst().performTextInput("sam@fastmail.com")
         tap("Continue")
         input("App password").onFirst().performTextInput("abcdefgh")
@@ -2312,10 +2345,10 @@ class ScreenTest {
     @Test fun setupStaysUsableAtTheLargestTextSize() {
         RuntimeEnvironment.setFontScale(2f)
         start { settings = Settings(sample = false) }
-        // Large text puts the provider buttons first. The address route is a scroll away.
-        rule.onNode(hasText("Other email account") and hasClickAction()).performScrollTo().performClick(); check("address")
+        check("address")
         input("Email address").onFirst().performTextInput("sam@studio.example")
-        tap("Continue"); check("servers")
+        input("Email address").onFirst().performImeAction(); check("choices")
+        chooseServers(); check("servers")
         fun fits(detail: String) {
             val layouts = mutableListOf<TextLayoutResult>()
             rule.onNodeWithText(detail, useUnmergedTree = true).performScrollTo().assertIsDisplayed()
@@ -2338,8 +2371,10 @@ class ScreenTest {
 
     @Test fun failedSignInDoesNotClaimThatItExpired() {
         start { settings = Settings(sample = false); google.asking = { Grant("home") }; fake.failures["connect"] = "unauthorized" }
+        enterAddress("sam@gmail.com")
         tap("Sign in with Google")
         shown("Sign-in failed. Try again.")
+        input("Email address").onFirst().assertTextContains("sam@gmail.com")
         assertTrue(fake.accounts.isEmpty())
     }
 

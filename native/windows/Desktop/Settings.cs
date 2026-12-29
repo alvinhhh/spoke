@@ -376,13 +376,28 @@ internal sealed partial class Workspace
 
     private StackPanel Connections()
     {
-        var section = Column(12, Theme.Text("Add a mailbox", Theme.Strong));
-        section.Children.Add(Theme.Text(MailAccess, Theme.Secondary));
-        var actions = new List<UIElement>();
-        if (Accounts.Configured(Provider.Gmail)) actions.Add(Action("Sign in with Google", () => FindAddress(() => SignIn(Provider.Gmail))));
-        if (Accounts.Configured(Provider.Graph)) actions.Add(Action("Sign in with Microsoft", () => FindAddress(() => SignIn(Provider.Graph))));
-        actions.Add(Action("IMAP or POP3", () => FindAddress(ConnectOther)));
-        section.Children.Add(Line([.. actions]));
+        var section = Column(12);
+        Button add = null!;
+        add = Action("Add account", Do(Expand));
+        section.Children.Add(add);
         return section;
+
+        void Expand()
+        {
+            var (fields, waiting, address) = AccountForm(Cancel);
+            var form = Column(12, Theme.Text("Add account", Theme.Strong), fields, waiting);
+            form.Width = SignInWidth * display.TextScaleFactor;
+            form.HorizontalAlignment = HorizontalAlignment.Left;
+            section.Children.Clear();
+            section.Children.Add(form);
+            Enter(address);
+        }
+
+        void Cancel()
+        {
+            section.Children.Clear();
+            section.Children.Add(add);
+            Enter(add);
+        }
     }
 }

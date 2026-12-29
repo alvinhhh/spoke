@@ -19,11 +19,16 @@ enum ServerEntryField: Hashable {
 struct ServerSetup: View {
     @Environment(Workspace.self) private var model
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.colorScheme) private var scheme
     let existing: MailAccount?
+    var routes: ConnectionRoutes?
+    private var methods: ConnectionRoutes { routes ?? ConnectionRoutes { model.access.offersSignIn($0) } }
     @State private var email = ""
     @State private var addressRejected = false
     @State private var advanced = false
-    @State private var routedProvider: MailProvider?
+    @State private var suggested: MailProvider?
+    @State private var showChoices = false
+    @State private var signingInWith: MailProvider?
     @State private var settings: MailServerSettings?
     @State private var otherIncoming: MailServerSettings.IncomingDraft?
     @State private var connected: MailAccount?
@@ -42,9 +47,12 @@ struct ServerSetup: View {
     private var retrying: Bool { connected != nil || (existing != nil && settings == nil) }
     @State private var editingAddress = false
     private var addressStep: Bool { existing == nil && connected == nil && (settings == nil || editingAddress) }
-    private var firstAccount: Bool { model.sheet == .firstServer }
+    private var firstAccount: Bool { model.sheet == .firstServer || (routes != nil && model.accounts.isEmpty) }
+    private var choosing: Bool { addressStep && (suggested != nil || showChoices) }
+    private var hasAlternative: Bool { !methods.providers.isEmpty }
+    private var initialEntry: Bool { firstAccount && addressStep && !choosing }
     private var canGoBack: Bool {
-        !busy && existing == nil && connected == nil && (firstAccount || !addressStep)
+        !busy && existing == nil && connected == nil && (choosing || !addressStep)
     }
 
     private var actionTitle: String {
@@ -60,8 +68,10 @@ struct ServerSetup: View {
                     Group {
                         if let connected {
                             accountTitle("Account connected", connected.email)
+                        } else if choosing {
+                            providerChoice
                         } else if addressStep {
-                            addressEntry
+                            addressEntry(compact: bounds.size.height < 424)
                         } else if let bound = Binding($settings) {
                             if reviewing {
                                 confirmation(bound.wrappedValue)
@@ -98,7 +108,7 @@ struct ServerSetup: View {
                     actions
                 }
                 .modifier(SignInPresentation(viewport: bounds.size, firstAccount: firstAccount && addressStep,
-                                             width: addressStep ? 328 : 398, verticalPadding: addressStep ? 24 : 16))
+                                             width: initialEntry ? 390 : addressStep ? 344 : 398, verticalPadding: addressStep ? 24 : 16))
             }
             .scrollBounceBehavior(.basedOnSize)
             #if os(iOS)
@@ -106,7 +116,7 @@ struct ServerSetup: View {
             #endif
         }
         .foregroundStyle(MailColor.ink)
-        .background(MailColor.paper)
+        .background((firstAccount && addressStep && scheme == .dark ? SignInStyle.night : MailColor.paper).ignoresSafeArea())
         #if os(macOS)
         .frame(minWidth: firstAccount ? nil : 455, idealWidth: 494,
                minHeight: firstAccount ? nil : 370, idealHeight: 565)
@@ -121,10 +131,15 @@ struct ServerSetup: View {
             credentials.clear()
         }
         .onChange(of: settings) { credentials.clear() }
+        .onChange(of: model.signingIn) {
+            if !model.signingIn { signingInWith = nil }
+        }
         .onChange(of: existing) {
             cancelOperation()
             credentials = ServerSetupCredentials()
-            routedProvider = nil
+            suggested = nil
+            showChoices = false
+            signingInWith = nil
             addressRejected = false
             advanced = false
             settings = nil
@@ -144,11 +159,13 @@ struct ServerSetup: View {
     // Return can use it, even when paste and submit arrive in the same frame.
     private var address: Binding<String> {
         Binding(get: { email }, set: { next in
-            guard addressStep, !busy, next != email else { return }
+            guard addressStep, !choosing, !busy, next != email else { return }
             email = next
             addressRejected = false
             advanced = false
-            routedProvider = nil
+            suggested = nil
+            showChoices = false
+            signingInWith = nil
             credentials = ServerSetupCredentials()
             otherIncoming = nil
             settings = nil
@@ -157,10 +174,10 @@ struct ServerSetup: View {
         })
     }
 
-    private var addressEntry: some View {
-        VStack(spacing: 30) {
+    private func addressEntry(compact: Bool) -> some View {
+        VStack(spacing: compact ? 16 : 26) {
             if firstAccount {
-                SignInHeading()
+                SignInHeading(introduction: true, compact: compact)
             } else {
                 Text("Add account").font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader)
             }
@@ -170,12 +187,51 @@ struct ServerSetup: View {
                     .autocorrectionDisabled().focused($focus, equals: .email)
                     .accessibilityIdentifier("server-email")
                     #if os(iOS)
-                    .textInputAutocapitalization(.never).keyboardType(.emailAddress)
+                    .textInputAutocapitalization(.never).keyboardType(.emailAddress).textContentType(.emailAddress)
                     #endif
                     .submitLabel(.continue)
                     .onSubmit(advance)
             }
             .serverField(.email, $focus)
+        }
+    }
+
+    private var providerChoice: some View {
+        let available = methods.providers
+        let choices = showChoices ? available : suggested.map { [$0] } ?? []
+        let hint = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        return VStack(spacing: 24) {
+            VStack(spacing: 8) {
+                if firstAccount { SignInHeading() }
+                else { Text("Add account").font(.title2.weight(.semibold)).accessibilityAddTraits(.isHeader) }
+                Text(verbatim: hint).mailAddressLayout().foregroundStyle(MailColor.secondary)
+                    .multilineTextAlignment(.center).accessibilityIdentifier("setup-address")
+            }
+            VStack(spacing: 12) {
+                ForEach(choices, id: \.self) { provider in
+                    ConnectionPane.option("Sign in with \(provider.title)",
+                        icon: Image(provider == .gmail ? "GoogleSignIn" : "MicrosoftSignIn").renderingMode(.original),
+                        pending: model.signingIn && signingInWith == provider) {
+                            guard !busy, choosing, available.contains(provider) else { return }
+                            signingInWith = provider
+                            model.signIn(provider, loginHint: hint)
+                        }
+                        .setupIdentifier("sign-in-\(provider.rawValue)")
+                        .keyboardShortcut(!showChoices && !busy ? .defaultAction : nil)
+                }
+                if settings != nil {
+                    ConnectionPane.option("Other email account", icon: Image(systemName: "envelope"), secondary: true) {
+                        guard !busy, choosing else { return }
+                        editingAddress = false
+                        if !reviewing { pendingField = .host(incoming: true) }
+                    }
+                    .setupIdentifier("other-account")
+                    .help("IMAP or POP3 with SMTP")
+                } else if !showChoices && available.count > 1 {
+                    Button("Other sign-in options") { showChoices = true }
+                        .foregroundStyle(MailColor.accent).touchTarget().serverButton("setup-alternatives")
+                }
+            }
         }
     }
 
@@ -288,58 +344,66 @@ struct ServerSetup: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            Button(action: advance) {
-                HStack {
-                    if busy {
-                        ProgressView().controlSize(.small)
-                    } else if let provider = routedProvider {
-                        Image(provider == .gmail ? "GoogleSignIn" : "MicrosoftSignIn")
-                            .renderingMode(.original).resizable().scaledToFit().frame(width: 20, height: 20)
-                            .accessibilityHidden(true)
+            if !choosing {
+                Button(action: advance) {
+                    HStack {
+                        if busy { ProgressView().controlSize(.small) }
+                        Text(model.signingIn ? "Signing in…" : actionTitle).fontWeight(.semibold)
+                        if initialEntry && !busy {
+                            Image(systemName: "arrow.right").font(.callout.weight(.semibold)).accessibilityHidden(true)
+                        }
                     }
-                    if model.signingIn {
-                        Text("Signing in…")
-                    } else if let provider = routedProvider {
-                        Text("Sign in with \(provider.title)")
+                    #if os(macOS)
+                    .font(.system(size: 15))
+                    #else
+                    .font(.body)
+                    #endif
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, minHeight: initialEntry ? 50 : 46)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(SignInStyle(primary: true, welcome: initialEntry))
+                .keyboardShortcut(.defaultAction).disabled(!ready)
+                .setupIdentifier("server-continue")
+            }
+            if !initialEntry {
+                Button(action: goBack) {
+                    if canGoBack {
+                        Label("Back", systemImage: "chevron.left").touchTarget()
                     } else {
-                        Text(actionTitle).fontWeight(.medium)
+                        Text(model.signingIn ? "Cancel sign-in" : connected == nil ? "Cancel" : "Close").touchTarget()
                     }
                 }
-                #if os(macOS)
-                .font(.system(size: 15))
-                #else
-                .font(.body)
-                #endif
-                .padding(.vertical, 10)
-                .frame(maxWidth: .infinity, minHeight: 46)
-                .contentShape(Rectangle())
+                .keyboardShortcut(.cancelAction)
+                .foregroundStyle(MailColor.accent)
+                .serverButton("setup-back")
             }
-            .buttonStyle(SignInStyle(primary: routedProvider == nil))
-            .keyboardShortcut(.defaultAction).disabled(!ready)
-            #if os(macOS)
-            .desktopIdentifier("server-continue")
-            #else
-            .accessibilityIdentifier("server-continue")
-            #endif
-            Button(action: { canGoBack && !addressStep ? backToAddress() : close() }) {
-                if canGoBack {
-                    Label("Back", systemImage: "chevron.left").touchTarget()
-                } else {
-                    Text(connected == nil ? "Cancel" : "Close").touchTarget()
-                }
+        }
+    }
+
+    private func goBack() {
+        guard canGoBack else {
+            if firstAccount && model.signingIn {
+                model.access.cancelSignIn()
+            } else {
+                close()
             }
-            .keyboardShortcut(.cancelAction)
-            .foregroundStyle(MailColor.accent)
-            #if os(macOS)
-            .buttonStyle(QuietButton())
-            #else
-            .buttonStyle(.plain)
-            #endif
+            return
+        }
+        let wasChoosing = choosing
+        backToAddress()
+        if !wasChoosing && hasAlternative {
+            showChoices = true
+            focus = nil
+        } else {
+            showChoices = false
+            suggested = nil
+            focus = .email
         }
     }
 
     private var ready: Bool {
-        if busy { return false }
+        if busy || choosing { return false }
         if retrying { return issue != nil }
         if addressStep { return !addressRejected && !email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
         if reviewing { return credentials.ready }
@@ -358,13 +422,15 @@ struct ServerSetup: View {
             }
         } else if addressStep {
             focus = nil
-            if let provider = routedProvider {
-                model.signIn(provider, loginHint: email.trimmingCharacters(in: .whitespacesAndNewlines))
-            } else if settings == nil {
+            if settings == nil {
                 lookup()
             } else {
-                pendingField = .host(incoming: true)
-                editingAddress = false
+                if hasAlternative {
+                    showChoices = true
+                } else {
+                    if !reviewing { pendingField = .host(incoming: true) }
+                    editingAddress = false
+                }
             }
         } else if let settings {
             if reviewing { connect(settings); return }
@@ -491,7 +557,6 @@ struct ServerSetup: View {
     private func lookup() {
         guard ready, existing == nil, settings == nil else { return }
         credentials.clear()
-        guard let engine = model.engine else { issue = "Couldn’t open the mail cache."; return }
         issue = nil
         loading = true
         let operation = beginOperation()
@@ -504,29 +569,28 @@ struct ServerSetup: View {
                 }
             }
             do {
+                if model.engine == nil {
+                    await model.openInbox(fromSetup: true)
+                    guard !Task.isCancelled, operationID == operation, model.accounts.isEmpty else { return }
+                }
+                guard let engine = model.engine else { issue = "Couldn’t open the mail cache."; return }
                 let route: MailSettingsResult = try await engine.call(.init(op: "mailSettings", email: entered))
                 try Task.checkCancellation()
                 guard operationID == operation, addressStep, email == entered else { return }
-                if let provider = route.provider, !provider.isStandard {
-                    guard model.access.offersSignIn(provider) else {
-                        addressRejected = true
-                        issue = "\(provider.title) sign-in is unavailable."
-                        return
-                    }
-                    // The address lookup is local. Only the provider button starts sign-in.
-                    routedProvider = provider
-                } else if route.restriction == nil, let value = route.settings, value.provider.isStandard {
-                    editingAddress = false
+                switch methods.destination(for: route) {
+                case .signIn(let provider):
+                    suggested = provider
+                case .manual, .choose:
+                    guard let value = route.settings else { throw MailFailure(code: "invalid") }
                     settings = value
                     otherIncoming = value.pop3Draft(route.pop3Settings)
                     reviewing = route.provider != nil && value.setupIssue == nil
-                    pendingField = reviewing ? nil : .host(incoming: true)
-                } else if route.restriction == "bridge" {
+                    showChoices = route.provider == nil && hasAlternative
+                    editingAddress = showChoices
+                    pendingField = reviewing || showChoices ? nil : .host(incoming: true)
+                case .unavailable(let reason):
                     addressRejected = true
-                    issue = "Spoke doesn’t support Proton Mail Bridge yet."
-                } else {
-                    addressRejected = true
-                    issue = "This provider doesn’t offer direct IMAP or POP3 access."
+                    issue = reason
                 }
             } catch {
                 guard !Task.isCancelled, operationID == operation, addressStep, email == entered else { return }
@@ -618,6 +682,7 @@ struct ServerSetup: View {
     }
 
     private func finish(_ account: MailAccount) async {
+        if firstAccount { model.sheet = .firstServer }
         // The sign-in is saved. Refresh the list even if the sheet closed during sign-in.
         do {
             try await Task { try await model.loadAccounts() }.value
@@ -791,6 +856,13 @@ extension MailServerSettings {
                           && label.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-") }
                   })
             else { return (.host(incoming: incoming), "Use a host name like mail.example.com for \(name), without a URL or port.") }
+            // Match the engine's OAuth-only endpoints before displaying a password field.
+            let normalized = host.lowercased()
+            let signInHosts = ["gmail.com", "googlemail.com", "outlook.com", "office365.com",
+                               "microsoftonline.com", "google.com", "googleapis.com"]
+            if signInHosts.contains(where: { normalized == $0 || normalized.hasSuffix("." + $0) }) {
+                return (.host(incoming: incoming), "Go back and sign in with Google or Microsoft for this server.")
+            }
             guard (1...65535).contains(port) else {
                 return (.port(incoming: incoming), "The \(name) port must be between 1 and 65535.")
             }
@@ -806,6 +878,14 @@ extension MailServerSettings {
 }
 
 private extension View {
+    func setupIdentifier(_ id: String) -> some View {
+        #if os(macOS)
+        desktopIdentifier(id)
+        #else
+        accessibilityIdentifier(id)
+        #endif
+    }
+
     func serverButton(_ id: String) -> some View {
         #if os(macOS)
         buttonStyle(QuietButton()).desktopIdentifier(id)

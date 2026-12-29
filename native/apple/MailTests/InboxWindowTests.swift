@@ -4498,20 +4498,21 @@ final class InboxWindowTests: XCTestCase {
             XCTAssertEqual(page.size.height, max(window.height, form.height + 48))
             XCTAssertEqual(page.form.size, form)
             if width > 900 {
-                XCTAssertGreaterThan(page.letter.width, 300)
-                XCTAssertLessThan(page.letter.maxX, page.form.minX)
+                XCTAssertGreaterThan(page.preview.width, 300)
+                XCTAssertGreaterThan(page.preview.minX, page.form.maxX)
             } else if height >= 580 && form == normal {
-                XCTAssertGreaterThan(page.letter.width, 128)
-                XCTAssertLessThan(page.letter.maxY, page.form.minY)
+                XCTAssertGreaterThan(page.preview.width, 128)
+                XCTAssertGreaterThan(page.preview.minY, page.form.maxY)
             } else {
-                XCTAssertTrue(page.letter.isEmpty)
+                XCTAssertTrue(page.preview.isEmpty)
             }
         }
     }
 
     func testFirstRunWithBothProviders() async throws {
         guard MailRun.testHost, !MailRun.usesCredentials else { throw MailFailure(code: "denied") }
-        XCTAssertNotNil(NSImage(named: "WelcomeLetter"))
+        XCTAssertNotNil(NSImage(named: "WelcomeInbox"))
+        XCTAssertNotNil(NSImage(named: "WelcomeThread"))
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let mail = Workspace()
@@ -4548,11 +4549,9 @@ final class InboxWindowTests: XCTestCase {
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isRestorable = false
         window.isReleasedWhenClosed = false
-        mail.signIn(.imap)
-        XCTAssertEqual(mail.sheet, .firstServer)
-        XCTAssertNil(mail.presentedSheet)
+        let routes = ConnectionRoutes { _ in true }
         var controls: [String: CGRect] = [:]
-        window.contentViewController = NSHostingController(rootView: RootView().environment(mail)
+        window.contentViewController = NSHostingController(rootView: ConnectionPane(testRoutes: routes).environment(mail)
             .coordinateSpace(name: "contentWindow")
             .onPreferenceChange(DesktopControlBounds.self) { frames in
                 MainActor.assumeIsolated { controls = frames }
@@ -4603,6 +4602,24 @@ final class InboxWindowTests: XCTestCase {
         }
         try await record(window, "server-incomplete")
         XCTAssertEqual((window.firstResponder as? NSTextView)?.string, "incomplete")
+        try await typeAndContinue("ada@GMAIL.com")
+        try await ready(waitingFor: "Google sign-in without opening a browser") {
+            controls["sign-in-gmail"] != nil && controls["setup-alternatives"] != nil
+        }
+        XCTAssertFalse(mail.signingIn)
+        XCTAssertNil(controls["other-account"])
+        XCTAssertNil(controls["sign-in-graph"])
+        try await record(window, "sign-in-google")
+        try await click("setup-alternatives")
+        try await ready { controls["sign-in-graph"] != nil }
+        XCTAssertNil(controls["other-account"], "An OAuth address must not reach password setup")
+        try await click("setup-back")
+        try await ready { (window.firstResponder as? NSTextView)?.string == "ada@GMAIL.com" }
+        try await typeAndContinue("ada@outlook.com")
+        try await ready { controls["sign-in-graph"] != nil && controls["sign-in-gmail"] == nil }
+        XCTAssertFalse(mail.signingIn)
+        try await click("setup-back")
+        try await ready { (window.firstResponder as? NSTextView)?.string == "ada@outlook.com" }
         try await typeAndContinue("ada@icloud.com")
         try await ready(waitingFor: "iCloud app password focus") {
             (window.firstResponder as? NSTextView)?.delegate is NSSecureTextField
@@ -4611,14 +4628,19 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertNil(window.attachedSheet)
         XCTAssertTrue((window.firstResponder as? NSTextView)?.delegate is NSSecureTextField)
         XCTAssertTrue(mail.accounts.isEmpty)
-        mail.sheet = nil
-        try await ready(waitingFor: "closed account form to resign focus") { !(window.firstResponder is NSTextView) }
+        try await click("setup-back")
+        try await ready { controls["other-account"] != nil }
+        try await click("setup-back")
+        try await ready { (window.firstResponder as? NSTextView)?.string == "ada@icloud.com" }
 
         window.appearance = NSAppearance(named: .darkAqua)
         window.setContentSize(NSSize(width: 396, height: 608))
-        mail.signIn(.imap)
-        try await ready(waitingFor: "reopened email field") { window.firstResponder is NSTextView }
         try await typeAndContinue("alex@northwind.example")
+        try await ready(waitingFor: "all three choices for a custom domain") {
+            ["sign-in-gmail", "sign-in-graph", "other-account"].allSatisfy { controls[$0] != nil }
+        }
+        try await record(window, "sign-in-custom")
+        try await click("other-account")
         try await ready(waitingFor: "incoming server focus") { (window.firstResponder as? NSTextView)?.string == "" }
         try await record(window, "server-fields")
         XCTAssertEqual((window.firstResponder as? NSTextView)?.string, "")

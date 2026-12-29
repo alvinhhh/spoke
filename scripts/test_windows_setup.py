@@ -58,11 +58,16 @@ class WindowsSetupTests(unittest.TestCase):
         for state in ("ButtonBorderBrush", "ButtonBorderBrushPointerOver", "ButtonBackgroundPointerOver"):
             self.assertEqual(outline.count(f'x:Key="{state}"'), 2, state)
 
-    def test_the_page_is_the_mark_the_name_and_the_options(self):
-        page = self.welcome.split('StartPage("Sign in"', 1)[1]
-        self.assertIn('Column(30, Column(10, Art("icon.svg", 64), name), connect,', page)
-        self.assertIn("connect, waiting), SignInWidth);", page)
-        self.assertIn("SignInWidth = 316", self.setup)
+    def test_the_illustration_yields_space_to_sign_in(self):
+        self.assertIn('Theme.Text("Spoke", Theme.Heading)', self.welcome)
+        self.assertRegex(self.welcome, r"choices = Column\(\d+, name, connect\)")
+        self.assertRegex(self.welcome, r"form = Column\(\d+, choices, waiting\)")
+        self.assertRegex(self.welcome, r"page = Column\(\d+, letter, form\)")
+        self.assertIn('StartPage("Sign in", page,', self.welcome)
+        self.assertIn("form.Width = Math.Min(SignInWidth * scale, width)", self.welcome)
+        self.assertIn("letter.Visibility = Shown(shown)", self.welcome)
+        self.assertIn("side ? Orientation.Horizontal : Orientation.Vertical", self.welcome)
+        self.assertNotIn("form.Visibility", self.welcome)
         self.assertNotIn("HelpLinks(", self.welcome)
         # Nothing about builds, registration or what is missing.
         for word in ("unavailable", "build", "registered for", "client", "Connect a mailbox"):
@@ -79,9 +84,15 @@ class WindowsSetupTests(unittest.TestCase):
             # The name in the program is the one the page asks for.
             self.assertIn(f'<EmbeddedResource Include="../Resources/{name}" LogicalName="Spoke.{name}" />', self.project)
             self.assertIn(f'Art("{name}", 20)', self.welcome)
-        self.assertTrue((DESKTOP / "../../../assets/icon.svg").is_file())
-        self.assertIn('<EmbeddedResource Include="../../../assets/icon.svg" LogicalName="Spoke.icon.svg" />', self.project)
         self.assertIn('GetManifestResourceStream("Spoke." + file)', self.setup)
+
+    def test_sign_in_art_is_embedded_with_the_name_used_by_the_page(self):
+        art = DESKTOP.parent / "Resources" / "WelcomeLetter.png"
+        with art.open("rb") as image:
+            self.assertEqual(image.read(8), b"\x89PNG\r\n\x1a\n")
+        self.assertIn('<EmbeddedResource Include="../Resources/WelcomeLetter.png" '
+                      'LogicalName="Spoke.WelcomeLetter.png" />', self.project)
+        self.assertIn('Art("WelcomeLetter.png", LetterWidth)', self.welcome)
 
     def test_setup_and_recovery_offer_real_mailboxes_only(self):
         self.assertNotIn("sample", self.setup.lower())

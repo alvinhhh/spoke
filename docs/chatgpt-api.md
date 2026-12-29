@@ -1,21 +1,27 @@
 # ChatGPT plan interface
 
-A user with an eligible ChatGPT plan can sign in and have a model draft a reply to a **built-in sample conversation**. Real mailboxes are refused in Rust, whatever the interface sends. There is no switch for that. Three reviews are still open: how long OpenAI keeps the content, whether it trains models, and what the Google and Microsoft mail terms allow.
+Open a draft in an Outlook, IMAP or POP3 mailbox. On Mac, choose **Writing tools → Ask ChatGPT**. On Windows, choose **Ask ChatGPT** from the composer’s More menu or the command palette.
 
-Spoke talks to OpenAI directly with the user's own plan. It never uses an API key, and it never calls a model by itself. Only `verify` and `approve` send a model request, each from one button.
+Sign in, grant plan access and test a model in ChatGPT settings. The test uses the fixed text shown there. Test once per session. For each suggestion, check the text, model and account, then approve sharing and plan use. You can edit the result or discard it. Sending mail is a separate action.
+
+Spoke connects directly to OpenAI. This option uses your ChatGPT plan, including credits if enabled. It never switches to an API key. Each mailbox has its own connection. [Gmail uses local models only](registration.md#cloud-ai).
 
 The op exists on macOS, Windows and Linux. Linux answers `unavailable`, because Spoke has no protected credential store there. iOS and Android have no such op. The separate [mobile browser test](mobile-authorization.md) checks local redirects without requesting a grant.
 
 ## What the plan grant covers
 
-Checked 26 December 2026 against the [open-source plan flow](https://developers.openai.com/siwc/token-sharing-open-source) and [usage controls](https://help.openai.com/en/articles/20001542-using-your-chatgpt-plan-in-other-apps-and-sites).
+Checked 29 December 2026 against the [open-source plan flow](https://developers.openai.com/siwc/token-sharing-open-source) and [usage controls](https://help.openai.com/en/articles/20001542-using-your-chatgpt-plan-in-other-apps-and-sites).
 
 - Sign-in and permission to use a plan are separate. Check the returned scope before making a request. A connection without the usage grant cannot run a model.
 - Both the content-free model check and drafting use plan allowance or permitted credits. Personal credit use depends on the user’s setting. Business credit use depends on workspace permissions. The local request counter measures neither tokens nor remaining credit.
-- The [request requirements](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations) specify streaming with `store: false`. This alone establishes neither a deletion deadline for service logs nor limits on human review or training. A separate API agreement cannot establish those promises for a consumer plan.
-- The [sign-in terms](https://openai.com/policies/sign-in-with-chatgpt-terms/) require express permission for background use. Spoke does not use the plan for automatic pre-drafting. The [mail provider review](registration.md#cloud-ai) is a separate requirement.
+- The [request requirements](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations) specify streaming with `store: false`. OpenAI may retain service logs. Check the [privacy policy](https://openai.com/policies/privacy-policy/), [personal data controls](https://openai.com/consumer-privacy/) or [business data terms](https://openai.com/enterprise-privacy/) for the account you connect.
+- The [sign-in terms](https://openai.com/policies/sign-in-with-chatgpt-terms/) require express permission for background use. Spoke does not use the plan for automatic pre-drafting. Spoke shows the [privacy notice](privacy.md) before sign-in. Keep children’s personal information out of requests.
 
-## Commands
+## Drafts
+
+The [composer](endpoints.md#chatgpt-plan) handles draft text and approval. Use `chatgpt` for sign-in, model checks and account controls. The `preview`, `approve` and `poll` actions of `chatgpt` only accept the built-in examples in a test mailbox. Rust rejects these actions for a connected mailbox.
+
+## Account commands
 
 Every request is `{"op":"chatgpt","accountId":…,"action":…}` with the fields below. `?` marks optional fields.
 
@@ -49,7 +55,7 @@ Every request is `{"op":"chatgpt","accountId":…,"action":…}` with the fields
 | Field | Values |
 |---|---|
 | status | unavailable, notConnected, locked, unreadable, signedOut, planAccessMissing, ready |
-| unavailable.reason | realMailbox, unsupportedPlatform |
+| unavailable.reason | localOnly (Gmail), unsupportedPlatform |
 | signIn.phase | starting, waiting, completed, failed, cancelled |
 | draft.phase | running, completed, failed, cancelled |
 | usage.state | ready, paused, capReached, limitReached, notEligible, waitUntil |
@@ -74,7 +80,7 @@ Being listed doesn't prove access, so a model has to pass `verify` before it can
 
 The response must identify the requested model or a dated version of it. Drafts must report the same version that passed the test. A missing or changed model discards the result, clears pending previews for that model and returns `chooseModel`. A new test requires another tap. Spoke never switches models automatically.
 
-## Drafting
+## Built-in examples
 
 1. Call `preview`. Show all of `identity`, `model`, `destination`, `instructions`, `input` and `cost.summary`. A new preview replaces the last one.
 2. Call `approve` from the button that accepts exactly that text. `draft.id` names the request.
@@ -118,7 +124,7 @@ These come from its [interface guidelines](https://developers.openai.com/siwc/ui
 ## Rules for native code
 
 - Store nothing. Tokens never cross this interface.
-- Call nothing here at launch. Wait until the user opens the ChatGPT page.
+- Call nothing here at launch. Wait until the user opens ChatGPT settings or chooses Ask ChatGPT.
 - Run anything that can wait away from the serial read and write lanes. `spoke_cancel` stops `connect`, `models` and `verify`. It also cuts short the wait for OpenAI in `disconnect` and `forget`, which still erase the tokens.
 - The `remove` op signs out of ChatGPT first, so for a connected mailbox it can take as long as `forget`. `spoke_cancel` doesn't shorten that.
 - With App Sandbox, the sign-in callback needs the network client and server entitlements.

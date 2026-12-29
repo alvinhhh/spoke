@@ -71,6 +71,15 @@ Validate the destination before reading the matching key. Pass `apiKey` only to 
 Keep payloads out of logs, diagnostics and telemetry. The Rust command wraps the key in a
 zeroizing string. Hosts must also manage their own buffers and serialized copies.
 
+## ChatGPT plan
+
+On Mac and Windows, [sign in with ChatGPT](chatgpt-api.md) for the chosen Outlook, IMAP or POP3 account and verify a model. This path works independently of any saved API key or server.
+
+1. Call `endpoint` with `action: "previewPlan"`, `accountId`, the verified `model` slug, `draft`, `task` and optional `instruction`. The result has the same draft, text, expiry and source fields as `preview` below. Instead of `endpoint`, `endpointId` and `loopback`, it contains `service: "chatgpt"`, `model`, `identity` (a label and connection tag) and `cost`. Reject an unexpected account, model, connection tag or destination.
+2. Show the mailbox, ChatGPT identity, OpenAI as the destination, model, cost and both text inputs. Ask separately for permission to share the text and use the plan. Do not send children’s personal information.
+3. After both approvals, call `submitPlan` with `accountId`, `requestId`, the unchanged `draft`, `confirmCloud: true` and `confirmBilling: true`. Pass no API key or server fields. Submit within three minutes of the preview. Each approval works once. You have fifteen minutes to review a returned suggestion. A failed request requires a fresh review.
+4. Handle `check` and `cancel` as below. An edit, replacement request, changed source, pause or sign-out invalidates the earlier approval. No draft request is retried automatically.
+
 ## One proposed change
 
 1. Call `preview` with the saved `endpointId`, the complete current `draft`, `task` and optional

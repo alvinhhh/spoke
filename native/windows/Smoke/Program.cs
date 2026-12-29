@@ -5,7 +5,7 @@ using Spoke.Smoke;
 
 var tests = ContractTests.All.Concat(ServerTests.All).Concat(RuleTests.All).Concat(EndpointTests.All).Concat(TrackingTests.All).Concat(OpenActivityTests.All)
     .Concat(WritingTests.All).Concat(BodyTests.All).Concat(PictureTests.All).Concat(MessageLinksTests.All).Concat(ReaderPreparationTests.All).Concat(SearchMatchTests.All).Concat(AddressTests.All).Concat(HandoffTests.All)
-    .Concat(ChatGptTests.All).Concat(DeviceModelTests.All).Concat(ReminderAlertTests.All).Concat(ChangeTests.All).Concat(DraftSessionTests.All)
+    .Concat(ChatGptTests.All).Concat(PlanTests.All).Concat(DeviceModelTests.All).Concat(ReminderAlertTests.All).Concat(ChangeTests.All).Concat(DraftSessionTests.All)
     .Concat(PairingTests.All).Concat(PairingSessionTests.All).Concat(SenderTests.All).ToList();
 tests.Add(("conversation pages of a reply", ReplyConversationTests.Pages));
 tests.Add(("refused conversation pages", ReplyConversationTests.Refused));

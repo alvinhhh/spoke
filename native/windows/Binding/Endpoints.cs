@@ -47,17 +47,21 @@ public sealed record EndpointStatus(bool Eligible, bool SampleOnly, bool LocalOn
 public sealed record ModelSource(string Id, bool Own, string Text)
 {
     public override string ToString() => nameof(ModelSource);
+
+    // Whether a preview belongs to this draft and lists its excerpts one to one.
+    // Missing fields arrive as null, so an incomplete reply fails here as well.
+    internal static bool Bound(Draft draft, string accountId, string draftId, string? threadId, string[] ids, ModelSource[] sources) =>
+        accountId == draft.AccountId && draftId == draft.Id && threadId == draft.ThreadId &&
+        ids != null && sources != null && sources.All(s => s is { Id.Length: > 0, Text: not null }) &&
+        sources.Select(s => s.Id).SequenceEqual(ids) && ids.Distinct().Count() == ids.Length &&
+        (threadId != null || sources.Length == 0);
 }
 // Sources run oldest first and match SourceIds one to one.
 public sealed record ModelPreview(string RequestId, string AccountId, string? ThreadId, string DraftId, string EndpointId,
     ModelEndpoint Endpoint, bool Loopback, string Instructions, string Prompt, string[] SourceIds,
     ModelSource[] Sources, int Omitted, int Withheld, bool Shortened, long ExpiresAt)
 {
-    // Missing fields arrive as null, so an incomplete reply fails here as well.
-    internal bool Fits(Draft draft) => AccountId == draft.AccountId && DraftId == draft.Id && ThreadId == draft.ThreadId &&
-        SourceIds != null && Sources != null && Sources.All(s => s is { Id.Length: > 0, Text: not null }) &&
-        Sources.Select(s => s.Id).SequenceEqual(SourceIds) && SourceIds.Distinct().Count() == SourceIds.Length &&
-        (ThreadId != null || Sources.Length == 0);
+    internal bool Fits(Draft draft) => ModelSource.Bound(draft, AccountId, DraftId, ThreadId, SourceIds, Sources);
     public override string ToString() => nameof(ModelPreview);
 }
 public sealed record ModelWarning(string Kind, string Text)
@@ -98,6 +102,21 @@ public sealed partial class Mail
 {
     private readonly SemaphoreSlim endpointChanges = new(1);
     public Endpoints Models(Account account, Vault vault) => new(this, account, vault);
+
+    // A model server and a ChatGPT plan share proposals. Checking one spends it and saves nothing.
+    private Task<Draft> CheckProposal(string accountId, Draft draft, ModelProposal proposal, string? message, CancellationToken ct)
+    {
+        if (draft.AccountId != accountId || proposal.Revision != draft.Revision || proposal.ExpiresAt <= DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+            throw new MailException("conflict");
+        return Call<Draft>(new { op = "endpoint", accountId, action = "check", proposal.ProposalId, draft, message }, ct, sensitive: true);
+    }
+
+    // The ID of a request also revokes the proposal it led to.
+    private async Task CancelRequest(string accountId, string id)
+    {
+        try { await Call<Unit>(new { op = "endpoint", accountId, action = "cancel", id }).ConfigureAwait(false); }
+        catch (Exception e) when (e is MailException or ObjectDisposedException or OperationCanceledException) { }
+    }
 
     // A selection and its key change together. Never hold this lane across a network request.
     public sealed class Endpoints
@@ -368,16 +387,9 @@ public sealed partial class Mail
             finally { Clear(key); }
         }
 
-        internal Task<Draft> Check(Draft draft, ModelProposal proposal, string? message, CancellationToken ct)
-        {
-            Require(draft.AccountId == accountId && proposal.Revision == draft.Revision && proposal.ExpiresAt > DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-            return mail.Call<Draft>(new { op = "endpoint", accountId, action = "check", proposal.ProposalId, draft, message }, ct, sensitive: true);
-        }
+        internal Task<Draft> Check(Draft draft, ModelProposal proposal, string? message, CancellationToken ct) =>
+            mail.CheckProposal(accountId, draft, proposal, message, ct);
 
-        public async Task Cancel(string id)
-        {
-            try { await mail.Call<Unit>(new { op = "endpoint", accountId, action = "cancel", id }).ConfigureAwait(false); }
-            catch (Exception e) when (e is MailException or ObjectDisposedException or OperationCanceledException) { }
-        }
+        public Task Cancel(string id) => mail.CancelRequest(accountId, id);
     }
 }

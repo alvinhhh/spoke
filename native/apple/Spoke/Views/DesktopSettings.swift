@@ -738,9 +738,10 @@ private struct AssistantPage: View {
             SettingsGroup(ModelServerControls.title(for: account)) {
                 ModelServerControls(account: account, busy: busy, isPage: true)
             }
-            if account.sample {
+            if account.sample || account.allowsChatGPTPlan {
                 SettingsGroup("ChatGPT") {
-                    SettingsRow("Try a preset conversation…", symbol: "text.bubble") { presentingChatGPT = true }
+                    SettingsRow(account.sample ? "Try a preset conversation…" : "ChatGPT account and usage…",
+                                symbol: "text.bubble") { presentingChatGPT = true }
                         .names(account).disabled(busy)
                 }
             }

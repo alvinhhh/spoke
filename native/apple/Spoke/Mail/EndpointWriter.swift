@@ -35,6 +35,22 @@ final class EndpointWriter {
     private(set) var isOpen = false
     /// The endpoint in use, or nil if there is none.
     private(set) var route: Endpoint.Route?
+    private(set) var usesPlan = false
+    #if os(macOS)
+    private(set) var planStatus: ChatGPT.State?
+    var model = ""
+    var planModels: [ChatGPT.Model] { planStatus?.models?.filter { $0.verified && !$0.slug.isEmpty } ?? [] }
+    var planChoice: Endpoint.PlanChoice? {
+        guard isLoaded, usesPlan, let state = planStatus, state.status == .ready,
+              state.error == nil, state.signIn?.isRunning != true,
+              let usage = state.usage, !usage.paused, usage.state == .ready,
+              let identity = state.identity, !identity.tag.isEmpty, !identity.label.isEmpty,
+              planModels.contains(where: { $0.slug == model }) else { return nil }
+        return .init(model: model, tag: identity.tag)
+    }
+    #else
+    private var planChoice: Endpoint.PlanChoice? { nil }
+    #endif
     private(set) var isLoaded = false
     private(set) var step = Step.task
     private(set) var preview: Endpoint.Preview?
@@ -75,8 +91,9 @@ final class EndpointWriter {
 
     // MARK: Opening and closing
 
-    func open() {
-        guard !isOpen else { return }
+    func open(plan: Bool = false) {
+        guard !isOpen, !plan || client.account.allowsChatGPTPlan else { return }
+        usesPlan = plan
         isOpen = true
         reload()
     }
@@ -88,8 +105,25 @@ final class EndpointWriter {
         if basis == nil, !isSpent { notice = nil }
         editorChanged()
         loading?.cancel()
+        isLoaded = false
         loading = Task {
             do {
+                #if os(macOS)
+                if usesPlan {
+                    let state = try await client.planStatus()
+                    guard !Task.isCancelled else { return }
+                    planStatus = state
+                    if !planModels.contains(where: { $0.slug == model }) { model = planModels.first?.slug ?? "" }
+                    isLoaded = true
+                    if let usage = state.usage, usage.state == .waitUntil, let end = usage.waitUntil {
+                        let delay = Date(timeIntervalSince1970: Double(end)).timeIntervalSince(now())
+                        guard delay > 0 else { return }
+                        try await sleep(.seconds(delay))
+                        if !Task.isCancelled && step == .task { reload() }
+                    }
+                    return
+                }
+                #endif
                 let selected = try await client.current()
                 guard !Task.isCancelled else { return }
                 route = selected
@@ -97,7 +131,7 @@ final class EndpointWriter {
             } catch {
                 guard !Task.isCancelled else { return }
                 isLoaded = false
-                notice = .init(text: Endpoint.explain(error, during: .settings))
+                notice = .init(text: explain(error, during: .settings))
             }
         }
     }
@@ -105,10 +139,16 @@ final class EndpointWriter {
     /// Ends whatever is open. The draft stays as it is.
     func close() {
         guard isOpen else { return }
+        isOpen = false
         restart()
         loading?.cancel()
-        isOpen = false
         isLoaded = false
+        usesPlan = false
+        route = nil
+        #if os(macOS)
+        planStatus = nil
+        model = ""
+        #endif
     }
 
     /// Goes back to the start, also without an answer that was here to review.
@@ -117,6 +157,7 @@ final class EndpointWriter {
         answered = nil
         split = nil
         end(nil)
+        if usesPlan { reload() }
     }
 
     /// The draft changed, or nobody can edit it now. Each step also checks for itself.
@@ -134,9 +175,11 @@ final class EndpointWriter {
     /// Shows what a request would contain. Nothing leaves the device.
     func prepare() {
         guard isOpen, step == .task, let draft = draft() else { return }
+        let choice = planChoice
+        guard !usesPlan || choice != nil else { return }
         basis = (draft, client.changes)
         run(.preparing) { [self, action, instruction] turn in
-            let preview = try await client.preview(draft, action, instruction)
+            let preview = try await client.preview(draft, action, instruction, plan: choice)
             guard turn == self.turn else { return await client.cancel(preview.requestId) }
             self.preview = preview
             route = preview.route
@@ -208,7 +251,7 @@ final class EndpointWriter {
     /// Goes before and after everything that waits.
     private func verify() throws {
         guard let basis else { throw CancellationError() }
-        if client.changes != basis.changes { throw Ending.replaced }
+        if !usesPlan && client.changes != basis.changes { throw Ending.replaced }
         if draft() != basis.draft { throw Ending.edited }
         if let deadline, now() >= deadline { throw Ending.expired }
     }
@@ -223,6 +266,21 @@ final class EndpointWriter {
         }
     }
 
+    private func explain(_ error: Error, during operation: Endpoint.Operation) -> String {
+        if usesPlan {
+            switch (error as? MailFailure)?.code {
+            case "unauthorized": return "Sign in again in ChatGPT settings."
+            case "denied": return "Check the model and usage limits in ChatGPT settings."
+            case "rateLimited": return "ChatGPT’s usage limit was reached. Check usage before trying again."
+            case "offline": return "Couldn’t reach OpenAI. Check your connection."
+            case "unavailable" where operation == .settings: return "Couldn’t load ChatGPT settings."
+            case "unavailable": return "This request is no longer available. Review a new request to try again."
+            default: break
+            }
+        }
+        return Endpoint.explain(error, during: operation)
+    }
+
     private func fail(_ error: Error) {
         switch error {
         case let ending as Ending: end(ending)
@@ -232,7 +290,7 @@ final class EndpointWriter {
             let operation: Endpoint.Operation = step == .requesting ? .submit : step == .checking ? .check : .preview
             // These come before the request does.
             let isUnsent = error is Endpoint.Failure || error is KeyVault.Failure
-            end(Ending(cause: Endpoint.explain(error, during: operation), isUnsent: isUnsent))
+            end(Ending(cause: explain(error, during: operation), isUnsent: isUnsent))
         }
     }
 
@@ -241,8 +299,8 @@ final class EndpointWriter {
         let last = step
         turn += 1
         wait(until: nil)
-        // Only a request can take long. The other steps finish and are then ignored.
-        if last == .requesting { work?.cancel() }
+        // Preparing a plan request can wait for the keychain.
+        if last == .requesting || (usesPlan && last == .preparing) { work?.cancel() }
         if let id = preview?.requestId { Task { [client] in await client.cancel(id) } }
         basis = nil
         preview = nil

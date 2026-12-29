@@ -1,5 +1,18 @@
 import Foundation
 
+extension MailAccount {
+    var allowsChatGPTPlan: Bool {
+        #if os(macOS)
+        switch provider {
+        case .graph, .imap, .pop3: !sample
+        case .gmail: false
+        }
+        #else
+        false
+        #endif
+    }
+}
+
 // MARK: Contract
 
 /// The `endpoint` op. `docs/endpoints.md` explains every field.
@@ -150,24 +163,47 @@ enum Endpoint {
         let text: String
     }
 
-    /// One request, word for word. The model gets `instructions` and `prompt` and nothing else.
+    struct PlanChoice: Equatable, Sendable {
+        let model, tag: String
+    }
+
+    struct PlanIdentity: Decodable, Equatable, Sendable {
+        let label, tag: String
+    }
+
+    /// One request, word for word. Only one destination may be present.
     struct Preview: Decodable, Equatable, Sendable {
         let accountId, draftId: String
         let threadId: String?
-        let requestId, endpointId, instructions, prompt: String
-        let endpoint: Target
-        let loopback, shortened: Bool
+        let requestId, instructions, prompt: String
+        let endpointId: String?
+        let endpoint: Target?
+        let loopback: Bool?
+        let shortened: Bool
+        let service, model, cost: String?
+        let identity: PlanIdentity?
         let sourceIds: [String]
         /// One for each of `sourceIds`, oldest first. Empty if the request quotes no mail.
         let sources: [Source]
         let omitted, withheld: Int
         let expiresAt: Int64
-        var route: Route { Route(target: endpoint, id: endpointId, loopback: loopback) }
+        var route: Route? {
+            guard service == nil, model == nil, cost == nil, identity == nil,
+                  let endpoint, let endpointId, let loopback else { return nil }
+            return Route(target: endpoint, id: endpointId, loopback: loopback)
+        }
+        var plan: PlanChoice? {
+            guard service == "chatgpt", endpoint == nil, endpointId == nil, loopback == nil,
+                  let model, !model.isEmpty, let cost, !cost.isEmpty, let identity,
+                  !identity.label.isEmpty, !identity.tag.isEmpty else { return nil }
+            return PlanChoice(model: model, tag: identity.tag)
+        }
         var expiry: Date { Date(timeIntervalSince1970: Double(expiresAt)) }
 
         /// Whether this was made for this draft in this mailbox, and has every message it names.
         func fits(_ draft: ComposeDraft, of account: MailAccount) -> Bool {
-            guard accountId == account.id, draft.accountId == account.id,
+            guard !requestId.isEmpty, !instructions.isEmpty, !prompt.isEmpty,
+                  accountId == account.id, draft.accountId == account.id,
                   draftId == draft.id, threadId == draft.threadId else { return false }
             guard sources.map(\.id) == sourceIds, Set(sourceIds).count == sourceIds.count else { return false }
             guard threadId != nil || sources.isEmpty else { return false }
@@ -189,13 +225,14 @@ enum Endpoint {
 
     struct Command: Encodable, Sendable {
         enum Action: String, Encodable, Sendable {
-            case status, inspect, setup, disconnect, discover, preview, submit, check, cancel
+            case status, inspect, setup, disconnect, discover, preview, submit, previewPlan, submitPlan, check, cancel
         }
         let op = "endpoint"
         let accountId: String
         let action: Action
         var endpoint: Target?
         var endpointId, requestId, proposalId, id: String?
+        var model: String?
         var draft: ComposeDraft?
         var task: SuggestionAction?
         var instruction, message: String?
@@ -307,11 +344,7 @@ final class EndpointKeys {
 
 // MARK: Commands
 
-/// Each mailbox has its own provider choice and key.
-///
-/// A request goes out only for an operation that the user just approved, and only once. It carries
-/// the key saved for exactly that mailbox and endpoint. Without one it fails instead of trying
-/// another key, model or provider.
+/// A request uses only the endpoint key or ChatGPT connection approved for this mailbox.
 @MainActor
 struct EndpointClient {
     let account: MailAccount
@@ -427,16 +460,42 @@ struct EndpointClient {
     // MARK: Writing
 
     /// Shows what a request would contain. This contacts nobody.
-    func preview(_ draft: ComposeDraft, _ task: SuggestionAction, _ instruction: String) async throws -> Endpoint.Preview {
-        guard let route = try await selected() else { throw MailFailure(code: "denied") }
-        let preview: Endpoint.Preview = try await call(.preview) {
-            $0.endpointId = route.id
+    #if os(macOS)
+    func planStatus() async throws -> ChatGPT.State {
+        guard account.allowsChatGPTPlan, !(engine is MailEngine) || MailRun.usesCredentials else {
+            throw MailFailure(code: "denied")
+        }
+        var state: ChatGPT.State = try await engine.extensionCall(
+            ChatGPT.Command(accountId: account.id, action: .status), lane: .sync)
+        guard state.accountId == account.id, state.preview == nil, state.draft == nil else {
+            throw MailFailure(code: "conflict")
+        }
+        state.signIn?.url = nil
+        return state
+    }
+    #endif
+
+    func preview(_ draft: ComposeDraft, _ task: SuggestionAction, _ instruction: String,
+                 plan: Endpoint.PlanChoice? = nil) async throws -> Endpoint.Preview {
+        guard draft.accountId == account.id else { throw MailFailure(code: "wrongAccount") }
+        let route: Endpoint.Route?
+        if let plan {
+            guard account.allowsChatGPTPlan, !plan.model.isEmpty, !plan.tag.isEmpty else { throw MailFailure(code: "denied") }
+            route = nil
+        } else {
+            route = try await selected()
+            guard route != nil else { throw MailFailure(code: "denied") }
+        }
+        let preview: Endpoint.Preview = try await call(plan == nil ? .preview : .previewPlan) {
+            $0.endpointId = route?.id
+            $0.model = plan?.model
             $0.draft = draft
             $0.task = task
             $0.instruction = instruction
         }
         // Only writing quotes mail. Everything else works on the draft alone.
-        guard preview.route == route, preview.fits(draft, of: account), task == .write || preview.sources.isEmpty else {
+        guard preview.plan == plan, preview.route == route, preview.fits(draft, of: account),
+              task == .write || preview.sources.isEmpty else {
             await cancel(preview.requestId)
             throw MailFailure(code: "conflict")
         }
@@ -447,13 +506,18 @@ struct EndpointClient {
     func submit(_ preview: Endpoint.Preview, draft: ComposeDraft, consent: Endpoint.Consent) async throws -> Endpoint.Proposal {
         try require(consent)
         guard preview.fits(draft, of: account) else { throw MailFailure(code: "conflict") }
-        let key = try await keys.exclusively {
-            // Make sure of the destination before reading its key.
-            guard try await selected() == preview.route else { throw Endpoint.Failure.replaced }
-            return try await savedKey(for: preview.route)
+        let key: String?
+        if let route = preview.route {
+            key = try await keys.exclusively {
+                guard try await selected() == route else { throw Endpoint.Failure.replaced }
+                return try await savedKey(for: route)
+            }
+        } else {
+            guard account.allowsChatGPTPlan, preview.plan != nil else { throw MailFailure(code: "denied") }
+            key = nil
         }
         try Task.checkCancellation()
-        let proposal: Endpoint.Proposal = try await call(.submit) {
+        let proposal: Endpoint.Proposal = try await call(preview.plan == nil ? .submit : .submitPlan) {
             $0.endpointId = preview.endpointId
             $0.requestId = preview.requestId
             $0.draft = draft

@@ -201,11 +201,9 @@ struct AISettings: View {
                     Section(ModelServerControls.title(for: account)) { ModelServerControls(account: account) }
                 }
                 #if os(macOS)
-                if account.sample {
+                if account.sample || account.allowsChatGPTPlan {
                     Section {
                         Button("ChatGPT…") { chatGPT = true }
-                    } footer: {
-                        Text("Try a preset conversation using a ChatGPT plan. Plan limits apply.")
                     }
                 }
                 #endif

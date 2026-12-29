@@ -3,8 +3,8 @@ using System.Text.Json.Serialization;
 
 namespace Spoke;
 
-// The chatgpt op. docs/chatgpt-api.md explains every field. Only conversations built into the engine can be sent, so there is
-// no way here to pass text of any kind.
+// The chatgpt op. docs/chatgpt-api.md explains every field. It takes no text of any kind. A sample mailbox sends only conversations
+// built into the engine. Outlook, IMAP and POP3 write with the plan through the endpoint op, after approval of each request.
 public enum ChatGptExample { VenueBooking, InvoiceQuestion, HostileRequest }
 public enum ChatGptGoal { Accept, Decline, AskForDetails }
 public enum ChatGptStatus { Unavailable, NotConnected, Locked, Unreadable, SignedOut, PlanAccessMissing, Ready }
@@ -43,6 +43,15 @@ public sealed record ChatGptUsage(ChatGptUsageState State, long? WaitUntil, bool
     // OpenAI's page for plan usage, or null if the address is on any other site.
     [JsonIgnore]
     public Uri? ManagePage => Mail.ChatGptClient.Site(ManageUrl, "chatgpt.com");
+
+    // Why no request may start, or null.
+    public ChatGptUsageState? Block(long now) => this switch
+    {
+        { State: ChatGptUsageState.Ready, Paused: false } => null,
+        { Paused: true } => ChatGptUsageState.Paused,
+        { State: ChatGptUsageState.WaitUntil } when (WaitUntil ?? 0) <= now => null,
+        _ => State
+    };
 }
 public sealed record ChatGptCost(string Summary);
 public sealed record ChatGptPreview(string Id, long ExpiresAt, ChatGptExample Thread, ChatGptGoal Goal, string Model,
@@ -59,7 +68,31 @@ public sealed record ChatGptState(string AccountId, ChatGptStatus Status, ChatGp
     ChatGptSignIn? SignIn, ChatGptModel[]? Models, ChatGptUsage? Usage, ChatGptPreview? Preview, ChatGptDraft? Draft,
     string? Revocation, ChatGptFailure? Error)
 {
+    // The models that passed the test message. Only these can write.
+    [JsonIgnore]
+    public ChatGptModel[] Tested => this is { Status: ChatGptStatus.Ready, Usage: not null, Error: null, Models: not null }
+        && SignIn?.Running != true ? [.. Models.Where(m => m.Verified)] : [];
     public override string ToString() => nameof(ChatGptState);
+}
+
+public sealed record PlanIdentity(string Label, string Tag)
+{
+    public override string ToString() => nameof(PlanIdentity);
+}
+// One request from a draft in a connected mailbox, word for word. Sources run oldest first and match SourceIds one to one.
+public sealed record PlanPreview(string RequestId, string AccountId, string? ThreadId, string DraftId, string Service, string Model,
+    PlanIdentity Identity, string Cost, string Instructions, string Prompt, string[] SourceIds, ModelSource[] Sources,
+    int Omitted, int Withheld, bool Shortened, long ExpiresAt)
+{
+    // A plan preview must never carry a second destination.
+    public string? EndpointId { get; init; }
+    public JsonElement? Endpoint { get; init; }
+    public bool? Loopback { get; init; }
+    internal bool Fits(Draft draft) => Service == "chatgpt" && EndpointId == null && Endpoint == null && Loopback == null &&
+        RequestId is { Length: > 0 } && Model is { Length: > 0 } && Identity is { Label.Length: > 0, Tag.Length: > 0 } &&
+        !string.IsNullOrWhiteSpace(Cost) && !string.IsNullOrWhiteSpace(Instructions) && !string.IsNullOrWhiteSpace(Prompt) &&
+        ModelSource.Bound(draft, AccountId, DraftId, ThreadId, SourceIds, Sources);
+    public override string ToString() => nameof(PlanPreview);
 }
 
 // The page can hold an ID token. It is null when nothing safe can be opened, and it must not be kept, shown or logged.
@@ -70,15 +103,21 @@ public sealed record ChatGptConnect(ChatGptState State, Uri? Page)
 
 public sealed partial class Mail
 {
-    // Rust refuses real mailboxes whatever is sent. They don't get this far either.
-    public ChatGptClient ChatGpt(Account account) => account.Sample ? new(this, account.Id) : throw new MailException("denied");
+    // Rust refuses Gmail and unknown providers whatever is sent. They don't get this far either.
+    public ChatGptClient ChatGpt(Account account) => ChatGptClient.Offered(account) ? new(this, account) : throw new MailException("denied");
 
     // Every call stays off the edit and sync lanes, because even reading the state can wait for the credential store.
     public sealed class ChatGptClient
     {
         private readonly Mail mail;
         private readonly string accountId;
-        internal ChatGptClient(Mail mail, string accountId) => (this.mail, this.accountId) = (mail, accountId);
+        internal ChatGptClient(Mail mail, Account account) => (this.mail, accountId, Sample) = (mail, account.Id, account.Sample);
+
+        // A sample mailbox has only the built-in examples, and a connected one only its own drafts.
+        public bool Sample { get; }
+        public static bool Offered(Account account) => account.Sample || Writes(account);
+        // The same mailboxes that can use a cloud service.
+        public static bool Writes(Account account) => !account.Sample && !ModelEndpoint.LocalOnly(account);
 
         private sealed record SignInPage(string? Url);
         private sealed record PageReply(SignInPage? SignIn);
@@ -95,9 +134,9 @@ public sealed partial class Mail
             if (!valid) throw new MailException(code);
         }
 
-        private async Task<T> Send<T>(object request, CancellationToken ct, bool stored = false)
+        private async Task<T> Send<T>(object request, CancellationToken ct, bool stored = false, bool sensitive = false)
         {
-            try { return await mail.Call<T>(request, ct, stored: stored).ConfigureAwait(false); }
+            try { return await mail.Call<T>(request, ct, stored: stored, sensitive: sensitive).ConfigureAwait(false); }
             // What the parser says can quote the reply.
             catch (Exception e) when (e is JsonException or InvalidOperationException and not ObjectDisposedException or KeyNotFoundException)
             {
@@ -112,6 +151,8 @@ public sealed partial class Mail
         private ChatGptState Check(ChatGptState state)
         {
             Require(state.AccountId == accountId, "wrongAccount");
+            // Built-in examples never belong to a connected mailbox.
+            Require(Sample || state is { Preview: null, Draft: null });
             Require(Sound(state.Error) && Sound(state.SignIn?.Error) && (state.SignIn == null || state.SignIn.Id is { Length: > 0 }) &&
                 (state.Models == null || state.Models.All(m => m is { Slug.Length: > 0, Name: not null })) &&
                 (state.Preview == null || state.Preview is { Id.Length: > 0, Model.Length: > 0, Destination.Length: > 0,
@@ -164,6 +205,7 @@ public sealed partial class Mail
         // Prepares the exact text to approve and sends nothing.
         public async Task<ChatGptState> Preview(ChatGptExample thread, ChatGptGoal goal, string model)
         {
+            Require(Sample, "denied");
             Require(Enum.IsDefined(thread) && Enum.IsDefined(goal), "invalid");
             var state = await Ask(new { op = "chatgpt", accountId, action = "preview", thread, goal, model }).ConfigureAwait(false);
             Require(state.Error != null ||
@@ -174,6 +216,7 @@ public sealed partial class Mail
         // Spends one approval on one request.
         public async Task<ChatGptState> Approve(ChatGptPreview shown)
         {
+            Require(Sample, "denied");
             var state = await Ask(new { op = "chatgpt", accountId, action = "approve", previewId = shown.Id }).ConfigureAwait(false);
             Require(state.Error != null || state.Draft is ChatGptDraft made &&
                 (made.Thread, made.Goal, made.Model) == (shown.Thread, shown.Goal, shown.Model), "conflict");
@@ -182,6 +225,7 @@ public sealed partial class Mail
 
         public async Task<ChatGptDraft> Poll(ChatGptDraft job, int? cursor, CancellationToken ct)
         {
+            Require(Sample, "denied");
             var request = new { op = "chatgpt", accountId, action = "poll", job.Id, cursor };
             var part = await Send<ChatGptDraft>(request, ct).ConfigureAwait(false);
             Require(Sound(part) && (part.Id, part.Thread, part.Goal, part.Model) == (job.Id, job.Thread, job.Goal, job.Model) &&
@@ -192,6 +236,69 @@ public sealed partial class Mail
         // Closing the window shortens the wait for OpenAI. The tokens are erased on this device either way.
         public Task<ChatGptState> Disconnect() => Ask(new { op = "chatgpt", accountId, action = "disconnect" }, stored: true);
         public Task<ChatGptState> Forget() => Ask(new { op = "chatgpt", accountId, action = "forget" }, stored: true);
+
+        // The same ChatGPT account and a tested model, or nothing is prepared or sent. Rust checks both again.
+        private async Task Confirm(PlanIdentity identity, string model, CancellationToken ct)
+        {
+            var state = await Status(ct).ConfigureAwait(false);
+            Require(state.Identity is { Tag.Length: > 0 } now && new PlanIdentity(now.Label, now.Tag) == identity &&
+                state.Tested.Any(m => m.Slug == model) && state.Usage?.Block(DateTimeOffset.UtcNow.ToUnixTimeSeconds()) == null, "conflict");
+        }
+
+        // Prepares the exact text to approve for a draft in a connected mailbox and sends nothing.
+        public async Task<PlanPreview> PreviewPlan(Draft draft, ChatGptIdentity identity, string model, ModelTask task, string instruction,
+            CancellationToken ct)
+        {
+            Require(!Sample, "denied");
+            Require(draft.AccountId == accountId, "conflict");
+            var plan = new PlanIdentity(identity.Label, identity.Tag);
+            await Confirm(plan, model, ct).ConfigureAwait(false);
+            var preview = await Send<PlanPreview>(new
+            {
+                op = "endpoint", accountId, action = "previewPlan", model, draft, task, instruction
+            }, ct, stored: true, sensitive: true).ConfigureAwait(false);
+            if (!preview.Fits(draft) || task != ModelTask.Write && preview.Sources.Length > 0 || preview.Model != model ||
+                preview.Identity != plan || ct.IsCancellationRequested)
+            {
+                await CancelPlan(preview.RequestId).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+                throw new MailException("conflict");
+            }
+            return preview;
+        }
+
+        // Sends the text that was just approved, once. There is no key, no other service and no second attempt.
+        public async Task<ModelProposal> SubmitPlan(Draft draft, PlanPreview preview, ModelApproval approval, CancellationToken ct)
+        {
+            Require(!Sample, "denied");
+            approval.Require();
+            Require(draft.AccountId == accountId && preview.Fits(draft) && preview.ExpiresAt > DateTimeOffset.UtcNow.ToUnixTimeSeconds(), "conflict");
+            await Confirm(preview.Identity, preview.Model, ct).ConfigureAwait(false);
+            try
+            {
+                var proposal = await Send<ModelProposal>(new
+                {
+                    op = "endpoint", accountId, action = "submitPlan", preview.RequestId, draft,
+                    confirmCloud = approval.Cloud, confirmBilling = approval.Billing
+                }, ct, sensitive: true).ConfigureAwait(false);
+                Require(proposal is { ProposalId.Length: > 0, Message: not null, Text: not null, SourceIds: not null, Warnings: not null });
+                Require(proposal.Revision == draft.Revision && proposal.SourceIds.SequenceEqual(preview.SourceIds), "conflict");
+                return proposal;
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested && !mail.lifetime.IsCancellationRequested)
+            {
+                // Only this command can have transmitted text.
+                throw new MailException("modelInterrupted");
+            }
+        }
+
+        internal Task<Draft> Check(Draft draft, ModelProposal proposal, string? message, CancellationToken ct)
+        {
+            Require(!Sample, "denied");
+            return mail.CheckProposal(accountId, draft, proposal, message, ct);
+        }
+
+        public Task CancelPlan(string id) => mail.CancelRequest(accountId, id);
     }
 }
 
@@ -237,6 +344,8 @@ public sealed class ChatGptPage
 
     // Something else to show. Streamed means that only the unfinished text grew.
     public event Action? Changed, Streamed;
+    // Whether this page offers the built-in examples. A connected mailbox has only the connection, models and limits.
+    public bool Sample => client.Sample;
     public ChatGptState? State { get; private set; }
     public ChatGptStep? Step { get; private set; }
     public ChatGptTrouble? Trouble { get; private set; }
@@ -263,13 +372,7 @@ public sealed class ChatGptPage
     public bool Expired(ChatGptPreview preview) => preview.ExpiresAt <= Now;
 
     // Why no request may start, or null.
-    public ChatGptUsageState? Block => State?.Usage switch
-    {
-        null or { State: ChatGptUsageState.Ready, Paused: false } => null,
-        { Paused: true } => ChatGptUsageState.Paused,
-        { State: ChatGptUsageState.WaitUntil } usage when (usage.WaitUntil ?? 0) <= Now => null,
-        var usage => usage.State
-    };
+    public ChatGptUsageState? Block => State?.Usage?.Block(Now);
     private bool Held(ChatGptPlace place) => Trouble is { RetryAt: long at } trouble && trouble.Place == place && at > Now;
     // Whether a button at this place may ask OpenAI for something, and whether it may use the plan.
     public bool CanAsk(ChatGptPlace place) => !closed && !Busy && Unfinished == null && !Held(place);
@@ -336,7 +439,7 @@ public sealed class ChatGptPage
 
     public Task Preview()
     {
-        if (Choice is not { Verified: true } choice || Busy || Unfinished != null) return Task.CompletedTask;
+        if (!Sample || Choice is not { Verified: true } choice || Busy || Unfinished != null) return Task.CompletedTask;
         var (example, goal) = (Example, Goal);
         reviewed = null;
         return Act(ChatGptStep.Previewing, ChatGptPlace.Example, async _ =>
@@ -355,7 +458,7 @@ public sealed class ChatGptPage
     // Sends the text the user just read, once. Only the button under that text calls this.
     public Task Approve(ChatGptPreview shown)
     {
-        if (shown != Review || Expired(shown) || !CanSpend(ChatGptPlace.Example)) return Task.CompletedTask;
+        if (!Sample || shown != Review || Expired(shown) || !CanSpend(ChatGptPlace.Example)) return Task.CompletedTask;
         return Act(ChatGptStep.Sending, ChatGptPlace.Example, async _ =>
         {
             var state = await client.Approve(shown);

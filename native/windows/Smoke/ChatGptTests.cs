@@ -11,7 +11,7 @@ internal static class ChatGptTests
     public static readonly (string Name, Func<Task> Run)[] All =
     [
         ("ChatGPT commands carry only their own fields", Commands),
-        ("ChatGPT is for sample mailboxes and complete replies", Boundary),
+        ("ChatGPT refuses other mailboxes and incomplete replies", Boundary),
         ("ChatGPT pages open on OpenAI's hosts only", Destinations),
         ("ChatGPT sign-in opens one page and starts nothing else", SignIn),
         ("ChatGPT sign-in that is stopped, expired or misdirected", StoppedSignIn),
@@ -300,8 +300,10 @@ internal static class ChatGptTests
     private static async Task Boundary()
     {
         await using var desk = new Desk();
-        await Fails("denied", () => { desk.Mail.ChatGpt(Work with { Sample = false }); return Task.CompletedTask; });
-        That(desk.Engine.Calls.Length == 0, "A real mailbox reaches nothing");
+        // PlanTests covers the connected mailboxes that can use a plan.
+        foreach (var provider in new[] { "gmail", "sample", "future" })
+            await Fails("denied", () => { desk.Mail.ChatGpt(Work with { Sample = false, Provider = provider }); return Task.CompletedTask; });
+        That(desk.Engine.Calls.Length == 0, "Gmail and unknown providers reach nothing");
 
         var client = desk.Mail.ChatGpt(Work);
         async Task Refused(string code, Action broken)

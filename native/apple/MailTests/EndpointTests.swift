@@ -1446,6 +1446,108 @@ final class EndpointSourceTests: XCTestCase {
         } catch { return error }
     }
 
+    private func openPlan(_ provider: MailProvider = .graph, verified: Bool = true, paused: Bool = false) async {
+        writer.close()
+        let connected = MailAccount(id: "work", provider: provider, email: account.email, name: "Alex",
+                                    aliases: [], signature: "", sample: false)
+        client = makeClient(for: connected)
+        let desk = ChatGPTDesk()
+        desk.signIn(checked: verified)
+        desk.usage?["paused"] = paused
+        script.answers["status"] = ["accountId": connected.id, "status": desk.status, "identity": desk.identity!,
+                                    "models": desk.models!, "usage": desk.usage!]
+        var preview = script.answers["preview"]!
+        for field in ["endpoint", "endpointId", "loopback"] { preview[field] = nil }
+        preview["service"] = "chatgpt"
+        preview["model"] = "model-a"
+        preview["cost"] = "One plan request."
+        preview["identity"] = ["label": "Alex", "tag": "AAAA"]
+        script.answers["previewPlan"] = preview
+        script.answers["submitPlan"] = script.answers["submit"]
+        writer = EndpointWriter(client: client, draft: { [unowned self] in draft })
+        writer.open(plan: true)
+        if provider != .gmail { await wait { writer.isLoaded } }
+    }
+
+    func testConnectedPlanApprovalDoesNotUseTheAPIKeyOrChangeTheDraft() async throws {
+        await openPlan(.imap)
+        let original = draft
+        XCTAssertEqual(writer.title, "Ask ChatGPT")
+        XCTAssertEqual(writer.planModels.map(\.slug), ["model-a"])
+        writer.prepare()
+        await wait { writer.step == .preview }
+        XCTAssertEqual(writer.preview?.plan, Endpoint.PlanChoice(model: "model-a", tag: "AAAA"))
+        XCTAssertNil(writer.preview?.route)
+        for consent in [Endpoint.Consent(), .init(cloud: true), .init(charges: true)] {
+            writer.consent = consent
+            writer.submit()
+            XCTAssertEqual(writer.step, .preview)
+        }
+        XCTAssertTrue(script.sent("submitPlan").isEmpty)
+        writer.consent = Self.approved
+        writer.submit()
+        writer.submit()
+        await wait { writer.step == .review }
+        XCTAssertEqual(original, draft)
+        XCTAssertTrue(writer.canAccept)
+        XCTAssertEqual(script.sent("submitPlan").count, 1)
+        let sent = try XCTUnwrap(script.sent("submitPlan").first)
+        XCTAssertEqual(Set(sent.keys), ["op", "action", "accountId", "requestId", "draft", "confirmCloud", "confirmBilling"])
+        XCTAssertEqual(sent["requestId"] as? String, "r")
+        XCTAssertEqual(sent["confirmCloud"] as? Bool, true)
+        XCTAssertEqual(sent["confirmBilling"] as? Bool, true)
+        XCTAssertEqual(script.sent("previewPlan").first?["model"] as? String, "model-a")
+        XCTAssertTrue(script.sent("submit").isEmpty)
+        XCTAssertTrue(script.sent("preview").isEmpty)
+        XCTAssertEqual(script.sent("status").last?["op"] as? String, "chatgpt")
+    }
+
+    func testAChangedPlanOrMixedDestinationDiscardsThePreview() async {
+        await openPlan(.pop3)
+        for (field, value) in ["identity": ["tag": "other", "label": "Alex"] as Any, "model": "other",
+                               "endpointId": "e", "loopback": false, "service": "other", "accountId": "other"] {
+            let original = script.answers["previewPlan"]
+            let cancelled = script.sent("cancel").count
+            script.answers["previewPlan"]?[field] = value
+            writer.prepare()
+            await wait { self.script.sent("cancel").count > cancelled && self.writer.step == .task }
+            XCTAssertNil(writer.preview)
+            script.answers["previewPlan"] = original
+        }
+        XCTAssertTrue(script.sent("submitPlan").isEmpty)
+    }
+
+    func testGmailAndPausedOrUntestedPlansNeverFallBack() async {
+        let sent = script.sent.count
+        await openPlan(.gmail)
+        XCTAssertFalse(writer.isOpen)
+        XCTAssertEqual(script.sent.count, sent)
+        await openPlan(verified: false)
+        writer.prepare()
+        XCTAssertNil(writer.planChoice)
+        await openPlan(paused: true)
+        writer.prepare()
+        XCTAssertNil(writer.planChoice)
+        XCTAssertTrue(script.sent("previewPlan").isEmpty)
+        XCTAssertTrue(script.sent("preview").isEmpty)
+    }
+
+    func testEditingWhileChatGPTRespondsDiscardsTheAnswer() async {
+        await openPlan()
+        writer.prepare()
+        await wait { writer.step == .preview }
+        script.during["submitPlan"] = { [unowned self] in
+            draft.body = "Edited."
+            writer.editorChanged()
+        }
+        writer.consent = Self.approved
+        writer.submit()
+        await wait { !script.sent("cancel").isEmpty }
+        XCTAssertNil(writer.proposal)
+        XCTAssertEqual(draft.body, "Edited.")
+        XCTAssertFalse(writer.canAccept)
+    }
+
     func testTheReviewKeepsTheExactExcerptsOfItsRequest() async throws {
         writer.prepare()
         await wait { writer.step == .preview }

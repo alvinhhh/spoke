@@ -327,7 +327,7 @@ internal sealed partial class Workspace
             await WritingSettings(account, state.LocalAI));
         if (WindowsWriter.Packaged) writing.Children.Add(await OnDeviceSetting(account));
         writing.Children.Add(await EndpointSetting(account));
-        if (account.Sample) writing.Children.Add(ChatGptSetting(account));
+        if (Mail.ChatGptClient.Offered(account)) writing.Children.Add(ChatGptSetting(account));
 
         var inbox = SettingGroup("Inbox");
         if (alerts != null) inbox.Children.Add(await AlertSetting(alerts, account));

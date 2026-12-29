@@ -671,6 +671,10 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
         string? message, CancellationToken ct) =>
         ApplyReview(original, proposal.Text, proposal.Message, message, ct, () => endpoints.Check(original, proposal, message, ct));
 
+    public Task<bool> ApplyModel(Mail.ChatGptClient client, Draft original, ModelProposal proposal,
+        string? message, CancellationToken ct) =>
+        ApplyReview(original, proposal.Text, proposal.Message, message, ct, () => client.Check(original, proposal, message, ct));
+
     public Task<bool> ApplyDeviceModel(Mail.DeviceModelClient client, Draft original, DeviceModelProposal proposal,
         string? message, CancellationToken ct) =>
         ApplyReview(original, proposal.Text, proposal.Message, message, ct, () => client.Check(original, proposal, message, ct));

@@ -9,15 +9,16 @@ using Microsoft.UI.Xaml.Media;
 
 namespace Spoke.Desktop;
 
-// The user's own ChatGPT plan, for sample mailboxes only. What can be sent is built into the engine, so no mail, draft or typed
-// text ever gets here. ChatGptPage decides what is allowed, and this shows it.
+// The user's own ChatGPT plan: its connection, models and limits. No mail, draft or typed text ever gets here. A sample mailbox also
+// tries built-in examples. A connected one writes from the composer instead. ChatGptPage decides what is allowed, and this shows it.
 internal sealed partial class Workspace
 {
     private static readonly string[] ChatGptExamples = ["Venue booking", "Invoice question", "Suspicious request"],
         ChatGptGoals = ["Agree", "Decline", "Ask for details"];
 
     // Reads nothing. The engine hears about ChatGPT only once the page is open.
-    private Grid ChatGptSetting(Account account) => Setting("ChatGPT", "Draft replies to built-in examples with your own ChatGPT plan.",
+    private Grid ChatGptSetting(Account account) => Setting("ChatGPT", account.Sample
+            ? "Draft replies to built-in examples with your own ChatGPT plan." : "Write with your own ChatGPT plan. You approve every request.",
         Action("Open", "Open ChatGPT for " + account.Email, () => OpenTool(ShowChatGpt, account)));
 
     // Only for pages that ChatGptClient.Site has let through.
@@ -42,20 +43,38 @@ internal sealed partial class Workspace
         identity.Email == null || identity.EmailVerified ? null : "address not verified", "connection " + identity.Tag
     }.Where(part => !string.IsNullOrEmpty(part)));
 
-    private static string ChatGptAbout(ChatGptState state) => state.Status switch
+    private static string ChatGptAbout(ChatGptState state, bool sample) => state.Status switch
     {
-        ChatGptStatus.NotConnected =>
-            "ChatGPT can draft replies to Spoke’s built-in examples, using your own plan. It doesn’t work with real mail yet.",
-        ChatGptStatus.SignedOut => "You’re signed out.",
-        ChatGptStatus.PlanAccessMissing => "You’re signed in. To draft replies, let Spoke use your ChatGPT plan.",
+        ChatGptStatus.NotConnected => sample ? "ChatGPT can draft replies to Spoke’s built-in examples, using your own plan."
+            : "",
+        ChatGptStatus.PlanAccessMissing => "Allow plan access to draft replies.",
+        ChatGptStatus.Ready when !sample && state.Tested.Length == 0 => "Test a model once each time you open Spoke.",
+        ChatGptStatus.Ready when !sample => "Choose Ask ChatGPT in the composer’s More menu.",
         ChatGptStatus.Locked => state.Error?.Message ?? "The device credential store is locked.",
         ChatGptStatus.Unreadable => state.Error?.Message ?? "The saved ChatGPT sign-in can’t be read. Remove it, then sign in again.",
-        ChatGptStatus.Unavailable => state.Unavailable?.Reason == "realMailbox" ? "ChatGPT works only with the sample inbox for now."
-            : "Spoke has no protected place to keep a ChatGPT sign-in on this computer.",
+        ChatGptStatus.Unavailable => state.Unavailable?.Reason == "unsupportedPlatform"
+            ? "Spoke has no protected place to keep a ChatGPT sign-in on this computer." : "ChatGPT isn’t available for this mailbox.",
         _ => ""
     };
 
-    // Everything in one request, word for word.
+    // What has to be known before a connected mailbox signs in.
+    private static StackPanel ChatGptPrivacy() => Column(8, Theme.Text("Before you connect", Theme.Strong),
+        Theme.Text("Review the draft, instructions and conversation excerpts before sharing them with OpenAI. Don’t include children’s personal data."),
+        Theme.Text("OpenAI handles the text under your account’s terms and data settings. Requests use your ChatGPT plan and may use paid credits."),
+        Line(new HyperlinkButton { Content = "OpenAI privacy policy", NavigateUri = new Uri("https://openai.com/policies/privacy-policy/") },
+            new HyperlinkButton { Content = "Spoke privacy", NavigateUri = new Uri("https://github.com/alvinhhh/spoke/blob/main/docs/privacy.md") }));
+
+    private static string ChatGptHeld(ChatGptUsageState? why, long? until) => why switch
+    {
+        ChatGptUsageState.Paused => "ChatGPT requests are paused.",
+        ChatGptUsageState.CapReached => "Spoke reached your request limit. Raise the limit to send more.",
+        ChatGptUsageState.LimitReached => "ChatGPT usage limit reached.",
+        ChatGptUsageState.NotEligible => "ChatGPT plan use is not available for this account.",
+        ChatGptUsageState.WaitUntil => ChatGptWait("ChatGPT asked Spoke to wait.", until),
+        _ => ""
+    };
+
+    // Everything in one built-in example, word for word.
     private static StackPanel ChatGptRequest(ChatGptPreview preview, ChatGptState state)
     {
         var name = state.Models?.FirstOrDefault(m => m.Slug == preview.Model)?.Name;
@@ -105,7 +124,9 @@ internal sealed partial class Workspace
             remove = Action("Remove connection…", Do(() => { removing = true; form.Hide(); })), greeted = Action("Got it", page.CancelSignIn),
             reload = Action("Try again", page.Load);
         Flow connectionLine = Line();
-        var connection = Column(8, who, about, unconfirmed, welcome, connectionLine, connectionNote);
+        var privacy = ChatGptPrivacy();
+        privacy.Visibility = Visibility.Collapsed;
+        var connection = Column(8, who, about, privacy, unconfirmed, welcome, connectionLine, connectionNote);
 
         void Manage()
         {
@@ -196,7 +217,10 @@ internal sealed partial class Workspace
             return Task.CompletedTask;
         });
         Flow footer = Line();
-        var view = HandoffPage("ChatGPT", Theme.Text(tool.Email, Theme.Secondary), connection, block, model, drafting, limits);
+        // The built-in examples aren't part of a connected mailbox's page at all.
+        var email = Theme.Text(tool.Email, Theme.Secondary);
+        var view = page.Sample ? HandoffPage("ChatGPT", email, connection, block, model, drafting, limits)
+            : HandoffPage("ChatGPT", email, connection, block, model, limits);
         view.MaxHeight = Math.Clamp(root.ActualHeight - 300, 160, 540);
         var content = Column(8, view, footer);
 
@@ -217,24 +241,18 @@ internal sealed partial class Workspace
 
             var why = state?.Status == ChatGptStatus.Ready ? page.Block : null;
             bool link = state?.Usage?.ManagePage != null;
-            Tell(held, why switch
-            {
-                ChatGptUsageState.Paused => "Requests are paused.",
-                ChatGptUsageState.CapReached => "Spoke reached your request limit. Raise it below to send more.",
-                ChatGptUsageState.LimitReached => "ChatGPT usage limit reached.",
-                ChatGptUsageState.NotEligible => "ChatGPT plan use is not available for this account.",
-                ChatGptUsageState.WaitUntil => ChatGptWait("ChatGPT asked Spoke to wait.", state!.Usage!.WaitUntil),
-                _ => ""
-            });
+            Tell(held, ChatGptHeld(why, state?.Usage?.WaitUntil));
             Fill(heldLine, (why == ChatGptUsageState.LimitReached && link, manageNow), (why == ChatGptUsageState.LimitReached, allow),
                 (why == ChatGptUsageState.Paused, resume));
             block.Visibility = Shown(why != null);
 
             var step = page.Step;
             bool open = !page.SigningIn || step == ChatGptStep.Connecting;
-            Fill(connectionLine,
-                (open && (renew || state?.Status is ChatGptStatus.NotConnected or ChatGptStatus.SignedOut or
-                    ChatGptStatus.PlanAccessMissing), connect),
+            bool offer = open && (renew || state?.Status is ChatGptStatus.NotConnected or ChatGptStatus.SignedOut or
+                ChatGptStatus.PlanAccessMissing);
+            // Always on screen with the button that connects, and until the sign-in ends.
+            privacy.Visibility = Shown(!page.Sample && (offer || !open));
+            Fill(connectionLine, (offer, connect),
                 (!open, again), (state?.Status == ChatGptStatus.Locked, unlock),
                 (state == null && step == null, reload),
                 (open && state?.Status is ChatGptStatus.Ready or ChatGptStatus.PlanAccessMissing, signOut),
@@ -270,7 +288,7 @@ internal sealed partial class Workspace
             bool ready = state?.Status == ChatGptStatus.Ready;
             who.Text = state?.Identity is ChatGptIdentity identity ? ChatGptAccount(identity) : "";
             who.Visibility = Shown(state?.Identity != null);
-            about.Text = state == null ? "" : ChatGptAbout(state);
+            about.Text = state == null ? "" : ChatGptAbout(state, page.Sample);
             about.Visibility = Shown(about.Text.Length > 0);
 
             model.Visibility = limits.Visibility = Shown(ready);
@@ -298,7 +316,7 @@ internal sealed partial class Workspace
             list.Content = state?.Models == null ? "Show models" : "Refresh list";
             Fill(modelLine, (choice?.Verified == false, verify), (true, list));
 
-            drafting.Visibility = Shown(ready && (choice?.Verified == true || page.Unfinished != null || page.Suggestion != null));
+            drafting.Visibility = Shown(page.Sample && ready && (choice?.Verified == true || page.Unfinished != null || page.Suggestion != null));
             bool other = page.Review != shown;
             if (other) request.Child = (shown = page.Review) == null ? null : ChatGptRequest(shown, state!);
             review.Visibility = Shown(shown != null);
@@ -307,7 +325,7 @@ internal sealed partial class Workspace
                 : $"Valid until {ChatGptTime(shown.ExpiresAt)}. Stopping later can’t take the text back." +
                     (page.Suggestion == null ? "" : " Sending it replaces the suggested reply below.");
             preview.Content = shown == null ? "Preview" : "Preview again";
-            Fill(exampleLine, (page.Unfinished == null, preview), (state?.Usage?.ManagePage != null, manage));
+            Fill(exampleLine, (page.Unfinished == null, preview), (page.Sample && state?.Usage?.ManagePage != null, manage));
             Fill(reviewLine, (!over, send), (true, decline));
             if (other && shown != null)
             {
@@ -333,7 +351,7 @@ internal sealed partial class Workspace
             if (limit != usage.MaxRequests) most.Value = (limit = usage.MaxRequests).Value;
             used.Text = $"{usage.RequestsStarted} sent since Spoke opened." +
                 (usage.LastRequest is ChatGptTokens last ? $" The last one used {last.InputTokens + last.OutputTokens} tokens." : "");
-            Fill(limitLine, (true, save), (!usage.Paused, hold));
+            Fill(limitLine, (true, save), (!usage.Paused, hold), (!page.Sample && usage.ManagePage != null, manage));
         }
 
         // A button that works stays enabled, because disabling it would drop the keyboard focus.

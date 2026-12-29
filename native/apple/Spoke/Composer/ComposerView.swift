@@ -1960,6 +1960,15 @@ private struct ComposerContent: View {
                     }
                 }
                 if let endpoint = host.endpoint {
+                    #if os(macOS)
+                    if endpoint.client.account.allowsChatGPTPlan && !endpoint.isOpen {
+                        Button("Ask ChatGPT") {
+                            closeSuggestion()
+                            closeWriters()
+                            endpoint.open(plan: true)
+                        }
+                    }
+                    #endif
                     Button(endpoint.menuTitle) {
                         if endpoint.isOpen {
                             endpoint.close()
@@ -2227,7 +2236,8 @@ private struct ComposerContent: View {
     private var panelSource: WritingSource? {
         if let endpoint = openEndpoint {
             guard ComposerSendHold(endpoint.step) == .reviewing else { return nil }
-            return endpoint.answered.map { WritingSource($0.route) }
+            if let route = endpoint.answered?.route { return WritingSource(route) }
+            return endpoint.answered?.plan.map { WritingSource($0) }
         }
         guard let paired = openPaired, ComposerSendHold(paired.step) == .reviewing else { return nil }
         return paired.answeredBy.map { WritingSource($0) }

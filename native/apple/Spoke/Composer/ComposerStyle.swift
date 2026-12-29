@@ -470,6 +470,10 @@ struct WritingSource: Equatable {
             ? ("Local server, may use the cloud", "server.rack") : ("Cloud or remote server", "cloud")
     }
 
+    init(_ plan: Endpoint.PlanChoice) {
+        (name, place, symbol) = ("ChatGPT · \(plan.model)", "OpenAI", "cloud")
+    }
+
     /// The computer does not say which model wrote its answer.
     init(_ computer: Pairing.Device) {
         (name, place, symbol) = (computer.title, "Paired Mac, model not reported", "laptopcomputer")

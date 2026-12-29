@@ -507,6 +507,7 @@ internal sealed partial class Workspace
         ]);
         if (WindowsWriter.Packaged) bar.SecondaryCommands.Add(Command("Write on this PC…", "\uE70F", "Ctrl+Shift+L", WriteOnDevice));
         bar.SecondaryCommands.Add(Command(AskModelLabel(account) + "…", "\uE8BD", "Ctrl+Shift+M", AskModel));
+        if (Mail.ChatGptClient.Writes(account)) bar.SecondaryCommands.Add(Command("Ask ChatGPT…", "\uE8BD", "", AskChatGpt));
         var handoff = Command("Hand off reply…", "\uE756", "", HandOff);
         if (account.Sample && draft.ThreadId != null) bar.SecondaryCommands.Add(handoff);
         session.Copied += () =>

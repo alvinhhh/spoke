@@ -15,7 +15,7 @@ Checked on 24 December 2026 against the official documentation and the source of
 
 ## What to offer instead
 
-Offer the direct ChatGPT plan route in `crates/plan` as a separate choice with its own consent. Never switch to it automatically. It is limited to sample data for now, so no ChatGPT route handles real mail today.
+On Mac and Windows, offer [Ask ChatGPT](chatgpt-api.md) as a separate choice for Outlook, IMAP and POP3. It uses its own sign-in and requires approval for each request. Never switch to it automatically.
 
 Plan errors stop the request, and OpenAI does not move it to another billing path. Usage past the plan's limits can still draw on credits if the user allowed that in [ChatGPT usage settings](https://chatgpt.com/settings/usage). An app has no documented way to read that setting, so say so before asking for consent.
 

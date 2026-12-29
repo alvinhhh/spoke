@@ -75,13 +75,15 @@ internal sealed partial class Workspace
     // Each dialog starts unchecked, including for loopback. Only a deliberate primary action grants approval.
     // Share says what a server outside this PC receives from a connected mailbox.
     private async Task<ModelApproval?> ApproveModel(Account account, bool loopback, string share, string title, string action,
-        StackPanel content, CancellationToken session = default)
+        StackPanel content, CancellationToken session = default, string charges = "Accept possible charges")
     {
         var permission = Theme.Text(account.Sample ? "Allow possible cloud processing"
             : loopback ? "The model runs on this PC with cloud forwarding off" : share);
         permission.TextWrapping = TextWrapping.Wrap;
         var cloud = new CheckBox { Content = permission };
-        var billing = new CheckBox { Content = Theme.Text("Accept possible charges") };
+        var cost = Theme.Text(charges);
+        cost.TextWrapping = TextWrapping.Wrap;
+        var billing = new CheckBox { Content = cost };
         content.Children.Add(cloud);
         content.Children.Add(billing);
         var form = new ContentDialog

@@ -139,7 +139,7 @@ The [Microsoft API terms](https://learn.microsoft.com/en-us/legal/microsoft-apis
 
 ## Cloud AI
 
-Outlook, IMAP and POP3 can use a [cloud model](endpoints.md#use-a-cloud-provider) with a separate API key. Each mailbox starts with sharing off. Users review the destination and text for each request. Spoke never uses mail for model training.
+Outlook, IMAP and POP3 can use a [cloud model](endpoints.md#use-a-cloud-provider) with a separate API key. Mac and Windows also support [ChatGPT plan sign-in](chatgpt-api.md). Each mailbox starts with sharing off. Users review the destination and text for each request. Spoke never uses mail for model training.
 
 - **Gmail.** Google’s [FAQ](https://support.google.com/cloud/answer/13463817) allows models running on the device or tailored exclusively to a user or organization. Spoke can’t establish that from a cloud API address. Use an on-device model or a local server with forwarding off. The [Workspace user data policy](https://developers.google.com/workspace/workspace-api-user-data-developer-policy) also restricts transfers and training.
 - **Outlook.** [Microsoft API terms, sections 3(c) and 5](https://learn.microsoft.com/en-us/legal/microsoft-apis/terms-of-use) require specific customer permission for additional uses. Approval to sync a mailbox does not cover processing by a model. Spoke requests that permission separately.
@@ -152,14 +152,12 @@ Spoke fetches mail for a local inbox and search index. Models cannot issue provi
 
 ### Enabling an external model
 
-Before enabling a cloud model for real mail:
+When adding a provider or preparing a release:
 
 1. Record its retention, human access and training terms for the exact account type and interface.
-2. Ask Google in writing whether it may receive Gmail data and whether that needs an assessment. Keep the answer.
+2. Keep Gmail local. Before proposing a cloud option for Gmail, check its eligibility and assessment requirements with Google.
 3. Ask for permission in the app, for each mailbox, naming the company that receives the mail. Apple's [guideline 5.1.2](https://developer.apple.com/app-store/review/guidelines/) requires disclosure and explicit permission for third-party AI.
 4. Update the privacy policy and every store declaration.
-
-If an answer is missing, leave it off.
 
 ## Privacy policy
 

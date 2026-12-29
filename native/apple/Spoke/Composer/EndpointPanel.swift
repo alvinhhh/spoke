@@ -11,6 +11,9 @@ struct EndpointPanel: View {
     let onAccept: (String) -> Void
 
     @State private var start: Endpoint.Start?
+    #if os(macOS)
+    @State private var showsPlan = false
+    #endif
     @State private var showsChanges = true
     @State private var showsSources = false
 
@@ -52,6 +55,9 @@ struct EndpointPanel: View {
         .onChange(of: canEdit) { writer.editorChanged() }
         .onChange(of: spoken) { if let spoken { AccessibilityNotification.Announcement(spoken).post() } }
         .sheet(item: $start, onDismiss: writer.reload) { EndpointSettings(client: writer.client, provider: $0.provider) }
+        #if os(macOS)
+        .sheet(isPresented: $showsPlan, onDismiss: writer.reload) { ChatGPTSettings(account: writer.client.account) }
+        #endif
     }
 
     private var title: String {
@@ -92,6 +98,10 @@ struct EndpointPanel: View {
             } else {
                 Button("Try again", action: writer.reload).buttonStyle(.bordered).largeTouch()
             }
+        } else if writer.usesPlan {
+            #if os(macOS)
+            planSetup
+            #endif
         } else if let route = writer.route {
             VStack(alignment: .leading, spacing: 6) {
                 EndpointSummary(account: writer.client.account, route: route)
@@ -105,6 +115,62 @@ struct EndpointPanel: View {
             choices(isSetUp: false).buttonStyle(.bordered).largeTouch()
         }
     }
+
+    #if os(macOS)
+    @ViewBuilder private var planSetup: some View {
+        if let state = writer.planStatus {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(verbatim: writer.client.account.email).fontWeight(.medium).textSelection(.enabled)
+                if let identity = state.identity {
+                    note("ChatGPT · \(identity.label) · \(identity.tag)")
+                }
+                if let reason = planIssue(state) { note(reason) }
+                if state.usage?.state == .limitReached, let url = ChatGPT.page(state.usage?.manageUrl, on: "chatgpt.com") {
+                    Link("Manage usage", destination: url).buttonStyle(.borderedProminent)
+                }
+                Button(state.status == .notConnected ? "Connect ChatGPT…" : "ChatGPT settings…") { showsPlan = true }
+                    .buttonStyle(.borderless)
+            }.disabled(writer.step != .task)
+            if writer.planChoice != nil {
+                Divider()
+                planUsage
+                Picker("Model", selection: $writer.model) {
+                    ForEach(writer.planModels) { Text(verbatim: $0.name).tag($0.slug) }
+                }.disabled(writer.step != .task)
+                form
+            }
+        }
+    }
+
+    private var planUsage: some View {
+        HStack {
+            Text("Using ChatGPT plan").foregroundStyle(MailColor.secondary)
+            Spacer(minLength: 6)
+            if let url = ChatGPT.page(writer.planStatus?.usage?.manageUrl, on: "chatgpt.com") {
+                Link("Manage usage", destination: url)
+            }
+        }.font(.callout)
+    }
+
+    private func planIssue(_ state: ChatGPT.State) -> String? {
+        if writer.planChoice != nil { return nil }
+        if let error = state.error { return error.message }
+        if state.signIn?.isRunning == true { return "Finish signing in to ChatGPT." }
+        switch state.status {
+        case .locked: return "Unlock the keychain to use ChatGPT."
+        case .notConnected: return "Connect a ChatGPT plan to request a draft from OpenAI."
+        case .signedOut, .planAccessMissing: return "Sign in to use your ChatGPT plan."
+        case .unreadable, .unavailable: return "ChatGPT is unavailable for this mailbox."
+        case .ready:
+            if writer.planModels.isEmpty { return "Choose and test a model in ChatGPT settings." }
+            if state.usage?.paused == true { return "ChatGPT requests are paused." }
+            if state.usage?.state == .waitUntil, let time = state.usage?.waitUntil {
+                return "Try again at \(Date(unixSeconds: time).formatted(date: .omitted, time: .shortened))."
+            }
+            return "Check the usage limits in ChatGPT settings."
+        }
+    }
+    #endif
 
     private func choices(isSetUp: Bool) -> some View {
         ForEach(Endpoint.starts(for: writer.client.account, isSetUp: isSetUp)) { item in
@@ -126,7 +192,7 @@ struct EndpointPanel: View {
                     .focused(isInstructionFocused)
                     .accessibilityLabel(writer.action.instructionLabel)
             }
-            note(EndpointSummary.caution(for: writer.client.account))
+            if !writer.usesPlan { note(EndpointSummary.caution(for: writer.client.account)) }
             if writer.action.needsText, !hasText { Text("Write some text first.").font(.callout) }
             Button("Review request") {
                 isInstructionFocused.wrappedValue = false
@@ -146,14 +212,20 @@ struct EndpointPanel: View {
     // MARK: Request
 
     @ViewBuilder private func request(_ preview: Endpoint.Preview) -> some View {
-        EndpointSummary(account: writer.client.account, route: preview.route)
+        destination(preview)
         Divider()
         note("The request contains this text and nothing else from your mail.")
         excerpt("Prompt", preview.prompt)
         excerpt("Instructions", preview.instructions)
         if let scope = scope(of: preview) { note(scope) }
         Divider()
-        EndpointApproval(consent: $writer.consent, loopback: preview.route.loopback)
+        if preview.plan != nil {
+            note("Don’t share children’s personal information.")
+            Toggle("Share this text with OpenAI", isOn: $writer.consent.cloud)
+            Toggle("Use my ChatGPT plan and any enabled credits", isOn: $writer.consent.charges)
+        } else if let route = preview.route {
+            EndpointApproval(consent: $writer.consent, loopback: route.loopback)
+        }
         WrappingLayout(spacing: 8) {
             // No shortcut, so that nobody sends a request by pressing Return.
             Button("Request suggestion", action: writer.submit)
@@ -163,6 +235,22 @@ struct EndpointPanel: View {
         }
         .largeTouch()
         note("Approve by \(preview.expiry.formatted(date: .omitted, time: .shortened)). Stopping later can’t take the text back or undo charges.")
+    }
+
+    @ViewBuilder private func destination(_ preview: Endpoint.Preview) -> some View {
+        if let route = preview.route {
+            EndpointSummary(account: writer.client.account, route: route)
+        } else if let plan = preview.plan, let identity = preview.identity, let cost = preview.cost {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(verbatim: "OpenAI · \(plan.model)").fontWeight(.medium)
+                Text(verbatim: "ChatGPT · \(identity.label) · \(identity.tag)").font(.callout)
+                Text(verbatim: "Mailbox · \(writer.client.account.email)").font(.callout)
+                note(cost)
+                #if os(macOS)
+                planUsage
+                #endif
+            }.textSelection(.enabled)
+        }
     }
 
     private func excerpt(_ title: String, _ text: String, spoken: String? = nil) -> some View {
@@ -190,7 +278,7 @@ struct EndpointPanel: View {
     }
 
     @ViewBuilder private var waiting: some View {
-        if let route = writer.route { EndpointSummary(account: writer.client.account, route: route) }
+        if let preview = writer.preview { destination(preview) }
         HStack(spacing: 8) {
             ProgressView().controlSize(.small)
             Text("Waiting for an answer…").font(.callout)
@@ -333,7 +421,7 @@ struct EndpointApproval: View {
 }
 
 extension EndpointWriter {
-    var title: String { client.isLocalOnly ? "Ask a local model" : "Ask a model" }
+    var title: String { usesPlan ? "Ask ChatGPT" : client.isLocalOnly ? "Ask a local model" : "Ask a model" }
     var menuTitle: String { isOpen ? "Hide suggestion panel" : title }
 }
 

@@ -6,7 +6,7 @@ import SwiftUI
 
 /// The `chatgpt` op. `docs/chatgpt-api.md` explains every field.
 enum ChatGPT {
-    /// The only conversations that can be sent. Their text is built into the Rust library.
+    /// Built-in conversations for the test mailbox. Connected drafts use the composer.
     enum Example: String, Codable, CaseIterable, Identifiable, Sendable {
         case venueBooking, invoiceQuestion, hostileRequest
         var id: Self { self }
@@ -292,7 +292,7 @@ final class ChatGPTPage {
     var isSigningIn: Bool { step == .connecting || state?.signIn?.isRunning == true }
     var isBusy: Bool { isSigningIn || step?.isQuick == false }
     var needsSignIn: Bool {
-        guard account.sample, let state else { return false }
+        guard account.sample || account.allowsChatGPTPlan, let state else { return false }
         switch state.status {
         case .notConnected, .signedOut, .planAccessMissing: return true
         case .ready:
@@ -429,7 +429,7 @@ final class ChatGPTPage {
     // MARK: Example
 
     func preview() {
-        guard choice?.verified == true, unfinished == nil else { return }
+        guard account.sample, choice?.verified == true, unfinished == nil else { return }
         let command = ChatGPT.Command(action: .preview, model: model, thread: example, goal: goal)
         act(.previewing, at: .example) { [self] in
             let reply = try await ask(command)
@@ -442,7 +442,7 @@ final class ChatGPTPage {
 
     /// Sends the text the user just read, once. Only the button under that text calls it.
     func approve(_ preview: ChatGPT.Preview) {
-        guard preview == review, host.now() < preview.expiry, canSpend(at: .example) else { return }
+        guard account.sample, preview == review, host.now() < preview.expiry, canSpend(at: .example) else { return }
         act(.sending, at: .example) { [self] in
             let reply = try await ask(.init(action: .approve, previewId: preview.id))
             if reply.error == nil { sent = preview }
@@ -463,12 +463,14 @@ final class ChatGPTPage {
 
     private func ask(_ command: ChatGPT.Command) async throws -> ChatGPT.State {
         try Task.checkCancellation()
-        // Rust refuses real mailboxes too. Its answer to `status` says why.
-        guard account.sample || command.action == .status else { throw MailFailure(code: "unavailable") }
+        guard account.sample || account.allowsChatGPTPlan || command.action == .status else {
+            throw MailFailure(code: "unavailable")
+        }
         var command = command
         command.accountId = account.id
         let reply = try await host.state(command)
         guard reply.accountId == account.id else { throw MailFailure(code: "wrongAccount") }
+        guard account.sample || (reply.preview == nil && reply.draft == nil) else { throw MailFailure(code: "conflict") }
         return reply
     }
 
@@ -533,7 +535,7 @@ final class ChatGPTPage {
         if let previous = state?.identity, previous.tag != reply.identity?.tag {
             clearConnection()
         }
-        if !account.sample || !reply.allowsSignIn { reply.signIn = nil }
+        if !(account.sample || account.allowsChatGPTPlan) || !reply.allowsSignIn { reply.signIn = nil }
         let attempt = reply.signIn
         if let signIn = attempt, signIn.isRunning,
                   settled.contains(signIn.id) || signIn.error != nil || reply.error != nil {
@@ -704,9 +706,11 @@ struct ChatGPTForm: View {
                     if page.state?.status == .ready {
                         Divider()
                         ModelSection(page: page).padding(.vertical, 18)
-                        if page.choice?.verified == true || page.unfinished != nil || page.suggestion != nil {
+                        if page.account.sample && (page.choice?.verified == true || page.unfinished != nil || page.suggestion != nil) {
                             Divider()
                             ExampleSection(page: page).padding(.vertical, 18).id(ChatGPTPage.Place.example)
+                        } else if page.account.allowsChatGPTPlan && page.choice?.verified == true {
+                            note("In a draft, choose Writing tools → Ask ChatGPT.").padding(.bottom, 18)
                         }
                         Divider()
                         RequestsSection(page: page).padding(.vertical, 18)
@@ -787,8 +791,7 @@ private struct ConnectionSection: View {
 
     private func text(for state: ChatGPT.State) -> String? {
         switch state.status {
-        case .notConnected:
-            return "ChatGPT can draft replies to sample messages only. Requests use your ChatGPT plan."
+        case .notConnected: return nil
         case .signedOut: return "Sign in with the same ChatGPT account and workspace, or remove this connection to switch."
         case .planAccessMissing: return "Allow Spoke to use your ChatGPT plan to draft replies."
         case .locked: return state.error?.message ?? "Unlock the keychain to use this connection."
@@ -798,8 +801,8 @@ private struct ConnectionSection: View {
     }
 
     @ViewBuilder private func reasons(_ unavailable: ChatGPT.State.Unavailable?) -> some View {
-        if !page.account.sample || unavailable?.reason == "realMailbox" {
-            paragraph("ChatGPT is available only in the sample inbox.")
+        if Endpoint.localOnly(page.account) || unavailable?.reason == "localOnly" {
+            paragraph("Gmail uses on-device models.")
         } else if unavailable?.reason == "unsupportedPlatform" {
             paragraph("Spoke can’t store a ChatGPT sign-in on this Mac.")
         } else if page.problem == nil {
@@ -816,6 +819,16 @@ private struct ConnectionSection: View {
             Working("Waiting for browser sign-in…", stop: "Cancel", action: page.cancelSignIn)
         } else if page.needsSignIn {
             if page.isSigned {
+                if page.account.allowsChatGPTPlan {
+                    Text(verbatim: page.account.email).font(.headline)
+                    paragraph("OpenAI processes the text you approve. Requests count toward your ChatGPT plan and may use credits. Don’t share children’s personal information.")
+                    HStack(spacing: 16) {
+                        Link("Spoke privacy", destination: HelpPages.privacy)
+                        Link("OpenAI privacy", destination: URL(string: "https://openai.com/policies/privacy-policy/")!)
+                    }.font(.callout)
+                } else {
+                    note("Requests use your ChatGPT plan.")
+                }
                 ContinueButton(page: page)
             } else {
                 note("Use a signed build of Spoke with keychain access to sign in.")
@@ -830,7 +843,7 @@ private struct ConnectionSection: View {
                 }
             case .unreadable:
                 Button("Remove saved sign-in…", action: onRemove).disabled(page.isBusy)
-            case .unavailable where page.account.sample && state.unavailable?.reason != "realMailbox":
+            case .unavailable where (page.account.sample || page.account.allowsChatGPTPlan) && state.unavailable?.reason != "localOnly":
                 if page.step == .loading {
                     Working("Checking the connection…")
                 } else {

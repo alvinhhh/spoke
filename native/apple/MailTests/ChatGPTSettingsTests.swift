@@ -126,12 +126,12 @@ final class ChatGPTDesk {
 final class ChatGPTSettingsTests: XCTestCase {
     private let desk = ChatGPTDesk()
 
-    private func account(sample: Bool = true) -> MailAccount {
-        MailAccount(id: "work", provider: .graph, email: "alex@sample.example", name: "Alex", aliases: [], signature: "", sample: sample)
+    private func account(sample: Bool = true, provider: MailProvider = .graph) -> MailAccount {
+        MailAccount(id: "work", provider: provider, email: "alex@sample.example", name: "Alex", aliases: [], signature: "", sample: sample)
     }
 
-    private func open(sample: Bool = true, isSigned: Bool = true) async -> ChatGPTPage {
-        let page = ChatGPTPage(account: account(sample: sample), host: desk.host(isSigned: isSigned))
+    private func open(sample: Bool = true, isSigned: Bool = true, provider: MailProvider = .graph) async -> ChatGPTPage {
+        let page = ChatGPTPage(account: account(sample: sample, provider: provider), host: desk.host(isSigned: isSigned))
         page.open()
         await idle(page)
         return page
@@ -299,17 +299,34 @@ final class ChatGPTSettingsTests: XCTestCase {
         XCTAssertEqual(desk.commands.first { $0.action == .connect }?.enablePlan, true)
     }
 
-    func testARealMailboxAndAnUnsignedCopyGetNoFurther() async {
+    func testConnectedPlansCanSignInButCannotRunASampleConversation() async {
+        for provider in [MailProvider.graph, .imap, .pop3] {
+            let page = await open(sample: false, provider: provider)
+            XCTAssertTrue(page.needsSignIn)
+            desk.signIn()
+            page.reload()
+            await idle(page)
+            XCTAssertEqual(page.choice?.verified, true)
+            page.preview()
+            await idle(page)
+            XCTAssertNil(page.review)
+            desk.status = "notConnected"
+        }
+        XCTAssertEqual(desk.actions, Array(repeating: .status, count: 6))
+    }
+
+    func testGmailAndAnUnsignedCopyGetNoFurther() async {
         desk.status = "unavailable"
-        desk.unavailable = ["reason": "realMailbox", "pending": ["retention", "training", "mailProviderTerms"]]
-        let real = await open(sample: false)
+        desk.unavailable = ["reason": "localOnly", "pending": [String]()]
+        let real = await open(sample: false, provider: .gmail)
         for action in [real.connect, real.unlock, real.listModels, real.signOut, real.forget, real.resumeRequests] {
             action()
             await idle(real)
         }
         XCTAssertEqual(desk.actions, [.status])
 
-        let unsigned = await open(isSigned: false)
+        desk.status = "notConnected"
+        let unsigned = await open(sample: false, isSigned: false)
         unsigned.connect()
         await assertQuiet()
         XCTAssertEqual(desk.actions, [.status, .status])

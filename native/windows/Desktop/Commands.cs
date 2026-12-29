@@ -454,6 +454,7 @@ internal sealed partial class Workspace
                 if (inReply) commands.Insert(0, ("Back to reply", "Enter or R", () => BackToReply(open)));
             }
             if (WindowsWriter.Packaged) commands.Insert(2, ("Write on this PC…", "Ctrl+Shift+L", WriteOnDevice));
+            if (Mail.ChatGptClient.Writes(composer.Account)) commands.Insert(2, ("Ask ChatGPT…", "", AskChatGpt));
             commands.Insert(2, (AskModelLabel(composer.Account) + "…", "Ctrl+Shift+M", AskModel));
             commands.Insert(2, ("Read receipt and tracked image", "", Do(composer.ShowChoices)));
         }

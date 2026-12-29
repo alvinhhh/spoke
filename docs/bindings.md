@@ -84,7 +84,7 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | backgroundSync | accountId, token:String | Same response as sync. Call once per mailbox per background wake. Checks the inbox before resuming other folders, using up to eight pages and a 20-second HTTP budget. Commits each completed page separately. A write interrupted after dispatch can require reconciliation. |
 | remoteSearch | accountId, token:String, query:String | {more:Bool,changed:Int,incomplete:Bool,limited?:Bool}. Relist even if changed is zero. |
 | loadMessage | accountId, threadId, messageId, messageRevision and exactly one of token:String or appPassword:String (incoming only) | {more:false,changed:Int}. Refresh the selected thread and search results on success. |
-| chatgpt | accountId, action, action-specific fields | [ChatGPT sign-in and sample requests](chatgpt-api.md), desktop only |
+| chatgpt | accountId, action, action-specific fields | [ChatGPT sign-in, models and usage](chatgpt-api.md), desktop only |
 | handoff | action, action-specific fields | [Claude Code connector](handoff-api.md), desktop only |
 | getAI | accountId | Mailbox settings with route and pre-draft preferences |
 | setPredraft | accountId, enabled, paused, dailyLimit, excludedSenders | null. Requires local assistance and a limit of 0–100 per day |

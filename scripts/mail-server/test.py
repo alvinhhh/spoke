@@ -28,8 +28,15 @@ def greenmail(work):
     source = JAR
     if not source.exists():
         source = work / JAR.name
-        url = f"https://repo.maven.apache.org/maven2/com/icegreen/greenmail-standalone/{VERSION}/{JAR.name}"
-        subprocess.run(["curl", "-qfsS", "--max-time", "90", url, "-o", source], check=True)
+        path = f"maven2/com/icegreen/greenmail-standalone/{VERSION}/{JAR.name}"
+        # Shared runners can exhaust the download quota on Maven Central.
+        for host in ("repo.maven.apache.org", "maven-central.storage-download.googleapis.com"):
+            result = subprocess.run(["curl", "-qfsS", "--max-time", "90",
+                                     f"https://{host}/{path}", "-o", source])
+            if result.returncode == 0:
+                break
+            source.unlink(missing_ok=True)
+        result.check_returncode()
     if hashlib.sha256(source.read_bytes()).hexdigest() != DIGEST:
         raise RuntimeError("GreenMail checksum mismatch")
     if source != JAR:

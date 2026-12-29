@@ -43,6 +43,8 @@ python3 scripts/mail-server/test.py
 
 The test creates five temporary mailboxes on a local GreenMail server. It sends mail over SMTP and reads it over IMAP and POP3. All three connections use TLS and stay on the loopback interface.
 
+The first run downloads GreenMail from Maven Central or its Google mirror. The script checks the SHA-256 digest on every run, including when it uses the cached JAR.
+
 The server counts deliveries after Reply All, Reply and Forward. The test checks that Cc recipients get the group reply, Bcc recipients get only the original and no delivered message exposes a Bcc header. It also compares the forwarded attachment byte for byte.
 
 It checks Undo, delivery after restart, attachment contents and follow-up cancellation. A fresh IMAP cache verifies that Done moves mail to Archive and Undo returns it to Inbox. POP3 keeps Done local. The server counts delivered copies independently of Spoke.

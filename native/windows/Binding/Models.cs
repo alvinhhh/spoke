@@ -38,6 +38,9 @@ public sealed record Message(string AccountId, string Id, string ThreadId, strin
     int RemoteImages = 0, int SuspectedTrackers = 0, bool ReceiptRequested = false,
     AttachmentVersion?[]? AttachmentInfo = null)
 {
+    internal bool IsUnsent() => Folder.Equals("drafts", StringComparison.OrdinalIgnoreCase) ||
+        Folder.Equals("outbox", StringComparison.OrdinalIgnoreCase);
+
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? CanReplyAll { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWriting)]
@@ -188,7 +191,10 @@ public sealed record DeliveryIssues(DraftTrouble[] Drafts, UncertainSend[] Uncer
     public string? Draft(string id) => Drafts.FirstOrDefault(d => d.DraftId == id)?.State;
 }
 public sealed record Suggestion(string Text, string[] SourceIds, long Revision, string? ProposalId = null, long? ExpiresAt = null,
-    string? Message = null, ModelWarning[]? Warnings = null);
+    string? Message = null, ModelWarning[]? Warnings = null, SummaryFact[]? Facts = null);
+// Only a summary has these. Each names the exact version of the message it was taken from.
+public sealed record SummaryFact(SummarySource Source);
+public sealed record SummarySource(string AccountId, string ThreadId, string MessageId, string Revision);
 // A text to insert into messages of one mailbox. Its ID and revision go back as they came.
 public sealed record Snippet(string Id, string AccountId, long Revision, string Name, string Text);
 public sealed record Reminder(string DraftId, string ThreadId, long Due, string State);

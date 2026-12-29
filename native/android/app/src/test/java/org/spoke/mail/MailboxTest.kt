@@ -803,6 +803,118 @@ class MailboxTest {
         }
     }
 
+    @Test fun delayedSuggestionApprovalCannotSummarizeANewVisit() = runTest {
+        val io = GatedDispatcher()
+        val host = TestHost(backgroundScope, io) { 0 }
+        val vm = open(host)
+        vm.open(quote); runCurrent()
+        val actions = ReaderActions(vm, quote, vm.account(quote.accountId)!!)
+        io.holding = true
+        vm.allowSuggestions(quote.accountId, true, actions::current, vm::summarize)
+        runCurrent()
+        io.holding = false // Finish the new reader before releasing the old approval.
+        vm.open(quote); runCurrent()
+        assertTrue(vm.messages.isNotEmpty())
+        io.resume(); runCurrent()
+        assertTrue(quote.accountId in vm.assisted)
+        assertTrue(host.fake.operations("summary").isEmpty())
+        assertNull(vm.summary)
+    }
+
+    @Test fun summaryChecksTheDisplayedVersionsWithoutSendingBodiesOrUnsentMail() = runTest {
+        val host = testHost()
+        val fake = host.fake.install()
+        fake.assisted += quote.accountId
+        val base = fake.thread(quote).last().copy(unread = false, revision = "r1", labels = emptyList())
+        fake.messages.removeAll { it.threadId == quote.threadId }
+        fake.deliver(base.copy(id = "first", at = NOW - 3))
+        fake.deliver(base.copy(id = "later", at = NOW - 2, labels = listOf("spoke:body-unavailable")))
+        fake.deliver(base.copy(id = "writing", at = NOW - 1, folder = "Drafts"))
+        fake.deliver(base.copy(id = "queued", at = NOW, folder = "outbox"))
+        val vm = open(host)
+        vm.open(quote); runCurrent()
+        fake.failures["summary"] = "conflict"
+        vm.summarize(); runCurrent()
+        assertEquals(Json.parseToJsonElement("""{"op":"summary","accountId":"work","threadId":"quote",
+            "messages":[{"id":"first","revision":"r1"},{"id":"later","revision":"r1","bodyMissing":true}]}"""),
+            fake.operations("summary").single())
+        assertNull(vm.summary)
+        assertFalse(vm.summarizing)
+        assertTrue(vm.notice?.text.orEmpty().contains("Refresh"))
+    }
+
+    @Test fun summariesRequireEveryCitedRevisionToBeInTheReader() = runTest {
+        val host = testHost()
+        val fake = host.fake.install()
+        fake.assisted += quote.accountId
+        val vm = open(host)
+        vm.open(quote); runCurrent()
+        val mail = vm.messages.last()
+        val valid = Summary.Source(mail.accountId, mail.threadId, mail.id, mail.revision)
+        for (wrong in listOf(valid.copy(accountId = weekend.accountId), valid.copy(threadId = weekend.threadId),
+            valid.copy(messageId = "arrival"), valid.copy(revision = "new"))) {
+            val facts = listOf(Summary.Fact(valid), Summary.Fact(wrong))
+            fake.answers["summary"] = Json.encodeToJsonElement(Summary("Wrong", facts.map { it.source.messageId }.distinct(), facts))
+            vm.summarize(); runCurrent()
+            assertNull(vm.summary)
+            assertFalse(vm.summarizing)
+        }
+        fake.answers.remove("summary")
+        vm.summarize(); runCurrent()
+        assertNotNull(vm.summary)
+        backgroundScope.launch { vm.foreground() }; runCurrent()
+        fake.deliver(mail.copy(id = "editing", revision = "private", folder = "drafts", at = mail.at + 1))
+        advanceTimeBy(3000); runCurrent()
+        assertTrue(vm.messages.any { it.id == "editing" })
+        assertNotNull(vm.summary)
+        fake.deliver(mail.copy(revision = "new"))
+        advanceTimeBy(3000); runCurrent()
+        assertEquals("new", vm.messages.single { it.id == mail.id }.revision)
+        assertNull(vm.summary)
+    }
+
+    @Test fun disablingSuggestionsClearsOnlyThatAccountAcrossWindows() = runTest {
+        val host = testHost()
+        host.fake.install().assisted.addAll(listOf(quote.accountId, weekend.accountId))
+        val first = open(host)
+        val second = open(host)
+        first.open(quote); second.open(weekend); runCurrent()
+        first.summarize(); second.summarize(); runCurrent()
+        assertNotNull(first.summary)
+        assertNotNull(second.summary)
+        second.allowSuggestions(quote.accountId, false); runCurrent()
+        assertNotNull(second.summary)
+        assertNull(first.summary)
+        assertFalse(quote.accountId in first.assisted)
+        first.summarize(); runCurrent()
+        assertEquals(2, host.fake.operations("summary").size)
+        host.fake.loseReply += "setLocalAI"
+        second.allowSuggestions(weekend.accountId, false); runCurrent()
+        assertFalse(weekend.accountId in second.assisted)
+        assertNull(second.summary)
+    }
+
+    @Test fun cancelledSummaryRepliesCannotOverwriteTheReopenedReader() = runTest {
+        val io = GatedDispatcher()
+        val host = TestHost(backgroundScope, io) { 0 }
+        host.fake.install().assisted += quote.accountId
+        val vm = open(host)
+        vm.open(quote); runCurrent()
+        for (fail in listOf(false, true)) {
+            if (fail) host.fake.failures["summary"] = "unavailable"
+            io.holding = true
+            vm.summarize(); runCurrent()
+            io.step() // The bridge has replied, but the reader has not resumed.
+            assertTrue(vm.summarizing)
+            vm.open(quote)
+            io.resume(); runCurrent()
+            assertNull(vm.summary)
+            assertNull(vm.notice)
+            assertFalse(vm.summarizing)
+        }
+        assertEquals(2, host.fake.operations("summary").size)
+    }
+
     @Test fun openingOnlyMarksLoadedUnreadRevisionsAndLeavesUndoAndLaterMailAlone() = runTest {
         val io = GatedDispatcher()
         val host = TestHost(backgroundScope, io) { 0 }

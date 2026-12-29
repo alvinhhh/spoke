@@ -265,6 +265,31 @@ class ConversationActionsScreenTest {
         assertEquals(Json.encodeToJsonElement(listOf(key)), archiveRequests().single()["keys"])
     }
 
+    @Test fun summaryConsentDoesNotFollowTheSameThreadIntoANewVisit() {
+        open()
+        fun ask() {
+            rule.onNode(hasContentDescription("More") and hasClickAction()).performClick()
+            button("Summarize").performScrollTo().performClick()
+            rule.waitForIdle()
+        }
+        ask()
+        rule.runOnIdle { vm.open(key) }
+        rule.waitForIdle()
+        rule.onNodeWithText("Turn on suggestions?").assertDoesNotExist()
+
+        ask()
+        val held = button("Turn on").fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+        rule.runOnIdle { vm.open(key); held() }
+        rule.waitForIdle()
+        assertTrue(fake.operations("setLocalAI").isEmpty())
+        assertTrue(fake.operations("summary").isEmpty())
+
+        ask()
+        button("Turn on").performClick()
+        rule.waitForIdle()
+        rule.runOnIdle { assertNotNull(vm.summary) }
+    }
+
     @Test fun capturedToolbarMenuAndSnoozeTapsCannotOutliveTheirVisit() {
         val twin = ThreadKey("personal", key.threadId)
         start {

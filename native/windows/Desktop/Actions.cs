@@ -492,16 +492,28 @@ internal sealed partial class Workspace
 
     private async Task Summarize()
     {
-        if (Conversation is not ThreadKey key || !await AllowLocal(key.AccountId)) return;
+        if (closing || finishing || dialog != null || !MailShown || Conversation is not ThreadKey key) return;
+        var store = mail;
+        var editor = composer;
+        ConversationVisit? Visit() => ConversationVisit.Of(mail, Conversation, results, viewed);
+        // The number of the list changes only once it loads. The folder and search text can be ahead of it.
+        var origin = (Visit(), AccountId, place, Query, panes, detail);
+        // Claimed before the question about local suggestions, so a newer request also replaces one that still waits for an answer.
         var source = suggestions.Start();
+        bool Current() => !closing && !finishing && MailShown && composer == editor && suggestions.Active(source) &&
+            origin == (Visit(), AccountId, place, Query, panes, detail) && Scope.Any(a => a.Id == key.AccountId);
+        // An open reader that hasn't loaded this conversation shows none of its messages.
+        Message[]? OnScreen() => composer != null || !panes && !detail ? null : ReadingThread(store, key) ?
+            [.. reader.Children.OfType<History>().SelectMany(h => h.Earlier), .. reader.Children.OfType<Letter>().Select(l => l.Message)] : [];
         try
         {
-            var messages = await mail.Thread(key, source.Token);
-            var result = await mail.Summary(key, source.Token);
-            var sources = Review.Sources(result, messages);
-            if (suggestions.Active(source) && Conversation == key)
-                await Show(new() { Title = "Summary", Content = ReviewContent(sources, Theme.Text(result.Text)), CloseButtonText = "Close" });
+            if (await Review.Summarize(store, key, () => AllowLocal(key.AccountId, Current), Current, OnScreen, source.Token) is not var (text, sources))
+                return;
+            if (sources.Length == 0) Notify("There is no text to summarize.");
+            else await Show(new() { Title = "Summary", Content = ReviewContent(sources, Theme.Text(text)), CloseButtonText = "Close" });
         }
+        // A problem with a conversation that was left is not about what is on screen now.
+        catch (Exception) when (!Current()) { }
         finally { suggestions.Finish(source); }
     }
 }

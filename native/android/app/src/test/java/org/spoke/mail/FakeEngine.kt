@@ -377,7 +377,9 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
         "cancelSuggestion" -> { proposals.remove(request.text("proposalId")) ?: throw MailError("unavailable"); JsonNull }
         "summary" -> {
             if (request.text("accountId") !in assisted) throw MailError("denied")
-            json(Summary("Maya Patel (maya@paper.example)\n- The new quote is USD 650.", listOf(thread(request.thread()).last().id)))
+            val mail = thread(request.thread()).last()
+            val source = Summary.Source(mail.accountId, mail.threadId, mail.id, mail.revision)
+            json(Summary("Maya Patel (maya@paper.example)\n- The new quote is USD 650.", listOf(mail.id), listOf(Summary.Fact(source))))
         }
         "status" -> {
             val id = request.text("accountId")

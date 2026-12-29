@@ -197,6 +197,11 @@ struct MailMessage: Codable, Equatable, Identifiable, Sendable {
     var unread: Bool
     let starred: Bool
 
+    var isUnsent: Bool {
+        folder.caseInsensitiveCompare("drafts") == .orderedSame ||
+            folder.caseInsensitiveCompare("outbox") == .orderedSame
+    }
+
     func file(at index: Int) -> AttachmentInfo? {
         guard let attachmentInfo, attachmentInfo.count == attachments.count,
               attachmentInfo.indices.contains(index), let file = attachmentInfo[index],
@@ -429,6 +434,31 @@ struct MailProposal: Decodable, Equatable, Sendable {
     let revision: Int64
     let proposalId: String?
     let expiresAt: Int64?
+
+    struct Fact: Decodable, Equatable, Sendable {
+        struct Source: Decodable, Equatable, Sendable {
+            let accountId, threadId, messageId, revision: String
+        }
+        let source: Source
+    }
+    var facts: [Fact]? = nil
+
+    // The store may already have a newer copy than the one in the reader.
+    // Each run of facts from the same message has one link in the summary.
+    func matchesReader(_ key: MailKey, messages: [MailMessage]) -> Bool {
+        guard let facts else { return false }
+        var links: [String] = []
+        for fact in facts {
+            let source = fact.source
+            guard source.accountId == key.accountId, source.threadId == key.threadId,
+                  messages.contains(where: {
+                      $0.id == source.messageId && $0.accountId == key.accountId &&
+                      $0.threadId == key.threadId && $0.revision == source.revision && !$0.isUnsent
+                  }) else { return false }
+            if links.last != source.messageId { links.append(source.messageId) }
+        }
+        return links == sourceIds && text.isEmpty == links.isEmpty
+    }
 }
 struct ProviderResult: Decodable, Sendable {
     let more: Bool
@@ -666,6 +696,7 @@ enum UndoSendDelay: Int, CaseIterable, Sendable {
 
 struct ViewedMessage: Encodable, Sendable {
     let id, revision: String
+    var bodyMissing: Bool? = nil
 }
 
 struct MailRequest: Encodable, Sendable {

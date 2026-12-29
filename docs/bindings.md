@@ -93,7 +93,7 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | deviceModel | accountId, action, action-specific fields | [On-device writing](device-model.md#commands). `begin` accepts `compact` for smaller contexts. The app shows the exact input, runs local inference and returns proposed text to `finish` for review. |
 | setLocalAI | accountId, enabled:Bool | null. Only after consent. |
 | suggest | accountId, threadId, instruction:String, draft:Draft | Suggestion below. Do not apply automatically. |
-| summary | accountId, threadId | Suggestion |
+| summary | accountId, threadId, messages?:{id:String,revision:String,bodyMissing?:Bool}[] | Suggestion with source references. Pass the displayed messages in thread order, excluding drafts and outbox items. Set `bodyMissing` for `spoke:body-unavailable`. A mismatch returns `conflict` before analysis. |
 | googleStart | clientId:String | {url:String,session:String} opens system browser on desktop |
 | googleFinish | session:String | {accessToken:String,refreshToken:String,expiresAt:Long} waits for loopback on worker |
 | googleRefresh | clientId:String, refreshToken:String | same token object |

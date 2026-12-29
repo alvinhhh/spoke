@@ -16,6 +16,43 @@ public static class Review
         return found.Length == ids.Length ? found : throw new MailException("conflict");
     }
 
+    // A command from the list needs a snapshot. An open reader already has one.
+    public static async Task<(string Text, Message[] Sources)?> Summarize(Mail mail, ThreadKey key, Func<Task<bool>> allow,
+        Func<bool> current, Func<Message[]?> shown, CancellationToken ct)
+    {
+        if (!current() || !await allow() || !current()) return null;
+        var before = shown() ?? await mail.Thread(key, ct);
+        if (!current()) return null;
+        if (before.Length == 0 || before.Any(m => (m.AccountId, m.ThreadId) != (key.AccountId, key.ThreadId)))
+            throw new MailException("conflict");
+        var summary = await mail.Summary(key, ct, before);
+        if (!current()) return null;
+        // A body may have finished downloading without a revision change.
+        var latest = await mail.Thread(key, ct);
+        if (!current()) return null;
+        var visible = shown() ?? latest;
+        if (!SameMail(before, latest) || !SameMail(visible, latest)) throw new MailException("conflict");
+        return (summary.Text, Cited(summary, key, visible));
+    }
+
+    // Summaries leave out unsent mail. Read and star changes give a message a new revision, but not a new text.
+    private static bool SameMail(Message[] a, Message[] b)
+    {
+        static IEnumerable<(string, string, string, string, long, string)> Sent(Message[] messages) => messages
+            .Where(m => !m.IsUnsent())
+            .Select(m => (m.AccountId, m.ThreadId, m.Id, m.From, m.At, m.Body));
+        return Sent(a).SequenceEqual(Sent(b));
+    }
+
+    public static Message[] Cited(Suggestion summary, ThreadKey key, Message[] thread)
+    {
+        var sources = (summary.Facts ?? []).Select(f => f.Source).Distinct().ToArray();
+        var found = thread.Where(m => !m.IsUnsent() && sources.Contains(new SummarySource(m.AccountId, m.ThreadId, m.Id, m.Revision))).ToArray();
+        return (summary.Text.Length == 0) == (sources.Length == 0) &&
+            sources.All(s => s != null && (s.AccountId, s.ThreadId) == (key.AccountId, key.ThreadId)) && found.Length == sources.Length &&
+            sources.Select(s => s.MessageId).ToHashSet().SetEquals(summary.SourceIds) ? found : throw new MailException("conflict");
+    }
+
     public static bool CanApply(Draft original, Draft current, Suggestion suggestion,
         Message[] before, Message[] latest, long now) =>
         original.Id == current.Id && original.AccountId == current.AccountId && original.ThreadId == current.ThreadId &&

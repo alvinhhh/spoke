@@ -111,6 +111,7 @@ internal val Account.usesGmailSenders get() = !sample && provider == Provider.gm
     val pictures: ReaderPictures? = null, val imagesScanned: Boolean = false,
 ) {
     override fun toString() = "Message(<redacted>)"
+    val isUnsent: Boolean get() = folder.equals("drafts", true) || folder.equals("outbox", true)
     val sender get() = senderName.ifBlank { from }
     val reviewable get() = id.isNotBlank() && folder != "drafts" && bcc.isEmpty() && attachments.all { it.data.isEmpty() }
     fun fileAt(index: Int): AttachmentInfo? = attachmentInfo.getOrNull(index)?.takeIf {
@@ -244,7 +245,21 @@ enum class Group(val title: String) {
     val warnings: List<DraftWarning> = emptyList(),
 )
 @Serializable data class DraftWarning(val kind: String, val text: String)
-@Serializable data class Summary(val text: String, val sourceIds: List<String>)
+@Serializable internal data class Summary(val text: String, val sourceIds: List<String>, val facts: List<Fact>) {
+    @Serializable data class Fact(val source: Source)
+    @Serializable data class Source(val accountId: String, val threadId: String, val messageId: String, val revision: String)
+
+    // The store can already have a newer thread than the reader that asked for the summary.
+    fun matches(key: ThreadKey, messages: List<Message>): Boolean {
+        if (text.isEmpty() != facts.isEmpty() || sourceIds.toSet() != facts.map { it.source.messageId }.toSet()) return false
+        return facts.all { (source) ->
+            val message = messages.singleOrNull { it.id == source.messageId }
+            source.accountId == key.accountId && source.threadId == key.threadId &&
+                message != null && !message.isUnsent && message.accountId == source.accountId && message.threadId == source.threadId &&
+                message.revision == source.revision
+        }
+    }
+}
 /** One name and query, stored with every account it covers. */
 data class SavedSearch(val name: String, val query: String, val accounts: Set<String>)
 

@@ -384,8 +384,10 @@ internal sealed partial class Workspace
             ("Back", "Esc", () => StepBack()?.Invoke() ?? Task.CompletedTask), ("Next area of the window", "F6", Do(() => NextPane(false))),
             ("Search", "/ or Ctrl+F", OpenSearch), ("Search filters…", "", ChooseFilters), ("Save this search…", "", SaveSearch),
             (look.ReadingPane ? "Hide reading pane" : "Show reading pane", "P", TogglePane),
-            ("Refresh", "F5", Refresh), ("Summarize", "", Summarize), ("Settings", "Ctrl+,", ShowSettings)
+            ("Refresh", "F5", Refresh), ("Settings", "Ctrl+,", ShowSettings)
         };
+        // Settings covers the selected conversation.
+        if (MailShown) commands.Insert(commands.Count - 1, ("Summarize", "", Summarize));
         Task FileRows(Func<Entry[], Task> file)
         {
             // CheckSelection guards the keys. A sync can also replace the contents of the same thread.

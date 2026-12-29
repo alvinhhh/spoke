@@ -1123,7 +1123,10 @@ internal class Mailbox(
                 val loaded = if (current.fromSearch) thread.filterNot { it.folder == "drafts" } else thread
                 current.checkMatch(loaded)
                 current.checkNewMessages(thread)
-                if (messages.isNotEmpty() && loaded.map { it.id to it.body } != messages.map { it.id to it.body }) closeSummary()
+                fun sources(mail: List<Message>) = mail.mapNotNull {
+                    if (it.isUnsent) null else Triple(it.id, it.revision, it.body)
+                }
+                if ((summary != null || summarizing) && sources(loaded) != sources(messages)) closeSummary()
                 draftOnlySubject = if (loaded.isEmpty()) thread.lastOrNull()?.subject else null
                 messages = loaded; threadProblem = if (thread.isEmpty()) "unavailable" else null
                 known.merge(key.accountId, visibleLabels(loaded.flatMap { it.labels }).toSet()) { a, b -> a + b }
@@ -1260,12 +1263,24 @@ internal class Mailbox(
 
     fun summarize() {
         val key = opened ?: return
+        if (key.accountId !in assisted || messages.isEmpty()) return
         closeSummary()
         summarizing = true
         summarizer = scope.launch {
-            try { summary = engine.summary(key) }
-            catch (e: CancellationException) { throw e }
-            catch (e: Exception) { notice = Notice((if (e.code == "denied") e.suggesting() else e).description()) }
+            try {
+                val result = engine.summary(key, messages)
+                ensureActive()
+                if (result.matches(key, messages)) summary = result
+                else notice = Notice("The conversation changed. Refresh to summarize it.")
+            } catch (e: CancellationException) { throw e }
+            catch (e: Exception) {
+                ensureActive()
+                notice = Notice(when (e.code) {
+                    "conflict" -> "The conversation changed. Refresh to summarize it."
+                    "denied" -> e.suggesting().description()
+                    else -> e.description()
+                })
+            }
             summarizing = false
         }
     }
@@ -1936,10 +1951,14 @@ internal class Mailbox(
     fun dismissLostEdits(accountId: String) = work { engine.dismissLostEdits(accountId); sync.reread(accountId) }
     fun retry(accountId: String) = work { engine.retry(accountId); expectSend(accountId, now()) }
 
-    fun allowSuggestions(accountId: String, allow: Boolean) = work {
+    fun allowSuggestions(accountId: String, allow: Boolean, current: () -> Boolean = { true },
+                         onAllowed: () -> Unit = {}) = work {
+        if (!current()) return@work
         engine.setLocalAI(accountId, allow)
-        assisted = if (allow) assisted + accountId else assisted - accountId
-        if (!allow) { closeSummary(); editor?.dismiss() }
+        if (allow) {
+            assisted = assisted + accountId
+            if (current()) onAllowed()
+        }
     }
 
     // Accounts
@@ -2084,7 +2103,17 @@ internal class Mailbox(
     init {
         recentOpens.select(filter, accounts)
         reload(); loadBoxes(); loadSearches(); records.refresh()
-        for (account in accounts) work { if (engine.status(account.id).localAI) assisted = assisted + account.id }
+        val checks = accounts.associate { account ->
+            account.id to work { if (engine.status(account.id).localAI) assisted = assisted + account.id }
+        }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            engine.suggestionsDisabled.collect { id ->
+                checks[id]?.cancel()
+                assisted = assisted - id
+                if (opened?.accountId == id) closeSummary()
+                editor?.takeIf { it.account.id == id }?.dismiss()
+            }
+        }
         if (!sample) work { host.auth.settle(engine) }
         endpoints?.let { work { it.reconcile() } }
     }

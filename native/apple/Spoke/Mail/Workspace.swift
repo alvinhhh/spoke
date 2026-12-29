@@ -537,17 +537,25 @@ final class Workspace {
         if selection == key { requestReadVisit() }
     }
     #endif
-    var enabledAI = Set<String>()
+    var enabledAI = Set<String>() {
+        didSet {
+            if let id = selection?.accountId, oldValue.contains(id), !enabledAI.contains(id) {
+                summary = nil
+            }
+        }
+    }
     var deviceMailboxes = Set<String>()
     var preparingMailboxes = Set<String>()
     var preparedReplies: [MailKey: MailProposal] = [:]
     @ObservationIgnored var preparationTask: Task<Void, Never>?
     var summary: MailProposal? {
         didSet {
+            if summary == nil { cancelSummary() }
             if sourceID != nil { sourceID = nil }
         }
     }
-    var summaryLoading = false
+    private var summaryTask: Task<Void, Never>?
+    var summaryLoading: Bool { summaryTask != nil }
     var serverAccount: MailAccount?
     var setupAccount: String?
     var labelContext: LabelContext?
@@ -1533,7 +1541,11 @@ final class Workspace {
             }
             if waitingMessages != nil { waitingMessages = nil }
             if messages != result {
-                summary = nil
+                if summary != nil || summaryLoading {
+                    let previous = messages.lazy.filter { !$0.isUnsent }
+                    let next = result.lazy.filter { !$0.isUnsent }
+                    if !previous.elementsEqual(next) { summary = nil }
+                }
                 if preparedReplies[key] != nil { preparedReplies[key] = nil }
                 messages = result
             }
@@ -1654,6 +1666,7 @@ final class Workspace {
     }
 
     private func resetReadVisit() {
+        cancelSummary()
         readerVisitID &+= 1
         imageVisit = nil
         awaitingPictures = nil
@@ -2907,24 +2920,47 @@ extension Workspace {
         guard let engine else { throw MailFailure(code: "storage") }
         try await engine.perform(.init(op: "setLocalAI", accountId: id, enabled: enabled))
         if enabled { enabledAI.insert(id) }
-        else { enabledAI.remove(id); forgetPrepared(for: id); summary = nil }
+        else { enabledAI.remove(id); forgetPrepared(for: id) }
+    }
+
+    private func cancelSummary() {
+        guard let task = summaryTask else { return }
+        task.cancel()
+        summaryTask = nil
     }
 
     func summarize() {
-        guard let engine, let key = selection else { return }
+        guard let engine, let key = selection, !hasNewMessage, !messages.isEmpty else { return }
         if !enabledAI.contains(key.accountId) { setupAccount = key.accountId; sheet = .ai; return }
         guard !summaryLoading else { return }
         #if os(macOS)
         readSelection()
         #endif
-        summaryLoading = true
-        let version = messageGeneration
-        Task {
-            defer { summaryLoading = false }
+        let visit = readerVisitID
+        let visible = messages.compactMap { message -> ViewedMessage? in
+            guard !message.isUnsent else { return nil }
+            return ViewedMessage(id: message.id, revision: message.revision,
+                                 bodyMissing: message.labels.contains("spoke:body-unavailable"))
+        }
+        summaryTask = Task { [weak self] in
+            guard !Task.isCancelled, let self else { return }
+            // A cancelled request may finish after another visit has started.
+            defer { if !Task.isCancelled { self.summaryTask = nil } }
             do {
-                let result: MailProposal = try await engine.call(.init(op: "summary", accountId: key.accountId, threadId: key.threadId))
-                if selection == key && version == messageGeneration && enabledAI.contains(key.accountId) { summary = result }
-            } catch { if selection == key { show(error) } }
+                let result: MailProposal = try await engine.call(.init(op: "summary", accountId: key.accountId,
+                                                                      threadId: key.threadId, messages: visible))
+                guard !Task.isCancelled, visit == readerVisitID, key == selection else { return }
+                guard result.matchesReader(key, messages: messages) else {
+                    announce("The conversation changed. Refresh to summarize it.")
+                    return
+                }
+                summary = result
+            } catch {
+                guard !Task.isCancelled, visit == readerVisitID, key == selection else { return }
+                if (error as? MailFailure)?.code == "conflict" {
+                    announce("The conversation changed. Refresh to summarize it.")
+                } else { show(error) }
+            }
         }
     }
 

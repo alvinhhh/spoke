@@ -136,7 +136,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
     val more = remember(key) { MoreState() }
     val docked = LocalContactPaneVisible.current
     var contact by remember(visit, docked) { mutableStateOf(false) }
-    var allow by remember(key) { mutableStateOf(false) }
+    var allow by remember(visit, account) { mutableStateOf(false) }
     val context = LocalContext.current
     if (draftOnly == null) PrepareReply(vm, vm.writing, account, key)
     Scaffold(modifier.then(if (back == null) Modifier.semantics { paneTitle = "Conversation" } else Modifier), topBar = {
@@ -260,7 +260,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
     vm.contactPreview?.let { preview -> key(preview) { ContactPreviewSheet(vm, preview, clock) } }
     if (more.grouping && row != null) Choice("Group", listOf<Pair<Group?, String>>(null to "Automatic") + Group.entries.map { it to it.title },
         Group.entries.find { it.name == row.category }, row.reason.ifBlank { null }?.let { "Now: $it" }, { more.grouping = false }) { if (actions.current()) vm.classify(key, it) }
-    if (allow) AllowSuggestions(vm, account, { allow = false }) { if (actions.current()) vm.summarize() }
+    if (allow) AllowSuggestions(vm, account, { allow = false }, actions::current) { vm.summarize() }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -851,7 +851,7 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
             Heading("Summary", Modifier.weight(1f))
             TextButton(onClick = vm::closeSummary) { Text("Close") }
         }
-        MessageText(AnnotatedString(summary.text))
+        MessageText(AnnotatedString(summary.text.ifEmpty { "There’s no text to summarize." }))
         Sources(summary.sourceIds.mapNotNull { id -> vm.messages.find { it.id == id } }, clock, vm.now())
     }
 }
@@ -901,8 +901,9 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
 }
 
 /** Suggestions stay off until someone turns them on for a mailbox. */
-@Composable internal fun AllowSuggestions(vm: Mailbox, account: Account, dismiss: () -> Unit, then: () -> Unit) =
+@Composable internal fun AllowSuggestions(vm: Mailbox, account: Account, dismiss: () -> Unit,
+                                         current: () -> Boolean = { true }, then: () -> Unit) =
     Confirm("Turn on suggestions?", "Spoke will read the open thread and your draft for ${account.email} on this device. " +
         "Nothing is sent to an AI service. You can turn this off in Settings.", "Turn on", dismiss, "Not now") {
-        vm.allowSuggestions(account.id, true).invokeOnCompletion { if (account.id in vm.assisted) then() }
+        vm.allowSuggestions(account.id, true, current, then)
     }

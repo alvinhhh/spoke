@@ -510,8 +510,15 @@ public sealed partial class Mail : IAsyncDisposable
         Assist<Draft>(new { op = "applySuggestion", draft.AccountId, proposalId, draft, editedBody, expectedRevision }, lane: edits);
     public Task CancelSuggestion(string accountId, string proposalId) =>
         Call<Unit>(new { op = "cancelSuggestion", accountId, proposalId });
-    public Task<Suggestion> Summary(ThreadKey key, CancellationToken ct) =>
-        Assist<Suggestion>(new { op = "summary", key.AccountId, key.ThreadId }, ct);
+    public Task<Suggestion> Summary(ThreadKey key, CancellationToken ct, Message[]? visible = null) =>
+        Assist<Suggestion>(new
+        {
+            op = "summary", key.AccountId, key.ThreadId,
+            messages = visible?.Where(m => !m.IsUnsent()).Select(m => new
+            {
+                m.Id, m.Revision, bodyMissing = m.Labels.Contains("spoke:body-unavailable")
+            }).ToArray()
+        }, ct);
     public Task<MailStatus> Status(string accountId) => Call<MailStatus>(new { op = "status", accountId });
     // Only after the user has seen both addresses. It takes its turn with sign-in, removal and sync, which use the same address.
     public async Task<Account> ConfirmAddress(Account account, AddressChange change, TimeProvider? time = null)

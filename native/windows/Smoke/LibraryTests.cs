@@ -940,8 +940,11 @@ internal static class LibraryTests
         proposal = await form.Session.Suggest("Short reply", default);
         That(await form.Session.Apply(proposal, "Reworded in the review", default) &&
             (await Drafts(mail)).Single().Body == "Reworded in the review", "Edits made in the review are kept");
-        var summary = await mail.Summary(Quote, default);
-        That(Review.Sources(summary, await mail.Thread(Quote)).Length > 0, "Summary sources are in the thread");
+        var shown = await mail.Thread(Quote);
+        var summary = await Review.Summarize(mail, Quote, () => Task.FromResult(true), () => true, () => shown, default);
+        That(summary is var (words, cited) && words.Length > 0 && cited.Length > 0, "Summary sources are the versions in the thread");
+        var missing = shown.Select(m => m with { Labels = [..m.Labels, "spoke:body-unavailable"] }).ToArray();
+        await Fails("conflict", () => mail.Summary(Quote, default, missing));
 
         proposal = await form.Session.Suggest("Short reply", default);
         await mail.SetLocalAI("work", false);

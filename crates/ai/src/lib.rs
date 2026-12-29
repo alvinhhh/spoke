@@ -160,11 +160,7 @@ fn thread<'a>(account: &Account, messages: &'a [Message]) -> Result<Vec<&'a Mess
 /// summaries never use text from it.
 fn conversation<'a>(account: &Account, messages: &'a [Message]) -> Result<Vec<&'a Message>> {
     let mut ordered = thread(account, messages)?;
-    ordered.retain(|m| {
-        !["drafts", "outbox"]
-            .iter()
-            .any(|folder| m.folder.eq_ignore_ascii_case(folder))
-    });
+    ordered.retain(|m| !m.is_unsent());
     if ordered.is_empty() {
         return Err(Error::Empty);
     }

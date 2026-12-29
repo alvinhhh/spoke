@@ -35,6 +35,68 @@ final class ReaderActionFlowTests: XCTestCase {
         try await ready { !mail.fetching && (mail.selection == nil || !mail.messages.isEmpty) }
     }
 
+    func testSummarySurvivesAnUnchangedReadDuringTheSameVisit() async throws {
+        try await withInbox { mail, _ in
+            let key = MailKey(accountId: "work", threadId: "quote")
+            mail.markReadOnOpen = false
+            mail.open(key)
+            try await ready { mail.messages.last?.id == "q2" }
+            try await mail.setLocal(true, for: key.accountId)
+            mail.summarize()
+            mail.open(key)
+            try await ready { !mail.summaryLoading }
+            XCTAssertTrue(mail.summary?.text.contains("650") == true)
+        }
+    }
+
+    func testLeavingCancelsSummaryEvenWhenReturningToTheSameConversation() async throws {
+        try await withInbox { mail, _ in
+            mail.markReadOnOpen = false
+            let key = MailKey(accountId: "work", threadId: "quote")
+            mail.open(key)
+            try await ready { mail.messages.last?.id == "q2" }
+            try await mail.setLocal(true, for: key.accountId)
+            mail.summarize()
+            XCTAssertTrue(mail.summaryLoading)
+            XCTAssertTrue(mail.escapeInbox())
+            XCTAssertFalse(mail.summaryLoading)
+            mail.readSelection()
+            XCTAssertEqual(mail.selection, key)
+            mail.summarize()
+            XCTAssertTrue(mail.summaryLoading)
+            try await ready { !mail.summaryLoading }
+            let result = try XCTUnwrap(mail.summary)
+            XCTAssertTrue(result.text.contains("650"))
+            XCTAssertTrue(result.sourceIds.contains("q2"))
+            XCTAssertTrue(result.matchesReader(key, messages: mail.messages))
+            XCTAssertFalse(result.matchesReader(key, messages: mail.messages.filter { $0.id != "q2" }))
+            XCTAssertFalse(result.matchesReader(.init(accountId: "personal", threadId: "quote"), messages: mail.messages))
+            let citation = try XCTUnwrap(result.facts?.first?.source)
+            var edited = result
+            edited.facts?[0] = .init(source: .init(accountId: citation.accountId, threadId: citation.threadId,
+                                                   messageId: citation.messageId, revision: citation.revision + "-changed"))
+            XCTAssertFalse(edited.matchesReader(key, messages: mail.messages))
+            try await mail.setLocal(false, for: key.accountId)
+            XCTAssertNil(mail.summary)
+        }
+    }
+
+    func testRevokingSuggestionsDiscardsTheRequestBeforeItCanComplete() async throws {
+        try await withInbox { mail, _ in
+            mail.markReadOnOpen = false
+            let key = try XCTUnwrap(mail.selection)
+            try await mail.setLocal(true, for: key.accountId)
+            mail.summarize()
+            XCTAssertTrue(mail.summaryLoading)
+            mail.enabledAI.remove(key.accountId)
+            XCTAssertFalse(mail.summaryLoading)
+            mail.enabledAI.insert(key.accountId)
+            await Task.yield()
+            XCTAssertNil(mail.summary)
+            XCTAssertFalse(mail.summaryLoading)
+        }
+    }
+
     func testReaderMenuExpiresWhenClosingAndReopeningTheSameConversation() async throws {
         try await withInbox { mail, _ in
             mail.markReadOnOpen = false

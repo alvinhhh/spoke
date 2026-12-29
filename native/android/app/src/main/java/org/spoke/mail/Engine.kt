@@ -222,10 +222,14 @@ internal class Engine internal constructor(
     }
     suspend fun markViewedRead(key: ThreadKey, messages: List<Message>) = request<Receipt>("markViewedRead", edits) {
         thread(key)
+        versions(messages)
+    }
+    private fun JsonObjectBuilder.versions(messages: List<Message>) {
         putJsonArray("messages") {
             for (message in messages) addJsonObject {
                 put("id", message.id)
                 put("revision", message.revision)
+                if ("spoke:body-unavailable" in message.labels) put("bodyMissing", true)
             }
         }
     }
@@ -569,8 +573,19 @@ internal class Engine internal constructor(
     suspend fun remoteSearch(id: String, token: String, query: String) = request<SyncResult>("remoteSearch", refresh) {
         account(id); put("token", token); put("query", query)
     }
-    suspend fun setLocalAI(id: String, enabled: Boolean) = request<Unit>("setLocalAI", edits) {
-        account(id); put("enabled", enabled)
+    /** Every window on this store must discard results when access is revoked. */
+    val suggestionsDisabled = MutableSharedFlow<String>()
+    suspend fun setLocalAI(id: String, enabled: Boolean) {
+        suspend fun save() = request<Unit>("setLocalAI", edits) {
+            account(id); put("enabled", enabled)
+        }
+        if (enabled) return save()
+        // Closing Settings must not lose the revocation. The write may also outlive its reply.
+        withContext(NonCancellable) {
+            try { save() }
+            catch (e: MailError) { if (status(id).localAI) throw e }
+            suggestionsDisabled.emit(id)
+        }
     }
     /** Files stay out of the request, because suggestions never read them. */
     suspend fun suggest(draft: Draft, instruction: String) = request<Proposal>("suggest", edits) {
@@ -603,7 +618,10 @@ internal class Engine internal constructor(
     suspend fun cancelSuggestion(id: String, proposalId: String) = request<Unit>("cancelSuggestion", edits) {
         account(id); put("proposalId", proposalId)
     }
-    suspend fun summary(key: ThreadKey) = request<Summary>("summary") { thread(key) }
+    suspend fun summary(key: ThreadKey, visible: List<Message>) = request<Summary>("summary") {
+        thread(key)
+        versions(visible.filterNot { it.isUnsent })
+    }
     suspend fun status(id: String) = request<Status>("status") { account(id) }
     suspend fun dismissLostEdits(id: String) = request<Unit>("dismissLostEdits", edits) { account(id) }
     suspend fun retry(id: String) = request<Unit>("retry", edits) { account(id) }

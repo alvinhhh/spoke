@@ -38,6 +38,8 @@ pub enum ReplyAccess<Password = String> {
 pub struct ViewedMessage {
     pub id: String,
     pub revision: String,
+    #[serde(default, rename = "bodyMissing")]
+    pub body_missing: bool,
 }
 
 #[derive(Deserialize)]
@@ -378,6 +380,7 @@ pub enum Request {
     Summary {
         account_id: String,
         thread_id: String,
+        messages: Option<Vec<ViewedMessage>>,
     },
     Status {
         account_id: String,

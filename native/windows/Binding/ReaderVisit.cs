@@ -3,6 +3,13 @@ namespace Spoke;
 // The version of a message that was on screen.
 public sealed record ViewedMessage(string Id, string Revision);
 
+// A later visit to the same thread must not accept results from the previous visit.
+public sealed record ConversationVisit(Mail Store, ThreadKey Thread, long List, long Selection, long? Reader)
+{
+    public static ConversationVisit? Of(Mail store, ThreadKey? thread, SearchSession results, ReaderVisit reader) =>
+        thread == null ? null : new(store, thread, results.Generation, results.SelectionVersion, reader.Number(thread));
+}
+
 // Decides which mail is read because the person opened its conversation. A refresh or a selected neighbor doesn't count.
 // Each visit counts once, so later mail and a manual choice stay as they are. UI thread only.
 public sealed class ReaderVisit
@@ -31,6 +38,9 @@ public sealed class ReaderVisit
     public readonly record struct ActionTarget(long Visit, ThreadKey Thread, bool Unread, bool Starred);
     public ActionTarget? Target(ThreadKey key, bool unread, bool starred) =>
         thread == key ? new ActionTarget(visit, key, unread, starred) : null;
+
+    // Stays the same while a refresh changes the conversation.
+    public long? Number(ThreadKey key) => thread == key ? visit : null;
 
     // Whether the person opened what the reader shows. This lasts for the whole visit.
     public bool Reads(ThreadKey key) => thread == key && read == key;

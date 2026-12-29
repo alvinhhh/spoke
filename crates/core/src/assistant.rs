@@ -304,8 +304,28 @@ fn predraft(m: &Mailbox, thread_id: String, clock: i64) -> Result<Value> {
     Ok(view)
 }
 
-fn summary(m: &Mailbox, thread_id: &str) -> Result<Value> {
-    let analysis = spoke_ai::analyze(&require(m)?, &m.account, &m.thread(thread_id)?)?;
+fn summary(
+    m: &Mailbox,
+    thread_id: &str,
+    visible: Option<Vec<request::ViewedMessage>>,
+) -> Result<Value> {
+    let settings = require(m)?;
+    let messages = m.thread(thread_id)?;
+    // A provider can fill in a missing body without changing the revision.
+    // Check the same snapshot we analyze, before extracting any facts.
+    if let Some(expected) = visible {
+        let actual = messages.iter().filter(|m| !m.is_unsent()).map(|m| {
+            let missing = m.labels.iter().any(|l| l == "spoke:body-unavailable");
+            (&m.id, &m.revision, missing)
+        });
+        let requested = expected
+            .iter()
+            .map(|m| (&m.id, &m.revision, m.body_missing));
+        if !actual.eq(requested) {
+            return Err(Error::Conflict);
+        }
+    }
+    let analysis = spoke_ai::analyze(&settings, &m.account, &messages)?;
     let mut text = vec![];
     let mut sources: Vec<&String> = vec![];
     for facts in analysis.summary.chunk_by(|a, b| a.source == b.source) {
@@ -474,7 +494,8 @@ pub fn execute(state: &mut State, request: Request, clock: i64) -> Result<Value>
         Summary {
             account_id,
             thread_id,
-        } => return summary(state.store.mailbox(&account_id)?, &thread_id),
+            messages,
+        } => return summary(state.store.mailbox(&account_id)?, &thread_id, messages),
         SearchFilters { account_id, text } => {
             require(state.store.mailbox(&account_id)?)?;
             return value(&spoke_ai::search_filters(&text));
@@ -1387,6 +1408,42 @@ mod tests {
             at(&mut state, NOW + 1002, ask("n2")),
             Err(Error::RateLimited)
         );
+    }
+
+    #[test]
+    fn summaries_use_the_messages_that_were_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = ready(&dir);
+        let thread = state
+            .store
+            .mailbox("work")
+            .unwrap()
+            .thread("quote")
+            .unwrap();
+        let visible: Vec<_> = thread
+            .iter()
+            .filter(|m| !m.is_unsent())
+            .map(|m| json!({"id":m.id, "revision":m.revision}))
+            .collect();
+        let ask = |messages: &[Value]| json!({"op":"summary","accountId":"work","threadId":"quote","messages":messages});
+        let summary = run(&mut state, ask(&visible));
+        assert!(summary["text"].as_str().unwrap().contains("650"));
+        assert_eq!(at(&mut state, NOW, ask(&[])), Err(Error::Conflict));
+        assert_eq!(
+            at(&mut state, NOW, ask(&visible[1..])),
+            Err(Error::Conflict)
+        );
+        for (field, replacement) in [
+            ("bodyMissing", json!(true)),
+            ("revision", json!("old")),
+            ("id", json!("other")),
+        ] {
+            let mut stale = visible.clone();
+            stale[0][field] = replacement;
+            assert_eq!(at(&mut state, NOW, ask(&stale)), Err(Error::Conflict));
+        }
+        deliver(&mut state, vendor("update", "The time has changed."));
+        assert_eq!(at(&mut state, NOW, ask(&visible)), Err(Error::Conflict));
     }
 
     #[test]

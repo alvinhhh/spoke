@@ -895,7 +895,7 @@ struct ReaderControls: View {
                     }
                 }
                 Button("Summarize") { if actions.enabled && !model.summaryLoading { model.summarize() } }
-                    .disabled(model.summaryLoading || model.messages.isEmpty || model.selection != row.id)
+                    .disabled(model.summaryLoading || model.hasNewMessage || model.messages.isEmpty || model.selection != row.id)
                 Button("AI settings") {
                     guard actions.enabled else { return }
                     model.setupAccount = row.accountId

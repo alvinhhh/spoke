@@ -117,6 +117,12 @@ pub struct Message {
     pub revision: String,
 }
 
+impl Message {
+    pub fn is_unsent(&self) -> bool {
+        self.folder.eq_ignore_ascii_case("drafts") || self.folder.eq_ignore_ascii_case("outbox")
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Draft {

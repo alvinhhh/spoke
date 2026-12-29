@@ -4,10 +4,10 @@
 
 | Platform | Implemented | Built | Tested on device or host | Still required |
 |---|---|---|---|---|
-| macOS arm64 | SwiftUI, keyboard navigation, inline replies, split view and follow-ups | Apple notarized the Developer ID app and disk image. Both have stapled tickets. Gatekeeper accepted the DMG and the app from the ZIP. | 1,003 tests passed. Return, the command palette and the reply button open the same editor. Tests cover account switching, caret position, Undo history, correct sending identity, draft recovery, double-clicking Done and keyboard focus. | Clean Mac install, provider grants, notifications, VoiceOver and latency during sync |
-| iOS arm64 | SwiftUI, keyboard shortcuts, gestures, attachments, refresh and alerts | Release simulator build and Apple Distribution IPA for the App Store | The [iPhone suite](https://github.com/alvinhhh/spoke/actions/runs/52415840876/job/162139059259) passed on a7092f1e. [Inbox tests](../native/apple/MobileTests/InboxFlowTests.swift) cover late search results, reply identity, background saves and swipes. The IPA passed signature and profile checks. | Physical device, provider grants, locked launch, scheduling, Dynamic Type, VoiceOver and latency |
-| Android arm64 | Compose, JNI, Keystore, gestures, offline drafts, WorkManager and alerts | Signed APK for direct installation | 1,118 host tests, lint and native library checks passed. The APK signer matches the configured Google fingerprint and Microsoft callback. Earlier Android 16 emulator runs passed 13 tests on the standard build and 17 with the on-device writer. Tests requiring model files were skipped. | Register the release certificate with both providers, then test sign-in, upgrade, process death, background restrictions, TalkBack and latency on hardware |
-| Windows x64 | WinUI 3, DPAPI adapter, command palette, reply review and alerts | Unsigned per-user installer and portable ZIP | The installer matched all 535 ZIP files. 356 contract checks and 401 native library checks passed on macOS. The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52415840876/job/162139059799) built the MSVC client and passed the desktop walkthrough, MSIX extraction and test registration. | Direct install, upgrade and removal, redistribution terms, trusted signing, saved-account DPAPI, notifications, Narrator and latency on a Windows PC |
+| macOS arm64 | SwiftUI, keyboard navigation, inline replies, split view and follow-ups | Apple notarized the Developer ID app and disk image. Both have stapled tickets. Gatekeeper accepted the DMG and the app from the ZIP. | 1,004 local tests passed, including text selection after resizing. The [hosted suite](https://github.com/alvinhhh/spoke/actions/runs/52430013142/job/162186835527) passed 1,003 tests on 59e928c4. Return, the command palette and the reply button open the same editor. Tests cover account switching, caret position, Undo history, correct sending identity, draft recovery, double-clicking Done and keyboard focus. | Clean Mac install, provider grants, notifications, VoiceOver and latency during sync |
+| iOS arm64 | SwiftUI, keyboard shortcuts, gestures, attachments, refresh and alerts | Release simulator build and Apple Distribution IPA for the App Store | The [iPhone simulator](https://github.com/alvinhhh/spoke/actions/runs/52430013142/job/162186835461) passed 79 tests on 59e928c4. [Inbox tests](../native/apple/MobileTests/InboxFlowTests.swift) cover late search results, reply identity, background saves and swipes. The IPA passed signature and profile checks. | Physical device, provider grants, locked launch, scheduling, Dynamic Type, VoiceOver and latency |
+| Android arm64 | Compose, JNI, Keystore, gestures, offline drafts, WorkManager and alerts | Signed APK for direct installation | 1,118 host tests, [lint and native library checks](https://github.com/alvinhhh/spoke/actions/runs/52430013142/job/162186835062) passed. The APK signer matches the configured Google fingerprint and Microsoft callback. Earlier Android 16 emulator runs passed 13 tests on the standard build and 17 with the on-device writer. Tests requiring model files were skipped. | Register the release certificate with both providers, then test sign-in, upgrade, process death, background restrictions, TalkBack and latency on hardware |
+| Windows x64 | WinUI 3, DPAPI adapter, command palette, reply review and alerts | Unsigned per-user installer and portable ZIP | The installer matched all 535 ZIP files. The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52430013142/job/162186835566) passed 356 contract and 401 native library tests, the desktop walkthrough, MSIX registration, direct installation, recovery, repair and removal. The test profile survived uninstall. | Upgrade and removal on a clean PC, redistribution terms, trusted signing, saved-account DPAPI, notifications, Narrator and latency on hardware |
 
 [Build instructions](build.md) · [Mobile sign-in](mobile-authorization.md) · [Android tests](../native/android/README.md#checks) · [Windows installation](windows-installation.md) · [CI](../.github/workflows/ci.yml)
 
@@ -70,6 +70,7 @@ The hosted Mac runs used a 1024 × 674 window. Times are p95 in milliseconds dur
 
 | Build | Four-message thread | 120-message thread | Done | Undo |
 |---|---:|---:|---:|---:|
+| [59e928c4](https://github.com/alvinhhh/spoke/actions/runs/52430013117/job/162186834791) | 254.7 | 270.7 | 181.7 | 109.1 |
 | [a7092f1e](https://github.com/alvinhhh/spoke/actions/runs/52415840949/job/162139059627) | 230.7 | 214.1 | 149.8 | 94.5 |
 | [861a9d39](https://github.com/alvinhhh/spoke/actions/runs/52412467470/job/162127639185) | 176.6 | 228.0 | 141.9 | 88.4 |
 | [fa092875](https://github.com/alvinhhh/spoke/actions/runs/52391018847/job/162055285801) | 248.0 | 265.0 | 176.0 | 93.1 |
@@ -82,7 +83,7 @@ The hosted Mac runs used a 1024 × 674 window. Times are p95 in milliseconds dur
 | [1795a57b](https://github.com/alvinhhh/spoke/actions/runs/52317114253/job/161802123634) | 170.2 | 177.4 | — | — |
 | [e2a1a501](https://github.com/alvinhhh/spoke/actions/runs/52310855147) | 261.0 | 238.5 | 136.1 | 86.6 |
 
-On a7092f1e, opening a thread and marking it Done still took over 100 ms. Undo took 94.5 ms. The slowest of six local search queries took 147.0 ms. For the four-message thread, dispatch took 46.1 ms, Rust 0.8 ms and the binding 0.6 ms at p95. Response to first draw took 95.9 ms and the estimated wait from draw to display took 115.1 ms. Each interval has its own p95. Adding them would overstate total latency.
+On 59e928c4, the hosted Mac missed the 100 ms target for both thread sizes, Done and Undo during sync. The slowest of six local searches took 178.0 ms at p95. For the four-message thread, dispatch took 63.3 ms, Rust 0.7 ms and the binding 0.4 ms. Response to first draw took 156.6 ms and the estimated wait from draw to display took 114.7 ms. These percentiles come from different samples. Both launches reported high host load.
 
 ### iPhone simulator
 
@@ -114,6 +115,7 @@ The [Windows benchmark](windows-benchmark.md#windows-desktop-runs) used 50,000 m
 
 | Build | Four-message thread | Done | Undo | Submitted search | Typed search |
 |---|---:|---:|---:|---:|---:|
+| [59e928c4](https://github.com/alvinhhh/spoke/actions/runs/52430013109/job/162186834981) | 29.1–84.7 | 92.7 | 88.1 | 133.1 | 165.7 |
 | [cde49074](https://github.com/alvinhhh/spoke/actions/runs/52375990441/job/162004026773) | 62.5–92.9 | 92.7 | 82.3 | 122.0 | 154.4 |
 | [c08b3804](https://github.com/alvinhhh/spoke/actions/runs/52357295664/job/161939964274) | 37.9–96.7 | 101.0 | 99.2 | 145.2 | 169.7 |
 | [dbe54c32](https://github.com/alvinhhh/spoke/actions/runs/52348985002/job/161911400996) | 24.5–91.6 | 96.1 | 99.9 | 223.9 | 170.6 |
@@ -121,11 +123,13 @@ The [Windows benchmark](windows-benchmark.md#windows-desktop-runs) used 50,000 m
 | [3d9070a5](https://github.com/alvinhhh/spoke/actions/runs/52330441058/job/161847836077) | 58.2–101.6 | 93.2 | 83.4 | 135.7 | 171.6 |
 | [1795a57b](https://github.com/alvinhhh/spoke/actions/runs/52317114472/job/161802465536) | 70.7–111.6 | 104.5 | 92.9 | 169.6 | 170.7 |
 
-On cde49074, a single message took 58.5–90.3 ms. Done and Undo on a later page stayed below 87 ms. A 120-message conversation took 85.9–103.0 ms, so screen capture cannot establish whether it met the 100 ms target.
+On 59e928c4 the p95 upper bound for opening a thread ranged from 84.7 to 99.5 ms during sync. The longest conversation had 120 messages and took 32.9–91.4 ms. The VM met the visible response targets in both workloads. Undo restored the row before the database write and list refresh finished.
 
-The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52262894420/job/161620865991) logged SQLCipher `VirtualLock` failures (1453). Verify memory locking on a Windows PC before relying on it. The cache encryption tests cover files on disk.
+An [earlier Windows run](https://github.com/alvinhhh/spoke/actions/runs/52262894420/job/161620865991) logged SQLCipher `VirtualLock` failures (1453). Neither the [Windows suite](https://github.com/alvinhhh/spoke/actions/runs/52430013142/job/162186835566) nor the [50,000-message run](https://github.com/alvinhhh/spoke/actions/runs/52430013109/job/162186834981) on 59e928c4 logged this warning. Memory locking still needs a direct check on a Windows PC. The cache encryption tests cover files on disk.
 
 ## Release gates
+
+The first public download and App Store submission wait for all four builds. Record the source revision and checksum of each candidate. Verify the installed app, sign-in, inbox sync, reply, Undo, offline recovery and upgrade on each target. Repeat affected checks when a binary changes. A hosted test with development registrations cannot verify the provider callbacks in a signed download.
 
 - Complete [owner registration](registration.md) and test both providers with approved test accounts. Exercise sign-in denial, revoked grants, tenant restrictions, expired cursors, attachments, concurrent draft edits and sender selection. Delivery tests require explicit authorization and approved recipients.
 - Verify model access, retention, human access, training settings and consent separately for each permitted route. A successful browser callback grants no permission to forward messages. Keep unsupported routes closed.

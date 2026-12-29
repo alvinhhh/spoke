@@ -687,11 +687,15 @@ final class LinkedTextView: NSTextView {
               let container = textContainer, let layout = layoutManager else { return nil }
         if let size = measurements.first(where: { $0.width == width }) { return size }
         let original = container.size
+        // Before SwiftUI places a new reader, restoring a zero-width container
+        // throws away the layout we just measured. AppKit will track the final
+        // frame width. A live reader must keep its current hit-testing geometry.
+        let unplaced = bounds.size == .zero && window == nil && container.widthTracksTextView
         let proposed = NSSize(width: width, height: .greatestFiniteMagnitude)
         if proposed != original { container.size = proposed }
         layout.ensureLayout(for: container)
         let size = CGSize(width: width, height: ceil(layout.usedRect(for: container).height))
-        if proposed != original { container.size = original }
+        if !unplaced, proposed != original { container.size = original }
         if measurements.count == 2 { measurements.removeFirst() }
         measurements.append(size)
         return size

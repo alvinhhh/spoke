@@ -12,6 +12,8 @@ The table shows the slowest p95 upper bound in each category, in milliseconds. E
 
 | Build | Background sync | Open thread | Done | Undo | Search | Type to search |
 |---|---|---:|---:|---:|---:|---:|
+| [59e928c4](https://github.com/alvinhhh/spoke/actions/runs/52430013109/job/162186834981) | idle | 94.9 | 91.2 | 79.4 | 141.0 | 155.3 |
+| [59e928c4](https://github.com/alvinhhh/spoke/actions/runs/52430013109/job/162186834981) | sync | 99.5 | 92.7 | 88.1 | 133.1 | 165.7 |
 | [c08b3804](https://github.com/alvinhhh/spoke/actions/runs/52357295664/job/161939964274) | idle | 111.9 | 95.5 | 91.2 | 108.9 | 154.4 |
 | [c08b3804](https://github.com/alvinhhh/spoke/actions/runs/52357295664/job/161939964274) | sync | 117.7 | 101.0 | 99.2 | 145.2 | 169.7 |
 | [248fa6e9](https://github.com/alvinhhh/spoke/actions/runs/52340988698/job/161883978239) | idle | 111.5 | 93.2 | 85.8 | 122.7 | 160.1 |
@@ -34,6 +36,10 @@ The table shows the slowest p95 upper bound in each category, in milliseconds. E
 | [06a163a1](https://github.com/alvinhhh/spoke/actions/runs/52219091151/job/161490122448) | sync | 100.2 | 91.3 | 85.1 | 158.2 | 152.6 |
 
 Done archives a conversation. The table covers actions on the first page and later pages. On d760b370, opening a typical thread during sync took 36.3–117.2 ms at p95. Moving a conversation on a later page to Done took 25.4–101.9 ms. Both intervals include the 100 ms target. Undo restored all 120 conversations on each page in each run.
+
+The run on 59e928c4 used build `e4693e1b` and fixture `547b8cb4` on a Windows Server 2025 VM with four logical AMD EPYC 7763 processors, 16 GB of memory and a 64 Hz Hyper-V display at 100% scale. The first inbox appeared after 2,054.9 ms on the idle launch and 1,341.7 ms on the second launch, with 3,020 pages of background sync. Peak process memory was 237 MB and 285 MB respectively. Each workload ran once with animations off.
+
+During sync, the medium thread came closest to the 100 ms target at 25.2–99.5 ms. The first and later pages each restored all 120 rows on Undo. At p95, the row appeared within 88.1 ms. Confirming the write, reloading the page and waiting for the window to settle took up to 340.8 ms at p95.
 
 ## Previous compact runs
 

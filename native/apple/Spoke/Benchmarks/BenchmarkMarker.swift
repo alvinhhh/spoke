@@ -55,7 +55,9 @@ private final class PaintMonitor: PlatformView {
     private var drawn: UInt64 = 0
     private var trace: DisplayTrace?
     #if os(macOS)
-    private var observer: CFRunLoopObserver?
+    private var observers = [CFRunLoopObserver]()
+    private var waitingSince: UInt64?
+    private var cpuStart: UInt64?
     #endif
 
     func request(_ serial: Int) {
@@ -86,15 +88,36 @@ private final class PaintMonitor: PlatformView {
         display.add(to: .main, forMode: .common)
         #if os(macOS)
         trace = DisplayTrace(creationNs: creation, registeredNs: BenchmarkTiming.now)
-        // Observe the next sleep boundary without posting a task that wakes the
-        // main loop. The callback and presentation deadline still set the score.
-        observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue,
-                                                      false, Int.max) { [weak self] _, _ in
-            MainActor.assumeIsolated { self?.trace?.beforeWaitNs = BenchmarkTiming.now }
+        // Observe the edges of the wait without posting work that wakes the loop.
+        // Reading the thread clock separately distinguishes CPU use from wall time.
+        cpuStart = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        for (phase, order) in [(CFRunLoopActivity.beforeWaiting, Int.max), (.afterWaiting, Int.min)] {
+            let observer = CFRunLoopObserverCreateWithHandler(nil, phase.rawValue, true, order) {
+                [weak self] _, activity in
+                MainActor.assumeIsolated { self?.observe(activity, at: BenchmarkTiming.now) }
+            }
+            if let observer {
+                observers.append(observer)
+                CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+            }
         }
-        if let observer { CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes) }
+        if observers.count == 2 { trace?.runLoop = .init() }
         #endif
     }
+
+    #if os(macOS)
+    private func observe(_ phase: CFRunLoopActivity, at now: UInt64) {
+        guard cpuStart != nil else { return }
+        if phase == .beforeWaiting, trace?.beforeWaitNs == nil { trace?.beforeWaitNs = now }
+        if phase == .beforeWaiting {
+            waitingSince = now
+        } else if let start = waitingSince {
+            trace?.runLoop?.waitNs += now - start
+            trace?.runLoop?.wakeCount += 1
+            waitingSince = nil
+        }
+    }
+    #endif
 
     #if os(iOS)
     override func didMoveToWindow() {
@@ -134,6 +157,14 @@ private final class PaintMonitor: PlatformView {
         guard visibleInWindow() else { return }
         #endif
         let callback = BenchmarkTiming.now
+        #if os(macOS)
+        // Freeze at the first callback, including one that missed its deadline.
+        if let start = cpuStart {
+            let end = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            if end >= start { trace?.runLoop?.cpuNs = end - start }
+            cpuStart = nil
+        }
+        #endif
         let target = display.targetTimestamp
         let period = target - display.timestamp
         guard target.isFinite, target > 0, period > 0, period < 1 else {
@@ -163,20 +194,28 @@ private final class PaintMonitor: PlatformView {
         link?.invalidate()
         link = nil
         #if os(macOS)
-        if let observer { CFRunLoopObserverInvalidate(observer) }
-        observer = nil
+        observers.forEach { CFRunLoopObserverInvalidate($0) }
+        observers.removeAll(keepingCapacity: true)
+        waitingSince = nil
+        cpuStart = nil
         trace = nil
         #endif
     }
 }
 
 struct DisplayTrace: Encodable {
+    struct Loop: Encodable {
+        var waitNs: UInt64 = 0
+        var wakeCount = 0
+        var cpuNs: UInt64?
+    }
     struct Rejected: Encodable {
         let callbackNs: UInt64
         let predictedNs: UInt64?
     }
     let creationNs, registeredNs: UInt64
     var beforeWaitNs: UInt64?
+    var runLoop: Loop?
     var rejected = [Rejected]()
 }
 

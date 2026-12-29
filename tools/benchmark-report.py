@@ -150,7 +150,8 @@ def display_timing(sample):
     result = dict(drawToCallbackNs=callback - draw,
                   callbackToTargetNs=sample["visibleNs"] - sample["callbackNs"],
                   linkCreationNs=None, linkRegistrationNs=None, firstCallbackWaitNs=None,
-                  drawToWaitNs=None, rejectedCallbacks=None)
+                  drawToWaitNs=None, rejectedCallbacks=None, runLoopWaitNs=None,
+                  runLoopWakeCount=None, mainThreadCpuNs=None)
     if "display" not in sample:
         return result
     trace = sample["display"]
@@ -170,6 +171,18 @@ def display_timing(sample):
               "invalid rejected callback")
         previous = observed
     first = rejected[0]["callbackNs"] if rejected else callback
+    if "runLoop" in trace:
+        check(trace.get("beforeWaitNs", first) <= first, "wait after the first callback")
+        loop = trace["runLoop"]
+        check(isinstance(loop, dict) and {"wakeCount", "waitNs"} <= loop.keys(), "incomplete run loop record")
+        wakes, elapsed = number(loop, "wakeCount"), number(loop, "waitNs")
+        if wakes:
+            check("beforeWaitNs" in trace and trace["beforeWaitNs"] + elapsed <= first,
+                  "wait outside the first callback interval")
+        else:
+            check(elapsed == 0, "wait without a matching wake")
+        result.update(runLoopWakeCount=wakes, runLoopWaitNs=elapsed,
+                      mainThreadCpuNs=number(loop, "cpuNs") if "cpuNs" in loop else None)
     result.update(linkCreationNs=draw - creation, linkRegistrationNs=registered - draw,
                   firstCallbackWaitNs=first - registered, rejectedCallbacks=len(rejected))
     return result

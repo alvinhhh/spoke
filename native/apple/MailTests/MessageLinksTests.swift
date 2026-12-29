@@ -464,6 +464,34 @@ final class MessageLinksTests: XCTestCase {
         XCTAssertEqual(view.string, "Approved.")
     }
 
+    @MainActor func testNewReaderKeepsFirstLayoutAndTracksItsFinalWidth() throws {
+        let view = LinkedTextView.reader()
+        let container = try XCTUnwrap(view.textContainer)
+        let layout = try XCTUnwrap(view.layoutManager)
+        let text = String(repeating: "An update on the print run 📬. ", count: 40)
+        view.replaceMessage(LinkedText.baseText(text, regular: .systemFont(ofSize: 15)))
+        let narrow = try XCTUnwrap(view.measureMessage(width: 280))
+        XCTAssertEqual(container.size.width, narrow.width)
+        let wide = try XCTUnwrap(view.measureMessage(width: 620))
+        XCTAssertGreaterThan(narrow.height, wide.height)
+        // SwiftUI can pick an earlier proposal after probing a second width.
+        XCTAssertEqual(view.measureMessage(width: 280), narrow)
+        view.frame = NSRect(origin: .zero, size: narrow)
+        XCTAssertEqual(container.size.width, narrow.width)
+        layout.ensureLayout(for: container)
+        XCTAssertEqual(ceil(layout.usedRect(for: container).height), narrow.height)
+        let selection = (text as NSString).range(of: "run 📬")
+        view.setSelectedRange(selection)
+        let original = container.size
+        _ = try XCTUnwrap(view.measureMessage(width: 480))
+        XCTAssertEqual(container.size, original)
+        view.frame.size = wide
+        XCTAssertEqual(container.size.width, wide.width)
+        layout.ensureLayout(for: container)
+        XCTAssertEqual(ceil(layout.usedRect(for: container).height), wide.height)
+        XCTAssertEqual(view.selectedRange(), selection)
+    }
+
     @MainActor func testLinkLayoutProbesKeepSelectionAndHitTestingAtActualWidth() throws {
         let record = twoLinks()
         let review = try XCTUnwrap(LinkReview(record))

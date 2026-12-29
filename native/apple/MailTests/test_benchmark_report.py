@@ -106,6 +106,37 @@ class ReportTests(unittest.TestCase):
                 run["raw"][0]["display"] = trace | change
                 report.validate(run, True)
 
+    def test_run_loop_stops_at_first_callback_even_if_rejected(self):
+        run = receipt()
+        sample = run["raw"][0]
+        baseline = report.validate(run, True)[0]
+        self.assertIsNone(baseline["runLoopWaitNs"])
+        sample["display"] = dict(creationNs=1290, registeredNs=1301, beforeWaitNs=1303,
+                                 rejected=[dict(callbackNs=1310, predictedNs=1309)],
+                                 runLoop=dict(waitNs=7, wakeCount=2, cpuNs=1))
+        row = report.validate(run, True)[0]
+        self.assertEqual(row["visibleNs"], baseline["visibleNs"])
+        self.assertEqual((row["runLoopWaitNs"], row["runLoopWakeCount"], row["mainThreadCpuNs"]), (7, 2, 1))
+        for loop in (None, {}, dict(waitNs=0), dict(waitNs=8, wakeCount=1), dict(waitNs=1, wakeCount=0),
+                     dict(waitNs=0, wakeCount=-1), dict(waitNs=0, wakeCount=0, cpuNs=True)):
+            with self.subTest(loop=loop), self.assertRaises(ValueError):
+                sample["display"]["runLoop"] = loop
+                report.validate(run, True)
+        sample["display"].update(beforeWaitNs=1311, runLoop=dict(waitNs=0, wakeCount=0))
+        with self.assertRaises(ValueError):
+            report.validate(run, True)
+        # Older traces observed the first wait through the accepted callback.
+        del sample["display"]["runLoop"]
+        self.assertEqual(report.validate(run, True)[0]["drawToWaitNs"], 11)
+        del sample["display"]["beforeWaitNs"]
+        sample["display"]["runLoop"] = dict(waitNs=1, wakeCount=1)
+        with self.assertRaises(ValueError):
+            report.validate(run, True)
+        sample["display"]["runLoop"] = dict(waitNs=0, wakeCount=0)
+        row = report.validate(run, True)[0]
+        self.assertEqual(row["runLoopWaitNs"], 0)
+        self.assertIsNone(row["mainThreadCpuNs"])
+
     def test_half_open_intervals(self):
         run = receipt(sync=True)
         pages = run["backfill"]

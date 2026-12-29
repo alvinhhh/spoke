@@ -28,7 +28,7 @@ Spoke connects directly to your mail server. Search works offline. The mail cach
 ## Screenshots
 
 <p align="center">
-  <a href="./.github/readme/mac-reply-compact-dark.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@c8ce54840dbcdbc4db84330af519e67ad4d4238f/.github/readme/mac-reply-compact-dark.png" width="49%" alt="Replying from Work with the latest price above the editor on Mac"></a>
+  <a href="./.github/readme/mac-reply-compact-dark.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@79864e3a564849e9e2cac9b5109c87eed4f6a85c/.github/readme/mac-reply-compact-dark.png" width="49%" alt="Replying from Work with the latest price above the editor on Mac"></a>
   <a href="./.github/readme/windows-matched-price.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/windows-matched-price.png" width="49%" alt="A Windows search for 800 finds the estimate and shows the revised price"></a>
 </p>
 
@@ -101,6 +101,12 @@ Press <kbd>Enter</kbd> to open a conversation. Press it again to reply. In the e
 **Send & Done** moves the conversation to Done after the reply goes out. New replies return to the inbox. On Mac and Android, use the reply toolbar. On iPhone, Windows or a narrow Mac window, open the arrow beside **Send**. Pick a time first for **Schedule & Done**.
 
 [Undo send](docs/gallery.md#undo-send) reopens the draft. You have 10 seconds by default. Choose 5, 10, 20 or 30 seconds in **Settings**. To reschedule a reply, choose [Change time](docs/gallery.md#scheduled-mail) in the conversation. In **Outbox**, check the sending address and choose the message to edit.
+
+## Images and writing tools
+
+Spoke shows embedded images offline. For [remote images](docs/privacy.md#remote-content-and-read-receipts), choose **Load images once** or save an exception in the message. Remove exceptions in the mailbox's **Images** settings.
+
+Use an [on-device model](docs/device-model.md) or [connect a local server](docs/endpoints.md#use-a-local-model) such as Ollama or LM Studio. Writing tools are optional and configured per mailbox.
 
 ## Development
 

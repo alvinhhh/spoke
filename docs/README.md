@@ -19,7 +19,9 @@ Enable writing tools separately for each mailbox. Templates, summaries and searc
 
 [On-device drafting](device-model.md) uses Apple Intelligence on supported Apple devices, Phi Silica on eligible Windows PCs with the MSIX installed, or a local model in the optional Android build.
 
-[ChatGPT](chatgpt-api.md), [model endpoints](endpoints.md), [Claude Code](handoff-api.md) and [desktop pairing](pairing.md) are available only in tests with fictional mail. [Local Codex](local-codex.md) is disabled.
+To use Ollama, LM Studio or a compatible server with a connected mailbox, [set up a local model](endpoints.md#use-a-local-model). Each request shows which text will go to that server.
+
+[ChatGPT](chatgpt-api.md), remote model servers, [Claude Code](handoff-api.md) and [desktop pairing](pairing.md) are available only in tests with fictional mail. [Local Codex](local-codex.md) is disabled.
 
 ## Development
 

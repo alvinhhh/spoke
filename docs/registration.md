@@ -91,7 +91,7 @@ Test in the development project. An unverified project is limited to [100 users 
 
 | Where Gmail data goes | Plan |
 | --- | --- |
-| Only to the device, including a model that runs there. This is the current app. | Describe it in the submission and ask whether an assessment applies. Do not claim an exemption, or pay for an assessment, before Google answers. |
+| Only to the device, including a model that runs there with forwarding disabled. | Describe it in the submission and ask whether an assessment applies. Do not claim an exemption, or pay for an assessment, before Google answers. |
 | To a cloud model, directly or through another program on the computer | Assume an assessment. See [Cloud AI](#cloud-ai). |
 | Through a relay run by the project | Assume an assessment. Even a wake-up signal involves user data, because each [Gmail notification](https://developers.google.com/workspace/gmail/api/guides/push) contains the address. |
 | Through a relay that someone hosts themselves | They need their own Google project and build. Gmail [notifies only the project](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users/watch) that made the request. |
@@ -139,7 +139,7 @@ The [Microsoft API terms](https://learn.microsoft.com/en-us/legal/microsoft-apis
 
 ## Cloud AI
 
-**Open.** No real mail goes to a cloud model today. The ChatGPT and Claude Code features accept only the sample mailbox ([gate](../crates/plan/src/sample.rs)). Suggestions for real mail are written on the device.
+Spoke restricts connected mailboxes to on-device writing and [model servers on the same device](endpoints.md). A local server could forward requests elsewhere. Check its configuration before use. The ChatGPT and Claude Code features accept only the sample mailbox ([gate](../crates/plan/src/sample.rs)).
 
 - **Training is ruled out.** Google [prohibits](https://developers.google.com/workspace/workspace-api-user-data-developer-policy) training any model on Gmail data beyond that person's own. Microsoft's terms do not mention AI. They allow only what the customer has expressly permitted, so treat training the same way.
 - **Answering a request with Gmail data is unclear.** The same policy allows sending data out for a visible feature with consent, and names AI summaries as an approved use. Google's [FAQ](https://support.google.com/cloud/answer/13463817) allows only "personalized" models, which run on the device or are tailored to one person or organization. A general cloud model may not qualify.

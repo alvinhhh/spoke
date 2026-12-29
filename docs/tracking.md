@@ -1,6 +1,6 @@
 # Image loads and read receipts
 
-Incoming remote images remain blocked. Sending a read receipt is never automatic. An outgoing receipt request adds a standard Disposition-Notification-To header. The recipient or their mail software may decline. Requesting a receipt needs no service.
+Incoming [remote images](privacy.md#remote-content-and-read-receipts) are blocked by default. Sending a read receipt is never automatic. An outgoing receipt request adds a standard Disposition-Notification-To header. The recipient or their mail software may decline. Requesting a receipt needs no service.
 
 Both options start off. On Mac, open **Settings → Tracking** and choose a mailbox to set its defaults. For one message, use **More → Delivery options** in the composer.
 

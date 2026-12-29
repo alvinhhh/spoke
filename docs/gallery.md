@@ -104,7 +104,7 @@ Press **Enter** or **Return** in the reader to reply from the address that recei
 
 <p align="center">
   <a href="../.github/readme/mac-reply-history.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@c8ce54840dbcdbc4db84330af519e67ad4d4238f/.github/readme/mac-reply-history.png" width="49%" alt="A Work reply below both price quotes"></a>
-  <a href="../.github/readme/mac-reply-compact-dark.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@c8ce54840dbcdbc4db84330af519e67ad4d4238f/.github/readme/mac-reply-compact-dark.png" width="49%" alt="The latest message and the reply in a smaller window"></a>
+  <a href="../.github/readme/mac-reply-compact-dark.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@79864e3a564849e9e2cac9b5109c87eed4f6a85c/.github/readme/mac-reply-compact-dark.png" width="49%" alt="The latest message and the reply in a smaller window"></a>
 </p>
 
 <p align="center">
@@ -112,7 +112,7 @@ Press **Enter** or **Return** in the reader to reply from the address that recei
   <a href="../.github/readme/windows-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/windows-reply.png" width="45%" alt="The original quote and an inline reply from Work on Windows"></a>
 </p>
 
-[Cc and Bcc](../.github/readme/mac-reply-recipients.png) · [Reader](../.github/readme/mac-thread-light.png) · [Wide window](../.github/readme/mac-reply-wide-dark.png) · [Original on iPhone](../.github/readme/iphone-thread.png) · [Android in dark mode](../.github/readme/android-thread-dark.png)
+[Cc and Bcc](../.github/readme/mac-reply-recipients.png) · [Attachments](../.github/readme/mac-reply-files.png) · [Reader](../.github/readme/mac-thread-light.png) · [Wide window](../.github/readme/mac-reply-wide-dark.png) · [Original on iPhone](../.github/readme/iphone-thread.png) · [Android in dark mode](../.github/readme/android-thread-dark.png)
 
 <p align="center">
   <a href="../.github/readme/android-thread.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a76bcb51ab1ee4755e2c2a4e2d37622cc7540d3c/.github/readme/android-thread.png" width="31%" alt="A message with an attachment and the Reply and Forward controls"></a>

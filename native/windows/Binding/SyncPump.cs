@@ -9,7 +9,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     private sealed class Lane
     {
         public DateTimeOffset Next, Retry, Blocked, LastAttempt;
-        public bool Pulling, Checked;
+        public bool Pulling, Checked, Requested;
         public long Completed;
         public int Failures;
         public string? Problem;
@@ -64,7 +64,11 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     // Refresh, a returning network or a reconnect. A pause the provider asked for still holds.
     public void Request()
     {
-        foreach (var lane in lanes.Values) (lane.Next, lane.Retry, lane.Failures) = (default, default, 0);
+        foreach (var lane in lanes.Values)
+        {
+            lane.Requested = true;
+            (lane.Next, lane.Retry, lane.Failures) = (default, default, 0);
+        }
         // Whoever asked for mail does not wait for an alert.
         checking?.Cancel();
     }
@@ -78,12 +82,14 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             foreach (var id in lanes.Keys.Except(accounts.Select(a => a.Id)).ToArray()) lanes.Remove(id);
             foreach (var account in accounts.Where(a => !a.Sample))
             {
+                ct.ThrowIfCancellationRequested();
                 if (!lanes.TryGetValue(account.Id, out var lane)) lanes[account.Id] = lane = new();
                 var now = clock.GetUtcNow();
                 if (now < lane.Blocked) continue;
                 if (now < lane.Next && (now < lane.Retry || !await MailDue(account.Id, now)) &&
                     !await CheckReplies(account, lane, changed, ct)) continue;
                 lane.Checked = false;
+                lane.Requested = false;
                 lane.Pulling = true;
                 lane.Completed = 0;
                 try
@@ -199,17 +205,22 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                 if (result.Changed > 0) await changed();
             }
         }
-        catch (Exception e) when (e is not (OperationCanceledException or ObjectDisposedException))
+        // An individual token or engine operation can be canceled independently of the window.
+        catch (Exception e) when (e is not ObjectDisposedException && !(e is OperationCanceledException && ct.IsCancellationRequested))
         {
             problem = (e as MailException)?.Code ?? "unavailable";
         }
         var now = clock.GetUtcNow();
         lane.Problem = problem ?? outgoing;
-        lane.Failures = problem == null ? 0 : Math.Min(lane.Failures + 1, 6);
-        // Due mail is worth another attempt every minute. Everything else backs off to a quarter of an hour.
-        var wait = TimeSpan.FromSeconds(15 << lane.Failures);
-        lane.Next = now + (problem != null ? Shorter(wait, Longest) : more ? Soon : Interval);
-        lane.Retry = now + (problem != null ? Shorter(wait, TimeSpan.FromMinutes(1)) : Soon);
+        // A reconnect during this pull already requested the next tick. Don't replace
+        // it with the old connection's backoff. Provider pauses apply in either case.
+        if (!lane.Requested)
+        {
+            lane.Failures = problem == null ? 0 : Math.Min(lane.Failures + 1, 6);
+            var wait = TimeSpan.FromSeconds(15 << lane.Failures);
+            lane.Next = now + (problem != null ? Shorter(wait, Longest) : more ? Soon : Interval);
+            lane.Retry = now + (problem != null ? Shorter(wait, TimeSpan.FromMinutes(1)) : Soon);
+        }
         await Pause(account.Id, lane, problem == "rateLimited", now);
     }
 

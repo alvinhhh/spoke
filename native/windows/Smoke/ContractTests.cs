@@ -26,6 +26,7 @@ internal static class ContractTests
         ("grouped result pages", GroupedPages), ("list updates in place", InPlace), ("row place after Done and Undo", RowPlace),
         ("mailbox labels", Labels),
         ("sync progress without focus", SyncProgress), ("sync back-off", SyncBackOff), ("provider rate limit", RateLimit),
+        ("reconnect during sync", SyncReconnect), ("per-account sync cancellation", SyncAccountCancellation),
         ("sync overlap and cancellation", SyncOverlap), ("sign-in canceled after connect", ConnectRace),
         ("Google sign-in ends its session", GoogleSession), ("provider access pages", ProviderAccessPages),
         ("edits during a slow removal", SlowRemoval),
@@ -1228,6 +1229,50 @@ internal static class ContractTests
         var delay = new Provider { Sync = _ => throw new MailException("rateLimited"), RetryAfter = 30 };
         await delay.Tick(0, [Work]);
         That(delay.Pump.PausedUntil("w")?.ToUnixTimeSeconds() == Start + 30, "A small value is a delay");
+    }
+
+    private static async Task SyncReconnect()
+    {
+        var credential = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var provider = new Provider((_, _) => credential.Task);
+        provider.Outbox.Add(new("w", "d", "Quote", Start, "queued"));
+
+        var first = provider.Tick(0, [Work]);
+        That(provider.Pump.Syncing && !first.IsCompleted, "The mailbox is still refreshing");
+        provider.Pump.Request();
+        credential.SetException(new MailException("offline"));
+        That(await first == "" && provider.Outbox.Count == 1, "The old attempt did not send mail");
+        credential = new();
+        credential.SetResult("token w");
+        That(await provider.Tick(5, [Work]) == "w" && provider.Outbox.Count == 0,
+            "Reconnecting during a failed refresh leaves the next tick free to send");
+        That(await provider.Tick(5, [Work]) == "", "A single request does not start a refresh loop");
+
+        credential = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        provider.Pump.Request();
+        var limited = provider.Tick(0, [Work]);
+        provider.Pump.Request();
+        provider.RetryAfter = 30;
+        credential.SetException(new MailException("rateLimited"));
+        await limited;
+        credential = new();
+        credential.SetResult("token w");
+        provider.RetryAfter = null;
+        That(await provider.Tick(29, [Work]) == "" && await provider.Tick(1, [Work]) == "w",
+            "A pending refresh still observes the provider pause");
+    }
+
+    private static async Task SyncAccountCancellation()
+    {
+        var provider = new Provider((account, _) => account.Id == "w"
+            ? Task.FromCanceled<string>(new CancellationToken(true))
+            : Task.FromResult("token h"));
+        provider.Outbox.Add(new("h", "d1", "Quote", Start, "queued"));
+        That(await provider.Tick(0) == "h" && provider.Outbox.Count == 0,
+            "An interrupted sign-in to one account does not strand another account's mail");
+        That(provider.Pump.Problem("w") == "unavailable" && provider.Pump.Problem("h") == null,
+            "Only the interrupted account shows the problem");
+        That(!provider.Pump.Running && !provider.Pump.Syncing, "The next tick can start");
     }
 
     private static async Task SyncOverlap()

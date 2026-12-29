@@ -26,6 +26,7 @@ internal static class ContractTests
         ("grouped result pages", GroupedPages), ("list updates in place", InPlace), ("row place after Done and Undo", RowPlace),
         ("mailbox labels", Labels),
         ("sync progress without focus", SyncProgress), ("sync back-off", SyncBackOff), ("provider rate limit", RateLimit),
+        ("one delivery schedule per tick", SyncDeliverySchedule),
         ("reconnect during sync", SyncReconnect), ("per-account sync cancellation", SyncAccountCancellation),
         ("sync overlap and cancellation", SyncOverlap), ("sign-in canceled after connect", ConnectRace),
         ("Google sign-in ends its session", GoogleSession), ("provider access pages", ProviderAccessPages),
@@ -1124,6 +1125,9 @@ internal static class ContractTests
         public readonly Clock Clock = new(Start);
         public readonly List<string> Synced = [];
         public readonly List<Outgoing> Outbox = [];
+        public int Schedules;
+        public bool ScheduleUnavailable;
+        public readonly Dictionary<string, long> DeliveryHolds = [];
         public Func<string, SyncPage> Sync = _ => new(false, 0);
         public long? RetryAfter;
         public readonly Mail Mail;
@@ -1141,7 +1145,13 @@ internal static class ContractTests
                     Outbox.RemoveAll(o => o.AccountId == id && o.Due <= Clock.Now);
                     return page;
                 })
-                .On("outbox", r => Outbox.Where(o => o.AccountId == Field<string>(r, "accountId")).ToArray())
+                .On("deliverySchedule", _ =>
+                {
+                    Schedules++;
+                    if (ScheduleUnavailable) throw new MailException("unavailable");
+                    return Outbox.Where(o => o.State == "queued").GroupBy(o => o.AccountId)
+                        .ToDictionary(g => g.Key, g => Math.Max(g.Min(o => o.Due), DeliveryHolds.GetValueOrDefault(g.Key)));
+                })
                 .On("status", _ => new { conflicts = Array.Empty<object>(), failed = 0, incomplete = false, localAI = false,
                     offline = false, pending = 0, retryAfter = RetryAfter }));
             Pump = new(Mail, token ?? ((account, _) => Task.FromResult("token " + account.Id)), Clock);
@@ -1229,6 +1239,26 @@ internal static class ContractTests
         var delay = new Provider { Sync = _ => throw new MailException("rateLimited"), RetryAfter = 30 };
         await delay.Tick(0, [Work]);
         That(delay.Pump.PausedUntil("w")?.ToUnixTimeSeconds() == Start + 30, "A small value is a delay");
+    }
+
+    private static async Task SyncDeliverySchedule()
+    {
+        var provider = new Provider();
+        await provider.Tick(0);
+        That(provider.Schedules == 0, "A full refresh already attempts delivery");
+        provider.Outbox.Add(new("w", "d1", "Proof", Start, "queued"));
+        provider.Outbox.Add(new("h", "d2", "Quote", Start, "queued"));
+        provider.DeliveryHolds["w"] = Start + 10;
+        That(await provider.Tick(5) == "h" && provider.Schedules == 1,
+            "One schedule serves both mailboxes and respects an SMTP pause");
+        That(await provider.Tick(5) == "w" && provider.Schedules == 2,
+            "The first eligible tick sends the held message");
+        That(provider.Outbox.Count == 0, "No waiting mail remains");
+
+        provider = new Provider { ScheduleUnavailable = true };
+        await provider.Tick(0, [Work]);
+        That(await provider.Tick(10, [Work, Home]) == "h" && provider.Schedules == 1,
+            "A missing schedule leaves the next account's regular refresh intact");
     }
 
     private static async Task SyncReconnect()

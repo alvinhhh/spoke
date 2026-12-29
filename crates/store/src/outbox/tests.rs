@@ -3283,6 +3283,32 @@ mod send_claims {
     }
 
     #[test]
+    fn delivery_wakeup_follows_the_next_eligible_ticket() {
+        let mut m = mailbox();
+        assert_eq!(m.next_send_at().unwrap(), None);
+        for id in ["a", "b"] {
+            let d = draft(id, id);
+            compose(&m, &d);
+            m.queue(&d, 100).unwrap();
+        }
+        assert_eq!(m.next_send_at().unwrap(), Some(110));
+        let first = m.claim(110).unwrap().unwrap();
+        m.settle(&first, SendOutcome::Retry { at: 220 }).unwrap();
+        assert_eq!(m.next_send_at().unwrap(), Some(110));
+        let other = m.claim(110).unwrap().unwrap();
+        assert_ne!(first.internet_id, other.internet_id);
+        assert_eq!(m.next_send_at().unwrap(), Some(220));
+        m.settle(&other, SendOutcome::Unknown).unwrap();
+        reopen(&m);
+        assert_eq!(m.next_send_at().unwrap(), Some(220));
+        assert!(m.claim(219).unwrap().is_none());
+        let retry = m.claim(220).unwrap().unwrap();
+        assert_eq!(retry.internet_id, first.internet_id);
+        m.settle(&retry, SendOutcome::Submitted).unwrap();
+        assert_eq!(m.next_send_at().unwrap(), None);
+    }
+
+    #[test]
     fn an_expired_preflight_yields_the_schedule_only_to_a_fresh_claim() {
         for swept in [false, true] {
             let mut m = mailbox();

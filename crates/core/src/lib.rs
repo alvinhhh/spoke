@@ -1109,6 +1109,15 @@ impl Engine {
                 state.draft_changed(&draft);
                 return value(&queued);
             }
+            DeliverySchedule => {
+                let mut schedule = BTreeMap::new();
+                for m in state.store.iter() {
+                    if let Some(at) = online::next_send_at(m)? {
+                        schedule.insert(&m.account.id, at);
+                    }
+                }
+                return value(&schedule);
+            }
             Outbox { account_id } => {
                 let mut items = vec![];
                 for m in state.boxes(account_id.as_deref())? {
@@ -1167,9 +1176,13 @@ impl Engine {
                 let m = state.store.mailbox(&account_id)?;
                 let (part, offline) = m.status()?;
                 let (pending, failed) = m.pending_counts()?;
-                return Ok(
-                    json!({"addressChange":online::address_offer(m)?,"incomplete":part,"offline":offline,"pending":pending,"failed":failed,"lostEdits":m.lost_edits()?,"conflicts":m.conflicts()?,"localAI":assistant::enabled(m)?,"deviceModel":device_model::enabled(m)?,"retryAfter":m.get::<i64>("retryAfter")?,"outgoingError":m.get::<String>("outgoingError")?}),
-                );
+                return Ok(json!({
+                    "addressChange":online::address_offer(m)?,"incomplete":part,"offline":offline,
+                    "pending":pending,"failed":failed,"lostEdits":m.lost_edits()?,"conflicts":m.conflicts()?,
+                    "localAI":assistant::enabled(m)?,"deviceModel":device_model::enabled(m)?,
+                    "retryAfter":m.get::<i64>("retryAfter")?,"outgoingError":m.get::<String>("outgoingError")?,
+                    "nextSendAt":online::next_send_at(m)?
+                }));
             }
             DismissLostEdits { account_id } => {
                 state.store.mailbox(&account_id)?.dismiss_lost()?;

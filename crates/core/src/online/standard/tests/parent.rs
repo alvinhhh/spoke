@@ -116,7 +116,15 @@ fn a_waiting_reply_goes_out_whatever_becomes_of_its_parent() {
             draft.revision = 1;
             m.save(&draft, now() - 50).unwrap();
             m.queue(&draft, now() - 30).unwrap();
-            m.set("smtpRetryAfter", &(now() + 600)).unwrap();
+            let resume = now() + 600;
+            m.set("smtpRetryAfter", &resume).unwrap();
+            assert_eq!(crate::online::next_send_at(m).unwrap(), Some(resume));
+            m.set("retryAfter", &(resume + 30)).unwrap();
+            assert_eq!(crate::online::next_send_at(m).unwrap(), Some(resume + 30));
+            m.clear("retryAfter").unwrap();
+            m.set("outgoingError", &"smtpLogin").unwrap();
+            assert_eq!(crate::online::next_send_at(m).unwrap(), None);
+            m.clear("outgoingError").unwrap();
         }
         refresh(&app, &id, change, &sent);
         assert!(sent.lock().unwrap().is_empty());

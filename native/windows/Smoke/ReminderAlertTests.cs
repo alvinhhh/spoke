@@ -773,7 +773,8 @@ internal static class ReminderAlertTests
         {
             Engine = new(new Script().On("accounts", _ => Accounts)
                 .On("reminderAlerts", r => r.GetProperty("action").GetString() == "list" ? new { mailboxes = Mailboxes } : null)
-                .On("outbox", r => Outbox.Where(o => o.AccountId == r.GetProperty("accountId").GetString()).ToArray())
+                .On("deliverySchedule", _ => Outbox.Where(o => o.State == "queued").GroupBy(o => o.AccountId)
+                    .ToDictionary(g => g.Key, g => g.Min(o => o.Due)))
                 .On("status", _ => new { failed = 0, incomplete = false, localAI = false, offline = false, pending = 0, retryAfter = RetryAfter })
                 .On("sync", _ => Sync()).On("syncStandard", _ => Sync())
                 .On("checkReplies", r => Check(r.GetProperty("accountId").GetString()!)));
@@ -843,7 +844,7 @@ internal static class ReminderAlertTests
             """{"op":"checkReplies","accountId":"graph-1","token":"made up for graph-1"}""",
             """{"op":"checkReplies","accountId":"imap-1","appPassword":"made up for imap-1"}""",
             """{"op":"checkReplies","accountId":"pop3-1","appPassword":"made up for pop3-1"}"""]), "Each mailbox with its own secret and nothing else");
-        That(window.Engine.Calls.All(c => c.Op is "accounts" or "reminderAlerts" or "outbox" or "status" or "checkReplies"), "Nothing sends, uploads or syncs");
+        That(window.Engine.Calls.All(c => c.Op is "accounts" or "reminderAlerts" or "deliverySchedule" or "status" or "checkReplies"), "Nothing sends, uploads or syncs");
     }
 
     private static async Task ReplyBounds()

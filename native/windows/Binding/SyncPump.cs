@@ -79,6 +79,20 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         Running = true;
         try
         {
+            // Read one set of eligible deadlines only when the regular pull is not due.
+            Dictionary<string, long>? schedule = null;
+            async Task<bool> MailDue(string id, DateTimeOffset at)
+            {
+                if (schedule == null)
+                {
+                    try { schedule = await mail.DeliverySchedule(); }
+                    // A failed early wake must not skip another mailbox's regular sync.
+                    catch (MailException) { schedule = []; }
+                    ct.ThrowIfCancellationRequested();
+                }
+                return schedule.TryGetValue(id, out var due) && due <= at.ToUnixTimeSeconds();
+            }
+
             foreach (var id in lanes.Keys.Except(accounts.Select(a => a.Id)).ToArray()) lanes.Remove(id);
             foreach (var account in accounts.Where(a => !a.Sample))
             {
@@ -104,9 +118,6 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         }
         finally { Running = false; }
     }
-
-    private async Task<bool> MailDue(string accountId, DateTimeOffset now) =>
-        (await mail.Outbox(accountId)).Any(o => o.State == "queued" && o.Due <= now.ToUnixTimeSeconds());
 
     // Receives only, on account of a waiting alert. The next sync keeps its time, its backoff and its reported problem,
     // because this neither sends nor applies anything. Returns whether Request interrupted it, so that a sync follows at once.

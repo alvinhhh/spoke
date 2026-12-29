@@ -428,6 +428,8 @@ public sealed partial class Mail : IAsyncDisposable
         int? undoSeconds = null) =>
         Call<Outgoing>(new { op = "queueAndDone", draft, sender, expectedRevision, acknowledgeMissing,
             undoSeconds = draft.SendAt == null ? undoSeconds : null }, lane: edits);
+    internal Task<Dictionary<string, long>> DeliverySchedule() =>
+        Call<Dictionary<string, long>>(new { op = "deliverySchedule" });
     public Task<Outgoing[]> Outbox(string? accountId = null) => Call<Outgoing[]>(new { op = "outbox", accountId });
     public async Task<Draft> CancelSend(Outgoing item)
     {

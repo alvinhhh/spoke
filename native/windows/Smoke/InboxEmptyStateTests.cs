@@ -110,7 +110,7 @@ internal static class InboxEmptyStateTests
     private static async Task Syncing()
     {
         var clock = new Clock(1_800_000_000);
-        var engine = new Recorder(new Script().On("sync", _ => new SyncPage(false, 0)).On("outbox", _ => Array.Empty<Outgoing>())
+        var engine = new Recorder(new Script().On("sync", _ => new SyncPage(false, 0)).On("deliverySchedule", _ => new Dictionary<string, long>())
             .On("status", _ => new MailStatus(0, false, false, false, 0, null)));
         await using var mail = new Mail(engine);
         var pump = new SyncPump(mail, (_, _) => Task.FromResult("token"), clock);
@@ -126,7 +126,7 @@ internal static class InboxEmptyStateTests
 
         clock.Now += 10;
         await pump.Run([Work], () => Task.CompletedTask, default);
-        That(engine.Count("outbox") == 1 && engine.Count("sync") == 1 && started == 1 && pump.Revision == revision,
+        That(engine.Count("deliverySchedule") == 1 && engine.Count("outbox") == 0 && engine.Count("sync") == 1 && started == 1 && pump.Revision == revision,
             "looking for due mail is not a sync, so an answer stays valid");
     }
 }

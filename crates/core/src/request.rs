@@ -264,6 +264,7 @@ pub enum Request {
     Outbox {
         account_id: Option<String>,
     },
+    DeliverySchedule,
     RescheduleSend {
         account_id: String,
         draft_id: String,

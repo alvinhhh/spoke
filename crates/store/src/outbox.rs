@@ -759,6 +759,18 @@ impl Mailbox {
             state: "queued".into(),
         })
     }
+    /// Earliest queued attempt this mailbox can claim, including preflight backoff.
+    /// Only claim() may actually start delivery.
+    pub fn next_send_at(&self) -> Result<Option<i64>> {
+        Ok(self.db.query_row(
+            "SELECT min(max(o.due,coalesce(a.retry_at,0))) FROM outbox o
+             JOIN origins s ON s.id=o.id LEFT JOIN attempts a ON a.internet_id=o.internet_id
+             WHERE o.state='queued' AND o.owner=?1",
+            [&self.generation],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn outbox(&self) -> Result<Vec<Outbox>> {
         // Match filing to this queue ticket and revision. A new attempt can reuse the draft ID.
         // Keep message bodies and attachments out of the mailbox overview.

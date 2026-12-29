@@ -51,6 +51,13 @@ fn immediate_send_uses_the_selected_undo_time_even_after_reopening() {
         let start = due - seconds.unwrap_or(10);
         assert!((before..=spoke_core::now()).contains(&start));
         assert_eq!(queued["doneAfterSend"], op == "queueAndDone");
+        let status = |id| call(&app, json!({"op":"status", "accountId":id})).unwrap();
+        assert_eq!(status("work")["nextSendAt"], due);
+        assert!(status("personal")["nextSendAt"].is_null());
+        assert_eq!(
+            call(&app, json!({"op":"deliverySchedule"})).unwrap(),
+            json!({"work":due})
+        );
         drop(app);
         let mut store = Store::open(dir.path(), &KEY).unwrap();
         let m = store.mailbox_mut("work").unwrap();

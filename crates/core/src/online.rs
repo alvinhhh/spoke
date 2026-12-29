@@ -430,6 +430,21 @@ fn record_refresh(m: &Mailbox, result: &Result<Value>) -> Result<()> {
     Ok(())
 }
 
+/// Return only a wake time. A rejected SMTP login needs a new credential,
+/// and an incoming refresh may still be useful during an SMTP pause.
+pub(super) fn next_send_at(m: &Mailbox) -> Result<Option<i64>> {
+    let Some(due) = m.next_send_at()? else {
+        return Ok(None);
+    };
+    if m.get::<String>("outgoingError")?.as_deref() == Some("smtpLogin") {
+        return Ok(None);
+    }
+    Ok(Some(
+        due.max(m.get::<i64>("retryAfter")?.unwrap_or(0))
+            .max(m.get::<i64>("smtpRetryAfter")?.unwrap_or(0)),
+    ))
+}
+
 impl State {
     // An expired cursor, a throttle or a failed refresh can change what the
     // user should see without returning any new messages.

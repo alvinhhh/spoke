@@ -1,24 +1,47 @@
 # Composer endpoints
 
 The native command uses `op: "endpoint"`, an `accountId` and an `action`. Run it on a worker.
-Only sample mailboxes are eligible. Use fictional content in drafts, instructions and edits too.
-The engine can check mailbox provenance, but it cannot tell whether a person pasted real mail.
-Keep this route disabled for real mail until the provider and data-use review is complete.
+Connected mailboxes can use a model running on the same computer. Choose a trusted local
+daemon with forwarding disabled. Remote endpoints are limited to sample mailboxes. Use
+fictional content there, including drafts, instructions and edits. The engine cannot tell
+whether a person pasted real mail.
 
 An endpoint has a `provider`, a `baseUrl` and a `model`. The built-in providers are
 `openai`, `anthropic`, `gemini`, `mistral`, `xai`, `deepseek`, `ollama` and `lmStudio`.
 Omit the base for a built-in provider. For `openaiCompatible` or `anthropicCompatible`, supply
 the API prefix. A bare origin defaults to `/v1`. Remote bases require HTTPS.
-`loopback` describes the first connection. Even a local daemon can forward text and incur
-charges. This command offers no verified on-device mode.
+
+For connected mailboxes, choose Ollama, LM Studio or a compatible API on loopback.
+Spoke converts `localhost` to `127.0.0.1` before connecting. It accepts literal loopback
+addresses (`127.0.0.0/8` or `[::1]`) without DNS, proxies or redirects. Private network
+addresses and other hostnames are ineligible, even over HTTPS. Model names containing
+`:cloud` or `-cloud` are rejected on loopback.
+
+`loopback` describes the first connection. A local daemon can forward text and incur
+charges. Spoke cannot verify its configuration. Do not use a forwarding service with
+connected mail. The [provider review requirements](registration.md#cloud-ai) also apply
+to cloud processing through another program. Obtain separate permission for writing in
+each mailbox. Mail access alone does not grant permission for model processing.
+
+## Use a local model
+
+1. Start a model server on the device running Spoke. For Ollama, [disable cloud features](https://docs.ollama.com/faq#how-can-i-disable-ollama-cloud-features) with `OLLAMA_NO_CLOUD=1` in the server environment and restart it. Run `ollama list` to find an installed model.
+2. In Settings, select the mailbox and open the local model settings. Choose the server, then select an installed model. A phone's localhost refers to the phone itself.
+3. In a draft, choose the local model from the writing tools. Review the text and the destination before approving the request. Edit the result before inserting it.
+
+Disconnect a server in the same mailbox's settings. If an old selection points outside the device, replace or remove it there.
 
 ## Setup and vault access
 
-1. Call `status` to read `eligible`, `sampleOnly`, `enabled`, `endpoint`, `endpointId` and
-   `loopback`. The endpoint and ID are null until configured. Mail works without setup.
+1. Call `status` before setup. A connected mailbox has `localOnly: true`. With no selection
+   or a loopback endpoint it has `eligible: true` and `sampleOnly: false`. A remote selection
+   has `eligible: false`, `sampleOnly: true` and `enabled: false` on a connected mailbox.
+   Sample mailboxes retain `sampleOnly: true` and `localOnly: false` for all endpoints.
+   The `endpoint` and `endpointId` are null until configured. Mail works without setup.
 2. Call `inspect` with an `endpoint` to validate a candidate without connecting. The model
    may be empty. The same fields describe the canonical candidate. Here `enabled` means it
-   matches the saved selection. Show the mailbox, provider, canonical base and possible charges.
+   matches the saved selection and is eligible. Stop before vault access or discovery if
+   ineligible. Show the mailbox, provider, canonical base, forwarding risk and possible charges.
 3. Optionally offer `discover` on explicit request. Supply the inspected `endpoint`,
    `endpointId`, `apiKey` and both confirmations. This makes one model-list request without mail.
    The result contains `models` and `endpointId`. Discard it if the user changed endpoints.

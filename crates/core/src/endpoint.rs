@@ -6,7 +6,7 @@ use crate::device_model::{
     review,
 };
 use pending::{Pending, Stage, Ticket};
-use route::{Backend, Network, Route, confirm};
+use route::{Backend, Network, Route};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -149,8 +149,9 @@ impl Service {
                 confirm_cloud,
                 confirm_billing,
             } => {
-                confirm(m, confirm_cloud, confirm_billing)?;
-                Route::new(m, endpoint.validated()?)?.save(m)?;
+                let route = Route::new(m, endpoint.validated()?)?;
+                route.confirm(m, confirm_cloud, confirm_billing)?;
+                route.save(m)?;
                 self.forget(&account_id);
                 Route::status(m, None)
             }
@@ -166,15 +167,15 @@ impl Service {
                 confirm_cloud,
                 confirm_billing,
             } => {
-                confirm(m, confirm_cloud, confirm_billing)?;
                 let route = Route::new(m, endpoint.validated_for_discovery()?)?;
+                route.confirm(m, confirm_cloud, confirm_billing)?;
                 route.verify(&endpoint_id)?;
                 drop(state);
                 let models = backend.models(&route.endpoint, api_key, cancel)?;
                 let state = engine.lock()?;
                 check(cancel)?;
                 let m = state.store.mailbox(&account_id)?;
-                confirm(m, confirm_cloud, confirm_billing)?;
+                route.confirm(m, confirm_cloud, confirm_billing)?;
                 Route::new(m, route.endpoint)?.verify(&endpoint_id)?;
                 Ok(json!({"endpointId": endpoint_id, "models": models}))
             }
@@ -218,8 +219,8 @@ impl Service {
                 let mut ticket = self.pending.take(&account_id, &request_id, |s| {
                     matches!(s, Stage::Preview(..))
                 })?;
-                confirm(m, confirm_cloud, confirm_billing)?;
                 let route = Route::selected(m)?;
+                route.confirm(m, confirm_cloud, confirm_billing)?;
                 route.verify(&endpoint_id)?;
                 let (order, digest) = ticket.start(cancel)?;
                 let prompt = {

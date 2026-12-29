@@ -38,7 +38,8 @@ fn decode(mut input: Value) -> serde_json::Result<Command> {
 
 #[derive(Default)]
 struct Script<'a> {
-    discovery: bool,
+    discovery: Option<&'a str>,
+    keyless: bool,
     approved: Option<&'a Value>,
     answer: Option<Result<&'a str>>,
     during: Option<&'a dyn Fn()>,
@@ -52,9 +53,12 @@ impl Backend for Script<'_> {
         key: Zeroizing<String>,
         _: &Cancel,
     ) -> Result<Vec<String>> {
-        assert!(self.discovery && !self.called.replace(true));
-        assert_eq!(endpoint.base_url, "https://demo.example/api");
-        assert_eq!(key.as_str(), KEY);
+        assert!(!self.called.replace(true));
+        assert_eq!(
+            endpoint.base_url,
+            self.discovery.expect("unexpected discovery")
+        );
+        assert_eq!(key.as_str(), if self.keyless { "" } else { KEY });
         Ok(vec!["test".into()])
     }
 
@@ -71,7 +75,7 @@ impl Backend for Script<'_> {
         assert_eq!(json!(endpoint), preview["endpoint"]);
         assert_eq!(system, preview["instructions"]);
         assert_eq!(user, preview["prompt"]);
-        assert_eq!(key.as_str(), KEY);
+        assert_eq!(key.as_str(), if self.keyless { "" } else { KEY });
         if let Some(during) = self.during {
             during();
         }
@@ -85,6 +89,11 @@ impl App {
         let engine = Engine::open(dir.path(), &[23; 32]).unwrap();
         engine.execute(Request::Sample).unwrap();
         Self { engine, _dir: dir }
+    }
+
+    fn connect(&self, account: &str) {
+        let mut state = self.engine.lock().unwrap();
+        state.store.mailbox_mut(account).unwrap().account.sample = false;
     }
 
     fn run(&self, input: Value) -> Result<Value> {
@@ -170,7 +179,7 @@ fn inspect_and_discovery_are_bound_to_provider_base_and_mailbox_before_setup() {
     let mut discover = json!({"accountId":"work","action":"discover","endpoint":endpoint,"endpointId":candidate["endpointId"],
         "confirmCloud":true,"confirmBilling":true,"apiKey":KEY});
     let script = Script {
-        discovery: true,
+        discovery: Some("https://demo.example/api"),
         ..Default::default()
     };
     let found = app.with(discover.clone(), &script).unwrap();
@@ -403,39 +412,164 @@ fn cancel_disconnect_replacement_and_expiry_discard_pending_work() {
 }
 
 #[test]
-fn loopback_also_requires_sample_mail_and_both_confirmations() {
+fn connected_loopback_requires_both_confirmations_and_exact_review() {
     let app = App::new();
+    app.connect("work");
+    let empty = app.run(json!({"action":"status"})).unwrap();
+    assert_eq!(empty["eligible"], true);
+    assert_eq!(empty["enabled"], false);
+    assert_eq!(empty["localOnly"], true);
+    assert_eq!(empty["sampleOnly"], false);
+    let endpoint = json!({"provider":"openaiCompatible","baseUrl":"http://LOCALHOST:11434"});
+    let inspected = app
+        .run(json!({"action":"inspect","endpoint":endpoint}))
+        .unwrap();
+    assert_eq!(
+        inspected["endpoint"]["baseUrl"],
+        "http://127.0.0.1:11434/v1"
+    );
+    assert_eq!(inspected["loopback"], true);
+    let discover = json!({"action":"discover","endpoint":endpoint,"endpointId":inspected["endpointId"],
+        "confirmCloud":true,"confirmBilling":true});
     let mut local = setup();
-    local["endpoint"] = json!({"provider":"ollama","model":"small"});
-    let status = app.run(local.clone()).unwrap();
-    assert_eq!(status["loopback"], true);
+    local["endpoint"] = endpoint;
+    local["endpoint"]["model"] = "test".into();
+    for field in ["confirmCloud", "confirmBilling"] {
+        for mut action in [local.clone(), discover.clone()] {
+            action[field] = false.into();
+            assert_eq!(app.run(action), Err(Error::Denied));
+        }
+    }
+    let discovery = Script {
+        discovery: Some("http://127.0.0.1:11434/v1"),
+        keyless: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        app.with(discover, &discovery).unwrap()["models"],
+        json!(["test"])
+    );
+    assert_eq!(app.run(json!({"action":"status"})).unwrap(), empty);
+    let mut cloud = local.clone();
+    cloud["endpoint"]["model"] = "test:cloud".into();
+    assert_eq!(app.run(cloud), Err(Error::Invalid));
+    let status = app.run(local).unwrap();
+    assert_eq!(status["endpointId"], inspected["endpointId"]);
+    assert_eq!(status["eligible"], true);
+    assert_eq!(status["enabled"], true);
+    assert_eq!(status["localOnly"], true);
+    assert_eq!(status["sampleOnly"], false);
     let draft = app.reply();
     for field in ["confirmCloud", "confirmBilling"] {
-        let mut missing = local.clone();
-        missing[field] = false.into();
-        assert_eq!(app.run(missing), Err(Error::Denied));
-        let mut denied = submit(&app.preview(&draft), &draft);
+        let preview = app.preview(&draft);
+        let mut denied = submit(&preview, &draft);
         denied[field] = false.into();
         assert_eq!(app.run(denied), Err(Error::Denied));
+        assert_eq!(app.run(submit(&preview, &draft)), Err(Error::Unavailable));
     }
+    let mut changed = submit(&app.preview(&draft), &draft);
+    changed["draft"]["body"] = "Edited after review".into();
+    assert_eq!(app.run(changed), Err(Error::Conflict));
     let preview = app.preview(&draft);
-    app.engine
-        .lock()
-        .unwrap()
-        .store
-        .mailbox_mut("work")
-        .unwrap()
-        .account
-        .sample = false;
-    let view = app.run(json!({"action":"status"})).unwrap();
-    assert_eq!(view["eligible"], false);
-    assert_eq!(view["enabled"], false);
-    assert_eq!(app.run(submit(&preview, &draft)), Err(Error::Denied));
-    assert_eq!(app.run(local.clone()), Err(Error::Denied));
-    assert_eq!(app.run(setup()), Err(Error::Denied));
+    assert_eq!(preview["loopback"], true);
+    assert_eq!(preview["sourceIds"], json!(["plan-0", "plan-1"]));
+    let mut request = submit(&preview, &draft);
+    request.as_object_mut().unwrap().remove("apiKey");
+    let script = Script {
+        approved: Some(&preview),
+        keyless: true,
+        answer: Some(Ok("I agree.")),
+        ..Default::default()
+    };
+    let proposal = app.with(request, &script).unwrap();
+    assert_eq!(proposal["sourceIds"], preview["sourceIds"]);
+    let updated = app.run(accept(&proposal, &draft)).unwrap();
+    assert_eq!(updated["revision"], draft.revision + 1);
+    assert_eq!(updated["body"], proposal["text"]);
+    assert_eq!(app.run(accept(&proposal, &draft)), Err(Error::Unavailable));
+    assert_eq!(app.run(json!({"action":"disconnect"})).unwrap(), empty);
+}
+
+#[test]
+fn connected_accounts_cannot_use_remote_candidates_or_saved_routes() {
+    let app = App::new();
+    let saved = app.run(setup()).unwrap();
+    assert_eq!(saved["sampleOnly"], true);
+    assert_eq!(saved["localOnly"], false);
+    let draft = app.reply();
+    let proposal = app.answer(&app.preview(&draft), &draft, "Agreed.");
+    let second = app.reply();
+    let preview = app.preview(&second);
+    app.connect("work");
+    let status = app.run(json!({"action":"status"})).unwrap();
+    assert_eq!(status["eligible"], false);
+    assert_eq!(status["enabled"], false);
+    assert_eq!(status["localOnly"], true);
+    assert_eq!(app.run(submit(&preview, &second)), Err(Error::Denied));
+    assert_eq!(app.run(accept(&proposal, &draft)), Err(Error::Denied));
+    let request =
+        json!({"action":"preview","draft":draft,"task":"write","endpointId":saved["endpointId"]});
+    assert_eq!(app.run(request), Err(Error::Denied));
+    for endpoint in [
+        setup()["endpoint"].clone(),
+        json!({"provider":"openaiCompatible","baseUrl":"https://localhost.example/v1","model":"test"}),
+        json!({"provider":"anthropicCompatible","baseUrl":"https://192.168.1.4","model":"test"}),
+    ] {
+        let candidate = app
+            .run(json!({"action":"inspect","endpoint":endpoint}))
+            .unwrap();
+        assert_eq!(candidate["eligible"], false);
+        assert_eq!(candidate["enabled"], false);
+        assert_eq!(candidate["sampleOnly"], true);
+        let mut action = setup();
+        action["endpoint"] = endpoint;
+        assert_eq!(app.run(action.clone()), Err(Error::Denied));
+        action["action"] = "discover".into();
+        action["endpointId"] = candidate["endpointId"].clone();
+        assert_eq!(app.run(action), Err(Error::Denied));
+    }
+    let mut local = setup();
+    local["endpoint"] = json!({"provider":"ollama","model":"small"});
+    assert_eq!(app.run(local).unwrap()["enabled"], true);
+}
+
+#[test]
+fn connected_mailboxes_cannot_share_loopback_bindings_or_approvals() {
+    let app = App::new();
+    let mut local = setup();
+    local["endpoint"] = json!({"provider":"lmStudio","model":"small"});
+    let sample = app
+        .run(json!({"action":"inspect","endpoint":local["endpoint"]}))
+        .unwrap();
+    assert_eq!(sample["sampleOnly"], true);
+    assert_eq!(sample["localOnly"], false);
+    app.connect("work");
+    app.connect("personal");
+    let work = app.run(local.clone()).unwrap();
+    local["accountId"] = "personal".into();
+    let personal = app.run(local.clone()).unwrap();
+    assert_ne!(work["endpointId"], personal["endpointId"]);
     local["action"] = "discover".into();
-    local["endpointId"] = status["endpointId"].clone();
-    assert_eq!(app.run(local), Err(Error::Denied));
+    local["endpointId"] = work["endpointId"].clone();
+    assert_eq!(app.run(local), Err(Error::Conflict));
+
+    let draft = app.reply();
+    let wrong = json!({"action":"preview","accountId":"personal","draft":draft,
+        "endpointId":personal["endpointId"],"task":"write"});
+    assert_eq!(
+        app.run(wrong),
+        Err(Error::Store(spoke_store::Error::WrongAccount))
+    );
+    let preview = app.preview(&draft);
+    let mut wrong = submit(&preview, &draft);
+    wrong["accountId"] = "personal".into();
+    wrong["endpointId"] = personal["endpointId"].clone();
+    assert_eq!(app.run(wrong), Err(Error::Unavailable));
+    let proposal = app.answer(&preview, &draft, "Sounds good.");
+    let mut wrong = accept(&proposal, &draft);
+    wrong["accountId"] = "personal".into();
+    assert_eq!(app.run(wrong), Err(Error::Unavailable));
+    app.run(accept(&proposal, &draft)).unwrap();
 }
 
 #[test]

@@ -38,14 +38,25 @@ impl Route {
         Ok(())
     }
 
+    fn eligible(&self, m: &Mailbox) -> bool {
+        m.account.sample || self.endpoint.local()
+    }
+
+    pub fn confirm(&self, m: &Mailbox, cloud: bool, billing: bool) -> Result<()> {
+        // A loopback daemon can still forward a request or bill for it.
+        if !self.eligible(m) || !cloud || !billing {
+            return Err(Error::Denied);
+        }
+        Ok(())
+    }
+
     pub fn selected(m: &Mailbox) -> Result<Self> {
-        Self::load(m)?.ok_or(Error::Denied)
+        Self::load(m)?
+            .filter(|r| r.eligible(m))
+            .ok_or(Error::Denied)
     }
 
     fn load(m: &Mailbox) -> Result<Option<Self>> {
-        if !m.account.sample {
-            return Ok(None);
-        }
         let Some(raw) = m.get::<Value>(SETTING)? else {
             return Ok(None);
         };
@@ -70,23 +81,17 @@ impl Route {
     pub fn status(m: &Mailbox, candidate: Option<&Self>) -> Result<Value> {
         let saved = Self::load(m)?;
         let shown = candidate.or(saved.as_ref());
+        let eligible = shown.is_none_or(|r| r.eligible(m));
         Ok(json!({
-            "eligible": m.account.sample,
-            "sampleOnly": true,
-            "enabled": saved.as_ref().is_some_and(|s| Some(&s.endpoint) == shown.map(|r| &r.endpoint)),
+            "eligible": eligible,
+            "sampleOnly": m.account.sample || !eligible,
+            "localOnly": !m.account.sample,
+            "enabled": eligible && saved.as_ref().is_some_and(|s| Some(&s.endpoint) == shown.map(|r| &r.endpoint)),
             "endpoint": shown.map(|r| &r.endpoint),
             "endpointId": shown.map(|r| &r.endpoint_id),
             "loopback": shown.is_some_and(|r| r.endpoint.local()),
         }))
     }
-}
-
-pub(super) fn confirm(m: &Mailbox, cloud: bool, billing: bool) -> Result<()> {
-    // Loopback only identifies the first hop. No configured server is trusted with real mail.
-    if !m.account.sample || !cloud || !billing {
-        return Err(Error::Denied);
-    }
-    Ok(())
 }
 
 impl From<inference::Error> for Error {

@@ -375,7 +375,7 @@ public static class Connection
     public static Task<Account> Commit(Mail mail, Provider provider, string token, string? expectedId,
         Action<string> saveCredential, CancellationToken ct) =>
         provider is Provider.Gmail or Provider.Graph
-            ? Commit(mail, provider, () => mail.Connect(provider, token, expectedId, ct), expectedId, saveCredential, ct)
+            ? Commit(mail, provider, async () => new(await mail.Connect(provider, token, expectedId, ct), null), expectedId, saveCredential, ct)
             : throw new MailException("unavailable");
 
     // Sign in at both confirmed servers before replacing the account's single vault entry.
@@ -385,9 +385,9 @@ public static class Connection
         if (settings.Provider is not (Provider.Imap or Provider.Pop3)) throw new MailException("unavailable");
         if (settings.Problem is string problem) throw new MailException(problem);
         var password = ServerPassword.Supplied(appPassword, outgoingPassword);
-        async Task<Account> Connect()
+        async Task<Mail.PreparedAccount> Prepare()
         {
-            try { return await mail.ConnectStandard(settings, password, expectedId, ct); }
+            try { return await mail.PrepareStandard(settings, password, expectedId, ct); }
             // The usual words for these codes are about a mailbox that is already connected.
             catch (MailException e)
             {
@@ -398,7 +398,7 @@ public static class Connection
                 });
             }
         }
-        return await Commit(mail, settings.Provider, Connect, expectedId, id => vault.Save(id, password.Encode(), ct), ct);
+        return await Commit(mail, settings.Provider, Prepare, expectedId, id => vault.Save(id, password.Encode(), ct), ct);
     }
 
     // The servers of a connected mailbox, for signing in there again. They stay as they are, because other servers make another mailbox.
@@ -420,7 +420,7 @@ public static class Connection
     }
 
     // Once the engine has stored an account, sign-in either finishes with its credential or takes a new account out again.
-    private static async Task<Account> Commit(Mail mail, Provider provider, Func<Task<Account>> connect, string? expectedId,
+    private static async Task<Account> Commit(Mail mail, Provider provider, Func<Task<Mail.PreparedAccount>> connect, string? expectedId,
         Action<string> saveCredential, CancellationToken ct)
     {
         await mail.accountChanges.WaitAsync(ct);
@@ -428,26 +428,31 @@ public static class Connection
         finally { mail.accountChanges.Release(); }
     }
 
-    private static async Task<Account> Register(Mail mail, Provider provider, Func<Task<Account>> connect, string? expectedId,
+    private static async Task<Account> Register(Mail mail, Provider provider, Func<Task<Mail.PreparedAccount>> connect, string? expectedId,
         Action<string> saveCredential, CancellationToken ct)
     {
         var known = (await mail.Accounts()).Select(a => a.Id).ToHashSet();
         ct.ThrowIfCancellationRequested();
-        var account = await connect();
+        var (account, receipt) = await connect();
         try
         {
             if (account.Sample || account.Kind != provider || (expectedId != null && account.Id != expectedId)) throw new MailException("wrongAccount");
+            if (provider is Provider.Imap or Provider.Pop3 &&
+                (known.Contains(account.Id) || receipt != null) && string.IsNullOrWhiteSpace(receipt))
+                throw new MailException("conflict");
             ct.ThrowIfCancellationRequested();
             saveCredential(account.Id);
-            return account;
         }
         catch
         {
             // If this fails the account stays listed and asks to be reconnected.
-            if (!known.Contains(account.Id))
+            if (receipt == null && !known.Contains(account.Id))
                 try { await mail.Remove(account.Id); }
                 catch (Exception e) when (e is MailException or ObjectDisposedException or OperationCanceledException) { }
             throw;
         }
+        // The mailbox was there before and its new credential is stored, so a failure here takes neither back.
+        if (receipt != null) await mail.ResumeStandard(account.Id, receipt);
+        return account;
     }
 }

@@ -12,6 +12,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
 
 private val excerptBreaks = Regex("""[\p{Z}\p{Cc}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]+""")
@@ -35,6 +36,9 @@ internal fun ReplyStart.savedPreview(): String? {
     val end = text.offsetByCodePoints(0, minOf(160, text.codePointCount(0, minOf(text.length, 320))))
     return draftExcerpt(text.substring(0, end))
 }
+
+/** Only a previously registered server mailbox needs a receipt to resume sync. */
+@Serializable internal class Enrollment(val account: Account, val receipt: String? = null)
 
 internal interface Bridge {
     fun open(directory: String, key: String): Long
@@ -555,15 +559,20 @@ internal class Engine internal constructor(
             put("outgoing", outgoing)
         }
     }
-    suspend fun connectStandard(settings: MailServerSettings, password: String, expectedId: String? = null) =
-        connectStandard(settings, ServerPasswords(password), expectedId)
-    /** Signs in at both servers before anything is stored. */
-    suspend fun connectStandard(settings: MailServerSettings, passwords: ServerPasswords, expectedId: String? = null) = request<Account>("connectStandard", refresh) {
+    suspend fun prepareStandard(settings: MailServerSettings, password: String, expectedId: String? = null) =
+        prepareStandard(settings, ServerPasswords(password), expectedId)
+    /** Verifies both servers without resuming an existing mailbox. */
+    suspend fun prepareStandard(settings: MailServerSettings, passwords: ServerPasswords, expectedId: String? = null) = request<Enrollment>("prepareStandard", refresh) {
         put("settings", codec.encodeToJsonElement(settings)); appPassword(passwords)
         if (expectedId != null) put("expectedId", expectedId)
-    }.also {
-        if (it.sample || it.provider != settings.provider || (expectedId != null && expectedId != it.id)) throw MailError("wrongAccount")
-        device?.invalidate(it.id)
+    }.also { result ->
+        val account = result.account
+        if (account.sample || account.provider != settings.provider || (expectedId != null && expectedId != account.id)) throw MailError("wrongAccount")
+        if (result.receipt?.isBlank() == true) throw MailError("internal")
+        device?.invalidate(account.id)
+    }
+    suspend fun resumeStandard(id: String, receipt: String) = request<Unit>("resumeStandard", refresh) {
+        account(id); put("receipt", receipt)
     }
     suspend fun serverSettings(id: String) = request<MailServerSettings>("serverSettings") { account(id) }
     suspend fun syncStandard(id: String, password: String, background: Boolean) =

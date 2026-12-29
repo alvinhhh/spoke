@@ -126,42 +126,47 @@ class EngineTest {
     @Test fun mailServersUseExactlyTheAgreedFields() = runBlocking {
         val known = """{"provider":"imap","email":"name@icloud.com","username":"name","incomingHost":"imap.mail.me.com","incomingPort":993,
             "smtpUsername":"name@icloud.com","smtpHost":"smtp.mail.me.com","smtpPort":587,"startTls":true}"""
-        fun account(id: String, provider: String) = ok("""{"id":"$id","provider":"$provider","email":"name@icloud.com","name":"","aliases":[],"signature":"","sample":false}""")
+        fun account(id: String, provider: String) = """{"id":"$id","provider":"$provider","email":"name@icloud.com","name":"","aliases":[],"signature":"","sample":false}"""
         var connected = account("imap-1", "imap")
         val requests = mutableListOf<JsonObject>()
         val engine = Engine(Fake { request ->
             requests += request
             when (request.getValue("op").jsonPrimitive.content) {
                 "mailSettings" -> ok(if (requests.size == 1) """{"provider":"imap","settings":$known,"restriction":null}""" else """{"provider":null,"settings":null,"restriction":"bridge"}""")
-                "connectStandard" -> connected
+                "prepareStandard" -> ok("""{"account":$connected,"receipt":${if ("expectedId" in request) "\"r1\"" else "null"}}""")
+                "resumeStandard" -> ok("null")
                 "serverSettings" -> ok(known)
                 else -> ok("""{"more":true,"changed":3,"incomplete":true}""")
             }
         }, 1)
         val servers = engine.mailSettings("name@icloud.com").settings!!
         assertEquals(MailSettings(restriction = "bridge"), engine.mailSettings("name@pm.me"))
-        assertEquals(Provider.imap, engine.connectStandard(servers, "secret").provider)
-        engine.connectStandard(servers, "secret", "imap-1")
+        val fresh = engine.prepareStandard(servers, "secret")
+        assertEquals(Provider.imap, fresh.account.provider)
+        assertNull(fresh.receipt)
+        val retry = engine.prepareStandard(servers, "secret", "imap-1")
+        engine.resumeStandard(retry.account.id, requireNotNull(retry.receipt))
         assertEquals(servers, engine.serverSettings("imap-1"))
         assertEquals(SyncResult(more = true, changed = 3, incomplete = true), engine.syncStandard("imap-1", "secret", background = false))
         assertEquals(listOf("""{"op":"mailSettings","email":"name@icloud.com"}""", """{"op":"mailSettings","email":"name@pm.me"}""",
-            """{"op":"connectStandard","settings":$known,"appPassword":"secret"}""",
-            """{"op":"connectStandard","settings":$known,"appPassword":"secret","expectedId":"imap-1"}""",
+            """{"op":"prepareStandard","settings":$known,"appPassword":"secret"}""",
+            """{"op":"prepareStandard","settings":$known,"appPassword":"secret","expectedId":"imap-1"}""",
+            """{"op":"resumeStandard","accountId":"imap-1","receipt":"r1"}""",
             """{"op":"serverSettings","accountId":"imap-1"}""",
             """{"op":"syncStandard","accountId":"imap-1","appPassword":"secret","background":false}""").map(Json::parseToJsonElement), requests)
         requests.clear()
         val pair = """{"incoming":"same","outgoing":"same"}"""
         val separate = ServerPasswords("same", "same")
-        engine.connectStandard(servers, separate, "imap-1")
+        engine.prepareStandard(servers, separate, "imap-1")
         engine.syncStandard("imap-1", separate, background = true)
         assertEquals(listOf(
-            """{"op":"connectStandard","settings":$known,"appPassword":$pair,"expectedId":"imap-1"}""",
+            """{"op":"prepareStandard","settings":$known,"appPassword":$pair,"expectedId":"imap-1"}""",
             """{"op":"syncStandard","accountId":"imap-1","appPassword":$pair,"background":true}""").map(Json::parseToJsonElement), requests)
         // An old shared password can contain arbitrary JSON and must stay a string.
         engine.syncStandard("imap-1", ServerPasswords.restore(pair), background = false)
         assertEquals(JsonPrimitive(pair), requests.last()["appPassword"])
         val upgraded = servers.copy(incomingPort = 143, incomingStartTls = true, smtpPort = 465, startTls = false)
-        engine.connectStandard(upgraded, "secret")
+        engine.prepareStandard(upgraded, "secret")
         val sent = requests.last().getValue("settings").jsonObject
         assertEquals(JsonPrimitive(true), sent["incomingStartTls"])
         assertEquals(JsonPrimitive(false), sent["startTls"])
@@ -169,7 +174,7 @@ class EngineTest {
         assertEquals(upgraded, Json.decodeFromJsonElement(MailServerSettings.serializer(), sent))
         for ((id, provider) in listOf("imap-2" to "imap", "imap-1" to "pop3", "imap-1" to "gmail")) {
             connected = account(id, provider)
-            try { engine.connectStandard(servers, "secret", "imap-1"); fail() } catch (e: MailError) { assertEquals("wrongAccount", e.code) }
+            try { engine.prepareStandard(servers, "secret", "imap-1"); fail() } catch (e: MailError) { assertEquals("wrongAccount", e.code) }
         }
     }
 

@@ -80,7 +80,145 @@ class AuthorizationTest {
             assertEquals(accounts, host.fake.accounts)
             assertEquals(passwords, host.ledger.passwords.secrets)
             assertEquals(if (existing) 0 else 1, host.fake.operations("remove").size)
+            assertTrue(host.fake.operations("resumeStandard").isEmpty())
         }
+    }
+
+    private fun TestHost.blockedMailbox() = atServers().also {
+        ledger.passwords.write(it.id, ServerPasswords("old-incoming", "old-outgoing").vaultRecord())
+        fake.refused += it.id
+        fake.accepted = "new-incoming"
+        fake.smtpPassword = "new-outgoing"
+    }
+
+    @Test fun cancellationBeforeSaveAndFailedSaveLeaveBothOldPasswordsBlocked() = runTest {
+        for (cancelBeforeSave in listOf(true, false)) {
+            val host = testHost()
+            val account = host.blockedMailbox()
+            val old = host.ledger.passwords.read(account.id)
+            if (cancelBeforeSave) {
+                val attempt = launch {
+                    val engine = this@runTest.interrupted(host, "prepareStandard") { cancel() }
+                    host.auth.connect(engine, FASTMAIL, host.fake.accepted, account, host.fake.smtpPassword)
+                }
+                attempt.join()
+                assertTrue(attempt.isCancelled)
+            } else {
+                // A receipt still protects the mailbox if the initial list missed it.
+                host.fake.answers["accounts"] = JsonArray(emptyList())
+                host.ledger.writable = false
+                assertEquals("storage", code {
+                    host.auth.connect(host.engine, FASTMAIL, host.fake.accepted, outgoingPassword = host.fake.smtpPassword)
+                })
+                host.fake.answers.remove("accounts")
+            }
+            assertEquals(listOf(account), host.fake.accounts)
+            assertEquals(old, host.ledger.passwords.read(account.id))
+            assertTrue(host.fake.operations("resumeStandard").isEmpty())
+            assertTrue(host.fake.operations("remove").isEmpty())
+            assertEquals(setOf(account.id), host.fake.refused)
+            assertEquals("appPassword", code { host.auth.refresh(host.engine, account, background = true) })
+            assertEquals(0, host.fake.standardSyncLogins)
+        }
+    }
+
+    @Test fun cancellationWhileCheckingTheSavedRecordStopsBeforeReplacement() = runTest {
+        val host = testHost()
+        val account = host.blockedMailbox()
+        val old = host.ledger.passwords.read(account.id)
+        val attempt = launch {
+            val ledger = object : Ledger by host.ledger {
+                override val passwords = object : Shelf by host.ledger.passwords {
+                    override fun ids() = host.ledger.passwords.ids().also { cancel() }
+                }
+            }
+            val auth = Authorization(ledger, emptyMap(), host.scope, StandardTestDispatcher(testScheduler))
+            auth.connect(host.engine, FASTMAIL, host.fake.accepted, account, host.fake.smtpPassword)
+        }
+        attempt.join()
+        assertTrue(attempt.isCancelled)
+        assertEquals(old, host.ledger.passwords.read(account.id))
+        assertTrue(host.fake.operations("resumeStandard").isEmpty())
+        assertEquals(setOf(account.id), host.fake.refused)
+    }
+
+    @Test fun addAccountResumesAnExistingMailboxOnlyAfterSavingEvenIfCancelledAtCommit() = runTest {
+        for (cancelAtCommit in listOf(false, true)) {
+            val host = testHost()
+            val account = host.blockedMailbox()
+            val replacement = ServerPasswords(host.fake.accepted, host.fake.smtpPassword).vaultRecord()
+            val attempt = launch {
+                host.ledger.passwords.afterWrite = {
+                    assertEquals(replacement, host.ledger.passwords.read(account.id))
+                    assertTrue(host.fake.operations("resumeStandard").isEmpty())
+                    assertEquals(setOf(account.id), host.fake.refused)
+                    if (cancelAtCommit) cancel()
+                }
+                val result = host.auth.connect(host.engine, FASTMAIL, host.fake.accepted, outgoingPassword = host.fake.smtpPassword)
+                assertEquals(account, result)
+            }
+            attempt.join()
+            assertEquals(cancelAtCommit, attempt.isCancelled)
+            assertFalse("expectedId" in host.fake.operations("prepareStandard").single())
+            assertEquals(JsonPrimitive(account.id), host.fake.operations("resumeStandard").single()["accountId"])
+            assertEquals(listOf(account), host.fake.accounts)
+            assertEquals(replacement, host.ledger.passwords.read(account.id))
+            assertTrue(host.fake.refused.isEmpty())
+            restarted(host).refresh(host.engine, account, background = true)
+            assertEquals(1, host.fake.standardSyncLogins)
+        }
+    }
+
+    @Test fun failedResumeKeepsTheReplacementAndRetryUsesANewReceipt() = runTest {
+        for (lostReply in listOf(false, true)) {
+            val host = testHost()
+            val account = host.blockedMailbox()
+            if (lostReply) host.fake.loseReply += "resumeStandard" else host.fake.failures["resumeStandard"] = "storage"
+            assertEquals("storage", code {
+                host.auth.connect(host.engine, FASTMAIL, host.fake.accepted, account, host.fake.smtpPassword)
+            })
+            assertEquals(listOf(account), host.fake.accounts)
+            assertTrue(host.fake.operations("remove").isEmpty())
+            assertEquals(ServerPasswords(host.fake.accepted, host.fake.smtpPassword).vaultRecord(), host.ledger.passwords.read(account.id))
+            assertEquals(!lostReply, account.id in host.fake.refused)
+            host.fake.failures.clear()
+            assertEquals(account, restarted(host).connect(host.engine, FASTMAIL, null, account))
+            assertTrue(host.fake.refused.isEmpty())
+            val receipts = host.fake.operations("resumeStandard").map { it.getValue("receipt") }
+            assertEquals(2, receipts.size)
+            assertNotEquals(receipts.first(), receipts.last())
+        }
+    }
+
+    @Test fun cancellationAfterResumingAMailboxKeepsItsFirstPassword() = runTest {
+        val host = testHost()
+        val account = host.blockedMailbox()
+        host.ledger.passwords.secrets.clear()
+        val attempt = launch {
+            val engine = this@runTest.interrupted(host, "resumeStandard") { cancel() }
+            host.auth.connect(engine, FASTMAIL, host.fake.accepted, account, host.fake.smtpPassword)
+        }
+        attempt.join()
+        assertTrue(attempt.isCancelled)
+        assertTrue(host.fake.refused.isEmpty())
+        assertEquals(ServerPasswords(host.fake.accepted, host.fake.smtpPassword).vaultRecord(),
+            host.ledger.passwords.read(account.id))
+        restarted(host).refresh(host.engine, account, background = true)
+        assertEquals(1, host.fake.standardSyncLogins)
+    }
+
+    @Test fun failedResumeOfAnOrphanRollsBackOnlyItsFirstPassword() = runTest {
+        val host = testHost()
+        val account = host.blockedMailbox()
+        host.ledger.passwords.secrets.clear()
+        host.fake.failures["resumeStandard"] = "conflict"
+        assertEquals("conflict", code {
+            host.auth.connect(host.engine, FASTMAIL, host.fake.accepted, account, host.fake.smtpPassword)
+        })
+        assertTrue(host.ledger.passwords.ids().isEmpty())
+        assertEquals(listOf(account), host.fake.accounts)
+        assertEquals(setOf(account.id), host.fake.refused)
+        assertTrue(host.fake.operations("remove").isEmpty())
     }
 
     /** Interrupt JNI after committing, before it can return the new ID. */
@@ -100,7 +238,7 @@ class AuthorizationTest {
             val host = connected()
             val original = host.fake.accounts.single()
             val attempt = launch {
-                val op = if (provider.standard) "connectStandard" else "connect"
+                val op = if (provider.standard) "prepareStandard" else "connect"
                 val engine = this@runTest.interrupted(host, op) { cancel() }
                 if (provider.standard) host.auth.connect(engine, FASTMAIL, host.fake.accepted)
                 else host.auth.connect(engine, provider) {
@@ -337,6 +475,7 @@ class AuthorizationTest {
         assertEquals("unauthorized", code { host.auth.connect(host.engine, FASTMAIL, "wrong") })
         assertTrue(host.ledger.passwords.secrets.isEmpty() && host.fake.accounts.isEmpty())
         val account = host.auth.connect(host.engine, FASTMAIL, "abcd-efgh")
+        assertTrue(host.fake.operations("resumeStandard").isEmpty())
         assertEquals(mapOf(account.id to "abcd-efgh"), host.ledger.passwords.secrets)
         assertTrue(host.ledger.microsoft.secrets.isEmpty())
         // A refused replacement leaves the working one alone.
@@ -356,7 +495,8 @@ class AuthorizationTest {
             override fun call(handle: Long, requestId: Long, json: String): String {
                 val request = Json.parseToJsonElement(json).jsonObject
                 val data = when (request.getValue("op").jsonPrimitive.content) {
-                    "connectStandard" -> Json.encodeToString(Account.serializer(), account)
+                    "prepareStandard" -> Json.encodeToString(Enrollment.serializer(), Enrollment(account, "verified"))
+                    "resumeStandard" -> return """{"ok":true,"data":null}"""
                     "syncStandard", "checkReplies", "loadMessage" -> """{"more":false,"changed":0}"""
                     else -> return host.fake.call(handle, requestId, json)
                 }
@@ -375,7 +515,7 @@ class AuthorizationTest {
         restored.connect(engine, FASTMAIL, null, account)
         restored.refresh(engine, account)
         restored.refresh(engine, account, background = true)
-        assertEquals(listOf("connectStandard", "connectStandard", "syncStandard", "syncStandard"),
+        assertEquals(listOf("prepareStandard", "prepareStandard", "syncStandard", "syncStandard"),
             calls.map { it.getValue("op").jsonPrimitive.content })
         val pair = buildJsonObject { put("incoming", incoming); put("outgoing", outgoing) }
         calls.forEach { assertEquals(pair, it["appPassword"]) }
@@ -420,7 +560,7 @@ class AuthorizationTest {
         assertEquals("appPassword", code { host.auth.connect(host.engine, FASTMAIL, null, account, retrySeparate = true) })
         host.ledger.passwords.write(account.id, ServerPasswords("read", "send").vaultRecord())
         assertEquals("appPassword", code { host.auth.connect(host.engine, FASTMAIL, null, account, retrySeparate = false) })
-        assertTrue(host.fake.operations("connectStandard").isEmpty())
+        assertTrue(host.fake.operations("prepareStandard").isEmpty())
     }
 
     @Test fun invalidPasswordsAndForgedRecordsNeverReachTheEngine() = runTest {
@@ -446,7 +586,7 @@ class AuthorizationTest {
             assertEquals("appPassword", code { host.auth.checkReplies(host.engine, account) { true } })
             assertEquals(damaged, host.ledger.passwords.read(account.id))
         }
-        for (op in listOf("connectStandard", "syncStandard", "checkReplies")) assertTrue(host.fake.operations(op).isEmpty())
+        for (op in listOf("prepareStandard", "syncStandard", "checkReplies")) assertTrue(host.fake.operations(op).isEmpty())
     }
 
     @Test fun mailServersOnlyEverGetTheirOwnAppPassword() = runTest {

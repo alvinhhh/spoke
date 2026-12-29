@@ -45,9 +45,48 @@ impl Login<'_> {
         let server = self
             .server(settings, Instant::now() + Duration::from_secs(30))
             .unwrap();
-        let account = app.connect_servers(&server, None, &Arc::default()).unwrap();
+        let enrollment = app.prepare_servers(&server, None, &Arc::default()).unwrap();
+        assert!(enrollment["receipt"].is_null());
+        let account = &enrollment["account"];
         assert_eq!(account["sample"], false);
         account["id"].as_str().unwrap().to_owned()
+    }
+
+    fn reconnect(&self, app: &Engine, id: &str) {
+        let rejected = Login {
+            password: "wrong-test-password",
+            ..*self
+        };
+        assert_eq!(
+            app.refresh_servers(
+                id,
+                SyncMode::Foreground,
+                &Arc::default(),
+                |settings, deadline| { rejected.server(settings, deadline) }
+            ),
+            Err(Error::Unauthorized)
+        );
+        let server = self
+            .server(
+                app.server_settings(id).unwrap(),
+                Instant::now() + Duration::from_secs(30),
+            )
+            .unwrap();
+        let verified = app
+            .prepare_servers(&server, Some(id), &Arc::default())
+            .unwrap();
+        // Until the vault commits, an automatic refresh must not try the old password.
+        assert_eq!(
+            app.refresh_servers::<Server>(id, SyncMode::Foreground, &Arc::default(), |_, _| {
+                panic!("sign-in is still paused")
+            }),
+            Err(Error::Unauthorized)
+        );
+        dispatch(
+            app,
+            json!({"op":"resumeStandard", "accountId":id, "receipt":verified["receipt"]}),
+        )
+        .unwrap();
     }
 
     fn sync(&self, app: &Engine, id: &str, mode: SyncMode) {
@@ -517,6 +556,7 @@ fn reply_through_outbox_after_restart() {
         let cache = tempfile::tempdir().unwrap();
         let app = Engine::open_connected(cache.path(), &[53; 32]).unwrap();
         let id = login.connect(&app);
+        login.reconnect(&app, &id);
         login.sync(&app, &id, SyncMode::Foreground);
         login.sync(&app, &id, SyncMode::Foreground);
         let message = only_message(&app, &id);

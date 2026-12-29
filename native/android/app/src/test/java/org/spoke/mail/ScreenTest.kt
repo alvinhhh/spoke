@@ -2134,9 +2134,9 @@ class ScreenTest {
         for (text in listOf("imap.mail.me.com", "IMAP, port 993, TLS", "User name sam", "smtp.mail.me.com", "SMTP, port 587, STARTTLS")) shown(text)
         rule.onNode(hasText("Connect") and hasClickAction()).assertIsNotEnabled()
         input("App password").onFirst().performTextInput("abcd-efgh")
-        assertTrue(fake.operations("connectStandard").isEmpty())
+        assertTrue(fake.operations("prepareStandard").isEmpty())
         tap("Connect")
-        assertEquals("smtp.mail.me.com", fake.operations("connectStandard").single().getValue("settings").jsonObject.getValue("smtpHost").jsonPrimitive.content)
+        assertEquals("smtp.mail.me.com", fake.operations("prepareStandard").single().getValue("settings").jsonObject.getValue("smtpHost").jsonPrimitive.content)
         rule.onNode(hasText("Inbox") and isHeading()).assertIsDisplayed()
         assertEquals("sam@icloud.com", fake.accounts.single().email)
         assertEquals(listOf("abcd-efgh"), host.ledger.passwords.secrets.values.toList())
@@ -2173,7 +2173,7 @@ class ScreenTest {
         input("Incoming server").onFirst().assertTextContains("download.example")
         tap("Continue")
         rule.onNode(hasText("Incoming mail") and hasText("POP3, port 110, STARTTLS (STLS)")).assertIsDisplayed()
-        assertTrue(fake.operations("connectStandard").isEmpty())
+        assertTrue(fake.operations("prepareStandard").isEmpty())
     }
 
     @Test fun serverHintsDistinguishMissingHostsAndInvalidPorts() {
@@ -2221,7 +2221,7 @@ class ScreenTest {
         tap("Continue")
         shown("imap.mail.me.com")
         rule.onNode(hasText("Connect") and hasClickAction()).assertIsNotEnabled()
-        assertTrue(fake.operations("connectStandard").isEmpty())
+        assertTrue(fake.operations("prepareStandard").isEmpty())
     }
 
     @Test fun unknownMailServersAreTypedInAndConfirmed() {
@@ -2256,7 +2256,7 @@ class ScreenTest {
         tap("Sign in with Google")
         assertEquals("sam@gmail.com", host.google.asked)
         assertEquals("home", fake.accounts.single().id)
-        assertTrue(fake.operations("connectStandard").isEmpty())
+        assertTrue(fake.operations("prepareStandard").isEmpty())
     }
 
     @Test fun reconnectKeepsTheProblemOnTheRightAccountUntilRetry() {
@@ -2322,7 +2322,7 @@ class ScreenTest {
         }
         activity.recreate(); rule.waitForIdle()
         tap("Connect")
-        assertEquals("abcdefgh", fake.operations("connectStandard").single().getValue("appPassword").jsonPrimitive.content)
+        assertEquals("abcdefgh", fake.operations("prepareStandard").single().getValue("appPassword").jsonPrimitive.content)
     }
 
     @Test fun onlineSearchNeedsATapForEachPageAndFinishesEvenWithoutNewMail() {

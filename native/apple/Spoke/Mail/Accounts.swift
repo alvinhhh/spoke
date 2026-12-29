@@ -192,7 +192,7 @@ final class AccountAccess {
                 await withCheckedContinuation { self.serverDrained = $0 }
                 try Task.checkCancellation()
             }
-            let request = MailRequest(op: "connectStandard", expectedId: existing?.id, settings: settings, appPassword: secret)
+            let request = MailRequest(op: "prepareStandard", expectedId: existing?.id, settings: settings, appPassword: secret)
             return try await self.register(request, settings.provider, nil, existing, engine) { id in
                 let server = try await self.server(of: id, engine)
                 return Credential(provider: settings.provider, client: "", subject: "", credential: secret.stored, server: server)
@@ -370,36 +370,72 @@ final class AccountAccess {
         }
     }
 
+    private struct ServerEnrollment: Decodable, Sendable {
+        let account: MailAccount
+        let receipt: String?
+    }
+
     private func register(_ request: MailRequest, _ provider: MailProvider, _ token: NativeToken?, _ existing: MailAccount?,
                           _ engine: any AccountEngine, _ record: @escaping @MainActor (String) async throws -> Credential) async throws -> MailAccount {
         let subject = token?.subject ?? ""
         if let existing { try await check(subject, for: existing.id) }
         let before = Set(try await accounts(engine).map(\.id))
+        var registeredID: String?
+        var canRollBack = existing == nil
         do {
-            let account: MailAccount = try await engine.extensionCall(request, lane: .sync)
+            let account: MailAccount
+            let receipt: String?
+            if provider.isStandard {
+                let enrollment: ServerEnrollment = try await engine.extensionCall(request, lane: .sync)
+                account = enrollment.account
+                receipt = enrollment.receipt
+                if receipt != nil { canRollBack = false }
+                guard before.contains(account.id) == (receipt != nil), receipt?.isEmpty != true else {
+                    throw MailFailure(code: "conflict")
+                }
+            } else {
+                account = try await engine.extensionCall(request, lane: .sync)
+                receipt = nil
+            }
+            registeredID = account.id
             guard account.provider == provider, !account.sample, existing == nil || account.id == existing?.id else {
                 throw MailFailure(code: "wrongAccount")
             }
+            try Task.checkCancellation()
             try await queue(account.id) {
                 try await self.check(subject, for: account.id)
                 if provider == .gmail, existing == nil, before.contains(account.id) {
                     throw MailFailure(code: "googleAlreadyConnected")
                 }
-                try await self.save(record(account.id), for: account.id)
+                let credential = try await record(account.id)
+                if self.signIn?.isCancelled == true { throw CancellationError() }
+                try await self.save(credential, for: account.id)
+                // The per-account queue outlives cancellation of the sign-in
+                // form. Once the password changes, finish restoring sync.
+                if let receipt {
+                    try await engine.extensionPerform(
+                        MailRequest(op: "resumeStandard", accountId: account.id, receipt: receipt), lane: .sync)
+                }
                 self.forget(account.id)
                 self.active[account.id] = token
             }.value
             return account
         } catch {
-            await Task { try? await self.undo(keeping: before, engine) }.value
+            if canRollBack {
+                await Task { try? await self.undo(registeredID, provider: provider, keeping: before, engine) }.value
+            }
             throw error
         }
     }
 
-    private func undo(keeping before: Set<String>, _ engine: any AccountEngine) async throws {
-        for account in try await accounts(engine) where !account.sample && !before.contains(account.id) {
-            try await engine.extensionPerform(MailRequest(op: "remove", accountId: account.id, discardUnsent: false), lane: .sync)
+    private func undo(_ id: String?, provider: MailProvider, keeping before: Set<String>, _ engine: any AccountEngine) async throws {
+        // Cancellation can lose the registration response. Only remove a
+        // mailbox we can identify without guessing between new accounts.
+        let candidates = try await accounts(engine).filter {
+            !$0.sample && $0.provider == provider && !before.contains($0.id) && (id == nil || $0.id == id)
         }
+        guard candidates.count == 1, let account = candidates.first else { return }
+        try await engine.extensionPerform(MailRequest(op: "remove", accountId: account.id, discardUnsent: false), lane: .sync)
     }
 
     private func check(_ subject: String, for id: String) async throws {

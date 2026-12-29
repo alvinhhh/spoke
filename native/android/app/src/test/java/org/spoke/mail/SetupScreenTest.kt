@@ -119,7 +119,7 @@ class SetupScreenTest {
             input("Email address").performTextReplacement(FASTMAIL.email)
             next().assertIsEnabled().performScrollTo().performClick()
             input("App password").assertExists()
-            assertTrue(host.fake.operations("connectStandard").isEmpty())
+            assertTrue(host.fake.operations("prepareStandard").isEmpty())
         }
     }
 
@@ -191,7 +191,7 @@ class SetupScreenTest {
             rule.onNodeWithText("User name sender").assertExists()
             input("App password").assertIsFocused()
             connect().assertIsNotEnabled()
-            assertTrue(host.fake.operations("connectStandard").isEmpty())
+            assertTrue(host.fake.operations("prepareStandard").isEmpty())
         }
     }
 
@@ -214,7 +214,7 @@ class SetupScreenTest {
             rule.onNodeWithText("smtp.studio.example").assertIsDisplayed()
             input("App password").assertIsDisplayed().assertIsFocused()
             connect().assertIsNotEnabled()
-            assertTrue(host.fake.operations("connectStandard").isEmpty())
+            assertTrue(host.fake.operations("prepareStandard").isEmpty())
         }
     }
 
@@ -259,7 +259,7 @@ class SetupScreenTest {
             input("Incoming server").performImeAction()
             input("Outgoing server").assertIsFocused().performImeAction()
             input("App password").assertIsFocused()
-            assertTrue(host.fake.operations("connectStandard").isEmpty())
+            assertTrue(host.fake.operations("prepareStandard").isEmpty())
         }
     }
 
@@ -342,7 +342,7 @@ class SetupScreenTest {
             tap("Edit servers")
             input("Incoming port").assertTextContains("1993")
             input("Outgoing user name").assertTextContains("ada")
-            assertTrue(host.fake.operations("connectStandard").isEmpty())
+            assertTrue(host.fake.operations("prepareStandard").isEmpty())
         }
     }
 
@@ -434,12 +434,12 @@ class SetupScreenTest {
             input("Incoming app password").performImeAction()
             input("Outgoing app password").assertIsFocused().performScrollTo().performTextInput("smtp-only")
             connect().assertIsEnabled()
-            assertTrue(host.fake.operations("connectStandard").isEmpty())
+            assertTrue(host.fake.operations("prepareStandard").isEmpty())
             input("Outgoing app password").performImeAction()
             rule.waitForIdle()
-            assertTrue(host.fake.operations("connectStandard").isEmpty())
+            assertTrue(host.fake.operations("prepareStandard").isEmpty())
             tap("Connect")
-            assertEquals(1, host.fake.operations("connectStandard").size)
+            assertEquals(1, host.fake.operations("prepareStandard").size)
         }
     }
 
@@ -467,7 +467,7 @@ class SetupScreenTest {
             input("Outgoing app password").assertDoesNotExist()
             rule.onNode(hasText(separate) and isToggleable()).assertIsOff()
             connect().assertIsNotEnabled()
-            assertTrue(host.fake.operations("connectStandard").isEmpty())
+            assertTrue(host.fake.operations("prepareStandard").isEmpty())
         }
     }
 
@@ -494,7 +494,7 @@ class SetupScreenTest {
             connect().assertIsEnabled()
             tap(separate)
             connect().assertIsNotEnabled()
-            assertTrue(host.fake.operations("connectStandard").isEmpty())
+            assertTrue(host.fake.operations("prepareStandard").isEmpty())
         }
     }
 }

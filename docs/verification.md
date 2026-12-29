@@ -11,12 +11,12 @@
 
 ## Native tests
 
-The [native jobs](https://github.com/alvinhhh/spoke/actions/runs/52606785412) used synthetic mail on fb50e278. The installation tests used test registrations. The Rust tests included a local SMTP server and retrieval over IMAP and POP3.
+The [native jobs](https://github.com/alvinhhh/spoke/actions/runs/52622680607) used synthetic mail on 4bfdd463. The installation tests used test registrations. The Rust tests included a local SMTP server and retrieval over IMAP and POP3.
 
-- **Mac** — [1,090 tests](https://github.com/alvinhhh/spoke/actions/runs/52606785412/job/162786438803) passed. Return, the command palette and the reply button open the same editor. Tests cover keyboard focus, sender selection, draft recovery and rapid clicks on Done.
-- **iOS** — [85 tests](https://github.com/alvinhhh/spoke/actions/runs/52606785412/job/162786439162) passed in the simulator. The [background save test](../native/apple/MobileTests/InboxFlowTests.swift) adds a Cc address while importing a file. After a restart, Reply asks for recipient review before opening the draft. The test checks the attachment, recipients and final text.
-- **Android** — 1,232 release unit tests and lint passed locally. The [hosted emulator](https://github.com/alvinhhh/spoke/actions/runs/52606785495/job/162786439468) passed 16 distinct tests, including recovery after process termination. On a separate emulator, an earlier signed APK offered to add a Google account when none were on the device.
-- **Windows** — The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52606785412/job/162786438290) passed 416 contract tests and two runs of 464 native tests. The desktop walkthrough covered manual server setup, selecting and clearing multiple messages, Reply, Done and Undo. MSIX registration, installation, repair, downgrade protection and removal passed.
+- **Mac** — [1,091 tests](https://github.com/alvinhhh/spoke/actions/runs/52622680607/job/162840943403) passed. Return, the command palette and the reply button open the same editor. Tests cover keyboard focus, sender selection, draft recovery and rapid clicks on Done.
+- **iOS** — [88 tests](https://github.com/alvinhhh/spoke/actions/runs/52622680607/job/162840943259) passed in the simulator. The [background save test](../native/apple/MobileTests/InboxFlowTests.swift) adds a Cc address while importing a file. After a restart, Reply asks for recipient review before opening the draft. The test checks the attachment, recipients and final text.
+- **Android** — 1,236 release unit tests and lint passed locally. The [hosted emulator](https://github.com/alvinhhh/spoke/actions/runs/52622680740/job/162840943015) passed 17 distinct tests, including recovery after process termination. On a separate emulator, an earlier signed APK offered to add a Google account when none were on the device.
+- **Windows** — The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52622680607/job/162840942967) passed 416 contract tests and two runs of 464 native tests. The desktop walkthrough covered manual server setup, selecting and clearing multiple messages, Reply, Done and Undo. MSIX registration, installation, repair, downgrade protection and removal passed.
 
 The [Windows contact tests](../native/windows/Smoke/ContactTests.cs) cover two contact refreshes during a click on **New message**, with both immediate and delayed cancellation. The composer waits for the current address. Switching tabs cancels the click without an error.
 
@@ -32,7 +32,7 @@ On Mac, selecting Maya’s Work quote and then her Personal invitation changed t
 
 - [Attachment selection](../crates/store/tests/cache.rs) checks the file before saving, even after replacement with the same name and size. The Mac save panel exported the 23-byte quote unchanged. The iPhone simulator and Android emulator showed the same file size and receiving account.
 
-On Linux, [1,700 Rust tests](https://github.com/alvinhhh/spoke/actions/runs/52606785412/job/162786438802), formatting and Clippy passed. Two of the four excluded tests ran separately against [GreenMail](build.md#test-mail-delivery) over TLS. The others cover live sign-in discovery and a subprocess used by the pairing test. All 69 packaging checks and 9 benchmark report tests passed.
+On Linux, [1,700 Rust tests](https://github.com/alvinhhh/spoke/actions/runs/52622680607/job/162840943419), formatting and Clippy passed. Two of the four excluded tests ran separately against [GreenMail](build.md#test-mail-delivery) over TLS. The others cover live sign-in discovery and a subprocess used by the pairing test. All 69 packaging checks and 9 benchmark report tests passed.
 
 A [Gmail history test](../crates/core/src/online/tests/throttle.rs) interrupts a message download twice across a restart. Spoke keeps the headers visible and imports the next message. It retries the missing body later. The test uses a local provider fixture.
 
@@ -47,6 +47,8 @@ The [Mac quit test](../native/apple/MailTests/SendUndoNavigationTests.swift) can
 On restart, Spoke checks each mailbox for scheduled sends before importing older mail. [Delivery](../crates/core/src/online.rs) can run between import pages. A rejected SMTP password stops outgoing retries until sign-in is fixed. Messages awaiting confirmation after a lost connection stay out of automatic retries. Sending requires the app to run and reach the provider. Mobile operating systems can postpone background work.
 
 [Scheduled replies](../crates/store/src/outbox/filing/tests.rs) stay in the inbox until the server accepts the send. Only the original messages move to Done. A new reply stays in the inbox. [Changing the delivery time](../crates/store/src/outbox/tests/reschedule.rs) keeps the recipients, message ID, attachments and follow-up. Attempts to cancel or deliver with the old ticket fail. Canceling a scheduled reply and sending it normally leaves no second delivery at the original time.
+
+[IMAP and POP3 sign-in tests](../crates/core/src/online/standard/tests/reauth.rs) cover interrupted registration, rejected credentials and a replacement password that could not be saved. Sync and delivery stay paused until the replacement is saved. Removing the account invalidates its confirmation. GreenMail also checks a failed sign-in followed by a successful one for both protocols.
 
 The [delivery test](../crates/core/src/online/standard/tests/greenmail.rs) sends via SMTP, cancels and requeues a reply, changes its delivery time and restarts the client. In a separate send, the client exits after SMTP accepts the message and before Spoke saves the result. The same ticket stays uncertain across two restarts. GreenMail counts exactly one delivered copy after both background and foreground sync. Five local mailboxes check To, Cc and Bcc delivery. Reply All excludes the blind copy, and no delivered message contains a Bcc header. On a new IMAP account, Done creates Archive and moves the message. Reopening the mailbox from an empty cache finds it there. A reply brings the conversation back unread and cancels its follow-up. The POP3 check covers local Done and forwarding an attachment byte for byte.
 
@@ -176,6 +178,7 @@ The [Windows benchmark](windows-benchmark.md#windows-desktop-runs) used 50,000 m
 
 | Build | Four-message thread | Done | Undo | Submitted search | Typed search |
 |---|---:|---:|---:|---:|---:|
+| [4c5702fb](https://github.com/alvinhhh/spoke/actions/runs/52618107066/job/162825323360) | 30.2–82.9 | 91.5 | 87.7 | 137.3 | 162.9 |
 | [fb50e278](https://github.com/alvinhhh/spoke/actions/runs/52606785464/job/162786438435) | 26.7–92.9 | 92.2 | 89.1 | 158.0 | 166.0 |
 | [f81c9eaa](https://github.com/alvinhhh/spoke/actions/runs/52599451731/job/162763886941) | 30.6–78.7 | 94.5 | 82.9 | 144.3 | 162.1 |
 | [0e5bc19d](https://github.com/alvinhhh/spoke/actions/runs/52593876615/job/162742083191) | 64.9–115.7 | 93.0 | 87.3 | 156.1 | 177.5 |
@@ -183,6 +186,8 @@ The [Windows benchmark](windows-benchmark.md#windows-desktop-runs) used 50,000 m
 | [5f9a5a41](https://github.com/alvinhhh/spoke/actions/runs/52578702378/job/162693907675) | 26.2–120.6 | 108.6 | 97.1 | 178.9 | 161.1 |
 | [2c22af19](https://github.com/alvinhhh/spoke/actions/runs/52573503150/job/162672793938) | 49.5–98.2 | 94.0 | 85.6 | 126.6 | 164.4 |
 | [7a66157e](https://github.com/alvinhhh/spoke/actions/runs/52566547825/job/162651138857) | 28.7–94.9 | 95.1 | 82.8 | 128.4 | 167.6 |
+
+On 4c5702fb, the 120-message thread spanned 33.0–107.8 ms during sync. At idle, the single-message and 120-message threads also crossed the 100 ms cutoff. Those results are inconclusive. Done, Undo and search met their targets at idle and during sync. Undo restored all 480 conversations. Confirmation of the stored change took up to 343.7 ms at p95.
 
 On fb50e278, three p95 intervals crossed 100 ms. The 120-message thread took 38.6–101.3 ms at idle and 34.2–103.4 ms during sync. The 12-message thread took 68.0–125.5 ms during sync. Done, Undo and search met their targets in both runs.
 

@@ -139,8 +139,14 @@ struct ChangeBatch {
     keys: Vec<ThreadKey>,
     draft_marker_only: bool,
 }
+struct ServerReconnect {
+    generation: String,
+    receipt: String,
+    expires: std::time::Instant,
+}
 struct State {
     store: Store,
+    reconnects: BTreeMap<String, ServerReconnect>,
     version: Arc<AtomicU64>,
     history: VecDeque<ChangeBatch>,
 }
@@ -368,6 +374,7 @@ impl Engine {
             version: version.clone(),
             local: Arc::new(Mutex::new(State {
                 store,
+                reconnects: BTreeMap::new(),
                 version,
                 history: VecDeque::new(),
             })),
@@ -436,6 +443,7 @@ impl Engine {
         // A catalogue deletion can commit before removal of an encrypted
         // sidecar fails. Invalidate outstanding grants at the commit point.
         if state.store.mailbox(account_id).is_err() {
+            state.reconnects.remove(account_id);
             self.device_model.forget(account_id);
             self.pairing.forget(account_id);
             self.endpoint.forget(account_id);
@@ -508,6 +516,7 @@ impl Engine {
 
     fn command(&self, r: Request, cancel: Cancel) -> Result<Value> {
         use Request::*;
+        let prepare_only = matches!(&r, PrepareStandard { .. });
         match r {
             OpenActivity {
                 account_id,
@@ -548,13 +557,27 @@ impl Engine {
                 settings,
                 app_password,
                 expected_id,
+            }
+            | PrepareStandard {
+                settings,
+                app_password,
+                expected_id,
             } => {
                 let server = app_password.server(
                     settings,
                     std::time::Instant::now() + std::time::Duration::from_secs(90),
                     cancel.clone(),
                 )?;
+                if prepare_only {
+                    return self.prepare_servers(&server, expected_id.as_deref(), &cancel);
+                }
                 return self.connect_servers(&server, expected_id.as_deref(), &cancel);
+            }
+            ResumeStandard {
+                account_id,
+                receipt,
+            } => {
+                return self.resume_servers(&account_id, &receipt, &cancel);
             }
             ConfirmAddress {
                 account_id,

@@ -51,6 +51,9 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     val servers = mutableMapOf<String, MailServerSettings>()
     /** Mailboxes whose app password was refused. The engine does not try these again unasked. */
     val refused = mutableSetOf<String>()
+    private val standardReceipts = mutableMapOf<String, String>()
+    var standardSyncLogins = 0
+        private set
     var retryAfter: Long? = null
     var incomplete = false
     val tracking = FakeTracking(this)
@@ -327,6 +330,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             val id = account(request.text("accountId")).id
             if (drafts.values.any { it.accountId == id } && request["discardUnsent"] != JsonPrimitive(true)) throw MailError("unsent")
             accounts.removeAll { it.id == id }; messages.removeAll { it.accountId == id }
+            standardReceipts.remove(id); refused -= id
             drafts.values.removeAll { it.accountId == id }; outbox.values.removeAll { it.accountId == id }
             changed(emptyList()); JsonNull
         }
@@ -350,18 +354,30 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             json(sync(request.text("accountId")))
         }
         "mailSettings" -> json(route(request.text("email").trim()))
-        "connectStandard" -> {
+        "prepareStandard" -> {
             val wanted = codec.decodeFromJsonElement<MailServerSettings>(request.getValue("settings"))
             val id = "${wanted.provider}-${wanted.hashCode()}"
             if (request.maybe("expectedId").let { it != null && it != id } || accounts.any { it.email == wanted.email && it.id != id }) throw MailError("wrongAccount")
             if (!acceptsLogin(request)) throw MailError("unauthorized")
-            if (accounts.none { it.id == id }) accounts += Account(id, wanted.provider, wanted.email, wanted.email, emptyList(), "", false)
-            servers[id] = wanted; refused -= id
-            json(account(id))
+            val receipt = if (accounts.none { it.id == id }) {
+                accounts += Account(id, wanted.provider, wanted.email, wanted.email, emptyList(), "", false)
+                servers[id] = wanted
+                null
+            } else "standard-${++tickets}".also { standardReceipts[id] = it }
+            buildJsonObject { put("account", json(account(id))); put("receipt", receipt) }
+        }
+        "resumeStandard" -> {
+            val id = account(request.text("accountId")).id
+            if (request.keys != setOf("op", "accountId", "receipt") || standardReceipts[id] != request.text("receipt")) throw MailError("conflict")
+            standardReceipts.remove(id)
+            refused -= id
+            JsonNull
         }
         "serverSettings" -> json(servers[request.text("accountId")] ?: throw MailError("unavailable"))
         "syncStandard" -> {
             val id = account(request.text("accountId")).id
+            if (id in refused) throw MailError("unauthorized")
+            standardSyncLogins++
             if (!acceptsLogin(request)) refused += id
             if (id in refused) throw MailError("unauthorized")
             json(sync(id))

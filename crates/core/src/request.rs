@@ -303,6 +303,15 @@ pub enum Request {
         app_password: ServerPassword,
         expected_id: Option<String>,
     },
+    PrepareStandard {
+        settings: spoke_sync::standard::MailServerSettings,
+        app_password: ServerPassword,
+        expected_id: Option<String>,
+    },
+    ResumeStandard {
+        account_id: String,
+        receipt: String,
+    },
     SyncStandard {
         account_id: String,
         app_password: ServerPassword,

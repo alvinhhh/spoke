@@ -73,7 +73,7 @@ class SetupPasswordScreenTest {
     }
 
     private fun assertSavedPairRequest(account: Account, attempt: Int = 0) {
-        val request = host.fake.operations("connectStandard")[attempt]
+        val request = host.fake.operations("prepareStandard")[attempt]
         assertEquals(account.id, request.getValue("expectedId").jsonPrimitive.content)
         val pair = request.getValue("appPassword").jsonObject
         assertEquals(host.fake.accepted, pair.getValue("incoming").jsonPrimitive.content)
@@ -95,10 +95,10 @@ class SetupPasswordScreenTest {
             rule.onNodeWithText("Leave both fields empty to retry the saved passwords.", substring = true)
                 .performScrollTo().assertIsDisplayed()
             button("Connect").assertIsEnabled()
-            assertTrue(host.fake.operations("connectStandard").isEmpty())
+            assertTrue(host.fake.operations("prepareStandard").isEmpty())
             button("Connect").performClick()
             button("Connect").assertDoesNotExist()
-            assertEquals(1, host.fake.operations("connectStandard").size)
+            assertEquals(1, host.fake.operations("prepareStandard").size)
             assertSavedPairRequest(account)
             assertEquals(record, host.ledger.passwords.read(account.id))
             assertEquals(listOf(account.id), host.fake.accounts.map { it.id })
@@ -116,14 +116,14 @@ class SetupPasswordScreenTest {
             type(label, if (label == "Incoming app password") host.fake.accepted else host.fake.smtpPassword!!)
             button("Connect").assertIsNotEnabled().performClick()
             rule.waitForIdle()
-            assertTrue(host.fake.operations("connectStandard").isEmpty())
+            assertTrue(host.fake.operations("prepareStandard").isEmpty())
             assertEquals(record, host.ledger.passwords.read(account.id))
             val other = if (label == "Incoming app password") "Outgoing app password" else "Incoming app password"
             emptyPassword(other)
             type(other, if (other == "Incoming app password") host.fake.accepted else host.fake.smtpPassword!!)
             button("Connect").assertIsEnabled().performClick()
             button("Connect").assertDoesNotExist()
-            assertEquals(1, host.fake.operations("connectStandard").size)
+            assertEquals(1, host.fake.operations("prepareStandard").size)
             assertSavedPairRequest(account)
             assertEquals(ServerPasswords(host.fake.accepted, host.fake.smtpPassword!!).vaultRecord(),
                 host.ledger.passwords.read(account.id))
@@ -141,7 +141,7 @@ class SetupPasswordScreenTest {
     @Test fun failedSavedPairRetryKeepsBothFieldsEmptyAndAllowsAnotherExplicitRetry() {
         val account = savedAccount()
         val record = host.ledger.passwords.read(account.id)
-        host.fake.failures["connectStandard"] = "offline"
+        host.fake.failures["prepareStandard"] = "offline"
         ActivityScenario.launch(MainActivity::class.java).use {
             reconnect()
             button("Connect").performClick()
@@ -149,15 +149,15 @@ class SetupPasswordScreenTest {
             emptyPassword("Incoming app password")
             emptyPassword("Outgoing app password")
             button("Connect").assertIsEnabled()
-            assertEquals(1, host.fake.operations("connectStandard").size)
+            assertEquals(1, host.fake.operations("prepareStandard").size)
             assertSavedPairRequest(account)
             assertEquals(record, host.ledger.passwords.read(account.id))
-            host.fake.failures.remove("connectStandard")
+            host.fake.failures.remove("prepareStandard")
             rule.waitForIdle()
-            assertEquals(1, host.fake.operations("connectStandard").size)
+            assertEquals(1, host.fake.operations("prepareStandard").size)
             button("Connect").performClick()
             button("Connect").assertDoesNotExist()
-            assertEquals(2, host.fake.operations("connectStandard").size)
+            assertEquals(2, host.fake.operations("prepareStandard").size)
             assertSavedPairRequest(account, attempt = 1)
             assertEquals(record, host.ledger.passwords.read(account.id))
         }
@@ -190,12 +190,12 @@ class SetupPasswordScreenTest {
             choice().performClick()
             emptyPassword("App password")
             button("Connect").assertIsNotEnabled()
-            assertTrue(host.fake.operations("connectStandard").isEmpty())
+            assertTrue(host.fake.operations("prepareStandard").isEmpty())
             host.fake.smtpPassword = null
             type("App password", host.fake.accepted)
             button("Connect").assertIsEnabled().performClick()
             button("Connect").assertDoesNotExist()
-            val request = host.fake.operations("connectStandard").single()
+            val request = host.fake.operations("prepareStandard").single()
             assertEquals(account.id, request.getValue("expectedId").jsonPrimitive.content)
             assertEquals(host.fake.accepted, request.getValue("appPassword").jsonPrimitive.content)
             assertEquals(host.fake.accepted, host.ledger.passwords.read(account.id))
@@ -214,12 +214,12 @@ class SetupPasswordScreenTest {
             button("Connect").assertIsNotEnabled()
             type("Incoming app password", host.fake.accepted)
             button("Connect").assertIsNotEnabled()
-            assertTrue(host.fake.operations("connectStandard").isEmpty())
+            assertTrue(host.fake.operations("prepareStandard").isEmpty())
             host.fake.smtpPassword = "replacement-smtp-only"
             type("Outgoing app password", host.fake.smtpPassword!!)
             button("Connect").assertIsEnabled().performClick()
             button("Connect").assertDoesNotExist()
-            assertEquals(1, host.fake.operations("connectStandard").size)
+            assertEquals(1, host.fake.operations("prepareStandard").size)
             assertSavedPairRequest(account)
             assertEquals(ServerPasswords(host.fake.accepted, host.fake.smtpPassword!!).vaultRecord(),
                 host.ledger.passwords.read(account.id))
@@ -242,7 +242,7 @@ class SetupPasswordScreenTest {
             button("Connect").assertIsNotEnabled()
             type("Incoming app password", "compact-incoming-only")
             button("Connect").assertIsDisplayed().assertIsEnabled()
-            assertTrue(host.fake.operations("connectStandard").isEmpty())
+            assertTrue(host.fake.operations("prepareStandard").isEmpty())
         }
     }
 
@@ -281,7 +281,7 @@ class SetupPasswordScreenTest {
                 // Leave the review in its shared-password mode for the next route.
                 choice().performScrollTo().performClick()
             }
-            assertTrue(host.fake.operations("connectStandard").isEmpty())
+            assertTrue(host.fake.operations("prepareStandard").isEmpty())
         }
     }
 
@@ -307,7 +307,7 @@ class SetupPasswordScreenTest {
                 password("Outgoing app password").assertDoesNotExist()
                 type("App password", "large-text-shared")
                 button("Connect").assertIsDisplayed().assertIsEnabled()
-                assertTrue(host.fake.operations("connectStandard").isEmpty())
+                assertTrue(host.fake.operations("prepareStandard").isEmpty())
             }
         } finally {
             RuntimeEnvironment.setFontScale(originalScale)

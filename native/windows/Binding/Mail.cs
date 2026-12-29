@@ -473,11 +473,14 @@ public sealed partial class Mail : IAsyncDisposable
     // What the engine knows about the provider of an address. Nothing connects yet.
     public Task<MailSettings> MailSettings(string email, CancellationToken ct = default) =>
         Call<MailSettings>(new { op = "mailSettings", email }, ct);
-    // For IMAP and POP3. The engine signs in at both servers before it stores anything.
-    public Task<Account> ConnectStandard(MailServerSettings settings, string appPassword, string? expectedId, CancellationToken ct = default) =>
-        ConnectStandard(settings, ServerPassword.Supplied(appPassword), expectedId, ct);
-    internal Task<Account> ConnectStandard(MailServerSettings settings, ServerPassword appPassword, string? expectedId, CancellationToken ct) =>
-        Call<Account>(new { op = "connectStandard", settings, appPassword, expectedId }, ct, refresh, stored: true, sensitive: true);
+    // For IMAP and POP3. The engine signs in at both servers before it stores anything. A new mailbox is registered at once.
+    // One that was already connected comes with a receipt, and its sync stays as it was until ResumeStandard.
+    internal sealed record PreparedAccount(Account Account, string? Receipt);
+    internal Task<PreparedAccount> PrepareStandard(MailServerSettings settings, ServerPassword appPassword, string? expectedId, CancellationToken ct) =>
+        Call<PreparedAccount>(new { op = "prepareStandard", settings, appPassword, expectedId }, ct, refresh, stored: true, sensitive: true);
+    // Only after the vault holds the new password. The caller can no longer cancel then.
+    internal Task ResumeStandard(string accountId, string receipt) =>
+        Call<Unit>(new { op = "resumeStandard", accountId, receipt }, lane: refresh, stored: true);
     public Task<MailServerSettings> ServerSettings(string accountId) => Call<MailServerSettings>(new { op = "serverSettings", accountId });
     public Task<SyncPage> SyncStandard(string accountId, string appPassword, bool background = false, CancellationToken ct = default) =>
         Call<SyncPage>(new { op = "syncStandard", accountId, appPassword = ServerPassword.Stored(appPassword), background }, ct, refresh, sensitive: true);

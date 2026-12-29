@@ -377,6 +377,22 @@ impl Store {
         Ok(self.dir.join(format!("{gen_id}.db")))
     }
     pub fn register(&mut self, account: Account) -> Result<()> {
+        self.register_account(account, None)
+    }
+
+    /// A server mailbox must be usable as soon as its catalog entry is visible.
+    pub fn register_server(&mut self, account: Account, settings: &impl Serialize) -> Result<()> {
+        if account.sample || !account.provider.is_standard() {
+            return Err(Error::WrongAccount);
+        }
+        self.register_account(account, Some(json(settings)?))
+    }
+
+    fn register_account(
+        &mut self,
+        account: Account,
+        server_settings: Option<String>,
+    ) -> Result<()> {
         if account.id.is_empty() || account.email.is_empty() {
             return Err(Error::Invalid);
         }
@@ -413,6 +429,9 @@ impl Store {
         let db = open_db(&path, key.as_slice())?;
         apply_schema(&db)?;
         outbox::migrate_and_recover(&db, &account)?;
+        if let Some(settings) = server_settings {
+            put_setting(&db, "serverSettings", &settings)?;
+        }
         let pending = if let Some(readers) = &self.readers {
             let pair = readers::read_pair(&path, key.as_slice(), &account, &generation)?;
             Some((readers.update()?, pair))
@@ -563,6 +582,17 @@ impl Mailbox {
     }
     pub fn clear(&self, k: &str) -> Result<()> {
         self.db.execute("DELETE FROM settings WHERE k=?1", [k])?;
+        Ok(())
+    }
+    /// Clear the incoming and SMTP pauses together once the replacement
+    /// credential is in the system vault. Missing offline defaults to false.
+    pub fn resume_servers(&self) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM settings WHERE k IN (
+                'offline','retryAfter','loginRequired','outgoingError','smtpFailures','smtpRetryAfter'
+            )",
+            [],
+        )?;
         Ok(())
     }
     pub fn status(&self) -> Result<(bool, bool)> {

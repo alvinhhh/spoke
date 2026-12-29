@@ -77,11 +77,30 @@ fn failed_reauth_preserves_queued_delivery_and_only_the_bound_account_retries() 
         assert_eq!(queued(&app, &first_id), first_queue);
         assert_eq!(queued(&app, &second_id), second_queue);
 
+        // Re-entering the same address through Add Account also needs a
+        // vault commit. Dropping the first response must not release SMTP.
+        let preview = app.prepare_servers(&first, None, &Arc::default()).unwrap();
+        assert_eq!(preview["account"]["id"], first_id);
         assert_eq!(
-            app.connect_servers(&first, Some(&first_id), &Arc::default())
-                .unwrap()["id"],
-            first_id
+            first.refresh(&app, &first_id).unwrap()["outgoingError"],
+            "smtpLogin"
         );
+        assert_eq!(first.sent.load(Ordering::Relaxed), 1);
+        let approved = app
+            .prepare_servers(&first, Some(&first_id), &Arc::default())
+            .unwrap();
+        let confirm = |id: &str, value: &Value| {
+            app.execute(
+                serde_json::from_value(json!({
+                    "op": "resumeStandard", "accountId": id, "receipt": value["receipt"]
+                }))
+                .unwrap(),
+            )
+        };
+        assert_eq!(confirm(&first_id, &preview), Err(Error::Conflict));
+        assert_eq!(confirm(&second_id, &approved), Err(Error::Conflict));
+        assert_eq!(confirm(&first_id, &approved), Ok(Value::Null));
+        assert_eq!(confirm(&first_id, &approved), Err(Error::Conflict));
         assert_eq!(queued(&app, &first_id), first_queue);
         assert_eq!(queued(&app, &second_id), second_queue);
         assert_eq!(first.sent.load(Ordering::Relaxed), 1);
@@ -116,5 +135,123 @@ fn failed_reauth_preserves_queued_delivery_and_only_the_bound_account_retries() 
             assert!(m.drafts().unwrap().is_empty());
             assert!(m.get::<String>("outgoingError").unwrap().is_none());
         }
+    }
+}
+
+#[test]
+fn add_account_recovers_a_registration_interrupted_before_settings_were_saved() {
+    for provider in [Provider::Imap, Provider::Pop3] {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [34; 32];
+        let app = Engine::open(dir.path(), &key).unwrap();
+        let mut server = fake(provider);
+        let id = server.register(&app);
+        {
+            let s = app.lock().unwrap();
+            let m = s.store.mailbox(&id).unwrap();
+            m.clear("serverSettings").unwrap();
+            m.set("loginRequired", &true).unwrap();
+        }
+        drop(app);
+        let app = Engine::open(dir.path(), &key).unwrap();
+        let mut other = server.clone();
+        other.settings.smtp_host = "different.example.test".into();
+        assert_eq!(
+            app.prepare_servers(&other, None, &Arc::default()),
+            Err(Error::WrongAccount)
+        );
+        server.refused = true;
+        assert_eq!(
+            app.prepare_servers(&server, None, &Arc::default()),
+            Err(Error::Unauthorized)
+        );
+        assert!(matches!(app.server_settings(&id), Err(Error::Unavailable)));
+        server.refused = false;
+        let verified = app.prepare_servers(&server, None, &Arc::default()).unwrap();
+        assert!(app.server_settings(&id).unwrap() == server.settings);
+        assert_eq!(server.refresh(&app, &id), Err(Error::Unauthorized));
+        app.resume_servers(&id, verified["receipt"].as_str().unwrap(), &Arc::default())
+            .unwrap();
+        server.refresh(&app, &id).unwrap();
+        assert_eq!(app.lock().unwrap().store.accounts().len(), 1);
+    }
+}
+
+#[test]
+fn preparing_a_reconnect_leaves_all_pauses_in_place_across_cancel_and_restart() {
+    for provider in [Provider::Imap, Provider::Pop3] {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [37; 32];
+        let app = Engine::open(dir.path(), &key).unwrap();
+        let server = fake(provider);
+        let created = app.prepare_servers(&server, None, &Arc::default()).unwrap();
+        assert_eq!(created.get("receipt"), Some(&Value::Null));
+        let id = created["account"]["id"].as_str().unwrap();
+        let pauses = [
+            ("loginRequired", json!(true)),
+            ("offline", json!(true)),
+            ("retryAfter", json!(now() + 300)),
+            ("outgoingError", json!("smtpUnavailable")),
+            ("smtpFailures", json!(2)),
+            ("smtpRetryAfter", json!(now() + 600)),
+        ];
+        {
+            let s = app.lock().unwrap();
+            let m = s.store.mailbox(id).unwrap();
+            for (name, value) in &pauses {
+                m.set(name, value).unwrap();
+            }
+        }
+        let prepare = |engine: &Engine| {
+            let ready = engine
+                .prepare_servers(&server, Some(id), &Arc::default())
+                .unwrap();
+            assert_eq!(ready["account"], created["account"]);
+            ready["receipt"].as_str().unwrap().to_owned()
+        };
+        let version = app.version.load(Ordering::Acquire);
+        let receipt = prepare(&app);
+        let cancel = Arc::new(AtomicBool::new(true));
+        assert_eq!(
+            app.resume_servers(id, &receipt, &cancel),
+            Err(Error::Cancelled)
+        );
+        assert_eq!(app.version.load(Ordering::Acquire), version);
+        drop(app);
+        let app = Engine::open(dir.path(), &key).unwrap();
+        assert_eq!(
+            app.resume_servers(id, &receipt, &Arc::default()),
+            Err(Error::Conflict)
+        );
+        let timed_out = prepare(&app);
+        app.lock().unwrap().reconnects.get_mut(id).unwrap().expires = Instant::now();
+        assert_eq!(
+            app.resume_servers(id, &timed_out, &Arc::default()),
+            Err(Error::Conflict)
+        );
+        assert_eq!(server.refresh(&app, id), Err(Error::Unauthorized));
+        {
+            let s = app.lock().unwrap();
+            let m = s.store.mailbox(id).unwrap();
+            for (name, value) in &pauses {
+                assert_eq!(m.get::<Value>(name).unwrap().as_ref(), Some(value));
+            }
+        }
+        let fresh = prepare(&app);
+        app.resume_servers(id, &fresh, &Arc::default()).unwrap();
+        {
+            let s = app.lock().unwrap();
+            let m = s.store.mailbox(id).unwrap();
+            for (name, _) in &pauses {
+                assert_eq!(m.get::<Value>(name).unwrap(), None);
+            }
+        }
+        let old = prepare(&app);
+        app.remove(id, false).unwrap();
+        assert_eq!(server.register(&app), id);
+        assert_eq!(
+            app.resume_servers(id, &old, &Arc::default()),
+            Err(Error::Conflict)
+        );
     }
 }

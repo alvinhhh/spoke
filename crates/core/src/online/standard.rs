@@ -155,6 +155,25 @@ impl Engine {
         expected: Option<&str>,
         cancel: &Cancel,
     ) -> Result<Value> {
+        self.enroll_servers(server, expected, cancel, false)
+    }
+
+    pub(crate) fn prepare_servers(
+        &self,
+        server: &impl MailProtocol,
+        expected: Option<&str>,
+        cancel: &Cancel,
+    ) -> Result<Value> {
+        self.enroll_servers(server, expected, cancel, true)
+    }
+
+    fn enroll_servers(
+        &self,
+        server: &impl MailProtocol,
+        expected: Option<&str>,
+        cancel: &Cancel,
+        wait_for_vault: bool,
+    ) -> Result<Value> {
         check(cancel)?;
         let settings = server.settings().clone().validated()?;
         let id = identity(settings.provider, &settings.subject()?);
@@ -200,29 +219,81 @@ impl Engine {
         {
             return Err(Error::WrongAccount);
         }
-        s.store.register(Account {
-            id: id.clone(),
-            provider: settings.provider,
-            email: settings.email.clone(),
-            name: settings.email.clone(),
-            aliases: vec![],
-            signature: String::new(),
-            sample: false,
-        })?;
-        let result = (|| {
+        // An Add Account attempt can also resolve to a known mailbox. In
+        // either case keep its saved failure state until the vault commits.
+        s.reconnects.remove(&id);
+        if let Some(generation) = registered {
             let m = s.store.mailbox(&id)?;
-            m.set("serverSettings", &settings)?;
-            m.set("offline", &false)?;
-            m.clear("retryAfter")?;
-            m.clear("loginRequired")?;
-            reset_outgoing(m)?;
-            value(&m.account)
-        })();
-        if result.is_err() && registered.is_none() {
-            s.store.remove(&id, false)?;
+            // Older builds could stop after registering the ID but before
+            // storing its settings. Only an authenticated Add Account with
+            // the same full server identity can repair that missing record.
+            if expected.is_none()
+                && !m.account.sample
+                && m.account.provider == settings.provider
+                && m.account.email == settings.email
+                && m.get::<MailServerSettings>("serverSettings")?.is_none()
+            {
+                m.set("serverSettings", &settings)?;
+            }
+            if stored(m)? != settings {
+                return Err(Error::WrongAccount);
+            }
+            if wait_for_vault {
+                let receipt = spoke_store::random_id();
+                let result = json!({"account": m.account, "receipt": receipt});
+                s.reconnects.insert(
+                    id,
+                    ServerReconnect {
+                        receipt,
+                        generation,
+                        expires: Instant::now() + Duration::from_secs(300),
+                    },
+                );
+                return Ok(result);
+            }
+            m.resume_servers()?;
+        } else {
+            s.store.register_server(
+                Account {
+                    id: id.clone(),
+                    provider: settings.provider,
+                    email: settings.email.clone(),
+                    name: settings.email.clone(),
+                    aliases: vec![],
+                    signature: String::new(),
+                    sample: false,
+                },
+                &settings,
+            )?;
         }
         s.changed(vec![]);
-        result
+        let account = &s.store.mailbox(&id)?.account;
+        if wait_for_vault {
+            Ok(json!({"account": account, "receipt": null}))
+        } else {
+            value(account)
+        }
+    }
+
+    pub(crate) fn resume_servers(&self, id: &str, receipt: &str, cancel: &Cancel) -> Result<Value> {
+        let mut s = self.lock()?;
+        check(cancel)?;
+        let pending = s.reconnects.get(id).ok_or(Error::Conflict)?;
+        let m = s.store.mailbox(id)?;
+        if pending.receipt != receipt
+            || pending.generation != m.generation
+            || pending.expires <= Instant::now()
+            || self.busy.lock().map_err(|_| Error::Internal)?.contains(id)
+        {
+            return Err(Error::Conflict);
+        }
+        // The account ID includes every validated server setting. Verify the
+        // binding again in case the caller removed the mailbox while saving.
+        stored(m)?;
+        m.resume_servers()?;
+        s.reconnects.remove(id);
+        s.changed(vec![]);
+        Ok(Value::Null)
     }
 
     pub(crate) fn sync_servers(

@@ -170,6 +170,13 @@ fn separate_passwords_travel_together_only_for_setup_and_sync() {
     assert!(matches!(login, Request::ConnectStandard {
         app_password: ServerPassword::Separate { incoming, outgoing }, ..
     } if *incoming == "receive" && *outgoing == "submit"));
+    let prepare: Request = serde_json::from_value(json!({
+        "op":"prepareStandard", "settings":settings, "appPassword":pair, "expectedId":"work"
+    }))
+    .unwrap();
+    assert!(matches!(prepare, Request::PrepareStandard {
+        app_password: ServerPassword::Separate { incoming, outgoing }, expected_id: Some(id), ..
+    } if *incoming == "receive" && *outgoing == "submit" && id == "work"));
     for background in [false, true] {
         let request = serde_json::from_value(json!({
             "op":"syncStandard", "accountId":"work", "background":background, "appPassword":pair

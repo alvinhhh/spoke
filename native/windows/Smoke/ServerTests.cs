@@ -13,6 +13,7 @@ internal static class ServerTests
         ("server requests", Requests), ("server encryption and ports", Encryption), ("servers of each protocol", Protocols), ("sign-in by address", Address), ("both servers before connecting", Destinations),
         ("email-first account setup", Setup), ("cancel account lookup", CancelLookup),
         ("app password stays with its account", Passwords), ("server sign-in canceled or refused", Refusals), ("signing in at the servers again", Again),
+        ("resume after the password is saved", Resume), ("canceled or failed save keeps sync paused", StaysPaused), ("failed resume", FailedResume),
         ("separate SMTP password", SeparatePasswords), ("password mode on reconnect", ReconnectMode),
         ("invalid server credentials", InvalidPasswords),
         ("cancel while servers respond", LateReply), ("sync by provider", Sync),
@@ -30,15 +31,19 @@ internal static class ServerTests
         var asked = new List<string>();
         Func<object?> answer = () => null;
         var script = new Script();
-        foreach (var op in new[] { "mailSettings", "connectStandard", "serverSettings", "syncStandard" })
+        foreach (var op in new[] { "mailSettings", "prepareStandard", "resumeStandard", "serverSettings", "syncStandard" })
             script.On(op, r => { asked.Add(r.GetRawText()); return answer(); });
         await using var mail = new Mail(script);
         answer = () => new { provider = "imap", settings = Servers, restriction = (string?)null };
         That(await mail.MailSettings(Email) is { Provider: Provider.Imap, Restriction: null } found && found.Settings == Servers && found.Pop3Settings == null,
             "Settings survive the way there and back, and POP3 servers are optional");
-        answer = () => Imap;
-        await mail.ConnectStandard(Servers, Secret, null);
-        await mail.ConnectStandard(PopServers with { IncomingPort = 110, IncomingStartTls = true }, Secret, "pop3-1");
+        answer = () => new { account = Imap, receipt = (string?)null };
+        That(await mail.PrepareStandard(Servers, ServerPassword.Supplied(Secret), null, default) is { Account.Id: "imap-1", Receipt: null }, "A new mailbox has no receipt");
+        answer = () => new { account = Pop, receipt = "receipt-1" };
+        That(await mail.PrepareStandard(PopServers with { IncomingPort = 110, IncomingStartTls = true }, ServerPassword.Supplied(Secret), "pop3-1", default)
+            is { Account.Id: "pop3-1", Receipt: "receipt-1" }, "A connected mailbox has one");
+        answer = () => null;
+        await mail.ResumeStandard("pop3-1", "receipt-1");
         answer = () => Servers;
         That(await mail.ServerSettings("imap-1") == Servers, "Stored servers");
         answer = () => new { more = true, changed = 2, incomplete = false };
@@ -49,8 +54,9 @@ internal static class ServerTests
             "\"incomingStartTls\":" + upgrade + "},\"appPassword\":\"made-up app password\"";
         That(asked.SequenceEqual([
             """{"op":"mailSettings","email":"sam@mail.example"}""",
-            $$"""{"op":"connectStandard","settings":{"provider":"imap",{{Rest("sam", "imap.mail.example", 993, "false")}}}""",
-            $$"""{"op":"connectStandard","settings":{"provider":"pop3",{{Rest("sam-pop", "pop.mail.example", 110, "true")}},"expectedId":"pop3-1"}""",
+            $$"""{"op":"prepareStandard","settings":{"provider":"imap",{{Rest("sam", "imap.mail.example", 993, "false")}}}""",
+            $$"""{"op":"prepareStandard","settings":{"provider":"pop3",{{Rest("sam-pop", "pop.mail.example", 110, "true")}},"expectedId":"pop3-1"}""",
+            """{"op":"resumeStandard","accountId":"pop3-1","receipt":"receipt-1"}""",
             """{"op":"serverSettings","accountId":"imap-1"}""",
             """{"op":"syncStandard","accountId":"imap-1","appPassword":"made-up app password","background":false}"""]), "Requests as agreed");
     }
@@ -298,7 +304,12 @@ internal static class ServerTests
         public readonly List<Account> Stored = [];
         public readonly List<string> Removed = [];
         public Func<Account> Connects = () => Imap;
-        public Action AfterStoring = () => { };
+        public Action AfterStoring = () => { }, Resuming = () => { };
+        // A connected mailbox stays paused after a refused sign-in until its latest receipt comes back.
+        public bool Paused;
+        public bool OmitReceipt;
+        private int receipts;
+        private string? receipt;
         public readonly Recorder Engine;
         public readonly Mail Mail;
 
@@ -306,12 +317,26 @@ internal static class ServerTests
         {
             Engine = new(new Script()
                 .On("accounts", _ => Stored.ToArray())
-                .On("connectStandard", _ =>
+                .On("prepareStandard", _ =>
                 {
                     var account = Connects();
-                    if (Stored.All(a => a.Id != account.Id)) Stored.Add(account);
+                    if (Stored.Any(a => a.Id == account.Id)) receipt = account.Id + "/" + ++receipts;
+                    else
+                    {
+                        Stored.Add(account);
+                        receipt = null;
+                    }
                     AfterStoring();
-                    return account;
+                    return new { account, receipt = OmitReceipt ? null : receipt };
+                })
+                .On("resumeStandard", r =>
+                {
+                    var given = r.GetProperty("receipt").GetString()!;
+                    if (given != receipt || !given.StartsWith(r.GetProperty("accountId").GetString() + "/")) throw new MailException("conflict");
+                    receipt = null;
+                    Resuming();
+                    Paused = false;
+                    return null;
                 })
                 .On("serverSettings", _ => Servers)
                 .On("syncStandard", _ => new SyncPage(false, 0))
@@ -353,7 +378,7 @@ internal static class ServerTests
         await host.Mail.Remove("imap-1");
         vault.Forget("imap-1");
         await Fails("unauthorized", () => Connection.AppPassword(vault, Imap, default));
-        That(host.Engine.Calls.Where(c => c.Request.GetRawText().Contains(Secret)).Select(c => c.Op).SequenceEqual(["connectStandard", "syncStandard"]) &&
+        That(host.Engine.Calls.Where(c => c.Request.GetRawText().Contains(Secret)).Select(c => c.Op).SequenceEqual(["prepareStandard", "syncStandard"]) &&
             host.Engine.Count("serverSettings") == 1 && host.Engine.Count("remove") == 1, "Only signing in and syncing carry the password");
         That(!Directory.GetFiles(root).Any(f => File.ReadAllBytes(f).AsSpan().IndexOf(Encoding.UTF8.GetBytes(Secret)) >= 0), "Nothing on the disk shows it");
     });
@@ -374,10 +399,10 @@ internal static class ServerTests
 
             await new SyncPump(mail, (a, ct) => Connection.AppPassword(vault, a, ct)).Run([account], () => Task.CompletedTask, default);
             await mail.SyncStandard(account.Id, stored, background: true);
-            var requests = host.Engine.Calls.Where(c => c.Op is "connectStandard" or "syncStandard").ToArray();
-            That(requests.Select(c => c.Op).SequenceEqual(["connectStandard", "syncStandard", "syncStandard"]) &&
+            var requests = host.Engine.Calls.Where(c => c.Op is "prepareStandard" or "syncStandard").ToArray();
+            That(requests.Select(c => c.Op).SequenceEqual(["prepareStandard", "syncStandard", "syncStandard"]) &&
                 requests.All(c => c.Request.GetProperty("appPassword").GetRawText() == Wire.Encode(new { incoming, outgoing }) &&
-                    c.Request.EnumerateObject().Count() == (c.Op == "connectStandard" ? 3 : 4)) &&
+                    c.Request.EnumerateObject().Count() == (c.Op == "prepareStandard" ? 3 : 4)) &&
                 !requests[1].Request.GetProperty("background").GetBoolean() && requests[2].Request.GetProperty("background").GetBoolean(),
                 "Sign-in and both sync modes send exactly the two supplied passwords");
 
@@ -403,7 +428,7 @@ internal static class ServerTests
             await Connection.SignIn(mail, vault, settings, literal, account.Id, default);
             That(!await ServerPasswordMode.PreferSeparate(vault, account, default), "Replacing a pair with a shared password resets the mode");
             That(await Connection.AppPassword(vault, account, default) == literal &&
-                host.Engine.Calls.Last(c => c.Op == "connectStandard").Request.GetProperty("appPassword").GetString() == literal,
+                host.Engine.Calls.Last(c => c.Op == "prepareStandard").Request.GetProperty("appPassword").GetString() == literal,
                 "A shared password stays literal even when it looks like JSON");
             vault.Forget(account.Id);
             That(Directory.GetFiles(root).Length == 0, "No separate SMTP file remains");
@@ -497,7 +522,7 @@ internal static class ServerTests
 
     private static Task LateReply() => WithVault(async (root, vault) =>
     {
-        foreach (var (op, existing) in new[] { ("accounts", false), ("connectStandard", false), ("connectStandard", true) })
+        foreach (var (op, existing) in new[] { ("accounts", false), ("prepareStandard", false), ("prepareStandard", true) })
         {
             var host = new Host();
             if (existing) await host.SignIn(vault);
@@ -520,7 +545,7 @@ internal static class ServerTests
             }
             finally { release.Set(); }
             await Canceled(request);
-            if (op == "accounts") That(host.Engine.Count("connectStandard") == 0, "Canceled before sending the password");
+            if (op == "accounts") That(host.Engine.Count("prepareStandard") == 0, "Canceled before sending the password");
             if (existing)
             {
                 That(host.Removed.Count == 0 && host.Stored.Count == 1 && await Connection.AppPassword(vault, Imap, default) == Secret,
@@ -565,6 +590,108 @@ internal static class ServerTests
             Directory.GetFiles(root).Length == 1, "Another mailbox does not take its place");
     });
 
+    // An address that is already connected can also be added again, without an expected account.
+    private static readonly string?[] Expected = ["imap-1", null];
+
+    private static async Task<Host> Refused(Vault vault)
+    {
+        var host = new Host();
+        await host.SignIn(vault);
+        That(host.Engine.Count("resumeStandard") == 0, "A new mailbox has nothing to resume");
+        host.Paused = true;
+        host.Engine.Clear();
+        return host;
+    }
+
+    private static Task Resume() => WithVault(async (root, vault) =>
+    {
+        foreach (var expected in Expected)
+        {
+            var host = await Refused(vault);
+            await using var mail = host.Mail;
+            string? saved = null;
+            bool locked = false;
+            host.Resuming = () =>
+            {
+                locked = mail.accountChanges.CurrentCount == 0;
+                saved = Encoding.UTF8.GetString(vault.Load(Imap.Id));
+            };
+            That((await host.SignIn(vault, password: "newer", expected: expected)).Id == Imap.Id && saved == "newer" && locked && !host.Paused,
+                "Sync resumes once the new password is stored, within the same account change");
+            That(host.Engine.Calls.Select(c => c.Op).SequenceEqual(["accounts", "prepareStandard", "resumeStandard"]) && mail.accountChanges.CurrentCount == 1,
+                "One sign-in and one resume");
+
+            // Neither the vault write nor the resume after it can be canceled halfway.
+            foreach (var duringSave in new[] { true, false })
+            {
+                host.Paused = true;
+                using var stop = new CancellationTokenSource();
+                host.Resuming = duringSave ? () => { } : stop.Cancel;
+                var late = new Vault(root, (bytes, purpose) =>
+                {
+                    if (duringSave) stop.Cancel();
+                    return Mask(bytes, purpose);
+                }, (_, _) => throw new InvalidOperationException());
+                var password = duringSave ? "during save" : "during resume";
+                await host.SignIn(late, password: password, expected: expected, ct: stop.Token);
+                That(stop.IsCancellationRequested && !host.Paused && await Connection.AppPassword(vault, Imap, default) == password,
+                    "Canceling " + password + " is too late");
+            }
+            That(host.Removed.Count == 0 && host.Stored is [{ Id: "imap-1" }], "Still the same mailbox");
+            vault.Forget(Imap.Id);
+        }
+    });
+
+    private static Task StaysPaused() => WithVault(async (root, vault) =>
+    {
+        foreach (var expected in Expected)
+        {
+            var host = await Refused(vault);
+            await using var mail = host.Mail;
+            async Task Kept(string scenario) =>
+                That(host.Paused && host.Engine.Count("resumeStandard") == 0 && host.Removed.Count == 0 && host.Stored is [{ Id: "imap-1" }] &&
+                    await Connection.AppPassword(vault, Imap, default) == Secret && Directory.GetFiles(root).Length == 1 &&
+                    mail.accountChanges.CurrentCount == 1, scenario);
+
+            using var stop = new CancellationTokenSource();
+            host.AfterStoring = stop.Cancel;
+            await Canceled(host.SignIn(vault, password: "newer", expected: expected, ct: stop.Token));
+            await Kept("Canceling before the save changes nothing");
+            host.AfterStoring = () => { };
+            host.OmitReceipt = true;
+            await Fails("conflict", () => host.SignIn(vault, password: "newer", expected: expected));
+            await Kept("The password stays in place when the existing mailbox has no confirmation receipt");
+            host.OmitReceipt = false;
+
+            var failing = new Vault(root, (_, _) => throw new IOException(), (_, _) => throw new InvalidOperationException());
+            try
+            {
+                await host.SignIn(failing, password: "newer", expected: expected);
+                throw new InvalidOperationException("Expected the vault write to fail");
+            }
+            catch (IOException) { }
+            await Kept("A failed save changes nothing");
+            vault.Forget(Imap.Id);
+        }
+    });
+
+    private static Task FailedResume() => WithVault(async (_, vault) =>
+    {
+        foreach (var expected in Expected)
+        {
+            var host = await Refused(vault);
+            await using var mail = host.Mail;
+            host.Resuming = () => throw new MailException("storage");
+            await Fails("storage", () => host.SignIn(vault, password: "newer", expected: expected));
+            That(host.Paused && host.Removed.Count == 0 && host.Stored is [{ Id: "imap-1" }] && mail.accountChanges.CurrentCount == 1 &&
+                await Connection.AppPassword(vault, Imap, default) == "newer", "A failed resume keeps the mailbox and its new password");
+            host.Resuming = () => { };
+            await host.SignIn(vault, password: "newer", expected: expected);
+            That(!host.Paused && host.Removed.Count == 0, "Signing in again resumes with a new receipt");
+            vault.Forget(Imap.Id);
+        }
+    });
+
     private static Task ReconnectDuringSync() => WithVault(async (_, vault) =>
     {
         foreach (var (account, settings) in new[] { (Imap, Servers), (Pop, PopServers) })
@@ -572,7 +699,8 @@ internal static class ServerTests
             int pages = 0;
             var engine = new Recorder(new Script()
                 .On("accounts", _ => new[] { account })
-                .On("connectStandard", _ => account)
+                .On("prepareStandard", _ => new { account, receipt = "receipt" })
+                .On("resumeStandard", _ => null)
                 .On("syncStandard", _ => new SyncPage(++pages < 3, 1)));
             await using var mail = new Mail(engine);
             Task<Account> SignIn(string password) => Connection.SignIn(mail, vault, settings, password, account.Id, default);
@@ -596,10 +724,10 @@ internal static class ServerTests
             // The change callback must be free to wait for sign-in before the next page.
             await pump.Run([account], () => reconnect, default).WaitAsync(TimeSpan.FromSeconds(10));
             That(lockedDuringRead && lockedDuringSync, "Each read and sync holds the sign-in lock");
-            That(pump.Problem(account.Id) == null && engine.Calls.Where(c => c.Op is "syncStandard" or "connectStandard")
+            That(pump.Problem(account.Id) == null && engine.Calls.Where(c => c.Op is "syncStandard" or "prepareStandard")
                 .Select(c => (c.Op, c.Request.GetProperty("appPassword").GetString())).SequenceEqual([
-                    ("syncStandard", Secret), ("connectStandard", "second"), ("syncStandard", "second"),
-                    ("connectStandard", "third"), ("syncStandard", "third")]),
+                    ("syncStandard", Secret), ("prepareStandard", "second"), ("syncStandard", "second"),
+                    ("prepareStandard", "third"), ("syncStandard", "third")]),
                 "A reconnect waits for the current page and the next page uses its replacement password");
         }
     });

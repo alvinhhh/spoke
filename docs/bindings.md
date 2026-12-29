@@ -79,7 +79,9 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | remove | accountId, discardUnsent?:Bool | null, error unsent requires explicit confirmation. Then remove tokens. |
 | mailSettings | email | Local [server suggestions](mail-servers.md). Returns provider, settings, optional pop3Settings and restriction. No network requests. |
 | serverSettings | accountId | Saved incoming and outgoing settings for a standard account, without a password. |
-| connectStandard | settings, appPassword, expectedId? | Account after both sign-in checks. Reauthorization requires the existing identity. |
+| prepareStandard | settings, appPassword, expectedId? | {account:Account, receipt:String?} after both servers accept the credentials. |
+| resumeStandard | accountId, receipt | Resume incoming mail and SMTP after saving a replacement password. Returns null. |
+| connectStandard | settings, appPassword, expectedId? | Older clients only. Returns Account and resumes sync immediately. |
 | syncStandard | accountId, appPassword, background?:Bool | Sync the account using its stored IMAP or POP3 and SMTP settings. |
 | connect | provider (gmail or graph), token:String, expectedId?:String | Account verified by profile. Token lives only in memory. |
 | sync | accountId, token:String | {more:Bool,changed:Int,incomplete?:Bool,partial?:Bool,resumeAt?:Int64} for one page. Graph checks overdue inbox mail first, then continues the saved folder rotation. A partial result means one folder failed while other folders can still load. Gmail can return a time to resume the import. |
@@ -117,9 +119,13 @@ The encrypted mailbox retains a rolling minute of page costs across restarts. Th
 
 For custom IMAP and POP3 providers, review the incoming and SMTP server names, usernames, ports and encryption choices before accepting either credential. The default is one shared app password. **Use a different password for sending** lets the user supply a separate SMTP app password.
 
-Only `connectStandard` and `syncStandard` accept both forms of `appPassword`: a plain `String` for a shared password, or an object `{incoming:String,outgoing:String}` for separate passwords. Keep the shared form as a plain string on the wire. In the object form, `incoming` is the IMAP or POP3 app password and `outgoing` is the SMTP app password. `checkReplies` and `loadMessage` receive only the incoming password as a plain `appPassword:String`, including when SMTP uses a separate password.
+Use `prepareStandard` for both Add Account and Sign In Again. Pass the existing ID when reconnecting. A new mailbox has a null receipt. Remove only that new mailbox if the password cannot be saved, preserving unsent mail.
 
-Keep the shared password or both separate passwords in one protected native credential record per mailbox. Supply them from that record for each operation; do not store passwords in the mail database.
+An existing mailbox returns a receipt even through Add Account. Leave the old credential in place on cancellation or save failure. Once replacement succeeds, call `resumeStandard` with the returned ID and receipt, even if the form has closed. A receipt works once for that mailbox, expires after five minutes and is replaced by the next successful check. Keep it in memory. If confirmation fails, keep the mailbox and ask the user to sign in again.
+
+`prepareStandard`, `connectStandard` and `syncStandard` accept `appPassword` as a string for a shared password or `{incoming:String,outgoing:String}` for separate passwords. `incoming` is the IMAP or POP3 password and `outgoing` is the SMTP password. Supply only the incoming password as a string to `checkReplies` and `loadMessage`.
+
+Keep the shared password or both separate passwords in one protected native credential record per mailbox. Read them from that record for each operation. Keep passwords out of the mail database.
 
 ## Incoming images
 

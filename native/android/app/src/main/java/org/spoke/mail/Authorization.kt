@@ -78,7 +78,7 @@ internal class Authorization(
             }
             lock.withLock {
                 enroll(engine, provider, expected, if (microsoft) ledger.microsoft else null, grant.identifier, onIncomplete) {
-                    library.offer(grant) { engine.connect(provider, grant.token, expected?.id) }
+                    Enrollment(library.offer(grant) { engine.connect(provider, grant.token, expected?.id) })
                 }
             }
         } catch (failure: Exception) {
@@ -109,26 +109,42 @@ internal class Authorization(
             else -> throw MailError("appPassword")
         }
         enroll(engine, servers.provider, expected, ledger.passwords, credentials.vaultRecord(), onIncomplete) {
-            engine.connectStandard(servers, credentials, expected?.id)
+            engine.prepareStandard(servers, credentials, expected?.id)
         }
     }
 
     /** Called under [lock]. JNI can commit a mailbox even when cancellation prevents delivery of its ID. */
     private suspend fun enroll(engine: Engine, provider: Provider, expected: Account?, shelf: Shelf?,
-                               secret: String, onIncomplete: () -> Unit, connect: suspend () -> Account): Account {
-        val before = mailboxIds(engine)
+                               secret: String, onIncomplete: () -> Unit, connect: suspend () -> Enrollment): Account {
+        val existing = mailboxIds(engine)
         var connectedId: String? = null
         var newPassword = false
         try {
-            val account = connect()
+            val enrollment = connect()
+            val account = enrollment.account
+            val receipt = enrollment.receipt
             connectedId = account.id
+            // A receipt identifies an existing mailbox even if it was absent from the snapshot.
+            if (receipt != null) existing += account.id
             currentCoroutineContext().ensureActive()
+            if (provider.standard && account.id in existing && receipt == null) throw MailError("internal")
             if (shelf != null) withContext(io) {
                 try {
                     // A previous rollback can leave a mailbox without a credential.
-                    newPassword = provider.standard && (account.id !in before || account.id !in shelf.ids())
+                    newPassword = provider.standard && (account.id !in existing || account.id !in shelf.ids())
+                    currentCoroutineContext().ensureActive()
                     shelf.write(account.id, secret)
-                } catch (_: Exception) { throw MailError("storage") }
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { throw MailError("storage") }
+                if (receipt != null) {
+                    // A first password can still be rolled back. A replacement has committed.
+                    // Confirm here before returning from IO can discard the result on cancellation.
+                    if (newPassword) currentCoroutineContext().ensureActive()
+                    withContext(NonCancellable) {
+                        engine.resumeStandard(account.id, receipt)
+                        newPassword = false
+                    }
+                }
             }
             if (!provider.standard) reconcile(engine)
             currentCoroutineContext().ensureActive()
@@ -139,9 +155,9 @@ internal class Authorization(
                 try {
                     // Only one enrollment can run. If the result was lost, require one unambiguous new mailbox.
                     val id = connectedId ?: engine.accounts().singleOrNull {
-                        !it.sample && it.provider == provider && it.id !in before && (expected == null || it.id == expected.id)
+                        !it.sample && it.provider == provider && it.id !in existing && (expected == null || it.id == expected.id)
                     }?.id
-                    if (id != null && id !in before) {
+                    if (id != null && id !in existing) {
                         // Cancellation may have arrived as reconciliation finished clearing the original record.
                         if (provider == Provider.graph && connectedId != null) runCatching { owe { copy(microsoft = true) } }
                         engine.remove(id, discardUnsent = false)
@@ -149,7 +165,7 @@ internal class Authorization(
                 } catch (cleanup: Exception) {
                     failure.addSuppressed(cleanup)
                     // A lost response to Remove can still mean the mailbox is gone.
-                    incomplete = runCatching { (mailboxIds(engine) - before).isNotEmpty() }.getOrDefault(true)
+                    incomplete = runCatching { (mailboxIds(engine) - existing).isNotEmpty() }.getOrDefault(true)
                 }
                 // Even if unsent mail prevents removal, a canceled enrollment
                 // must not leave a new app password available for background sync.

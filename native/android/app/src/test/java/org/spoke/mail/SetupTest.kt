@@ -131,7 +131,7 @@ class SetupTest {
         setup.review()
         assertEquals(servers, setup.confirmation)
         setup.password.type(host.fake.accepted); setup.connect(); runCurrent()
-        val sent = host.fake.operations("connectStandard").single().getValue("settings")
+        val sent = host.fake.operations("prepareStandard").single().getValue("settings")
         assertEquals("true", sent.jsonObject.getValue("incomingStartTls").jsonPrimitive.content)
         assertEquals(servers, Json.decodeFromJsonElement<MailServerSettings>(sent))
         assertEquals(servers, this.setup(host, done.single()).form?.settings)
@@ -177,7 +177,7 @@ class SetupTest {
         assertEquals("imap.mail.me.com", setup.confirmation?.incomingHost)
         assertEquals("smtp.mail.me.com", setup.confirmation?.smtpHost)
         assertFalse(setup.ready)
-        assertTrue(host.fake.operations("connectStandard").isEmpty())
+        assertTrue(host.fake.operations("prepareStandard").isEmpty())
     }
 
     @Test fun passwordAndQueuedTapsCannotFollowEditsOrAnotherAddress() = runTest {
@@ -210,7 +210,7 @@ class SetupTest {
         assertFalse(setup.ready)
         assertEquals("", setup.password.text.toString())
         setup.connect(); runCurrent()
-        assertTrue(host.fake.operations("connectStandard").isEmpty())
+        assertTrue(host.fake.operations("prepareStandard").isEmpty())
     }
 
     @Test fun switchingToSeparateSmtpPasswordsRequiresBothFieldsEvenWhenReconnecting() = runTest {
@@ -224,24 +224,24 @@ class SetupTest {
             setup.useDifferentSmtpPassword(true)
             assertFalse(setup.ready)
             setup.connect(); runCurrent()
-            assertTrue(host.fake.operations("connectStandard").isEmpty())
+            assertTrue(host.fake.operations("prepareStandard").isEmpty())
             setup.password.type(host.fake.accepted)
             assertFalse(setup.ready)
             setup.connect(); runCurrent()
-            assertTrue(host.fake.operations("connectStandard").isEmpty())
+            assertTrue(host.fake.operations("prepareStandard").isEmpty())
             setup.outgoingPassword.type(" \n")
             assertFalse(setup.ready)
             setup.outgoingPassword.type("smtp-only")
             setup.password.type(" \n")
             assertFalse(setup.ready)
             setup.connect(); runCurrent()
-            assertTrue(host.fake.operations("connectStandard").isEmpty())
+            assertTrue(host.fake.operations("prepareStandard").isEmpty())
             setup.password.type(" ${host.fake.accepted}\n")
             assertTrue(setup.ready)
             val incoming = setup.password
             val outgoing = setup.outgoingPassword
             setup.connect(incoming, outgoing); runCurrent()
-            val pair = host.fake.operations("connectStandard").single().getValue("appPassword").jsonObject
+            val pair = host.fake.operations("prepareStandard").single().getValue("appPassword").jsonObject
             assertEquals(host.fake.accepted, pair.getValue("incoming").jsonPrimitive.content)
             assertEquals("smtp-only", pair.getValue("outgoing").jsonPrimitive.content)
             assertEquals("", incoming.text.toString())
@@ -267,7 +267,7 @@ class SetupTest {
         incoming.type(host.fake.accepted)
         outgoing.type("smtp-only")
         setup.connect(shared, hidden); runCurrent()
-        assertTrue(host.fake.operations("connectStandard").isEmpty())
+        assertTrue(host.fake.operations("prepareStandard").isEmpty())
         setup.useDifferentSmtpPassword(false)
         assertEquals("", incoming.text.toString())
         assertEquals("", outgoing.text.toString())
@@ -277,7 +277,7 @@ class SetupTest {
         setup.password.type(host.fake.accepted)
         setup.connect(setup.password, outgoing); runCurrent()
         setup.connect(incoming, setup.outgoingPassword); runCurrent()
-        assertTrue(host.fake.operations("connectStandard").isEmpty())
+        assertTrue(host.fake.operations("prepareStandard").isEmpty())
         setup.connect(); runCurrent()
         assertEquals(FASTMAIL.email, done.single().email)
     }
@@ -298,7 +298,7 @@ class SetupTest {
             assertNotSame(incoming, setup.password)
             assertNotSame(outgoing, setup.outgoingPassword)
             setup.connect(incoming, outgoing); runCurrent()
-            assertTrue(host.fake.operations("connectStandard").isEmpty())
+            assertTrue(host.fake.operations("prepareStandard").isEmpty())
             if (setup.step == Setup.Step.Servers) setup.review()
         }
     }
@@ -332,7 +332,7 @@ class SetupTest {
         assertEquals(Provider.gmail, setup.route?.provider)
         assertNull(setup.confirmation)
         setup.connect(nextIncoming, nextOutgoing); runCurrent()
-        assertTrue(host.fake.operations("connectStandard").isEmpty())
+        assertTrue(host.fake.operations("prepareStandard").isEmpty())
     }
 
     @Test fun changedAddressOrServersInvalidatePendingWork() = runTest {
@@ -372,7 +372,7 @@ class SetupTest {
         setup.form!!.smtpHost.type(FASTMAIL.smtpHost)
         assertFalse(setup.ready)
         setup.connect(); runCurrent()
-        assertTrue(host.fake.operations("connectStandard").isEmpty())
+        assertTrue(host.fake.operations("prepareStandard").isEmpty())
     }
 
     @Test fun queuedCancelCannotInterruptOpeningTheCommittedInbox() = runTest {
@@ -397,7 +397,7 @@ class SetupTest {
         opened.complete(Unit)
         runCurrent()
         assertEquals(host.fake.accounts, done)
-        assertEquals(1, host.fake.operations("connectStandard").size)
+        assertEquals(1, host.fake.operations("prepareStandard").size)
         assertEquals(1, host.ledger.passwords.secrets.size)
         assertFalse(setup.connecting)
         assertFalse(setup.ready)
@@ -448,6 +448,7 @@ class SetupTest {
         assertTrue(host.ledger.passwords.secrets.isEmpty())
         assertEquals(listOf(account), host.fake.accounts)
         assertEquals(1, host.fake.operations("remove").size)
+        assertTrue(host.fake.operations("resumeStandard").isEmpty())
         host.ledger.passwords.afterWrite = {}
         setup.password.type(host.fake.accepted)
         setup.connect()
@@ -457,7 +458,8 @@ class SetupTest {
         assertEquals(listOf(account), vm.accounts)
         assertNotSame(recovery, vm.notice)
         assertEquals(setOf(account.id), host.ledger.passwords.ids())
-        assertEquals(3, host.fake.operations("connectStandard").size)
+        assertEquals(3, host.fake.operations("prepareStandard").size)
+        assertEquals(1, host.fake.operations("resumeStandard").size)
     }
 
     @Test fun cancellingAndRetryingKeepsOnlyTheCurrentConfirmation() = runTest {
@@ -470,19 +472,19 @@ class SetupTest {
         val firstCancel = setup.cancelConnection
         assertTrue(setup.back())
         runCurrent()
-        assertTrue(host.fake.operations("connectStandard").isEmpty())
+        assertTrue(host.fake.operations("prepareStandard").isEmpty())
         assertEquals("", field.text.toString())
         assertNotSame(field, setup.password)
         assertFalse(setup.ready)
         val retry = setup.password
         retry.type(host.fake.accepted)
         assertTrue(setup.ready)
-        host.fake.failures["connectStandard"] = "offline"
+        host.fake.failures["prepareStandard"] = "offline"
         setup.connect(); runCurrent()
         assertEquals("unreachable", setup.problem)
         assertSame(retry, setup.password)
         assertEquals(host.fake.accepted, retry.text.toString())
-        host.fake.failures.remove("connectStandard")
+        host.fake.failures.remove("prepareStandard")
         setup.connect()
         firstCancel()
         runCurrent()
@@ -500,9 +502,9 @@ class SetupTest {
         assertEquals(FASTMAIL, setup.form?.settings)
         assertFalse(setup.ready)
         // Nothing is sent before someone asks for it.
-        assertTrue(host.fake.operations("connectStandard").isEmpty())
+        assertTrue(host.fake.operations("prepareStandard").isEmpty())
         setup.password.type(" abcd-efgh\n"); setup.connect(); runCurrent()
-        val request = host.fake.operations("connectStandard").single()
+        val request = host.fake.operations("prepareStandard").single()
         assertEquals(FASTMAIL, Json.decodeFromJsonElement<MailServerSettings>(request.getValue("settings")))
         assertEquals("abcd-efgh", request.getValue("appPassword").jsonPrimitive.content)
         assertEquals("sam@fastmail.com", done.single().email)
@@ -597,7 +599,7 @@ class SetupTest {
         setup.useServers()
         assertNotSame(form, setup.form)
         assertEquals("", setup.form?.host?.text.toString())
-        assertTrue(host.fake.operations("connect").isEmpty() && host.fake.operations("connectStandard").isEmpty())
+        assertTrue(host.fake.operations("connect").isEmpty() && host.fake.operations("prepareStandard").isEmpty())
         assertNull(host.google.asked)
         assertNull(host.microsoft.asked)
     }
@@ -650,7 +652,7 @@ class SetupTest {
         find(known, FASTMAIL.email)
         assertEquals(FASTMAIL, known.confirmation)
         assertFalse(known.canChooseSignIn)
-        assertTrue(host.fake.operations("connectStandard").isEmpty())
+        assertTrue(host.fake.operations("prepareStandard").isEmpty())
     }
 
     @Test fun knownServersCanBeLeftForAProviderSignInWithoutKeepingThePassword() = runTest {
@@ -681,7 +683,7 @@ class SetupTest {
         assertFalse(saved.canChooseSignIn)
         saved.chooseSignIn()
         assertEquals(Setup.Step.Connect, saved.step)
-        assertTrue(host.fake.operations("connectStandard").isEmpty())
+        assertTrue(host.fake.operations("prepareStandard").isEmpty())
     }
 
     @Test fun serverNamesFollowTheRulesOfTheEngine() {
@@ -730,7 +732,7 @@ class SetupTest {
         assertEquals("wrong", setup.password.text.toString())
         for ((failure, shown) in mapOf("offline" to "unreachable", "cancelled" to "unreachable", "denied" to "serverDenied", "certificate" to "certificate",
             "invalid" to "servers", "unavailable" to "unsupported", "wrongAccount" to "addressTaken", "rateLimited" to "tooManyLogins")) {
-            host.fake.failures["connectStandard"] = failure
+            host.fake.failures["prepareStandard"] = failure
             setup.connect(); runCurrent()
             assertEquals(shown, setup.problem)
             assertFalse(setup.connecting)
@@ -760,7 +762,7 @@ class SetupTest {
         assertEquals(Setup.Load.Idle, setup.load)
         assertEquals(FASTMAIL, setup.confirmation)
         assertTrue(setup.ready)
-        assertTrue(host.fake.operations("connectStandard").isEmpty())
+        assertTrue(host.fake.operations("prepareStandard").isEmpty())
     }
 
     @Test fun backingOutCancelsTheRetryAndIgnoresQueuedTaps() = runTest {
@@ -789,7 +791,7 @@ class SetupTest {
         assertTrue(setup.ready)
         setup.connect(); runCurrent()
         assertEquals(account.id, done.single().id)
-        val request = host.fake.operations("connectStandard").single()
+        val request = host.fake.operations("prepareStandard").single()
         assertEquals(account.id to host.fake.accepted, request.getValue("expectedId").jsonPrimitive.content to request.getValue("appPassword").jsonPrimitive.content)
         assertFalse(setup.back())
     }
@@ -804,19 +806,19 @@ class SetupTest {
         assertTrue(setup.differentSmtpPassword)
         assertTrue(setup.password.text.isEmpty() && setup.outgoingPassword.text.isEmpty())
         assertTrue(setup.ready)
-        assertTrue(host.fake.operations("connectStandard").isEmpty())
+        assertTrue(host.fake.operations("prepareStandard").isEmpty())
         for (field in listOf(setup.password, setup.outgoingPassword)) {
             field.type("replacement")
             assertFalse(setup.ready)
             setup.connect(); runCurrent()
-            assertTrue(host.fake.operations("connectStandard").isEmpty())
+            assertTrue(host.fake.operations("prepareStandard").isEmpty())
             field.type("")
         }
         assertTrue(setup.ready)
         setup.connect(); runCurrent()
         assertEquals(account.id, done.single().id)
         assertEquals(record, host.ledger.passwords.read(account.id))
-        assertEquals(1, host.fake.operations("connectStandard").size)
+        assertEquals(1, host.fake.operations("prepareStandard").size)
     }
 
     @Test fun changingFromPairedToSharedRequiresAnExplicitReplacement() = runTest {
@@ -827,7 +829,7 @@ class SetupTest {
         setup.useDifferentSmtpPassword(false)
         assertFalse(setup.ready)
         setup.connect(); runCurrent()
-        assertTrue(host.fake.operations("connectStandard").isEmpty())
+        assertTrue(host.fake.operations("prepareStandard").isEmpty())
         setup.password.type(host.fake.accepted)
         assertTrue(setup.ready)
         setup.connect(); runCurrent()
@@ -844,7 +846,7 @@ class SetupTest {
         assertTrue(setup.password.text.isEmpty() && setup.outgoingPassword.text.isEmpty())
         setup.connect(); runCurrent()
         assertEquals("appPassword", setup.problem)
-        assertTrue(host.fake.operations("connectStandard").isEmpty())
+        assertTrue(host.fake.operations("prepareStandard").isEmpty())
         host.fake.smtpPassword = "smtp-only"
         setup.password.type(host.fake.accepted)
         setup.outgoingPassword.type("smtp-only")
@@ -861,7 +863,7 @@ class SetupTest {
         assertTrue(setup.differentSmtpPassword)
         assertFalse(setup.ready)
         setup.connect(); runCurrent()
-        assertTrue(host.fake.operations("connectStandard").isEmpty())
+        assertTrue(host.fake.operations("prepareStandard").isEmpty())
         setup.password.type(host.fake.accepted)
         assertFalse(setup.ready)
         setup.useDifferentSmtpPassword(false)

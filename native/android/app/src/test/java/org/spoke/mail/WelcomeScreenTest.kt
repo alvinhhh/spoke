@@ -53,7 +53,7 @@ class WelcomeScreenTest {
     private val summary = "Gmail, Outlook, iCloud, IMAP or POP3"
     private fun noChoices() { for (choice in choices + "Other sign-in options") button(choice).assertDoesNotExist() }
     private fun nothingSent() {
-        for (operation in listOf("connect", "connectStandard")) assertTrue(host.fake.operations(operation).isEmpty())
+        for (operation in listOf("connect", "prepareStandard")) assertTrue(host.fake.operations(operation).isEmpty())
     }
     private val choices = listOf("Sign in with Google", "Sign in with Microsoft", "Use IMAP or POP3")
 
@@ -432,7 +432,7 @@ class WelcomeScreenTest {
         button("Continue").performClick()
         rule.onNodeWithText("Spoke can read, organize and send mail. Drafts stay on this device.").assertIsDisplayed()
         rule.onNodeWithText(FASTMAIL.incomingHost).assertIsDisplayed()
-        assertTrue(host.fake.operations("connectStandard").isEmpty())
+        assertTrue(host.fake.operations("prepareStandard").isEmpty())
     }
 
     @Test fun settingsNameHowEachMailboxIsReachedAndKeepItsActionsInView() {

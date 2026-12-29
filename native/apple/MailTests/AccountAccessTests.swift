@@ -249,16 +249,29 @@ private final class Desk: IdentityProviding, AccountEngine {
             mailboxes.removeAll { $0.id == detail }
             try refuse("removed")
             return Done()
-        case "connectStandard":
+        case "prepareStandard":
+            struct Enrollment: Encodable {
+                let account: MailAccount
+                let receipt: String?
+            }
             var settings = try JSONDecoder().decode(MailServerSettings.self, from: JSONSerialization.data(withJSONObject: request["settings"]!))
             settings.incomingHost = settings.incomingHost.lowercased()
             guard accepts(request["appPassword"]) else { throw MailFailure(code: "unauthorized") }
             let account = Self.person("\(settings.provider)-\(settings.incomingHost)", settings.provider, settings.email)
             guard request["expectedId"] as? String ?? account.id == account.id else { throw MailFailure(code: "wrongAccount") }
+            let existing = mailboxes.contains(account)
+            if existing, let original = servers[account.id], original != settings {
+                throw MailFailure(code: "wrongAccount")
+            }
             servers[account.id] = settings
-            if !mailboxes.contains(account) { mailboxes.append(account) }
+            if !existing { mailboxes.append(account) }
             await registered()
-            return account
+            return Enrollment(account: account, receipt: existing ? "confirmed" : nil)
+        case "resumeStandard":
+            guard servers[detail] != nil, request["receipt"] as? String == "confirmed" else {
+                throw MailFailure(code: "conflict")
+            }
+            return Done()
         case "serverSettings":
             guard let settings = servers[detail] else { throw MailFailure(code: "wrongAccount") }
             return settings
@@ -942,6 +955,28 @@ final class AccountAccessTests: XCTestCase {
         XCTAssertEqual(desk.cached, ["ana"])
     }
 
+    func testRegistrationsThatAppearDuringSignInAreNotRolledBackTogether() async throws {
+        let access = try launch()
+        let unrelated = MailAccount(id: "other", provider: .imap, email: "other@example.test",
+                                    name: "", aliases: [], signature: "", sample: false)
+        desk.registered = { self.desk.mailboxes.append(unrelated) }
+        keychain.refuse { action, name in action == .add && name.hasPrefix("account.") ? errSecNotAvailable : nil }
+        let failure = await code { try await connect(access) }
+        XCTAssertEqual(failure, "storage")
+        XCTAssertEqual(desk.mailboxes, [unrelated])
+        keychain.allow()
+        desk.mailboxes = []
+        desk.registered = {
+            self.desk.mailboxes.append(unrelated)
+            access.cancelSignIn()
+        }
+        let cancelled = await code { try await connect(access) }
+        XCTAssertEqual(cancelled, "cancelled")
+        XCTAssertEqual(desk.mailboxes.count, 2)
+        XCTAssertTrue(desk.mailboxes.contains(unrelated))
+        XCTAssertEqual(desk.calls("remove").count, 1)
+    }
+
     func testACancelWhileTheSignInIsSavedIsTooLate() async throws {
         let access = try launch()
         keychain.refuse { action, name in
@@ -1164,7 +1199,7 @@ final class AccountAccessTests: XCTestCase {
         for settings in [server, pop] {
             let account = try await connect(access, settings)
             let sent = try JSONSerialization.jsonObject(with: JSONEncoder().encode(settings))
-            XCTAssertEqual(desk.requests("connectStandard").last, ["op": "connectStandard", "settings": sent, "appPassword": "app-password"])
+            XCTAssertEqual(desk.requests("prepareStandard").last, ["op": "prepareStandard", "settings": sent, "appPassword": "app-password"])
             for isBackground in [false, true] {
                 let page = try await access.sync(account, background: isBackground, engine: desk)
                 XCTAssertEqual(page.changed, 1)
@@ -1185,7 +1220,7 @@ final class AccountAccessTests: XCTestCase {
             let result = await code { try await connect(access, settings, password: password) }
             XCTAssertEqual(result, "invalid")
         }
-        XCTAssertEqual(desk.requests("connectStandard").count, 2)
+        XCTAssertEqual(desk.requests("prepareStandard").count, 2)
         for op in ["signIn", "renew", "connect", "googleStart", "googleRefresh", "sync", "backgroundSync"] { XCTAssertEqual(desk.calls(op), [], op) }
     }
 
@@ -1200,7 +1235,7 @@ final class AccountAccessTests: XCTestCase {
             let access = try launch()
             let account = try await access.connect(settings, password: incoming, outgoingPassword: outgoing, engine: desk)
             let sent = try JSONSerialization.jsonObject(with: JSONEncoder().encode(settings))
-            XCTAssertEqual(desk.requests("connectStandard").last, ["op": "connectStandard", "settings": sent, "appPassword": pair])
+            XCTAssertEqual(desk.requests("prepareStandard").last, ["op": "prepareStandard", "settings": sent, "appPassword": pair])
             XCTAssertTrue(try XCTUnwrap(secret(account)).hasPrefix("\n"))
 
             let restored = try launch()
@@ -1249,7 +1284,7 @@ final class AccountAccessTests: XCTestCase {
         let mismatch = await code { try await reopened.usesSeparateSMTPPassword(for: pair, settings: changed) }
         XCTAssertEqual(mismatch, "wrongAccount")
         XCTAssertEqual(keychain.writes, writes)
-        XCTAssertEqual(desk.calls("connectStandard").count, 2)
+        XCTAssertEqual(desk.calls("prepareStandard").count, 2)
         XCTAssertTrue(desk.calls("syncStandard").isEmpty)
     }
 
@@ -1274,7 +1309,7 @@ final class AccountAccessTests: XCTestCase {
         try vault().remove(accountId: account.id)
         let missing = try await access.usesSeparateSMTPPassword(for: account, settings: saved)
         XCTAssertTrue(missing)
-        XCTAssertEqual(desk.calls("connectStandard").count, 1)
+        XCTAssertEqual(desk.calls("prepareStandard").count, 1)
         desk.outgoingPassword = "replacement"
         _ = try await access.connect(saved, password: desk.password, outgoingPassword: "replacement",
                                      engine: desk, existing: account)
@@ -1317,7 +1352,7 @@ final class AccountAccessTests: XCTestCase {
             let outgoing = await code { try await access.connect(server, password: desk.password, outgoingPassword: invalid, engine: desk) }
             XCTAssertEqual([incoming, outgoing], ["invalid", "invalid"])
         }
-        XCTAssertTrue(desk.calls("connectStandard").isEmpty)
+        XCTAssertTrue(desk.calls("prepareStandard").isEmpty)
         XCTAssertTrue(keychain.names("account.").isEmpty)
     }
 
@@ -1389,7 +1424,7 @@ final class AccountAccessTests: XCTestCase {
         desk.password = "new-password"
         var refresh: String?
         desk.registered = {
-            // The server accepted the replacement, but connectStandard hasn't returned yet.
+            // The server accepted the replacement, but the password hasn't been saved yet.
             refresh = await self.code { try await access.sync(account, engine: self.desk) }
         }
         defer { desk.registered = {} }
@@ -1430,15 +1465,15 @@ final class AccountAccessTests: XCTestCase {
         let result = await code { try await attempt.value }
         XCTAssertEqual(result, "cancelled")
         XCTAssertEqual(desk.calls("accounts").count, reads)
-        XCTAssertEqual(desk.calls("connectStandard").count, 1)
+        XCTAssertEqual(desk.calls("prepareStandard").count, 1)
         XCTAssertEqual(try secret(account), "app-password")
     }
 
     func testCancellingTheFirstServerFormStopsTheRequestAndAllowsRetry() async throws {
         let access = try launch()
-        desk.held = ["connectStandard"]
+        desk.held = ["prepareStandard"]
         let attempt = Task { try await connect(access) }
-        await wait { desk.calls("connectStandard").count == 1 }
+        await wait { desk.calls("prepareStandard").count == 1 }
         attempt.cancel()
         let result = await code { try await attempt.value }
         XCTAssertEqual(result, "cancelled")
@@ -1462,26 +1497,64 @@ final class AccountAccessTests: XCTestCase {
         XCTAssertEqual(elsewhere, "wrongAccount")
         XCTAssertEqual(desk.mailboxes, [ida])
         XCTAssertEqual(desk.calls("remove"), [])
-        desk.held = ["connectStandard"]
+        desk.held = ["prepareStandard"]
         let attempt = Task { try await connect(access, existing: ida) }
-        await wait { desk.calls("connectStandard").count == 4 }
+        await wait { desk.calls("prepareStandard").count == 4 }
         access.cancelSignIn()
         let cancelled = await code { try await attempt.value }
         XCTAssertEqual(cancelled, "cancelled")
         desk.held = []
+        other = server
+        other.smtpHost = "smtp.example.net"
+        let changedSMTP = await code { try await connect(access, other, existing: ida) }
+        XCTAssertEqual(changedSMTP, "wrongAccount")
+        XCTAssertEqual(desk.servers[ida.id]?.smtpHost, server.smtpHost)
         _ = try await access.sync(ida, engine: desk)
 
         desk.password = "new-password"
         keychain.refuse { action, _ in action == .update ? errSecNotAvailable : nil }
         let unsaved = await code { try await connect(access, password: "new-password", existing: ida) }
         XCTAssertEqual(unsaved, "storage")
+        XCTAssertTrue(desk.calls("resumeStandard").isEmpty)
         XCTAssertEqual(try secret(ida), "app-password")
         keychain.allow()
         let refused = await code { try await access.sync(ida, engine: desk) }
         XCTAssertEqual(refused, "unauthorized")
         _ = try await connect(access, password: "new-password", existing: ida)
+        XCTAssertEqual(desk.calls("resumeStandard"), [ida.id])
         XCTAssertEqual(try secret(ida), "new-password")
         _ = try await access.sync(ida, engine: desk)
+    }
+
+    func testAddingTheSameMailboxResumesAfterSavingEvenWhenCancelledDuringSave() async throws {
+        let access = try launch()
+        let account = try await connect(access)
+        XCTAssertTrue(desk.calls("resumeStandard").isEmpty)
+        desk.password = "new-password"
+        keychain.refuse { action, name in
+            if action == .update, name.hasPrefix("account.") { DispatchQueue.main.sync { access.cancelSignIn() } }
+            return nil
+        }
+        let added = try await connect(access, password: desk.password)
+        XCTAssertEqual(added, account)
+        XCTAssertEqual(try secret(account), "new-password")
+        XCTAssertEqual(desk.requests("resumeStandard"), [["op": "resumeStandard", "accountId": account.id, "receipt": "confirmed"]])
+        XCTAssertEqual(desk.mailboxes, [account])
+    }
+
+    func testRejectedConfirmationLeavesTheSavedAccountForAnotherSignIn() async throws {
+        let access = try launch()
+        let account = try await connect(access)
+        desk.password = "new-password"
+        desk.refusals["resumeStandard"] = MailFailure(code: "conflict")
+        let issue = await code { try await connect(access, password: self.desk.password, existing: account) }
+        XCTAssertEqual(issue, "conflict")
+        XCTAssertEqual(try secret(account), "new-password")
+        XCTAssertEqual(desk.mailboxes, [account])
+        XCTAssertTrue(desk.calls("remove").isEmpty)
+        desk.refusals["resumeStandard"] = nil
+        _ = try await connect(access, password: desk.password, existing: account)
+        XCTAssertEqual(desk.calls("resumeStandard"), [account.id, account.id])
     }
 
     func testALockedVaultSendsNoServerPassword() async throws {
@@ -1492,7 +1565,7 @@ final class AccountAccessTests: XCTestCase {
         let reconnect = await code { try await connect(access, existing: ida) }
         XCTAssertEqual([sync, reconnect], ["storage", "storage"])
         XCTAssertEqual(desk.requests("syncStandard"), [])
-        XCTAssertEqual(desk.requests("connectStandard").count, 1)
+        XCTAssertEqual(desk.requests("prepareStandard").count, 1)
     }
 
     func testRemovingAServerAccountDeletesItsPassword() async throws {

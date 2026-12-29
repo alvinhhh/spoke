@@ -444,7 +444,7 @@ internal const val MAIL_ACCESS = "Spoke reads, organizes and sends mail. A copy 
         CircularProgressIndicator(Modifier.size(24.dp).clearAndSetSemantics {}, strokeWidth = 2.5.dp)
         Text("Waiting for ${provider.company}…", Modifier.weight(1f).semantics { liveRegion = LiveRegionMode.Polite },
             style = MaterialTheme.typography.bodyLarge)
-        TextButton(onClick = vm::cancelSignIn) { Text("Cancel") }
+        TextButton(onClick = vm.cancelSignIn) { Text("Cancel") }
     }
 }
 

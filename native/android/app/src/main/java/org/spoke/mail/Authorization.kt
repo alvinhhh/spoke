@@ -64,6 +64,7 @@ internal class Authorization(
     fun available(provider: Provider) = provider.standard || libraries.getValue(provider).available
 
     suspend fun connect(engine: Engine, provider: Provider, expected: Account? = null,
+                        onIncomplete: () -> Unit = {},
                         ask: suspend SignIn.(late: () -> Unit) -> Grant): Account = attempt.withLock {
         val library = libraries.getValue(provider)
         val microsoft = provider == Provider.graph
@@ -76,7 +77,7 @@ internal class Authorization(
                 scope.launch { if (microsoft) runCatching { owe { copy(microsoft = true) } }; settle(engine) }
             }
             lock.withLock {
-                enroll(engine, provider, expected, if (microsoft) ledger.microsoft else null, grant.identifier) {
+                enroll(engine, provider, expected, if (microsoft) ledger.microsoft else null, grant.identifier, onIncomplete) {
                     library.offer(grant) { engine.connect(provider, grant.token, expected?.id) }
                 }
             }
@@ -97,7 +98,8 @@ internal class Authorization(
 
     /** Retry the stored credentials when neither password is supplied. Replace both only after sign-in. */
     suspend fun connect(engine: Engine, servers: MailServerSettings, password: String?, expected: Account? = null,
-                        outgoingPassword: String? = null, retrySeparate: Boolean? = null): Account = lock.withLock {
+                        outgoingPassword: String? = null, retrySeparate: Boolean? = null,
+                        onIncomplete: () -> Unit = {}): Account = lock.withLock {
         val credentials = when {
             password != null -> ServerPasswords(password, outgoingPassword)
             outgoingPassword == null && expected != null -> passwords(expected.id).also {
@@ -106,28 +108,34 @@ internal class Authorization(
             }
             else -> throw MailError("appPassword")
         }
-        enroll(engine, servers.provider, expected, ledger.passwords, credentials.vaultRecord()) {
+        enroll(engine, servers.provider, expected, ledger.passwords, credentials.vaultRecord(), onIncomplete) {
             engine.connectStandard(servers, credentials, expected?.id)
         }
     }
 
     /** Called under [lock]. JNI can commit a mailbox even when cancellation prevents delivery of its ID. */
     private suspend fun enroll(engine: Engine, provider: Provider, expected: Account?, shelf: Shelf?,
-                               secret: String, connect: suspend () -> Account): Account {
+                               secret: String, onIncomplete: () -> Unit, connect: suspend () -> Account): Account {
         val before = mailboxIds(engine)
         var connectedId: String? = null
+        var newPassword = false
         try {
             val account = connect()
             connectedId = account.id
             currentCoroutineContext().ensureActive()
             if (shelf != null) withContext(io) {
-                try { shelf.write(account.id, secret) } catch (_: Exception) { throw MailError("storage") }
+                try {
+                    // A previous rollback can leave a mailbox without a credential.
+                    newPassword = provider.standard && (account.id !in before || account.id !in shelf.ids())
+                    shelf.write(account.id, secret)
+                } catch (_: Exception) { throw MailError("storage") }
             }
             if (!provider.standard) reconcile(engine)
             currentCoroutineContext().ensureActive()
             return account
         } catch (failure: Exception) {
             withContext(NonCancellable) {
+                var incomplete = false
                 try {
                     // Only one enrollment can run. If the result was lost, require one unambiguous new mailbox.
                     val id = connectedId ?: engine.accounts().singleOrNull {
@@ -140,11 +148,23 @@ internal class Authorization(
                     }
                 } catch (cleanup: Exception) {
                     failure.addSuppressed(cleanup)
+                    // A lost response to Remove can still mean the mailbox is gone.
+                    incomplete = runCatching { (mailboxIds(engine) - before).isNotEmpty() }.getOrDefault(true)
                 }
-                if (provider.standard && connectedId != null) runCatching {
-                    val kept = mailboxIds(engine)
-                    withContext(io) { ledger.passwords.keepOnly(kept) }
+                // Even if unsent mail prevents removal, a canceled enrollment
+                // must not leave a new app password available for background sync.
+                if (newPassword && connectedId != null) {
+                    try {
+                        withContext(io) {
+                            val ids = ledger.passwords.ids()
+                            if (connectedId in ids) ledger.passwords.keepOnly(ids - connectedId)
+                        }
+                    } catch (cleanup: Exception) {
+                        failure.addSuppressed(cleanup)
+                        incomplete = true
+                    }
                 }
+                if (incomplete) onIncomplete()
             }
             throw failure
         }

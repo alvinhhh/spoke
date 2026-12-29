@@ -191,6 +191,13 @@ struct ServerSetup: View {
                     #endif
                     .submitLabel(.continue)
                     .onSubmit(advance)
+                    .task(id: !busy && issue != nil) {
+                        // Wait for the field to become editable before asking for the keyboard.
+                        guard !busy, issue != nil else { return }
+                        await Task.yield()
+                        guard !Task.isCancelled else { return }
+                        focus = .email
+                    }
             }
             .serverField(.email, $focus)
         }
@@ -572,12 +579,7 @@ struct ServerSetup: View {
         let operation = beginOperation()
         let entered = email
         task = Task {
-            defer {
-                if operationID == operation {
-                    loading = false
-                    if issue != nil { focus = .email }
-                }
-            }
+            defer { if operationID == operation { loading = false } }
             do {
                 if model.engine == nil {
                     await model.openInbox(fromSetup: true)

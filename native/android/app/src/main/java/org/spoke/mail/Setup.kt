@@ -139,7 +139,8 @@ internal class ServerForm(initial: MailServerSettings, pop3Settings: MailServerS
  */
 internal class Setup(
     private val host: Host, private val engine: Engine, private val scope: CoroutineScope,
-    val expected: Account? = null, private val done: suspend (Account) -> Unit,
+    val expected: Account? = null, private val onIncomplete: () -> Unit = {},
+    private val done: suspend (Account) -> Unit,
 ) {
     enum class Step { Address, Servers, Connect }
     enum class Load { Idle, Loading, Failed }
@@ -195,7 +196,7 @@ internal class Setup(
     private var failure by mutableStateOf<String?>(null)
     private var failedLookup by mutableStateOf<String?>(null)
     val problem get() = failure.takeIf { failedLookup == null || failedLookup == typed }
-    private var job: Job? = null
+    private var job by mutableStateOf<Job?>(null)
 
     /** Only the picker that started this attempt can show its result. */
     fun signInProblem(provider: Provider, email: String?, code: String?): Boolean {
@@ -248,6 +249,8 @@ internal class Setup(
                     failedLookup = lookup
                     failure = e.connecting().code
                 }
+            } finally {
+                if (coroutineContext[Job] === job) job = null
             }
         }
         job = next
@@ -396,13 +399,21 @@ internal class Setup(
                 val incoming = submitted.trim().toString().ifEmpty { null }
                 val account = host.auth.connect(engine, servers, incoming, expected,
                     outgoingPassword = if (differentSmtpPassword && incoming != null) submittedOutgoing.trim().toString() else null,
-                    retrySeparate = savedSeparate)
+                    retrySeparate = savedSeparate, onIncomplete = onIncomplete)
                 if (!current()) return@work
                 clearConfirmation()
+                // The account is saved. Cancel belongs to the server check, not the inbox reload.
+                job = null
+                connecting = false
                 done(account)
             } finally { if (coroutineContext[Job] == job) connecting = false }
         }
     }
+    val cancelConnection: () -> Unit get() {
+        val attempt = job
+        return { if (attempt != null && attempt === job && connecting) stop() }
+    }
+
     fun stop() {
         val previous = job
         job = null
@@ -613,7 +624,7 @@ private const val INCOMPLETE_ADDRESS = "email"
             SetupButton("Try again", primary, true, setup::retryLoad)
         } else if (setup.connecting) {
             Busy("Connecting…", Modifier.padding(horizontal = 12.dp))
-            TextButton(onClick = setup::stop) { Text("Cancel") }
+            TextButton(onClick = setup.cancelConnection) { Text("Cancel") }
         } else {
             when (setup.step) {
                 Setup.Step.Address -> Unit

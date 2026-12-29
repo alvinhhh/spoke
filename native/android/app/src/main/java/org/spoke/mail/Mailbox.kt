@@ -2048,7 +2048,7 @@ internal class Mailbox(
     val openingFirst get() = refreshingAccounts && accounts.isEmpty()
     var changingAddress by mutableStateOf(false); private set
     /** The first screen's address. It stays when someone comes back from the servers or a sign-in. */
-    val welcome = Setup(host, engine, scope) { connected(it) }
+    val welcome = Setup(host, engine, scope, onIncomplete = ::recheckEnrollment) { connected(it) }
     private var adding by mutableStateOf<Setup?>(null)
     /** The page that adds an account or renews an app password, while it is open. */
     val setup: Setup? get() = adding ?: welcome.takeIf { accounts.isEmpty() && !refreshingAccounts && it.step != Setup.Step.Address }
@@ -2057,7 +2057,7 @@ internal class Mailbox(
     /** Google's own consent window, waiting to be opened. */
     var consent by mutableStateOf<PendingIntent?>(null); private set
     private var answer: CompletableDeferred<Intent?>? = null
-    private var attempt: Job? = null
+    private var attempt by mutableStateOf<Job?>(null)
 
     fun available(provider: Provider) = host.auth.available(provider)
     fun takeConsent() = consent.also { consent = null }
@@ -2066,15 +2066,29 @@ internal class Mailbox(
 
     /** Adds a mailbox, starting with its address, or takes a new app password for [expected]. */
     fun connectServers(expected: Account? = null) {
-        if (signingIn == null && !sample) {
+        if (signingIn == null && !sample && !refreshingAccounts) {
             cancelThreadDraft()
-            adding = Setup(host, engine, scope, expected) { adding = null; connected(it) }
+            adding = Setup(host, engine, scope, expected, ::recheckEnrollment) { adding = null; connected(it) }
         }
     }
+
+    // Cleanup may finish after the user has left setup. Don't tear down the current screen.
+    private val reloadAccounts = Notice("Couldn’t verify the account list.", "Reload") {
+        if (composeInProgress || setup?.connecting == true || signingIn != null ||
+            refreshingAccounts || changingAddress || removing) {
+            backgroundNotice = reloadAccountsAfterRestart
+        } else {
+            reopen(Notice("Accounts reloaded."))
+        }
+    }
+    private val reloadAccountsAfterRestart = Notice("Restart Spoke to check which accounts were saved.")
+    private fun recheckEnrollment() { backgroundNotice = reloadAccounts }
+
     private suspend fun connected(account: Account) {
         refreshingAccounts = true
         try {
             accounts = engine.accountsForStore(sample)
+            if (backgroundNotice === reloadAccounts || backgroundNotice === reloadAccountsAfterRestart) backgroundNotice = null
             scheduleWake()
             choose(account.id, Folder.inbox); loadSearches()
             sync.refresh()
@@ -2088,21 +2102,25 @@ internal class Mailbox(
     }
 
     fun signIn(activity: Activity, provider: Provider, expected: Account? = null, address: String? = expected?.email) {
-        if (signingIn != null || sample || changingAddress) return
+        if (signingIn != null || sample || changingAddress || refreshingAccounts) return
         val picker = if (expected == null) adding ?: welcome.takeIf { accounts.isEmpty() } else null
         picker?.signInProblem(provider, address, null)
         if (expected != null) reconnectProblem = null
         signingIn = provider
         // Consent results belong to this mailbox's activity launcher. Retain
         // them over rotation and release the lock when the view model is destroyed.
-        attempt = scope.launch {
+        // Install the cancellation handler before a second tap can cancel the job.
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            attempt = coroutineContext.job
             try {
-                val account = host.auth.connect(engine, provider, expected) { late ->
+                ensureActive()
+                val account = host.auth.connect(engine, provider, expected, ::recheckEnrollment) { late ->
                     ask(activity, address, { window ->
                         CompletableDeferred<Intent?>().also { answer = it; consent = window }.await()
                     }, late)
                 }
                 // Until then the page keeps its address for another try.
+                attempt = null
                 adding = null
                 connected(account)
             } catch (e: CancellationException) { throw e }
@@ -2127,10 +2145,13 @@ internal class Mailbox(
                     !picker.signInProblem(provider, address, code)) {
                     notice = Notice(MailError(code).description)
                 }
-            } finally { signingIn = null; consent = null; answer = null }
+            } finally { attempt = null; signingIn = null; consent = null; answer = null }
         }
     }
-    fun cancelSignIn() { attempt?.cancel() }
+    val cancelSignIn: () -> Unit get() {
+        val pending = attempt
+        return { if (pending === attempt) pending?.cancel() }
+    }
 
     fun confirmAddress(account: Account, change: AddressChange) {
         if (sample || changingAddress || signingIn != null || removing || place != Place.Settings || editor != null) return

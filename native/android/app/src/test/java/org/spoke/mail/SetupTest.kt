@@ -2,6 +2,7 @@ package org.spoke.mail
 
 import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.runCurrent
@@ -374,6 +375,91 @@ class SetupTest {
         assertTrue(host.fake.operations("connectStandard").isEmpty())
     }
 
+    @Test fun queuedCancelCannotInterruptOpeningTheCommittedInbox() = runTest {
+        val host = testHost()
+        val opened = CompletableDeferred<Unit>()
+        val setup = Setup(host, host.engine, host.scope) { account ->
+            opened.await()
+            done += account
+        }
+        find(setup, FASTMAIL.email)
+        val field = setup.password
+        field.type(host.fake.accepted)
+        setup.connect()
+        val queuedCancel = setup.cancelConnection
+        runCurrent()
+        assertEquals(FASTMAIL.email, host.fake.accounts.single().email)
+        assertEquals("", field.text.toString())
+        assertTrue(done.isEmpty())
+
+        queuedCancel()
+        setup.stop()
+        opened.complete(Unit)
+        runCurrent()
+        assertEquals(host.fake.accounts, done)
+        assertEquals(1, host.fake.operations("connectStandard").size)
+        assertEquals(1, host.ledger.passwords.secrets.size)
+        assertFalse(setup.connecting)
+        assertFalse(setup.ready)
+    }
+
+    @Test fun failedRollbackAfterCancelReportsOnlyAnAccountThatRemains() = runTest {
+        for (removed in listOf(false, true)) {
+            val host = testHost()
+            host.ledger.passwords.secrets["another"] = "unchanged"
+            var incomplete = 0
+            val setup = Setup(host, host.engine, host.scope, onIncomplete = { incomplete++ }) { done += it }
+            find(setup, FASTMAIL.email)
+            setup.password.type(host.fake.accepted)
+            if (removed) host.fake.loseReply += "remove" else host.fake.failures["remove"] = "storage"
+            host.ledger.passwords.afterWrite = setup::stop
+            setup.connect()
+            runCurrent()
+            assertTrue(done.isEmpty())
+            assertEquals(1, host.fake.operations("remove").size)
+            assertEquals(removed, host.fake.accounts.isEmpty())
+            assertEquals(if (removed) 0 else 1, incomplete)
+            assertEquals(mapOf("another" to "unchanged"), host.ledger.passwords.secrets)
+            assertFalse(setup.connecting)
+            assertEquals("", setup.password.text.toString())
+        }
+    }
+
+    @Test fun failedRemovalDoesNotDiscardARetryOrDuplicateTheMailbox() = runTest {
+        val host = testHost()
+        val reloads = mutableListOf<Notice>()
+        val vm = Mailbox(host, host.engine, host.scope, Settings(sample = false), emptyList()) { reloads += it }
+        val setup = vm.welcome
+        find(setup, FASTMAIL.email)
+        host.fake.failures["remove"] = "storage"
+        host.ledger.passwords.afterWrite = setup::stop
+        setup.password.type(host.fake.accepted)
+        setup.connect()
+        runCurrent()
+        val recovery = requireNotNull(vm.notice)
+        assertEquals("Reload", recovery.action)
+        assertTrue(reloads.isEmpty())
+        assertTrue(host.ledger.passwords.secrets.isEmpty())
+        val account = host.fake.accounts.single()
+        // A mailbox left behind by the first cancellation still has no saved password.
+        setup.password.type(host.fake.accepted)
+        setup.connect()
+        runCurrent()
+        assertTrue(host.ledger.passwords.secrets.isEmpty())
+        assertEquals(listOf(account), host.fake.accounts)
+        assertEquals(1, host.fake.operations("remove").size)
+        host.ledger.passwords.afterWrite = {}
+        setup.password.type(host.fake.accepted)
+        setup.connect()
+        recovery.perform()
+        runCurrent()
+        assertTrue(reloads.isEmpty())
+        assertEquals(listOf(account), vm.accounts)
+        assertNotSame(recovery, vm.notice)
+        assertEquals(setOf(account.id), host.ledger.passwords.ids())
+        assertEquals(3, host.fake.operations("connectStandard").size)
+    }
+
     @Test fun cancellingAndRetryingKeepsOnlyTheCurrentConfirmation() = runTest {
         val host = testHost()
         val setup = setup(host)
@@ -381,6 +467,7 @@ class SetupTest {
         val field = setup.password
         field.type(host.fake.accepted)
         setup.connect()
+        val firstCancel = setup.cancelConnection
         assertTrue(setup.back())
         runCurrent()
         assertTrue(host.fake.operations("connectStandard").isEmpty())
@@ -396,7 +483,9 @@ class SetupTest {
         assertSame(retry, setup.password)
         assertEquals(host.fake.accepted, retry.text.toString())
         host.fake.failures.remove("connectStandard")
-        setup.connect(); runCurrent()
+        setup.connect()
+        firstCancel()
+        runCurrent()
         assertEquals(FASTMAIL.email, done.single().email)
         assertEquals("", retry.text.toString())
         assertNotSame(retry, setup.password)

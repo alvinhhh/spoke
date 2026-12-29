@@ -24,7 +24,12 @@ internal class FakeLedger : Ledger {
         val unreadable = mutableSetOf<String>()
         override fun ids() = secrets.keys.toSet()
         override fun read(id: String) = if (id in unreadable) error("locked") else secrets.getValue(id)
-        override fun write(id: String, secret: String) { check(writable); secrets[id] = secret }
+        var afterWrite: () -> Unit = {}
+        override fun write(id: String, secret: String) {
+            check(writable)
+            secrets[id] = secret
+            afterWrite()
+        }
         override fun keepOnly(ids: Set<String>) { if (secrets.keys.any { it !in ids }) check(writable); secrets.keys.retainAll(ids) }
     }
     override val microsoft = FakeShelf()

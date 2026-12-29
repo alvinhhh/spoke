@@ -1,5 +1,6 @@
 package org.spoke.mail
 
+import android.app.Activity
 import android.os.Bundle
 import android.os.Parcel
 import androidx.compose.ui.semantics.Role
@@ -11,10 +12,16 @@ import androidx.compose.ui.unit.height
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
@@ -35,6 +42,45 @@ class SetupScreenTest {
     private fun next() = rule.onNode(hasText("Continue") and hasClickAction())
     private fun connect() = rule.onNode(hasText("Connect") and hasClickAction())
     private val separate = "Use a different password for sending"
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun cancelBelongsToOneGooglePromptAndEndsBeforeTheInboxOpens() = runTest {
+        val test = testHost()
+        val activity = Robolectric.buildActivity(Activity::class.java).get()
+        val grant = CompletableDeferred<Grant>()
+        test.google.asking = { grant.await() }
+        lateinit var vm: Mailbox
+        lateinit var queuedCancel: () -> Unit
+        var triedDuringOpen = false
+        val bridge = object : Bridge by test.fake {
+            override fun call(handle: Long, requestId: Long, json: String): String {
+                val result = test.fake.call(handle, requestId, json)
+                if (vm.openingFirst && !triedDuringOpen) {
+                    triedDuringOpen = true
+                    queuedCancel()
+                }
+                return result
+            }
+        }
+        val engine = Engine(bridge, 1, StandardTestDispatcher(testScheduler))
+        vm = Mailbox(test, engine, backgroundScope, Settings(sample = false), emptyList()) { fail() }
+        vm.signIn(activity, Provider.gmail)
+        val firstCancel = vm.cancelSignIn
+        firstCancel()
+        runCurrent()
+        assertNull(vm.signingIn)
+        vm.signIn(activity, Provider.gmail)
+        queuedCancel = vm.cancelSignIn
+        firstCancel()
+        runCurrent()
+        assertEquals(Provider.gmail, vm.signingIn)
+        grant.complete(Grant("work"))
+        runCurrent()
+        assertTrue(triedDuringOpen)
+        assertNull(vm.signingIn)
+        assertEquals("work", vm.accounts.single().id)
+        assertEquals(1, test.fake.operations("connect").size)
+    }
 
     private fun review() {
         input("Email address").performTextInput(FASTMAIL.email)

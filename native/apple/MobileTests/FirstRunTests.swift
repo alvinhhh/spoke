@@ -228,10 +228,9 @@ final class FirstRunTests: XCTestCase {
                 form.enter(refused, in: try XCTUnwrap(form.email))
                 try await form.until("the previous error to clear") { abs(form.contentHeight - height) < 1 }
                 try await form.goOn()
-                try await form.until("an error for \(refused)") {
-                    form.contentHeight > height + 20 && form.email?.isFirstResponder == true
-                        && form.email?.isEnabled == true
-                }
+                try await form.until("the error below \(refused)") { form.contentHeight > height + 20 }
+                try await form.until("the address field to be editable") { form.email?.isEnabled == true }
+                try await form.until("the cursor to return to the address") { form.email?.isFirstResponder == true }
                 XCTAssertEqual(form.email?.text, refused)
             }
             form.enter("ada@icloud.com", in: try XCTUnwrap(form.email))

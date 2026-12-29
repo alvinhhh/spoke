@@ -219,7 +219,25 @@ python3 scripts/apple_export.py ios "$out/iOS.xcarchive" "$out/iOS"
 
 If Xcode needs to register bundle IDs or request profiles, the team owner can enable `SPOKE_ALLOW_PROVISIONING=1` for archive creation and pass `--allow-provisioning` to the export command. Both can change the developer account. Without these switches, supply the profiles in advance.
 
-The export checks the public client IDs, callbacks, code signatures, signing certificates, entitlements, and provisioning profiles. The Mac packager mounts the disk image read-only and compares the app to the export. Use `--verify-only` in place of `--identity <fingerprint>` to repeat the check with the Mac environment. Before distributing the Mac download, [notarize the disk image and staple the ticket](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution). Check Gatekeeper on a clean Mac.
+The export checks client IDs, callbacks, signatures, certificates, entitlements and provisioning profiles. For a direct Mac download choose a DMG or ZIP. Run these steps with the Mac environment above. The commands that submit a file to Apple require authorization from the team.
+
+**Disk image.** The packager mounts the signed image read-only and compares the app to the export. Use `--verify-only` to repeat that check locally. For distribution, [notarize the outer disk image](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow). A ticket for the app alone does not cover the DMG.
+
+```sh
+xcrun notarytool submit "$out/Spoke.dmg" --keychain-profile "<notary profile>" --wait
+# After Apple reports Accepted
+xcrun stapler staple "$out/Spoke.dmg"
+"$out/tools/bin/python" scripts/package-macos.py "$out/Mac/Spoke.app" "$out/Spoke.dmg" --verify-release
+```
+
+**ZIP.** In Xcode Organizer, submit the Mac archive for Developer ID notarization. After Apple approves it, export the stapled app and package it. This path works with the Xcode account alone. The packager extracts the ZIP and checks the app, ticket and Gatekeeper verdict before saving the download.
+
+```sh
+xcodebuild -exportNotarizedApp -archivePath "$out/Mac.xcarchive" -exportPath "$out/Notarized"
+python3 scripts/package-macos.py "$out/Notarized/Spoke.app" "$out/Spoke-mac-arm64.zip" --zip
+```
+
+Test the final download on a clean Mac. Generate checksums after stapling.
 
 The IPA has an App Store distribution profile. Use App Store Connect for TestFlight or App Store distribution. Neither export command uploads a build. Check the signed apps on a clean install, upgrade and reinstall. Confirm which Keychain items survive each step and that a locked device never causes a replacement key to be created.
 

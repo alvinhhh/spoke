@@ -1,4 +1,4 @@
-"""Build and verify a signed drag-to-Applications disk image without opening Finder."""
+"""Package the Mac app for direct download. No upload or Finder windows."""
 
 import argparse
 import hashlib
@@ -7,9 +7,6 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-
-import dmgbuild
-from ds_store import DSStore
 
 from apple_export import require, verify
 
@@ -49,7 +46,34 @@ def contents(root):
     return inventory
 
 
+def check_policy(path, *, image=False):
+    subprocess.run(["xcrun", "stapler", "validate", path], check=True)
+    policy = ["open", "--context", "context:primary-signature"] if image else ["execute"]
+    subprocess.run(["spctl", "--assess", "--type", *policy, "--verbose=4", path], check=True)
+
+
+def package_zip(app, output, env):
+    require(app.name == "Spoke.app" and app.is_dir() and not app.is_symlink(), "Provide the exported Spoke.app.")
+    require(output.suffix == ".zip" and not os.path.lexists(output), "Choose a new .zip path.")
+    verify(app, "macos", env)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        directory = Path(tmp).resolve()
+        archive = directory / "Spoke.zip"
+        extracted = directory / "extracted"
+        subprocess.run(["ditto", "-c", "-k", "--keepParent", "--sequesterRsrc", app, archive], check=True)
+        subprocess.run(["ditto", "-x", "-k", archive, extracted], check=True)
+        product = extracted / "Spoke.app"
+        require(list(extracted.iterdir()) == [product] and not product.is_symlink(), "Unexpected ZIP contents.")
+        require(contents(product) == contents(app), "The extracted app differs from the export.")
+        version, build = verify(product, "macos", env)
+        check_policy(product)
+        os.link(archive, output)
+        print(f"Verified Spoke {version} ({build}) in {output}.")
+
+
 def verify_image(image, mount, app, env):
+    from ds_store import DSStore
+
     subprocess.run(["codesign", "--verify", "--strict", image], check=True)
     details = subprocess.run(["codesign", "-dv", "--verbose=4", image],
                              check=True, capture_output=True, text=True).stderr.splitlines()
@@ -79,6 +103,8 @@ def verify_image(image, mount, app, env):
 
 
 def package(app, output, identity, env):
+    import dmgbuild
+
     require(app.name == "Spoke.app" and app.is_dir(), "Provide the exported Spoke.app.")
     require(output.suffix == ".dmg" and not os.path.lexists(output), "Choose a new .dmg path.")
     verify(app, "macos", env)
@@ -111,13 +137,19 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--identity", help="Developer ID Application identity or fingerprint.")
     mode.add_argument("--verify-only", action="store_true", help="Check an existing disk image against the export.")
+    mode.add_argument("--verify-release", action="store_true", help="Also check the disk image ticket and Gatekeeper.")
+    mode.add_argument("--zip", action="store_true", help="Build a ZIP with a notarized, stapled app.")
     args = parser.parse_args()
     try:
-        if args.verify_only:
+        if args.zip:
+            package_zip(args.app, args.output, os.environ)
+        elif args.verify_only or args.verify_release:
             with tempfile.TemporaryDirectory() as tmp:
                 version, build = verify_image(args.output, Path(tmp) / "volume", args.app, os.environ)
+                if args.verify_release:
+                    check_policy(args.output, image=True)
                 print(f"Verified Spoke {version} ({build}) in {args.output}.")
         else:
             package(args.app, args.output, args.identity, os.environ)
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
-        sys.exit(f"Disk image creation failed. {error}")
+    except (OSError, ValueError, KeyError, ImportError, subprocess.CalledProcessError) as error:
+        sys.exit(f"Mac packaging failed. {error}")

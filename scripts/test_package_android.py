@@ -52,7 +52,8 @@ class PackageAndroidTest(unittest.TestCase):
 
     @classmethod
     def make_apk(cls, name, google=False, client="", signature="", *, path=None, enabled=None,
-                 version="1.0.0", code=10000, package=None, debug=False, abi="arm64-v8a"):
+                 version="1.0.0", code=10000, package=None, debug=False, abi="arm64-v8a",
+                 engine=b"synthetic engine"):
         folder = cls.shared / name
         source = folder / "org/spoke/mail/BuildConfig.java"
         source.parent.mkdir(parents=True)
@@ -86,7 +87,7 @@ public final class BuildConfig {{
         run(TOOLS / "aapt2", "link", "-I", PLATFORM, "--manifest", manifest, "-o", folder / "raw.apk")
         with ZipFile(folder / "raw.apk", "a", ZIP_STORED) as archive:
             archive.write(folder / "classes.dex", "classes.dex")
-            archive.writestr(f"lib/{abi}/libspoke.so", b"synthetic engine")
+            archive.writestr(f"lib/{abi}/libspoke.so", engine)
         run(TOOLS / "zipalign", "-P", "16", "4", folder / "raw.apk", folder / "app.apk")
         return folder / "app.apk"
 
@@ -187,6 +188,8 @@ public final class BuildConfig {{
             ("old-version", good | {"version": "0.1"}, "release version"),
             ("code", good | {"version": "1.0.1"}, "Version code"),
             ("x86", good | {"abi": "x86_64"}, "arm64-v8a"),
+            ("mac-path", good | {"engine": b"compiler: /Users/example/sdk/clang -Os"}, "home path"),
+            ("linux-path", good | {"engine": b"compiler: /home/example/ndk/clang -Os"}, "home path"),
         ]:
             with self.subTest(name):
                 self.package("sign", self.make_apk(name, **options), **self.signing, error=error)

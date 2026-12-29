@@ -134,6 +134,17 @@ inspect() { # apk [required providers]
   [ "$(grep '^native-code:' "$work/badging")" = "native-code: 'arm64-v8a'" ] || fail "Expected only arm64-v8a libraries."
   "$tools/zipalign" -c -P 16 4 "$apk" > /dev/null || fail "The APK is not aligned for 16 KiB pages."
 
+  # The NDK compiler path in OpenSSL bypasses Rust's path remapping.
+  python3 - "$apk" <<'PYTHON'
+import sys
+from zipfile import ZipFile
+
+with ZipFile(sys.argv[1]) as apk:
+    engine = apk.read("lib/arm64-v8a/libspoke.so")
+if b"/Users/" in engine or b"compiler: /home/" in engine:
+    sys.exit("The mail engine contains a builder's home path. Rebuild without --reuse-engine.")
+PYTHON
+
   version_code="$code"
   google="$(field GOOGLE_REGISTERED)"
   client="$(field MS_CLIENT)"

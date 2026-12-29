@@ -67,10 +67,20 @@ case "$target" in
       Linux) platform=linux-x86_64 ;;
       *) echo "Run the Android build on macOS or Linux" >&2; exit 2 ;;
     esac
-    export PATH="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$platform/bin:$PATH"
+    bin="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$platform/bin"
+    if [ ! -x "$bin/clang" ]; then
+      echo "Install the Android NDK or set ANDROID_NDK_HOME to its root." >&2
+      exit 2
+    fi
+    export PATH="$bin:$PATH"
     export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
     abi=arm64-v8a
-    if [ "$target" = android-emulator ]; then abi=x86_64; fi
-    cargo ndk -t "$abi" -P 28 build "${opts[@]}" ;;
+    arch=aarch64
+    if [ "$target" = android-emulator ]; then abi=x86_64; arch=x86_64; fi
+    # OpenSSL embeds CC in its version string. Resolve clang from the NDK
+    # above without embedding the SDK owner's home directory in libspoke.
+    cc="env.CC_$arch-linux-android"
+    cargo ndk -t "$abi" -P 28 build "${opts[@]}" \
+      --config "$cc.value=\"clang\"" --config "$cc.force=true" ;;
   *) echo "Target must be macos, simulator, ios, windows, android or android-emulator" >&2; exit 2 ;;
 esac

@@ -37,10 +37,12 @@ function Get-ProfileState {
 function Assert-Profile {
     if ((Get-ProfileState) -cne $profileState) { throw 'Setup changed the mail profile.' }
 }
-function Invoke-Installer([string] $File, [int] $Status = 0, [string] $Arguments = '/S') {
+function Invoke-Installer([string] $File, [int] $Status = 0, [string] $Arguments = '/S', [string] $TempFolder) {
     $call = "test-install.ps1:$($MyInvocation.ScriptLineNumber)"
     Write-Output "$call $(Split-Path -Leaf $File) expecting exit code $Status"
-    $process = Start-Process -FilePath $File -ArgumentList $Arguments -PassThru
+    $options = @{}
+    if ($TempFolder) { $options.Environment = @{ TMP = $TempFolder; TEMP = $TempFolder } }
+    $process = Start-Process -FilePath $File -ArgumentList $Arguments -PassThru @options
     $null = $process.Handle
     if (!$process.WaitForExit(150000)) { throw "$call timed out waiting for $File." }
     if ($process.ExitCode -ne $Status) { throw "$call expected $Status from $File, got $($process.ExitCode)." }
@@ -82,8 +84,22 @@ try {
     Assert-Installed
     Assert-Payload
 
-    # Exercise an ordinary existing installation before testing refusal paths.
+    # A redirected TEMP must still allow an atomic repair on the profile drive.
+    if ($env:RUNNER_TEMP -and [IO.Path]::GetPathRoot($env:RUNNER_TEMP) -ne [IO.Path]::GetPathRoot($root)) {
+        Invoke-Installer $Setup -TempFolder $env:RUNNER_TEMP
+        Assert-Installed
+        Assert-Payload
+    }
+    # Simulate a halt after creating Incoming, before publishing the inventory.
+    [void][IO.Directory]::CreateDirectory("$root\Incoming")
+    # A file resembling an old staging orphan is not evidence of ownership.
+    $unowned = Join-Path $root 'nstC0DE.tmp'
+    Assert-Absent @($unowned)
+    [IO.File]::WriteAllText($unowned, 'unrelated')
     Invoke-Installer $Setup
+    Assert-Installed
+    if ([IO.File]::ReadAllText($unowned) -cne 'unrelated') { throw 'Setup changed an unrelated temporary file.' }
+    [IO.File]::Delete($unowned)
     Assert-Installed
     Assert-Payload
     $extra = Join-Path $app 'keep.txt'

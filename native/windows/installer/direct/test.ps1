@@ -28,6 +28,25 @@ $source = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'setup.nsi') -Raw
 if ($source -match '(?i)RMDir\s+/r|Delete\s+"[^"]*[*?]|HKLM|SpokeMail\\|RequestExecutionLevel\s+(admin|highest)') {
     throw 'Unsafe removal scope or machine-wide setup operation.'
 }
+# A halt before publication must leave at most an empty Incoming. The installer
+# cannot distinguish an orphaned nst*.tmp in the install root from a user's file.
+$temporary = [regex]::Matches($source, '(?im)^\s*GetTempFileName[^\r\n]*')
+if ($temporary.Count -ne 1 -or $temporary[0].Value.Trim() -cne 'GetTempFileName $4 "$5"') {
+    throw 'Keep the temporary inventory out of the installation tree.'
+}
+$last = -1
+foreach ($step in 'InitPluginsDir', 'StrCpy $5 "$PLUGINSDIR"', 'StrCpy $5 "$LOCALAPPDATA\Temp"',
+        '!insertmacro CheckDirectory "$5"', 'GetTempFileName $4', 'File "/oname=$4" "payload.ini"',
+        'CreateDirectoryW(w "$INSTDIR\Incoming"', '!insertmacro MoveTree "$4" "$INSTDIR\Incoming\payload.ini"',
+        'File /r "payload\*"', '!insertmacro MoveTree "$INSTDIR\Incoming" "${APP}"') {
+    $position = $source.IndexOf($step, [StringComparison]::Ordinal)
+    if ($position -le $last) { throw "Missing or out-of-order inventory step: $step" }
+    $last = $position
+}
+if (!$source.Contains('MoveFileExW(w "${FROM}", w "${TO}", i 0)') -or
+    $source -notmatch '(?s)failedInventory:\s*(?:;[^\r\n]*\s*)*!insertmacro Stop') {
+    throw 'Inventory publication must refuse copies and replacement without cleaning an unverified destination.'
+}
 
 $temp = [IO.Directory]::CreateTempSubdirectory('spoke-direct-test-')
 try {

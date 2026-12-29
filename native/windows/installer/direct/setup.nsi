@@ -82,8 +82,12 @@ Var Retries
   StrCpy $Retries 20
   ${Do}
     ClearErrors
-    Rename "${FROM}" "${TO}"
+    ; No replacement or copy fallback. In particular, a TEMP on another
+    ; volume must never leave a partially copied inventory in Incoming.
+    StrCpy $0 0
+    System::Call 'kernel32::MoveFileExW(w "${FROM}", w "${TO}", i 0) i.r0'
     ${IfNot} ${Errors}
+    ${AndIf} $0 <> 0
       ${ExitDo}
     ${EndIf}
     IntOp $Retries $Retries - 1
@@ -300,18 +304,34 @@ Section "Spoke"
   !insertmacro CheckLink "$SMPROGRAMS\Spoke.lnk"
   !insertmacro CheckLink "$DESKTOP\Spoke.lnk"
 
+  ; A halt during extraction must not strand an anonymous file in the
+  ; install root. Use the profile's local Temp if TEMP is on another drive.
+  InitPluginsDir
+  StrCpy $5 "$PLUGINSDIR"
+  StrCpy $0 "$PLUGINSDIR" 2
+  StrCpy $1 "$INSTDIR" 2
+  ${If} $0 != $1
+    StrCpy $5 "$LOCALAPPDATA\Temp"
+  ${EndIf}
+  !insertmacro CheckDirectory "$5"
   ClearErrors
-  ; Finish the inventory before creating Incoming. A partial write must not
-  ; leave an unrecognized directory that prevents repair or uninstall.
+  CreateDirectory "$5"
+  IfErrors failedInventory
   SetOutPath "$INSTDIR"
-  GetTempFileName $4 "$INSTDIR"
-  IfErrors failed
+  IfErrors failedInventory
+  GetTempFileName $4 "$5"
+  IfErrors failedInventory
   File "/oname=$4" "payload.ini"
-  IfErrors failedInventory
-  SetOutPath "$INSTDIR\Incoming"
-  IfErrors failedInventory
+  IfErrors discardInventory
+  ; Prepare removed the old staging tree. Never adopt a replacement.
+  StrCpy $0 0
+  System::Call 'kernel32::CreateDirectoryW(w "$INSTDIR\Incoming", p 0) i.r0'
+  IfErrors discardInventory
+  StrCmp $0 0 discardInventory
   !insertmacro MoveTree "$4" "$INSTDIR\Incoming\payload.ini"
-  IfErrors failedInventory
+  IfErrors discardInventory
+  SetOutPath "$INSTDIR\Incoming"
+  IfErrors failed
   File /r "payload\*"
   WriteUninstaller "$INSTDIR\Incoming\Uninstall.exe"
   SetOutPath "$INSTDIR"
@@ -351,9 +371,12 @@ Section "Spoke"
   ClearErrors
   Goto done
 
-  failedInventory:
+  discardInventory:
     Delete "$4"
-    Goto failed
+  failedInventory:
+    ; No inventory was published by this run. Do not clean an unverified
+    ; destination. An empty Incoming can be recovered by Prepare.
+    !insertmacro Stop "Could not prepare the update. Check free space and write access to the installation and temporary folders."
 
   rollback:
     SetOutPath "$INSTDIR"

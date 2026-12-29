@@ -61,6 +61,7 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | discard | accountId, draftId, expectedRevision?:Long | null |
 | queue | draft:Draft, sender:String, expectedRevision?:Long, acknowledgeMissing?:Bool, undoSeconds?:Int | Outbox item. Pass the From address shown at confirmation. A missing or changed address blocks delivery. Only simulations accept an omitted address. |
 | queueAndDone | Same fields as queue, for a bound reply | Outbox item. After submission, archive only the Inbox messages captured at queue time. Cancellation leaves them in place. |
+| readerImages | accountId, action, action-specific fields | [Incoming images](#incoming-images). Pass the message and layout version for a load or sender exception. |
 | openActivity | accountId?, statusOnly?:Bool, refresh?:Bool | [Recent outgoing image loads](tracking.md#recent-activity). Use at most one flag. |
 | outbox | accountId? | Outbox item[] |
 | cancelSend | accountId, draftId, ticket?:String, expectedRevision?:Long | Recover the queued draft before pickup. |
@@ -110,6 +111,25 @@ For custom IMAP and POP3 providers, review the incoming and SMTP server names, u
 Only `connectStandard` and `syncStandard` accept both forms of `appPassword`: a plain `String` for a shared password, or an object `{incoming:String,outgoing:String}` for separate passwords. Keep the shared form as a plain string on the wire. In the object form, `incoming` is the IMAP or POP3 app password and `outgoing` is the SMTP app password. `checkReplies` and `loadMessage` receive only the incoming password as a plain `appPassword:String`, including when SMTP uses a separate password.
 
 Keep the shared password or both separate passwords in one protected native credential record per mailbox. Supply them from that record for each operation; do not store passwords in the mail database.
+
+## Incoming images
+
+A thread message may include `pictures: {version, sender?, items}`. Each item has a UTF-16 `offset`, `alt` and `remote` flag. Keep the original zero-based index when hiding quoted content. The layout contains neither URLs nor file bytes. The same index on another message or after a refresh can refer to a different image.
+
+Use `readerImages` with the receiving account. Run it off the UI thread.
+
+| Action | Additional fields | Result |
+|---|---|---|
+| `status` | — | `{always,senders}` for settings |
+| `policy` | `messageId, version` | `{allowed,onceOnly}` for this message |
+| `load` | `messageId, version, index, once?` | `{data}` containing a base64 image, up to 4 MiB decoded |
+| `setMailbox` | `always` | Updated settings |
+| `allowSender` | `messageId, version` | Replaces that address's allowed sites with the sites in this message. Returns updated settings. |
+| `removeSender` | `sender` | Updated settings |
+
+Display embedded files locally. For remote items, query `policy` only for an open message. Load automatically only if `allowed` is true and `onceOnly` is false. A sender exception checks the From address and the HTTPS origins. Only a user choosing **Load images once** can set `once: true`. Drop this choice on leaving the message. Never offer to save an exception for Junk or Trash.
+
+Limit decoded dimensions and memory before display. Discard images after a selection or version change. If `imagesScanned` is missing or false and the message has image counts or supported files, the reader may offer to refresh it with `loadMessage`. Use the new layout after the refresh.
 
 ## Online search and message details
 

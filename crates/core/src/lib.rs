@@ -16,6 +16,7 @@ mod oauth;
 mod online;
 mod overview;
 mod pairing;
+mod reader_images;
 mod request;
 mod sample;
 mod snippets;
@@ -505,6 +506,17 @@ impl Engine {
                 command,
             } => return self.tracking(&account_id, command, &cancel),
             Pairing { command } => return self.pairing.execute(self, command, &cancel),
+            ReaderImages {
+                account_id,
+                command,
+            } => {
+                return self.reader_images(
+                    &account_id,
+                    command,
+                    &cancel,
+                    spoke_sync::reader_image::fetch,
+                );
+            }
             Endpoint { command } => return self.endpoint.execute(self, command, &cancel),
             DeviceModel { command } => return self.device_model.execute(self, command, &cancel),
             GoogleStart {

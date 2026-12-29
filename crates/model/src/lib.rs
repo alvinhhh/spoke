@@ -51,6 +51,32 @@ pub struct BodyRun {
     pub style: u8,
 }
 
+/// Placement within the decoded message body. URLs stay in the encrypted
+/// message payload. Clients request a picture by position and message version.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BodyImage {
+    /// UTF-16 code units, as in BodyRun.
+    pub offset: u32,
+    pub alt: String,
+    pub source: ImageSource,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ImageSource {
+    Attachment(usize),
+    Remote(String),
+}
+
+impl std::fmt::Debug for ImageSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Attachment(index) => f.debug_tuple("Attachment").field(index).finish(),
+            Self::Remote(_) => f.write_str("Remote"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Message {
@@ -70,13 +96,18 @@ pub struct Message {
     pub body: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub body_runs: Vec<BodyRun>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body_images: Vec<BodyImage>,
+    /// Older cached messages may have image counts but no placement information.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub images_scanned: bool,
     pub at: i64,
     pub unread: bool,
     pub starred: bool,
     pub folder: String,
     pub labels: Vec<String>,
     pub attachments: Vec<Attachment>,
-    /// Counts only. The safe reader cannot fetch an image URL from these fields.
+    /// Includes the hidden or suspicious images excluded from body_images.
     pub remote_images: u32,
     pub suspected_trackers: u32,
     pub receipt_requested: bool,

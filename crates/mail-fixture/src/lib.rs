@@ -1376,6 +1376,8 @@ impl<'a> Thread<'a> {
             },
             body: self.body(position, at),
             body_runs: Vec::new(),
+            body_images: Vec::new(),
+            images_scanned: false,
             receipt_requested: false,
             auto_submitted: false,
             remote_images: 0,

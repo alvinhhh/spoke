@@ -7,6 +7,7 @@ mod graph;
 pub mod inference;
 mod mime;
 pub mod opens;
+pub mod reader_image;
 mod search;
 pub mod standard;
 mod transport;

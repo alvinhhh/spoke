@@ -58,7 +58,7 @@ fn newlines(text: &str) -> String {
 }
 
 /// Controls that change the order of the text around them.
-fn reorders(c: char) -> bool {
+pub(crate) fn reorders(c: char) -> bool {
     matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
@@ -126,7 +126,7 @@ pub fn parse_mime(raw: &[u8]) -> Result<Message> {
     let mail = parts::Entity::message(raw)?;
     let mut images = html::Images::default();
     let (body, attachments) = mail.content(&mut images)?;
-    let (body, body_runs) = body.finish();
+    let (body, body_runs, body_images) = body.finish();
     let receipt_requested = mail.receipt_requested;
     let auto_submitted = mail.auto_submitted;
     let mail = &mail.headers;
@@ -157,6 +157,8 @@ pub fn parse_mime(raw: &[u8]) -> Result<Message> {
             .collect(),
         body,
         body_runs,
+        body_images,
+        images_scanned: images.remote > 0 || !attachments.is_empty(),
         attachments,
         remote_images: images.remote,
         suspected_trackers: images.suspected,

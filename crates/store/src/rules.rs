@@ -124,7 +124,7 @@ fn valid_domain(domain: &str) -> bool {
         })
 }
 
-fn address(input: &str) -> Result<String> {
+pub(crate) fn address(input: &str) -> Result<String> {
     let s = input.trim();
     if s.len() > 320
         || !s.split_once('@').is_some_and(|(local, domain)| {

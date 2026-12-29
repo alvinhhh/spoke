@@ -5,6 +5,9 @@ use sha2::{Digest, Sha256};
 use spoke_model::{Attachment, Message, Page};
 use std::collections::BTreeSet;
 
+mod pictures;
+pub use pictures::{PictureContext, PictureLayout, PictureSource};
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Row {
@@ -44,6 +47,8 @@ pub struct ReaderMessage {
     pub attachment_info: Vec<Option<AttachmentInfo>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub web_links: Vec<links::WebLink>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pictures: Option<PictureLayout>,
 }
 
 #[derive(Serialize)]
@@ -207,6 +212,10 @@ pub(crate) fn insert(
         mail.body_runs.clone_from(&prior.body_runs);
         if mail.attachments.is_empty() {
             mail.attachments.clone_from(&prior.attachments);
+        }
+        if mail.attachments == prior.attachments {
+            mail.body_images.clone_from(&prior.body_images);
+            mail.images_scanned = prior.images_scanned;
         }
         mail.from.clone_from(&prior.from);
         mail.to.clone_from(&prior.to);
@@ -712,9 +721,12 @@ impl Mailbox {
             .collect()
     }
 
-    pub(crate) fn reader_message(&self, message: Message) -> Result<ReaderMessage> {
+    pub(crate) fn reader_message(&self, mut message: Message) -> Result<ReaderMessage> {
         let attachment_info = self.file_info(&message)?;
+        let pictures = self.picture_layout(&message, &attachment_info)?;
+        message.body_images.clear();
         Ok(ReaderMessage {
+            pictures,
             can_reply_all: false,
             web_links: if message.folder == "drafts"
                 || message.labels.iter().any(|s| s == "spoke:body-unavailable")

@@ -8,7 +8,9 @@ use std::borrow::Cow;
 use url::Url;
 
 mod body;
+mod images;
 pub(super) use body::Body;
+pub(super) use images::Images;
 
 const MAX_HTML: usize = 4 * 1024 * 1024;
 const MAX_TAGS: usize = 100_000;
@@ -35,104 +37,70 @@ const ATTRIBUTES: [&str; 13] = [
     "width",
 ];
 
-#[derive(Default)]
-pub(super) struct Images {
-    pub remote: u32,
-    pub suspected: u32,
-}
-
-impl Images {
-    /// Count elements, not alternative resolutions of the same image. The
-    /// attributes and any identifying tokens stay local to this inspection.
-    /// Returns whether the source looks like a tracker.
-    fn inspect(&mut self, tag: &Tag, concealed: bool) -> bool {
-        let mut remote = false;
-        let mut suspicious = false;
-        let mut inspect = |src: &str| {
-            let src = src.trim_ascii();
-            // A data URI or query string can be as large as the entire body.
-            // Only inspect a bounded prefix for a remote origin and pixel hints.
-            let src = super::prefix_bytes(src, MAX_LINK);
-            let absolute;
-            let src = if src.starts_with("//") {
-                absolute = format!("https:{src}");
-                &absolute
-            } else {
-                src
-            };
-            let Ok(url) = Url::parse(src) else { return };
-            if !matches!(url.scheme(), "http" | "https") || !url.has_host() {
-                return;
-            }
-            remote = true;
-            const HINTS: [&str; 7] = [
-                "pixel", "beacon", "open", "track", "tracking", "tracker", "1x1",
-            ];
-            suspicious |= url
-                .as_str()
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .any(|word| HINTS.iter().any(|hint| word.eq_ignore_ascii_case(hint)));
-        };
-        if tag.name != "source"
-            && let Some(src) = tag.get("src")
-        {
-            inspect(&src);
-        }
-        if tag.name != "input"
-            && let Some(set) = tag.get("srcset")
-        {
-            // A URL can include commas (in particular data: images). Skip
-            // descriptors up to the next separator after each URL.
-            let mut rest = set.as_ref();
-            while !rest.is_empty() {
-                rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ',');
-                let end = rest
-                    .find(|c: char| c.is_ascii_whitespace())
-                    .unwrap_or(rest.len());
-                let (src, tail) = rest.split_at(end);
-                inspect(src.trim_end_matches(','));
-                rest = if src.ends_with(',') {
-                    tail
-                } else {
-                    tail.split_once(',').map_or("", |(_, tail)| tail)
-                };
-            }
-        }
-        if remote {
-            self.remote += 1;
-            if concealed || suspicious {
-                self.suspected += 1;
-            }
-        }
-        suspicious
-    }
-}
-
-fn small_image(tag: &Tag) -> bool {
-    let tiny = |s: &str| {
-        let s = s.trim().to_ascii_lowercase();
-        s.strip_suffix("px")
-            .unwrap_or(&s)
-            .trim()
-            .parse::<f32>()
-            .is_ok_and(|n| (0.0..=2.0).contains(&n))
+// Absolute CSS lengths use 96 pixels per inch. Estimate font-relative
+// lengths at the default font size, since we do not lay out the message.
+fn tiny(value: &str) -> bool {
+    let value = value.trim().to_ascii_lowercase();
+    let number = value.trim_end_matches(|c: char| c.is_ascii_alphabetic() || c == '%');
+    let Ok(n) = number.trim().parse::<f64>() else {
+        return false;
     };
-    ["width", "height"]
-        .iter()
-        .any(|key| tag.get(key).is_some_and(|s| tiny(&s)))
-        || tag.get("style").is_some_and(|style| {
-            style.split(';').any(|rule| {
-                let Some((key, value)) = rule.split_once(':') else {
-                    return false;
-                };
-                let value = value.split('!').next().unwrap_or_default().trim();
-                match key.trim().to_ascii_lowercase().as_str() {
-                    "width" | "height" | "max-width" | "max-height" => tiny(value),
-                    "opacity" => value.trim_end_matches('%').parse::<f32>() == Ok(0.0),
-                    _ => false,
-                }
-            })
+    let scale = match &value[number.len()..] {
+        "" | "px" => 1.0,
+        "pt" => 96.0 / 72.0,
+        "pc" | "em" | "rem" => 16.0,
+        "ex" | "ch" => 8.0,
+        "in" => 96.0,
+        "cm" => 96.0 / 2.54,
+        "mm" => 96.0 / 25.4,
+        "q" => 96.0 / 101.6,
+        "%" | "vh" | "vw" | "vmin" | "vmax" => return (0.0..=1.0).contains(&n),
+        _ => return false,
+    };
+    (0.0..=2.0).contains(&(n * scale))
+}
+
+fn small_image(tag: &Tag, style: &str) -> bool {
+    // Table cells can expand to fit their contents, even with width=1.
+    // The tokenizer maps th to td. Still honor explicit limits and opacity.
+    let flexible = tag.name == "td";
+    (!flexible
+        && ["width", "height"]
+            .iter()
+            .any(|key| tag.get(key).is_some_and(|s| tiny(&s))))
+        || style.split(';').any(|rule| {
+            let Some((key, value)) = rule.split_once(':') else {
+                return false;
+            };
+            let value = value.split('!').next().unwrap_or_default().trim();
+            match key.trim().to_ascii_lowercase().as_str() {
+                "width" | "height" | "inline-size" | "block-size" => !flexible && tiny(value),
+                "max-width" | "max-height" | "max-inline-size" | "max-block-size" => tiny(value),
+                "opacity" => value
+                    .trim_end_matches('%')
+                    .trim()
+                    .parse::<f64>()
+                    .is_ok_and(|n| n <= 0.0),
+                "content-visibility" => value.eq_ignore_ascii_case("hidden"),
+                "mso-hide" => value.eq_ignore_ascii_case("all"),
+                _ => false,
+            }
         })
+}
+
+fn inline_style<'a>(tag: &Tag<'a>) -> Cow<'a, str> {
+    let style = tag.get("style").unwrap_or_default();
+    if !style.contains("/*") {
+        return style;
+    }
+    let mut clean = String::with_capacity(style.len());
+    let mut rest = style.as_ref();
+    while let Some((before, comment)) = rest.split_once("/*") {
+        clean.push_str(before);
+        rest = comment.split_once("*/").map_or("", |(_, tail)| tail);
+    }
+    clean.push_str(rest);
+    Cow::Owned(clean)
 }
 
 pub(super) fn to_text(html: &str, images: &mut Images, show: bool) -> Result<Body> {
@@ -146,9 +114,14 @@ pub(super) fn to_text(html: &str, images: &mut Images, show: bool) -> Result<Bod
     if show && end < html.len() {
         return Err(Error::TooLarge);
     }
+    let truncated = end < html.len();
     let html = newlines(&prefix[..end]);
     let mut reader = Reader { rest: &html };
-    let mut page = Page::default();
+    let mut page = Page {
+        suppress_images: truncated,
+        ..Page::default()
+    };
+    let mut fallback = Page::default();
     while let Some(token) = reader.next() {
         match token {
             Token::Text(text) => {
@@ -165,7 +138,7 @@ pub(super) fn to_text(html: &str, images: &mut Images, show: bool) -> Result<Bod
                     reader.raw(name);
                     continue;
                 }
-                page.start(&tag, images, show);
+                page.start(&tag, images, show, &mut fallback);
                 if matches!(name, "pre" | "textarea") {
                     reader.rest = reader.rest.strip_prefix('\n').unwrap_or(reader.rest);
                 }
@@ -190,12 +163,7 @@ pub(super) fn to_text(html: &str, images: &mut Images, show: bool) -> Result<Bod
         }
     }
     page.end_link();
-    if !page.image_labels.is_empty() && page.body.text.trim().is_empty() {
-        let mut fallback = Page::default();
-        for label in page.image_labels.lines() {
-            fallback.space(Gap::Line);
-            fallback.text(label);
-        }
+    if !fallback.body.text.is_empty() && page.body.text.trim().is_empty() {
         return Ok(fallback.body.trimmed());
     }
     Ok(page.body.trimmed())
@@ -231,7 +199,7 @@ impl<'a> Tag<'a> {
             .find(|label| !label.trim().is_empty())
     }
 
-    fn hidden(&self) -> bool {
+    fn hidden(&self, style: &str) -> bool {
         unseen(&self.name)
             || matches!(
                 self.name.as_str(),
@@ -241,7 +209,7 @@ impl<'a> Tag<'a> {
             || self
                 .get("aria-hidden")
                 .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
-            || self.get("style").is_some_and(|style| conceals(&style))
+            || conceals(style)
     }
 }
 
@@ -394,6 +362,7 @@ struct Element {
     name: String,
     style: u8,
     hidden: bool,
+    conceals_images: bool,
     pre: bool,
     foreign: bool,
     scope: bool,
@@ -414,12 +383,12 @@ struct Link {
 #[derive(Default)]
 struct Page {
     body: Body,
-    /// Unlinked image descriptions are only used when the body would be empty.
-    image_labels: String,
     gap: Gap,
     open: Vec<Element>,
     /// How many open elements hide their contents, keep white space or are foreign.
     hidden: usize,
+    suppress_images: bool,
+    in_head: bool,
     pre: usize,
     foreign: usize,
     link: Option<Link>,
@@ -428,7 +397,7 @@ struct Page {
 }
 
 impl Page {
-    fn start(&mut self, tag: &Tag, images: &mut Images, render: bool) {
+    fn start(&mut self, tag: &Tag, images: &mut Images, render: bool, fallback: &mut Page) {
         let name = tag.name.as_str();
         // The first HTML element ends a drawing that was left open.
         if let Some(n) = self.foreign()
@@ -438,7 +407,8 @@ impl Page {
             self.truncate(n);
         }
         self.imply(name);
-        let hidden = tag.hidden();
+        let style = inline_style(tag);
+        let hidden = tag.hidden(&style);
         let shown = !hidden && self.hidden == 0;
         if matches!(name, "img" | "source")
             || (name == "input"
@@ -446,17 +416,44 @@ impl Page {
                     .get("type")
                     .is_some_and(|s| s.eq_ignore_ascii_case("image")))
         {
-            let concealed = !shown || small_image(tag);
+            let concealed =
+                !shown || small_image(tag, &style) || self.open.iter().any(|e| e.conceals_images);
             let suspicious = images.inspect(tag, concealed);
-            if render && !concealed && name != "source" {
-                self.image(tag, suspicious);
+            if !concealed && name != "source" {
+                if name == "img"
+                    && !self.suppress_images
+                    && !self.in_head
+                    && !suspicious
+                    && self.body.image_room()
+                    && let Some(source) = images.source(tag)
+                {
+                    let alt = images::alt(tag);
+                    if render {
+                        fallback.space(Gap::Line);
+                        fallback
+                            .body
+                            .image(fallback.image_offset(), alt.clone(), source.clone());
+                    }
+                    self.body.image(self.image_offset(), alt, source);
+                }
+                if render {
+                    self.image(tag, suspicious, fallback);
+                }
             }
         }
         if shown {
             self.surround(name);
         }
         match name {
-            "html" | "head" | "body" => return,
+            "head" => {
+                self.in_head = true;
+                return;
+            }
+            "html" | "body" => {
+                self.in_head = false;
+                self.suppress_images |= hidden || small_image(tag, &style);
+                return;
+            }
             // Browsers ignore these outside a table.
             "caption" | "colgroup" | "tbody" | "td" | "tr" if !self.open.iter().any(table) => {
                 return;
@@ -490,11 +487,15 @@ impl Page {
                     _ => 0,
                 },
                 hidden,
+                conceals_images: name == "noscript" || small_image(tag, &style),
                 pre,
                 foreign,
                 scope: scope(name),
                 special: special(name),
             });
+        } else {
+            // Visibility cannot be established once the element stack overflows.
+            self.suppress_images = true;
         }
         if name == "a" {
             self.end_link();
@@ -505,6 +506,9 @@ impl Page {
     }
 
     fn end(&mut self, name: &str) {
+        if name == "head" {
+            self.in_head = false;
+        }
         if name == "a" {
             self.end_link();
         }
@@ -613,15 +617,31 @@ impl Page {
             .filter(|&n| self.open[n].foreign)
     }
 
-    fn image(&mut self, tag: &Tag, suspicious: bool) {
+    // A pending separator belongs before the image if more text follows.
+    // Trailing separators disappear when Body::trimmed clamps the offset.
+    fn image_offset(&self) -> usize {
+        if self.body.text.is_empty() {
+            return 0;
+        }
+        self.body.text.len()
+            + match self.gap {
+                Gap::None => 0,
+                Gap::Space | Gap::Line => 1,
+                Gap::Blank => 2,
+            }
+    }
+
+    fn image(&mut self, tag: &Tag, suspicious: bool, fallback: &mut Page) {
         if let Some(link) = &mut self.link {
             link.image = true;
             if link.label.is_none() {
                 link.label = tag.label().map(Cow::into_owned);
             }
         } else if !suspicious && let Some(label) = tag.label() {
-            self.image_labels.push_str(&label);
-            self.image_labels.push('\n');
+            for line in label.lines() {
+                fallback.space(Gap::Line);
+                fallback.text(line);
+            }
         }
     }
 
@@ -676,6 +696,7 @@ impl Page {
         let start = self.body.text.len();
         if !label.is_empty() {
             if !repeats(label, &link.url) {
+                self.body.clamp_pending_images();
                 self.body.text.push_str(" <");
                 self.body.text.push_str(&link.url);
                 self.body.text.push('>');
@@ -1012,6 +1033,81 @@ mod tests {
     use super::{Images, to_text};
 
     #[test]
+    fn remote_sources_use_fetch_policy_and_count_trackers_in_srcset() {
+        let html = concat!(
+            "<img src='https://8.8.8.8/hat.png'>",
+            "<img src='https://images.example.org./hat.png'>",
+            "<img src='//a.emltrk.com/x.png'>",
+            "<img src='//cdn.example.org/x.png' srcset='//emltrk.com/id 2x'>",
+            "<img src='https://cdn.example.org/%70ixel.gif'>",
+            "<img src='//notemltrk.com/hat.jpg'>",
+        );
+        let mut images = Images::default();
+        let (_, _, pictures) = to_text(html, &mut images, true).unwrap().finish();
+        assert_eq!((images.remote, images.suspected), (6, 3));
+        assert_eq!(pictures.len(), 1);
+        assert_eq!(
+            pictures[0].source,
+            spoke_model::ImageSource::Remote("https://notemltrk.com/hat.jpg".into())
+        );
+    }
+
+    #[test]
+    fn tiny_or_hidden_images_are_counted_but_never_offered() {
+        for style in [
+            "width:1pt;height:1pt",
+            "max-height: 0.5MM !important",
+            "width: .01in",
+            "height: .1rem",
+            "inline-size:0.1em",
+            "height:0%",
+            "width:1vw",
+            "opacity:0% !important",
+            "visibility:/**/hidden !important; visibility: visible",
+            "display: none/* hidden */",
+            "content-visibility:hidden",
+            "mso-hide:all",
+        ] {
+            let html = format!("<img src='//cdn.example.org/id' style='{style}'>");
+            let mut images = Images::default();
+            let body = to_text(&html, &mut images, true).unwrap();
+            assert!(!body.has_images(), "{style}");
+            assert_eq!((images.remote, images.suspected), (1, 1), "{style}");
+        }
+    }
+
+    #[test]
+    fn table_cell_dimensions_are_flexible_but_visibility_limits_still_apply() {
+        let html = concat!(
+            "<table><tr><td width=1><img src=cid:hat width=64>",
+            "<th style='height:1pt;width:1px'><img src=cid:hat style='width:1in'>",
+            "<td width=1 style='max-width:1pt'><img src=cid:hat width=64>",
+            "<td width=1 hidden><img src=cid:hat width=64>",
+            "<td width=1 style='opacity:0'><img src='//cdn.example.org/hat' width=64>",
+            "<td width=1><img src=cid:hat width=1></table>",
+        );
+        let mut images = Images::default();
+        images.register("hat", Some(0), &[]);
+        let (_, _, pictures) = to_text(html, &mut images, true).unwrap().finish();
+        assert_eq!(pictures.len(), 2);
+        assert_eq!((images.remote, images.suspected), (1, 1));
+    }
+
+    #[test]
+    fn trailing_link_images_stay_at_the_label_before_the_printed_destination() {
+        let html = concat!(
+            "<a href='https://shop.example/hat'>🎩 Hat<br><img src=cid:hat>",
+            "<br><img src=cid:hat></a><img src=cid:hat>Next",
+        );
+        let mut images = Images::default();
+        images.register("hat", Some(0), &[]);
+        let (text, _, pictures) = to_text(html, &mut images, true).unwrap().finish();
+        assert_eq!(text, "🎩 Hat <https://shop.example/hat>\n\nNext");
+        let offsets: Vec<_> = pictures.iter().map(|image| image.offset).collect();
+        assert_eq!(offsets, [6, 6, text.encode_utf16().count() as u32 - 4]);
+    }
+
+    #[test]
     fn image_only_body_uses_visible_descriptions_without_sources() {
         let html = concat!(
             "<img hidden alt='Hidden' src='//cdn.example/secret'>",
@@ -1053,7 +1149,7 @@ mod tests {
     #[test]
     fn quoted_destination_stays_in_the_quote() {
         let html = r#"<blockquote>Old <a href="https://old.example/q">quote</a> USD 800</blockquote><a href="https://new.example/r">Reply</a>"#;
-        let (text, runs) = to_text(html, &mut Images::default(), true)
+        let (text, runs, _) = to_text(html, &mut Images::default(), true)
             .unwrap()
             .finish();
         let quote = "Old quote <https://old.example/q> USD 800";
@@ -1068,7 +1164,7 @@ mod tests {
     #[test]
     fn destination_uses_styles_still_open_after_the_label() {
         let html = r#"😀<blockquote><strong><a href="https://old.example/q"><em>😀</em></a></strong></blockquote><code>After</code>"#;
-        let (text, runs) = to_text(html, &mut Images::default(), true)
+        let (text, runs, _) = to_text(html, &mut Images::default(), true)
             .unwrap()
             .finish();
         let url = "<https://old.example/q>";
@@ -1087,7 +1183,7 @@ mod tests {
     #[test]
     fn quoted_image_link_without_a_label_marks_the_visible_url() {
         let html = r#"<blockquote><a href="https://old.example/q"><img></a></blockquote>After"#;
-        let (text, runs) = to_text(html, &mut Images::default(), true)
+        let (text, runs, _) = to_text(html, &mut Images::default(), true)
             .unwrap()
             .finish();
         let url = "https://old.example/q";

@@ -210,6 +210,46 @@ fn a_manual_download_uses_the_selected_mailbox_without_advancing_sync() {
 }
 
 #[test]
+fn a_user_can_refresh_image_metadata_once_without_losing_local_triage() {
+    for provider in [
+        Provider::Gmail,
+        Provider::Graph,
+        Provider::Imap,
+        Provider::Pop3,
+    ] {
+        let case = Case::new(provider);
+        let mut old = case.full.clone();
+        old.remote_images = 2;
+        old.suspected_trackers = 1;
+        case.read(&Cancel::default(), || Ok(old.clone())).unwrap();
+        let prior = case.current();
+        assert!(needs_download(&prior));
+        let mut next = old;
+        next.starred = !prior.starred;
+        next.unread = !prior.unread;
+        next.labels = vec!["Some other label".into()];
+        next.folder = "trash".into();
+        next.body_images = vec![spoke_model::BodyImage {
+            offset: 0,
+            alt: "Invoice".into(),
+            source: spoke_model::ImageSource::Remote("https://images.example/receipt.png".into()),
+        }];
+        case.read(&Cancel::default(), || Ok(next)).unwrap();
+        let new = case.current();
+        assert!(new.images_scanned);
+        assert_eq!(new.body_images.len(), 1);
+        assert_eq!(new.labels, prior.labels);
+        assert_eq!(new.folder, prior.folder);
+        assert_eq!(new.starred, prior.starred);
+        assert_eq!(new.unread, prior.unread);
+        let response = case
+            .read(&Cancel::default(), || panic!("unexpected re-download"))
+            .unwrap();
+        assert_eq!(response["changed"], 0);
+    }
+}
+
+#[test]
 fn selected_content_cannot_be_replaced_by_a_different_message() {
     let case = Case::new(Provider::Gmail);
     let before = case.current();

@@ -475,6 +475,11 @@ pub enum Request {
         #[serde(flatten)]
         command: crate::online::tracking::Command,
     },
+    ReaderImages {
+        account_id: String,
+        #[serde(flatten)]
+        command: crate::reader_images::Command,
+    },
     Endpoint {
         #[serde(flatten)]
         command: crate::endpoint::Command,

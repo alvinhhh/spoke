@@ -9,6 +9,27 @@ enum Destination {
     Standard(MailServerSettings),
 }
 
+// Old cached HTML was reduced to text and image counts. A user can request
+// that one original again, without deleting or re-syncing an entire mailbox.
+fn needs_download(mail: &Message) -> bool {
+    spoke_sync::body_unavailable(mail)
+        || (!mail.images_scanned
+            && mail.body_images.is_empty()
+            && (mail.remote_images > mail.suspected_trackers
+                || mail.attachments.iter().any(|a| {
+                    matches!(
+                        a.mime
+                            .split(';')
+                            .next()
+                            .unwrap_or_default()
+                            .trim()
+                            .to_ascii_lowercase()
+                            .as_str(),
+                        "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
+                    )
+                })))
+}
+
 impl Engine {
     pub(crate) fn load_message(
         &self,
@@ -67,7 +88,7 @@ impl Engine {
                 return Err(Error::WrongAccount);
             }
             let cached = selected(m, target, uid, revision)?;
-            if !spoke_sync::body_unavailable(&cached) {
+            if !needs_download(&cached) {
                 return Ok(json!({"more": false, "changed": 0}));
             }
             if m.get::<i64>("retryAfter")?.unwrap_or(0) > now() {
@@ -120,7 +141,7 @@ impl Engine {
                 if mail.account_id != *id || mail.id != uid {
                     return Err(Error::WrongAccount);
                 }
-                if !spoke_sync::body_unavailable(&prior) {
+                if !needs_download(&prior) {
                     return Ok(json!({"more": false, "changed": 0}));
                 }
                 if mail.folder == "drafts"
@@ -134,6 +155,15 @@ impl Engine {
                 }
                 if spoke_sync::body_unavailable(&mail) {
                     return Err(Error::Unavailable);
+                }
+                if !spoke_sync::body_unavailable(&prior) {
+                    // The provider may return a stale folder or flag snapshot.
+                    // Preserve the local triage state when enriching a cached body.
+                    mail.images_scanned = true;
+                    mail.starred = prior.starred;
+                    mail.unread = prior.unread;
+                    mail.labels = prior.labels;
+                    mail.folder = prior.folder;
                 }
                 // IMAP and POP have no provider thread IDs. Keep the thread
                 // the reader opened, even if its parent has since arrived.

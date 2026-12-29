@@ -40,6 +40,7 @@ pub(super) struct Entity<'a> {
     pub receipt_requested: bool,
     pub auto_submitted: bool,
     body: &'a [u8],
+    duplicate_id: bool,
 }
 
 impl<'a> Entity<'a> {
@@ -59,7 +60,8 @@ impl<'a> Entity<'a> {
 
     fn read(raw: &'a [u8], single: &[&[(&str, usize)]], lists: &[&str]) -> Result<Self> {
         let (head, body) = split(raw);
-        let (block, receipt_requested, auto_submitted) = relevant(head, single, lists);
+        let (block, receipt_requested, auto_submitted, duplicate_id) =
+            relevant(head, single, lists);
         let headers = MessageParser::new()
             .parse_headers(&block)
             .ok_or(Error::Protocol)?
@@ -69,15 +71,23 @@ impl<'a> Entity<'a> {
             body,
             receipt_requested,
             auto_submitted,
+            duplicate_id,
         })
     }
 
     /// Returns the text to show and every file, including files inside versions
     /// of the text that are not shown.
     pub fn content(&self, images: &mut html::Images) -> Result<(html::Body, Vec<Attachment>)> {
-        let root = Node::new(self, Place::First, false, 0, &mut { MAX_PARTS })?;
+        let root = Node::new(
+            self,
+            Place::First,
+            false,
+            0,
+            &mut { MAX_PARTS },
+            &mut Vec::new(),
+        )?;
         let mut files = Vec::new();
-        root.files(&mut files)?;
+        root.files(&mut files, images)?;
         Ok((root.text(images, true)?, files))
     }
 }
@@ -125,7 +135,11 @@ fn split(raw: &[u8]) -> (&[u8], &[u8]) {
 
 /// Copies the wanted fields. Encoded words are costly to retry when malformed,
 /// so single fields are capped and recipients are read one at a time.
-fn relevant(head: &[u8], single: &[&[(&str, usize)]], lists: &[&str]) -> (Vec<u8>, bool, bool) {
+fn relevant(
+    head: &[u8],
+    single: &[&[(&str, usize)]],
+    lists: &[&str],
+) -> (Vec<u8>, bool, bool, bool) {
     // The header reader returns nothing for an empty block.
     let mut block = b"MIME-Version: 1.0\r\n".to_vec();
     let mut add = |name: &str, value: &[u8], limit: usize| {
@@ -137,6 +151,7 @@ fn relevant(head: &[u8], single: &[&[(&str, usize)]], lists: &[&str]) -> (Vec<u8
     let mut found: Vec<(&str, usize, &[u8])> = Vec::new();
     let mut receipt: Option<&[u8]> = None;
     let mut automatic = false;
+    let mut duplicate_id = false;
     let mut room = MAX_RECIPIENTS;
     let mut rest = head;
     while !rest.is_empty() {
@@ -158,6 +173,7 @@ fn relevant(head: &[u8], single: &[&[(&str, usize)]], lists: &[&str]) -> (Vec<u8
             receipt = Some(if receipt.is_none() { value } else { b"" });
         } else if let Some(&(wanted, limit)) = single.iter().copied().flatten().find(|f| known(f.0))
         {
+            duplicate_id |= wanted == "Content-ID" && found.iter().any(|f| f.0 == wanted);
             found.retain(|f| f.0 != wanted);
             found.push((wanted, limit, value));
         } else if let Some(wanted) = lists.iter().find(|f| known(f)) {
@@ -173,7 +189,12 @@ fn relevant(head: &[u8], single: &[&[(&str, usize)]], lists: &[&str]) -> (Vec<u8
     for (name, limit, value) in found {
         add(name, value, limit);
     }
-    (block, receipt.is_some_and(valid_request), automatic)
+    (
+        block,
+        receipt.is_some_and(valid_request),
+        automatic,
+        duplicate_id,
+    )
 }
 
 fn valid_request(value: &[u8]) -> bool {
@@ -260,6 +281,9 @@ enum Transfer {
 
 struct Leaf<'a> {
     role: Role,
+    id: Option<String>,
+    inline: bool,
+    scope: Vec<usize>,
     mime: String,
     name: Option<String>,
     charset: Option<String>,
@@ -271,6 +295,8 @@ enum Node<'a> {
     Leaf(Leaf<'a>),
     Group {
         versions: bool,
+        related: bool,
+        id: Option<String>,
         nodes: Vec<Node<'a>>,
     },
 }
@@ -282,9 +308,14 @@ impl<'a> Node<'a> {
         digest: bool,
         depth: usize,
         room: &mut usize,
+        scope: &mut Vec<usize>,
     ) -> Result<Self> {
         *room = room.checked_sub(1).ok_or(Error::TooLarge)?;
         let headers = &entity.headers;
+        let id = headers
+            .content_id()
+            .filter(|id| id.len() <= super::MAX_ID)
+            .map(str::to_owned);
         let declared = headers.content_type();
         let (kind, subtype) = match declared {
             Some(c) => (c.ctype(), c.subtype()),
@@ -312,6 +343,11 @@ impl<'a> Node<'a> {
             let mut root = None;
             let mut fallback = None;
             let mut nodes = Vec::new();
+            // Each remaining-part count uniquely identifies a subtree. Resources
+            // in a related group or an alternative belong only to that subtree.
+            if related {
+                scope.push(*room);
+            }
             for part in parts {
                 let part = Entity::part(part)?;
                 let requested = related && start.is_some() && part.headers.content_id() == start;
@@ -323,7 +359,13 @@ impl<'a> Node<'a> {
                     _ => Place::Later,
                 };
                 let digest = subtype == Some("digest");
-                let node = Self::new(&part, place, digest, depth + 1, room)?;
+                if versions {
+                    scope.push(*room);
+                }
+                let node = Self::new(&part, place, digest, depth + 1, room, scope)?;
+                if versions {
+                    scope.pop();
+                }
                 if related && node.shows(|role| role != Role::File) {
                     fallback.get_or_insert(nodes.len());
                     if requested {
@@ -335,6 +377,7 @@ impl<'a> Node<'a> {
             // The related root's Content-ID can appear after its resources. Fall
             // back to the first displayable part without reordering the files.
             if related {
+                scope.pop();
                 let root = root.or(fallback);
                 for (index, node) in nodes.iter_mut().enumerate() {
                     if Some(index) != root {
@@ -342,7 +385,12 @@ impl<'a> Node<'a> {
                     }
                 }
             }
-            return Ok(Self::Group { versions, nodes });
+            return Ok(Self::Group {
+                versions,
+                related,
+                id,
+                nodes,
+            });
         }
         let name = headers.attachment_name();
         let file = (place == Place::Later && name.is_some()) || attached;
@@ -357,6 +405,10 @@ impl<'a> Node<'a> {
         let mime = subtype.map_or_else(String::new, |s| format!("{kind}/{s}"));
         Ok(Self::Leaf(Leaf {
             role,
+            id,
+            inline: !entity.duplicate_id
+                && headers.content_disposition().is_none_or(|d| d.is_inline()),
+            scope: scope.clone(),
             mime: if media_type(&mime) && kind != "multipart" {
                 mime
             } else {
@@ -391,11 +443,15 @@ impl<'a> Node<'a> {
             Self::Group {
                 versions: false,
                 nodes,
+                related,
+                ..
             } => {
                 let mut body = html::Body::default();
                 for node in nodes {
                     let part = node.text(images, show)?;
-                    if !part.text.trim().is_empty() {
+                    // A related group has one root. A mixed group may include
+                    // unrelated messages and cannot supply a plain alternative.
+                    if (show || *related) && (!part.text.trim().is_empty() || part.has_images()) {
                         body.append(part);
                     }
                 }
@@ -404,14 +460,26 @@ impl<'a> Node<'a> {
             Self::Group { nodes, .. } => {
                 // Prefer the sender's plain text, then the last and fullest version.
                 let html = |n: &&Node| n.shows(|role| role == Role::Html);
-                let plain = nodes.iter().filter(|n| !html(n));
                 let mut selected = html::Body::default();
-                for node in plain.chain(nodes.iter().rev().filter(html)) {
-                    // Every HTML version may contain remote images, even when
-                    // a plain version has already supplied the displayed text.
+                for node in nodes.iter().filter(|n| !html(n)) {
                     let part = node.text(images, show && selected.text.is_empty())?;
                     if !part.text.trim().is_empty() {
                         selected = part;
+                    }
+                }
+                let plain = !selected.text.is_empty();
+                for node in nodes.iter().rev().filter(html) {
+                    // Count every version. Only one HTML counterpart can
+                    // contribute images to the sender's preferred plain text.
+                    let part = node.text(images, show && selected.text.is_empty())?;
+                    if !part.text.trim().is_empty() {
+                        selected = part;
+                    } else if !selected.has_images() && part.has_images() {
+                        if plain {
+                            selected.use_images(part);
+                        } else if selected.text.is_empty() {
+                            selected = part;
+                        }
                     }
                 }
                 Ok(selected)
@@ -419,9 +487,21 @@ impl<'a> Node<'a> {
         }
     }
 
-    fn files(&self, out: &mut Vec<Attachment>) -> Result<()> {
+    fn files(&self, out: &mut Vec<Attachment>, images: &mut html::Images) -> Result<()> {
         match self {
-            Self::Leaf(leaf) if leaf.role == Role::File => {
+            Self::Leaf(leaf) => {
+                if let Some(id) = &leaf.id {
+                    let displayable = leaf.role == Role::File
+                        && leaf.inline
+                        && matches!(
+                            leaf.mime.as_str(),
+                            "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp"
+                        );
+                    images.register(id, displayable.then_some(out.len()), &leaf.scope);
+                }
+                if leaf.role != Role::File {
+                    return Ok(());
+                }
                 if out.len() >= MAX_ATTACHMENTS {
                     return Err(Error::TooLarge);
                 }
@@ -432,8 +512,12 @@ impl<'a> Node<'a> {
                 });
                 Ok(())
             }
-            Self::Leaf(_) => Ok(()),
-            Self::Group { nodes, .. } => nodes.iter().try_for_each(|n| n.files(out)),
+            Self::Group { nodes, id, .. } => {
+                if let Some(id) = id {
+                    images.register(id, None, &[]);
+                }
+                nodes.iter().try_for_each(|n| n.files(out, images))
+            }
         }
     }
 }
@@ -454,7 +538,10 @@ impl Leaf<'_> {
         };
         let text = text.trim_start_matches('\u{feff}');
         match self.role {
-            Role::Html => html::to_text(text, images, show),
+            Role::Html => {
+                images.scope.clone_from(&self.scope);
+                html::to_text(text, images, show)
+            }
             _ => Ok(html::Body::plain(newlines(text))),
         }
     }
@@ -569,6 +656,25 @@ fn hex(b: u8) -> Option<u8> {
 mod tests {
     use crate::parse_mime;
     use base64::{Engine, engine::general_purpose::STANDARD};
+
+    #[test]
+    fn inline_jpg_alias_resolves_to_its_attachment() {
+        let raw = concat!(
+            "Content-Type: multipart/related; boundary=r\r\n\r\n",
+            "--r\r\nContent-Type: text/html\r\n\r\n",
+            "<table><tr><td width=1><img src=cid:hat width=64></td></tr></table>\r\n",
+            "--r\r\nContent-Type: image/jpg\r\nContent-ID: <hat>\r\n",
+            "Content-Disposition: inline; filename=hat.jpg\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n/9j/4A==\r\n--r--\r\n",
+        );
+        let message = parse_mime(raw.as_bytes()).unwrap();
+        assert_eq!(message.body_images.len(), 1);
+        assert_eq!(
+            message.body_images[0].source,
+            spoke_model::ImageSource::Attachment(0)
+        );
+        assert_eq!(message.attachments[0].name, "hat.jpg");
+    }
 
     #[test]
     fn related_start_selects_the_named_html_body_after_inline_resources() {

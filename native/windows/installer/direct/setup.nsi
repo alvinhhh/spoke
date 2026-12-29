@@ -41,6 +41,8 @@ Var CreatedDesktop
 Var InspectOnly
 Var Extra
 Var Retries
+Var SessionGuard
+Var ProfileGuard
 
 !macro Stop TEXT
   MessageBox MB_OK|MB_ICONSTOP "${TEXT}" /SD IDOK
@@ -99,6 +101,23 @@ Var Retries
   ${Loop}
 !macroend
 
+!macro ReserveInstance NAME HANDLE
+  System::Call 'kernel32::CreateMutexW(p 0, i 0, w "${NAME}") p.r0 ?e'
+  Pop $1
+  ${If} $0 P= 0
+    !insertmacro Stop "Windows could not check whether Spoke is running."
+  ${ElseIf} $1 = 183
+    !insertmacro Stop "Close Spoke and try again."
+  ${EndIf}
+  StrCpy ${HANDLE} $0
+!macroend
+
+!macro AllowLaunch
+  ; The completion page may stay open after all files are in place.
+  System::Call 'kernel32::CloseHandle(p $ProfileGuard)'
+  System::Call 'kernel32::CloseHandle(p $SessionGuard)'
+!macroend
+
 !macro Shared PREFIX INIT
 Function ${INIT}
   SetShellVarContext current
@@ -116,6 +135,29 @@ Function ${INIT}
   ${OrIf} $1 = 183
     !insertmacro Stop "Another Spoke setup is running. Wait for it to finish."
   ${EndIf}
+  ; Keep the session lock for earlier builds. A second lock covers this
+  ; account across sessions without blocking another user's installation.
+  !insertmacro ReserveInstance "Local\SpokeMail.Desktop" $SessionGuard
+  System::Call 'advapi32::OpenProcessToken(p -1, i 8, *p .r2) i.r0'
+  ${If} $0 = 0
+    !insertmacro Stop "Windows could not identify the current account."
+  ${EndIf}
+  ; TokenUser starts with a SID pointer. 128 bytes covers TOKEN_USER and a full SID.
+  System::Alloc 128
+  Pop $3
+  System::Call 'advapi32::GetTokenInformation(p r2, i 1, p r3, i 128, *i .r4) i.r0'
+  System::Call 'kernel32::CloseHandle(p r2)'
+  ${If} $0 <> 0
+    System::Call '*$3(p.r4)'
+    System::Call 'advapi32::ConvertSidToStringSidW(p r4, *p .r5) i.r0'
+  ${EndIf}
+  System::Free $3
+  ${If} $0 = 0
+    !insertmacro Stop "Windows could not identify the current account."
+  ${EndIf}
+  System::Call 'kernel32::lstrcpynW(w .r4, p r5, i 256)'
+  System::Call 'kernel32::LocalFree(p r5)'
+  !insertmacro ReserveInstance "Global\SpokeMail.Desktop.$4" $ProfileGuard
   !insertmacro CheckDirectory "$LOCALAPPDATA\Programs"
   !insertmacro CheckDirectory "$INSTDIR"
   !insertmacro CheckOwned "${APP}"
@@ -405,6 +447,7 @@ Section "Spoke"
     Call CleanTree
     !insertmacro Stop "Spoke could not be installed. Close Spoke and check available disk space and folder permissions."
   done:
+    !insertmacro AllowLaunch
 SectionEnd
 
 Section "Uninstall"
@@ -422,4 +465,5 @@ Section "Uninstall"
   ${If} ${Errors}
     !insertmacro Stop "Windows could not remove the Spoke entry from Installed apps."
   ${EndIf}
+  !insertmacro AllowLaunch
 SectionEnd

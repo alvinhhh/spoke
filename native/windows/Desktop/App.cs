@@ -37,6 +37,10 @@ internal sealed partial class App : Application, IXamlMetadataProvider
         using var mutex = new Mutex(true, @"Local\SpokeMail.Benchmark", out bool first);
 #else
         using var mutex = new Mutex(true, @"Local\SpokeMail.Desktop", out bool first);
+        if (!first) return;
+        // The same profile and installed files are shared by remote desktop sessions.
+        using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+        using var profileMutex = new Mutex(true, $@"Global\SpokeMail.Desktop.{identity.User!.Value}", out first);
 #endif
         if (!first) return;
         NativeLibrary.SetDllImportResolver(typeof(Mail).Assembly, (name, _, _) =>

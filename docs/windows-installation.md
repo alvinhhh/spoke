@@ -2,7 +2,9 @@
 
 ## Direct download
 
-On x64 Windows 10 build 19041 or later, close Spoke and run `Spoke-Setup.exe`. Setup installs for the current user under `%LOCALAPPDATA%\Programs\Spoke\App` and creates Start menu and desktop shortcuts. It does not request administrator rights. Open **Spoke** from either shortcut.
+On x64 Windows 10 build 19041 or later, run `Spoke-Setup.exe`. Setup installs for the current user under `%LOCALAPPDATA%\Programs\Spoke\App` and creates Start menu and desktop shortcuts. It does not request administrator rights. Open **Spoke** from either shortcut.
+
+Close Spoke before installing, updating or uninstalling. Setup stops if the installed or portable app is running under the same Windows account, including in a Remote Desktop session. If you tried to open Spoke during an update, open it again when Setup finishes.
 
 Run a newer setup file to update, or rerun the same version to repair. Setup stages a complete replacement before switching folders. If a shortcut with the same name points elsewhere, move it first. Keep personal files outside the App folder. Setup stops before replacing or removing a folder that contains extra files. To remove the app and its shortcuts, close Spoke and choose **Settings → Apps → Installed apps → Spoke → Uninstall**. Accounts and local mail stay in `%LOCALAPPDATA%\SpokeMail`.
 
@@ -27,7 +29,9 @@ Choose a new output directory. The packager writes an **unsigned** `Spoke-Setup.
 
 Pass `-MakeNSIS` to the packager or `-SevenZip` to the verifier if the tools are outside PATH. On macOS and Linux the [NSIS 3.13 bundle](https://github.com/electron-userland/electron-builder-binaries/releases/download/nsis%402.0.4/nsis-bundle-3.13.tar.gz) contains the `nsis-bundle/makensis` wrapper. Verify archive SHA-256 `c18e9ad9684cf4c5bbd7b768cbf1b056d40771d7bd9ae1b513346452decf89d2` before extracting. For an isolated compile and extraction test, run `test.ps1 -Archive <registered-zip>` with both tool paths. This test derives its references from the input and discards its outputs.
 
-Before release, test on a clean x64 Windows desktop as a standard user with a disposable profile. Check both shortcuts, repair, an upgrade that drops an obsolete file, refusal of an older build, and an update while Spoke is open. Confirm that uninstall removes the shortcuts and Installed apps entry and preserves the test profile. Reinstall and verify that the profile opens. Check the portable build separately.
+The hosted Windows test launches the portable app and both shortcuts with test registrations. It reviews incoming and outgoing mail settings without connecting, attempts an update with each copy running, then checks that repair and uninstall preserve the profile.
+
+Before release, repeat the walkthrough on a clean x64 Windows desktop as a standard user with a disposable profile. Test an upgrade that drops an obsolete file and confirm that Setup refuses an older build. After uninstall, check the shortcuts and Installed apps entry are gone. Reinstall and open the existing profile.
 
 ### Using the engine tested on Windows
 

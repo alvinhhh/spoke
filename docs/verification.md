@@ -1,6 +1,6 @@
 # Verification matrix
 
-29 December 2026. The five private packages use [f81c9eaa](https://github.com/alvinhhh/spoke/tree/f81c9eaa236ee43abda500082f2b1198b8c4c226). Gmail sign-in and inbox import worked on an earlier Mac build. Outlook sign-in was also confirmed on Mac. Both providers still need to be checked on the packaged builds.
+29 December 2026. The five private packages use [fb50e278](https://github.com/alvinhhh/spoke/tree/fb50e2788aa332da1556f53fdd031d4937bb3c84). Gmail sign-in and inbox import worked on an earlier Mac build. Outlook sign-in was also confirmed on Mac. Both providers still need to be checked on the packaged builds.
 
 | Platform | Package | Verified | Still to test |
 |---|---|---|---|
@@ -11,12 +11,12 @@
 
 ## Native tests
 
-The [native jobs](https://github.com/alvinhhh/spoke/actions/runs/52599451263) used synthetic mail on f81c9eaa. The installation tests used test registrations. The Rust tests included a local SMTP server and retrieval over IMAP and POP3.
+The [native jobs](https://github.com/alvinhhh/spoke/actions/runs/52606785412) used synthetic mail on fb50e278. The installation tests used test registrations. The Rust tests included a local SMTP server and retrieval over IMAP and POP3.
 
-- **Mac** — [1,090 tests](https://github.com/alvinhhh/spoke/actions/runs/52599451263/job/162761256473) passed. Return, the command palette and the reply button open the same editor. Tests cover keyboard focus, sender selection, draft recovery and rapid clicks on Done.
-- **iOS** — [85 tests](https://github.com/alvinhhh/spoke/actions/runs/52599451263/job/162761256388) passed in the simulator. The [background save test](../native/apple/MobileTests/InboxFlowTests.swift) adds a Cc address while importing a file. After a restart, Reply asks for recipient review before opening the draft. The test checks the attachment, recipients and final text.
-- **Android** — 1,230 release unit tests and lint passed locally. The [hosted emulator](https://github.com/alvinhhh/spoke/actions/runs/52599451721/job/162761257243) passed 16 distinct tests, including recovery after process termination. On a separate emulator, an earlier signed APK offered to add a Google account when none were on the device.
-- **Windows** — The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52599451263/job/162761256228) passed 416 contract tests and two runs of 464 native tests. The desktop walkthrough covered manual server setup, selecting and clearing multiple messages, Reply, Done and Undo. MSIX registration, installation, repair, downgrade protection and removal passed.
+- **Mac** — [1,090 tests](https://github.com/alvinhhh/spoke/actions/runs/52606785412/job/162786438803) passed. Return, the command palette and the reply button open the same editor. Tests cover keyboard focus, sender selection, draft recovery and rapid clicks on Done.
+- **iOS** — [85 tests](https://github.com/alvinhhh/spoke/actions/runs/52606785412/job/162786439162) passed in the simulator. The [background save test](../native/apple/MobileTests/InboxFlowTests.swift) adds a Cc address while importing a file. After a restart, Reply asks for recipient review before opening the draft. The test checks the attachment, recipients and final text.
+- **Android** — 1,232 release unit tests and lint passed locally. The [hosted emulator](https://github.com/alvinhhh/spoke/actions/runs/52606785495/job/162786439468) passed 16 distinct tests, including recovery after process termination. On a separate emulator, an earlier signed APK offered to add a Google account when none were on the device.
+- **Windows** — The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52606785412/job/162786438290) passed 416 contract tests and two runs of 464 native tests. The desktop walkthrough covered manual server setup, selecting and clearing multiple messages, Reply, Done and Undo. MSIX registration, installation, repair, downgrade protection and removal passed.
 
 The [Windows contact tests](../native/windows/Smoke/ContactTests.cs) cover two contact refreshes during a click on **New message**, with both immediate and delayed cancellation. The composer waits for the current address. Switching tabs cancels the click without an error.
 

@@ -3,6 +3,7 @@
 param(
     [string] $Archive,
     [switch] $Install,
+    [switch] $Launch,
     [string] $MakeNSIS = 'makensis',
     [string] $SevenZip = $(if ($IsWindows) { '7z' } else { '7zz' })
 )
@@ -10,6 +11,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'package.ps1')
 if ($Install -and !$Archive) { throw 'The installation test needs a distribution ZIP.' }
+if ($Launch -and !$Install) { throw 'The launch test needs an installation.' }
 
 function Assert-Rejected([scriptblock] $Action, [string] $Expected) {
     try { & $Action }
@@ -118,11 +120,19 @@ try {
         & $pack @argsForBuild | Out-Null
         $verify = Join-Path $PSScriptRoot 'verify.ps1'
         & $verify -Archive $Archive -Output $argsForBuild.Output -SevenZip $SevenZip
+        $portable = Join-Path $argsForBuild.Output 'Spoke-win-x64.zip'
         if ($Install) {
-            & (Join-Path $PSScriptRoot 'test-install.ps1') -Setup (Join-Path $argsForBuild.Output 'Spoke-Setup.exe') -Reference $reference
+            $launchOptions = @{}
+            if ($Launch) {
+                if ($ids.GoogleClientId -cne '000000000000-spoke-test.apps.googleusercontent.com' -or
+                    $ids.MicrosoftClientId -cne '11111111-1111-4111-8111-111111111111') {
+                    throw 'Launch only the package with fictional registrations.'
+                }
+                $launchOptions.Portable = $portable
+            }
+            & (Join-Path $PSScriptRoot 'test-install.ps1') -Setup (Join-Path $argsForBuild.Output 'Spoke-Setup.exe') -Reference $reference @launchOptions
         }
         Assert-Rejected { & $pack @argsForBuild } 'Refusing to replace'
-        $portable = Join-Path $argsForBuild.Output 'Spoke-win-x64.zip'
         [IO.File]::AppendAllText($portable, 'changed')
         Assert-Rejected { & $verify -Archive $Archive -Output $argsForBuild.Output -SevenZip $SevenZip } 'portable ZIP changed'
     }

@@ -3,10 +3,15 @@
 # Starts the packaged app on a fresh GitHub-hosted Windows x64 runner. It must offer only real mailboxes and end at once
 # when given the --sample switch of earlier versions. The test program from build.ps1 -SampleApp then opens the fictional
 # inbox, reads one conversation and tests sidebars, reply, archive, undo, draft reopening and follow-ups. It delivers nothing.
+# With -DirectSetup, check the registered portable and installed apps instead of starting SpokeSample.
 # The app has one fixed storage folder per Windows user, so this never runs where that folder exists. Keep this file ASCII.
 [CmdletBinding()]
 param(
     [string] $Archive = (Join-Path $PSScriptRoot 'Desktop/bin/package/Spoke-win-x64-development.zip'),
+    # Test the installed shortcuts and portable ZIP with fictional provider registrations.
+    [string] $DirectSetup,
+    # Leave the synthetic profile beside the normal path for a second clean first run.
+    [switch] $KeepFixture,
     # The folder of SpokeSample.exe, the same app built to open fictional mail only.
     [string] $SampleApp = (Join-Path $PSScriptRoot 'Desktop/bin/package/sample'),
     # A folder to create for pictures of the Spoke window. Without it none are taken.
@@ -34,10 +39,22 @@ $storage = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Spo
 if (Test-Path -LiteralPath $storage) { throw 'Spoke already has storage for this Windows user. Use a fresh runner.' }
 if (-not (Test-Path -LiteralPath $Archive -PathType Leaf)) { throw 'The app package is missing. Run build.ps1 first.' }
 $Archive = (Resolve-Path -LiteralPath $Archive).ProviderPath
-if (-not (Test-Path -LiteralPath (Join-Path $SampleApp 'SpokeSample.exe') -PathType Leaf)) {
-    throw 'The sample test program is missing. Run build.ps1 -SampleApp first.'
+$Direct = [bool]$DirectSetup
+if ($Direct) {
+    $installed = Join-Path $env:LOCALAPPDATA 'Programs\Spoke\App\SpokeMail.exe'
+    $startLink = Join-Path ([Environment]::GetFolderPath('Programs')) 'Spoke.lnk'
+    $desktopLink = Join-Path ([Environment]::GetFolderPath('DesktopDirectory')) 'Spoke.lnk'
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($path in $startLink, $desktopLink) {
+        $entry = $shell.CreateShortcut($path)
+        if ($entry.TargetPath -ne $installed -or $entry.Arguments) { throw 'Unexpected Spoke shortcut.' }
+    }
+} else {
+    if (-not (Test-Path -LiteralPath (Join-Path $SampleApp 'SpokeSample.exe') -PathType Leaf)) {
+        throw 'The sample test program is missing. Run build.ps1 -SampleApp first.'
+    }
+    $SampleApp = (Resolve-Path -LiteralPath $SampleApp).ProviderPath
 }
-$SampleApp = (Resolve-Path -LiteralPath $SampleApp).ProviderPath
 if ($ScreenshotFolder) {
     $ScreenshotFolder = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ScreenshotFolder)
     if (Test-Path -LiteralPath $ScreenshotFolder) { throw 'The screenshot folder already exists.' }
@@ -123,13 +140,32 @@ function Save-Screenshot([string] $Name) {
 }
 
 # The packaged app has no fictional mail and no way to it. -Sample starts the test program built for it instead.
-function Start-Spoke([switch] $Sample, [string] $Arguments) {
+function Start-Spoke([switch] $Sample, [string] $Arguments, [string] $Shortcut) {
     $program = if ($Sample) { Join-Path $SampleApp 'SpokeSample.exe' } else { Join-Path $work 'SpokeMail.exe' }
+    if ($Shortcut) { $program = $Shortcut }
     $start = New-Object Diagnostics.ProcessStartInfo $program, $Arguments
     $start.WorkingDirectory = Split-Path -Parent $program
-    $start.UseShellExecute = $false
+    $start.UseShellExecute = [bool]$Shortcut
     $script:ui = $null
-    $script:app = [Diagnostics.Process]::Start($start)
+    if ($Shortcut -and (Get-Process -Name SpokeMail -ErrorAction SilentlyContinue)) {
+        throw 'Spoke is still running before shortcut activation.'
+    }
+    $launched = [Diagnostics.Process]::Start($start)
+    if ($Shortcut) {
+        # Explorer can handle a .lnk without giving ShellExecute the app's process handle.
+        # Only adopt the newly started copy in the verified installation directory.
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        do {
+            $candidates = @(Get-Process -Name SpokeMail -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installed })
+            if ($candidates.Count -eq 1) { break }
+            Start-Sleep -Milliseconds 200
+        } while ($clock.Elapsed.TotalSeconds -lt $StartSeconds)
+        if ($candidates.Count -ne 1) { throw 'The shortcut did not start the installed Spoke executable.' }
+        $launched = $candidates[0]
+        # Keep the process handle so Windows PowerShell can read ExitCode after close.
+        $null = $launched.Handle
+    }
+    $script:app = $launched
     if ($Arguments) { return }
     Wait-Until 'the Spoke window' $StartSeconds {
         $script:app.Refresh()
@@ -144,6 +180,17 @@ function Stop-Spoke {
     if (-not $script:app.WaitForExit($StepSeconds * 1000)) { throw "Spoke did not close within $StepSeconds seconds." }
     if ($script:app.ExitCode -ne 0) { throw "Spoke closed with exit code $($script:app.ExitCode)." }
     $script:ui = $null
+}
+
+function Test-SetupWhileOpen {
+    $setup = Start-Process -FilePath $DirectSetup -ArgumentList '/S' -PassThru
+    $null = $setup.Handle
+    if (-not $setup.WaitForExit(60000) -or $setup.ExitCode -ne 2) {
+        throw 'Setup did not refuse to replace a running copy of Spoke.'
+    }
+    Wait-Until 'the same window after refusing an update' $StepSeconds {
+        $script:ui.Shows($text, 'Spoke') -and $script:ui.PreviewHolds('Email address', 'sample@web.de')
+    }
 }
 
 function Test-CombinedScope {
@@ -1375,10 +1422,8 @@ function Test-ServerReview {
         $script:ui.Absent($button, 'Sign in with Google') -and $script:ui.Absent($button, 'Sign in with Microsoft') -and
         $script:ui.Absent($button, 'Use IMAP or POP3')
     }
-    Wait-Until 'available mail services' $StepSeconds {
-        $script:ui.ShowsParts($text, 'iCloud, IMAP or POP3')
-    }
-    $manualOnly = $script:ui.Shows($text, 'iCloud, IMAP or POP3')
+    $services = if ($Direct) { 'Gmail, Outlook, iCloud, IMAP or POP3' } else { 'iCloud, IMAP or POP3' }
+    Wait-Until 'available mail services' $StepSeconds { $script:ui.Shows($text, $services) }
     Send-SpokeKeys ' '
     Wait-Until 'Continue disabled for whitespace' $StepSeconds {
         $script:ui.FocusedEdit('Email address', ' ') -and $script:ui.Disabled('Continue')
@@ -1400,7 +1445,7 @@ function Test-ServerReview {
         $script:ui.HiddenParts($text, 'Enter a complete email address.')
     }
     Send-SpokeKeys 'sam@mail.example{ENTER}'
-    if ($manualOnly) {
+    if (!$Direct) {
         Wait-Until 'manual setup without a provider choice' $StepSeconds {
             $script:ui.FocusedEdit('Incoming server', '') -and $script:ui.Absent($button, 'Use IMAP or POP3')
         }
@@ -1408,6 +1453,7 @@ function Test-ServerReview {
     } else {
         Wait-Until 'custom address awaiting a provider choice' $StepSeconds {
             $script:ui.Shows($text, 'sam@mail.example') -and $script:ui.Absent($button, 'Connect') -and
+            $script:ui.Shows($button, 'Sign in with Google') -and $script:ui.Shows($button, 'Sign in with Microsoft') -and
             $script:ui.Shows($button, 'Use IMAP or POP3')
         }
         Save-Screenshot 'server-email'
@@ -1418,7 +1464,7 @@ function Test-ServerReview {
         $script:ui.PreviewHolds('User name for incoming mail', 'sam@mail.example') -and
         $script:ui.PreviewHolds('User name for outgoing mail', 'sam@mail.example') -and $script:ui.Press('Back')
     }
-    if (!$manualOnly) {
+    if ($Direct) {
         Wait-Until 'the provider choices after leaving manual setup' $StepSeconds {
             $script:ui.Shows($button, 'Use IMAP or POP3') -and $script:ui.Press('Back')
         }
@@ -1502,7 +1548,7 @@ function Test-ServerReview {
         $script:ui.ShowsParts($text, 'smtp.web.de', '2525', 'SMTP, TLS') -and
         $script:ui.Disabled('Connect') -and $script:ui.EditBeforePassword($true) -and $script:ui.Press('Back')
     }
-    if (!$manualOnly) {
+    if ($Direct) {
         Wait-Until 'a provider override after leaving review' $StepSeconds {
             $script:ui.Absent($button, 'Edit servers') -and $script:ui.Shows($button, 'Use IMAP or POP3') -and
                 $script:ui.Press('Back')
@@ -1536,8 +1582,27 @@ try {
     Save-Screenshot 'first-connect'
     Write-Output 'Passed: the sign-in page is on screen and offers no sample mail.'
     Test-ServerReview
+    if ($Direct) { Test-SetupWhileOpen }
     Stop-Spoke
     Write-Output 'Passed: Spoke closes from the first-connect page with exit code 0.'
+
+    if ($Direct) {
+        foreach ($path in $startLink, $desktopLink) {
+            Start-Spoke -Shortcut $path
+            Wait-Until 'the installed sign-in page' $StartSeconds {
+                $script:ui.FocusedEdit('Email address', '') -and
+                $script:ui.Shows($text, 'Gmail, Outlook, iCloud, IMAP or POP3') -and
+                $script:ui.Absent($button, 'Try sample inbox')
+            }
+            if ($path -eq $startLink) {
+                Test-ServerReview
+                Test-SetupWhileOpen
+            }
+            Stop-Spoke
+        }
+        Write-Output 'Passed: the portable app and both installed shortcuts opened and closed without connecting.'
+        return
+    }
 
     Start-Spoke -Sample
     Assert-SampleInbox $StartSeconds
@@ -1657,5 +1722,9 @@ try {
             else { Start-Sleep -Milliseconds 500 }
         }
     }
+}
+if ($KeepFixture) {
+    # This directory was absent before the walkthrough. Keep it on the same volume.
+    [IO.Directory]::Move($storage, "$storage.test-$([guid]::NewGuid().ToString('N'))")
 }
 Write-Output 'Spoke desktop test passed. The sample store stays in the local app data of this runner.'

@@ -196,7 +196,7 @@ jobs:
         shell: powershell
         env:
           SPOKE_DESKTOP_TEST: '1'
-        run: ./native/windows/test-desktop.ps1 -ScreenshotFolder (Join-Path $env:RUNNER_TEMP 'sample-windows')
+        run: ./native/windows/test-desktop.ps1 -KeepFixture -ScreenshotFolder (Join-Path $env:RUNNER_TEMP 'sample-windows')
       - name: Keep the synthetic inbox and reply for visual checks
         if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.sample_desktop.outcome == 'success' }}
         uses: actions/upload-artifact@v7
@@ -239,6 +239,9 @@ jobs:
         if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
       - name: Test registration, MSIX, the per-user installer and portable ZIP
         if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}
+        env:
+          SPOKE_DESKTOP_TEST: '1'
+          FIRST_DESKTOP_PASSED: ${{ steps.sample_desktop.outcome == 'success' }}
         timeout-minutes: 15
         shell: pwsh
         run: |
@@ -251,7 +254,7 @@ jobs:
 
           ./native/windows/installer/test-registration.ps1 -Library ./target/x86_64-pc-windows-msvc/release/spoke.dll -CheckArchive {
             param($zip)
-            ./native/windows/installer/direct/test.ps1 -Archive $zip -MakeNSIS "$env:NSISDIR/makensis.exe" -Install
+            ./native/windows/installer/direct/test.ps1 -Archive $zip -MakeNSIS "$env:NSISDIR/makensis.exe" -Install -Launch:($env:FIRST_DESKTOP_PASSED -eq 'true')
           }
       - name: Check for SQLCipher page lock failures
         if: ${{ !cancelled() && steps.windows_build.outcome == 'success' }}

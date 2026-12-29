@@ -1,7 +1,7 @@
 #Requires -Version 7.4
-# Only run on a disposable hosted Windows runner. Do not launch the mail client.
+# Only run on a disposable hosted Windows runner. The optional walkthrough requires an empty profile.
 [CmdletBinding()]
-param([Parameter(Mandatory)] [string] $Setup, [Parameter(Mandatory)] [string] $Reference)
+param([Parameter(Mandatory)] [string] $Setup, [Parameter(Mandatory)] [string] $Reference, [string] $Portable)
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -70,6 +70,9 @@ function Assert-Payload {
 }
 Assert-Absent @($root, $start, $desktop, $registration)
 $createdProfile = !(Test-Path -LiteralPath $profileDir)
+if ($Portable -and (!$createdProfile -or $env:SPOKE_DESKTOP_TEST -ne '1')) {
+    throw 'The launch test requires a clean desktop test runner.'
+}
 $shell = New-Object -ComObject WScript.Shell
 $work = [IO.Directory]::CreateTempSubdirectory('spoke-setup-')
 try {
@@ -83,6 +86,37 @@ try {
     Assert-Absent @($unrelated)
     Assert-Installed
     Assert-Payload
+    # No process has an executable open. Only the instance guard can block these.
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    foreach ($name in 'Local\SpokeMail.Desktop', "Global\SpokeMail.Desktop.$sid") {
+        $created = $false
+        $instance = [Threading.Mutex]::new($false, $name, [ref] $created)
+        try {
+            if (!$created) { throw 'Spoke was already running before the update test.' }
+            Invoke-Installer $Setup 2
+            Invoke-Installer "$app\Uninstall.exe" 2 "/S _?=$app"
+            Assert-Installed
+        } finally { $instance.Dispose() }
+    }
+    Invoke-Installer $Setup
+    Assert-Installed
+    Assert-Payload
+
+    if ($Portable) {
+        # The first install preserved the sentinel. Give the app an empty start,
+        # then check that repairs and uninstall preserve the profile it creates.
+        [IO.File]::Delete($sentinel)
+        [IO.Directory]::Delete($profileDir)
+        $test = Join-Path $PSScriptRoot '..\..\test-desktop.ps1'
+        & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -File $test -Archive $Portable -DirectSetup $Setup
+        if ($LASTEXITCODE) { throw 'The installed or portable app failed its walkthrough.' }
+        if (!(Test-Path -LiteralPath "$profileDir\mail" -PathType Container)) { throw 'Missing mail store.' }
+        Assert-Absent @("$profileDir\sample")
+        $createdProfile = $false
+        [IO.File]::WriteAllText($sentinel, 'retained')
+        $profileState = Get-ProfileState
+        Assert-Payload
+    }
 
     # A redirected TEMP must still allow an atomic repair on the profile drive.
     if ($env:RUNNER_TEMP -and [IO.Path]::GetPathRoot($env:RUNNER_TEMP) -ne [IO.Path]::GetPathRoot($root)) {

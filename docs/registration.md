@@ -191,21 +191,41 @@ Open `target/apple-Release/Build/Products/Release/Spoke.app`. This build uses th
 
 ### Distribution builds
 
-**macOS and iPhone** use different Google IDs. From the repository root, export the Microsoft application ID and the ten-character development team ID. Supply the corresponding Google client ID for each target.
+**macOS and iOS** use separate Google clients on the same Apple team. On an Apple silicon Mac, install [the build tools](build.md#macos), Python 3.11 or later, and the signing identities and profiles for that team. Each app’s Keychain group is its application identifier. The Mac also needs a Developer ID Application identity. Use new archive and export paths for each build.
 
 ```sh
-export SPOKE_APPLE_SPEC=registered.yml SPOKE_DISTRIBUTION=1
+export SPOKE_APPLE_SPEC=registered.yml SPOKE_DISTRIBUTION=1 SPOKE_SIGN_ARCHIVE=1
 export DEVELOPMENT_TEAM="<team ID>" SPOKE_MICROSOFT_CLIENT_ID="<Microsoft client ID>"
-SPOKE_GOOGLE_CLIENT_ID="<macOS client ID>" scripts/build-apple.sh macos Release
-SPOKE_GOOGLE_CLIENT_ID="<iOS client ID>" \
-  SPOKE_GOOGLE_REVERSE_ID="<reversed iOS client ID>" scripts/build-apple.sh ios Release
+out="$PWD/dist/apple"
+mkdir -p "$out"
+
+# Mac app and drag-to-Applications disk image
+export SPOKE_GOOGLE_CLIENT_ID="<macOS client ID>"
+scripts/build-rust.sh macos release
+SPOKE_ARCHIVE_PATH="$out/Mac.xcarchive" scripts/build-apple.sh macos Release
+python3 scripts/apple_export.py macos "$out/Mac.xcarchive" "$out/Mac"
+python3 -m venv "$out/tools"
+"$out/tools/bin/python" -m pip install --require-hashes -r scripts/requirements-dmg.txt
+"$out/tools/bin/python" scripts/package-macos.py "$out/Mac/Spoke.app" "$out/Spoke.dmg" \
+  --identity "<Developer ID Application fingerprint>"
+
+# iPhone and iPad
+rustup target add aarch64-apple-ios
+export SPOKE_GOOGLE_CLIENT_ID="<iOS client ID>" SPOKE_GOOGLE_REVERSE_ID="<reversed iOS client ID>"
+scripts/build-rust.sh ios release
+SPOKE_ARCHIVE_PATH="$out/iOS.xcarchive" scripts/build-apple.sh ios Release
+python3 scripts/apple_export.py ios "$out/iOS.xcarchive" "$out/iOS"
 ```
 
-The script checks the settings, bundle identifiers, callback schemes, SDKs and required resources. It builds an ad hoc Mac app and an unsigned iOS app. Configure the team's profiles, [Keychain groups](https://learn.microsoft.com/en-us/entra/msal/objc/howto-v2-keychain-objc) and release identities in Xcode before archiving. Inspect each signed product's entitlements and the privacy report for the app and SDKs. Test a clean install, upgrade and reinstall. Confirm which items survive each step and check that a locked device never causes a replacement key to be created.
+If Xcode needs to register bundle IDs or request profiles, the team owner can enable `SPOKE_ALLOW_PROVISIONING=1` for archive creation and pass `--allow-provisioning` to the export command. Both can change the developer account. Without these switches, supply the profiles in advance.
+
+The export checks the public client IDs, callbacks, code signatures, signing certificates, entitlements, and provisioning profiles. The Mac packager mounts the disk image read-only and compares the app to the export. Use `--verify-only` in place of `--identity <fingerprint>` to repeat the check with the Mac environment. Before distributing the Mac download, [notarize the disk image and staple the ticket](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution). Check Gatekeeper on a clean Mac.
+
+The IPA has an App Store distribution profile. Use App Store Connect for TestFlight or App Store distribution. Neither export command uploads a build. Check the signed apps on a clean install, upgrade and reinstall. Confirm which Keychain items survive each step and that a locked device never causes a replacement key to be created.
 
 **Android** uses the package name and signing certificate for Google and the public Entra application ID and callback hash for Microsoft. [Build and sign the direct APK](../native/android/README.md#direct-download-apk). Check the final APK against the values saved in both consoles before testing sign-in.
 
-**Windows** produces an unsigned ZIP. First build on Windows x64 as described in [Windows installation](windows-installation.md).
+**Windows** starts with a self-contained x64 ZIP. [Build the per-user installer](windows-installation.md#build-and-verify-the-direct-downloads) from that same ZIP. Both downloads are unsigned unless you sign them separately.
 
 ```sh
 pwsh -NoProfile -File native/windows/build-engine.ps1
@@ -214,9 +234,9 @@ pwsh -NoProfile -File native/windows/build.ps1 -Distribution -GoogleClientId "<W
 
 ## Signing and stores
 
-| Route | Needs | Spoke still lacks |
+| Route | Requirements | Before distribution |
 | --- | --- | --- |
-| Mac download | Developer ID signature, hardened runtime and [notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution). The keychain needs an access group [allowed by a provisioning profile](https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains). | Entitlements, profile and notarization |
+| Mac download | Developer ID signature, hardened runtime and [notarization](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution). The keychain needs an access group [allowed by a provisioning profile](https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains). | Notarization and Gatekeeper checks on a clean Mac |
 | Mac App Store | [App Sandbox](https://developer.apple.com/app-store/review/guidelines/) and App Review | A test in the sandbox |
 | App Store | [Xcode 26 and the iOS 26 SDK](https://developer.apple.com/support/upcoming-requirements/), a [privacy manifest](https://developer.apple.com/documentation/bundleresources/describing-use-of-required-reason-api), a [privacy label](https://developer.apple.com/app-store/app-privacy-details/) and [encryption answers](https://developer.apple.com/documentation/security/complying-with-encryption-export-regulations), because Spoke includes SQLCipher | Review of the bundled manifest, privacy answers and the encryption entry in `Info.plist` |
 | Android APK | [Release signing](https://developer.android.com/studio/publish/app-signing), matching Google and Microsoft registrations, and [developer verification](https://developer.android.com/developer-verification) where required | Sign-in and updates on a device |

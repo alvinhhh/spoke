@@ -17,6 +17,23 @@ for selector in "${@:3}"; do
   fi
 done
 python3 ../../scripts/apple_registration.py "$platform" "$config"
+archive="${SPOKE_ARCHIVE_PATH:-}"
+sign="${SPOKE_SIGN_ARCHIVE:-0}"
+provision="${SPOKE_ALLOW_PROVISIONING:-0}"
+if [[ -n "$archive" ]]; then
+  if [[ "${SPOKE_DISTRIBUTION:-0}" != 1 || "$archive" != /*.xcarchive ||
+        -e "$archive" || -L "$archive" ]]; then
+    echo "Set SPOKE_DISTRIBUTION=1 and choose a new absolute .xcarchive path." >&2
+    exit 2
+  fi
+  case "$sign:$provision" in
+    0:0|1:0|1:1) ;;
+    *) echo "Provisioning requires a signed archive. Signing switches must be 0 or 1." >&2; exit 2 ;;
+  esac
+elif [[ "$sign" != 0 || "$provision" != 0 ]]; then
+  echo "Set SPOKE_ARCHIVE_PATH to sign an archive." >&2
+  exit 2
+fi
 project_spec="$spec"
 if [[ "$platform" = macos && "$spec" = registered.yml && "${SPOKE_DISTRIBUTION:-0}" = 0 && -n "${SPOKE_MICROSOFT_CLIENT_ID:-}" ]]; then
   if ! command -v dotnet >/dev/null; then
@@ -120,17 +137,35 @@ if [ "$spec" = registered.yml ]; then
     if [ -n "${!setting:-}" ]; then args+=("$setting=${!setting}"); fi
   done
 fi
-case "$platform" in
-  macos) xcodebuild "${args[@]}" -scheme SpokeMac -destination 'platform=macOS,arch=arm64' build ;;
-  simulator) xcodebuild "${args[@]}" -scheme SpokeMobile -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' build ;;
-  ios) xcodebuild "${args[@]}" -scheme SpokeMobile -sdk iphoneos -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build ;;
-  test) xcodebuild "${args[@]}" -scheme SpokeTest -destination 'platform=macOS,arch=arm64' test ;;
-  test-simulator)
-    xcodebuild "${args[@]}" -scheme SpokeMobileTest -sdk iphonesimulator \
-      -destination "platform=iOS Simulator,id=$SPOKE_SIMULATOR_ID" -parallel-testing-enabled NO \
-      SPOKE_MOBILE_IDENTIFIER=org.spoke.mail.testhost test ;;
-  *) echo "Expected macos, simulator, ios, test or test-simulator" >&2; exit 2 ;;
-esac
+if [[ -n "$archive" ]]; then
+  # Limit signing settings to Spoke. SDK targets have their own signing rules.
+  args+=(-archivePath "$archive" "DEBUG_INFORMATION_FORMAT=dwarf-with-dsym")
+  if [[ "$platform" = macos ]]; then
+    args+=(-scheme SpokeMac -destination 'generic/platform=macOS')
+  else
+    args+=(-scheme SpokeMobile -destination 'generic/platform=iOS')
+  fi
+  if [[ "$sign" = 1 ]]; then
+    args+=(SPOKE_SIGNING_ENTITLEMENTS=Spoke.entitlements "CODE_SIGN_IDENTITY=Apple Development")
+    if [[ "$provision" = 1 ]]; then args+=(-allowProvisioningUpdates); fi
+  else
+    args+=(CODE_SIGNING_ALLOWED=NO)
+  fi
+  xcodebuild "${args[@]}" archive
+  app="$archive/Products/Applications/Spoke.app"
+else
+  case "$platform" in
+    macos) xcodebuild "${args[@]}" -scheme SpokeMac -destination 'platform=macOS,arch=arm64' build ;;
+    simulator) xcodebuild "${args[@]}" -scheme SpokeMobile -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' build ;;
+    ios) xcodebuild "${args[@]}" -scheme SpokeMobile -sdk iphoneos -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO build ;;
+    test) xcodebuild "${args[@]}" -scheme SpokeTest -destination 'platform=macOS,arch=arm64' test ;;
+    test-simulator)
+      xcodebuild "${args[@]}" -scheme SpokeMobileTest -sdk iphonesimulator \
+        -destination "platform=iOS Simulator,id=$SPOKE_SIMULATOR_ID" -parallel-testing-enabled NO \
+        SPOKE_MOBILE_IDENTIFIER=org.spoke.mail.testhost test ;;
+    *) echo "Expected macos, simulator, ios, test or test-simulator" >&2; exit 2 ;;
+  esac
+fi
 
 if [ "$spec" = registered.yml ] && [ "$platform" != test ]; then
   case "$platform" in
@@ -138,7 +173,7 @@ if [ "$spec" = registered.yml ] && [ "$platform" != test ]; then
     simulator) suffix=-iphonesimulator ;;
     ios) suffix=-iphoneos ;;
   esac
-  app="$derived/Build/Products/$config$suffix/Spoke.app"
+  if [[ -z "$archive" ]]; then app="$derived/Build/Products/$config$suffix/Spoke.app"; fi
   python3 ../../scripts/apple_registration.py "$platform" "$config" "$app"
   python3 ../../scripts/check_msal.py "$derived/SourcePackages" --platform "$platform" --app "$app"
 fi

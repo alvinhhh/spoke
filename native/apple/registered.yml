@@ -12,10 +12,16 @@ settings:
     SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited)"
 targets:
   SpokeMac:
+    settings:
+      base:
+        CODE_SIGN_ENTITLEMENTS: "$(SPOKE_SIGNING_ENTITLEMENTS)"
     dependencies:
       - package: MSAL
         product: MSAL
   SpokeMobile:
+    settings:
+      base:
+        CODE_SIGN_ENTITLEMENTS: "$(SPOKE_SIGNING_ENTITLEMENTS)"
     dependencies:
       - package: MSAL
         product: MSAL

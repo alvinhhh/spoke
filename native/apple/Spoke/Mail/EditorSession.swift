@@ -948,7 +948,7 @@ struct ComposeHost: View {
     #endif
     private var offerHandoff: (() -> Void)? {
         #if os(macOS)
-        if session.account.sample, session.draft.threadId != nil, !session.busy, !session.inOutbox {
+        if !Endpoint.localOnly(session.account), session.draft.threadId != nil, !session.busy, !session.inOutbox {
             return { handoff = true }
         }
         #endif

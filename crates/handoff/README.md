@@ -3,19 +3,20 @@
 Lends one approved conversation to a Claude Code session the user runs themselves, and brings back
 proposed text for review. Spoke never starts Claude Code, signs in to it or sees its credentials.
 
-**Sample mailboxes only.** `Host::preview` refuses a real mailbox. Keep it that way until each mail
-provider's data terms have been cleared for this use.
+Outlook, IMAP and POP3 require consent per mailbox and approval per reply. Connected Gmail
+accounts use local models. See [setup and app commands](../../docs/handoff-api.md).
 
 ## Flow
 
-1. The user picks Claude Code for a sample account (`Route::ClaudeCode`) and adds the connector to
+1. The user turns on the connector for one account (`Route::ClaudeCode`) and adds the connector to
    Claude Code once, with the command from `setup_command`. Show the command. Never run it for them
-   or change Claude Code's settings. It works in the folder where they run it. With `--scope user`
-   it works in every folder.
-2. In a reply, they choose to hand it off. The app shows everything in `Host::preview`.
+   or change Claude Code's settings. Use a dedicated empty folder and disable other tools.
+2. In a reply, they choose to hand it off. The app shows the sender, recipients and exact excerpts.
 3. They accept, and `Host::approve` opens the approval. It lasts five minutes, can be read once and
    takes one draft.
-4. In their own session they ask for a reply. Claude Code asks them before it reads the text.
+4. They copy the request into their own session. For connected mail, `read_approved_context`
+   requires the `code` from that request. Missing or incorrect codes cannot read the mail.
+   Test conversations use no code. Bundle the version 2 connector with the matching engine.
 5. The draft appears next to theirs. They use it, edit it or drop it. Nothing is sent.
 
 ## Wiring
@@ -94,14 +95,13 @@ data out. That also removes the joiners some scripts and emoji use, and flattens
   an approval is open. No password or key is stored, logged or passed on a command line. The ID that
   ties a draft to its approval is worthless once that approval ends.
 - The host reads current records again before it shares text and before it accepts a draft.
-- **Programs of the same OS user are trusted.** One could read an approved conversation before Claude
-  Code does, or pose as the app. The approval, its single use and its short life limit that. If
-  something else reads it first, the session is told that the approval was already used.
+- Programs running as the same OS user can impersonate the app or observe the clipboard. The
+  random code binds a read to one approval. Treat it as private. Spoke cannot verify which
+  Claude Code session receives it or erase that session's [history](https://code.claude.com/docs/en/data-usage).
 - **The session's other tools are out of Spoke's hands.** An email can still try to instruct the AI.
   The text is marked as untrusted, and Claude Code's own permissions apply.
 
-Windows support compiles but has not been run yet. Phones and tablets have no channel, so `approve`
-fails there.
+The connector runs on desktop only. Phones and tablets have no channel.
 
 ## Try it
 

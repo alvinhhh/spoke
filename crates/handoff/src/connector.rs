@@ -26,7 +26,7 @@ pub fn connect(input: impl BufRead, output: impl Write) -> spoke_ai::Result<()> 
 
 fn deliver(endpoint: &Endpoint, call: Call) -> Outcome {
     let request = match call {
-        Call::Read => Request::Read,
+        Call::Read { code } => Request::Read { code },
         Call::Return { handoff: None, .. } => {
             return Err("Pass the handoff ID that read_approved_context returned.".into());
         }

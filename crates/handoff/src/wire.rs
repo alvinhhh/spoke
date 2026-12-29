@@ -4,15 +4,21 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{io, time::Instant};
 
 /// Raise this when the messages change. The envelope itself must stay readable forever.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 /// Room for the longest text after JSON escaping.
 const MAX_FRAME: usize = 128 * 1024;
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub enum Request {
-    Read,
-    Return { handoff: String, body: String },
+    Read {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+    },
+    Return {
+        handoff: String,
+        body: String,
+    },
 }
 
 #[derive(Deserialize)]

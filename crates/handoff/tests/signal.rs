@@ -13,7 +13,7 @@ fn a_session_that_leaves_early_does_not_take_the_app_with_it() {
     let (host, records) = approved("signal", Duration::from_secs(60));
     let busy = records.busy.lock().unwrap();
     let mut stream = UnixStream::connect(channel_dir("signal").join("socket")).unwrap();
-    let body = br#"{"version":1,"message":"read"}"#;
+    let body = br#"{"version":2,"message":{"read":{}}}"#;
     stream
         .write_all(&(body.len() as u32).to_be_bytes())
         .unwrap();

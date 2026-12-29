@@ -1548,9 +1548,61 @@ fn mcp_handoff_never_attributes_a_quoted_offer_to_the_sender() {
     };
     let approved = mcp::Scope::new(&current, &account.email, None).unwrap();
     let mut handoff = mcp::Handoff::open(approved.clone(), 10, 30);
-    let text = handoff.read(&approved, 11).unwrap();
+    let text = handoff.read(&approved, 11, None).unwrap();
     assert!(text.contains("Let me check."));
     assert!(!text.contains(quote));
+}
+
+#[test]
+fn mcp_read_code_belongs_to_one_connected_scope() {
+    use spoke_model::Provider;
+    let (mut settings, account, messages, draft) = fixture();
+    settings.route = Route::ClaudeCode;
+    let scope = |sample, provider| {
+        let account = Account {
+            sample,
+            provider,
+            ..account.clone()
+        };
+        let current = mcp::Current {
+            settings: &settings,
+            account: &account,
+            messages: &messages,
+            draft: &draft,
+            now: 10,
+        };
+        mcp::Scope::new(&current, &account.email, None)
+    };
+    assert_eq!(
+        scope(false, Provider::Gmail).err(),
+        Some(Error::Unavailable)
+    );
+    for provider in [Provider::Graph, Provider::Imap, Provider::Pop3] {
+        let sample = scope(true, provider).unwrap();
+        assert_eq!(sample.read_code(), None);
+        let approved = scope(false, provider).unwrap();
+        // Records read again are the same scope, but its code opens nothing.
+        let live = scope(false, provider).unwrap();
+        assert!(approved == live && approved != sample);
+        assert!(!approved.fits(&sample) && !sample.fits(&approved));
+        let (code, other) = (approved.read_code(), live.read_code());
+        assert_eq!(code.unwrap().len(), 22);
+        assert_ne!(code, other);
+
+        let mut handoff = mcp::Handoff::open(approved.clone(), 10, 30);
+        for wrong in [None, other, Some("")] {
+            assert_eq!(handoff.read(&live, 11, wrong), Err(Error::Denied));
+        }
+        assert_eq!(handoff.read(&live, 40, code), Err(Error::Expired));
+        assert_eq!(handoff.read(&sample, 11, code), Err(Error::Stale));
+        let text = handoff.read(&live, 11, code).unwrap();
+        assert!(!text.contains(code.unwrap()));
+        assert_eq!(handoff.read(&live, 11, code), Err(Error::Denied));
+
+        let mut handoff = mcp::Handoff::open(sample.clone(), 10, 30);
+        assert_eq!(handoff.read(&sample, 11, code), Err(Error::Denied));
+        handoff.read(&sample, 11, None).unwrap();
+    }
 }
 
 #[test]

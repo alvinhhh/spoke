@@ -1,4 +1,4 @@
-//! Hands one approved sample conversation to a Claude Code session the user runs themselves, and
+//! Hands one approved conversation to a Claude Code session the user runs themselves, and
 //! takes its draft back for review. docs/handoff-api.md describes the commands.
 //!
 //! Locks are taken in one order: the mailboxes, then `Service::pending`, then the host's own.
@@ -8,6 +8,7 @@ use super::{Cancel, Engine, Error, Mailbox, Result, State, check, value};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use spoke_handoff::{App, Host, Live, Phase, Proposal, Route, Settings, Status, Target};
+use spoke_model::Provider;
 use std::{
     path::Path,
     sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak},
@@ -24,7 +25,7 @@ pub enum Command {
     Setup {
         connector: String,
     },
-    /// Save or withdraw the user's choice for one sample mailbox.
+    /// Save or withdraw the user's choice for one mailbox.
     Consent {
         account_id: String,
         enabled: bool,
@@ -77,18 +78,48 @@ impl From<spoke_handoff::Error> for Error {
 /// other.
 const CONSENT: &str = "handoff";
 
-/// The user's choice for one sample mailbox. It says what it covers, so it can never be read as
-/// consent for real mail.
-#[derive(Serialize, Deserialize)]
+/// Legacy records only covered samples. Bind a connected approval to this registration,
+/// even if a later account reuses the same local ID.
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct Consent {
     account_id: String,
     sample_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    connected: Option<Connection>,
+}
+
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+struct Connection {
+    provider: Provider,
+    generation: String,
+}
+
+impl Consent {
+    fn for_mailbox(m: &Mailbox) -> Option<Self> {
+        let connected = match (m.account.sample, m.account.provider) {
+            (true, _) => None,
+            (false, Provider::Gmail) => return None,
+            (false, provider @ (Provider::Graph | Provider::Imap | Provider::Pop3)) => {
+                Some(Connection {
+                    provider,
+                    generation: m.generation.clone(),
+                })
+            }
+        };
+        Some(Self {
+            account_id: m.account.id.clone(),
+            sample_only: m.account.sample,
+            connected,
+        })
+    }
 }
 
 fn allowed(m: &Mailbox) -> Result<bool> {
-    let saved = m.get::<Consent>(CONSENT)?;
-    Ok(m.account.sample && saved.is_some_and(|c| c.sample_only && c.account_id == m.account.id))
+    let Some(expected) = Consent::for_mailbox(m) else {
+        return Ok(false);
+    };
+    Ok(m.get::<Consent>(CONSENT)?.as_ref() == Some(&expected))
 }
 
 /// Everything an approval depends on, as saved now.
@@ -256,11 +287,7 @@ impl Service {
         if !enabled {
             m.clear(CONSENT)?;
             self.forget(account_id);
-        } else if m.account.sample {
-            let consent = Consent {
-                account_id: account_id.into(),
-                sample_only: true,
-            };
+        } else if let Some(consent) = Consent::for_mailbox(m) {
             m.set(CONSENT, &consent)?;
         } else {
             return Err(Error::Unavailable);

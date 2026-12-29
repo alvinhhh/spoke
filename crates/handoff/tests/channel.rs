@@ -26,7 +26,7 @@ fn frame(body: &str) -> Vec<u8> {
 }
 
 fn read_request() -> Vec<u8> {
-    frame(&json!({"version":1,"message":"read"}).to_string())
+    frame(&json!({"version":2,"message":{"read":{}}}).to_string())
 }
 
 /// Everything the host sends before it hangs up, without the length. Not hanging up is a failure.
@@ -58,15 +58,15 @@ fn bad_requests_get_nothing_and_change_nothing() {
         (128 * 1024 + 1u32).to_be_bytes().to_vec(),
         frame(""),
         frame("read"),
-        frame("{\"version\":1,\"message\":\"read\""),
+        frame("{\"version\":2,\"message\":{\"read\":{}}"),
         read_request()[..20].to_vec(),
-        request(json!({"version":1})),
-        request(json!({"version":1,"message":"send"})),
-        request(json!({"version":1,"message":"read","threadId":"other"})),
-        request(json!({"version":1,"message":{"read":{"threadId":"other"}}})),
-        request(json!({"version":1,"message":{"return":{"handoff":"a","body":"b","to":"c"}}})),
-        request(json!({"version":1,"message":{"return":{"body":"b"}}})),
-        request(json!({"version":1,"message":{"return":{"handoff":7,"body":"b"}}})),
+        request(json!({"version":2})),
+        request(json!({"version":2,"message":"read"})),
+        request(json!({"version":2,"message":{"read":{}},"threadId":"other"})),
+        request(json!({"version":2,"message":{"read":{"code":null,"threadId":"other"}}})),
+        request(json!({"version":2,"message":{"return":{"handoff":"a","body":"b","to":"c"}}})),
+        request(json!({"version":2,"message":{"return":{"body":"b"}}})),
+        request(json!({"version":2,"message":{"return":{"handoff":7,"body":"b"}}})),
     ];
     for bytes in &bad {
         let mut stream = dial("frames");
@@ -84,17 +84,22 @@ fn bad_requests_get_nothing_and_change_nothing() {
 #[test]
 fn another_version_is_told_so() {
     let (host, _records) = approved("version", MINUTE);
-    let mut stream = dial("version");
-    let request = json!({"version":2,"message":{"somethingNew":true},"more":1});
-    stream.write_all(&frame(&request.to_string())).unwrap();
-    let reply = answer(stream).unwrap();
-    assert!(
-        reply["message"]["Err"]
-            .as_str()
-            .unwrap()
-            .contains("different versions")
-    );
-    assert_eq!(host.status().phase, Phase::Waiting);
+    // The first is what a connector from before read codes sends.
+    for request in [
+        json!({"version":1,"message":"read"}),
+        json!({"version":3,"message":{"somethingNew":true},"more":1}),
+    ] {
+        let mut stream = dial("version");
+        stream.write_all(&frame(&request.to_string())).unwrap();
+        let reply = answer(stream).unwrap();
+        assert!(
+            reply["message"]["Err"]
+                .as_str()
+                .unwrap()
+                .contains("different versions")
+        );
+        assert_eq!(host.status().phase, Phase::Waiting);
+    }
 }
 
 #[test]

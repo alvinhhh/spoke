@@ -7,7 +7,7 @@ using Windows.ApplicationModel.DataTransfer;
 
 namespace Spoke.Desktop;
 
-// Lets a Claude Code session that the user runs draft the reply they are writing. Only sample mailboxes offer it. Each dialog asks for one
+// Lets a Claude Code session that the user runs draft the reply they are writing. Each dialog asks for one
 // decision, and leaving any of them ends the handoff. Spoke never starts Claude Code, and nothing here sends mail.
 internal sealed partial class Workspace
 {
@@ -17,7 +17,7 @@ internal sealed partial class Workspace
 
     private async Task HandOff()
     {
-        if (handingOff || finishing || dialog != null || composer is not { Account.Sample: true, Session.Current.ThreadId: not null } open) return;
+        if (handingOff || finishing || dialog != null || composer is not { } open || !Mail.DraftHandoff.Offered(open.Account, open.Session.Current)) return;
         if (open.ModelProgress.IsOpen)
         {
             Notify("Wait for the model’s answer or cancel that request first.");
@@ -99,12 +99,10 @@ internal sealed partial class Workspace
 
     // What has to be known before anything is shared. crates/handoff/README.md lists it.
     private static StackPanel HandoffFacts() => Column(8,
-        Fact("Goes to", "Claude Code sends the text to the AI provider of that session, usually Anthropic. That account’s terms and data settings apply."),
-        Fact("Cost", "It counts toward that session’s own plan or API usage. Spoke can’t see or limit it."),
-        Fact("Copies", "Claude Code keeps a readable copy on this PC, by default for 30 days."),
-        Fact("Other tools", "Spoke gives the session no way to send or search mail. The session’s other tools are out of Spoke’s hands, " +
-            "and an email can try to instruct the AI."),
-        Fact("Stopping", "You can stop until the text is read. After that it can’t be taken back."),
+        Fact("Provider", "Claude Code sends the text to its provider, usually Anthropic. Its data settings and plan or API charges apply."),
+        Fact("History", "Claude Code can keep a copy in local chat history on this PC."),
+        Fact("Access", "One read and one proposed reply in five minutes. You can stop sharing until the first read."),
+        Fact("Other tools", "Mail can contain malicious instructions. Disable other tools in this session. Spoke can’t restrict them."),
         Fact("Disconnecting", "In the preview, choose Setup and then Turn off. Also run “claude mcp remove spoke” in the folder where you set it up."));
 
     // All the mail content of a handoff, word for word.
@@ -122,9 +120,8 @@ internal sealed partial class Workspace
         {
             Title = "Turn on reply handoff?", PrimaryButtonText = "Turn on", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close,
             Content = Column(8, HandoffPage("About reply handoff", Theme.Text(account.Email, Theme.Strong),
-                Theme.Text("A Claude Code session that you run yourself can draft a reply. You approve the exact text it gets, and you review its draft " +
-                    "before any of it goes into yours. Spoke never starts Claude Code, signs in to it or sends mail."),
-                HandoffFacts()), Theme.Text("This is for this mailbox only. Turning it on shares nothing yet.", Theme.Secondary), note)
+                Theme.Text("Choose what to share with a Claude Code session you run on this PC. Review its reply before adding it to your draft."),
+                HandoffFacts()), note)
         };
         Accept(form, () => handoff.Consent(true), _ => Say(note, "Spoke couldn’t turn this on. Try again.", InfoBarSeverity.Error));
         return await Show(form) == ContentDialogResult.Primary;
@@ -155,10 +152,9 @@ internal sealed partial class Workspace
             text.FontFamily = new FontFamily("Consolas");
             steps =
             [
-                Theme.Text("Run this once in a terminal, in the folder where you use Claude Code, and then start a new session there. " +
-                    "Spoke doesn’t run it and can’t tell whether you have."),
+                Theme.Text("Run this once in a terminal in an empty folder. Start Claude Code there with only the two Spoke tools enabled."),
                 text, Action("Copy", "Copy the setup command", Do(() => CopyText(command, note))),
-                Theme.Text("The preview shows exactly what a session would get. It saves your draft and shares nothing.")
+                Theme.Text("Preview the conversation before sharing it with Claude Code.")
             ];
         }
         var form = new ContentDialog
@@ -189,11 +185,15 @@ internal sealed partial class Workspace
         {
             var data = new DataPackage();
             data.SetText(text);
-            Clipboard.SetContent(data);
-            Say(note, "Copied.");
+            if (Clipboard.SetContentWithOptions(data, new() { IsAllowedInHistory = false, IsRoamable = false }))
+            {
+                Say(note, "Copied.");
+                return;
+            }
         }
         // Another app can hold the clipboard.
-        catch (Exception) { Say(note, "Spoke couldn’t copy this. Try again, or select the text and copy it.", InfoBarSeverity.Warning); }
+        catch (Exception) { }
+        Say(note, "Spoke couldn’t copy this. Try again.", InfoBarSeverity.Warning);
     }
 
     // Everything a session would get, and what stays here. Sharing is never the default button.
@@ -207,18 +207,17 @@ internal sealed partial class Workspace
                 " like a password or another secret. The text above says “[left out by Spoke]” there."));
         stays.Children.Add(Theme.Text("Your unsent draft, your signature, attachments, quoted mail, email addresses and full links. " +
             "The text above says “[address]” or names only the site of a link instead."));
-        var page = HandoffPage("What will be shared", Theme.Text("Nothing is shared yet. Your draft is saved."),
+        var page = HandoffPage("What will be shared",
             Fact("Mailbox", preview.Account), Fact("Reply from", preview.Sender),
             Fact("Reply to", string.Join('\n', preview.Recipients.Select((address, i) => $"recipient {i + 1}: {address}"))),
             Theme.Text("What the session gets", Theme.Strong), SharedText(preview.Shared),
-            Theme.Text("This is everything it gets from your mail. Spoke recognizes only common kinds of passwords and secrets, so check for others."),
+            Theme.Text("Check for passwords and private details before sharing."),
             Theme.Text("What stays in Spoke", Theme.Strong), stays, Theme.Text("Before you share", Theme.Strong), HandoffFacts());
         return Show(new()
         {
             Title = "Review what will be shared", PrimaryButtonText = "Share once", SecondaryButtonText = "Setup…", CloseButtonText = "Don’t share",
-            DefaultButton = ContentDialogButton.Close, Content = Column(8, page, Theme.Text("This text goes to the AI provider of your Claude Code " +
-                "session, usually Anthropic, and counts toward that session’s plan or API usage. The session’s other tools can use it too. " +
-                "One session can read it, once, in the next five minutes.", Theme.Secondary))
+            DefaultButton = ContentDialogButton.Close, Content = Column(8, page, Theme.Text("Claude Code sends this text to Anthropic " +
+                "or your configured provider and can keep it in local chat history. One session can read it once within five minutes."))
         });
     }
 
@@ -227,28 +226,42 @@ internal sealed partial class Workspace
     {
         TextBlock state = Theme.Text("Opening…", Theme.Strong), left = Theme.Text("", Theme.Secondary);
         AutomationProperties.SetLiveSetting(state, AutomationLiveSetting.Polite);
-        var ask = Column(8, Theme.Text("Ask for the reply in the Claude Code session that you set up. For example:"),
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var note = DialogNote();
+        var ask = Column(8, Theme.Text("Paste the request into the Claude Code session you set up. It includes a one-time code to read the approved text."),
+            Action("Copy request", Do(() =>
+            {
+                if (!stop.IsCancellationRequested && handoff.Request is { } request) CopyText(request, note);
+            })), note);
+        var sample = Column(8, Theme.Text("Ask for the reply in the Claude Code session that you set up. For example:"),
             ModelText("Use spoke to draft a short reply that asks for the delivery date."),
-            Theme.Text("Claude Code asks you before it reads the conversation."));
+            Theme.Text("Review the tool request in Claude Code."));
         var taken = Theme.Text("It can return one draft, which you review here. Stopping doesn’t take the conversation back.");
-        ask.Visibility = taken.Visibility = Visibility.Collapsed;
+        ask.Visibility = sample.Visibility = taken.Visibility = Visibility.Collapsed;
         HandoffPhase? phase = null;
         void Report(HandoffStatus status)
         {
             left.Text = $"Waiting, {TimeSpan.FromSeconds(status.ExpiresIn):m\\:ss} left";
             if (status.Phase == phase) return;
             phase = status.Phase;
-            bool read = phase == HandoffPhase.Read;
-            state.Text = read ? "Your session has the conversation" : "Open to one session";
-            (ask.Visibility, taken.Visibility) = (Shown(!read), Shown(read));
+            bool waiting = phase == HandoffPhase.Waiting;
+            ask.Visibility = Shown(waiting && handoff.CanCopyRequest);
+            sample.Visibility = Shown(waiting && !handoff.CanCopyRequest);
+            taken.Visibility = Shown(phase == HandoffPhase.Read);
+            state.Text = phase switch
+            {
+                HandoffPhase.Waiting => "Ready for Claude Code",
+                HandoffPhase.Read => "Your session has the conversation",
+                _ => "Receiving draft…"
+            };
+            left.Visibility = Shown(phase != HandoffPhase.Proposed);
             FrameworkElementAutomationPeer.FromElement(state)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
         }
 
         var window = new ContentDialog
         {
-            Title = "Hand off reply", CloseButtonText = "Stop", Content = HandoffPage("Handoff", state, ask, taken, left)
+            Title = "Hand off reply", CloseButtonText = "Stop", Content = HandoffPage("Handoff", state, ask, sample, taken, left)
         };
-        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
         Task<HandoffProposal>? sharing = null;
         bool closed = false;
         window.Closing += (_, _) =>

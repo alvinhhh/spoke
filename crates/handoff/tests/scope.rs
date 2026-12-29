@@ -3,7 +3,7 @@ mod support;
 use serde_json::json;
 use spoke_ai::Error as Refusal;
 use spoke_handoff::{Live, Preview, Result, Route};
-use spoke_model::{Attachment, Message};
+use spoke_model::{Attachment, Message, Provider};
 use support::*;
 
 const BOB: &str = "bob@northwind.example";
@@ -112,7 +112,7 @@ fn a_false_name_does_not_make_an_author() {
 #[test]
 fn drafts_spam_and_trash_stay_out() {
     let mut thread = vec![message("kept", 1, MAYA, &[OWNER], "Hello.")];
-    for (n, folder) in ["drafts", "outbox", "spam", "trash", "Trash"]
+    for (n, folder) in ["drafts", "outbox", "spam", "junk", "trash", "Trash"]
         .into_iter()
         .enumerate()
     {
@@ -305,9 +305,38 @@ fn anything_unclear_is_refused() {
         }),
     ];
     for (what, refusal, edit) in cases {
-        let mut live = sample();
-        edit(&mut live);
-        assert_eq!(preview(&live).err(), Some(refusal.into()), "{what}");
+        let refusal = Some(refusal.into());
+        for provider in [None, Some(Provider::Imap)] {
+            let mut live = provider.map_or_else(sample, connected);
+            if what == "real mailbox" {
+                live.account.provider = Provider::Gmail;
+            }
+            edit(&mut live);
+            assert_eq!(preview(&live).err(), refusal, "{what}");
+        }
+    }
+}
+
+#[test]
+fn only_a_connected_preview_has_a_read_code_and_each_has_its_own() {
+    let (host, _) = host("codes");
+    let plain = json!(host.preview(&sample(), None).unwrap());
+    assert!(plain.get("readCode").is_none());
+    let mut codes = std::collections::HashSet::new();
+    for provider in CONNECTED {
+        for _ in 0..2 {
+            let mut wire = json!(host.preview(&connected(provider), None).unwrap());
+            let code = wire.as_object_mut().unwrap().remove("readCode").unwrap();
+            let code = code.as_str().unwrap().to_owned();
+            assert_eq!(code.len(), 22);
+            assert!(
+                code.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            );
+            assert!(!wire.to_string().contains(&code));
+            assert_eq!(wire["shared"], plain["shared"]);
+            assert!(codes.insert(code), "a code was used twice");
+        }
     }
 }
 

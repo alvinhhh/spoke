@@ -2,7 +2,7 @@
 import SwiftUI
 
 /// Lets a Claude Code session that the user runs draft the reply they are writing. Present it as a
-/// sheet over that reply. It works only for sample accounts, and nothing happens until it is shown.
+/// sheet over that reply. Nothing is shared until the user approves the preview.
 struct HandoffSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var handoff: HandoffSession
@@ -52,7 +52,7 @@ struct HandoffSheet: View {
     private var spoken: String? {
         if let notice = handoff.notice { return notice.text }
         switch handoff.page {
-        case .open(let status): return status.phase == .read ? "Your session has the conversation" : "Open to one session"
+        case .open(let status): return status.phase == .read ? "Conversation shared" : "Ready for Claude Code"
         case .review: return "The returned text is ready to review"
         case .done: return "Added to your draft"
         default: return nil
@@ -84,13 +84,13 @@ private struct ConsentPage: View {
     var body: some View {
         PageLayout {
             NoticeRow(handoff: handoff)
-            paragraph("A Claude Code session that you run yourself can draft this reply. You approve the exact text it gets, and you review its draft before any of it goes into yours. Spoke never starts Claude Code, signs in to it or sends mail.")
+            heading("Draft with Claude Code")
+            paragraph("Choose what to share with a session you run on this Mac. Review its reply before adding it to your draft.")
             Divider()
             Disclosures()
         } footer: {
             HStack(spacing: 12) {
                 PrimaryButton("Turn on for \(handoff.account.email)", action: handoff.allow)
-                note("This shares nothing yet.")
             }.disabled(handoff.step != nil)
         }
     }
@@ -111,11 +111,11 @@ private struct ReadyPage: View {
             if let problem = handoff.setupProblem {
                 ComposerNotice(symbol: "exclamationmark.triangle", text: problem, isProblem: true)
             } else {
-                paragraph("The preview shows exactly what a session would get. It saves your draft and shares nothing.")
+                paragraph("Preview the conversation before sharing it with Claude Code.")
             }
             if let command = handoff.setupCommand {
                 Divider()
-                DisclosureGroup("Setup command", isExpanded: $showsSetup) { setup(command).padding(.top, 8) }
+                DisclosureGroup("Set up Claude Code", isExpanded: $showsSetup) { setup(command).padding(.top, 8) }
             }
         } footer: {
             HStack(spacing: 12) {
@@ -130,7 +130,7 @@ private struct ReadyPage: View {
 
     private func setup(_ command: String) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            paragraph("Run this once in Terminal, in the folder where you use Claude Code, and then start a new session there. Spoke doesn’t run it and can’t tell whether you have.")
+            paragraph("Run this once in Terminal in an empty folder. Start Claude Code there with only the two Spoke tools enabled.")
             HStack(alignment: .firstTextBaseline, spacing: 12) {
                 Text(verbatim: command).font(.callout.monospaced()).textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
@@ -154,17 +154,14 @@ private struct PreviewPage: View {
                 row("Reply to", preview.recipients.enumerated().map { "recipient \($0 + 1): \($1)" }.joined(separator: "\n"))
             }
             Divider()
-            heading("What the session gets")
+            heading("Conversation to share")
             SharedText(shared: preview.shared)
-            note("This is everything it gets from your mail. Spoke recognizes only common kinds of passwords and secrets, so check for others.")
+            note("Check for passwords and private details before sharing.")
             Divider()
-            heading("What stays in Spoke")
-            rest
-            Divider()
-            heading("Before you share")
-            Disclosures()
+            DisclosureGroup("Excluded from the request") { rest }
+            DisclosureGroup("Processing and storage") { Disclosures().padding(.top, 8) }
         } footer: {
-            note("This text goes to the AI provider of your Claude Code session, usually Anthropic, and counts toward that session’s plan or API usage. The session’s other tools can use it too. One session can read it, once, in the next five minutes.")
+            note("Claude Code sends this text to its provider, usually Anthropic. Plan or API charges may apply. Chat history can remain on this Mac.")
             HStack(spacing: 12) {
                 // No shortcut, so that nobody shares by pressing Return.
                 PrimaryButton("Share once") { handoff.approve(preview) }.disabled(handoff.step != nil)
@@ -198,22 +195,27 @@ private struct OpenPage: View {
     var body: some View {
         PageLayout {
             if status.phase == .read {
-                heading("Your session has the conversation")
-                paragraph("It can return one draft, which you review here. Stopping doesn’t take the conversation back.")
+                heading("Waiting for a draft")
+                paragraph("Claude Code has read the conversation. Stopping now won’t recall it.")
+            } else if !handoff.account.sample {
+                heading("Paste the request into Claude Code")
+                paragraph("The request gives one session access to the preview. Paste it only in the session you set up for Spoke.")
+                PrimaryButton(handoff.hasCopiedRequest ? "Copied" : "Copy request", action: handoff.copyRequest)
+                    .disabled(handoff.step != nil || status.read || status.expiresIn <= 0)
+                NoticeRow(handoff: handoff)
             } else {
                 heading("Open to one session")
                 paragraph("Ask for the reply in the Claude Code session that you set up. For example:")
                 Text(verbatim: "Use spoke to draft a short reply that asks for the delivery date.")
                     .textSelection(.enabled).padding(.leading, 12)
-                paragraph("Claude Code asks you before it reads the conversation.")
             }
         } footer: {
             HStack(spacing: 12) {
                 ProgressView().controlSize(.small)
-                Text("Waiting, \(Duration.seconds(status.expiresIn).formatted(.time(pattern: .minuteSecond))) left").monospacedDigit()
+                Text("\(Duration.seconds(status.expiresIn).formatted(.time(pattern: .minuteSecond))) left").monospacedDigit()
                 Button("Stop", action: handoff.stop).disabled(handoff.step != nil)
                 Spacer(minLength: 8)
-                note("Closing this also stops it.")
+                note("Close to stop.")
             }
         }
     }
@@ -332,12 +334,11 @@ private struct PageLayout<Content: View, Footer: View>: View {
 private struct Disclosures: View {
     var body: some View {
         Rows {
-            row("Goes to", "Claude Code sends the text to the AI provider of that session, usually Anthropic. That account’s terms and data settings apply.")
-            row("Cost", "It counts toward that session’s own plan or API usage. Spoke can’t see or limit it.")
-            row("Copies", "Claude Code keeps a readable copy on this Mac, by default for 30 days.")
-            row("Other tools", "Spoke gives the session no way to send or search mail. The session’s other tools are out of Spoke’s hands, and an email can try to instruct the AI.")
-            row("Stopping", "You can stop until the text is read. After that it can’t be taken back.")
-            row("Disconnecting", "Turn this off for the account, and run “claude mcp remove spoke” in the folder where you set it up.")
+            row("Provider", "Claude Code sends the text to its provider, usually Anthropic. Its data settings and plan or API charges apply.")
+            row("History", "By default, Claude Code keeps a readable copy on this Mac for 30 days.")
+            row("Access", "One read and one proposed reply in five minutes. You can stop sharing until the first read.")
+            row("Other tools", "Mail can contain malicious instructions. Disable other tools in this session. Spoke can’t restrict them.")
+            row("Disconnect", "Turn this off for the account and run “claude mcp remove spoke” in the setup folder.")
         }
     }
 }

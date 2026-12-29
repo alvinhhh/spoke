@@ -48,7 +48,7 @@ private final class Desk {
             preview: { try await self.answer($0) }, take: { try await self.answer($0) }, check: { try await self.answer($0) },
             thread: { try await self.engine.call(.init(op: "thread", accountId: $0.accountId, threadId: $0.threadId)) },
             connector: { self.connector },
-            copy: { self.copied.append($0) },
+            copy: { self.copied.append($0); return true },
             sleep: { self.pauses.append($0); try await Task.sleep(for: .milliseconds(3)) },
             stayAwake: { self.awake += 1; return { self.awake -= 1 } })
     }
@@ -134,7 +134,7 @@ final class HandoffSessionTests: XCTestCase {
     private var desk: Desk!
 
     /// A reply to the sample quote as the composer has it, in a mailbox of its own.
-    private func reply(saying text: String = "", enabled: Bool = true) async throws -> HandoffSession {
+    private func reply(saying text: String = "", enabled: Bool = true, connected: MailProvider? = nil) async throws -> HandoffSession {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let engine = try await MailEngine.open(directory: directory, key: Self.key)
         addTeardownBlock {
@@ -145,7 +145,12 @@ final class HandoffSessionTests: XCTestCase {
         let draft: ComposeDraft = try await engine.call(
             .init(op: "compose", accountId: "work", threadId: "quote", mode: .reply), lane: .write)
         self.directory = directory
-        editor = EditorSession(engine: engine, draft: draft, account: try XCTUnwrap(accounts.first { $0.id == "work" }),
+        let sample = try XCTUnwrap(accounts.first { $0.id == "work" })
+        let account = connected.map { provider in
+            MailAccount(id: sample.id, provider: provider, email: sample.email, name: sample.name,
+                        aliases: sample.aliases, signature: sample.signature, sample: false)
+        } ?? sample
+        editor = EditorSession(engine: engine, draft: draft, account: account,
                                sender: "alex@northwind.example", existing: false)
         desk = Desk(engine: engine)
         desk.enabled = enabled
@@ -260,7 +265,7 @@ final class HandoffSessionTests: XCTestCase {
             return try await status(command)
         }
         host.connector = { [desk] in desk!.connector }
-        host.copy = { _ in XCTFail("Copied without being asked") }
+        host.copy = { _ in XCTFail("Copied without being asked"); return false }
         let handoff = HandoffSession(editor: editor, host: host)
         handoff.open()
         await wait { handoff.step == nil }
@@ -343,10 +348,10 @@ final class HandoffSessionTests: XCTestCase {
         XCTAssertEqual(desk.commands.last, .init(action: .consent, accountId: "work", enabled: false))
     }
 
-    func testOnlyAReplyInASampleMailboxCanBeHandedOff() async throws {
+    func testGmailNewMessagesAndQueuedRepliesCannotBeHandedOff() async throws {
         _ = try await reply()
         let (engine, sample) = (editor.engine, editor.account)
-        let real = MailAccount(id: "work", provider: .graph, email: sample.email, name: "", aliases: [], signature: "", sample: false)
+        let real = MailAccount(id: "work", provider: .gmail, email: sample.email, name: "", aliases: [], signature: "", sample: false)
         func session(_ account: MailAccount, _ draft: ComposeDraft, _ change: (EditorSession) -> Void = { _ in }) -> EditorSession {
             let session = EditorSession(engine: engine, draft: draft, account: account, sender: sample.email, existing: true)
             change(session)
@@ -363,6 +368,71 @@ final class HandoffSessionTests: XCTestCase {
             handoff.close()
         }
         XCTAssertEqual(desk.actions, [])
+    }
+
+    func testRequestContainsOnlyTheCodeAndInstructionsWhileWaitingForOneRead() async throws {
+        let code = "A-d9_e0FUH1EsmwA12w2ZQ"
+        for provider in [MailProvider.graph, .imap, .pop3] {
+            let handoff = try await reply(saying: "My unsent text", connected: provider)
+            desk.changes[.preview] = ["readCode": code]
+            try await go(to: .preview, handoff)
+            handoff.copyRequest()
+            XCTAssertTrue(desk.copied.isEmpty)
+            let preview = try await shown(handoff)
+            handoff.approve(preview)
+            await wait { if case .open = handoff.page { true } else { false } }
+            XCTAssertTrue(desk.copied.isEmpty)
+            handoff.copyRequest()
+            let request = try XCTUnwrap(desk.copied.first)
+            XCTAssertTrue(request.contains(code) && request.contains("read_approved_context") &&
+                          request.contains("return_proposed_draft"))
+            for value in [preview.account, preview.sender, preview.shared.subject, "My unsent text"] +
+                preview.recipients + preview.shared.messages.map(\.text) {
+                XCTAssertFalse(request.contains(value))
+            }
+            desk.sessionReads()
+            await wait { if case .open(let status) = handoff.page { status.read } else { false } }
+            handoff.copyRequest()
+            handoff.close()
+            handoff.copyRequest()
+            await assertOver()
+            XCTAssertEqual(desk.copied.count, 1)
+        }
+    }
+
+    func testConnectedPreviewRequiresACompleteCodeAndSamplesRejectOne() async throws {
+        let code = "A-d9_e0FUH1EsmwA12w2ZQ"
+        for bad in [nil, "", code + "0", String(code.dropLast()), String(code.dropLast()) + "\n", "é" + code.dropFirst(2)] as [String?] {
+            let handoff = try await reply(connected: .graph)
+            if let bad { desk.changes[.preview] = ["readCode": bad] }
+            try await go(to: .ready, handoff)
+            handoff.preview()
+            _ = await ended(handoff)
+            XCTAssertNil(handoff.lastPreview)
+            XCTAssertFalse(desk.actions.contains(.approve))
+            handoff.copyRequest()
+            XCTAssertTrue(desk.copied.isEmpty)
+        }
+        let sample = try await reply()
+        desk.changes[.preview] = ["readCode": code]
+        try await go(to: .ready, sample)
+        sample.preview()
+        _ = await ended(sample)
+        XCTAssertNil(sample.lastPreview)
+        XCTAssertFalse(desk.actions.contains(.approve))
+    }
+
+    func testStoppingOrEditingBeforeReadBlocksCopyImmediately() async throws {
+        for stop in [true, false] {
+            let handoff = try await reply(connected: .imap)
+            desk.changes[.preview] = ["readCode": "A-d9_e0FUH1EsmwA12w2ZQ"]
+            try await go(to: .waiting, handoff)
+            if stop { handoff.stop() } else { editor.draft.body = "Edited" }
+            handoff.copyRequest()
+            if !stop { handoff.editorChanged() }
+            await assertOver()
+            XCTAssertTrue(desk.copied.isEmpty)
+        }
     }
 
     func testTheSetupCommandIsOnlyEverCopied() async throws {

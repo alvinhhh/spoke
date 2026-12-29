@@ -2,7 +2,8 @@
 mod support;
 use serde_json::{Value, json};
 use spoke_ai::Error as Refusal;
-use spoke_handoff::{Error, Live, Phase, Route, setup_command};
+use spoke_handoff::{Error, Host, Live, Phase, Route, setup_command};
+use spoke_model::Provider;
 use std::{path::Path, process::Command, sync::atomic::Ordering, thread, time::Duration};
 use support::*;
 
@@ -96,6 +97,182 @@ fn clients_with_a_handshake_work_and_may_leave_out_arguments() {
     assert_eq!(host.take().unwrap().text, REPLY);
 }
 
+/// Approve what `records` hold now and return the code the user would copy.
+fn approve_connected(host: &Host, records: &Records) -> String {
+    let preview = host.preview(&records.now(), None).unwrap();
+    host.approve(preview.id, &records.now()).unwrap();
+    preview.read_code.unwrap()
+}
+
+const GUESS: &str = "AAAAAAAAAAAAAAAAAAAAAA";
+
+#[test]
+fn a_connected_reply_is_read_only_with_its_code() {
+    let (host, records) = host("connected");
+    let mut session = Session::stateless("connected");
+    for provider in CONNECTED {
+        *records.live.lock().unwrap() = Some(connected(provider));
+        let asked = records.asked.load(Ordering::SeqCst);
+        let code = approve_connected(&host, &records);
+        let mut other_case: String = code.clone();
+        other_case.replace_range(..1, if code.starts_with('x') { "y" } else { "x" });
+        for arguments in [
+            json!({}),
+            json!({"code":GUESS}),
+            json!({"code":other_case}),
+            json!({"code":""}),
+            json!({"code":code[..21]}),
+            json!({"code":format!("{code} ")}),
+            json!({"code":"x".repeat(900_000)}),
+            json!({"code":null}),
+            json!({"code":[code]}),
+            json!({"code":code,"accountId":"work"}),
+            json!({"readCode":code}),
+        ] {
+            let refusal = session
+                .call("read_approved_context", arguments)
+                .unwrap_err();
+            for private in [&code, &other_case, "USD", OWNER, MAYA, "work", "Revised"] {
+                assert!(!refusal.contains(private), "{private}");
+            }
+            let status = host.status();
+            assert_eq!((status.phase, status.read), (Phase::Waiting, false));
+        }
+        // None of that even made the app look at the mailbox.
+        assert_eq!(records.asked.load(Ordering::SeqCst), asked);
+
+        let context = session.read_with(&code).unwrap();
+        assert!(context.to_string().contains("USD 650"));
+        assert!(!context.to_string().contains(&code));
+        assert!(!json!(host.status()).to_string().contains(&code));
+        assert!(!format!("{:?}", host.status()).contains(&code));
+        assert!(session.read_with(&code).unwrap_err().contains("only once"));
+        // Without the code a session can't tell that it was read.
+        for refusal in [session.read(), session.read_with(GUESS)] {
+            assert!(refusal.unwrap_err().contains("does not match"));
+        }
+
+        session.give(&context["handoff"], REPLY).unwrap();
+        assert!(session.give(&context["handoff"], "Something else").is_err());
+        let proposal = host.take().unwrap();
+        proposal.check(&records.now()).unwrap();
+        assert_eq!(proposal.text, REPLY);
+        assert!(!json!(proposal).to_string().contains(&code));
+        assert!(session.read_with(&code).is_err());
+    }
+}
+
+#[test]
+fn a_code_opens_only_the_approval_it_was_made_for() {
+    let (host, records) = host("mailboxes");
+    let mut session = Session::stateless("mailboxes");
+    *records.live.lock().unwrap() = Some(connected(Provider::Graph));
+    let work = approve_connected(&host, &records);
+    host.revoke();
+
+    records.edit(|live| {
+        EDITS.iter().find(|e| e.0 == "other account").unwrap().1(live);
+        live.messages[2].body = "Personal matters.".into();
+    });
+    let dropped = host.preview(&records.now(), None).unwrap();
+    let personal = approve_connected(&host, &records);
+    for code in [work, dropped.read_code.unwrap()] {
+        let refusal = session.read_with(&code).unwrap_err();
+        assert!(!refusal.contains("Personal") && !refusal.contains("personal"));
+        let status = host.status();
+        assert_eq!((status.phase, status.read), (Phase::Waiting, false));
+    }
+    assert_eq!(records.asked.load(Ordering::SeqCst), 0);
+    let context = session.read_with(&personal).unwrap();
+    assert!(context.to_string().contains("Personal matters."));
+
+    // An ID from one approval can't return a draft to the next.
+    host.revoke();
+    let next = approve_connected(&host, &records);
+    session.read_with(&next).unwrap();
+    assert!(session.give(&context["handoff"], REPLY).is_err());
+    assert_eq!(host.status().phase, Phase::Read);
+}
+
+#[test]
+fn a_sample_takes_no_code() {
+    let (host, records) = approved("sample-code", MINUTE);
+    let mut session = Session::stateless("sample-code");
+    assert!(session.read_with(GUESS).is_err());
+    let status = host.status();
+    assert_eq!((status.phase, status.read), (Phase::Waiting, false));
+    assert_eq!(records.asked.load(Ordering::SeqCst), 0);
+    session.read().unwrap();
+}
+
+#[test]
+fn an_approval_never_moves_to_another_kind_of_mailbox() {
+    let (host, records) = host("swapped");
+    let mut session = Session::stateless("swapped");
+    let stale = || Error::from(Refusal::Stale);
+    let imap = || connected(Provider::Imap);
+    let owner = || {
+        let mut live = imap();
+        live.account.email = "sam@northwind.example".into();
+        live.account.aliases.push(OWNER.into());
+        live
+    };
+    for (what, before, after) in [
+        ("sample to connected", sample(), connected(Provider::Gmail)),
+        ("sample to connected", with_sample(imap()), imap()),
+        ("connected to sample", imap(), with_sample(imap())),
+        ("other provider", imap(), connected(Provider::Graph)),
+        ("refused provider", imap(), connected(Provider::Gmail)),
+        ("other owner", imap(), owner()),
+    ] {
+        let preview = host.preview(&before, None).unwrap();
+        assert_eq!(host.approve(preview.id, &after).unwrap_err(), stale());
+
+        let open = || {
+            *records.live.lock().unwrap() = Some(before.clone());
+            let preview = host.preview(&before, None).unwrap();
+            host.approve(preview.id, &before).unwrap();
+            preview.read_code.map_or(json!({}), |c| json!({"code":c}))
+        };
+        let read = "read_approved_context";
+        let arguments = open();
+        *records.live.lock().unwrap() = Some(after.clone());
+        let refusal = session.call(read, arguments).unwrap_err();
+        assert!(refusal.contains("changed"), "{what}");
+        let status = host.status();
+        assert_eq!((status.phase, status.read), (Phase::Stale, false), "{what}");
+
+        let context = session.call(read, open()).unwrap();
+        let context: Value = serde_json::from_str(&context).unwrap();
+        session.give(&context["handoff"], REPLY).unwrap();
+        let proposal = host.take().unwrap();
+        proposal.check(&before).unwrap();
+        assert_eq!(proposal.check(&after), Err(stale()), "{what}");
+    }
+}
+
+fn with_sample(mut live: Live) -> Live {
+    live.account.sample = true;
+    live
+}
+
+#[test]
+fn a_code_ends_with_its_approval() {
+    let records = Records::new(connected(Provider::Pop3));
+    let mut session = Session::stateless("code-time");
+    let short = TestHost::new(&records, "code-time", Duration::from_millis(300));
+    let code = approve_connected(&short, &records);
+    eventually("the end", || short.status().phase == Phase::Expired);
+    assert!(session.read_with(&code).is_err());
+    drop(short);
+
+    let next = TestHost::new(&records, "code-time", MINUTE);
+    let fresh = approve_connected(&next, &records);
+    assert!(session.read_with(&code).is_err());
+    assert_eq!(next.status().phase, Phase::Waiting);
+    session.read_with(&fresh).unwrap();
+}
+
 #[test]
 fn connecting_and_health_checks_never_use_an_approval() {
     let (host, records) = approved("checks", MINUTE);
@@ -130,6 +307,12 @@ fn only_two_tools_exist() {
         // Claude Code may repeat a call or run it early if it is marked read-only.
         assert_eq!(tool["annotations"]["readOnlyHint"], false);
     }
+    let read = &tools[0]["inputSchema"];
+    assert_eq!(read["properties"].as_object().unwrap().len(), 1);
+    assert_eq!(read["properties"]["code"]["type"], "string");
+    assert_eq!(read["properties"]["code"]["pattern"], "^[A-Za-z0-9_-]{22}$");
+    // A sample has no code, so the schema can't demand one. The host does.
+    assert!(read.get("required").is_none());
     assert_eq!(tools[0]["_meta"]["anthropic/requiresUserInteraction"], true);
     for name in ["send", "search_mail", "bash", ""] {
         let reply = session.request("tools/call", json!({"name":name,"arguments":{}}));

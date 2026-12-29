@@ -5,7 +5,7 @@
 use serde_json::{Value, json};
 use spoke_core::{
     Engine, Error, Request, Result,
-    model::{Account, Provider},
+    model::{Account, Page, Provider},
 };
 use spoke_store::Store;
 use std::{
@@ -278,7 +278,7 @@ fn consent_covers_one_sample_mailbox_and_no_other_setting() {
 }
 
 #[test]
-fn real_mail_stays_out_whatever_is_saved() {
+fn gmail_and_mismatched_consent_stay_out() {
     let app = App::new().restart(|dir| {
         let mut store = Store::open(dir, &KEY).unwrap();
         let account = Account {
@@ -312,6 +312,113 @@ fn real_mail_stays_out_whatever_is_saved() {
     app.run(json!({"op":"save","draft":draft}));
     let fields = json!({"draftId":draft["id"],"revision":0});
     assert_eq!(app.handoff("real", "preview", fields), Err(Error::Denied));
+}
+
+fn connected(provider: Provider) -> App {
+    App::new().restart(|dir| {
+        let mut store = Store::open(dir, &KEY).unwrap();
+        let source = store.mailbox("work").unwrap();
+        let mut account = source.account.clone();
+        account.id = "connected".into();
+        account.provider = provider;
+        account.sample = false;
+        let mut messages = source.thread("quote").unwrap();
+        for message in &mut messages {
+            message.account_id.clone_from(&account.id);
+        }
+        store.register(account).unwrap();
+        let m = store.mailbox_mut("connected").unwrap();
+        m.apply(
+            &Page {
+                messages,
+                ..Page::default()
+            },
+            None,
+        )
+        .unwrap();
+        m.set(
+            "handoff",
+            &json!({"accountId":"connected","sampleOnly":true}),
+        )
+        .unwrap();
+    })
+}
+
+#[test]
+fn connected_consent_is_bound_to_the_provider_and_registration() {
+    for provider in [Provider::Graph, Provider::Imap, Provider::Pop3] {
+        let app = connected(provider);
+        let enabled = |app: &App| app.status("connected")["enabled"].as_bool().unwrap();
+        assert!(!enabled(&app));
+        let set = |app: &App| {
+            app.handoff("connected", "consent", json!({"enabled":true}))
+                .unwrap()
+        };
+        assert_eq!(set(&app)["enabled"], true);
+        let mut app = app.restart(|_| {});
+        assert!(enabled(&app));
+        assert_eq!(app.status("work")["enabled"], false);
+        for field in ["generation", "provider"] {
+            app = app.restart(|dir| {
+                let store = Store::open(dir, &KEY).unwrap();
+                let m = store.mailbox("connected").unwrap();
+                let mut record = m.get::<Value>("handoff").unwrap().unwrap();
+                record["connected"][field] = json!(if provider == Provider::Graph {
+                    "imap"
+                } else {
+                    "graph"
+                });
+                m.set("handoff", &record).unwrap();
+            });
+            assert!(!enabled(&app));
+            assert_eq!(set(&app)["enabled"], true);
+        }
+    }
+}
+
+#[test]
+fn only_the_client_with_the_approved_code_can_read_and_return_a_reply() {
+    let app = connected(Provider::Graph);
+    let handoff = |action, fields| app.handoff("connected", action, fields).unwrap();
+    handoff("consent", json!({"enabled":true}));
+    let draft =
+        app.run(json!({"op":"compose","mode":"reply","accountId":"connected","threadId":"quote"}));
+    let draft = app.run(json!({"op":"save","draft":draft}));
+    let preview = || {
+        handoff(
+            "preview",
+            json!({"draftId":draft["id"],"revision":draft["revision"]}),
+        )
+    };
+    let old = preview();
+    let shown = preview();
+    let code = shown["readCode"].as_str().unwrap();
+    assert_eq!(code.len(), 22);
+    assert_ne!(old["readCode"], shown["readCode"]);
+    let status = handoff("approve", json!({"previewId":shown["id"]}));
+    assert_eq!(status["phase"], "waiting");
+    assert!(!status.to_string().contains(code));
+    assert!(read().is_err());
+    assert!(call("read_approved_context", json!({"code":old["readCode"]})).is_err());
+    assert_eq!(app.status("connected")["phase"], "waiting");
+    let lookup = || call("read_approved_context", json!({"code":code}));
+    let result = lookup().unwrap();
+    assert!(!result.contains(code));
+    let context: Value = serde_json::from_str(&result).unwrap();
+    assert_eq!(context["untrustedEmail"], shown["shared"]);
+    assert!(lookup().is_err());
+    give(&context).unwrap();
+    let proposal = handoff("take", json!({"draftId":draft["id"]}));
+    assert_eq!(proposal["message"], REPLY);
+    handoff("consent", json!({"enabled":false}));
+    assert!(
+        app.handoff(
+            "connected",
+            "check",
+            json!({"proposalId":proposal["proposalId"], "body":REPLY})
+        )
+        .is_err()
+    );
 }
 
 #[test]

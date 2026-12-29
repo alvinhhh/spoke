@@ -66,6 +66,14 @@ pub fn message(id: &str, at: i64, from: &str, to: &[&str], body: &str) -> Messag
     }
 }
 
+/// The sample conversation as if it came from a connected mailbox.
+pub fn connected(provider: Provider) -> Live {
+    let mut live = sample();
+    live.account.sample = false;
+    live.account.provider = provider;
+    live
+}
+
 /// A supplier corrects a price, the owner has answered once, and a reply is being written.
 pub fn sample() -> Live {
     let mut settings = Settings::new("work");

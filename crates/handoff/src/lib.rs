@@ -1,5 +1,6 @@
-//! Lends one approved sample conversation to a Claude Code session the user runs themselves, and
+//! Lends one approved conversation to a Claude Code session the user runs themselves, and
 //! brings back proposed text for review. It never starts Claude Code, signs in or sends mail.
+//! Connected Gmail mailboxes are refused.
 //!
 //! The app embeds [`Host`]. Claude Code starts the `spoke-handoff` program, which speaks MCP on
 //! stdio and reaches the host over a channel only this OS user can open. README.md covers the
@@ -29,8 +30,8 @@ pub const TTL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Error {
-    /// `Unavailable` for a real mailbox, `Empty` if nothing may be shared, `Limited` if it is too
-    /// long, `Stale` if anything changed since the preview.
+    /// `Unavailable` for a connected Gmail mailbox, `Empty` if nothing may be shared,
+    /// `Limited` if it is too long, `Stale` if anything changed since the preview.
     #[error(transparent)]
     Refused(#[from] spoke_ai::Error),
     #[error("Another handoff is still open")]
@@ -106,6 +107,10 @@ pub struct Preview {
     pub omitted: usize,
     /// Lines left out because they look like credentials.
     pub withheld: usize,
+    /// What the user gives their session so it can read this approval, and no other. New for every
+    /// preview. Left out for a sample mailbox. Show it only to the user and never save or log it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_code: Option<String>,
 }
 
 /// Text to show beside the user's draft. It serializes like the app's other suggestions.

@@ -28,6 +28,9 @@ const STALE: &str = "The conversation or draft changed in Spoke after the user a
 approval has ended. Ask the user to approve it again.";
 const ALREADY_READ: &str = "This approval was already read, and it can be read only once. Ask the \
 user to approve the conversation again in Spoke.";
+/// The same words whatever is open, so a session can't learn about another mailbox's approval.
+const WRONG_CODE: &str = "The code does not match. Ask the user to copy the current request from \
+Spoke. Nothing was shared.";
 const WRONG_ID: &str = "No approval that has been read matches this handoff ID. Use the ID that \
 read_approved_context returned.";
 const MISMATCH: &str = "Spoke and this connector are different versions. Ask the user to reconnect \
@@ -121,6 +124,7 @@ impl Host {
             message_ids: scope.message_ids(),
             omitted: scope.omitted,
             withheld: scope.withheld,
+            read_code: scope.read_code().map(str::to_owned),
         };
         state.preview = Some(grant);
         Ok(preview)
@@ -348,7 +352,7 @@ impl Inner {
             Instant::now() + left.min(PATIENCE)
         };
         let request = wire::receive(line, until);
-        let shares = matches!(request, Ok(wire::Request::Read));
+        let shares = matches!(request, Ok(wire::Request::Read { .. }));
         let reply = match request {
             Ok(request) => self.answer(request),
             Err(e) if e.kind() == io::ErrorKind::Unsupported => Some(Err(MISMATCH.into())),
@@ -380,7 +384,16 @@ impl Inner {
 
     /// `None` if the approval ended meanwhile, which has cut the line already.
     fn answer(&self, request: wire::Request) -> Option<Outcome> {
-        let grant = self.lock().open()?.0.grant.clone();
+        let grant = {
+            let mut state = self.lock();
+            let (session, _) = state.open()?;
+            if let wire::Request::Read { code } = &request
+                && !session.handoff.admits(code.as_deref())
+            {
+                return Some(Err(WRONG_CODE.into()));
+            }
+            session.grant.clone()
+        };
         let live = self.app.live(&grant.target);
         let scope = match &live {
             Some(live) => live.scope(grant.only.as_deref()),
@@ -391,8 +404,8 @@ impl Inner {
         let (session, _) = state.open()?;
         let now = unix_now();
         let (result, denied) = match &request {
-            wire::Request::Read => (
-                scope.and_then(|scope| session.handoff.read(&scope, now)),
+            wire::Request::Read { code } => (
+                scope.and_then(|scope| session.handoff.read(&scope, now, code.as_deref())),
                 ALREADY_READ,
             ),
             wire::Request::Return { handoff, body } => (

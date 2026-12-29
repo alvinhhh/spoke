@@ -21,7 +21,7 @@ Enable writing tools separately for each mailbox. Templates, summaries and searc
 
 Use [Ollama, LM Studio or another local server](endpoints.md#use-a-local-model) with forwarding off. For Outlook, IMAP and POP3, you can also [add a cloud provider](endpoints.md#use-a-cloud-provider). Each request shows the destination and text before you approve it.
 
-[ChatGPT plan sign-in](chatgpt-api.md), [Claude Code](handoff-api.md) and [desktop pairing](pairing.md) are available only in tests with fictional mail. [Local Codex](local-codex.md) is disabled.
+With Outlook, IMAP or POP3 on Mac and Windows, use an eligible [ChatGPT plan](chatgpt-api.md) or [hand a reply to Claude Code](handoff-api.md). [Desktop pairing](pairing.md) is limited to fictional test mail. [Local Codex](local-codex.md) is disabled.
 
 ## Development
 

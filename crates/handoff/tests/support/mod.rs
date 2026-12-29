@@ -19,6 +19,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// Connected mailboxes that may use the handoff.
+pub const CONNECTED: [Provider; 3] = [Provider::Graph, Provider::Imap, Provider::Pop3];
+
 /// A host on its own channel that cleans up after the test.
 pub struct TestHost {
     host: Option<Host>,
@@ -207,6 +210,11 @@ impl Session {
 
     pub fn read(&mut self) -> Result<Value, String> {
         self.call("read_approved_context", json!({}))
+            .map(|text| serde_json::from_str(&text).unwrap())
+    }
+
+    pub fn read_with(&mut self, code: &str) -> Result<Value, String> {
+        self.call("read_approved_context", json!({"code":code}))
             .map(|text| serde_json::from_str(&text).unwrap())
     }
 

@@ -7,20 +7,24 @@ public sealed record ViewedMessage(string Id, string Revision);
 // Each visit counts once, so later mail and a manual choice stay as they are. UI thread only.
 public sealed class ReaderVisit
 {
-    private ThreadKey? thread, opened;
+    private ThreadKey? thread, opened, read;
     private Message[]? loaded;
     private bool settled;
     private (ThreadKey Key, long List)? kept;
 
     // Can come before or after Start.
-    public void Open(ThreadKey? key) => opened = key;
-    public void Cancel() => opened = null;
+    public void Open(ThreadKey? key) => opened = read = key;
+    public void Cancel() => opened = read = null;
+
+    // Whether the person opened what the reader shows. This lasts for the whole visit.
+    public bool Reads(ThreadKey key) => thread == key && read == key;
 
     // The reader begins a visit.
     public void Start(ThreadKey? key)
     {
         (thread, loaded, settled) = (key, null, false);
         if (opened != key) opened = null;
+        if (read != key) read = null;
     }
 
     // Also called after each refresh.

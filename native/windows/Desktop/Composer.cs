@@ -506,7 +506,7 @@ internal sealed partial class Workspace
             Command("Discard draft", "\uE74D", "", Discard)
         ]);
         if (WindowsWriter.Packaged) bar.SecondaryCommands.Add(Command("Write on this PC…", "\uE70F", "Ctrl+Shift+L", WriteOnDevice));
-        if (account.Sample) bar.SecondaryCommands.Add(Command("Ask a model…", "\uE8BD", "Ctrl+Shift+M", AskModel));
+        bar.SecondaryCommands.Add(Command(AskModelLabel(account) + "…", "\uE8BD", "Ctrl+Shift+M", AskModel));
         var handoff = Command("Hand off reply…", "\uE756", "", HandOff);
         if (account.Sample && draft.ThreadId != null) bar.SecondaryCommands.Add(handoff);
         session.Copied += () =>

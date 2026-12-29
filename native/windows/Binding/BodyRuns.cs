@@ -63,11 +63,12 @@ public static class MessageBody
         if (end < body.Length) yield return (body[end..], 0);
     }
 
-    public static string PrivacyNotice(this Message message)
+    public static string PrivacyNotice(this Message message, int loaded = 0)
     {
         List<string> notes = [];
-        if (message.RemoteImages > 0)
-            notes.Add(message.RemoteImages == 1 ? "1 remote image blocked." : $"{message.RemoteImages} remote images blocked.");
+        // Hidden images and possible trackers are never offered, so they still count once the others are loaded.
+        int blocked = message.RemoteImages - loaded;
+        if (blocked > 0) notes.Add(blocked == 1 ? "1 remote image blocked." : $"{blocked} remote images blocked.");
         if (message.SuspectedTrackers > 0)
             notes.Add(message.SuspectedTrackers == 1 ? "1 possible tracker." : $"{message.SuspectedTrackers} possible trackers.");
         if (message.ReceiptRequested) notes.Add("Read receipt requested. Spoke won’t send one automatically.");

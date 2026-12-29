@@ -531,7 +531,7 @@ internal class Editor(
         pairedWriter = PairingWriter(host, scope, engine.pairing, this, ::store, engine::thread, ::finishWriting)
     }
 
-    val canUseEndpoint get() = account.sample && account.id == draft.accountId && engine.endpoints != null
+    val canUseEndpoint get() = account.id == draft.accountId && engine.endpoints != null
     var writer by mutableStateOf<EndpointWriter?>(null); private set
     fun startWriting() {
         if (!canUseEndpoint || !canStartWriting) return

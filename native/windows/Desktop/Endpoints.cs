@@ -17,8 +17,14 @@ internal sealed partial class Workspace
 
     private static string ProviderName(ModelEndpoint endpoint) => ModelProviders.Single(p => p.Id == endpoint.Provider).Label;
 
-    private static string ModelError(Exception problem) => problem is MailException e ? e.Code switch
+    private static string ModelServer(Account account) => account.Sample ? "Model endpoint" : "Local model server";
+    private static string AskModelLabel(Account account) => account.Sample ? "Ask a model" : "Ask a local model";
+
+    private static string ModelError(Exception problem, Account account) => problem is MailException e ? e.Code switch
     {
+        "cloudModel" => "This is a cloud model. Choose one that runs on this PC.",
+        "denied" when !account.Sample => "This mailbox can use only a model server on this PC. Check it in Settings.",
+        "offline" when !account.Sample => "Couldn’t reach the model server. Check that it is running on this PC.",
         "unauthorized" => "Check the API key for this model endpoint in Settings.",
         "invalid" => "Check the model, API base and text length. A model can also return unusable text.",
         "conflict" or "changed" => "The draft, conversation or endpoint changed, or the review expired. Start a new preview.",
@@ -61,9 +67,10 @@ internal sealed partial class Workspace
     }
 
     // Each dialog starts unchecked, including for loopback. Only a deliberate primary action grants approval.
-    private async Task<ModelApproval?> ApproveModel(string title, string action, StackPanel content, CancellationToken session = default)
+    private async Task<ModelApproval?> ApproveModel(Account account, string title, string action, StackPanel content, CancellationToken session = default)
     {
-        var cloud = new CheckBox { Content = Theme.Text("Allow possible cloud processing") };
+        var cloud = new CheckBox { Content = Theme.Text(account.Sample
+            ? "Allow possible cloud processing" : "The model runs on this PC with cloud forwarding off") };
         var billing = new CheckBox { Content = Theme.Text("Accept possible charges") };
         content.Children.Add(cloud);
         content.Children.Add(billing);
@@ -84,14 +91,17 @@ internal sealed partial class Workspace
     {
         var owner = mail;
         var client = owner.Models(account, vault);
-        var summary = "Off";
+        var summary = account.Sample ? "Off" : "Write with Ollama, LM Studio or another server on this PC.";
+        var title = ModelServer(account);
         try
         {
-            if ((await client.Status()).Endpoint is ModelEndpoint endpoint)
+            var saved = await client.Status();
+            if (!saved.Eligible) summary = "Blocked. Choose a server on this PC or disconnect.";
+            else if (saved.Endpoint is ModelEndpoint endpoint)
                 summary = $"{ProviderName(endpoint)} · {endpoint.Model}\n{endpoint.BaseUrl}";
         }
         catch (MailException) { summary = "Unavailable"; }
-        return Setting("Model endpoint", summary, Action("Manage", "Manage model endpoint for " + account.Email, Manage));
+        return Setting(title, summary, Action("Manage", $"Manage {title.ToLowerInvariant()} for {account.Email}", Manage));
 
         async Task Manage()
         {
@@ -99,7 +109,7 @@ internal sealed partial class Workspace
             var scope = AccountId;
             // Another mailbox can be opened while the first status read is still pending.
             var session = endpointSettings.Start();
-            bool Current() => endpointSettings.Active(session) && !closing && !MailShown && sample &&
+            bool Current() => endpointSettings.Active(session) && !closing && !MailShown &&
                 owner == mail && ReferenceEquals(settings.Content, page) && AccountId == scope && accounts.Contains(account);
             void Left(object sender, RoutedEventArgs args) => session.Cancel();
             page.Unloaded += Left;
@@ -111,7 +121,7 @@ internal sealed partial class Workspace
             catch (Exception problem) when (problem is not (OperationCanceledException or ObjectDisposedException))
             {
                 if (!Current()) return;
-                Notify(ModelError(problem), InfoBarSeverity.Error);
+                Notify(ModelError(problem, account), InfoBarSeverity.Error);
             }
             finally
             {
@@ -126,20 +136,23 @@ internal sealed partial class Workspace
     private async Task<bool> ConfigureModel(Account account, Mail.Endpoints client, Func<bool> current, CancellationToken session)
     {
         var saved = await client.Status(session);
-        var selected = saved.Endpoint;
+        var selected = saved.Enabled ? saved.Endpoint : null;
+        var title = ModelServer(account);
+        var providers = account.Sample ? ModelProviders : [.. ModelProviders.Where(p => ModelEndpoint.LocalProviders.Contains(p.Id))];
         while (current())
         {
             var provider = new ComboBox
             {
-                Header = "Provider", ItemsSource = ModelProviders.Select(p => p.Label).ToArray(),
-                SelectedIndex = selected == null ? 0 : Array.FindIndex(ModelProviders, p => p.Id == selected.Provider),
+                Header = "Provider", ItemsSource = providers.Select(p => p.Label).ToArray(),
+                SelectedIndex = selected == null ? 0 : Array.FindIndex(providers, p => p.Id == selected.Provider),
                 HorizontalAlignment = HorizontalAlignment.Stretch
             };
             var url = Input("API base URL");
+            if (!account.Sample) url.PlaceholderText = "http://127.0.0.1:8080/v1";
             var model = Input("Model ID");
             var note = DialogNote();
             model.IsSpellCheckEnabled = url.IsSpellCheckEnabled = false;
-            string ProviderId() => ModelProviders[provider.SelectedIndex].Id;
+            string ProviderId() => providers[provider.SelectedIndex].Id;
             bool Custom() => ProviderId() is "openaiCompatible" or "anthropicCompatible";
             url.Visibility = Shown(Custom());
             if (Custom()) url.Text = selected!.BaseUrl ?? "";
@@ -151,11 +164,13 @@ internal sealed partial class Workspace
                 model.Text = url.Text = "";
                 note.IsOpen = false;
             };
-            var content = Column(10, Theme.Text(account.Email), Theme.Text("Use fictional sample mail only. Enter API keys on the next screen."),
+            var content = Column(10, Theme.Text(account.Email), Theme.Text(account.Sample
+                ? "Use fictional sample mail only. Enter API keys on the next screen."
+                : "Use a model that runs on this PC, with cloud forwarding off in the server. Spoke can’t check this."),
                 provider, url, model, note);
             var form = new ContentDialog
             {
-                Title = "Model endpoint", Content = ModelPage(content), PrimaryButtonText = "Review setup",
+                Title = title, Content = ModelPage(content), PrimaryButtonText = "Review setup",
                 SecondaryButtonText = "List models…", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary
             };
             form.Opened += (_, _) =>
@@ -164,7 +179,7 @@ internal sealed partial class Workspace
                 else { model.Focus(FocusState.Programmatic); model.SelectAll(); }
             };
             bool disconnect = false;
-            if (saved.Enabled) content.Children.Add(Action("Disconnect…", Do(() => { disconnect = true; form.Hide(); })));
+            if (saved.Endpoint != null) content.Children.Add(Action("Disconnect…", Do(() => { disconnect = true; form.Hide(); })));
             EndpointStatus? target = null;
             // Inspect only the destination when requesting the list. Nothing typed here selects a provider yet.
             async Task Inspect(bool list)
@@ -187,7 +202,10 @@ internal sealed partial class Workspace
                 catch (Exception e)
                 {
                     if (!current()) return;
-                    Say(note, e is MailException ? "Check the model ID and API base. Remote servers require HTTPS." : Explain(e), InfoBarSeverity.Error);
+                    Say(note, e is not MailException problem ? Explain(e) : problem.Code == "cloudModel" ? ModelError(problem, account)
+                        : account.Sample ? "Check the model ID and API base. Remote servers require HTTPS."
+                        : Custom() ? "Check the model ID and API base. Use a server on this PC, such as http://127.0.0.1:8080/v1."
+                        : "Check the model ID. Use a model that runs on this PC.", InfoBarSeverity.Error);
                     (Custom() ? url : model).Focus(FocusState.Programmatic);
                 }
             }
@@ -209,9 +227,9 @@ internal sealed partial class Workspace
             {
                 var confirm = new ContentDialog
                 {
-                    Title = "Disconnect model endpoint?", PrimaryButtonText = "Disconnect", CloseButtonText = "Cancel",
+                    Title = $"Disconnect {title.ToLowerInvariant()}?", PrimaryButtonText = "Disconnect", CloseButtonText = "Cancel",
                     DefaultButton = ContentDialogButton.Close, Content = Column(8, ModelAddress(account, saved.Endpoint!),
-                        Theme.Text("Remove this endpoint and its saved key from this mailbox?"))
+                        Theme.Text($"Remove this {(account.Sample ? "endpoint" : "server")} and its saved key from this mailbox?"))
                 };
                 if (await ShowModelDialog(confirm, session) != ContentDialogResult.Primary || !current()) return false;
                 await (modelChange = client.Disconnect(saved));
@@ -222,7 +240,8 @@ internal sealed partial class Workspace
             var review = Destination(account, target.Endpoint, target.Loopback);
             review.Children.Add(Theme.Text(listing
                 ? "Request model names once. No mail is sent. A key entered here is used only for this request."
-                : "Save this endpoint and key for sample mail. Each request needs separate approval."));
+                : account.Sample ? "Save this endpoint and key for sample mail. Each request needs separate approval."
+                : "Save this server for this mailbox only. Each request needs separate approval."));
             var same = saved.Enabled && saved.EndpointId == target.EndpointId;
             var password = new PasswordBox { Header = same ? "API key (blank uses the saved key, if any)" :
                 target.Loopback ? "API key (optional)" : "API key" };
@@ -238,7 +257,7 @@ internal sealed partial class Workspace
             ModelApproval? approval;
             try
             {
-                approval = await ApproveModel(listing ? "Request model list?" : "Save model endpoint?", listing ? "List models" : "Save", review, session);
+                approval = await ApproveModel(account, listing ? "Request model list?" : $"Save {title.ToLowerInvariant()}?", listing ? "List models" : "Save", review, session);
                 if (approval == null || !current()) return false;
                 key = clear.IsChecked == true ? [] : password.Password is { Length: > 0 } value ? Encoding.UTF8.GetBytes(value) : null;
             }

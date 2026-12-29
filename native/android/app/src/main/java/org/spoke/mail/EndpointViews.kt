@@ -20,6 +20,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
 
 private const val fictional = "Use fictional text only. Don’t paste real mail or credentials."
+private const val localService = "Use a trusted service running on this Android device. It must process requests here with forwarding disabled."
 
 @Composable private fun Detail(text: String) =
     Text(text, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -32,14 +33,19 @@ private const val fictional = "Use fictional text only. Don’t paste real mail 
     Heading(account.email)
     Text(listOf(endpoint.provider.title, endpoint.model).filter { it.isNotEmpty() }.joinToString(" · "))
     Text(endpoint.baseUrl, style = MaterialTheme.typography.bodyMedium)
-    if (loopback) Detail("Loopback server on this device. It may forward text to the cloud. Charges depend on its configuration.")
+    if (!account.sample) {
+        Detail(localService)
+        Detail("Spoke can’t verify the service’s settings. It could forward text to the cloud or incur charges.")
+    } else if (loopback) Detail("Loopback server on this device. It may forward text to the cloud. Charges depend on its configuration.")
     else Detail("Remote server. Requests send text off this device. Provider charges may apply.")
 }
 
 /** A new, unchecked approval for each operation. */
-@Composable private fun Approval(action: String, enabled: Boolean, approve: (EndpointApproval) -> Unit) {
+@Composable private fun Approval(account: Account, action: String, enabled: Boolean, approve: (EndpointApproval) -> Unit) {
     var approval by remember { mutableStateOf(EndpointApproval(false, false)) }
-    ApprovalCheck("Allow possible cloud processing", approval.confirmCloud, enabled) {
+    val processing = if (account.sample) "Allow possible cloud processing"
+        else "I’ve confirmed on-device processing with forwarding off. I accept the risk of cloud processing."
+    ApprovalCheck(processing, approval.confirmCloud, enabled) {
         approval = approval.copy(confirmCloud = it)
     }
     ApprovalCheck("Accept any provider charges", approval.confirmBilling, enabled) {
@@ -74,10 +80,15 @@ private const val fictional = "Use fictional text only. Don’t paste real mail 
     LaunchedEffect(refresh) {
         try { saved = client.status(account) }
         catch (e: CancellationException) { throw e }
-        catch (e: Exception) { failure = e.endpointProblem() }
+        catch (e: Exception) { failure = e.endpointProblem(account) }
     }
     val status = saved
-    val label = status?.endpoint?.let { "${it.provider.title} · ${it.model}" } ?: if (status == null) "Checking…" else "Off"
+    val label = when {
+        status == null -> "Checking…"
+        !status.eligible -> "Blocked. Choose a local server or disconnect."
+        status.endpoint == null -> "Off"
+        else -> "${status.endpoint.provider.title} · ${status.endpoint.model}"
+    }
     Line(account.email, detail = failure ?: label, trailing = {
         if (failure != null) TextButton(onClick = ::reload) { Text("Retry") }
     }, onClick = if (status == null) null else ({ open = true }))
@@ -86,10 +97,13 @@ private const val fictional = "Use fictional text only. Don’t paste real mail 
 
 @Composable private fun EndpointForm(client: Endpoints, account: Account, saved: EndpointStatus, close: () -> Unit) {
     val scope = rememberCoroutineScope()
-    var provider by remember { mutableStateOf(saved.endpoint?.provider ?: ModelProvider.openai) }
+    val providers = ModelProvider.entries.filter { account.sample || it.supportsLocal }
+    val selected = saved.endpoint.takeIf { saved.enabled }
+    var provider by remember { mutableStateOf(selected?.provider ?:
+        if (account.sample) ModelProvider.openai else ModelProvider.openaiCompatible) }
     var choosing by remember { mutableStateOf(false) }
-    var base by remember { mutableStateOf(TextFieldState(saved.endpoint?.baseUrl.orEmpty())) }
-    var model by remember { mutableStateOf(TextFieldState(saved.endpoint?.model.orEmpty())) }
+    var base by remember { mutableStateOf(TextFieldState(selected?.baseUrl.orEmpty())) }
+    var model by remember { mutableStateOf(TextFieldState(selected?.model.orEmpty())) }
     val url = base.text.toString()
     var candidate by remember(provider, url) { mutableStateOf<EndpointStatus?>(null) }
     var models by remember(provider, url) { mutableStateOf<List<String>?>(null) }
@@ -107,7 +121,7 @@ private const val fictional = "Use fictional text only. Don’t paste real mail 
         scope.launch {
             try { block() }
             catch (e: CancellationException) { throw e }
-            catch (e: Exception) { onFailure(); error = e.endpointProblem() }
+            catch (e: Exception) { onFailure(); error = e.endpointProblem(account) }
             finally { busy = false }
         }
     }
@@ -136,12 +150,16 @@ private const val fictional = "Use fictional text only. Don’t paste real mail 
                         inspect()
                     }
                     Heading(account.email)
+                    if (!account.sample) Detail(localService)
                     Line("Provider", inset = 0.dp, detail = provider.title, onClick = if (busy) null else ({
                         focus.clearFocus()
                         choosing = true
                     }))
                     if (provider.custom) OutlinedTextField(base, Modifier.fillMaxWidth().focusRequester(urlFocus), enabled = !busy,
-                        label = { Text("API base URL") }, supportingText = { Text("Use HTTPS outside loopback. Leave credentials out.") },
+                        label = { Text("API base URL") }, supportingText = {
+                            Text(if (account.sample) "Use HTTPS outside loopback. Leave credentials out."
+                                else "Use a loopback address such as http://127.0.0.1:8080/v1. Leave credentials out.")
+                        },
                         lineLimits = TextFieldLineLimits.SingleLine, keyboardOptions = KeyboardOptions(
                             autoCorrectEnabled = false, keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next))
                     OutlinedTextField(model, Modifier.fillMaxWidth(), enabled = !busy,
@@ -151,22 +169,25 @@ private const val fictional = "Use fictional text only. Don’t paste real mail 
                         onKeyboardAction = { review() })
                     MainButton(if (model.text.isBlank()) "Review model lookup" else "Review setup",
                         enabled = !busy && (!provider.custom || base.text.isNotBlank()), onClick = ::review)
-                    if (saved.enabled) TextButton(onClick = { focus.clearFocus(); removing = true }, enabled = !busy) { Text("Disconnect") }
+                    if (saved.endpoint != null) TextButton(onClick = { focus.clearFocus(); removing = true }, enabled = !busy) { Text("Disconnect") }
                 } else {
                     Destination(account, endpoint, route.loopback)
                     Detail(if (lookup) "Requests the model list once. No mail is included. A listed model may still deny access."
-                        else "Saves this endpoint without contacting it. Each request needs separate approval. $fictional")
-                    val reuse = saved.endpointId == route.endpointId
-                    OutlinedSecureTextField(secret, Modifier.fillMaxWidth(), enabled = !busy, label = { Text("API key") },
+                        else "Saves this endpoint without contacting it. Each request needs separate approval.")
+                    if (account.sample) Detail(fictional)
+                    val reuse = saved.enabled && saved.endpointId == route.endpointId
+                    OutlinedSecureTextField(secret, Modifier.fillMaxWidth(), enabled = !busy,
+                        label = { Text(if (account.sample) "API key" else "Local service key (optional)") },
                         textObfuscationMode = TextObfuscationMode.Hidden,
                         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
                         onKeyboardAction = { focus.clearFocus() },
                         supportingText = { Text(when {
+                            !account.sample -> if (reuse) "Leave blank to keep the saved local key." else "Don’t enter a cloud provider key."
                             reuse -> "Leave blank to keep the saved key, if any."
                             route.loopback -> "Optional for loopback."
                             else -> "Required for remote endpoints."
                         }) })
-                    Approval(if (lookup) "Request models" else "Save endpoint",
+                    Approval(account, if (lookup) "Request models" else "Save endpoint",
                         !busy && (reuse || route.loopback || secret.text.isNotBlank())) { approval ->
                         focus.clearFocus()
                         work {
@@ -186,7 +207,7 @@ private const val fictional = "Use fictional text only. Don’t paste real mail 
             }
         }
     }
-    if (choosing) Choice("Provider", ModelProvider.entries.map { it to it.title }, provider, dismiss = { choosing = false }) {
+    if (choosing) Choice("Provider", providers.map { it to it.title }, provider, dismiss = { choosing = false }) {
         if (provider != it) { provider = it; model = TextFieldState(); base = TextFieldState() }
     }
     models?.let { items ->
@@ -215,7 +236,7 @@ private const val fictional = "Use fictional text only. Don’t paste real mail 
                     WriterStep.Task, WriterStep.Preparing -> WritingOptions(editor, writer)
                     WriterStep.Preview -> writer.preview?.let { preview ->
                         Destination(editor.account, preview.endpoint, preview.loopback)
-                        Detail(fictional)
+                        if (editor.account.sample) Detail(fictional)
                         Heading("Instructions")
                         SelectionContainer { Text(preview.instructions) }
                         Heading("Prompt")
@@ -223,7 +244,7 @@ private const val fictional = "Use fictional text only. Don’t paste real mail 
                         SourceCounts(preview)
                         Detail("Expires ${clock.full(preview.expiresAt)}. Stopping after submission can’t reverse transmission or charges.")
                         key(preview.requestId, editor.account, editor.from, editor.draft, writer.currentEndpoint) {
-                            Approval("Request suggestion", true, writer::submit)
+                            Approval(editor.account, "Request suggestion", true, writer::submit)
                         }
                         TextButton(onClick = writer::restart) { Text("Edit instructions") }
                     }
@@ -241,7 +262,7 @@ private const val fictional = "Use fictional text only. Don’t paste real mail 
     val task = writer.task
     val ready = writer.step == WriterStep.Task
     Heading(editor.account.email)
-    Detail(fictional)
+    Detail(if (editor.account.sample) fictional else localService)
     Line("Task", inset = 0.dp, detail = task.title) { if (ready) choosing = true }
     if (choosing) Choice("Task", WritingTask.entries.map { it to it.title }, task, dismiss = { choosing = false }) { writer.task = it }
     val required = task == WritingTask.changeTone || task == WritingTask.translate

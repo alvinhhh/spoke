@@ -5,6 +5,8 @@ using Microsoft.UI.Xaml.Controls;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.System;
 using Hyperlink = Microsoft.UI.Xaml.Documents.Hyperlink;
+using InlineCollection = Microsoft.UI.Xaml.Documents.InlineCollection;
+using Paragraph = Microsoft.UI.Xaml.Documents.Paragraph;
 
 namespace Spoke.Desktop;
 
@@ -39,7 +41,7 @@ internal sealed partial class Workspace
         return button;
     }
 
-    private Hyperlink ReviewLink(Letter row, TextBlock body, MessageLinks links, int index)
+    private Hyperlink ReviewLink(Letter row, FrameworkElement body, MessageLinks links, int index)
     {
         var link = links[index];
         var inline = new Hyperlink { IsTabStop = true };
@@ -52,6 +54,13 @@ internal sealed partial class Workspace
         };
         return inline;
     }
+
+    private static InlineCollection? BodyInlines(FrameworkElement body) => body switch
+    {
+        TextBlock text => text.Inlines,
+        RichTextBlock { Blocks: [Paragraph text, ..] } => text.Inlines,
+        _ => null
+    };
 
     private async Task ReviewLinks(Letter row, FrameworkElement opener, (Hyperlink Link, int Index)? target = null)
     {
@@ -67,7 +76,7 @@ internal sealed partial class Workspace
             results.Matches(store, accounts, AccountId, Query) && Scope.Any(a => a.Id == reviewed.AccountId) &&
             shown?.Thread is ThreadKey key && key.AccountId == reviewed.AccountId && key.ThreadId == reviewed.ThreadId;
         bool Here() => SameReader() && opener.IsLoaded && row.Children.Contains(opener) &&
-            (target == null || opener is TextBlock body && row.Body == body && body.Inlines.Contains(target.Value.Link)) &&
+            (target == null || row.Body == opener && BodyInlines(opener)?.Contains(target.Value.Link) == true) &&
             (reader.Children.Contains(row) || row.Parent is History history && reader.Children.Contains(history) && history.Children.Contains(row));
         if (dialog != null || !Here()) return;
         var indices = MessageLinks.ReviewIndices(reviewed, target?.Index);

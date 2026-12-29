@@ -6,21 +6,45 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.*
+import java.net.URI
+import java.net.URISyntaxException
 
 internal enum class ModelProvider(val title: String, val custom: Boolean = false) {
     openai("OpenAI"), anthropic("Anthropic"), gemini("Gemini"), mistral("Mistral"), xai("xAI"),
     deepseek("DeepSeek"), ollama("Ollama"), lmStudio("LM Studio"),
-    openaiCompatible("OpenAI compatible", true), anthropicCompatible("Anthropic compatible", true),
+    openaiCompatible("OpenAI compatible", true), anthropicCompatible("Anthropic compatible", true);
+
+    val supportsLocal get() = custom || this == ollama || this == lmStudio
 }
 
+// Check the host without resolving it. The engine validates the full API prefix and transport.
+private fun literalLoopback(base: String): Boolean {
+    val url = try { URI(base) } catch (_: URISyntaxException) { return false }
+    if (url.scheme?.lowercase() !in listOf("http", "https") || url.rawUserInfo != null ||
+        url.rawQuery != null || url.rawFragment != null || url.port !in -1..65535 || url.port == 0) return false
+    val host = url.host ?: return false
+    if (host == "[::1]") return true
+    val octets = host.split('.')
+    return octets.size == 4 && octets.first() == "127" &&
+        octets.all { part -> part.toIntOrNull()?.let { it in 0..255 && it.toString() == part } == true }
+}
+
+private fun String.cloudModel() = contains(":cloud", ignoreCase = true) || contains("-cloud", ignoreCase = true)
+
 @Serializable internal data class Endpoint(val provider: ModelProvider, val model: String, val baseUrl: String = "") {
+    fun requireLocal(input: Boolean = false) {
+        val fixedPreset = input && !provider.custom && baseUrl.isEmpty()
+        if (!provider.supportsLocal || model.cloudModel() || (!fixedPreset && !literalLoopback(baseUrl)))
+            throw MailError("denied")
+    }
+
     // An unvalidated input may contain credentials.
     override fun toString() = provider.title
 }
 
 @Serializable internal data class EndpointStatus(
     val eligible: Boolean, val sampleOnly: Boolean, val enabled: Boolean,
-    val endpoint: Endpoint? = null, val endpointId: String? = null, val loopback: Boolean,
+    val endpoint: Endpoint? = null, val endpointId: String? = null, val loopback: Boolean, val localOnly: Boolean,
 ) {
     fun selected() = endpoint?.takeIf { enabled && endpointId != null } ?: throw MailError("endpointOff")
 }
@@ -57,7 +81,7 @@ internal data class EndpointApproval(val confirmCloud: Boolean, val confirmBilli
     fun requireComplete() { if (!complete) throw MailError("denied") }
 }
 
-/** One per sample store. Serialize selection and vault access across windows, never hold the lock
+/** One per store. Serialize selection and vault access across windows, never hold the lock
  * over a provider request. The engine rechecks each ID before transmission and after the response. */
 internal class Endpoints(private val engine: Engine, private val keys: Shelf, private val io: CoroutineDispatcher) {
     private val access = Mutex()
@@ -70,7 +94,6 @@ internal class Endpoints(private val engine: Engine, private val keys: Shelf, pr
     private fun forget(id: String) = keys.keepOnly(keys.ids().filterNot { it.startsWith(prefix(id)) }.toSet())
 
     private suspend inline fun <reified T> call(account: Account, action: String, noinline fields: JsonObjectBuilder.() -> Unit = {}): T {
-        if (!account.sample) throw MailError("denied")
         return withContext(io) {
             val answer = engine.endpoint(account.id, action, fields)
             codec.decodeFromJsonElement<T>(answer)
@@ -86,22 +109,44 @@ internal class Endpoints(private val engine: Engine, private val keys: Shelf, pr
             if (endpoint.provider.custom) put("baseUrl", endpoint.baseUrl)
         })
     }
-    private fun EndpointStatus.verified(): EndpointStatus {
-        if (!eligible || !sampleOnly) throw MailError("denied")
+    private fun EndpointStatus.verified(account: Account): EndpointStatus {
+        val policyMatches = if (account.sample) sampleOnly && !localOnly else localOnly && !sampleOnly
+        if (!eligible || !policyMatches) throw MailError("denied")
         requireMatch((endpoint != null) == (endpointId != null))
+        if (endpoint == null) requireMatch(!enabled && !loopback)
+        else {
+            requireMatch(!endpointId.isNullOrBlank() && (!enabled || endpoint.model.isNotBlank()))
+            if (localOnly) {
+                if (!loopback) throw MailError("denied")
+                endpoint.requireLocal()
+            }
+        }
         return this
     }
-    fun selection(account: Account) = selections[account.id]
-    suspend fun status(account: Account) = call<EndpointStatus>(account, "status").verified().also { selections[account.id] = it }
-    suspend fun inspect(account: Account, endpoint: Endpoint) =
-        call<EndpointStatus>(account, "inspect") { target(endpoint) }.verified().also {
+    fun selection(account: Account) = selections[account.id]?.takeIf { it.sampleOnly == account.sample }
+    suspend fun status(account: Account): EndpointStatus {
+        val saved = call<EndpointStatus>(account, "status")
+        // A blocked saved route can be compared for replacement or removal, never selected.
+        if (!account.sample && !saved.eligible && !saved.enabled && saved.sampleOnly && saved.localOnly &&
+            !saved.loopback && saved.endpoint != null && !saved.endpointId.isNullOrBlank()) {
+            selections.remove(account.id)
+            return saved
+        }
+        return saved.verified(account).also { selections[account.id] = it }
+    }
+    suspend fun inspect(account: Account, endpoint: Endpoint): EndpointStatus {
+        if (!account.sample) endpoint.requireLocal(input = true)
+        return call<EndpointStatus>(account, "inspect") { target(endpoint) }.verified(account).also {
             requireMatch(it.endpoint?.provider == endpoint.provider && it.endpoint.model == endpoint.model)
         }
+    }
 
     /** Also runs after interrupted cleanup or removal from another window. Never reads a key. */
     suspend fun reconcile() = withContext(io) {
         access.withLock {
-            val active = engine.accounts().filter { it.sample }.mapNotNull { account ->
+            val accounts = engine.accounts()
+            selections.keys.retainAll(accounts.mapTo(mutableSetOf()) { it.id })
+            val active = accounts.mapNotNull { account ->
                 status(account).takeIf { it.enabled }?.let { slot(account.id, it) }
             }
             keys.keepOnly(active.toSet())
@@ -110,7 +155,23 @@ internal class Endpoints(private val engine: Engine, private val keys: Shelf, pr
 
     suspend fun remove(id: String, removeMailbox: suspend () -> Unit) = withContext(io) {
         access.withLock {
-            withContext(NonCancellable) { removeMailbox(); selections.remove(id); forget(id) }
+            withContext(NonCancellable) {
+                try { removeMailbox() }
+                catch (e: MailError) {
+                    // The catalogue may already have committed before file deletion failed.
+                    // Preserve the original failure and defer uncertain cleanup to reconcile.
+                    if (e.code == "storage") try {
+                        val accounts = engine.accountsForStore(sample = selections[id]?.sampleOnly == true)
+                        if (accounts.none { it.id == id }) {
+                            selections.remove(id)
+                            forget(id)
+                        }
+                    } catch (_: Exception) { /* Retry on the next reconcile. */ }
+                    throw e
+                }
+                selections.remove(id)
+                forget(id)
+            }
         }
     }
 
@@ -118,7 +179,7 @@ internal class Endpoints(private val engine: Engine, private val keys: Shelf, pr
         access.withLock {
             requireMatch(status(account) == expected)
             withContext(NonCancellable) {
-                val cleared = call<EndpointStatus>(account, "disconnect").verified()
+                val cleared = call<EndpointStatus>(account, "disconnect").verified(account)
                 requireMatch(!cleared.enabled && cleared.endpointId == null)
                 selections[account.id] = cleared
                 forget(account.id)
@@ -135,14 +196,14 @@ internal class Endpoints(private val engine: Engine, private val keys: Shelf, pr
             val reuse = previous.enabled && previous.endpointId == approved.endpointId && name in keys.ids() && key == null
             if (!reuse && key.isNullOrBlank() && !approved.loopback) throw MailError("endpointKey")
             withContext(NonCancellable) {
-                val saved = call<EndpointStatus>(account, "setup") { target(candidate); confirm(approval) }.verified()
+                val saved = call<EndpointStatus>(account, "setup") { target(candidate); confirm(approval) }.verified(account)
                 requireMatch(saved == approved.copy(enabled = true))
                 if (!reuse) try {
                     forget(account.id)
                     if (key != null) keys.write(name, key)
                 } catch (_: Exception) {
                     // Never fall back to a previous key after a failed replacement.
-                    selections[account.id] = call<EndpointStatus>(account, "disconnect").verified()
+                    selections[account.id] = call<EndpointStatus>(account, "disconnect").verified(account)
                     throw MailError("endpointVault")
                 }
                 selections[account.id] = saved
@@ -163,7 +224,7 @@ internal class Endpoints(private val engine: Engine, private val keys: Shelf, pr
         val candidate = approved.endpoint ?: throw MailError("endpointOff")
         val key = access.withLock {
             requireMatch(inspect(account, candidate) == approved)
-            supplied ?: if (status(account).endpointId == approved.endpointId) readKey(account, approved)
+            supplied ?: if (status(account).let { it.enabled && it.endpointId == approved.endpointId }) readKey(account, approved)
                 else if (approved.loopback) null else throw MailError("endpointKey")
         }
         val result = call<ModelList>(account, "discover") {
@@ -171,7 +232,7 @@ internal class Endpoints(private val engine: Engine, private val keys: Shelf, pr
             if (key != null) put("apiKey", key)
         }
         requireMatch(result.endpointId == approved.endpointId)
-        result.models
+        if (account.sample) result.models else result.models.filterNot { it.cloudModel() }
     }
 
     suspend fun preview(account: Account, draft: Draft, task: WritingTask, instruction: String): RequestPreview {
@@ -211,6 +272,6 @@ internal class Endpoints(private val engine: Engine, private val keys: Shelf, pr
     }
 
     suspend fun cancel(account: Account, id: String) {
-        if (account.sample) engine.endpoint(account.id, "cancel") { put("id", id) }
+        engine.endpoint(account.id, "cancel") { put("id", id) }
     }
 }

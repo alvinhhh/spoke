@@ -5,7 +5,7 @@ using Spoke;
 using Spoke.Smoke;
 
 var tests = ContractTests.All.Concat(ServerTests.All).Concat(RuleTests.All).Concat(EndpointTests.All).Concat(TrackingTests.All).Concat(OpenActivityTests.All)
-    .Concat(WritingTests.All).Concat(BodyTests.All).Concat(MessageLinksTests.All).Concat(ReaderPreparationTests.All).Concat(SearchMatchTests.All).Concat(AddressTests.All).Concat(HandoffTests.All)
+    .Concat(WritingTests.All).Concat(BodyTests.All).Concat(PictureTests.All).Concat(MessageLinksTests.All).Concat(ReaderPreparationTests.All).Concat(SearchMatchTests.All).Concat(AddressTests.All).Concat(HandoffTests.All)
     .Concat(ChatGptTests.All).Concat(DeviceModelTests.All).Concat(ReminderAlertTests.All).Concat(ChangeTests.All).Concat(DraftSessionTests.All)
     .Concat(PairingTests.All).Concat(PairingSessionTests.All).Concat(SenderTests.All).ToList();
 tests.Add(("conversation pages of a reply", ReplyConversationTests.Pages));
@@ -39,7 +39,7 @@ if (args is [var path] && path != "--contract-only")
     NativeLibrary.SetDllImportResolver(typeof(Mail).Assembly, (name, _, _) => name == "spoke" ? NativeLibrary.Load(library) : 0);
     tests.AddRange(LibraryTests.All);
     var engine = File.ReadAllBytes(library);
-    foreach (var (name, op, run) in LibraryTests.Newer.Append(HandoffTests.Newer).Append(DeviceModelTests.Newer).Append(ReminderAlertTests.Newer).Concat(SendUndoTests.Newer))
+    foreach (var (name, op, run) in LibraryTests.Newer.Append(HandoffTests.Newer).Append(DeviceModelTests.Newer).Append(ReminderAlertTests.Newer).Append(PictureTests.Newer).Concat(SendUndoTests.Newer))
         if (engine.AsSpan().IndexOf(Encoding.ASCII.GetBytes(op)) >= 0) tests.Add((name, run));
         else
         {

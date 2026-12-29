@@ -1,0 +1,467 @@
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Documents;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
+using System.Runtime.InteropServices.WindowsRuntime;
+using Windows.Graphics.Imaging;
+using Windows.Storage.Streams;
+
+namespace Spoke.Desktop;
+
+// Pictures in the open message. Attached ones appear by themselves, remote ones only after the person allows them.
+internal sealed partial class Workspace
+{
+    // Read a few files at a time, but decode one after another, because a small file can hold a large picture.
+    private readonly SemaphoreSlim pictureReads = new(3), pictureDecodes = new(1);
+    private readonly PictureBudget pictureMemory = new(96L * 1024 * 1024);
+    // The last conversation with pictures that the person opened.
+    private ThreadKey? picturesOpened;
+
+    // Belongs to one full view of a message, and goes away with it.
+    private sealed class LetterPictures(MessagePictures layout)
+    {
+        public MessagePictures Layout { get; } = layout;
+        public PictureSlot[] Slots { get; } = [.. layout.Items.Select(item => new PictureSlot(item))];
+        // Where each picture went in the text, for the search highlight.
+        public List<int> Placed { get; } = [];
+        public RichTextBlock Body { get; } = new() { IsTextSelectionEnabled = true, TextWrapping = TextWrapping.Wrap };
+        public TextBlock? Privacy { get; set; }
+        public ImageOffer? Offer { get; set; }
+        // Null until the engine answers. Everything remote stays blocked until then, and nothing lasting is offered.
+        public ReaderImagePolicy? Policy { get; set; }
+        public CancellationTokenSource? Loading { get; set; }
+        public bool Again { get; set; }
+        public PictureRequest Request { get; } = new();
+        public bool Stale { get; set; }
+        public int RemoteShown => Slots.Count(slot => slot.Item.Remote && slot.Shown);
+
+        public void Leave()
+        {
+            Loading?.Cancel();
+            Request.End();
+        }
+    }
+
+    private sealed record ImageOffer(StackPanel Panel, TextBlock Disclosure, Flow Choices, Button? Sender, TextBlock? Sites, Button Always,
+        TextBlock Status, Button Retry);
+
+    // A picture in the text, or its description until it is there.
+    private sealed class PictureSlot
+    {
+        private readonly TextBlock label;
+        private Image? image;
+        private SoftwareBitmapSource? source;
+        private PictureFit fit;
+        private double room = double.PositiveInfinity;
+
+        public PictureSlot(MessagePicture item)
+        {
+            Item = item;
+            label = Theme.Text("", Theme.Secondary);
+            label.TextWrapping = TextWrapping.Wrap;
+            Host.Children.Add(label);
+            Describe("");
+        }
+
+        public MessagePicture Item { get; }
+        public Grid Host { get; } = new();
+        public bool Shown => image != null;
+        public bool Failed { get; set; }
+        // The engine doesn't load this one even when the person asks, so trying again is no use.
+        public bool Refused { get; set; }
+        public bool Waiting => !Shown && !Failed && !Refused;
+
+        public void Describe(string text)
+        {
+            label.Text = text;
+            label.Visibility = Workspace.Shown(text.Length > 0);
+        }
+
+        public void Show(SoftwareBitmapSource next, PictureFit size)
+        {
+            (source, fit) = (next, size);
+            image = new Image { Source = next, Stretch = Stretch.Uniform, MaxHeight = size.Height, HorizontalAlignment = HorizontalAlignment.Left };
+            AutomationProperties.SetName(image, Item.Alt?.Trim() is { Length: > 0 } alt ? alt : "Image");
+            label.Visibility = Visibility.Collapsed;
+            Host.Children.Add(image);
+            Fit(room);
+        }
+
+        // Text gives what is inside it no width of its own.
+        public void Fit(double width)
+        {
+            room = width;
+            Host.MaxWidth = width;
+            if (image != null) image.MaxWidth = Math.Min(fit.Width, width);
+        }
+
+        public void Clear(PictureBudget memory)
+        {
+            if (image == null) return;
+            Host.Children.Remove(image);
+            image.Source = null;
+            image = null;
+            source?.Dispose();
+            source = null;
+            memory.Return(fit.Bytes);
+            label.Visibility = Workspace.Shown(label.Text.Length > 0);
+        }
+    }
+
+    private IEnumerable<Letter> Letters =>
+        reader.Children.OfType<Letter>().Concat(reader.Children.OfType<History>().SelectMany(history => history.Rows));
+
+    // The message is on screen as something to read, not behind the list, the settings or a draft.
+    private bool ShowsPictures(Letter row, LetterPictures set) =>
+        !closing && MailShown && composer == null && readerPane.Visibility == Visibility.Visible && (!panes || ReaderMatchesSelection) &&
+        row.Pictures == set && set.Body.IsLoaded && shown?.Thread is ThreadKey key &&
+        key.AccountId == row.Message.AccountId && key.ThreadId == row.Message.ThreadId && Scope.Any(a => a.Id == key.AccountId);
+
+    // Beside the list, a message can be shown only because its neighbor left. Nothing remote may load for that, not even when a
+    // narrower window then turns it into a page. A page the person did open stays open while they write a reply.
+    private bool OpenedByPerson(Letter row)
+    {
+        var key = new ThreadKey(row.Message.AccountId, row.Message.ThreadId);
+        if (viewed.Reads(key)) picturesOpened = key;
+        else if (panes) picturesOpened = null;
+        return picturesOpened == key;
+    }
+
+    private void WatchPictures()
+    {
+        void Changed(DependencyObject sender, DependencyProperty property)
+        {
+            if (MailShown && readerPane.Visibility == Visibility.Visible) RefreshPictures();
+            else
+            {
+                // Going back to the list ends the visit. The settings only cover it, and a reply keeps it.
+                if (readerPane.Visibility != Visibility.Visible && composer == null) picturesOpened = null;
+                foreach (var row in Letters) row.Pictures?.Leave();
+            }
+        }
+        split.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, Changed);
+        readerPane.RegisterPropertyChangedCallback(UIElement.VisibilityProperty, Changed);
+    }
+
+    private void RefreshPictures()
+    {
+        foreach (var row in Letters.ToArray())
+            if (row.Pictures is { } set) _ = Run(() => LoadPictures(row, set));
+    }
+
+    private RichTextBlock PictureBody(Letter row, LetterPictures set, out bool canReview, ReaderBody? prepared)
+    {
+        var body = set.Body;
+        var message = row.Message;
+        body.FontSize = BodySize;
+        body.LineHeight = BodyLine;
+        body.Margin = BodyMargin;
+        var text = new Paragraph();
+        body.Blocks.Add(text);
+        Hyperlink? link = null;
+        int? previous = null;
+        int offset = 0;
+        foreach (var (part, style, index, picture) in PictureLayout.Place(set.Layout, ReaderBody.PartsFor(message, true, prepared, out canReview)))
+        {
+            if (picture is int at)
+            {
+                var slot = set.Slots[at];
+                slot.Describe(slot.Item.Description(message.Body));
+                text.Inlines.Add(new InlineUIContainer { Child = slot.Host });
+                set.Placed.Add(offset);
+                continue;
+            }
+            if (index != previous)
+            {
+                previous = index;
+                link = index is int i ? ReviewLink(row, body, message.WebLinks, i) : null;
+                if (link != null) text.Inlines.Add(link);
+            }
+            (link?.Inlines ?? text.Inlines).Add(BodyPart(part, style));
+            offset += part.Length;
+        }
+
+        double width = 0;
+        body.SizeChanged += (_, e) =>
+        {
+            if (e.NewSize.Width <= 0 || e.NewSize.Width == width) return;
+            width = e.NewSize.Width;
+            foreach (var slot in set.Slots) slot.Fit(width);
+        };
+        body.Loaded += (_, _) => _ = Run(() => LoadPictures(row, set));
+        // Folding the message or leaving the conversation frees its pictures.
+        body.Unloaded += (_, _) =>
+        {
+            if (body.IsLoaded) return;
+            set.Leave();
+            foreach (var slot in set.Slots) slot.Clear(pictureMemory);
+        };
+        return body;
+    }
+
+    private async Task LoadPictures(Letter row, LetterPictures set)
+    {
+        // Whatever asked for this again is noticed when the pictures under way are done.
+        if (set.Loading is { IsCancellationRequested: false })
+        {
+            set.Again = true;
+            return;
+        }
+        if (!ShowsPictures(row, set)) return;
+        // Remote pictures on screen are checked again too, because their permission can be gone.
+        if (set.Stale || !set.Slots.Any(slot => slot.Waiting || slot.Item.Remote && slot.Shown))
+        {
+            UpdateOffer(row, set, loading: false);
+            return;
+        }
+        var store = mail;
+        var source = set.Loading = new CancellationTokenSource();
+        var ct = source.Token;
+        bool Current() => set.Loading == source && !ct.IsCancellationRequested && store == mail && ShowsPictures(row, set);
+        List<PictureSlot> denied = [];
+        try
+        {
+            do
+            {
+                set.Again = false;
+                denied.Clear();
+                if (set.Offer != null)
+                {
+                    await ReadPolicy();
+                    if (!Current()) return;
+                }
+                // A click during this pass counts for the next one.
+                bool once = set.Request.Once, remote = set.Request.Loads(set.Policy, OpenedByPerson(row));
+                if (!set.Request.Keeps(set.Policy))
+                    foreach (var slot in set.Slots.Where(slot => slot.Item.Remote)) slot.Clear(pictureMemory);
+                var waiting = Enumerable.Range(0, set.Slots.Length).Where(i => set.Slots[i] is { Waiting: true } slot &&
+                    (!slot.Item.Remote || remote)).ToArray();
+                UpdateOffer(row, set, waiting.Any(i => set.Slots[i].Item.Remote));
+                await Task.WhenAll(waiting.Select(i => Load(i, once)));
+                if (!Current()) return;
+                if (denied.Count == 0) continue;
+                // Either the permission was withdrawn in the meantime, and the choices come back, or these images are never loaded.
+                await ReadPolicy();
+                if (!Current()) return;
+                if (once || set.Policy?.LoadsByItself == true)
+                    foreach (var slot in denied)
+                    {
+                        slot.Refused = true;
+                        slot.Describe(slot.Item.Alt?.Trim() is { Length: > 0 } alt ? $"{alt} (image blocked)" : "Image blocked");
+                    }
+            }
+            while (set.Again);
+            UpdateOffer(row, set, loading: false);
+        }
+        catch (Exception) when (!Current()) { }
+        finally
+        {
+            if (set.Loading == source) set.Loading = null;
+            source.Dispose();
+        }
+
+        async Task ReadPolicy()
+        {
+            ReaderImagePolicy? policy = null;
+            try { policy = await store.ImagePolicy(row.Message, ct); }
+            catch (MailException e) when (e.Code == "conflict") { if (Current()) set.Stale = true; }
+            // Without an answer, everything remote stays blocked. Attached pictures don't need one.
+            catch (Exception) { }
+            if (Current()) set.Policy = policy;
+        }
+
+        async Task Load(int index, bool once)
+        {
+            var slot = set.Slots[index];
+            try
+            {
+                await pictureReads.WaitAsync(ct);
+                try
+                {
+                    if (!Current() || set.Stale) return;
+                    var data = await store.LoadReaderImage(row.Message, index, once, ct);
+                    if (!Current()) return;
+                    var (bitmap, fit) = await DecodePicture(data, root.XamlRoot?.RasterizationScale ?? 1, ct);
+                    var next = new SoftwareBitmapSource();
+                    bool kept = false;
+                    try
+                    {
+                        using (bitmap) await next.SetBitmapAsync(bitmap);
+                        if (!Current()) return;
+                        slot.Show(next, fit);
+                        kept = true;
+                    }
+                    finally
+                    {
+                        if (!kept)
+                        {
+                            next.Dispose();
+                            pictureMemory.Return(fit.Bytes);
+                        }
+                    }
+                }
+                finally { pictureReads.Release(); }
+            }
+            catch (Exception) when (!Current()) { }
+            catch (MailException e) when (e.Code == "denied" && slot.Item.Remote) { denied.Add(slot); }
+            catch (MailException e) when (e.Code == "conflict") { set.Stale = true; }
+            catch (Exception)
+            {
+                slot.Failed = true;
+                slot.Describe(slot.Item.Alt?.Trim() is { Length: > 0 } alt ? $"{alt} (image unavailable)" : "Image unavailable");
+            }
+        }
+    }
+
+    // Shows the first frame only. The header is checked before anything is decoded.
+    private async Task<(SoftwareBitmap Bitmap, PictureFit Fit)> DecodePicture(byte[] data, double scale, CancellationToken ct)
+    {
+        await pictureDecodes.WaitAsync(ct);
+        try
+        {
+            return await Task.Run(async () =>
+            {
+                using var stream = new InMemoryRandomAccessStream();
+                await stream.WriteAsync(data.AsBuffer()).AsTask(ct);
+                stream.Seek(0);
+                var decoder = await BitmapDecoder.CreateAsync(stream).AsTask(ct);
+                // The decoder scales before it turns a photo upright.
+                bool turned = decoder.OrientedPixelWidth != decoder.PixelWidth;
+                foreach (double detail in new[] { scale, 1 })
+                {
+                    if (PictureFit.For(decoder.OrientedPixelWidth, decoder.OrientedPixelHeight, detail) is not { } fit) break;
+                    if (!pictureMemory.TryTake(fit.Bytes)) continue;
+                    try
+                    {
+                        var transform = new BitmapTransform
+                        {
+                            ScaledWidth = (uint)(turned ? fit.PixelHeight : fit.PixelWidth),
+                            ScaledHeight = (uint)(turned ? fit.PixelWidth : fit.PixelHeight),
+                            InterpolationMode = BitmapInterpolationMode.Fant
+                        };
+                        return (await decoder.GetSoftwareBitmapAsync(BitmapPixelFormat.Bgra8, BitmapAlphaMode.Premultiplied, transform,
+                            ExifOrientationMode.RespectExifOrientation, ColorManagementMode.ColorManageToSRgb).AsTask(ct), fit);
+                    }
+                    catch
+                    {
+                        pictureMemory.Return(fit.Bytes);
+                        throw;
+                    }
+                }
+                throw new MailException("unavailable");
+            }, ct);
+        }
+        finally { pictureDecodes.Release(); }
+    }
+
+    private StackPanel OfferImages(Letter row, LetterPictures set)
+    {
+        var disclosure = Theme.Text("Loading remote images can tell the sender that you opened this message, and when. " +
+            "Spoke can’t recognize every tracker.", Theme.Secondary);
+        disclosure.TextWrapping = TextWrapping.Wrap;
+        var status = Theme.Text("", Theme.Secondary);
+        status.TextWrapping = TextWrapping.Wrap;
+        AutomationProperties.SetLiveSetting(status, AutomationLiveSetting.Polite);
+
+        // A click that arrives after the reader moved on must not allow anything.
+        Button Choice(string label, string id, Func<Task> run)
+        {
+            var button = Action(label, () => ShowsPictures(row, set) ? run() : Task.CompletedTask, quiet: true);
+            AutomationProperties.SetAutomationId(button, id);
+            return button;
+        }
+        async Task Allow(Func<Mail, Task<ReaderImageSettings>> save)
+        {
+            var store = mail;
+            // Ask before saving, so that leaving in the meantime ends it.
+            set.Request.AskAllowed();
+            await save(store);
+            if (closing || store != mail) return;
+            // Other messages in this conversation can have the same sender.
+            RefreshPictures();
+        }
+        var once = Choice("Load images once", "LoadImagesOnce", () =>
+        {
+            set.Request.AskOnce();
+            return LoadPictures(row, set);
+        });
+        Button? sender = null;
+        TextBlock? sites = null;
+        if (set.Layout.Sender is string address)
+        {
+            sender = Choice("Always load from sender", "AlwaysLoadImagesFromSender", () => Allow(store => store.AllowImageSender(row.Message)));
+            string scope = $"“Always load from sender” covers {address} and only the sites used in this message.";
+            AutomationProperties.SetHelpText(sender, scope);
+            ToolTipService.SetToolTip(sender, scope);
+            sites = Theme.Text(scope, Theme.Secondary);
+            sites.TextWrapping = TextWrapping.Wrap;
+        }
+        var always = Choice("Always load in this account", "AlwaysLoadImagesInAccount",
+            () => Allow(store => store.AlwaysLoadImages(row.Message.AccountId, true)));
+        var retry = Choice("Try again", "RetryImages", () =>
+        {
+            foreach (var slot in set.Slots.Where(slot => slot.Item.Remote && slot.Failed))
+            {
+                slot.Failed = false;
+                slot.Describe(slot.Item.Description(row.Message.Body));
+            }
+            set.Request.AskAllowed();
+            return LoadPictures(row, set);
+        });
+        var choices = sender == null ? Line(once, always) : Line(once, sender, always);
+        var panel = sites == null ? Column(4, disclosure, choices, status, retry) : Column(4, disclosure, choices, sites, status, retry);
+        AutomationProperties.SetName(panel, "Remote images");
+        set.Offer = new(panel, disclosure, choices, sender, sites, always, status, retry);
+        UpdateOffer(row, set, loading: false);
+        return panel;
+    }
+
+    private void UpdateOffer(Letter row, LetterPictures set, bool loading)
+    {
+        if (set.Privacy is { } privacy) SetNote(privacy, row.Message.PrivacyNotice(set.RemoteShown));
+        if (set.Offer is not { } offer) return;
+        int waiting = set.Slots.Count(slot => slot.Item.Remote && slot.Waiting);
+        int failed = set.Slots.Count(slot => slot.Item.Remote && slot.Failed);
+        bool focused = HasFocus(offer.Panel);
+        bool ask = waiting > 0 && !set.Stale;
+        offer.Disclosure.Visibility = offer.Choices.Visibility = Shown(ask);
+        // Loading once is enough when this message is already allowed but nobody opened it yet, and the only choice in spam and trash.
+        bool lasting = set.Policy?.OffersLasting == true;
+        offer.Always.Visibility = Shown(lasting);
+        if (offer.Sender != null) offer.Sender.Visibility = Shown(lasting);
+        if (offer.Sites != null) offer.Sites.Visibility = Shown(lasting && ask);
+        SetNote(offer.Status, set.Stale ? "This message changed. Reopen the conversation to load its images." : loading ? "Loading images…"
+            : failed == 0 ? "" : failed == 1 ? "One image couldn’t be loaded." : $"{failed} images couldn’t be loaded.");
+        offer.Retry.Visibility = Shown(failed > 0 && !loading && !set.Stale);
+        offer.Panel.Visibility = Shown(ask || offer.Status.Text.Length > 0);
+        // The button that was used can be gone now.
+        if (focused && !HasFocus(offer.Panel)) Enter(reading);
+    }
+
+    private async Task<UIElement> ImageSettings(Account account)
+    {
+        const string always = "Always load remote images", detail =
+            "Loading them can tell senders that you opened a message, and when. Spoke can’t recognize every tracker. Spam and trash always ask.";
+        var store = mail;
+        ReaderImageSettings saved;
+        try { saved = await store.ReaderImages(account.Id); }
+        catch (MailException e) { return SettingGroup("Reading", Setting(always, Explain(e))); }
+
+        var group = SettingGroup("Reading", Toggle(always, saved.Always, on => store.AlwaysLoadImages(account.Id, on), detail));
+        if (saved.Senders.Length == 0) return group;
+        var senders = Column(12);
+        foreach (var address in saved.Senders.Order(StringComparer.OrdinalIgnoreCase))
+            senders.Children.Add(Setting(address, "", Action("Remove", "Stop loading remote images from " + address, async () =>
+            {
+                await store.RemoveImageSender(account.Id, address);
+                if (store == mail && !closing) await ShowSettings();
+            })));
+        group.Children.Add(Column(8, Theme.Text("Always load from these senders"),
+            Theme.Text("Only from the sites in the message where you allowed each one.", Theme.Secondary),
+            new ScrollViewer { Content = senders, MaxHeight = 320, Padding = new(0, 0, 16, 0) }));
+        return group;
+    }
+}

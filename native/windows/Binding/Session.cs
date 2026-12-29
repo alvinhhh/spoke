@@ -84,8 +84,8 @@ public sealed class Vault(string root, Func<byte[], byte[], byte[]> protect, Fun
         }
     }
 
-    // Only connected mail owns these two names. Sample model keys and rotation markers
-    // share the directory and can have the same prefix.
+    // Only connected mail owns these two names, so they also show whose model keys can go. Those of a
+    // sample mailbox share the directory. The sign-in goes last, to find the rest again after an interruption.
     internal void ForgetOrphans(Account[] accounts)
     {
         var live = accounts.Select(a => AccountHash(a.Id)).ToHashSet(StringComparer.Ordinal);
@@ -96,7 +96,11 @@ public sealed class Vault(string root, Func<byte[], byte[], byte[]> protect, Fun
                 var name = Path.GetFileName(file);
                 if (name.Length <= 64 || name[64..] is not (".dpapi" or ".dpapi.inbox") ||
                     name.AsSpan(0, 64).IndexOfAnyExcept("0123456789ABCDEF") >= 0 || live.Contains(name[..64])) continue;
-                try { File.Delete(file); }
+                try
+                {
+                    foreach (var model in Directory.EnumerateFiles(root, name[..64] + ".dpapi.model*")) File.Delete(model);
+                    File.Delete(file);
+                }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { } // Retry on next open.
             }
         }
@@ -234,20 +238,19 @@ public sealed record Session(Mail Mail, Account[] Accounts, bool Sample)
         {
             var accounts = sample ? await mail.Sample() : await mail.Accounts();
             if (!Valid(accounts, sample)) throw new MailException("wrongAccount");
-            if (sample)
-                foreach (var account in accounts)
-                {
-                    // An inaccessible model key must not prevent reading mail. A pending rotation
-                    // still blocks key reads, and cleanup will run again on the next open.
-                    try { await mail.Models(account, vault).Reconcile(); }
-                    catch (Exception e) when (e is IOException or UnauthorizedAccessException or MailException) { }
-                }
-            else
+            if (!sample)
             {
                 // Rust owns mail.lock exclusively. Finish before publishing the handle to
                 // sign-in, while no other process or window can register a mailbox.
                 try { await Task.Run(() => vault.ForgetOrphans(accounts)); }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+            }
+            foreach (var account in accounts)
+            {
+                // An inaccessible model key must not prevent reading mail. A pending rotation
+                // still blocks key reads, and cleanup will run again on the next open.
+                try { await mail.Models(account, vault).Reconcile(); }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException or MailException) { }
             }
             return new(mail, accounts, sample);
         }
@@ -298,7 +301,7 @@ public sealed partial class Mail
                     // Once mail.lock can pass to another process, only the next
                     // connected open can safely decide which credentials to delete.
                     lock (gate)
-                        if (closing == null) vault.ForgetSignIn(account.Id);
+                        if (closing == null) vault.Forget(account.Id);
                 });
             }
             finally { await reload(); }

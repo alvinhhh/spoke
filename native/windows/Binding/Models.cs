@@ -42,6 +42,11 @@ public sealed record Message(string AccountId, string Id, string ThreadId, strin
     public bool? CanReplyAll { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWriting)]
     public MessageLinks WebLinks { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public MessagePictures? Pictures { get; init; }
+    // False for mail stored before Spoke noted where its pictures go.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool ImagesScanned { get; init; }
     public override string ToString() => "Message(<redacted>)";
 
     public AttachmentVersion? FileAt(int index) =>

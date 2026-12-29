@@ -188,7 +188,7 @@ internal class Mailbox(
     }
     val device get() = engine.device
     val writerInstallation by lazy { WriterInstallation(scope) }
-    val endpoints = engine.endpoints.takeIf { sample }
+    val endpoints = engine.endpoints
     val opens = OpenActivityPages(engine, scope)
     val recentOpens get() = opens.mail
     val tracking = TrackingPages(host, engine.tracking, scope, opens::settingsChanged)
@@ -263,6 +263,14 @@ internal class Mailbox(
         try { action() }
         catch (e: CancellationException) { throw e }
         catch (e: Exception) { notice = Notice(e.description()) }
+    }
+
+    fun imagePreferences(owner: Account, source: ThreadVisit? = null) = ImagePreferences(engine, owner) {
+        scope.isActive && !removing && account(owner.id) == owner && owner.sample == sample &&
+            if (source == null) place == Place.Settings
+            else visible && place == Place.Mail && visit === source && source.key.accountId == owner.id &&
+                (filter == null || filter == owner.id) && editor == null && setup == null && labeling == null &&
+                contactPreview == null
     }
 
     val inboxCounts = InboxCountStore(engine::inboxCounts)

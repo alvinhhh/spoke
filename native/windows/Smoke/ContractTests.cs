@@ -1507,6 +1507,9 @@ internal static class ContractTests
         vault.SaveAppearance(new(Compact: true));
         vault.StoreEndpoint(Work.Id, "model", [3]);
         vault.BeginEndpointChange(Work.Id);
+        // A sample mailbox has model keys but no sign-in.
+        vault.StoreEndpoint("fictional", "model", [3]);
+        vault.BeginEndpointChange("fictional");
         string[] keep = ["sample.dpapi", "mail.dpapi", new string('Z', 64) + ".dpapi",
             new string('A', 64) + ".dpapi.backup", new string('B', 63) + ".dpapi.inbox"];
         foreach (var name in keep) File.WriteAllBytes(Path.Combine(root, name), [9]);
@@ -1529,9 +1532,10 @@ internal static class ContractTests
             await Fails("unauthorized", () => Task.FromResult(vault.Load(Work.Id)));
             That(!vault.TracksInbox(Work) && !vault.TracksInbox(trackingOnly), "Also recover after only the token was deleted");
             That(vault.Load(Home.Id) is [2] && vault.TracksInbox(Home), "Keep the other mailbox");
-            That(vault.EndpointChangePending(Work.Id), "Keep the pending model change");
-            vault.EndEndpointChange(Work.Id);
-            That(vault.EndpointKey(Work.Id, "model") is [3] && vault.LoadAppearance().Compact &&
+            That(!vault.EndpointChangePending(Work.Id) && vault.EndpointKey(Work.Id, "model") == null, "Model keys go with the removed mailbox");
+            That(vault.EndpointChangePending("fictional"), "Keep the pending model change of a sample");
+            vault.EndEndpointChange("fictional");
+            That(vault.EndpointKey("fictional", "model") is [3] && vault.LoadAppearance().Compact &&
                 keep.All(name => File.ReadAllBytes(Path.Combine(root, name)) is [9]), "Only exact mailbox credential names");
         }
         script.On("accounts", _ => Array.Empty<Account>());
@@ -1546,7 +1550,8 @@ internal static class ContractTests
         vault.Save(Home.Id, [2], default);
         vault.RememberTracking(Work, true);
         vault.RememberTracking(Home, true);
-        vault.StoreEndpoint(Work.Id, "sample", [3]);
+        vault.StoreEndpoint(Work.Id, "model", [3]);
+        vault.StoreEndpoint(Home.Id, "model", [6]);
         int stopped = 0, reloaded = 0;
         var script = new Script().On("remove", _ => throw new MailException("unsent"));
         await using var mail = new Mail(script);
@@ -1563,13 +1568,13 @@ internal static class ContractTests
         await Fails("storage", () => Remove());
         script.On("accounts", _ => new[] { Sample });
         await Fails("storage", () => Remove());
-        That(stopped == 0 && reloaded == 0 && vault.Load(Work.Id) is [1] && vault.TracksInbox(Work),
+        That(stopped == 0 && reloaded == 0 && vault.Load(Work.Id) is [1] && vault.TracksInbox(Work) && vault.EndpointKey(Work.Id, "model") is [3],
             "A refusal, failed list or still-connected mailbox keeps its sign-in");
         script.On("remove", r => throw new MailException(Field<bool>(r, "discardUnsent") ? "storage" : "unsent"))
             .On("accounts", _ => new[] { Home });
         await Fails("storage", () => Remove(true));
         await Fails("unauthorized", () => Task.FromResult(vault.Load(Work.Id)));
-        That(stopped == 1 && reloaded == 1 && !vault.TracksInbox(Work) && vault.EndpointKey(Work.Id, "sample") is [3] &&
+        That(stopped == 1 && reloaded == 1 && !vault.TracksInbox(Work) && vault.EndpointKey(Work.Id, "model") == null && vault.EndpointKey(Home.Id, "model") is [6] &&
             vault.Load(Home.Id) is [2] && vault.TracksInbox(Home), "Reload after committed removal and report the original failure");
 
         vault.Save(Work.Id, [4], default);

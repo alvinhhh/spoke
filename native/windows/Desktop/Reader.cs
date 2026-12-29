@@ -121,6 +121,7 @@ internal sealed partial class Workspace
         Place(readerPane, commands, 0);
         Place(readerPane, reading, 1);
         Place(readerPane, edge, 2);
+        WatchPictures();
         UpdateCommands();
     }
 
@@ -357,6 +358,7 @@ internal sealed partial class Workspace
     private void MarkViewed()
     {
         if (!MailShown || !(panes || detail) || shown?.Thread is not ThreadKey key || !ReadingThread(mail, key)) return;
+        RefreshPictures();
         var messages = viewed.Take(key);
         if (messages.Length == 0 || !look.MarkReadWhenOpened) return;
         var store = mail;
@@ -1109,19 +1111,25 @@ internal sealed partial class Workspace
         yield return ReaderMetadata("To " + string.Join(", ", message.To));
         if (message.Cc.Length > 0) yield return ReaderMetadata("Cc " + string.Join(", ", message.Cc));
         if (message.Bcc is { Length: > 0 } hidden) yield return ReaderMetadata("Bcc " + string.Join(", ", hidden));
+        var set = row.Pictures = composer == null && message.ReaderPictures() is { } layout ? new LetterPictures(layout) : null;
         var notice = message.PrivacyNotice();
         if (notice.Length > 0)
         {
             var privacy = Theme.Text(notice, Theme.Secondary);
             privacy.TextWrapping = TextWrapping.Wrap;
+            if (set != null) set.Privacy = privacy;
             yield return privacy;
         }
-        row.Body = BodyText(message, composer == null ? row : null, out bool canReview, body);
+        if (set?.Layout.Items.Any(item => item.Remote) == true) yield return OfferImages(row, set);
+        bool canReview;
+        row.Body = set != null ? PictureBody(row, set, out canReview, body) : BodyText(message, composer == null ? row : null, out canReview, body);
         UpdateHighlight(row);
         yield return row.Body;
-        if (composer == null && !sample && shown?.Thread is ThreadKey key && message.Labels.Contains("spoke:body-unavailable") &&
-            Scope.FirstOrDefault(a => a.Id == key.AccountId) is Account owner && Mail.CanLoadMessage(owner, key, message))
-            yield return LoadMessageAction(row, key);
+        if (composer == null && !sample && shown?.Thread is ThreadKey key && Scope.FirstOrDefault(a => a.Id == key.AccountId) is Account owner)
+        {
+            if (Mail.CanLoadMessage(owner, key, message)) yield return LoadMessageAction(row, key);
+            else if (Mail.CanFindImages(owner, key, message)) yield return LoadMessageAction(row, key, images: true);
+        }
         if (composer == null && canReview)
             yield return ReviewLinksButton(row);
         foreach (var attachment in AttachmentRows(message)) yield return attachment;
@@ -1207,10 +1215,9 @@ internal sealed partial class Workspace
         var body = Theme.Text("");
         body.IsTextSelectionEnabled = true;
         body.TextWrapping = TextWrapping.Wrap;
-        body.FontSize = 15;
-        body.LineHeight = 24;
-        body.Margin = new(0, 10, 0, 4);
-        FontFamily? code = null, quote = null;
+        body.FontSize = BodySize;
+        body.LineHeight = BodyLine;
+        body.Margin = BodyMargin;
         Hyperlink? link = null;
         int? previous = null;
         var parts = ReaderBody.PartsFor(message, row != null, prepared, out canReview);
@@ -1228,33 +1235,44 @@ internal sealed partial class Workspace
                 link = index is int i && row != null ? ReviewLink(row, body, message.WebLinks, i) : null;
                 if (link != null) body.Inlines.Add(link);
             }
-            var run = new TextRun { Text = text };
-            if ((style & BodyRun.Heading) != 0)
-            {
-                run.FontSize = body.FontSize * 1.25;
-                run.FontWeight = FontWeights.SemiBold;
-            }
-            if ((style & BodyRun.Bold) != 0) run.FontWeight = FontWeights.Bold;
-            if ((style & BodyRun.Italic) != 0) run.FontStyle = Windows.UI.Text.FontStyle.Italic;
-            if ((style & BodyRun.Monospace) != 0) run.FontFamily = code ??= new FontFamily("Consolas");
-            else if ((style & BodyRun.Quote) != 0) run.FontFamily = quote ??= new FontFamily("Georgia");
-            (link?.Inlines ?? body.Inlines).Add(run);
+            (link?.Inlines ?? body.Inlines).Add(BodyPart(text, style));
         }
         return body;
     }
 
+    private const double BodySize = 15, BodyLine = 24;
+    private static readonly Thickness BodyMargin = new(0, 10, 0, 4);
+    private FontFamily? code, quote;
+
+    private TextRun BodyPart(string text, int style)
+    {
+        var run = new TextRun { Text = text };
+        if ((style & BodyRun.Heading) != 0)
+        {
+            run.FontSize = BodySize * 1.25;
+            run.FontWeight = FontWeights.SemiBold;
+        }
+        if ((style & BodyRun.Bold) != 0) run.FontWeight = FontWeights.Bold;
+        if ((style & BodyRun.Italic) != 0) run.FontStyle = Windows.UI.Text.FontStyle.Italic;
+        if ((style & BodyRun.Monospace) != 0) run.FontFamily = code ??= new FontFamily("Consolas");
+        else if ((style & BodyRun.Quote) != 0) run.FontFamily = quote ??= new FontFamily("Georgia");
+        return run;
+    }
+
     private void UpdateHighlight(Letter row)
     {
-        if (row.Body is not TextBlock body) return;
+        var highlighters = row.Body is TextBlock plain ? plain.TextHighlighters : (row.Body as RichTextBlock)?.TextHighlighters;
+        if (highlighters == null) return;
         var match = shown?.Thread is ThreadKey key ? shown.Match?.InBody(key, row.Message) : null;
         if (row.Highlight == match) return;
         row.Highlight = match;
-        body.TextHighlighters.Clear();
+        highlighters.Clear();
         if (match is { } hit)
         {
             var highlight = new Microsoft.UI.Xaml.Documents.TextHighlighter();
-            highlight.Ranges.Add(new() { StartIndex = hit.Start, Length = hit.Length });
-            body.TextHighlighters.Add(highlight);
+            var (start, length) = row.Pictures is { } set ? PictureLayout.Highlight(set.Placed, hit.Start, hit.Length) : (hit.Start, hit.Length);
+            highlight.Ranges.Add(new() { StartIndex = start, Length = length });
+            highlighters.Add(highlight);
         }
     }
 

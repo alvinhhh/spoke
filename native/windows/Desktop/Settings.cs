@@ -326,7 +326,7 @@ internal sealed partial class Workspace
             await TrackingSetting(account),
             await WritingSettings(account, state.LocalAI));
         if (WindowsWriter.Packaged) writing.Children.Add(await OnDeviceSetting(account));
-        if (account.Sample) writing.Children.Add(await EndpointSetting(account));
+        writing.Children.Add(await EndpointSetting(account));
         if (account.Sample) writing.Children.Add(ChatGptSetting(account));
 
         var inbox = SettingGroup("Inbox");
@@ -342,6 +342,7 @@ internal sealed partial class Workspace
         var content = Column(24);
         if (attention) content.Children.Add(urgent);
         content.Children.Add(inbox);
+        content.Children.Add(await ImageSettings(account));
         content.Children.Add(writing);
         if (access.Count > 0) content.Children.Add(SettingGroup("Account", Line([.. access])));
 

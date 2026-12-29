@@ -290,8 +290,8 @@ private val Outbox.actionLabel: String
             vm.device?.let { DeviceModelSettings(it, vm.accounts, vm.writerInstallation) }
             if (vm.sample) PairingLine { pairing = true }
             vm.endpoints?.let { client ->
-                Section("Composer endpoints")
-                vm.accounts.filter { it.sample }.forEach { account -> EndpointSettings(client, account) }
+                Section(if (vm.sample) "Composer endpoints" else "Local composer endpoints")
+                vm.accounts.filter { it.sample == vm.sample }.forEach { account -> EndpointSettings(client, account) }
             }
             Section("Delivery tracking")
             vm.accounts.forEach { TrackingLine(vm, it) { tracked = it.id } }
@@ -393,6 +393,7 @@ private val Account.access get() = when {
             if (account.provider.standard) vm.connectServers(account) else vm.signIn(activity!!, account.provider, account)
         }) { Text("Sign in again") }
         AccessReview(vm, account, ready)
+        ImageSettingsButton(vm, account, ready)
         TextButton(enabled = ready, onClick = { vm.removal = Removal(account, unsent = false) }) { Text("Remove account") }
     }
 }

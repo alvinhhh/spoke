@@ -19,7 +19,8 @@ private const val DRAFT_PAGE_SIZE = 200
 
 internal fun Message.canLoad(account: Account) =
     !account.sample && accountId == account.id && accountId.isNotBlank() && threadId.isNotBlank() && id.isNotBlank() &&
-        folder.isNotBlank() && folder != "drafts" && "spoke:body-unavailable" in labels &&
+        folder.isNotBlank() && folder != "drafts" &&
+        ("spoke:body-unavailable" in labels || needsImageRefresh()) &&
         (revision.isNotBlank() || account.provider.standard && revision.isEmpty())
 
 /** Enforce the wire limit in Unicode scalars, even for a malformed response. */
@@ -171,6 +172,37 @@ internal class Engine internal constructor(
         put("threadId", threadId)
         put("email", email)
     }.checkedThread(ThreadKey(source.accountId, threadId))
+    suspend fun imageSettings(accountId: String) = request<ImageSettings>("readerImages") {
+        account(accountId); put("action", "status")
+    }
+    /** The engine decides from the stored message, including its folder and the sites its images use. */
+    suspend fun imagePolicy(message: Message) = request<ImagePolicy>("readerImages") {
+        val pictures = message.pictures ?: throw MailError("conflict")
+        if (pictures.version.isBlank()) throw MailError("conflict")
+        account(message.accountId); put("action", "policy")
+        put("messageId", message.id); put("version", pictures.version)
+    }
+    suspend fun setMailboxImages(accountId: String, always: Boolean) = request<ImageSettings>("readerImages", edits) {
+        account(accountId); put("action", "setMailbox"); put("always", always)
+    }
+    suspend fun allowImageSender(message: Message) = request<ImageSettings>("readerImages", edits) {
+        val pictures = message.pictures ?: throw MailError("conflict")
+        if (pictures.sender.isNullOrBlank() || pictures.version.isBlank()) throw MailError("conflict")
+        account(message.accountId); put("action", "allowSender")
+        put("messageId", message.id); put("version", pictures.version)
+    }
+    suspend fun removeImageSender(accountId: String, sender: String) = request<ImageSettings>("readerImages", edits) {
+        account(accountId); put("action", "removeSender"); put("sender", sender)
+    }
+    suspend fun readerImage(message: Message, index: Int, once: Boolean) = request<ImageData>("readerImages") {
+        val pictures = message.pictures ?: throw MailError("conflict")
+        val item = pictures.items.getOrNull(index) ?: throw MailError("conflict")
+        if (pictures.version.isBlank() || once && !item.remote) throw MailError("conflict")
+        account(message.accountId); put("action", "load")
+        put("messageId", message.id); put("version", pictures.version)
+        put("index", index); put("once", once)
+    }
+
     private fun JsonObjectBuilder.file(message: Message, index: Int, info: AttachmentInfo) {
         account(message.accountId); put("messageId", message.id); put("index", index); put("fileVersion", info.version)
     }
@@ -426,8 +458,8 @@ internal class Engine internal constructor(
         }
     }
 
-    // Only the sample store has an endpoint vault.
     val device = deviceRuntime?.let { DevicePermissions(this, it) }
+    // The endpoint vault is separate from mailbox sign-in credentials.
     val endpoints = endpointKeys?.let { Endpoints(this, it, io) }
     suspend fun deviceModel(id: String, action: String, fields: JsonObjectBuilder.() -> Unit) =
         request<JsonElement>("deviceModel", if (action == "consent") edits else null) {

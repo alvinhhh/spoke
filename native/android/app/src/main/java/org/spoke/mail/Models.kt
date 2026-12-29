@@ -108,6 +108,7 @@ internal val Account.usesGmailSenders get() = !sample && provider == Provider.gm
     val attachmentInfo: List<AttachmentInfo?> = emptyList(),
     val webLinks: List<WebLink> = emptyList(),
     val canReplyAll: Boolean? = null,
+    val pictures: ReaderPictures? = null, val imagesScanned: Boolean = false,
 ) {
     override fun toString() = "Message(<redacted>)"
     val sender get() = senderName.ifBlank { from }

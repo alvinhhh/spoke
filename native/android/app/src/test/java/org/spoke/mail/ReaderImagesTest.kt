@@ -1,0 +1,303 @@
+package org.spoke.mail
+
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.*
+import org.junit.Assert.*
+import org.junit.Test
+
+class ReaderImagesTest {
+    private val owner = Account("work", Provider.gmail, "me@example.org", "Me", emptyList(), "", false)
+    private val message = Message(owner.id, "id", "thread", from = "lee@example.org", senderName = "Lee",
+        to = listOf(owner.email), cc = emptyList(), subject = "Review", body = "🌻abc\n> quote", at = 123,
+        unread = false, starred = false, folder = "inbox", labels = emptyList(), attachments = emptyList(), revision = "rev")
+    private val local = ReaderPicture(2, "flower", false)
+    private val remote = ReaderPicture(5, "sample", true)
+    private val pictures = ReaderPictures("v1", message.from, listOf(local, remote))
+    private val blocked = ImagePolicy(allowed = false, onceOnly = false)
+    private val allowed = ImagePolicy(allowed = true, onceOnly = false)
+    private val onceOnly = ImagePolicy(allowed = false, onceOnly = true)
+    private val illustrated = message.copy(pictures = pictures, imagesScanned = true)
+
+    @Test fun olderMessagesAreEligibleForTargetedRefreshOnlyWhenNeeded() {
+        val legacy = Json.decodeFromString<Message>(Json.encodeToString(message))
+        assertNull(legacy.pictures)
+        assertFalse(legacy.imagesScanned)
+        assertFalse(legacy.canLoad(owner))
+        assertFalse(legacy.copy(remoteImages = 1, suspectedTrackers = 1).canLoad(owner))
+        for (candidate in listOf(legacy.copy(remoteImages = 2, suspectedTrackers = 1),
+            legacy.copy(attachments = listOf(Attachment("file", "IMAGE/PNG; name=photo.png"))))) {
+            assertTrue(candidate.canLoad(owner))
+            assertFalse(candidate.copy(imagesScanned = true).canLoad(owner))
+            assertFalse(candidate.copy(pictures = pictures).canLoad(owner))
+            assertFalse(candidate.copy(folder = "drafts").canLoad(owner))
+            assertFalse(candidate.canLoad(owner.copy(id = "personal")))
+            assertFalse(candidate.canLoad(owner.copy(sample = true)))
+        }
+        assertFalse(legacy.copy(attachments = listOf(Attachment("f.png", "image/svg+xml"))).canLoad(owner))
+        assertEquals(illustrated, Json.decodeFromString<Message>(Json.encodeToString(illustrated)))
+    }
+
+    @Test fun offsetsRespectUtf16QuotesAndLinksAndKeepOriginalOrdinals() {
+        val body = AnnotatedString.Builder(message.body).apply {
+            addLink(LinkAnnotation.Clickable("review-0") {}, 2, 5)
+        }.toAnnotatedString()
+        val mail = message.copy(pictures = pictures.copy(items = listOf(9, 5, 1, 2, -1, 2, 3, 999).map { remote.copy(offset = it) }))
+        assertEquals(listOf(3, 5, 1), mail.visiblePictures(body.subSequence(0, 5), true).map { it.index })
+        assertEquals(listOf(3, 5, 1, 0), mail.visiblePictures(body, false).map { it.index })
+        assertTrue(mail.copy(folder = "drafts").visiblePictures(body, false).isEmpty())
+        assertTrue(mail.copy(labels = listOf("spoke:body-unavailable")).visiblePictures(body, false).isEmpty())
+        val empty = illustrated.copy(body = "", pictures = pictures.copy(items = listOf(local.copy(offset = 0))))
+        assertEquals(1, empty.visiblePictures(AnnotatedString(""), false).size)
+    }
+
+    @Test fun persistentAccessAndEmbeddedLoadsNeverUseTheOnceFlag() {
+        for (policy in listOf(null, blocked, allowed, onceOnly)) for (once in listOf(true, false)) {
+            assertEquals(ImageAccess.Normal, local.access(policy, once))
+        }
+        assertEquals(ImageAccess.Normal, remote.access(allowed, false))
+        assertEquals(ImageAccess.Normal, remote.access(allowed, true))
+    }
+
+    @Test fun remoteImagesStayBlockedWithoutAnAnswerAndInSpamOrTrash() {
+        for (policy in listOf(null, blocked, onceOnly, ImagePolicy(allowed = true, onceOnly = true))) {
+            assertEquals(ImageAccess.Blocked, remote.access(policy, false))
+            assertEquals(ImageAccess.Once, remote.access(policy, true))
+        }
+    }
+
+    @Test fun largeImagesAreRejectedOrSubsampledBeforeAllocation() {
+        assertNull(imageSample(Int.MAX_VALUE, Int.MAX_VALUE, 1))
+        assertNull(imageSample(0, 40, 1))
+        assertNull(imageSample(8000, 8000, 1))
+        assertEquals(1, imageSample(1024, 1024, 1))
+        assertEquals(4, imageSample(4096, 4096, 1))
+        assertEquals(8, imageSample(1024, 1024, 64))
+        assertEquals(16, imageSample(16384, 1, 1))
+    }
+
+    @Test fun versionedRequestsNeverSendImageSourcesOrTrustAnArbitrarySender() = runBlocking {
+        val fake = FakeEngine()
+        val engine = Engine(fake, 1)
+        fake.answers["readerImages"] = Json.parseToJsonElement("""{"always":false,"senders":["lee@example.org"]}""")
+        assertEquals(listOf(message.from), engine.imageSettings(owner.id).senders)
+        engine.setMailboxImages(owner.id, true)
+        engine.allowImageSender(illustrated)
+        engine.removeImageSender(owner.id, message.from)
+        policy(fake, allowed = false, onceOnly = true)
+        engine.imagePolicy(illustrated).let { assertFalse(it.allowed); assertTrue(it.onceOnly) }
+        assertTrue(runCatching { engine.imagePolicy(message) }.isFailure)
+        assertTrue(runCatching { engine.imagePolicy(illustrated.copy(pictures = pictures.copy(version = ""))) }.isFailure)
+        fake.answers["readerImages"] = Json.parseToJsonElement("""{"data":"AQ=="}""")
+        assertEquals("AQ==", engine.readerImage(illustrated, 0, false).data)
+        engine.readerImage(illustrated, 1, true)
+        engine.readerImage(illustrated, 1, false)
+        assertTrue(runCatching { engine.readerImage(illustrated, 0, true) }.isFailure)
+        assertTrue(runCatching { engine.readerImage(illustrated, 2, false) }.isFailure)
+        assertTrue(runCatching { engine.allowImageSender(illustrated.copy(pictures = pictures.copy(sender = null))) }.isFailure)
+        val expected = listOf(
+            """"action":"status"""", """"action":"setMailbox","always":true""",
+            """"action":"allowSender","messageId":"id","version":"v1"""",
+            """"action":"removeSender","sender":"lee@example.org"""",
+            """"action":"policy","messageId":"id","version":"v1"""",
+            """"action":"load","messageId":"id","version":"v1","index":0,"once":false""",
+            """"action":"load","messageId":"id","version":"v1","index":1,"once":true""",
+            """"action":"load","messageId":"id","version":"v1","index":1,"once":false""",
+        ).map { Json.parseToJsonElement("""{"op":"readerImages","accountId":"work",$it}""") }
+        assertEquals(expected, fake.operations("readerImages"))
+        engine.close()
+    }
+
+    @Test fun staleAndBlockedRequestsDoNotLoadOrPublishSettings() = runBlocking {
+        val fake = FakeEngine()
+        val engine = Engine(fake, 1)
+        fake.answers["readerImages"] = Json.parseToJsonElement("""{"always":true,"senders":[]}""")
+        var active = true
+        val prefs = ImagePreferences(engine, owner) { active }
+        prefs.allow(illustrated.copy(accountId = "other"))
+        assertNull(prefs.load(illustrated, 0, ImageAccess.Normal) { false })
+        assertNull(prefs.load(illustrated, 1, ImageAccess.Normal) { true })
+        assertNull(prefs.load(illustrated, 1, ImageAccess.Blocked) { true })
+        active = false
+        prefs.setAlways(true)
+        assertNull(prefs.load(illustrated, 1, ImageAccess.Once) { true })
+        assertTrue(fake.operations("readerImages").isEmpty())
+        var checks = 0
+        val leaving = ImagePreferences(engine, owner) { ++checks == 1 }
+        leaving.status()
+        assertNull(leaving.settings)
+        assertEquals(1, fake.operations("readerImages").size)
+        engine.close()
+    }
+
+    /** One reply serves every action, because the fake answers by operation. */
+    private fun policy(fake: FakeEngine, allowed: Boolean, onceOnly: Boolean) {
+        fake.answers["readerImages"] = buildJsonObject {
+            put("allowed", allowed); put("onceOnly", onceOnly)
+            put("always", true); putJsonArray("senders") { add(message.from) }
+            put("data", "")
+        }
+    }
+    private fun FakeEngine.actions() = operations("readerImages").map { it.getValue("action").jsonPrimitive.content }
+
+    @Test fun accountAndSenderListsNeverGrantAMessageAccess() = runBlocking {
+        val fake = FakeEngine()
+        val engine = Engine(fake, 1)
+        val prefs = ImagePreferences(engine, owner) { true }
+        policy(fake, allowed = false, onceOnly = false)
+        prefs.status()
+        assertTrue(prefs.settings!!.always)
+        assertTrue(prefs.check(illustrated) { true })
+        assertFalse(prefs.policy(illustrated)!!.automatic)
+        prefs.load(illustrated, 1, ImageAccess.Normal) { true }
+        assertEquals(listOf("status", "policy"), fake.actions())
+        // An explicit request, an embedded picture and an allowed message each load, with the right flag.
+        prefs.load(illustrated, 1, ImageAccess.Once) { true }
+        prefs.load(illustrated, 0, ImageAccess.Normal) { true }
+        policy(fake, allowed = true, onceOnly = false)
+        prefs.check(illustrated) { true }
+        prefs.load(illustrated, 1, ImageAccess.Normal) { true }
+        val loads = fake.operations("readerImages").filter { it["action"] == JsonPrimitive("load") }
+        assertEquals(listOf(true, false, false), loads.map { it.getValue("once").jsonPrimitive.boolean })
+        engine.close()
+    }
+
+    @Test fun policyBelongsToOneVersionOfOneMessageInThisAccount() = runBlocking {
+        val fake = FakeEngine()
+        val engine = Engine(fake, 1)
+        policy(fake, allowed = true, onceOnly = false)
+        val prefs = ImagePreferences(engine, owner) { true }
+        prefs.check(illustrated) { true }
+        assertTrue(prefs.policy(illustrated)!!.automatic)
+        for (other in listOf(message, illustrated.copy(id = "other"), illustrated.copy(accountId = "other"),
+            illustrated.copy(folder = "spam"), illustrated.copy(folder = "trash"),
+            illustrated.copy(pictures = pictures.copy(version = "v2")))) {
+            assertNull(prefs.policy(other))
+            assertNull(prefs.load(other, 1, ImageAccess.Normal) { true })
+        }
+        assertEquals(listOf("policy"), fake.actions())
+        engine.close()
+    }
+
+    @Test fun onlyAnOpenMessageAsksAndLateAnswersAreDropped() = runBlocking {
+        val fake = FakeEngine()
+        val engine = Engine(fake, 1)
+        policy(fake, allowed = true, onceOnly = false)
+        val prefs = ImagePreferences(engine, owner) { true }
+        assertTrue(prefs.check(illustrated) { false })
+        assertTrue(prefs.check(illustrated.copy(accountId = "other")) { true })
+        assertTrue(ImagePreferences(engine, owner) { false }.check(illustrated) { true })
+        assertTrue(ImagePreferences(engine, owner.copy(sample = true)) { true }.check(illustrated) { true })
+        assertTrue(fake.actions().isEmpty())
+        var checks = 0
+        assertTrue(prefs.check(illustrated) { ++checks == 1 })
+        assertNull(prefs.policy(illustrated))
+        assertEquals(listOf("policy"), fake.actions())
+        engine.close()
+    }
+
+    @Test fun aFailedCheckBlocksImagesAgain() = runBlocking {
+        val fake = FakeEngine()
+        val engine = Engine(fake, 1)
+        policy(fake, allowed = true, onceOnly = false)
+        val prefs = ImagePreferences(engine, owner) { true }
+        prefs.check(illustrated) { true }
+        fake.failures["readerImages"] = "storage"
+        assertFalse(prefs.check(illustrated) { true })
+        assertNull(prefs.policy(illustrated))
+        engine.close()
+    }
+
+    @Test fun revokingWhileLoadingInvalidatesQueuedOnceAndLatePolicyReplies() = runBlocking {
+        val fake = FakeEngine()
+        policy(fake, allowed = true, onceOnly = false)
+        val loading = CompletableDeferred<Unit>()
+        val checking = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        val engine = Engine(object : Bridge by fake {
+            override fun call(handle: Long, requestId: Long, json: String): String {
+                val answer = fake.call(handle, requestId, json)
+                when (Json.parseToJsonElement(json).jsonObject["action"]?.jsonPrimitive?.content) {
+                    "load" -> loading.complete(Unit)
+                    "policy" -> checking.complete(Unit)
+                    else -> return answer
+                }
+                runBlocking { withTimeout(5000) { resume.await() } }
+                return answer
+            }
+        }, 1)
+        val reader = ImagePreferences(engine, owner) { true }
+        val settings = ImagePreferences(engine, owner) { true }
+        val first = async { reader.load(illustrated, 1, ImageAccess.Once) { true } }
+        val check = async { reader.check(illustrated) { true } }
+        try {
+            withTimeout(5000) { loading.await(); checking.await() }
+            val queued = async(start = CoroutineStart.UNDISPATCHED) {
+                reader.load(illustrated, 1, ImageAccess.Once) { true }
+            }
+            settings.remove(message.from)
+            resume.complete(Unit)
+            assertNull(first.await())
+            assertNull(queued.await())
+            check.await()
+            assertNull(reader.policy(illustrated))
+            assertEquals(1, fake.actions().count { it == "load" })
+        } finally {
+            resume.complete(Unit)
+            engine.close()
+        }
+    }
+
+    @Test fun failedLoadRetriesOnlyWhileStillOpenAndPermitted() = runBlocking {
+        val fake = FakeEngine()
+        val engine = Engine(fake, 1)
+        policy(fake, allowed = true, onceOnly = false)
+        val reader = ImagePreferences(engine, owner) { true }
+        reader.check(illustrated) { true }
+        fake.failures["readerImages"] = "storage"
+        assertNull(reader.load(illustrated, 1, ImageAccess.Normal) { true })
+        fake.failures.clear()
+        reader.load(illustrated, 1, ImageAccess.Normal) { false }
+        reader.load(illustrated, 1, ImageAccess.Normal) { true }
+        assertEquals(listOf("policy", "load", "load"), fake.actions())
+        ImagePreferences(engine, owner.copy(id = "other")) { true }.setAlways(false)
+        assertTrue(reader.policy(illustrated)!!.automatic)
+        fake.loseReply.add("readerImages")
+        ImagePreferences(engine, owner) { true }.setAlways(false)
+        assertNull(reader.policy(illustrated))
+        reader.load(illustrated, 1, ImageAccess.Normal) { true }
+        reader.load(illustrated, 0, ImageAccess.Normal) { true }
+        assertEquals(listOf("setMailbox", "setMailbox", "load"), fake.actions().takeLast(3))
+        assertEquals(JsonPrimitive(0), fake.operations("readerImages").last()["index"])
+        engine.close()
+    }
+
+    @Test fun savedChoicesNeedAKnownPolicyAndTriggerANewCheck() = runBlocking {
+        val fake = FakeEngine()
+        val engine = Engine(fake, 1)
+        val prefs = ImagePreferences(engine, owner) { true }
+        policy(fake, allowed = false, onceOnly = true)
+        prefs.allow(illustrated)
+        prefs.check(illustrated) { true }
+        prefs.allow(illustrated)
+        prefs.status()
+        assertEquals(listOf("policy", "status"), fake.actions())
+        assertEquals(0, prefs.changes)
+        policy(fake, allowed = false, onceOnly = false)
+        prefs.check(illustrated) { true }
+        prefs.allow(illustrated)
+        assertEquals("allowSender", fake.actions().last())
+        assertEquals(1, prefs.changes)
+        // The reply can be lost after the choice was saved.
+        fake.failures["readerImages"] = "storage"
+        prefs.setAlways(true)
+        assertTrue(prefs.failed)
+        assertEquals(2, prefs.changes)
+        engine.close()
+    }
+}

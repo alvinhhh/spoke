@@ -107,7 +107,7 @@ internal class Spoke : Application(), Host {
             stores[false] ?: run {
                 val vault = Vault(this@Spoke, false)
                 val key = try { vault.databaseKey() } catch (_: Exception) { throw MailError("storage") }
-                Engine.open(vault.store, key, deviceRuntime = writer).also { stores[false] = it }
+                Engine.open(vault.store, key, endpointKeys = vault.endpointKeys, deviceRuntime = writer).also { stores[false] = it }
             }
         }
     }

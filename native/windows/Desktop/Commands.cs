@@ -180,7 +180,7 @@ internal sealed partial class Workspace
             (VirtualKey.O, true) when composer?.Session.Current.ThreadId != null => ShowOriginal,
             (VirtualKey.H, true) when composer?.Session.Current.ThreadId != null => ShowConversation,
             (VirtualKey.L, true) when composer != null && WindowsWriter.Packaged => WriteOnDevice,
-            (VirtualKey.M, true) when composer?.Account.Sample == true => AskModel,
+            (VirtualKey.M, true) when composer != null => AskModel,
             (VirtualKey.Enter, false) when composer != null => Send,
             (VirtualKey.Enter, true) when composer?.Session.CanSendAndDone == true => SendAndDone,
             _ => null
@@ -454,7 +454,7 @@ internal sealed partial class Workspace
                 if (inReply) commands.Insert(0, ("Back to reply", "Enter or R", () => BackToReply(open)));
             }
             if (WindowsWriter.Packaged) commands.Insert(2, ("Write on this PC…", "Ctrl+Shift+L", WriteOnDevice));
-            if (composer.Account.Sample) commands.Insert(2, ("Ask a model…", "Ctrl+Shift+M", AskModel));
+            commands.Insert(2, (AskModelLabel(composer.Account) + "…", "Ctrl+Shift+M", AskModel));
             commands.Insert(2, ("Read receipt and tracked image", "", Do(composer.ShowChoices)));
         }
         else if (DraftCommand(rows) is { } open)

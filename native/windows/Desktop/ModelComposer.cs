@@ -222,7 +222,7 @@ internal sealed partial class Workspace
 
     private async Task AskModel()
     {
-        if (closing || finishing || composer is not { Account.Sample: true } open || dialog != null || open.ModelProgress.IsOpen) return;
+        if (closing || finishing || composer is not { } open || dialog != null || open.ModelProgress.IsOpen) return;
         var session = open.Session;
         session.Capture();
         var original = session.Current;
@@ -245,11 +245,13 @@ internal sealed partial class Workspace
             if (!Current()) return;
             if (!saved.Enabled || saved.Endpoint == null)
             {
-                Notify("Set up a model endpoint for this sample mailbox in Settings first.");
+                Notify(open.Account.Sample ? "Set up a model endpoint for this sample mailbox in Settings first."
+                    : "Set up a local model server for this mailbox in Settings first.");
                 return;
             }
-            var choice = await ChooseWritingTask("Ask a model", $"{ProviderName(saved.Endpoint)} · {saved.Endpoint.Model}",
-                "Use fictional text only. Write can include the subject and conversation excerpts. Other tasks use the message alone.");
+            var choice = await ChooseWritingTask(AskModelLabel(open.Account), $"{ProviderName(saved.Endpoint)} · {saved.Endpoint.Model}",
+                (open.Account.Sample ? "Use fictional text only. " : "") +
+                "Write can include the subject and conversation excerpts. Other tasks use the message alone.");
             if (choice is not (var chosen, var instruction) || !Current()) return;
 
             await session.Flush();
@@ -265,7 +267,7 @@ internal sealed partial class Workspace
             content.Children.Add(Theme.Text("Prompt", Theme.Strong));
             content.Children.Add(ModelText(preview.Prompt));
             content.Children.Add(Theme.Text("Check both inputs for private text. Canceling after submission can’t undo transmission or charges."));
-            var approval = await ApproveModel("Review model request", "Send once", content);
+            var approval = await ApproveModel(open.Account, "Review model request", "Send once", content);
             if (approval == null || !Current(preview.ExpiresAt)) return;
 
             void StopRequest()
@@ -312,7 +314,7 @@ internal sealed partial class Workspace
             open.Body.Focus(FocusState.Programmatic);
         }
         catch (Exception) when (!Active()) { }
-        catch (MailException e) { Notify(ModelError(e), InfoBarSeverity.Error); }
+        catch (MailException e) { Notify(ModelError(e, open.Account), InfoBarSeverity.Error); }
         finally
         {
             // The request ID revokes both an in-flight call and any proposal it created.

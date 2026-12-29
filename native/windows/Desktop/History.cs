@@ -18,7 +18,9 @@ internal sealed partial class Workspace
         public Message Message { get; set; } = message;
         public Disclosure? Fold { get; } = fold;
         public ReplyControls? Actions { get; set; }
-        public TextBlock? Body { get; set; }
+        // Text alone, or text with pictures in it.
+        public FrameworkElement? Body { get; set; }
+        public LetterPictures? Pictures { get; set; }
         public MatchRange? Highlight { get; set; }
         // A search links the matching disclosure and the latest message in both directions.
         public (ReadingLink Kind, Flow Line, Button Jump)? Navigation { get; set; }
@@ -251,6 +253,7 @@ internal sealed partial class Workspace
         if (!keepDetails)
         {
             row.Body = null;
+            row.Pictures = null;
             row.Highlight = null;
             // Leave the navigation beside the heading even when the message folds away.
             int keep = row.Navigation == null ? 1 : 2;

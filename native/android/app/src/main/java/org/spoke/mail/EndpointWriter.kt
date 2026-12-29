@@ -4,13 +4,18 @@ import androidx.compose.foundation.text.input.TextFieldState
 import androidx.compose.runtime.*
 import kotlinx.coroutines.*
 
-internal fun Throwable.endpointProblem() = when (code) {
-    "invalid" -> "Check the endpoint, model and input. Use fictional text only."
-    "endpointOff" -> "Choose a composer endpoint in Settings first."
-    "endpointKey", "unauthorized" -> "Check the API key in composer endpoint settings."
+internal fun Throwable.endpointProblem(account: Account) = when (code) {
+    "invalid" -> if (account.sample) "Check the endpoint, model and input. Use fictional text only."
+        else "Check the local service address, model and input."
+    "endpointOff" -> if (account.sample) "Choose a composer endpoint in Settings first."
+        else "Choose a local composer endpoint in Settings first."
+    "endpointKey", "unauthorized" -> if (account.sample) "Check the API key in composer endpoint settings."
+        else "Check the local service key in Settings."
     "endpointVault" -> "Couldn’t replace the saved key. Reopen settings before trying again."
-    "offline" -> "Couldn’t reach the endpoint. Check the address and connection."
-    "denied" -> "Access denied. Check the sample mailbox and provider permissions."
+    "offline" -> if (account.sample) "Couldn’t reach the endpoint. Check the address and connection."
+        else "Check that the service is running on this Android device at the selected address."
+    "denied" -> if (account.sample) "Access denied. Check the sample mailbox and provider permissions."
+        else "Use a local model on this device at a loopback address such as 127.0.0.1 or [::1]."
     "rateLimited" -> "Provider limit reached. Try again later."
     "conflict", "unavailable" -> "The request expired, changed or is unavailable. Start a new preview."
     else -> "Couldn’t complete the endpoint operation. Check settings and try again."
@@ -48,7 +53,7 @@ internal class EndpointWriter(
         work = scope.launch {
             try { block() }
             catch (e: CancellationException) { throw e }
-            catch (e: Exception) { ensureActive(); invalidate(e.endpointProblem()) }
+            catch (e: Exception) { ensureActive(); invalidate(e.endpointProblem(account)) }
         }
     }
 

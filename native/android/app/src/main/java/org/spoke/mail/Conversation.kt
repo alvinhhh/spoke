@@ -130,6 +130,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
             if (vm.visit === visit) visit?.acknowledgeMessages(visible)
         }
     }
+    val images = remember(vm, visit, account) { visit?.takeIf { it.key == key }?.let { vm.imagePreferences(account, it) } }
     var backToMatch by rememberSaveable(visit, matchId, earlier) { mutableStateOf(false) }
     var revealId by remember(visit, matchId, earlier) { mutableStateOf<String?>(null) }
     val more = remember(key) { MoreState() }
@@ -238,9 +239,13 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                     else -> null
                 }
                 key(visit) {
+                    val inView = remember(list, message.id) {
+                        derivedStateOf { list.layoutInfo.visibleItemsInfo.any { it.key == "message:" + message.id } }
+                    }
                     MessageView(vm, visit?.takeIf { it.key == key }, message, clock, open = matched || hidden + index >= latest, label = label,
                         hit = if (matched) visit?.hit?.bodyHit(key, message) else null,
-                        reveal = revealId == message.id, onRevealed = { revealId = null })
+                        reveal = revealId == message.id, onRevealed = { revealId = null },
+                        images = images, inView = { inView.value })
                 }
             }
             if (draftOnly == null) preparedReply(vm, vm.writing, key, clock)
@@ -642,7 +647,8 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
 }
 
 @Composable private fun MessageView(vm: Mailbox, visit: ThreadVisit?, message: Message, clock: Clock, open: Boolean, label: String?, hit: SearchHighlight?,
-                                    reveal: Boolean, onRevealed: () -> Unit) {
+                                    reveal: Boolean, onRevealed: () -> Unit, images: ImagePreferences? = null,
+                                    inView: () -> Boolean = { false }) {
     var showBody by rememberSaveable(message.id) { mutableStateOf(open) }
     val partial = "spoke:body-unavailable" in message.labels
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
@@ -686,8 +692,11 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
             }
         }
         if (expanded) {
-            if (partial) IncompleteMessage(vm, visit, message)
-            if (message.remoteImages > 0 || message.suspectedTrackers > 0) {
+            if (partial || (visit != null && message.needsImageRefresh() && vm.canLoadMessage(visit, message))) {
+                LoadMessage(vm, visit, message, partial)
+            }
+            if (message.suspectedTrackers > 0 || message.remoteImages > 0 &&
+                (images == null || partial || message.pictures?.items?.none { it.remote } != false)) {
                 Text(if (message.suspectedTrackers > 0) "Possible tracking image blocked" else "Remote images blocked",
                     Modifier.padding(horizontal = Edge, vertical = 3.dp), color = quiet, style = type.bodySmall)
             }
@@ -708,7 +717,13 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
                     review.show(vm.visit, vm.messages, index)
                 } ?: highlighted
             }
-            MessageText(content, Modifier.padding(horizontal = Edge).padding(top = 4.dp, bottom = 12.dp))
+            if (images == null || partial || message.pictures == null || message.folder == "drafts") {
+                MessageText(content, Modifier.padding(horizontal = Edge).padding(top = 4.dp, bottom = 12.dp))
+            } else key(images, message.id, message.revision, message.pictures) {
+                IllustratedBody(images, message, content, quote.isNotEmpty() && !quoted) {
+                    inView() && showBody && showQuote == quoted && vm.messages.singleOrNull { it.id == message.id } == message
+                }
+            }
             if (quote.isNotEmpty()) TextButton(onClick = { showQuote = !quoted }, Modifier.padding(horizontal = Edge - 12.dp)) {
                 Text(if (quoted) "Hide quoted text" else "Show quoted text", Modifier.weight(1f, fill = false).padding(end = 4.dp))
                 Disclosure(quoted)
@@ -719,7 +734,7 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
     }
 }
 
-@Composable private fun IncompleteMessage(vm: Mailbox, visit: ThreadVisit?, message: Message) {
+@Composable private fun LoadMessage(vm: Mailbox, visit: ThreadVisit?, message: Message, partial: Boolean) {
     if (visit == null || !vm.canLoadMessage(visit, message)) {
         Problem("This message could not be read completely.", Modifier.padding(horizontal = Edge))
         return
@@ -731,10 +746,14 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
     Column(Modifier.padding(horizontal = Edge).semantics { liveRegion = LiveRegionMode.Polite }) {
         if (problem != null) Problem(problem)
         FlowRow(verticalArrangement = Arrangement.Center, itemVerticalAlignment = Alignment.CenterVertically) {
-            if (problem == null) Text("Message incomplete", color = MaterialTheme.colorScheme.onSurfaceVariant,
+            if (partial && problem == null) Text("Message incomplete", color = MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodyMedium)
             TextButton(onClick = { vm.loadMessage(visit, message) }, enabled = !busy) {
-                Text(if (busy && target != null) "Loading message…" else "Load message")
+                Text(when {
+                    busy && target != null -> "Loading message…"
+                    partial -> "Load message"
+                    else -> "Refresh message for images"
+                })
             }
         }
     }

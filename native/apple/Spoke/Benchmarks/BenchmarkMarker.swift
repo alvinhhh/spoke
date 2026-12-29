@@ -80,14 +80,15 @@ private final class PaintMonitor: PlatformView {
         #else
         // UIKit often pre-renders a row before attaching it or while its
         // ancestors are still fading in. A visible cell need not draw again.
+        let creation = BenchmarkTiming.now
         let display = CADisplayLink(target: self, selector: #selector(displayed))
         #endif
         drawn = DispatchTime.now().uptimeNanoseconds
         BenchmarkTiming.signpost("Marker draw", serial)
         link = display
         display.add(to: .main, forMode: .common)
-        #if os(macOS)
         trace = DisplayTrace(creationNs: creation, registeredNs: BenchmarkTiming.now)
+        #if os(macOS)
         // Observe the edges of the wait without posting work that wakes the loop.
         // Reading the thread clock separately distinguishes CPU use from wall time.
         cpuStart = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
@@ -154,7 +155,11 @@ private final class PaintMonitor: PlatformView {
     @objc private func displayed(_ display: CADisplayLink) {
         guard display === link, window != nil else { return }
         #if os(iOS)
-        guard visibleInWindow() else { return }
+        if trace?.firstCheckNs == nil { trace?.firstCheckNs = BenchmarkTiming.now }
+        guard visibleInWindow() else {
+            trace?.hiddenCallbacks += 1
+            return
+        }
         #endif
         let callback = BenchmarkTiming.now
         #if os(macOS)
@@ -193,12 +198,12 @@ private final class PaintMonitor: PlatformView {
     func stop() {
         link?.invalidate()
         link = nil
+        trace = nil
         #if os(macOS)
         observers.forEach { CFRunLoopObserverInvalidate($0) }
         observers.removeAll(keepingCapacity: true)
         waitingSince = nil
         cpuStart = nil
-        trace = nil
         #endif
     }
 }
@@ -214,6 +219,8 @@ struct DisplayTrace: Encodable {
         let predictedNs: UInt64?
     }
     let creationNs, registeredNs: UInt64
+    var firstCheckNs: UInt64?
+    var hiddenCallbacks = 0
     var beforeWaitNs: UInt64?
     var runLoop: Loop?
     var rejected = [Rejected]()

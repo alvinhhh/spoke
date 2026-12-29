@@ -1507,6 +1507,10 @@ final class Workspace {
 
     func finishThreadRead(_ response: Result<[MailMessage], Error>, for key: MailKey, generation: Int) {
         guard !Task.isCancelled, generation == messageGeneration, key == selection else { return }
+        #if SPOKE_BENCHMARK
+        let started = BenchmarkTiming.now
+        defer { InboxBenchmark.shared.applied(key, from: started) }
+        #endif
         pendingRead = nil
         #if os(macOS)
         releaseReaderFrame()

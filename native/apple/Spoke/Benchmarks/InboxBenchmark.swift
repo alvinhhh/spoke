@@ -23,12 +23,17 @@ final class InboxBenchmark {
         }
     }
 
+    private struct Interval: Encodable {
+        let startNs, endNs: UInt64
+    }
+
     private struct Sample: Encodable {
         let name: String
         let serial, trial: Int
         let startNs, dispatchNs, drawNs, callbackNs, visibleNs, refreshNs: UInt64
         let predictedNs: UInt64
         let display: DisplayTrace?
+        let applyThread, pushReader: Interval?
         let calls: [BenchmarkTiming.Call]
     }
     private struct Load: Codable {
@@ -156,6 +161,8 @@ final class InboxBenchmark {
     @ObservationIgnored private var ran = false
     @ObservationIgnored private var complete: CheckedContinuation<BenchmarkFrame, Error>?
     @ObservationIgnored private var samples = [Sample]()
+    @ObservationIgnored private var applyThread: Interval?
+    @ObservationIgnored private var pushReader: Interval?
     @ObservationIgnored private var load = [Load]()
     @ObservationIgnored private var loadError = false
     @ObservationIgnored private var baseline: Window?
@@ -169,6 +176,21 @@ final class InboxBenchmark {
     func requested(_ content: BenchmarkContent) -> Int? {
         pending?.matches(content) == true ? serial : nil
     }
+
+    func applied(_ key: MailKey, from start: UInt64) {
+        let end = BenchmarkTiming.now
+        guard applyThread == nil, BenchmarkTiming.serial == serial,
+              requested(.message(key)) != nil else { return }
+        applyThread = Interval(startNs: start, endNs: end)
+    }
+
+    #if os(iOS)
+    func pushed(_ key: MailKey?, from start: UInt64) {
+        let end = BenchmarkTiming.now
+        guard let key, pushReader == nil, requested(.message(key)) != nil else { return }
+        pushReader = Interval(startNs: start, endNs: end)
+    }
+    #endif
 
     func displayed(_ number: Int, frame: BenchmarkFrame) {
         guard number == serial, let resume = complete else { return }
@@ -192,6 +214,8 @@ final class InboxBenchmark {
         else { start = try await pause(model) }
         serial += 1
         let id = serial
+        applyThread = nil
+        pushReader = nil
         let deadline = Task {
             try? await Task.sleep(for: .seconds(20))
             if !Task.isCancelled && serial == id {
@@ -240,7 +264,8 @@ final class InboxBenchmark {
                               dispatchNs: dispatched - start, drawNs: frame.draw - start,
                               callbackNs: frame.callback - start, visibleNs: frame.target - start,
                               refreshNs: frame.refresh, predictedNs: frame.predicted,
-                              display: frame.trace, calls: calls))
+                              display: frame.trace, applyThread: applyThread,
+                              pushReader: pushReader, calls: calls))
     }
 
     private func settled(_ model: Workspace, _ condition: () -> Bool) async throws {

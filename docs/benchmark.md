@@ -151,7 +151,13 @@ All raw times are nanoseconds. `startNs` is absolute uptime. `dispatchNs`, `draw
 | replyToDraw | Last required reply to marker draw, including main-actor scheduling, model updates and view work. This is an upper bound on that portion of rendering. |
 | drawToTarget | Marker draw to predicted presentation. |
 
-The CSV splits the last interval into `drawToCallbackNs` and `callbackToTargetNs`. On Mac, the optional `display` record uses absolute uptime. It records when display-link creation began, when registration finished and any callbacks rejected for an invalid or expired target. `firstCallbackWaitNs` starts after registration. `drawToWaitNs` is blank if the main run loop never reached its pre-sleep observer before the first callback. Older traces without `runLoop` observed waits through the first accepted callback. These observations overlap. They don’t change the score or establish when pixels appeared.
+For thread opens, the CSV splits `replyToDrawNs` into the wait for the main actor (`replyToMainNs`), time applying the response (`applyThreadNs`) and time from that update to marker draw (`appliedToDrawNs`). On iOS, `pushStartNs` measures from input to the start of navigation. `pushReaderNs` measures the synchronous call to push the reader. It can overlap the engine request when the reader opens with a loading view. Count it separately.
+
+The CSV splits the last interval into `drawToCallbackNs` and `callbackToTargetNs`. The optional `display` record uses absolute uptime. It records when display-link creation began, when registration finished and any callbacks rejected for an invalid or expired target. `firstCallbackWaitNs` starts after registration.
+
+On iOS, `firstCheckWaitNs` measures from registration to the first visibility check. `visibilityWaitNs` runs from that check until the first callback that passes it, including the cost of checking visibility. `hiddenCallbacks` counts the callbacks that failed the visibility check.
+
+On Mac, `drawToWaitNs` is blank if the main run loop never reached its pre-sleep observer before the first callback. Older traces without `runLoop` observed waits through the first accepted callback. These observations overlap. They don’t change the score or establish when pixels appeared.
 
 From registration to the first callback, even if the callback was late, `runLoopWaitNs` sums completed waits between the main loop’s before-wait and after-wait observers. `runLoopWakeCount` counts those pairs. `mainThreadCpuNs` measures CPU time on the main thread over the same interval. A zero means the clock or observers recorded zero. A blank means the measurement was unavailable. Scheduling delays and blocking can leave wall time unaccounted for.
 

@@ -1,22 +1,22 @@
 # Verification matrix
 
-29 December 2026. The five private packages use [fb50e278](https://github.com/alvinhhh/spoke/tree/fb50e2788aa332da1556f53fdd031d4937bb3c84). Gmail sign-in and inbox import worked on an earlier Mac build. Outlook sign-in was also confirmed on Mac. Both providers still need to be checked on the packaged builds.
+29 December 2026. The five private packages use [0d059e72](https://github.com/alvinhhh/spoke/tree/0d059e72fbe395abb1896265773328347741cb7f). Gmail sign-in and inbox import worked on an earlier Mac build. Outlook sign-in was also confirmed on Mac. Both providers still need to be checked on the packaged builds.
 
 | Platform | Package | Verified | Still to test |
 |---|---|---|---|
 | macOS arm64 | Developer ID ZIP | Apple notarized the app. Gatekeeper accepted the copy extracted from the ZIP. | Clean install, sign-in, notifications, VoiceOver, latency during sync |
-| iOS arm64 | App Store IPA | Signature, profile, sign-in callbacks and bundled privacy manifest passed inspection. The IPA has not been uploaded. | Physical device, sign-in, locked launch, scheduling, Dynamic Type, VoiceOver, latency |
+| iOS arm64 | App Store IPA | Signature, profile, sign-in callbacks and bundled privacy manifest passed inspection. | Physical device, sign-in, locked launch, scheduling, Dynamic Type, VoiceOver, latency |
 | Android arm64 | Signed APK | The signing certificate matched the Google fingerprint and Microsoft callback. | Installation, upgrade, sign-in, TalkBack, background limits and hardware timing |
-| Windows x64 | Unsigned per-user installer and portable ZIP | All 535 payload files matched. The engine DLL and handoff executable match the SHA-256 hashes from the [Windows MSVC build](https://github.com/alvinhhh/spoke/actions/runs/52599518526/job/162761495194). The installer and uninstaller manifests passed validation. | Clean PC, upgrade, saved credentials, notifications, Narrator, hardware timing |
+| Windows x64 | Unsigned per-user installer and portable ZIP | All 535 payload files matched. The engine DLL and handoff executable match the SHA-256 hashes from the [Windows MSVC build](https://github.com/alvinhhh/spoke/actions/runs/52627916695/job/162858661866). The installer and uninstaller manifests passed validation. | Clean PC, upgrade, saved credentials, notifications, Narrator, hardware timing |
 
 ## Native tests
 
-The [native jobs](https://github.com/alvinhhh/spoke/actions/runs/52622680607) used synthetic mail on 4bfdd463. The installation tests used test registrations. The Rust tests included a local SMTP server and retrieval over IMAP and POP3.
+The [native jobs](https://github.com/alvinhhh/spoke/actions/runs/52627792350) used synthetic mail on 0d059e72. The installation tests used test registrations. The Rust tests included a local SMTP server and retrieval over IMAP and POP3.
 
-- **Mac** — [1,091 tests](https://github.com/alvinhhh/spoke/actions/runs/52622680607/job/162840943403) passed. Return, the command palette and the reply button open the same editor. Tests cover keyboard focus, sender selection, draft recovery and rapid clicks on Done.
-- **iOS** — [88 tests](https://github.com/alvinhhh/spoke/actions/runs/52622680607/job/162840943259) passed in the simulator. The [background save test](../native/apple/MobileTests/InboxFlowTests.swift) adds a Cc address while importing a file. After a restart, Reply asks for recipient review before opening the draft. The test checks the attachment, recipients and final text.
-- **Android** — 1,236 release unit tests and lint passed locally. The [hosted emulator](https://github.com/alvinhhh/spoke/actions/runs/52622680740/job/162840943015) passed 17 distinct tests, including recovery after process termination. On a separate emulator, an earlier signed APK offered to add a Google account when none were on the device.
-- **Windows** — The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52622680607/job/162840942967) passed 416 contract tests and two runs of 464 native tests. The desktop walkthrough covered manual server setup, selecting and clearing multiple messages, Reply, Done and Undo. MSIX registration, installation, repair, downgrade protection and removal passed.
+- **Mac** — [1,094 tests](https://github.com/alvinhhh/spoke/actions/runs/52627792350/job/162858259681) passed. Return, the command palette and the reply button open the same editor. Tests cover keyboard focus, sender selection, draft recovery and rapid clicks on Done.
+- **iOS** — [88 tests](https://github.com/alvinhhh/spoke/actions/runs/52627792350/job/162858259673) passed in the simulator. The [background save test](../native/apple/MobileTests/InboxFlowTests.swift) adds a Cc address while importing a file. After a restart, Reply asks for recipient review before opening the draft. The test checks the attachment, recipients and final text.
+- **Android** — 1,242 release unit tests and lint passed locally. The [hosted emulator](https://github.com/alvinhhh/spoke/actions/runs/52627792229/job/162858259322) passed 17 distinct tests, including recovery after process termination. On a separate emulator, an earlier signed APK offered to add a Google account when none were on the device.
+- **Windows** — The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52627792350/job/162858259268) passed 419 contract tests and two runs of 467 native tests. The desktop walkthrough covered manual server setup, selecting and clearing multiple messages, Reply, Done and Undo. MSIX registration, installation, repair, downgrade protection and removal passed.
 
 The [Windows contact tests](../native/windows/Smoke/ContactTests.cs) cover two contact refreshes during a click on **New message**, with both immediate and delayed cancellation. The composer waits for the current address. Switching tabs cancels the click without an error.
 
@@ -32,7 +32,7 @@ On Mac, selecting Maya’s Work quote and then her Personal invitation changed t
 
 - [Attachment selection](../crates/store/tests/cache.rs) checks the file before saving, even after replacement with the same name and size. The Mac save panel exported the 23-byte quote unchanged. The iPhone simulator and Android emulator showed the same file size and receiving account.
 
-On Linux, [1,700 Rust tests](https://github.com/alvinhhh/spoke/actions/runs/52622680607/job/162840943419), formatting and Clippy passed. Two of the four excluded tests ran separately against [GreenMail](build.md#test-mail-delivery) over TLS. The others cover live sign-in discovery and a subprocess used by the pairing test. All 69 packaging checks and 9 benchmark report tests passed.
+On Linux, [1,702 Rust tests](https://github.com/alvinhhh/spoke/actions/runs/52627792350/job/162858259758), formatting and Clippy passed. Two of the four excluded tests ran separately against [GreenMail](build.md#test-mail-delivery) over TLS. The others cover live sign-in discovery and a subprocess used by the pairing test. All 69 packaging checks and 9 benchmark report tests passed.
 
 A [Gmail history test](../crates/core/src/online/tests/throttle.rs) interrupts a message download twice across a restart. Spoke keeps the headers visible and imports the next message. It retries the missing body later. The test uses a local provider fixture.
 
@@ -79,16 +79,16 @@ The [release harness](benchmark.md) ran three rounds on 50,000 messages split ev
 
 | Load | Layer | Cached thread | Action feedback | First search page |
 |---|---|---:|---:|---:|
-| Idle | Rust | 4.14 | 5.78 | 28.9 |
-| Idle | Binding | 5.54 | 6.98 | 27.7 |
-| Backfill | Rust | 3.84 | 6.35 | 27.9 |
-| Backfill | Binding | 5.22 | 6.26 | 27.9 |
+| Idle | Rust | 3.48 | 5.88 | 26.1 |
+| Idle | Binding | 5.23 | 5.47 | 25.4 |
+| Backfill | Rust | 3.57 | 6.43 | 26.2 |
+| Backfill | Binding | 4.93 | 7.17 | 25.8 |
 
-On 29 December, Rust sources `17bf7341d5cacf3b` ran on an M2 MacBook Air with 24 GB of memory and macOS 27.0. Each layer ran in a separate process. The binding runs committed 1,113 pages during backfill. Peak memory use in the binding tests was 26.5 MiB when idle and 29.0 MiB during backfill.
+On 29 December, Rust sources `e91cc8662ea7a2b0` ran on an M2 MacBook Air with 24 GB of memory and macOS 27.0. Each layer ran in a separate process. The binding runs committed 1,103 pages during backfill. Peak memory use in the binding tests was 24.8 MiB when idle and 28.5 MiB during backfill.
 
-Two earlier runs on 29 December exceeded the host load limit and are excluded.
+An earlier attempt stopped before measurement due to high system load and thermal pressure.
 
-Across ten launches with the store files evicted from the file cache, process start to first page took a median of 25.0 ms and a maximum of 65.5 ms. With those files cached, the median was 12.4 ms and the maximum was 14.0 ms. The program itself stayed cached in both runs.
+Across ten launches with the store files evicted from the file cache, process start to first page took a median of 25.8 ms and a maximum of 33.0 ms. With those files cached, the median was 13.4 ms and the maximum was 15.2 ms. The program itself stayed cached in both runs.
 
 ### macOS
 
@@ -178,6 +178,7 @@ The [Windows benchmark](windows-benchmark.md#windows-desktop-runs) used 50,000 m
 
 | Build | Four-message thread | Done | Undo | Submitted search | Typed search |
 |---|---:|---:|---:|---:|---:|
+| [0d059e72](https://github.com/alvinhhh/spoke/actions/runs/52627791968/job/162858257863) | 26.5–96.3 | 95.1 | 92.1 | 134.9 | 168.7 |
 | [4c5702fb](https://github.com/alvinhhh/spoke/actions/runs/52618107066/job/162825323360) | 30.2–82.9 | 91.5 | 87.7 | 137.3 | 162.9 |
 | [fb50e278](https://github.com/alvinhhh/spoke/actions/runs/52606785464/job/162786438435) | 26.7–92.9 | 92.2 | 89.1 | 158.0 | 166.0 |
 | [f81c9eaa](https://github.com/alvinhhh/spoke/actions/runs/52599451731/job/162763886941) | 30.6–78.7 | 94.5 | 82.9 | 144.3 | 162.1 |
@@ -186,6 +187,8 @@ The [Windows benchmark](windows-benchmark.md#windows-desktop-runs) used 50,000 m
 | [5f9a5a41](https://github.com/alvinhhh/spoke/actions/runs/52578702378/job/162693907675) | 26.2–120.6 | 108.6 | 97.1 | 178.9 | 161.1 |
 | [2c22af19](https://github.com/alvinhhh/spoke/actions/runs/52573503150/job/162672793938) | 49.5–98.2 | 94.0 | 85.6 | 126.6 | 164.4 |
 | [7a66157e](https://github.com/alvinhhh/spoke/actions/runs/52566547825/job/162651138857) | 28.7–94.9 | 95.1 | 82.8 | 128.4 | 167.6 |
+
+On 0d059e72, Done, Undo and search met their targets at idle and during sync. Three measurements were too close to call at the capture rate. The 120-message thread took 60.1–103.5 ms at idle and 33.2–117.6 ms during sync. The 12-message thread took 45.5–102.4 ms at idle.
 
 On 4c5702fb, the 120-message thread spanned 33.0–107.8 ms during sync. At idle, the single-message and 120-message threads also crossed the 100 ms cutoff. Those results are inconclusive. Done, Undo and search met their targets at idle and during sync. Undo restored all 480 conversations. Confirmation of the stored change took up to 343.7 ms at p95.
 
@@ -226,7 +229,7 @@ An [earlier Windows run](https://github.com/alvinhhh/spoke/actions/runs/52262894
 
 ## Release gates
 
-The first public download and App Store submission wait for all four builds. Record the source revision and checksum of each candidate. Verify the installed app, sign-in, inbox sync, reply, Undo, offline recovery and upgrade on each target. Repeat affected checks when a binary changes. A hosted test with development registrations cannot verify the provider callbacks in a signed download.
+Hold public downloads and App Store release until all four builds pass. Use manual release for App Review. Record the source revision and checksum of each candidate. Verify the installed app, sign-in, inbox sync, reply, Undo, offline recovery and upgrade on each target. Repeat affected checks when a binary changes. A hosted test with development registrations cannot verify the provider callbacks in a signed download.
 
 - Google has verified the app branding. Gmail data access is under review. Check [provider registrations](registration.md) and test both providers with approved accounts. Exercise sign-in denial, revoked grants, tenant restrictions, expired cursors, attachments, concurrent draft edits and sender selection. External delivery tests require approval and designated recipients.
 - Verify model access, retention, human access, training settings and consent separately for each permitted route. A successful browser callback grants no permission to forward messages. Keep unsupported routes closed.

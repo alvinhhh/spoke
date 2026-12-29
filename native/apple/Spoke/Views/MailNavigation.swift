@@ -61,7 +61,14 @@ final class MailNavigation: UINavigationController, UINavigationControllerDelega
         changingStack = true
         defer { changingStack = false }
         if reading {
+            #if SPOKE_BENCHMARK
+            let key = model.selection
+            let started = BenchmarkTiming.now
+            #endif
             pushViewController(reader, animated: false)
+            #if SPOKE_BENCHMARK
+            InboxBenchmark.shared.pushed(key, from: started)
+            #endif
         } else {
             popToRootViewController(animated: false)
         }

@@ -142,6 +142,30 @@ def phases(sample, simulator=False):
     return dict(result, visibleNs=visible, refreshNs=refresh)
 
 
+def reader_timing(sample, phases):
+    """Split reply-to-draw. Navigation can start before the engine responds."""
+    result = dict(replyToMainNs=None, applyThreadNs=None, appliedToDrawNs=None,
+                  pushStartNs=None, pushReaderNs=None)
+    start = sample["startNs"]
+    draw = start + sample["drawNs"]
+    for name in ("applyThread", "pushReader"):
+        if name not in sample:
+            continue
+        interval = sample[name]
+        check(sample["name"].startswith("thread.") and isinstance(interval, dict)
+              and {"startNs", "endNs"} <= interval.keys(), "invalid reader interval")
+        begin, end = number(interval, "startNs"), number(interval, "endNs")
+        check(start + sample["dispatchNs"] <= begin <= end <= draw, "reader outside input and draw")
+        if name == "applyThread":
+            reply = draw - phases["replyToDrawNs"]
+            check(reply <= begin, "applied before thread reply")
+            result.update(replyToMainNs=begin - reply, applyThreadNs=end - begin,
+                          appliedToDrawNs=draw - end)
+        else:
+            result.update(pushStartNs=begin - start, pushReaderNs=end - begin)
+    return result
+
+
 def display_timing(sample):
     """Decompose the existing presentation estimate, including any missed deadlines."""
     start = sample["startNs"]
@@ -151,7 +175,8 @@ def display_timing(sample):
                   callbackToTargetNs=sample["visibleNs"] - sample["callbackNs"],
                   linkCreationNs=None, linkRegistrationNs=None, firstCallbackWaitNs=None,
                   drawToWaitNs=None, rejectedCallbacks=None, runLoopWaitNs=None,
-                  runLoopWakeCount=None, mainThreadCpuNs=None)
+                  runLoopWakeCount=None, mainThreadCpuNs=None,
+                  firstCheckWaitNs=None, visibilityWaitNs=None, hiddenCallbacks=None)
     if "display" not in sample:
         return result
     trace = sample["display"]
@@ -171,6 +196,13 @@ def display_timing(sample):
               "invalid rejected callback")
         previous = observed
     first = rejected[0]["callbackNs"] if rejected else callback
+    if "firstCheckNs" in trace:
+        checked = number(trace, "firstCheckNs")
+        check(registered <= checked <= first and "hiddenCallbacks" in trace, "invalid visibility check")
+        result.update(firstCheckWaitNs=checked - registered, visibilityWaitNs=first - checked,
+                      hiddenCallbacks=number(trace, "hiddenCallbacks"))
+    elif "hiddenCallbacks" in trace:
+        check(number(trace, "hiddenCallbacks") == 0, "missing first visibility check")
     if "runLoop" in trace:
         check(trace.get("beforeWaitNs", first) <= first, "wait after the first callback")
         loop = trace["runLoop"]
@@ -230,7 +262,8 @@ def validate(run, smoke=False):
                          busyBeforeDraw=any(left < draw for left, _ in overlapping),
                          commitOverlapNs=sum(min(previous, right) - max(start, left)
                                              for left, right in overlapping),
-                         commitIntervals=json.dumps(overlapping), **display_timing(sample)))
+                         commitIntervals=json.dumps(overlapping), **reader_timing(sample, parts),
+                         **display_timing(sample)))
     if commits:
         check(any(r["trial"] >= 0 and r["busyBeforeDraw"] for r in rows), "no measured commit overlap")
         penultimate = next(r["startNs"] for r in rows if r["trial"] == run["rounds"] - 2)

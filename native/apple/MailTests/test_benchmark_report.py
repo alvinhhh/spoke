@@ -82,6 +82,48 @@ class ReportTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             report.validate(run, True)
 
+    def test_reader_phases_split_only_the_time_after_the_response(self):
+        run = receipt()
+        sample = run["raw"][1]
+        baseline = report.validate(run, True)[1]
+        self.assertIsNone(baseline["replyToMainNs"])
+        # The loading view can appear before the engine returns.
+        sample.update(applyThread=dict(startNs=2170, endNs=2185),
+                      pushReader=dict(startNs=2040, endNs=2100))
+        row = report.validate(run, True)[1]
+        phases = (row["replyToMainNs"], row["applyThreadNs"], row["appliedToDrawNs"])
+        self.assertEqual(phases, (20, 15, 115))
+        self.assertEqual(sum(phases), baseline["replyToDrawNs"])
+        self.assertEqual((row["pushStartNs"], row["pushReaderNs"]), (40, 60))
+        self.assertEqual(row["visibleNs"], baseline["visibleNs"])
+        for begin, end in ((2149, 2150), (2151, 2150), (2151, 2301)):
+            sample["applyThread"] = dict(startNs=begin, endNs=end)
+            with self.assertRaises(ValueError):
+                report.validate(run, True)
+        del sample["applyThread"]
+        run["raw"][0]["pushReader"] = dict(startNs=1050, endNs=1100)
+        with self.assertRaises(ValueError):
+            report.validate(run, True)
+
+    def test_reader_visibility_checks_do_not_move_the_display_target(self):
+        run = receipt()
+        sample = run["raw"][1]
+        trace = dict(creationNs=2299, registeredNs=2301, firstCheckNs=2303, hiddenCallbacks=1,
+                     rejected=[dict(callbackNs=2317, predictedNs=2316)])
+        sample["display"] = trace
+        row = report.validate(run, True)[1]
+        self.assertEqual((row["firstCheckWaitNs"], row["visibilityWaitNs"]), (2, 14))
+        self.assertEqual((row["hiddenCallbacks"], row["rejectedCallbacks"]), (1, 1))
+        self.assertEqual(row["visibleNs"], 400)
+        for change in (dict(firstCheckNs=2300), dict(firstCheckNs=2318), dict(hiddenCallbacks=-1)):
+            sample["display"] = trace | change
+            with self.assertRaises(ValueError):
+                report.validate(run, True)
+        del trace["firstCheckNs"]
+        sample["display"] = trace
+        with self.assertRaises(ValueError):
+            report.validate(run, True)
+
     def test_display_link_diagnostics_keep_the_original_target(self):
         run = receipt()
         baseline = report.validate(run, True)[0]

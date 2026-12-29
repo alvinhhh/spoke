@@ -1,0 +1,85 @@
+name: Android mailbox recovery
+on:
+  push:
+    paths:
+      - 'native/android/**'
+      - 'crates/**'
+      - 'Cargo.*'
+      - 'scripts/build-rust.sh'
+      - '.github/workflows/android-emulator.yml'
+  pull_request:
+    paths:
+      - 'native/android/**'
+      - 'crates/**'
+      - 'Cargo.*'
+      - 'scripts/build-rust.sh'
+      - '.github/workflows/android-emulator.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+concurrency:
+  group: android-recovery-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  emulator:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+          cache-dependency-path: |
+            native/android/**/*.gradle.kts
+            native/android/gradle.properties
+            native/android/gradlew
+      - name: Prepare the Android 15 emulator
+        run: |
+          test -c /dev/kvm
+          if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+            sudo chgrp "$(id -g)" /dev/kvm
+            sudo chmod g+rw /dev/kvm
+          fi
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" "build-tools;36.0.0" "ndk;28.2.13676358" \
+            "emulator" "system-images;android-35;default;x86_64"
+          "$ANDROID_HOME/emulator/emulator" -accel-check
+      - name: Build the x86_64 mail engine
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup target add x86_64-linux-android
+          cargo install cargo-ndk --locked --version 4.1.2
+          scripts/build-rust.sh android-emulator
+          test -s target/x86_64-linux-android/release/libspoke.so
+      - name: Test encrypted mail, drafts, scheduled sends and Android Keystore
+        working-directory: native/android
+        run: |
+          ./gradlew --no-daemon --max-workers=2 -Pspoke.emulatorTests=true :app:pixelApi35DebugAndroidTest \
+            -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect \
+            -Pandroid.testInstrumentationRunnerArguments.class=org.spoke.mail.SampleSmokeTest,org.spoke.mail.RecoverySmokeTest,org.spoke.mail.VaultTest
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree
+          results = Path("app/build/emulator/outputs/androidTest-results")
+          passed = set()
+          for report in results.rglob("TEST-*.xml"):
+              for test in ElementTree.parse(report).iter("testcase"):
+                  if not any(test.find(tag) is not None for tag in ("failure", "error", "skipped")):
+                      passed.add(test.get("name"))
+          required = {
+              "deliveryDeadlinesSurviveReopenAndCancelIndependently",
+              "undoWindowAndRecipientSurviveRescheduling",
+              "pagedInboxUndoAndDraftReopen",
+              "aSecretOnlyOpensForItsOwnMailbox",
+          }
+          if required - passed:
+              raise SystemExit(f"Missing passing instrumented tests: {sorted(required - passed)}")
+          print(f"{len(passed)} distinct instrumented tests passed.")
+          PY

@@ -136,12 +136,17 @@ class RecoverySmokeTest {
         assertEquals(reply.to, queued.toPreview)
         assertTrue(engine.outbox("personal").isEmpty())
 
+        assertEquals(mapOf("work" to queued.due), engine.deliverySchedule())
+        assertEquals(queued.due, engine.status("work").nextSendAt)
+        assertNull(engine.status("personal").nextSendAt)
         val moved = engine.rescheduleSend(queued, end + 3600)
         assertEquals(queued.toPreview, moved.toPreview)
         assertEquals(end + 3600, moved.due)
         reopen()
         assertEquals(listOf(moved), engine.outbox("work"))
+        assertEquals(mapOf("work" to moved.due), engine.deliverySchedule())
         expectError("conflict") { engine.cancelSend(queued) }
+        assertEquals(moved.due, engine.status("work").nextSendAt)
         val restored = engine.cancelSend(moved)
         assertEquals(reply.body, restored.body)
         assertEquals(reply.to, restored.to)
@@ -149,6 +154,32 @@ class RecoverySmokeTest {
         assertEquals(reply.bcc, restored.bcc)
         assertEquals(sender, engine.identity(restored))
         assertTrue(engine.outbox().isEmpty())
+        assertTrue(engine.deliverySchedule().isEmpty())
+        assertNull(engine.status("work").nextSendAt)
+    }
+
+    @Test fun deliveryDeadlinesSurviveReopenAndCancelIndependently() = runBlocking {
+        val later = System.currentTimeMillis() / 1000 + 3600
+        suspend fun schedule(account: String, thread: String, at: Long): Outbox {
+            val draft = engine.compose(account, Mode.reply, thread)
+            val reply = engine.save(draft.copy(
+                body = "Friday works." + draft.body, sendAt = at, revision = draft.revision + 1,
+            ))
+            return engine.queue(reply, engine.identity(reply))
+        }
+        val work = schedule("work", "quote", later)
+        val home = schedule("personal", "weekend", later + 90)
+        reopen()
+        assertEquals(mapOf("work" to later, "personal" to later + 90), engine.deliverySchedule())
+        val first = engine.rescheduleSend(home, later - 60)
+        assertEquals(mapOf("work" to later, "personal" to first.due), engine.deliverySchedule())
+        engine.cancelSend(first)
+        reopen()
+        assertNull(engine.status("personal").nextSendAt)
+        assertEquals(mapOf("work" to work.due), engine.deliverySchedule())
+        assertEquals(work, engine.outbox().single())
+        engine.cancelSend(work)
+        assertTrue(engine.deliverySchedule().isEmpty())
     }
 
     @Test fun sameRecipientKeepsSeparateSendersAndRecoverableDrafts() = runBlocking {

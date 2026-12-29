@@ -87,6 +87,16 @@ JVM tests need neither a device nor the engine. `FakeEngine` keeps the mail from
   -Pandroid.testInstrumentationRunnerArguments.class=org.spoke.mail.SampleSmokeTest,org.spoke.mail.RecoverySmokeTest,org.spoke.mail.VaultTest
 ```
 
+On Linux with KVM, run the same tests on a disposable [Gradle-managed device](https://developer.android.com/studio/test/managed-devices). Install the Android emulator and the API 35 x86_64 default system image first. The debug app uses `org.spoke.mail.devicecheck`, has no provider registrations and writes to `app/build/emulator`.
+
+```sh
+rustup target add x86_64-linux-android
+../../scripts/build-rust.sh android-emulator
+./gradlew -Pspoke.emulatorTests=true :app:pixelApi35DebugAndroidTest \
+  -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect \
+  -Pandroid.testInstrumentationRunnerArguments.class=org.spoke.mail.SampleSmokeTest,org.spoke.mail.RecoverySmokeTest,org.spoke.mail.VaultTest
+```
+
 With the writer build, include both `org.spoke.mail.IsolatedWriterTest` and `org.spoke.mail.SampleSmokeTest` in the instrumentation class list. `IsolatedWriterTest` checks missing and invalid input, process separation and idle cancellation. Model generation, cancellation during inference and the corrected-quote workflow are skipped unless `spokeTestModel=1` is set. With the [exact test model](../../docs/device-model.md#android) at `no_backup/spoke-test.litertlm` in the debug app's private directory, run:
 
 ```sh

@@ -16,6 +16,12 @@ if [ "${SPOKE_CALLBACK_PROBE:-0}" = 1 ]; then
   fi
   opts+=(--features spoke-bridge/callback-probe --target-dir "$PWD/target/probe-rust")
 fi
+if [ "$target" = android-emulator ] && {
+    [ "${SPOKE_BENCHMARK:-0}" != 0 ] || [ "${SPOKE_DISTRIBUTION:-0}" != 0 ]
+}; then
+  echo "The emulator engine is for instrumentation tests only." >&2
+  exit 2
+fi
 if [ "${SPOKE_BENCHMARK:-0}" = 1 ]; then
   opts+=(--features spoke-bridge/benchmark)
   # Never replace libraries linked into normal client builds.
@@ -35,7 +41,9 @@ case "$mode" in
       read -r -a flags <<< "$RUSTFLAGS"
     fi
     flags+=("--remap-path-prefix=$HOME=/home/build" "--remap-path-prefix=$PWD=/source")
-    if [ "$target" = android ]; then flags+=("-Clink-arg=-Wl,-z,max-page-size=16384"); fi
+    case "$target" in
+      android|android-emulator) flags+=("-Clink-arg=-Wl,-z,max-page-size=16384") ;;
+    esac
     CARGO_ENCODED_RUSTFLAGS="$(IFS=$'\x1f'; echo "${flags[*]}")"
     export CARGO_ENCODED_RUSTFLAGS
     ;;
@@ -51,7 +59,7 @@ case "$target" in
     export CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc
     export AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar
     cargo build "${opts[@]}" --target x86_64-pc-windows-gnu -p spoke-handoff ;;
-  android)
+  android|android-emulator)
     export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_HOME:?Set ANDROID_HOME}/ndk/28.2.13676358}"
     export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
     case "$(uname -s)" in
@@ -61,6 +69,8 @@ case "$target" in
     esac
     export PATH="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/$platform/bin:$PATH"
     export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
-    cargo ndk -t arm64-v8a -P 28 build "${opts[@]}" ;;
-  *) echo "Target must be macos, simulator, ios, windows or android" >&2; exit 2 ;;
+    abi=arm64-v8a
+    if [ "$target" = android-emulator ]; then abi=x86_64; fi
+    cargo ndk -t "$abi" -P 28 build "${opts[@]}" ;;
+  *) echo "Target must be macos, simulator, ios, windows, android or android-emulator" >&2; exit 2 ;;
 esac

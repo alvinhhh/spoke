@@ -21,6 +21,14 @@ val msClient = providers.gradleProperty("spoke.microsoftClientId").orNull.orEmpt
 val msSignature = providers.gradleProperty("spoke.microsoftSignature").orNull.orEmpty()
 val distribution = providers.gradleProperty("spoke.distribution").orNull?.toBooleanStrict() ?: false
 val directTest = providers.gradleProperty("spoke.directTest").orNull?.toBooleanStrict() ?: false
+val emulatorTests = providers.gradleProperty("spoke.emulatorTests").orNull?.toBooleanStrict() ?: false
+if (emulatorTests) {
+    require(!distribution && !probing && !benchmarking && !directTest && !withWriter &&
+        !googleRegistered && msClient.isEmpty() && msSignature.isEmpty()) {
+        "Run emulator tests without provider registrations or other build modes."
+    }
+    layout.buildDirectory.set(layout.projectDirectory.dir("build/emulator"))
+}
 if (directTest) {
     require(!distribution && !googleRegistered && msClient.isEmpty() && msSignature.isEmpty() && !probing && !benchmarking) {
         "Use the isolated test package only for IMAP and POP builds without provider registrations."
@@ -49,7 +57,11 @@ android {
     compileSdk = 36
     buildToolsVersion = "36.0.0"
     defaultConfig {
-        applicationId = if (directTest) "org.spoke.mail.imaptest" else "org.spoke.mail"
+        applicationId = when {
+            emulatorTests -> "org.spoke.mail.devicecheck"
+            directTest -> "org.spoke.mail.imaptest"
+            else -> "org.spoke.mail"
+        }
         minSdk = 28
         targetSdk = 36
         // Raise the code with every release: major * 10000 + minor * 100 + patch.
@@ -57,7 +69,7 @@ android {
         versionName = "1.0.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // The engine is built for this ABI only. Other devices refuse the APK instead of opening it without an engine.
-        ndk { abiFilters += "arm64-v8a" }
+        ndk { abiFilters += if (emulatorTests) "x86_64" else "arm64-v8a" }
         buildConfigField("boolean", "GOOGLE_REGISTERED", "$googleRegistered")
         buildConfigField("String", "MS_CLIENT", "\"$msClient\"")
         buildConfigField("String", "MS_SIGNATURE", "\"$msSignature\"")
@@ -73,6 +85,13 @@ android {
     }
     packaging.resources.excludes += setOf("META-INF/DEPENDENCIES", "META-INF/INDEX.LIST")
     testOptions.unitTests.isIncludeAndroidResources = true
+    if (emulatorTests) {
+        testOptions.managedDevices.localDevices.create("pixelApi35") {
+            device = "Pixel 2"
+            apiLevel = 35
+            systemImageSource = "aosp"
+        }
+    }
     // The same synthetic mailboxes as the Rust tests.
     sourceSets["test"].resources.srcDir(rootProject.file("../../fixtures"))
 }
@@ -150,7 +169,17 @@ val cargoJni = tasks.register<Sync>("copyCargoJni") {
     }
     into(layout.buildDirectory.dir("generated/cargoJni"))
 }
-if (!benchmarking && !probing && !staged.exists()) {
+if (emulatorTests) {
+    androidComponents.beforeVariants { if (it.buildType != "debug") it.enable = false }
+    val library = rootProject.file("../../target/x86_64-linux-android/release/libspoke.so")
+    val emulatorJni = tasks.register<Sync>("copyEmulatorJni") {
+        inputs.file(library)
+        from(library) { into("x86_64") }
+        into(layout.buildDirectory.dir("generated/emulatorJni"))
+    }
+    android.sourceSets["main"].jniLibs.setSrcDirs(listOf(emulatorJni.map { it.destinationDir }))
+    tasks.matching { it.name == "mergeDebugJniLibFolders" }.configureEach { dependsOn(emulatorJni) }
+} else if (!benchmarking && !probing && !staged.exists()) {
     android.sourceSets["main"].jniLibs.srcDir(cargoJni.map { it.destinationDir })
     tasks.named("preBuild").configure { dependsOn(cargoJni) }
 }
@@ -273,7 +302,7 @@ tasks.withType<Test>().configureEach {
 }
 
 // Keep JVM tests available without an Android toolchain for Rust.
-if (!probing && !benchmarking) {
+if (!probing && !benchmarking && !emulatorTests) {
     if (distribution) {
         val engine = if (staged.exists()) staged else rootProject.file("../../target/aarch64-linux-android/release/libspoke.so")
         val validate = tasks.register("checkDistributionEngine") {

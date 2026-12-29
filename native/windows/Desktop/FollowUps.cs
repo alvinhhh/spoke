@@ -31,8 +31,8 @@ internal sealed partial class Workspace
     private sealed record ReaderFollowUps(Mail Store, ThreadKey Key, FollowUp[] Items);
     private ReaderFollowUps? readerFollowUps;
 
-    private bool ReadingThread(Mail store, ThreadKey key) =>
-        !closing && store == mail && composer == null && shown?.Thread == key &&
+    private bool ReadingThread(Mail store, ThreadKey key, bool completingEdit = false) =>
+        (!closing || completingEdit) && store == mail && composer == null && shown?.Thread == key &&
         reader.Children.FirstOrDefault() is StackPanel { Tag: ReaderHeading heading } && heading.Thread == key &&
         Scope.Any(a => a.Id == key.AccountId);
 

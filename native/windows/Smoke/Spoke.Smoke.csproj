@@ -9,6 +9,7 @@
     <ProjectReference Include="../Binding/Spoke.Binding.csproj" />
     <Compile Include="../Desktop/ReaderMessages.cs" Link="ReaderMessages.cs" />
     <Compile Include="../Desktop/MailShortcuts.cs" Link="MailShortcuts.cs" />
+    <Compile Include="../Desktop/OutboxEdits.cs" Link="OutboxEdits.cs" />
     <Compile Include="../Desktop/RowDoneClicks.cs" Link="RowDoneClicks.cs" />
   </ItemGroup>
 </Project>

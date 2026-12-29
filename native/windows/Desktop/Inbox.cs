@@ -686,14 +686,16 @@ internal sealed partial class Workspace
         await Load(reset: true, focus: !searching);
     }
 
-    private async Task<bool> CountOutbox()
+    private Task<bool> CountOutbox() => CountOutbox(completingEdit: false);
+
+    private async Task<bool> CountOutbox(bool completingEdit)
     {
         var store = mail;
         var request = outboxReads.Start();
         try
         {
             var outgoing = await store.Outbox();
-            if (store != mail || closing || !outboxReads.Active(request)) return false;
+            if (store != mail || (closing && !completingEdit) || !outboxReads.Active(request)) return false;
             pendingByAccount = outgoing.Where(o => o.State != "submitted").GroupBy(o => o.AccountId).ToDictionary(g => g.Key, g => g.Count());
             var previous = queuedReplies;
             queuedReplies = Outgoing.ReaderReplies(outgoing, When, Now);
@@ -702,7 +704,7 @@ internal sealed partial class Workspace
                 foreach (var (item, entry) in realized)
                     if (entry.Thread is { } key && previous.ContainsKey(key) != queuedReplies.ContainsKey(key))
                         Fill(item, entry);
-            UpdateQueuedReplies();
+            if (!closing) UpdateQueuedReplies();
             ShowOutboxCount();
             return true;
         }

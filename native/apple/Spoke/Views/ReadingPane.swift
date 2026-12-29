@@ -692,11 +692,9 @@ private struct PendingReply: View {
                         Button {
                             guard !cancelling else { return }
                             cancelling = true
-                            Task {
+                            model.editOutbox {
                                 defer { cancelling = false }
-                                do { try await model.restore(first, from: key) }
-                                catch is CancellationError { }
-                                catch { model.show(error) }
+                                try await model.restore(first, from: key)
                             }
                         } label: {
                             Text("Cancel and edit").padding(.horizontal, 6).frame(minHeight: 26)

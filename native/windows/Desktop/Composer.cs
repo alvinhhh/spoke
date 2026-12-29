@@ -1301,8 +1301,6 @@ internal sealed partial class Workspace
             action: "Open Outbox", run: () => OpenSendingOutbox(store, item.AccountId));
     }
 
-    private const string SendUndoUnknown = "Undo status unknown. Check Drafts, Outbox and Sent before sending again.";
-
     // Withdraws first, because the message leaves when its time is up. The editor opens once the list has settled.
     // Canceling keeps the generic confirmation away from a result that was already reported here.
     private async Task TakeBackSend(SendUndo undo, Task refresh)
@@ -1311,13 +1309,13 @@ internal sealed partial class Workspace
         var editor = composer;
         if (closing || store != mail) throw new OperationCanceledException();
         Draft draft;
-        try { draft = await undo.Withdraw(); }
+        try { draft = await outboxEdits.Undo(undo); }
         catch (Exception e) when (e is not (OperationCanceledException or ObjectDisposedException))
         {
             if (closing || store != mail) throw new OperationCanceledException();
             // Retry names the same ticket, so it can't reach a later send of this draft.
             if (undo.CanRetry) throw;
-            Notify(undo.Late ? "Too late to undo. Check Outbox and Sent." : SendUndoUnknown, InfoBarSeverity.Warning,
+            Notify(OutboxEdits.UndoIssue(undo), InfoBarSeverity.Warning,
                 "Open Outbox", () => OpenSendingOutbox(store, undo.Item.AccountId));
             throw new OperationCanceledException();
         }

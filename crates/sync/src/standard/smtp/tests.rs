@@ -39,6 +39,7 @@ struct Server {
     read_limit: Option<usize>,
     fail_final_flush: bool,
     closed_before_dot: bool,
+    cancel_before_dot: bool,
 }
 
 impl Server {
@@ -91,6 +92,13 @@ impl Server {
 }
 
 impl SubmissionStream for &mut Server {
+    fn commit(&mut self) -> Result<()> {
+        if self.cancel_before_dot {
+            return Err(Error::Offline);
+        }
+        Ok(())
+    }
+
     fn read_state(&mut self) -> Result<ReadState> {
         Ok(if !self.unread.is_empty() {
             ReadState::Pending
@@ -619,13 +627,23 @@ fn fragmented_multiline_replies_must_agree_before_delivery_is_settled() {
 }
 
 #[test]
-fn a_failed_final_flush_can_leave_a_complete_message_on_the_server() {
-    let mut server = Server::accepting(OK);
-    server.fail_final_flush = true;
-    assert_eq!(send(&mut server, &draft()), Err(Error::Ambiguous));
-    assert_eq!(server.messages.len(), 1);
-    assert_eq!(server.unread, OK.as_bytes());
-    assert_eq!(&server.commands[7..], ["DATA"]);
+fn after_a_failed_final_flush_only_a_single_valid_answer_settles_the_message() {
+    for (reply, expected) in [
+        (OK, Ok(())),
+        ("451 later\r\n", Err(Error::Server)),
+        ("554 no\r\n", Err(Error::Invalid)),
+        ("", Err(Error::Ambiguous)),
+        ("250 que", Err(Error::Ambiguous)),
+        ("451 later\r\n250 queued\r\n", Err(Error::Ambiguous)),
+        ("250 queued\r\n550 rejected\r\n", Err(Error::Ambiguous)),
+    ] {
+        let mut server = Server::accepting(reply);
+        server.fail_final_flush = true;
+        server.read_limit = Some(1);
+        assert_eq!(send(&mut server, &draft()), expected, "{reply:?}");
+        assert_eq!(server.messages.len(), 1);
+        assert_eq!(&server.commands[7..], ["DATA"]);
+    }
 }
 
 #[test]
@@ -696,6 +714,16 @@ fn an_early_refusal_retains_its_reason_and_stops_before_the_dot() {
             assert_eq!(server.commands.last().unwrap(), "DATA");
         }
     }
+}
+
+#[test]
+fn a_cancel_before_the_dot_leaves_the_submission_incomplete() {
+    let mut server = Server::accepting(OK);
+    server.cancel_before_dot = true;
+    assert_eq!(send(&mut server, &draft()), Err(Error::Offline));
+    assert!(server.messages.is_empty());
+    assert!(server.partial.ends_with(b"\r\n"));
+    assert_eq!(&server.commands[7..], ["DATA"]);
 }
 
 #[test]

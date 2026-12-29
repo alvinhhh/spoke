@@ -17,6 +17,9 @@ uint64_t spoke_open(const char *directory, const char *key_base64);
 uint64_t spoke_open_connected(const char *directory, const char *key_base64);
 char *spoke_call(uint64_t handle, uint64_t request_id, const char *json);
 void spoke_cancel(uint64_t handle, uint64_t request_id);
+/* At final quit only. Zero means the engine is busy. Retry later.
+ * One means no new deliveries can start on this handle. Does not close it. */
+uint8_t spoke_try_stop_delivery(uint64_t handle);
 void spoke_close(uint64_t handle);
 void spoke_free(char *result);
 #ifdef __cplusplus

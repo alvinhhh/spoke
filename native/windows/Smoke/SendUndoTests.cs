@@ -17,6 +17,10 @@ internal static class SendUndoTests
         ("a lost send undo answer restores only a withdrawn draft as sent", LostAnswer),
         ("an unanswered send undo retries the same ticket and never guesses", Unanswered),
         ("a second send undo cannot join the first", Concurrent),
+        ("close waits for Undo or Cancel and edit behind an earlier local write", CloseDuringCancellation),
+        ("close respects the confirmed send time and the imminent send prompt", CloseDuringReschedule),
+        ("close waits for the withdrawal receipt without waiting for sync", CloseDuringRecovery),
+        ("close checks all accepted Outbox changes and ignores a dismissed picker", CloseWithSeveralEdits),
         ("send time choices use calendar days and reject skipped, repeated and elapsed times", TimeChoices),
         ("queued send shortcuts use the original time and avoid clock changes", QueuedTimeChoices),
         ("reader actions identify one future reply in one mailbox", ReaderReplies),
@@ -309,6 +313,162 @@ internal static class SendUndoTests
         await Fails("changed", undo.Withdraw);
         release.Set();
         That((await first).Matches(Letter) && OnlyCancels(engine, 1) && engine.Calls.Length == 1, "The button and the key together withdraw once");
+    }
+
+    private static async Task CloseDuringCancellation()
+    {
+        foreach (bool undo in new[] { true, false })
+        foreach (string? failure in new string?[] { null, "conflict", "storage" })
+        {
+            var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var release = new ManualResetEventSlim();
+            bool withdrawn = false;
+            var engine = new Recorder(new Script().On("tick", _ =>
+            {
+                entered.SetResult();
+                That(release.Wait(TimeSpan.FromSeconds(10)), "Released the edit lane");
+                return null;
+            }).On("cancelSend", _ =>
+            {
+                if (failure != null) throw new MailException(failure);
+                withdrawn = true;
+                return Letter;
+            }).On("outbox", _ => withdrawn ? Array.Empty<Outgoing>() : new[] { Queued }));
+            await using var mail = new Mail(engine);
+            var edits = new OutboxEdits();
+            var tick = mail.Tick();
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var edit = undo ? edits.Undo(new(mail, Queued, Letter, () => Start)) : edits.Cancel(mail, Queued);
+            string? warning = null;
+            async Task Close()
+            {
+                if (await edits.CanClose(() => Task.CompletedTask, async () => (await mail.Outbox()).Length == 0,
+                    issue => warning = issue)) await mail.DisposeAsync();
+            }
+            var close = Close();
+            try
+            {
+                That(!close.IsCompleted && edits.Busy && engine.Calls.Length == 1 && !engine.Closed,
+                    "Close has neither checked imminent sends nor disposed the store while the edit is waiting");
+            }
+            finally { release.Set(); }
+            await tick;
+            if (failure == null) That((await edit).Matches(Letter), "Cancellation returned the queued draft");
+            else await Fails(failure, () => edit);
+            await close;
+            That(!edits.Busy && engine.Calls.Single(c => c.Op == "cancelSend").Request.GetRawText() == Request("cancelSend"),
+                "The original ticket reached the engine exactly once");
+            if (failure == null)
+                That(engine.Closed && withdrawn && warning == null && engine.Count("outbox") == 1,
+                    "Only the empty post-cancellation Outbox allowed disposal");
+            else
+            {
+                That(!engine.Closed && engine.Count("outbox") == 0 && warning != null &&
+                    warning.Contains(!undo ? "cancellation" : failure == "conflict" ? "Too late" : "unknown"),
+                    "Refused and unconfirmed withdrawals stop close with the specific warning");
+                That((await mail.Outbox()).Single() == Queued && await edits.Drain() == null,
+                    "The store remains usable and the warning belongs only to the interrupted close");
+            }
+        }
+    }
+
+    private static async Task CloseDuringReschedule()
+    {
+        foreach (bool refused in new[] { false, true })
+        {
+            var item = Queued with { Due = Start + 3600 };
+            var engine = new Recorder(new Script().On("rescheduleSend", r =>
+            {
+                if (refused) throw new MailException("invalid");
+                return item = item with { Due = r.GetProperty("until").GetInt64(), Ticket = "new" };
+            }).On("outbox", _ => new[] { item }));
+            await using var mail = new Mail(engine);
+            var edits = new OutboxEdits();
+            var verified = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var move = edits.ChangeTime(mail, item, () => Task.FromResult<long?>(Start + 30), () => verified.Task);
+            string? warning = null;
+            bool prompted = false;
+            async Task<bool> Ready()
+            {
+                prompted = (await mail.Outbox()).Single().Due <= Start + 60;
+                return !prompted; // Keep open.
+            }
+            var close = edits.CanClose(() => Task.CompletedTask, Ready, issue => warning = issue);
+            That(!close.IsCompleted && engine.Calls.Length == 0, "An accepted time includes the reader ticket check");
+            verified.SetResult(true);
+            if (refused) await Fails("invalid", () => move);
+            else That((await move)?.Ticket == "new", "The confirmed time got a new ticket");
+            That(!await close && engine.Count("rescheduleSend") == 1 && (refused
+                ? warning?.Contains("later time") == true && engine.Count("outbox") == 0
+                : warning == null && prompted), "Refusal vetoes closing, otherwise the prompt sees the new imminent send");
+        }
+    }
+
+    private static async Task CloseDuringRecovery()
+    {
+        var syncing = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checking = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var finishSync = new ManualResetEventSlim();
+        using var answer = new ManualResetEventSlim();
+        var engine = new Recorder(new Script().On("sync", _ =>
+        {
+            syncing.SetResult();
+            That(finishSync.Wait(TimeSpan.FromSeconds(10)), "Released sync");
+            return new SyncPage(false, 0);
+        }).On("cancelSend", _ => throw new MailException("storage")).On("sendState", _ =>
+        {
+            checking.SetResult();
+            That(answer.Wait(TimeSpan.FromSeconds(10)), "Released the ticket check");
+            return "withdrawn";
+        }).On("openDraft", _ => Letter));
+        await using var mail = new Mail(engine);
+        var edits = new OutboxEdits();
+        var sync = mail.Sync("work", "synthetic");
+        try
+        {
+            await syncing.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var undo = edits.Undo(new(mail, Queued, Letter, () => Start));
+            await checking.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var close = edits.CanClose(() => Task.CompletedTask, () => Task.FromResult(engine.Count("openDraft") == 1),
+                issue => throw new InvalidOperationException(issue));
+            That(!close.IsCompleted, "The lost answer is still being checked");
+            answer.Set();
+            That(await close.WaitAsync(TimeSpan.FromSeconds(5)) && !sync.IsCompleted && (await undo).Matches(Letter),
+                "Only a matching withdrawn draft clears the close check while unrelated sync is still held");
+        }
+        finally { answer.Set(); finishSync.Set(); }
+        await sync;
+    }
+
+    private static async Task CloseWithSeveralEdits()
+    {
+        var engine = new Recorder(new Script().On("abandon", _ => new { }).On("retry", _ => null));
+        await using var mail = new Mail(engine);
+        var edits = new OutboxEdits();
+        var verified = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var confirmed = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var settled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancel = edits.Cancel(mail, Queued, () => verified.Task);
+        var abandon = edits.Abandon(mail, Queued with { DraftId = "d2", State = "uncertain" }, "message", () => confirmed.Task);
+        string? warning = null;
+        var close = edits.CanClose(() => settled.Task, () => Task.FromResult(true), issue => warning = issue);
+        verified.SetResult(false);
+        await Fails("conflict", () => cancel);
+        settled.SetResult();
+        await Dispatcher.Settle();
+        That(!close.IsCompleted, "The first refusal does not release another pending change");
+        confirmed.SetResult(true);
+        That(await abandon && !await close && warning?.Contains("cancellation") == true && engine.Count("abandon") == 1,
+            "A refusal during another close wait is retained after the second edit succeeds");
+
+        var picker = new TaskCompletionSource<long?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var choose = edits.ChangeTime(mail, Queued, () => picker.Task);
+        var retry = edits.Retry(mail, "work");
+        var again = edits.CanClose(() => { picker.SetResult(null); return Task.CompletedTask; },
+            () => Task.FromResult(engine.Count("retry") == 1), issue => throw new InvalidOperationException(issue));
+        That(await again && await choose == null && engine.Calls.Length == 2,
+            "A later close dismisses an unconfirmed time without submitting it or losing a retry");
+        await retry;
     }
 
     private static Task TimeChoices()

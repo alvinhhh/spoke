@@ -61,8 +61,9 @@ final class SendUndoNavigationTests: XCTestCase {
         XCTAssertTrue(mail.queuedReplyKeys.isEmpty)
     }
 
-    private func inbox() async throws -> (Workspace, MailEngine) {
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    private func inbox(
+        at directory: URL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    ) async throws -> (Workspace, MailEngine) {
         let engine = try await MailEngine.open(directory: directory, key: Data(repeating: 71, count: 32).base64EncodedString())
         addTeardownBlock {
             await engine.shutdown()
@@ -279,6 +280,82 @@ final class SendUndoNavigationTests: XCTestCase {
         restored.engine = nil
         let closed = try await restored.dueForDelivery(at: sent.item.date.addingTimeInterval(90))
         XCTAssertTrue(closed.isEmpty)
+    }
+
+    func testQuitAfterUndoWaitsForBothCancellationsAndRestartsWithDrafts() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let (mail, engine) = try await inbox(at: directory)
+        let first = try await send("First", from: mail)
+        let second = try await send("Second", from: mail)
+        var started = false
+        var release = false
+        defer { release = true }
+        mail.undoLast(first.receipt) { request in
+            started = true
+            try await self.ready { release }
+            return try await engine.call(request, lane: .write)
+        }
+        try await ready { started }
+        mail.undoLast(second.receipt)
+        try await ready { mail.editor?.id == second.draft.id }
+        var answers = [Bool]()
+        let quit = QuitDelegate(attempt: LeaveAttempt(), stopDelivery: { store in
+            XCTAssertTrue(release, "An accepted Undo is still waiting to write")
+            return store.tryStopDelivery()
+        })
+        quit.attach(mail) { XCTFail("Should be safe to quit") }
+        XCTAssertEqual(quit.requestQuit { answers.append($0) }, .terminateLater)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertTrue(answers.isEmpty)
+        release = true
+        try await ready { !answers.isEmpty }
+        XCTAssertEqual(answers, [true])
+        await engine.shutdown()
+
+        let fresh = try await MailEngine.open(directory: directory, key: Data(repeating: 71, count: 32).base64EncodedString())
+        addTeardownBlock { await fresh.shutdown() }
+        let remaining: [MailQueue] = try await fresh.call(.init(op: "outbox"))
+        XCTAssertTrue(remaining.isEmpty)
+        for sent in [first, second] {
+            let saved: ComposeDraft = try await fresh.call(.init(op: "openDraft", accountId: sent.item.accountId,
+                                                                 draftId: sent.item.draftId))
+            XCTAssertEqual(saved.body, sent.draft.body)
+        }
+    }
+
+    func testQuitWaitsForCancelAndEditAndStaysOpenIfItFails() async throws {
+        let (mail, _) = try await inbox()
+        let sent = try await send("Hold for edits", from: mail)
+        mail.sheet = .outbox
+        var started = false
+        var release = false
+        defer { release = true }
+        var refused: MailFailure?
+        mail.editOutbox {
+            try await mail.restore(sent.item) { _, _ in
+                started = true
+                try await self.ready { release }
+                throw MailFailure(code: "conflict")
+            }
+        } onError: { error in
+            refused = error as? MailFailure
+        }
+        try await ready { started }
+        let quit = QuitDelegate(attempt: LeaveAttempt(), stopDelivery: { _ in
+            XCTFail("The cancellation was refused")
+            return true
+        })
+        var shown = 0
+        quit.attach(mail) { shown += 1 }
+        var answers = [Bool]()
+        XCTAssertEqual(quit.requestQuit { answers.append($0) }, .terminateLater)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertTrue(answers.isEmpty)
+        release = true
+        try await ready { !answers.isEmpty }
+        XCTAssertEqual(refused?.code, "conflict")
+        XCTAssertEqual(answers, [false])
+        XCTAssertEqual(shown, 1)
     }
 
     func testFirstPageArrivingDuringUndoDoesNotCountAsUserNavigation() async throws {

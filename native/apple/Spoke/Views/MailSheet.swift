@@ -238,10 +238,7 @@ struct MailSheet: View {
             .mailPrompt("Move this message to Drafts?", isPresented: Binding(get: { uncertain != nil },
                 set: { if !$0 { uncertain = nil } }), titleVisibility: .visible, presenting: uncertain) { item in
                 MailPromptAction("Move to Drafts") {
-                    Task {
-                        do { try await model.withdraw(item) }
-                        catch { model.show(error) }
-                    }
+                    model.editOutbox { try await model.withdraw(item) }
                 }
                 MailPromptAction("Cancel", role: .cancel) {}
             } message: { _ in
@@ -428,16 +425,16 @@ struct MailSheet: View {
                         return
                     }
                     busyTicket = item.ticket
-                    Task {
+                    model.editOutbox {
                         defer { busyTicket = nil }
-                        do {
-                            try await model.changeSendTime(item, to: chosen)
-                            editingTime = nil
-                        } catch let error as MailFailure where error.code == "invalid" {
+                        try await model.changeSendTime(item, to: chosen)
+                        editingTime = nil
+                    } onError: { error in
+                        if (error as? MailFailure)?.code == "invalid" {
                             timeProblem = "Choose a future time before the follow-up."
-                        } catch is CancellationError {
+                        } else if error is CancellationError {
                             editingTime = nil
-                        } catch {
+                        } else {
                             guard model.sheet == .outbox, editingTime == item else { return }
                             editingTime = nil
                             model.show(error)
@@ -458,10 +455,9 @@ struct MailSheet: View {
         Button {
             guard busyTicket == nil else { return }
             busyTicket = item.ticket
-            Task {
+            model.editOutbox {
                 defer { busyTicket = nil }
-                do { try await model.restore(item) }
-                catch { model.show(error) }
+                try await model.restore(item)
             }
         } label: {
             Text(item.state == "failed" ? "Edit draft" : "Cancel and edit")

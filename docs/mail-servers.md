@@ -29,7 +29,7 @@ Use the provider’s instructions for custom ports. **TLS** starts encryption im
 
 ## If the connection drops while sending
 
-SMTP confirms acceptance with a [final reply after the message body](https://www.rfc-editor.org/rfc/rfc5321.html#section-4.2.5). An interruption before Spoke starts writing the final dot cannot complete the message. Once that dot is on its way, a missing or unreadable reply leaves delivery uncertain. Spoke also checks for conflicting replies already received on the connection. It cannot detect an extra answer still in transit.
+SMTP confirms acceptance with a [final reply after the message body](https://www.rfc-editor.org/rfc/rfc5321.html#section-4.2.5). An interruption before Spoke starts writing the final dot cannot complete the message. Once that dot is on its way, Spoke waits for the server’s answer even if sync is cancelled. The connection timeout still applies. A missing or unreadable answer leaves delivery uncertain. Spoke also checks for conflicting replies already received on the connection. It cannot detect an extra answer still in transit.
 
 If Spoke shows **Delivery uncertain**, check the sending account's Sent folder and refresh before deciding whether to send again. Some SMTP services do not save a Sent copy. An empty folder alone cannot confirm a failure.
 

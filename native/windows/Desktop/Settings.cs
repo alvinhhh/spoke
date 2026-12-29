@@ -307,7 +307,9 @@ internal sealed partial class Workspace
             urgent.Children.Add(Setting(failed == 1 ? "One change failed" : $"{failed} changes failed", "",
                 Action("Retry failed changes", "Retry failed changes in " + account.Email, async () =>
                 {
-                    await mail.Retry(account.Id);
+                    var store = mail;
+                    await outboxEdits.Retry(store, account.Id);
+                    if (closing || store != mail) return;
                     pump.Request();
                     await Sync();
                     await ShowSettings();

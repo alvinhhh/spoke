@@ -309,9 +309,13 @@ impl Engine {
         prepare: impl FnOnce(&Delivery) -> Result<spoke_sync::DeliveryOptions>,
     ) -> Result<()> {
         check(cancel)?;
-        let (job, parent, account) = {
+        let (job, parent, account, _delivery) = {
             let mut state = self.lock()?;
             let m = state.store.mailbox_mut(id)?;
+            let delivery = self.delivery_stopped.read().map_err(|_| Error::Internal)?;
+            if *delivery {
+                return Ok(());
+            }
             let Some(job) = m.claim(now())? else {
                 return Ok(());
             };
@@ -331,7 +335,7 @@ impl Engine {
                 m.settle(&job, SendOutcome::Failed)?;
                 return Ok(());
             };
-            (job, parent, m.account.clone())
+            (job, parent, m.account.clone(), delivery)
         };
         let mut options = match prepare(&job) {
             Ok(options) => options,

@@ -2,6 +2,64 @@
 use super::*;
 
 #[test]
+fn quit_during_submission_keeps_the_claim_until_the_answer_is_saved() {
+    struct QuitOnSend<'a>(&'a Fixture, &'a Cancel);
+    impl Transport for QuitOnSend<'_> {
+        fn execute(&self, request: WireRequest) -> Reply {
+            let mut server = self.0.server();
+            let before = server.sends();
+            let result = server.answer(&request);
+            if server.sends() > before {
+                assert!(!self.0.engine.as_ref().unwrap().try_stop_delivery());
+                self.1.store(true, Ordering::Release);
+            }
+            result
+        }
+    }
+
+    each(|mut f| {
+        let draft = f.draft();
+        f.queue(&draft);
+        let cancel = Cancel::default();
+        let engine = f.engine.as_ref().unwrap();
+        let client = Client::with_transport(f.account.clone(), QuitOnSend(&f, &cancel)).unwrap();
+        let result = engine.send_next_with(&f.account.id, &client, &cancel, |_| {
+            assert!(!engine.try_stop_delivery());
+            Ok(Default::default())
+        });
+        assert_eq!(result, Err(Error::Cancelled));
+        assert_eq!((f.state(), f.server().sends()), (None, 1));
+        assert!(engine.try_stop_delivery());
+        f.restart();
+        f.push().unwrap();
+        assert_eq!((f.state(), f.server().sends()), (None, 1));
+    });
+}
+
+#[test]
+fn quit_leaves_unclaimed_mail_queued_until_the_next_launch() {
+    each(|mut f| {
+        let draft = f.draft();
+        f.queue(&draft);
+        let engine = f.engine.as_ref().unwrap();
+        // A background import can own the store without making quit wait.
+        {
+            let _busy = engine.lock().unwrap();
+            assert!(engine.try_stop_delivery());
+        }
+        assert!(engine.try_stop_delivery());
+        engine
+            .send_next(&f.account.id, &f.client(), &Cancel::default())
+            .unwrap();
+        assert_eq!(f.state().as_deref(), Some("queued"));
+        assert_eq!(f.server().sends(), 0);
+        f.restart();
+        f.push().unwrap();
+        assert_eq!((f.state(), f.server().sends()), (None, 1));
+    });
+}
+
+#[test]
 fn a_worker_that_lost_its_claim_cannot_submit() {
     each(|f| {
         let draft = f.draft();

@@ -693,6 +693,8 @@ final class Workspace {
     @ObservationIgnored private var archiveNumber = 0
     @ObservationIgnored private var sendNumber = 0
     @ObservationIgnored private var sendRecovery: UUID?
+    @ObservationIgnored private(set) var pendingOutboxEdits = 0
+    @ObservationIgnored private(set) var outboxFailures: UInt64 = 0
     /// Cancellations that finished without reopening the message, until each is shown.
     @ObservationIgnored private var sendOutcomes = [(account: MailAccount, canceled: Bool)]()
     @ObservationIgnored private var sendOffer: Task<Void, Never>?
@@ -735,7 +737,7 @@ final class Workspace {
     private var undoing = Set<UUID>()
     @ObservationIgnored private var editTask: Task<Void, Never>?
     var hasPendingEdits: Bool { editTask != nil }
-    @ObservationIgnored private var editFailures: UInt64 = 0
+    @ObservationIgnored private(set) var editFailures: UInt64 = 0
     // The list remains a real store snapshot. Skip departing rows until the next snapshot omits them.
     private var departing = Set<MailKey>()
     private var navigableRows: [MailRow] { departing.isEmpty ? rows : rows.filter { !departing.contains($0.id) } }
@@ -3560,6 +3562,22 @@ extension Workspace {
         sheet = .drafts
     }
 
+    // Register the click before starting the task. A second Undo may finish
+    // first, and neither cancellation should have to wait for the other.
+    func editOutbox(_ change: @escaping @MainActor () async throws -> Void,
+                    onError: (@MainActor (Error) async -> Void)? = nil) {
+        pendingOutboxEdits += 1
+        Task {
+            defer { pendingOutboxEdits -= 1 }
+            do { try await change() }
+            catch {
+                outboxFailures &+= 1
+                if let onError { await onError(error) }
+                else { show(error) }
+            }
+        }
+    }
+
     func withdraw(_ item: DeliveryIssues.Unconfirmed) async throws {
         guard let engine else { return }
         let d: ComposeDraft = try await engine.call(.init(op: "abandon", accountId: item.accountId, draftId: item.draftId,
@@ -3816,7 +3834,7 @@ extension Workspace {
         let token = entry.token
         sendRecovery = token
         // Cancellation must reach the writer without waiting for list reads or earlier UI work.
-        Task {
+        editOutbox { [self] in
             defer { if sendRecovery == token { sendRecovery = nil } }
             @MainActor func current() -> Bool {
                 self.engine === engine && accounts.contains(send.account) && sendRecovery == token &&
@@ -3844,7 +3862,8 @@ extension Workspace {
                     }
                 }
             } catch {
-                // The outcome below covers a refused cancellation and a draft that didn't reopen.
+                // Failure to reopen a saved draft does not undo the cancellation.
+                if !canceled { outboxFailures &+= 1 }
             }
             // Moving on only gives up reopening. The user still learns what happened.
             if !reopened, self.engine === engine, accounts.contains(send.account) {

@@ -12,6 +12,7 @@ uint64_t spoke_open_connected(const char *directory, const char *key_base64);
 uint64_t spoke_open(const char *directory, const char *key_base64);
 char *spoke_call(uint64_t handle, uint64_t request_id, const char *json);
 void spoke_cancel(uint64_t handle, uint64_t request_id);
+uint8_t spoke_try_stop_delivery(uint64_t handle);
 void spoke_close(uint64_t handle);
 void spoke_free(char *result);
 ```
@@ -24,6 +25,8 @@ The Android equivalent is Native.buildKind().
 Open the app with `spoke_open_connected` (`Native.openConnected` on Android). It rejects `sample` and leaves any test mailboxes from earlier versions unopened and unchanged. Tests and benchmarks use `spoke_open` in a separate directory to load fictional mail.
 
 Supply an absolute app-private directory and a device-specific 32-byte random key, standard padded base64. A zero handle means opening failed. Never replace a key on failure to open existing data. Strings are NUL-terminated, copied before return. Free each non-null result from spoke_call exactly once with spoke_free. The JNI class org.spoke.mail.Native (Kotlin object with external instance functions) provides open(String,String):Long, call(Long,Long,String):String, cancel(Long,Long) and close(Long). Library name spoke. Rust contains panic guards. Success is {"ok":true,"data":VALUE}. Failure is {"ok":false,"error":"code"}. Typical error codes are invalid, unavailable, conflict, uncertain, cancelled, wrongAccount, offline, unauthorized, unsent, storage, internal. Show functional messages, never raw diagnostics.
+
+At the final quit decision, macOS calls `spoke_try_stop_delivery` after saving edits and resolving prompts. It returns immediately. Zero means a delivery is in progress or the handle table is busy. Retry later. One prevents new deliveries on this handle until it closes. Call `spoke_close` for cleanup.
 
 ## Operations
 

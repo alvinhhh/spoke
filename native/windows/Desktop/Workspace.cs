@@ -20,6 +20,7 @@ internal sealed partial class Workspace : Window
     private readonly Grid footerGuide = new();
     private readonly DispatcherTimer timer = new() { Interval = TimeSpan.FromSeconds(5) };
     private readonly QuerySlot login = new();
+    private readonly OutboxEdits outboxEdits = new();
     private readonly UISettings display = new();
     private Mail mail = null!;
     private Accounts auth = null!;
@@ -403,8 +404,15 @@ internal sealed partial class Workspace : Window
     {
         var next = await Session.Open(vault, sample);
         // A draft can have been opened while that took its time. It is saved to its own store before that one closes, or everything stays.
-        while (composer != null || changes.Busy)
+        while (composer != null || changes.Busy || outboxEdits.Busy)
         {
+            if (outboxEdits.Busy)
+            {
+                if (await outboxEdits.Drain() is not string issue) continue;
+                Notify(issue, InfoBarSeverity.Warning);
+                await next.Mail.DisposeAsync();
+                return;
+            }
             if (changes.Busy) { await changes.WhenIdle; continue; }
             if (await Leave()) continue;
             await next.Mail.DisposeAsync();
@@ -577,13 +585,16 @@ internal sealed partial class Workspace : Window
         bool editable = editor?.Pane.IsEnabled == true;
         if (editor != null) editor.Pane.IsEnabled = false;
         timer.Stop();
-        dialog?.Hide();
-        while (dialog != null) await Task.Delay(15);
+        async Task FinishEdits()
+        {
+            dialog?.Hide();
+            while (dialog != null) await Task.Delay(15);
+            await changes.WhenIdle;
+        }
         bool leave;
         try
         {
-            await changes.WhenIdle;
-            leave = await ReadyToClose();
+            leave = await outboxEdits.CanClose(FinishEdits, ReadyToClose, issue => Notify(issue, InfoBarSeverity.Warning));
         }
         catch (Exception e)
         {

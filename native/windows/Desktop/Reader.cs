@@ -1057,7 +1057,7 @@ internal sealed partial class Workspace
         line = Line(summary);
         line.Tag = tag;
         header.Children.Add(line);
-        bool Here() => ReadingThread(store, key) && MailShown && (panes || detail) && dialog == null && !preparing &&
+        bool Here() => ReadingThread(store, key, completingEdit: true) && MailShown && (panes || detail) && dialog == null && !preparing &&
             visit == (results.Generation, results.SelectionVersion, AccountId, panes, detail) && Conversation == key &&
             results.Matches(store, accounts, AccountId, Query) && Scope.Contains(owner) && reader.Children.FirstOrDefault() == header;
         bool Attached() => Here() && line.IsLoaded && header.Children.Contains(line);
@@ -1077,7 +1077,7 @@ internal sealed partial class Workspace
 
         async Task Manage(bool move)
         {
-            if (busy || !Attached()) return;
+            if (closing || busy || !Attached()) return;
             busy = true;
             var source = draftReads.Start();
             var visibility = UIElement.VisibilityProperty;
@@ -1086,11 +1086,12 @@ internal sealed partial class Workspace
             // A successful withdrawal removes the line. The visit must still own any editor we open.
             bool Current() => draftReads.Active(source) && Here();
             bool Pending() => draftReads.Active(source) && Attached() && item.Due > Now && queuedReplies.GetValueOrDefault(key).Item == item;
+            async Task<bool> Verify() =>
+                await outboxReads.RefreshWhenIdle(Pending, () => CountOutbox(completingEdit: true)) && Pending();
             try
             {
-                if (move && Pending()) await ChangeTime(item, Pending);
-                else if (!move && await outboxReads.RefreshWhenIdle(Pending, CountOutbox) && Pending())
-                    await Reopen(item, Current);
+                if (move && Pending()) await ChangeTime(item, Verify);
+                else if (!move) await Reopen(item, Current, Verify);
                 else
                 {
                     UpdateQueuedReplies();
@@ -1346,7 +1347,15 @@ internal sealed partial class Workspace
         Button edit = Action(item.State == "queued" ? "Cancel and edit" : "Edit message", () => Reopen(item)),
             sent = Action("Open Sent", () => Go(View.Sent)),
             again = Action("Edit again…", () => Abandon(item)),
-            retry = Action("Try again", async () => { await mail.Retry(item.AccountId); pump.Request(); await Sync(); await Load(reread: true); });
+            retry = Action("Try again", async () =>
+            {
+                var store = mail;
+                await outboxEdits.Retry(store, item.AccountId);
+                if (closing || store != mail) return;
+                pump.Request();
+                await Sync();
+                await Load(reread: true);
+            });
         // Only a send with a ticket can be moved. Rows from before tickets can still be withdrawn and edited.
         Button[] waiting = string.IsNullOrWhiteSpace(item.Ticket) ? [edit] : [edit, Action("Change time…", () => ChangeTime(item))];
         var (text, actions) = item.State switch
@@ -1378,12 +1387,12 @@ internal sealed partial class Workspace
         if (inside) Enter(reading);
     }
 
-    private async Task Reopen(Outgoing item, Func<bool>? here = null)
+    private async Task Reopen(Outgoing item, Func<bool>? here = null, Func<Task<bool>>? verify = null)
     {
         var store = mail;
         var editor = composer;
         var undo = last;
-        var draft = await store.CancelSend(item);
+        var draft = await outboxEdits.Cancel(store, item, verify);
         if (closing || store != mail) return;
         if (ReferenceEquals(last, undo) && undo is Reversal { Send: { } send } && send.Matches(item))
         {
@@ -1403,23 +1412,20 @@ internal sealed partial class Workspace
 
     // The message stays queued under its ticket while the time is chosen. Only a confirmed time is written, and the
     // engine refuses it if the ticket is no longer the current one or delivery has begun.
-    private async Task ChangeTime(Outgoing item, Func<bool>? pending = null)
+    private async Task ChangeTime(Outgoing item, Func<Task<bool>>? verify = null)
     {
         var store = mail;
-        if (await ChooseTime("Change send time", item.Due, Mail.RescheduleLead, sending: true) is not long at || at == item.Due) return;
-        if (closing || store != mail) return;
-        if (pending != null && (!await outboxReads.RefreshWhenIdle(pending, CountOutbox) || !pending()))
-        {
-            SendUnchanged(store, item, true);
-            return;
-        }
         Outgoing? moved = null;
         string refusal = "";
-        try { moved = await store.RescheduleSend(item, at); }
+        try
+        {
+            moved = await outboxEdits.ChangeTime(store, item,
+                () => ChooseTime("Change send time", item.Due, Mail.RescheduleLead, sending: true), verify);
+            if (moved == null) return;
+        }
         catch (MailException e) when (e.Code is "conflict" or "uncertain" or "invalid")
         {
-            refusal = e.Code == "invalid" ? "Send time not changed. Choose a later time, before the message’s follow-up reminder."
-                : "Send time not changed. The message is already sending or was changed. Check Outbox and Sent.";
+            refusal = OutboxEdits.TimeIssue(e);
         }
         if (closing || store != mail) return;
         if (moved == null)
@@ -1441,7 +1447,7 @@ internal sealed partial class Workspace
         }
         await CountOutbox();
         // Keep the reader and selection in place when the action came from a conversation.
-        if (closing || store != mail || pending != null) return;
+        if (closing || store != mail || verify != null) return;
         // The row and the open message show the new time, or whatever became of a send that could not be moved.
         await Load(reread: place.Kind == Kind.Outbox && shown?.Source is Outgoing);
     }
@@ -1459,10 +1465,9 @@ internal sealed partial class Workspace
             Notify("The delivery state of this message just changed.");
             return;
         }
-        if (!await Ask("Edit this message again?", "The provider may already have delivered it. Check Sent first. Sending it again can deliver a second copy.",
-            "Edit again", safe: false)) return;
-        if (closing || store != mail || !ReferenceEquals(composer, editor)) return;
-        await store.Abandon(item.AccountId, item.DraftId, send.InternetId);
+        if (!await outboxEdits.Abandon(store, item, send.InternetId, async () =>
+            await Ask("Edit this message again?", "The provider may already have delivered it. Check Sent first. Sending it again can deliver a second copy.",
+                "Edit again", safe: false) && store == mail && ReferenceEquals(composer, editor))) return;
         if (closing || store != mail) return;
         await Rewrite(store, editor, await store.OpenDraft(item.AccountId, item.DraftId));
     }

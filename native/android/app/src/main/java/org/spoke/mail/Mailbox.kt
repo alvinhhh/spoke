@@ -1882,14 +1882,17 @@ internal class Mailbox(
     private var changingSends by mutableStateOf(emptySet<Outbox>())
     fun hasSendTicket(item: Outbox) = item.ticket.isNotBlank() && uncertain(item) == null
     fun canChangeSend(item: Outbox) = hasSendTicket(item) && changingSends.none(item::sameSend)
-    private fun takeBack(accountId: String, inDrafts: String, action: suspend () -> Draft?): Job {
+    private fun takeBack(accountId: String, inDrafts: String, action: suspend () -> Draft?) {
         // Always recover the draft. A new compose request or mailbox change only supersedes opening it.
         val version = composeVersion
         val request = ++takeBackVersion
         val owner = account(accountId)?.takeUnless { composeInProgress || reminderBlocked() }
-        return work {
-            val draft = try { action() } finally { refreshBoxes() } ?: return@work
-            if (request != takeBackVersion) return@work
+        // Once accepted, this must reach the store even if the window closes while it waits for other edits.
+        work(host.scope) {
+            val draft = try { action() }
+                catch (e: MailError) { if (scope.isActive) throw e else null }
+                finally { refreshBoxes() }
+            if (draft == null || !scope.isActive || request != takeBackVersion) return@work
             if (owner != null && version == composeVersion && !composeInProgress && !reminderBlocked() &&
                 (filter == null || filter == accountId) && account(accountId) == owner && draft.accountId == accountId) {
                 edit(owner, draft)
@@ -1916,7 +1919,7 @@ internal class Mailbox(
                     else -> "Couldn’t confirm Undo. Check Drafts, Outbox and Sent."
                 }
                 // A late result must not take the action away from a newer send or dialog.
-                if (notice === previous || notice?.action == null) notice = Notice(problem)
+                if (scope.isActive && (notice === previous || notice?.action == null)) notice = Notice(problem)
                 null
             } finally { changingSends -= item }
         }
@@ -1961,8 +1964,9 @@ internal class Mailbox(
         }
     }
     /** For a message that may have been delivered. Call only after saying so. */
-    fun editAgain(send: UncertainSend) = takeBack(send.accountId, "The message is in Drafts.") {
-        engine.abandon(send)
+    fun editAgain(send: UncertainSend) {
+        if (!scope.isActive) return
+        takeBack(send.accountId, "The message is in Drafts.") { engine.abandon(send) }
     }
     fun dismissLostEdits(accountId: String) = work { engine.dismissLostEdits(accountId); sync.reread(accountId) }
     fun retry(accountId: String) = work { engine.retry(accountId); expectSend(accountId, now()) }

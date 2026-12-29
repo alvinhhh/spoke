@@ -219,6 +219,29 @@ pub extern "C" fn spoke_cancel(handle: u64, id: u64) {
         }
     });
 }
+/// A final, nonblocking decision for a desktop app about to exit. Never
+/// cancel a delivery to make it return sooner.
+#[unsafe(no_mangle)]
+pub extern "C" fn spoke_try_stop_delivery(handle: u64) -> u8 {
+    catch_unwind(|| {
+        #[cfg(not(feature = "callback-probe"))]
+        {
+            // This runs on the window thread. Even the handle lookup can wait
+            // until the next quit check if another window is opening or closing.
+            let Ok(instances) = REGISTRY.try_lock() else {
+                return 0;
+            };
+            if let Some(app) = instances.get(&handle) {
+                return u8::from(app.engine.try_stop_delivery());
+            }
+        }
+        #[cfg(feature = "callback-probe")]
+        let _ = handle;
+        1
+    })
+    .unwrap_or(0)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn spoke_close(handle: u64) {
     let _ = catch_unwind(|| {
@@ -347,7 +370,21 @@ mod tests {
             json!({"ok":false,"error":"invalid"})
         );
         spoke_cancel(h, 1);
+        let instances = REGISTRY.lock().unwrap();
+        let busy = spoke_try_stop_delivery(h);
+        drop(instances);
+        assert_eq!(busy, 0);
+        let stop = || {
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while spoke_try_stop_delivery(h) == 0 {
+                assert!(std::time::Instant::now() < until);
+                std::thread::yield_now();
+            }
+        };
+        stop();
+        stop();
         spoke_close(h);
+        stop();
         spoke_close(h);
         assert_eq!(send(h, 6, json!({"op":"accounts"}))["ok"], false);
     }

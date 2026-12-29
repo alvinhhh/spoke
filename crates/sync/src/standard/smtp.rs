@@ -56,11 +56,17 @@ pub(super) fn probe<S: Read + Write>(
 pub(super) trait SubmissionStream: Read + Write {
     /// Check for a second answer without waiting for the server to send one.
     fn read_state(&mut self) -> Result<ReadState>;
+    /// Last opportunity to cancel before the server can accept this message.
+    fn commit(&mut self) -> Result<()>;
 }
 
 impl SubmissionStream for super::tls::Secure {
     fn read_state(&mut self) -> Result<ReadState> {
         super::tls::read_state(self)
+    }
+
+    fn commit(&mut self) -> Result<()> {
+        self.sock.commit_submission()
     }
 }
 
@@ -245,9 +251,12 @@ impl<S: Read + Write> Session<S> {
         self.check_data()?;
         self.send(&mail.data)?;
         self.check_data()?;
-        // Once the dot is on its way, only a refusal shows that they did not take it.
-        self.send(b".\r\n").map_err(|_| Error::Ambiguous)?;
-        self.in_data = false;
+        let io = self.io.get_mut();
+        io.commit()?;
+        io.write_all(b".\r\n").map_err(|_| Error::Ambiguous)?;
+        // A failed flush can still leave a complete answer on the read side.
+        // Read it under the same deadline, but never write QUIT on that socket.
+        self.in_data = io.flush().is_err();
         let result = self
             .expect(&[b"250"])
             .map(drop)

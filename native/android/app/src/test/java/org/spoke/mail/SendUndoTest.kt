@@ -1,6 +1,12 @@
 package org.spoke.mail
 
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.Runnable
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -15,9 +21,9 @@ import org.junit.Test
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SendUndoTest {
-    private fun TestScope.open(host: TestHost): Mailbox {
-        host.fake.install()
-        return Mailbox(host, host.engine, host.scope, Settings(sample = true), host.fake.accounts.toList()) {}
+    private fun TestScope.open(host: TestHost, window: CoroutineScope = host.scope): Mailbox {
+        if (host.fake.accounts.isEmpty()) host.fake.install()
+        return Mailbox(host, host.engine, window, Settings(sample = true), host.fake.accounts.toList()) {}
             .also { runCurrent() }
     }
 
@@ -571,6 +577,114 @@ class SendUndoTest {
         assertTrue(vm.outbox.isEmpty())
         assertNull(vm.editor)
         assertEquals(source, vm.opened)
+    }
+
+    private class HeldStore : CoroutineDispatcher() {
+        private val pending = ArrayDeque<Runnable>()
+        var holding = false
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            if (holding) pending.addLast(block) else block.run()
+        }
+        fun release() {
+            holding = false
+            while (pending.isNotEmpty()) pending.removeFirst().run()
+        }
+    }
+
+    /** A queued message in a window of its own, about to be taken back while another edit occupies the store. */
+    private inner class ClosingWindow(val test: TestScope, private val action: String) {
+        val store = HeldStore()
+        val host = TestHost(test.backgroundScope, store) { 0 }
+        val window = CoroutineScope(test.backgroundScope.coroutineContext + Job())
+        val vm = test.open(host, window)
+        val op = if (action == "Edit again") "abandon" else "cancelSend"
+        val draft: Draft
+        val queued: Outbox
+        private val undo: Notice?
+        private val earlier = Draft("earlier", "personal", subject = "Earlier edit", revision = 1)
+        init {
+            draft = test.prepare(vm, "Proofs", due = if (action == "Cancel and edit") NOW + 3600 else null)
+            vm.send(); test.runCurrent()
+            undo = vm.sendUndo
+            if (action == "Edit again") {
+                host.fake.outbox[draft.id] = host.fake.outbox.getValue(draft.id).copy(state = "uncertain")
+                vm.loadBoxes(); test.runCurrent()
+                assertNull(vm.notice)
+            } else assertEquals(action, undo?.action)
+            queued = vm.outbox.single()
+        }
+        fun tap() {
+            if (action == "Edit again") vm.editAgain(UncertainSend("work", draft.id, "id-1", replied = false))
+            else requireNotNull(undo).perform()
+        }
+        fun holdStore() {
+            store.holding = true
+            test.backgroundScope.launch { host.engine.save(earlier) }
+            test.runCurrent()
+        }
+        /** The earlier edit finishes first, then whatever waited behind it. */
+        fun releaseStore() {
+            store.release(); test.runCurrent()
+            assertEquals(earlier.subject, host.fake.drafts[earlier.id]?.subject)
+        }
+        fun assertStillQueued() {
+            assertTrue(host.fake.operations(op).isEmpty())
+            assertEquals(queued, host.fake.outbox[draft.id])
+        }
+        fun assertNothingShown() {
+            assertNull(vm.editor)
+            assertNull(vm.notice)
+        }
+    }
+    private val takeBacks = listOf("Undo send", "Cancel and edit", "Edit again")
+
+    @Test fun takingASendBackSurvivesTheWindowClosingWhileAnotherEditIsSaved() = runTest {
+        for (action in takeBacks) with(ClosingWindow(this, action)) {
+            holdStore()
+            tap(); runCurrent()
+            assertStillQueued()
+            window.cancel(); runCurrent()
+            assertStillQueued()
+            val wakes = host.scheduled.toList()
+
+            releaseStore()
+            assertEquals(action, 1, host.fake.operations(op).size)
+            assertTrue(action, host.fake.outbox.isEmpty())
+            assertEquals(draft, host.fake.drafts[draft.id])
+            assertNothingShown()
+            // The wake-up for the old time stays, as it does with the window open. It finds nothing to send.
+            assertEquals(wakes, host.scheduled)
+            assertEquals(1, host.fake.operations("queue").size)
+
+            val next = open(host)
+            next.loadBoxes(); runCurrent()
+            assertTrue(next.outbox.isEmpty())
+            assertTrue(next.drafts.any { it.id == draft.id })
+            assertNull(next.editor)
+            assertNull(next.notice)
+        }
+    }
+
+    @Test fun aFailedTakeBackReportsNothingToAClosedWindow() = runTest {
+        for (action in takeBacks) for (code in listOf("conflict", "sending", "storage")) with(ClosingWindow(this, action)) {
+            holdStore()
+            tap(); runCurrent()
+            window.cancel(); runCurrent()
+            host.fake.failures[op] = code
+            releaseStore()
+            assertEquals("$action $code", 1, host.fake.operations(op).size)
+            assertEquals(queued, host.fake.outbox[draft.id])
+            assertNothingShown()
+        }
+    }
+
+    @Test fun aClosedWindowAcceptsNoFurtherTakeBacks() = runTest {
+        for (action in takeBacks) with(ClosingWindow(this, action)) {
+            window.cancel(); runCurrent()
+            tap(); vm.recover(queued); runCurrent()
+            assertStillQueued()
+            assertNothingShown()
+        }
     }
 
     @Test fun aLateTimeChangeKeepsTheMailboxAndActionThatFollowedIt() = runTest {

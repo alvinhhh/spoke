@@ -32,7 +32,7 @@ use std::{
     collections::{BTreeMap, HashSet, VecDeque},
     path::Path,
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -332,6 +332,8 @@ pub struct Engine {
     version: Arc<AtomicU64>,
     local: Arc<Mutex<State>>,
     busy: Mutex<HashSet<String>>,
+    // Each claimed message holds a read guard until its outcome is durable.
+    delivery_stopped: RwLock<bool>,
     oauth: oauth::Sessions,
     device_model: device_model::Service,
     pairing: pairing::Service,
@@ -370,6 +372,7 @@ impl Engine {
                 history: VecDeque::new(),
             })),
             busy: Mutex::default(),
+            delivery_stopped: RwLock::default(),
             oauth: Default::default(),
             device_model: Default::default(),
             pairing: Default::default(),
@@ -380,6 +383,16 @@ impl Engine {
             handoff: handoff::Service::default(),
         })
     }
+    /// Call only at the final decision to quit. A busy result leaves future
+    /// sends enabled. Success stops new claims until the next engine opens.
+    pub fn try_stop_delivery(&self) -> bool {
+        let Ok(mut stopped) = self.delivery_stopped.try_write() else {
+            return false;
+        };
+        *stopped = true;
+        true
+    }
+
     fn lock(&self) -> Result<MutexGuard<'_, State>> {
         self.local.lock().map_err(|_| Error::Internal)
     }

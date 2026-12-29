@@ -1,6 +1,6 @@
 # Verification matrix
 
-29 December 2026. All four private packages use [2c22af19](https://github.com/alvinhhh/spoke/tree/2c22af1956b205395f30afbacd3d2bbe407f23fe). Gmail sign-in and the first inbox import worked on an earlier Mac build. Outlook sign-in was also confirmed on Mac. Both providers still need to be checked on the packaged builds.
+29 December 2026. The private Windows installer and portable ZIP use [5f9a5a41](https://github.com/alvinhhh/spoke/tree/5f9a5a4143708c317c2b9a0415f811ac6a8455a7). The Apple and Android packages use [2c22af19](https://github.com/alvinhhh/spoke/tree/2c22af1956b205395f30afbacd3d2bbe407f23fe). Gmail sign-in and the first inbox import worked on an earlier Mac build. Outlook sign-in was also confirmed on Mac. Both providers still need to be checked on the packaged builds.
 
 | Platform | Package | Verified | Still to test |
 |---|---|---|---|
@@ -18,7 +18,7 @@ The [test run](https://github.com/alvinhhh/spoke/actions/runs/52573503145) used 
 - **Android** — 1,216 release unit tests and lint passed locally. The [hosted emulator](https://github.com/alvinhhh/spoke/actions/runs/52573503363/job/162671481181) passed 16 distinct tests, including recovery after process termination. On a separate emulator, an earlier signed APK offered to add a Google account when none were on the device.
 - **Windows** — The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52573503145/job/162671481441) passed 408 contract tests and two runs of 456 native tests. The desktop walkthrough covered manual server setup, selecting and clearing multiple messages, Reply, Done and Undo. MSIX registration, installation, repair, downgrade protection and removal passed.
 
-A later Windows fix handles two contact refreshes during a click on **New message**. The [contact tests](../native/windows/Smoke/ContactTests.cs) cover both inline and delayed cancellation. The composer waits for the current address. Switching tabs cancels the click without an error.
+The [next Windows build](https://github.com/alvinhhh/spoke/actions/runs/52578702404/job/162689625515) handled two contact refreshes during a click on **New message**. The [contact tests](../native/windows/Smoke/ContactTests.cs) cover both inline and delayed cancellation. The composer waits for the current address. Switching tabs cancels the click without an error.
 
 A Windows token refresh used to overwrite a newer sign-in. The regression test failed before the fix. It covers sign-in during refresh, overlapping refreshes, cancellation and removal using synthetic credentials.
 
@@ -37,6 +37,10 @@ A [Gmail history test](../crates/core/src/online/tests/throttle.rs) interrupts a
 A Mac test process saved a reply with an attachment, archived another thread and scheduled a message in each of four synthetic accounts (Gmail, Outlook, IMAP and POP3). After a forced exit, the release engine recovered all four replies, attachments and scheduled messages. Undo restored the archived mail. Changing each send time invalidated its old cancellation ticket. Canceling with the replacement ticket restored the draft. Both the upgrade from an earlier build and a restart on the same build passed with networking blocked.
 
 The [Windows recovery test](../native/windows/Smoke/CrashRecoveryTests.cs) terminates a child process with its mail store open. It checks that the first account keeps its draft and sender alias and the second has one scheduled message. Cancelling that message must restore its attachment, Cc and Bcc. The [Android test](../native/android/app/src/androidTest/java/org/spoke/mail/RecoveryProcessTest.kt) also retries the original request and checks for duplicates. Both tests interrupt a process after the writes complete. They do not simulate power loss.
+
+The [Mac quit test](../native/apple/MailTests/SendUndoNavigationTests.swift) cancels two queued messages in reverse order and reopens the store. Both drafts must be intact and the Outbox empty. [Windows](../native/windows/Smoke/SendUndoTests.cs) waits for a pending cancellation or time change before it checks for imminent sends. On [Android](../native/android/app/src/test/java/org/spoke/mail/SendUndoTest.kt), closing the window during Undo leaves the cancellation running in the app process.
+
+[Delivery tests](../crates/core/src/online/delivery/tests/claims.rs) cover quitting before and during a send. The [SMTP tests](../crates/sync/src/standard/tls/upgrade_tests.rs) interrupt delivery after the last byte. A complete acceptance reply must survive cancellation. A missing reply must leave the message unconfirmed.
 
 On restart, Spoke checks each mailbox for scheduled sends before importing older mail. [Delivery](../crates/core/src/online.rs) can run between import pages. A rejected SMTP password stops outgoing retries until sign-in is fixed. Messages awaiting confirmation after a lost connection stay out of automatic retries. Sending requires the app to run and reach the provider. Mobile operating systems can postpone background work.
 
@@ -169,9 +173,10 @@ The [Windows benchmark](windows-benchmark.md#windows-desktop-runs) used 50,000 m
 
 | Build | Four-message thread | Done | Undo | Submitted search | Typed search |
 |---|---:|---:|---:|---:|---:|
+| [2c22af19](https://github.com/alvinhhh/spoke/actions/runs/52573503150/job/162672793938) | 49.5–98.2 | 94.0 | 85.6 | 126.6 | 164.4 |
 | [7a66157e](https://github.com/alvinhhh/spoke/actions/runs/52566547825/job/162651138857) | 28.7–94.9 | 95.1 | 82.8 | 128.4 | 167.6 |
 
-On 7a66157e, the 120-message thread took 48.2–101.4 ms during sync. The interval includes the 100 ms target.
+During sync the 120-message thread took 51.0–103.7 ms on 2c22af19 and 48.2–101.4 ms on 7a66157e. Both intervals include the 100 ms target.
 
 <details>
 <summary>Earlier Windows runs</summary>

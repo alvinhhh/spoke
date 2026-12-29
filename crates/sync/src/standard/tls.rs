@@ -98,6 +98,14 @@ pub(super) struct Socket {
 }
 
 impl Socket {
+    /// After the SMTP terminator, losing the reply can make a safe retry
+    /// impossible. Keep both timeouts and the byte budget on this one socket.
+    pub(super) fn commit_submission(&mut self) -> Result<()> {
+        remaining(self.deadline, &self.stop)?;
+        self.stop = Arc::default();
+        Ok(())
+    }
+
     fn timeout(&self, until: Instant) -> io::Result<Duration> {
         remaining(until, &self.stop).map_err(io::Error::other)
     }

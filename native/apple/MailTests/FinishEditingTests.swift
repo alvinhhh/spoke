@@ -353,6 +353,82 @@ final class FinishEditingTests: XCTestCase {
         }
     }
 
+    func testQuitChecksNewEditsAgainAfterDeliveryFinishes() async throws {
+        try await withMail { mail, engine in
+            let session = try await reply(in: mail, engine)
+            write("First version", in: session)
+            var waiting = true
+            var checks = 0
+            let quit = QuitDelegate(attempt: LeaveAttempt(), stopDelivery: { current in
+                XCTAssertTrue(current === engine)
+                checks += 1
+                return !waiting
+            })
+            quit.attach(mail) { XCTFail("Quit should succeed") }
+            var answers = [Bool]()
+            XCTAssertEqual(quit.requestQuit { answers.append($0) }, .terminateLater)
+            await wait { checks > 0 }
+            XCTAssertTrue(answers.isEmpty)
+            write("While sending", in: session)
+            waiting = false
+            await wait { !answers.isEmpty }
+            XCTAssertEqual(answers, [true])
+            let saved = await stored(session)
+            XCTAssertEqual(saved?.body, "While sending")
+        }
+    }
+
+    func testRefusedOutboxEditWhileWaitingForDeliveryOnlyVetoesThatQuit() async throws {
+        try await withMail { mail, _ in
+            var checks = 0
+            var rejected = false
+            let quit = QuitDelegate(attempt: LeaveAttempt(), stopDelivery: { _ in
+                checks += 1
+                return checks > 1
+            })
+            quit.attach(mail) {}
+            var answers = [Bool]()
+            XCTAssertEqual(quit.requestQuit { answers.append($0) }, .terminateLater)
+            await wait { checks == 1 }
+            mail.editOutbox {
+                throw MailFailure(code: "conflict")
+            } onError: { _ in rejected = true }
+            await wait { rejected && !answers.isEmpty }
+            XCTAssertEqual(answers, [false])
+            XCTAssertEqual(checks, 1)
+            XCTAssertTrue(mail.failure?.contains("Outbox") == true)
+            XCTAssertEqual(quit.requestQuit { answers.append($0) }, .terminateLater)
+            await wait { answers.count == 2 }
+            XCTAssertEqual(answers, [false, true])
+            XCTAssertEqual(checks, 2)
+        }
+    }
+
+    func testQuitThatTimesOutDuringDeliveryCanBeRetried() async throws {
+        try await withMail { mail, _ in
+            var sending = true
+            var checks = 0
+            let quit = QuitDelegate(attempt: LeaveAttempt(limit: .milliseconds(250)), stopDelivery: { _ in
+                checks += 1
+                return !sending
+            })
+            var shows = 0
+            quit.attach(mail) { shows += 1 }
+            var answers = [Bool]()
+            XCTAssertEqual(quit.requestQuit { answers.append($0) }, .terminateLater)
+            await wait { !answers.isEmpty }
+            XCTAssertEqual(answers, [false])
+            XCTAssertEqual(shows, 1)
+            XCTAssertTrue(mail.failure?.contains("still sending") == true)
+            let before = checks
+            sending = false
+            XCTAssertEqual(quit.requestQuit { answers.append($0) }, .terminateLater)
+            await wait { answers.count == 2 }
+            XCTAssertEqual(answers, [false, true])
+            XCTAssertEqual(checks, before + 1)
+        }
+    }
+
     func testASlowStoreCancelsQuitAndExplains() async throws {
         try await withMail { mail, engine in
             let session = try await reply(in: mail, engine)
@@ -400,6 +476,9 @@ final class FinishEditingTests: XCTestCase {
             while !release { try? await Task.sleep(for: .milliseconds(2)) }
             late = true
             return .finished
+        }, stopDelivery: {
+            XCTFail("A timed out quit must leave delivery running")
+            return true
         }) { answers.append($0) })
         await wait { answers == [.slow] }
         var releaseSecond = false

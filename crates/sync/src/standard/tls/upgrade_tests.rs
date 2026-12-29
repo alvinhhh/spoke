@@ -239,14 +239,31 @@ fn required_upgrade_refusals_close_the_stream_without_a_fallback() {
     }
 }
 
+#[derive(PartialEq, Eq)]
+enum CancelAt {
+    Never,
+    BeforeBody,
+    AfterDot,
+}
+
+fn submit_over_tls(data: &str, replies: &'static [&'static str]) -> Result<()> {
+    submit_with_cancel(data, replies, CancelAt::Never)
+}
+
 /// One verified loopback SMTP connection per outcome. Build the two answers
 /// as separate TLS records before writing the short flight to the socket.
-fn submit_over_tls(data: &str, replies: &'static [&'static str]) -> Result<()> {
+fn submit_with_cancel(
+    data: &str,
+    replies: &'static [&'static str],
+    cancel: CancelAt,
+) -> Result<()> {
     use spoke_model::{Account, Draft, Provider};
     let (server, client) = certificates();
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
     let data = data.to_string();
+    let stop = Arc::new(AtomicBool::new(false));
+    let interrupt = stop.clone();
     let peer = std::thread::spawn(move || {
         let mut server = accept_upgrade(listener.accept().unwrap().0, Protocol::Smtp, server);
         let mut commands = Protocol::Smtp.exchange()[..2].to_vec();
@@ -259,10 +276,13 @@ fn submit_over_tls(data: &str, replies: &'static [&'static str]) -> Result<()> {
             let mut line = String::new();
             server.read_line(&mut line).unwrap();
             assert_eq!(line, command);
+            if command == "DATA\r\n" && cancel == CancelAt::BeforeBody {
+                interrupt.store(true, Ordering::Release);
+            }
             server.get_mut().write_all(answer.as_bytes()).unwrap();
             server.get_mut().flush().unwrap();
         }
-        if data.contains("421") {
+        if data.contains("421") || cancel == CancelAt::BeforeBody {
             no_authentication(&mut server);
             return;
         }
@@ -270,6 +290,9 @@ fn submit_over_tls(data: &str, replies: &'static [&'static str]) -> Result<()> {
             let mut line = String::new();
             assert_ne!(server.read_line(&mut line).unwrap(), 0);
             if line == ".\r\n" {
+                if cancel == CancelAt::AfterDot {
+                    interrupt.store(true, Ordering::Release);
+                }
                 let socket = server.get_mut();
                 let mut flight = Vec::new();
                 for reply in replies {
@@ -289,7 +312,7 @@ fn submit_over_tls(data: &str, replies: &'static [&'static str]) -> Result<()> {
         stream,
         deadline: Instant::now() + TIMEOUT,
         budget: MAX_SESSION_BYTES,
-        stop: Arc::default(),
+        stop,
     };
     let wire = secure(
         ServerName::try_from(HOST).unwrap(),
@@ -326,6 +349,35 @@ fn submit_over_tls(data: &str, replies: &'static [&'static str]) -> Result<()> {
     );
     peer.join().unwrap();
     result
+}
+
+#[test]
+fn smtp_cancellation_before_the_body_leaves_the_message_unsent() {
+    assert_eq!(
+        submit_with_cancel("354 go\r\n", &[], CancelAt::BeforeBody),
+        Err(Error::Offline)
+    );
+}
+
+#[test]
+fn smtp_cancellation_after_the_dot_keeps_the_server_answer() {
+    let go = "354 go\r\n";
+    assert_eq!(
+        submit_with_cancel(go, &["250 queued\r\n"], CancelAt::AfterDot),
+        Ok(())
+    );
+    assert_eq!(
+        submit_with_cancel(go, &["451 later\r\n"], CancelAt::AfterDot),
+        Err(Error::Server)
+    );
+    assert_eq!(
+        submit_with_cancel(go, &[], CancelAt::AfterDot),
+        Err(Error::Ambiguous)
+    );
+    assert_eq!(
+        submit_with_cancel(go, &["451 later\r\n", "250 queued\r\n"], CancelAt::AfterDot),
+        Err(Error::Ambiguous)
+    );
 }
 
 #[test]

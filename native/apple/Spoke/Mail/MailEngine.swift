@@ -56,6 +56,11 @@ final class MailEngine: @unchecked Sendable {
     private init(handle: UInt64) { self.handle = handle }
     deinit { let h = handle; DispatchQueue.global(qos: .utility).async { spoke_close(h) } }
 
+    #if os(macOS)
+    // Only the final quit decision can stop the delivery worker.
+    func tryStopDelivery() -> Bool { spoke_try_stop_delivery(handle) == 1 }
+    #endif
+
     // The caller must stop dispatching new work before closing. A second
     // close is harmless, and already running calls retain the Rust instance.
     func shutdown() async {

@@ -172,7 +172,7 @@ final class EditorSession: Identifiable {
     #endif
     let input = ComposerInput()
     let deviceWriter: DeviceWriting
-    /// Connected accounts can only use a server on this Mac.
+    /// The writing service selected for this mailbox.
     private(set) var endpointWriter: EndpointWriter?
     /// Only for sample replies on a phone.
     private(set) var pairedWriter: PairedWriter?

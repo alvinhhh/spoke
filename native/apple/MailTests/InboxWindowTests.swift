@@ -3140,11 +3140,15 @@ final class InboxWindowTests: XCTestCase {
         let original = try XCTUnwrap(line(for: work.id, in: content))
         let button = try XCTUnwrap(original.superview as? ConversationLine.RowButton)
         let select = try XCTUnwrap(button.accessibilityCustomActions()?.first { $0.name == "Select" })
+        let document = try XCTUnwrap(original.enclosingScrollView?.documentView)
 
         mail.fetching = true
         mail.selection = nil
         mail.rows = []
-        try await ready { button.window == nil }
+        try await ready { original.content == nil }
+        XCTAssertTrue(button.window === window)
+        XCTAssertTrue(button.isHiddenOrHasHiddenAncestor)
+        XCTAssertTrue(document.accessibilityChildren()?.isEmpty ?? true)
         XCTAssertNil(original.content)
         XCTAssertNil(button.toolTip)
         XCTAssertFalse(button.isAccessibilitySelected())
@@ -3157,6 +3161,7 @@ final class InboxWindowTests: XCTestCase {
         mail.fetching = false
         try await ready { self.line(for: personal.id, in: content) != nil }
         XCTAssertTrue(line(for: personal.id, in: content) === original)
+        XCTAssertFalse(button.isHiddenOrHasHiddenAncestor)
         XCTAssertEqual(button.accessibilityIdentifier(), "thread.personal.shared")
         XCTAssertEqual(button.toolTip, "Maya")
         XCTAssertEqual(select.handler?(), false)
@@ -4054,6 +4059,11 @@ final class InboxWindowTests: XCTestCase {
             return nil
         }
         let original = try XCTUnwrap(originalReader(in: root))
+        let more = try XCTUnwrap(controls["reply.continue"])
+        let originalFrame = original.convert(original.bounds, to: root)
+        let bottom = root.isFlipped ? originalFrame.maxY : root.bounds.height - originalFrame.minY
+        XCTAssertGreaterThanOrEqual(more.minY, bottom - 1, "Read more covers a line of the message")
+        XCTAssertGreaterThan(more.midX, originalFrame.midX)
         let previousTop = original.documentVisibleRect.minY
         XCTAssertGreaterThan(previousTop, 1, "The subject and history crowded out the message being answered")
         try click("reply.continue")

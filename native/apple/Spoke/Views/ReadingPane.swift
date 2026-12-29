@@ -183,8 +183,9 @@ private struct ThreadFrame: ViewModifier {
         // message height with the previous, shorter scroll view.
         let available = fit?.content == height ? fit?.viewport ?? 0 : 0
         let overflow = replying && ReplyScroll.overflows(height: height ?? 0, limit: available, padding: 10)
+        let initialMessage = overflow && available < 240 ? replyTarget : nil
         content
-            .padding(.bottom, overflow ? 28 : 0)
+            .padding(.bottom, overflow ? ReplyPageButton.height : 0)
             .frame(maxHeight: height)
             .onGeometryChange(for: Fit?.self) { area in
                 guard replying, let height else { return nil }
@@ -194,16 +195,14 @@ private struct ThreadFrame: ViewModifier {
                 if overflow, let nextPage {
                     ReplyPageButton(scroll: scroll, next: nextPage, inset: ConversationPage.inset)
                 }
-                // Start at the sender if the subject and history would fill
-                // the viewport. Keep the user's position as they scroll.
-                if overflow, available < 240, let replyTarget {
-                    Color.clear.allowsHitTesting(false).accessibilityHidden(true)
-                        .task(id: replyTarget) {
-                            await Task.yield()
-                            guard !Task.isCancelled else { return }
-                            scroll.scrollTo(replyTarget, anchor: .top)
-                        }
-                }
+            }
+            // Start at the sender in short windows. A full-size view inside the
+            // overlay would center the button over the message instead of below it.
+            .task(id: initialMessage) {
+                guard let initialMessage else { return }
+                await Task.yield()
+                guard !Task.isCancelled else { return }
+                scroll.scrollTo(initialMessage, anchor: .top)
             }
     }
 }

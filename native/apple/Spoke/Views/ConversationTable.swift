@@ -707,6 +707,7 @@ private final class InboxScroll: NSScrollView {
                                      focused: page.selection == row.id && !page.editingSearch,
                                      filingCommand: row.isInInbox ? .archive : (page.folder == .archive ? .moveToInbox : nil),
                                      filingEnabled: page.canFile))
+                if view.isHidden { view.isHidden = false }
                 #if SPOKE_BENCHMARK
                 view.markFrame(first: index == 0, victim: page.victim, query: page.query)
                 #endif
@@ -716,12 +717,17 @@ private final class InboxScroll: NSScrollView {
             }
         }
         for view in spare { view.detach() }
-        // A new account has a blank page while its first read is in flight.
-        // Retain at most the last visible set, without its messages or actions.
-        if !page.rows.isEmpty {
+        // An account switch briefly has no rows. Leave the cleared controls
+        // in their window, out of hit testing and accessibility order. Reuse
+        // them top to bottom when the new page arrives.
+        if page.rows.isEmpty {
+            if !spare.isEmpty {
+                waitingRows = document.subviews.reversed().compactMap { $0 as? InboxRow }
+                for view in waitingRows { view.isHidden = true }
+            }
+            paint.append(contentsOf: waitingRows.reversed())
+        } else {
             waitingRows.removeAll()
-        } else if !spare.isEmpty {
-            waitingRows = spare
         }
         let dates = Set(sections.map { days[$0.day].id })
         headings = headings.filter { dates.contains($0.key) }

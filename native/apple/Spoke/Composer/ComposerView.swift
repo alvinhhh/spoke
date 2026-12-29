@@ -63,7 +63,7 @@ struct ComposerView: View {
     /// Names the message `showOriginal` opens. Nil while that is not known.
     let replyTarget: ReplyTarget?
     let reviewConversation: (() -> Void)?
-    /// Connected accounts can only use a server on this Mac.
+    /// The writing service selected for this mailbox.
     let endpoint: EndpointWriter?
     /// Only for sample replies on a phone.
     let paired: PairedWriter?
@@ -736,6 +736,7 @@ private struct ComposerContent: View {
                 Button(action: show) {
                     ViewThatFits(in: .horizontal) {
                         Label("Show original", systemImage: "text.quote").labelStyle(.titleAndIcon).fixedSize()
+                        Text("Original").fixedSize()
                         Image(systemName: "text.quote")
                     }
                     .foregroundStyle(MailColor.secondary)
@@ -1761,10 +1762,10 @@ private struct ComposerContent: View {
                     if draft.remindAt == nil {
                         iconButton("Remind me", "bell", help: ComposerCommand.remind.help) { sheet = .remind }
                     }
-                    if inline == nil && !compact {
-                        suggestButton
-                    } else {
+                    if compact {
                         suggestButton.labelStyle(.iconOnly)
+                    } else {
+                        suggestButton.labelStyle(.titleAndIcon)
                     }
                 }
                 .modifier(QuietTool())

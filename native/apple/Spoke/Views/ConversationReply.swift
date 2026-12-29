@@ -220,6 +220,7 @@ enum ReplyScroll {
 }
 
 struct ReplyPageButton: View {
+    static let height: CGFloat = 28
     let scroll: ScrollViewProxy
     let next: CGFloat
     let inset: CGFloat
@@ -234,7 +235,7 @@ struct ReplyPageButton: View {
             }
             .font(.system(size: 12, weight: .medium))
             .padding(.leading, 10).padding(.trailing, inset / 2)
-            .frame(height: 28)
+            .frame(height: Self.height)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain).foregroundStyle(MailColor.read)
@@ -376,7 +377,7 @@ private struct ReplyOriginal: View {
                     .frame(height: 14).allowsHitTesting(false)
             }
         }
-        .padding(.bottom, overflows ? 28 : 0)
+        .padding(.bottom, overflows ? ReplyPageButton.height : 0)
         .frame(idealHeight: height)
         .overlay(alignment: .bottomTrailing) {
             if let nextPage {

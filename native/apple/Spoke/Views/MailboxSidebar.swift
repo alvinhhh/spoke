@@ -9,7 +9,6 @@ import SwiftUI
 
 /// The parent supplies the background, the title bar strip and the trailing edge.
 struct MailboxSidebar: View {
-    @Environment(\.inboxCounts) private var counts
     @Environment(Workspace.self) private var model
     var rail = false
 
@@ -88,7 +87,9 @@ struct MailboxSidebar: View {
     private var destinations: some View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(spacing: 0) {
-                mailbox(.inbox)
+                InboxLabel { count in
+                    inbox(count: count)
+                }
                 mailbox(.starred)
                 mailbox(.snoozed)
                 mailbox(.reminders)
@@ -175,13 +176,14 @@ struct MailboxSidebar: View {
 
     // MARK: Mailboxes
 
-    @ViewBuilder private func mailbox(_ view: MailView) -> some View {
-        let count = counts?.label(in: view)
-        if view == .inbox, !rail, let count {
-            let filtered = !model.inDrafts && model.folder == .unreadInbox && model.query.isEmpty
-            ZStack(alignment: .trailing) {
-                row(view.title, icon: view.icon, selected: isCurrent(view) || filtered) { open(view) }
-                    .accessibilityIdentifier("sidebar.inbox")
+    // Keep the Inbox button and its focus while counts clear and reload.
+    private func inbox(count: String?) -> some View {
+        let filtered = !model.inDrafts && model.folder == .unreadInbox && model.query.isEmpty
+        return ZStack(alignment: .trailing) {
+            row(MailView.inbox.title, icon: MailView.inbox.icon, selected: isCurrent(.inbox),
+                count: rail ? count : nil) { open(.inbox) }
+                .desktopIdentifier("sidebar.inbox")
+            if !rail, let count {
                 Button {
                     endSearchEditing()
                     if filtered { open(.inbox) } else { MailCommand.unreadInbox.run(in: model) }
@@ -195,10 +197,18 @@ struct MailboxSidebar: View {
                 .accessibilityLabel(filtered ? "Show all inbox mail" : "Show unread mail")
                 .accessibilityValue(Text(verbatim: count)).accessibilityIdentifier("sidebar.unread")
             }
-        } else {
-            row(view.title, icon: view.icon, selected: isCurrent(view), count: count) { open(view) }
-                .desktopIdentifier("sidebar." + view.rawValue)
         }
+    }
+
+    private func mailbox(_ view: MailView) -> some View {
+        row(view.title, icon: view.icon, selected: isCurrent(view)) { open(view) }
+            .desktopIdentifier("sidebar." + view.rawValue)
+    }
+
+    private struct InboxLabel<Content: View>: View {
+        @Environment(\.inboxCounts) private var counts
+        let content: (String?) -> Content
+        var body: some View { content(counts?.label(in: .inbox)) }
     }
 
     private var outbox: some View {

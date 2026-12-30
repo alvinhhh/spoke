@@ -11,6 +11,7 @@ internal sealed partial class Workspace
     {
         public string? Account { get; init; }
         public SendUndo? Send { get; init; }
+        public string? RefreshIssue { get; set; }
     }
 
     private void ForgetOtherAccountUndo(string? account)

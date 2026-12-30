@@ -704,6 +704,11 @@ internal sealed partial class Workspace
             var outgoing = await store.Outbox();
             if (store != mail || (closing && !completingEdit) || !outboxReads.Active(request)) return false;
             pendingByAccount = outgoing.Where(o => o.State != "submitted").GroupBy(o => o.AccountId).ToDictionary(g => g.Key, g => g.Count());
+            // Leave the Undo button in place. A new notice would steal its focus and restart its timer.
+            if (!closing && notice.IsOpen && notice.Severity == InfoBarSeverity.Informational &&
+                notice.ActionButton is Button { Tag: Reversal { Send: { } undo } receipt } &&
+                ReferenceEquals(last, receipt) && undo.Store == store && MatchesMailbox(receipt) && undo.UpdateSignIn(outgoing))
+                notice.Message = undo.Notice(When) + receipt.RefreshIssue;
             var previous = queuedReplies;
             queuedReplies = Outgoing.ReaderReplies(outgoing, When, Now);
             // Outbox changes can leave the conversation and its container untouched.

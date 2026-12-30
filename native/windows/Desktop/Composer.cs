@@ -1270,15 +1270,13 @@ internal sealed partial class Workspace
             }
             return;
         }
-        var message = item.QueuedNotice(draft.SendAt != null, sendAndDone, When);
         var undo = new SendUndo(store, item, open.Session.Current, () => Now, undoSeconds);
         Task? refresh = null;
         IUndoStep? step = null;
         // Undo is on its key before the list reloads. Until then Z would take back whatever was done before this message.
         if (undo.Offered && (chosen == null || chosen == item.AccountId))
         {
-            if (draft.SendAt != null) message += " Edit in Outbox.";
-            Offer(message, () => TakeBackSend(undo, refresh!), undo.Until,
+            Offer(undo.Notice(When), () => TakeBackSend(undo, refresh!), undo.Until,
                 retryMessage: () => undo.CanRetry ? "Undo wasn’t confirmed. Check Drafts and Outbox." : null,
                 noticeSeconds: undo.Seconds, send: undo);
             step = last;
@@ -1292,11 +1290,15 @@ internal sealed partial class Workspace
         if (step != null)
         {
             // Said again only while this Undo is still the next one and hasn't been used.
-            if (issue != null && ReferenceEquals(last, step)) NotifyUndo(message + issue, step, undo.Until, undo.Seconds);
+            if (issue != null && step is Reversal receipt && ReferenceEquals(last, receipt))
+            {
+                receipt.RefreshIssue = issue;
+                NotifyUndo(undo.Notice(When) + issue, receipt, undo.Until, undo.Seconds);
+            }
             return;
         }
         Notify(item.Due <= Now ? "Check Outbox and Sent for delivery status."
-            : undo.Offered ? "Message queued in another account." : message + issue,
+            : undo.Offered ? "Message queued in another account." : item.QueuedNotice(draft.SendAt != null, sendAndDone, When) + issue,
             action: "Open Outbox", run: () => OpenSendingOutbox(store, item.AccountId));
     }
 

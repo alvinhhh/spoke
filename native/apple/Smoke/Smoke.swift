@@ -66,6 +66,11 @@ import Foundation
         precondition(drafts == [saved])
         let queued: MailQueue = try await reopened.call(.init(op: "queue", draft: saved), lane: .write)
         precondition(queued.draftId == saved.id && !queued.ticket.isEmpty && queued.accountId == saved.accountId)
+        var paused = queued
+        paused.needsSignIn = true
+        precondition(paused.sameQueuedMessage(as: queued))
+        precondition(paused.queuedLabel(at: queued.date).hasPrefix("Sign in again to send"))
+        precondition(queued.queuedLabel(at: queued.date).hasPrefix("Waiting to send"))
         let returned: ComposeDraft = try await reopened.call(queued.cancellation, lane: .write)
         precondition(returned == saved)
         let replacement: MailQueue = try await reopened.call(.init(op: "queue", draft: saved), lane: .write)

@@ -372,6 +372,33 @@ class SendUndoTest {
         assertEquals(draft, vm.editor!!.draft)
     }
 
+    @Test fun undoPressedDuringASignInChangeCancelsOnlyTheOriginalSend() = runTest {
+        for (reconnecting in listOf(false, true)) {
+            val host = testHost()
+            val vm = open(host)
+            val draft = prepare(vm, "Pending")
+            vm.send(); runCurrent()
+            val queued = vm.outbox.single()
+            if (reconnecting) {
+                host.fake.outbox[draft.id] = queued.copy(needsSignIn = true)
+                vm.loadBoxes(); runCurrent()
+            }
+            // Material delivers the result to the effect that opened this snackbar.
+            val before = requireNotNull(vm.sendUndo)
+            val visuals = NoticeVisuals(before, androidx.compose.material3.SnackbarDuration.Indefinite)
+            host.fake.outbox[draft.id] = queued.copy(needsSignIn = !reconnecting)
+            vm.loadBoxes(); runCurrent()
+            assertSame(before, vm.notice)
+            assertEquals(if (reconnecting) "Sending" else SIGN_IN_TO_SEND, visuals.message)
+            assertTrue(vm.finishSendNotice(before, performed = true))
+            runCurrent()
+            assertEquals(draft, vm.editor!!.draft)
+            assertEquals(1, host.fake.operations("cancelSend").size)
+            before.perform(); runCurrent()
+            assertEquals(1, host.fake.operations("cancelSend").size)
+        }
+    }
+
     @Test fun dismissalOrAChangedOutboxRowRetiresOnlyThatTicket() = runTest {
         for (change in listOf("dismiss", "missing", "replace", "sending", "failed", "uncertain")) {
             val host = testHost()

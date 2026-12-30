@@ -106,18 +106,4 @@ extension Date {
     init(unixSeconds: Int64) { self.init(timeIntervalSince1970: TimeInterval(unixSeconds)) }
 
     var composerText: String { formatted(date: .abbreviated, time: .shortened) }
-
-    func deliveryTime(relativeTo now: Date, calendar: Calendar = .current, locale: Locale = .current) -> String {
-        let style = Date.FormatStyle(date: .omitted, time: .shortened, locale: locale, calendar: calendar,
-                                     timeZone: calendar.timeZone)
-        if calendar.isDate(self, inSameDayAs: now) {
-            return "Today at \(formatted(style))"
-        }
-        if let tomorrow = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: now)),
-           calendar.isDate(self, inSameDayAs: tomorrow) {
-            return "Tomorrow at \(formatted(style))"
-        }
-        return formatted(Date.FormatStyle(date: .abbreviated, time: .shortened, locale: locale,
-                                          calendar: calendar, timeZone: calendar.timeZone))
-    }
 }

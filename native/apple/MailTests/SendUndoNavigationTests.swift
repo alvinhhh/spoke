@@ -650,6 +650,88 @@ final class SendUndoNavigationTests: XCTestCase {
         XCTAssertNil(mail.takeTimeChange())
     }
 
+    func testSignInChangesReachTheOutboxBeforeTheNextMailboxStarts() async throws {
+        let (mail, engine) = try await inbox()
+        let sent = try await send("Printer", from: mail, at: Date.now.addingTimeInterval(3600).unixSeconds)
+        try await settle(mail)
+        // Use two connected account descriptors over a local fixture. No provider
+        // or credential store is used. Each pull below sees the real encrypted queue.
+        mail.accounts = mail.accounts.sorted { $0.id > $1.id }.map {
+            MailAccount(id: $0.id, provider: .imap, email: $0.email, name: $0.name,
+                        aliases: $0.aliases, signature: $0.signature, sample: false)
+        }
+        XCTAssertEqual(mail.accounts.map(\.id), ["work", "personal"])
+        try await mail.loadSideLists()
+        for attempt in ["reconnected", "smtpLogin", "unauthorized"] {
+            // The store has a newer version than the displayed queue. A
+            // refusal is a reason to read it, never a reason to guess its state.
+            let marker = MailQueue(draftId: "stale", accountId: "work", subject: "Stale", state: "queued",
+                                   ticket: "earlier", due: sent.item.due)
+            var previous = sent.item
+            if attempt == "reconnected" { previous.needsSignIn = true }
+            mail.outbox = [previous, marker]
+            var order = [String]()
+            mail.refresh(background: true) { _, account, _, source in
+                XCTAssertTrue(source === engine)
+                order.append(account.id)
+                if account.id == "work" {
+                    if attempt == "unauthorized" { throw MailFailure(code: attempt) }
+                    return ProviderResult(more: false, changed: 0, incomplete: false,
+                                          outgoingError: attempt == "smtpLogin" ? attempt : nil)
+                }
+                XCTAssertEqual(mail.outbox, [sent.item], attempt)
+                return ProviderResult(more: false, changed: 0, incomplete: false)
+            }
+            try await ready { !mail.syncing }
+            XCTAssertEqual(order, ["work", "personal"])
+        }
+    }
+
+    func testSignInDuringUndoKeepsTheSameNoticeAndDeadline() async throws {
+        let (mail, _) = try await inbox()
+        let sent = try await send("Proof", from: mail)
+        try await settle(mail)
+        let notice = try XCTUnwrap(mail.notice)
+        XCTAssertEqual(notice.message, "Sending…")
+        var held = sent.item
+        held.needsSignIn = true
+        mail.outbox = [held]
+        XCTAssertEqual(mail.notice?.message, "Sign in again to send")
+        XCTAssertEqual(mail.notice?.id, notice.id)
+        XCTAssertEqual(mail.notice?.receipt, sent.receipt)
+        XCTAssertEqual(mail.notice?.sendDeadline, notice.sendDeadline)
+        mail.outbox = [sent.item]
+        XCTAssertEqual(mail.notice?.message, notice.message)
+        XCTAssertEqual(mail.notice?.id, notice.id)
+        XCTAssertEqual(mail.notice?.sendDeadline, notice.sendDeadline)
+        XCTAssertTrue(mail.undoShortcutTargets(sent.receipt))
+        mail.undoLast()
+        try await ready { mail.editor?.id == sent.item.draftId }
+        XCTAssertEqual(mail.editor?.draft.body, "Proof")
+    }
+
+    func testSignInChangeKeepsNumberAndScheduleWhenCyclingReceipts() async throws {
+        let (mail, _) = try await inbox()
+        let first = try await send("First", from: mail)
+        let last = try await send("Next", from: mail, at: Date.now.addingTimeInterval(3600).unixSeconds)
+        try await settle(mail)
+        let notice = try XCTUnwrap(mail.notice)
+        XCTAssertEqual(notice.message, "Scheduled #2")
+        var held = last.item
+        held.needsSignIn = true
+        mail.outbox = [held, first.item]
+        XCTAssertEqual(mail.notice?.message, "Sign in again to send #2")
+        mail.showOtherSend(for: last.receipt)
+        XCTAssertEqual(mail.notice?.message, "Sending…")
+        mail.showOtherSend(for: first.receipt)
+        XCTAssertEqual(mail.notice?.message, "Sign in again to send #2")
+        XCTAssertEqual(mail.notice?.sendDeadline, notice.sendDeadline)
+        XCTAssertEqual(mail.notice?.scheduled, true)
+        mail.outbox = [first.item, last.item]
+        XCTAssertEqual(mail.notice?.message, notice.message)
+        XCTAssertEqual(mail.notice?.sendDeadline, notice.sendDeadline)
+    }
+
     func testSwitchingSendReceiptsPreservesDeadlinesAndMovesKeyboardUndo() async throws {
         let (mail, engine) = try await inbox()
         let first = try await send("Scheduled", from: mail, at: Date.now.addingTimeInterval(3600).unixSeconds)

@@ -23,10 +23,11 @@ internal class SendNotices(
 ) {
     private class Offer(
         val number: Long, val owner: Account, val item: Outbox, val expiresElapsedMillis: Long,
-        val queued: Notice, val blocked: Notice,
+        val notice: Notice, val queued: String, val blocked: String,
     ) {
-        var needsSignIn by mutableStateOf(item.needsSignIn)
-        val notice get() = if (needsSignIn) blocked else queued
+        fun updateLabel(row: Outbox) {
+            notice.text = if (row.needsSignIn) blocked else queued
+        }
 
         fun remainingMillis(host: Host) =
             minOf(expiresElapsedMillis - host.elapsedMillis(), item.dueMillis - host.nowMillis())
@@ -49,12 +50,11 @@ internal class SendNotices(
         val window = minOf(undoSend.seconds * 1000L, item.dueMillis - now)
         fun sameDraft(offer: Offer) = offer.item.accountId == item.accountId && offer.item.draftId == item.draftId
         if (offers.any { sameDraft(it) && (it.number >= number || it.item.sameSend(item)) }) return
-        fun notice(text: String): Notice {
-            lateinit var shown: Notice
-            shown = Notice(if (number == 1L) text else "$text · #$number", action) { perform(shown) }
-            return shown
-        }
-        val offer = Offer(number, owner, item, elapsed + window, notice(label), notice(SIGN_IN_TO_SEND))
+        fun numbered(text: String) = if (number == 1L) text else "$text · #$number"
+        lateinit var shown: Notice
+        shown = Notice(numbered(label), action) { perform(shown) }
+        val offer = Offer(number, owner, item, elapsed + window, shown, shown.text, numbered(SIGN_IN_TO_SEND))
+        offer.updateLabel(item)
         offers = (offers.filterNot(::sameDraft) + offer).sortedByDescending { it.number }
         scope.launch {
             // Android delays can pause in deep sleep, and wall time can jump while a delay runs.
@@ -85,7 +85,7 @@ internal class SendNotices(
     fun reconcile(outbox: List<Outbox>) {
         offers = offers.filter { offer ->
             val row = outbox.firstOrNull { it.state == "queued" && it.sameSend(offer.item) } ?: return@filter false
-            offer.needsSignIn = row.needsSignIn
+            offer.updateLabel(row)
             true
         }
     }

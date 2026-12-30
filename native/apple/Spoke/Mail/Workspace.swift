@@ -370,6 +370,7 @@ final class Workspace {
     private(set) var queuedReplyKeys = Set<MailKey>()
     var outbox: [MailQueue] = [] {
         didSet {
+            refreshSendNotices()
             // Index once per outbox change, including sends still in the undo window.
             queuedReplyKeys = Set(outbox.compactMap { item -> MailKey? in
                 guard item.state == "queued", let thread = item.threadId,
@@ -2682,9 +2683,8 @@ extension Workspace {
                     let status = code == "rateLimited" ? await syncStatus(account, engine: engine) : nil
                     if Task.isCancelled { break }
                     syncRecovery.failed(account, code: code, retryAfter: status?.retryAfter, at: .now)
-                    if code == "unauthorized", account.provider.isStandard,
-                       engine === self.engine, outbox.contains(where: { $0.accountId == account.id && $0.state == "queued" }) {
-                        try? await loadSideLists()
+                    if code == "unauthorized" || status?.outgoingError == "smtpLogin" {
+                        await refreshQueuedSignIn(account, engine: engine, required: true)
                     }
                 }
                 alerts?.betweenMailboxes(account.id, in: targets)
@@ -2820,7 +2820,23 @@ extension Workspace {
         return active.filter { due.contains($0.id) } + pending.filter { !due.contains($0.id) }
     }
 
-    func refresh(background: Bool = false, only requested: Set<String>? = nil, except paused: Set<String> = []) {
+    // A second mailbox may spend the whole Undo window importing older mail.
+    // Read the actual queue before moving on. A refusal alone cannot say
+    // which tickets are still waiting or which have already left the device.
+    private func refreshQueuedSignIn(_ account: MailAccount, engine: MailEngine, required: Bool) async {
+        guard !Task.isCancelled, account.provider.isStandard, isCurrent(account), self.engine === engine,
+              outbox.contains(where: {
+                  $0.accountId == account.id && $0.state == "queued" && $0.waitingForSignIn != required
+              }) else { return }
+        try? await loadSideLists()
+    }
+
+    func refresh(
+        background: Bool = false, only requested: Set<String>? = nil, except paused: Set<String> = [],
+        pull: @escaping @MainActor (AccountAccess, MailAccount, Bool, MailEngine) async throws -> ProviderResult = {
+            try await $0.sync($1, background: $2, engine: $3)
+        }
+    ) {
         guard let engine, !removingAccount, !changingAddress else { return }
         if pullingForAlerts {
             // Someone is back. Don't make their mail wait for this.
@@ -2854,9 +2870,10 @@ extension Workspace {
                     do {
                         alerts?.beginChecking(account.id)
                         defer { alerts?.endChecking(account.id) }
-                        let data = try await access.sync(account, background: background, engine: engine)
+                        let data = try await pull(access, account, background, engine)
                         if data.more && !singlePass { next.append(account) } else { alertSync.finished(account.id) }
                         syncSucceeded(account, data)
+                        await refreshQueuedSignIn(account, engine: engine, required: data.outgoingError == "smtpLogin")
                         // Even an empty final page can change coverage, but a
                         // refresh for this same sync result already includes it.
                         let requestedPage = try await applyChanges()
@@ -2870,6 +2887,9 @@ extension Workspace {
                         let status = code == "rateLimited" ? await syncStatus(account, engine: engine) : nil
                         if Task.isCancelled { return }
                         syncFailed(account, error, status: status)
+                        if code == "unauthorized" || status?.outgoingError == "smtpLogin" {
+                            await refreshQueuedSignIn(account, engine: engine, required: true)
+                        }
                         refreshVisiblePage()
                     }
                     alerts?.betweenMailboxes(account.id, in: todo, continuing: next)
@@ -3730,11 +3750,31 @@ extension Workspace {
         let thread: String?
         let revision: Int64
         let isForward: Bool
-        let label: String
+        let title: String
+        let suffix: String
+        var held: Bool
+        var label: String { (held ? "Sign in again to send" : title) + suffix }
         let deadline: ContinuousClock.Instant
         let duration: Duration
         let scheduled: Bool
         var dismissed = false
+    }
+
+    /// A password change can pause or release a send while Undo is on screen.
+    /// Keep the same receipt, deadline and button, including when cycling through sends.
+    private func refreshSendNotices() {
+        for index in undoEntries.indices {
+            guard var send = undoEntries[index].send, !send.dismissed,
+                  let item = outbox.first(where: {
+                      $0.state == "queued" && $0.accountId == send.account.id &&
+                          $0.draftId == send.draftId && $0.ticket == send.ticket
+                  }), send.held != item.waitingForSignIn else { continue }
+            send.held = item.waitingForSignIn
+            undoEntries[index].send = send
+            if let id = undoEntries[index].id, notice?.receipt == id {
+                notice?.message = send.label
+            }
+        }
     }
 
     private func otherSend(for receipt: String) -> UndoEntry? {
@@ -3856,23 +3896,22 @@ extension Workspace {
         let overlap = undoEntries.contains { $0.send != nil }
         sendNumber = overlap ? sendNumber + 1 : 1
         let title: String
-        if item.waitingForSignIn {
-            title = "Sign in again to send"
-        } else if intent == .sendAndDone {
+        if intent == .sendAndDone {
             title = scheduled ? "Scheduled · Done after sending" : "Sending, then Done"
         } else {
             title = scheduled ? "Scheduled" : "Sending…"
         }
-        let label = overlap ? "\(title) #\(sendNumber)" : title
+        let suffix = overlap ? " #\(sendNumber)" : ""
         let send = QueuedSend(account: session.account, ticket: item.ticket, draftId: item.draftId,
                               sender: session.sender, thread: session.replyThread, revision: session.draft.revision,
-                              isForward: session.isForward, label: label, deadline: .now.advanced(by: time),
+                              isForward: session.isForward, title: title, suffix: suffix,
+                              held: item.waitingForSignIn, deadline: .now.advanced(by: time),
                               duration: .seconds(window), scheduled: scheduled)
         let receipt = "send-" + UUID().uuidString
         let entry = UndoEntry(id: receipt, accounts: [item.accountId], anchor: nil, send: send)
         undoEntries.append(entry)
         trimUndoHistory()
-        announce(label, receipt: receipt, for: time)
+        announce(send.label, receipt: receipt, for: time)
         Task { [weak self, token = entry.token, deadline = send.deadline] in
             try? await Task.sleep(until: deadline, clock: .continuous)
             self?.expireSend(token)

@@ -7,6 +7,7 @@ internal static class SendUndoTests
     public static readonly (string Name, Func<Task> Run)[] All =
     [
         ("send undo withdraws one exact ticket once", ExactTicket),
+        ("sign-in changes update the visible send without extending or redirecting Undo", SignInChanged),
         ("send undo is short, also for a scheduled message", Window),
         ("a message sent now keeps the undo delay it was sent with", ChosenDelay),
         ("undo delay request, also after a missing draft review", DelayRequest),
@@ -45,6 +46,41 @@ internal static class SendUndoTests
         engine.Calls.Where(c => c.Op == "cancelSend").Select(c => c.Request.GetRawText()).SequenceEqual(Enumerable.Repeat(Request("cancelSend"), times)) &&
         engine.Calls.Where(c => c.Op == "sendState").All(c => c.Request.GetRawText() == Request("sendState")) &&
         engine.Calls.All(c => c.Op is "cancelSend" or "sendState" or "openDraft");
+
+    private static async Task SignInChanged()
+    {
+        var engine = new Recorder(new Script().On("cancelSend", _ => Letter));
+        await using var mail = new Mail(engine);
+        long now = Start;
+        var undo = new SendUndo(mail, Queued, Letter, () => now);
+        static string Time(long _) => "Wednesday at 3 PM";
+        var held = Queued with { NeedsSignIn = true };
+        That(undo.Notice(Time) == "Sending…" && !undo.UpdateSignIn([]), "A missing row does not imply a sign-in change");
+        foreach (var other in new[] {
+            held with { AccountId = "home" }, held with { DraftId = "d2" }, held with { Ticket = "ticket-2" },
+            held with { Due = held.Due + 20 }, held with { State = "sending" }, held with { State = "uncertain" } })
+            That(!undo.UpdateSignIn([other]), "Only the original waiting message can update Undo");
+
+        now += 4;
+        That(undo.UpdateSignIn([held]) && undo.Notice(Time) == "Queued. Sign in again to send." &&
+            !undo.UpdateSignIn([held]) && undo.Until == Queued.Due, "A pause keeps the original deadline");
+        now += 5;
+        That(undo.UpdateSignIn([Queued]) && undo.Notice(Time) == "Sending…" && undo.Until == Queued.Due,
+            "Reconnect does not buy more time");
+        var returned = await undo.Withdraw();
+        That(returned.Id == Letter.Id && returned.AccountId == Letter.AccountId &&
+            OnlyCancels(engine, 1) && !undo.UpdateSignIn([held]),
+            "Undo withdrew that same ticket and cannot be revived");
+
+        var later = held with { DoneAfterSend = true, Due = Start + 3600 };
+        var scheduled = new SendUndo(mail, later, Letter with { SendAt = later.Due }, () => now);
+        That(scheduled.Notice(Time) == "Queued for Wednesday at 3 PM. Sign in again to send · Done after sending. Edit in Outbox." &&
+            scheduled.UpdateSignIn([later with { NeedsSignIn = false }]) &&
+            scheduled.Notice(Time) == "Sends Wednesday at 3 PM · Done after sending. Edit in Outbox.",
+            "A paused schedule keeps both its time and filing action");
+        now = scheduled.Until;
+        That(!scheduled.UpdateSignIn([later]), "An expired cancellation cannot return");
+    }
 
     private static async Task ExactTicket()
     {

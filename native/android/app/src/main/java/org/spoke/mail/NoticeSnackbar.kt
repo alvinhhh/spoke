@@ -132,7 +132,7 @@ internal class MailActionNotices(
 internal class NoticeVisuals(
     val notice: Notice, override val duration: SnackbarDuration, val actions: MailActionNotices? = null,
 ) : SnackbarVisuals {
-    override val message = notice.text
+    override val message get() = notice.text
     override val actionLabel = notice.action
     override val withDismissAction = false
 }

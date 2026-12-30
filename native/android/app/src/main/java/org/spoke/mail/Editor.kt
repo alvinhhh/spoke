@@ -12,7 +12,10 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /** [action] is the button's label. [perform] runs when it is pressed. */
-internal class Notice(val text: String, val action: String? = null, val perform: () -> Unit = {})
+internal class Notice(text: String, val action: String? = null, val perform: () -> Unit = {}) {
+    // Changing sign-in status must not replace the snackbar that owns an Undo tap.
+    var text by mutableStateOf(text)
+}
 
 /** A suggested message next to the draft and thread it was made for. It changes neither until someone uses it. */
 internal class Review(val proposal: Proposal, basis: Draft, val thread: List<Message>) {

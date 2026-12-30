@@ -24,6 +24,23 @@ public sealed class SendUndo(Mail mail, Outgoing queued, Draft sent, Func<long> 
     // The last try got no answer, and there is still time for another with the same ticket.
     public bool CanRetry { get; private set; }
 
+    // Credentials can change while Undo is visible. Only the text may
+    // change. Withdrawal and expiry always refer to the original ticket.
+    private bool held = queued.AwaitsSignIn;
+
+    public string Notice(Func<long, string> when) =>
+        (queued with { NeedsSignIn = held }).QueuedNotice(sent.SendAt != null, queued.DoneAfterSend, when) +
+        (sent.SendAt != null ? " Edit in Outbox." : "");
+
+    public bool UpdateSignIn(IEnumerable<Outgoing> outbox)
+    {
+        if (!Offered || working || closed || unanswered || CanRetry || clock() >= Until) return false;
+        var current = outbox.FirstOrDefault(Matches);
+        if (current is not { State: "queued" } || current.Due != queued.Due || current.AwaitsSignIn == held) return false;
+        held = current.AwaitsSignIn;
+        return true;
+    }
+
     public async Task<Draft> Withdraw()
     {
         if (working || closed || !Offered) throw new MailException("changed");

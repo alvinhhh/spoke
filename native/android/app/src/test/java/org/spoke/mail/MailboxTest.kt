@@ -1331,6 +1331,23 @@ class MailboxTest {
         visible.cancelAndJoin()
     }
 
+    @Test fun signingBackInCannotHideAnUnconfirmedDelivery() = runTest {
+        val host = testHost()
+        val work = Outbox("work", "later", "Proofs", NOW + 7200, "queued", "ticket")
+        host.fake.outbox[work.draftId] = work.copy(needsSignIn = true)
+        host.fake.issues["work"] = DeliveryIssues(emptyList(),
+            listOf(UncertainSend("work", work.draftId, "id", false)), emptyList())
+        val vm = open(host)
+        assertEquals(1, vm.stuck)
+        host.fake.outbox[work.draftId] = work
+        vm.loadBoxes(); runCurrent()
+        assertFalse(vm.canChangeSend(work))
+        assertEquals(1, vm.stuck)
+        host.fake.issues.clear()
+        vm.loadBoxes(); runCurrent()
+        assertEquals(0, vm.stuck)
+    }
+
     @Test fun aFailedOverviewRecoversWithoutAnotherEditOrVersionChange() = runTest {
         for (newVersion in listOf(false, true)) {
             val host = testHost()

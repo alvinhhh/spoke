@@ -35,6 +35,7 @@ internal class EndpointWriter(
     private var sender = editor.from
     private var selection: EndpointStatus? = null
     val currentEndpoint get() = client.selection(account)
+    private val active get() = scope.isActive && editor.writer === this
     private var work: Job? = null
     var task by mutableStateOf(WritingTask.write)
     val instruction = TextFieldState()
@@ -50,6 +51,7 @@ internal class EndpointWriter(
     }
 
     private fun run(next: WriterStep, block: suspend () -> Unit) {
+        if (!active) return
         work?.cancel()
         step = next
         problem = null
@@ -61,7 +63,7 @@ internal class EndpointWriter(
     }
 
     fun prepare() {
-        if (step != WriterStep.Task || editor.busy) return
+        if (!active || step != WriterStep.Task || editor.busy || editor.importing > 0) return
         basis = editor.draft
         sender = editor.from
         val text = instruction.text.toString()
@@ -85,6 +87,11 @@ internal class EndpointWriter(
     }
 
     private fun current(at: Long): Boolean {
+        if (!active) return false
+        if (editor.importing > 0) {
+            invalidate("Wait for files to finish importing, then review a new request.")
+            return false
+        }
         if (editor.draft === basis && editor.from == sender && client.selection(account) == selection &&
             !editor.busy && host.now() < at) return true
         invalidate("The draft, sender or model provider changed, or the request expired. Review a new request.")

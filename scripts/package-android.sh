@@ -6,7 +6,7 @@ set -euo pipefail
 usage() {
   cat >&2 <<'TEXT'
 Usage:
-  scripts/package-android.sh build registered|imap-pop [--reuse-engine] [--offline]
+  scripts/package-android.sh build registered|imap-pop [--with-writer] [--reuse-engine] [--offline]
   scripts/package-android.sh sign UNSIGNED_APK        registered builds, release key
   scripts/package-android.sh test-sign UNSIGNED_APK   IMAP/POP builds, discarded test key
   scripts/package-android.sh verify APK [--previous PREVIOUS_APK]
@@ -40,11 +40,13 @@ shift 2
 previous=""
 reuse=0
 offline=0
+with_writer=false
 case "$command" in
   build)
     case "$subject" in registered|imap-pop) ;; *) usage ;; esac
     while [ $# -gt 0 ]; do
       case "$1" in
+        --with-writer) with_writer=true ;;
         --reuse-engine) reuse=1 ;;
         --offline) offline=1 ;;
         *) usage ;;
@@ -106,7 +108,7 @@ callback() { # attribute of MSAL's browser return activity
 
 # Reads what is in the APK, not what a build was asked for. Sets version, providers and signature.
 inspect() { # apk [required providers]
-  local apk="$1" badge identity code client google enabled address expected
+  local apk="$1" badge identity code client google enabled address expected writer
   "$tools/aapt2" dump badging "$apk" > "$work/badging" || fail "Could not read the APK."
   "$tools/aapt2" dump xmltree --file AndroidManifest.xml "$apk" > "$work/manifest"
   "$tools/dexdump" "$apk" > "$work/dex" 2> "$work/dex-errors" || fail "Could not read the APK's code."
@@ -134,16 +136,25 @@ inspect() { # apk [required providers]
   [ "$(grep '^native-code:' "$work/badging")" = "native-code: 'arm64-v8a'" ] || fail "Expected only arm64-v8a libraries."
   "$tools/zipalign" -c -P 16 4 "$apk" > /dev/null || fail "The APK is not aligned for 16 KiB pages."
 
+  writer="$(field WRITER_INCLUDED)"
+  [[ "$writer" = true || "$writer" = false ]] || fail "Missing WRITER_INCLUDED setting."
+  if [ "$command" = build ] && [ "$writer" != "$with_writer" ]; then
+    fail "The APK does not have the requested writer setting."
+  fi
   # The NDK compiler path in OpenSSL bypasses Rust's path remapping.
-  python3 - "$apk" <<'PYTHON'
+  python3 -B - "$apk" "$work/manifest" "$writer" <<'PYTHON'
 import sys
+from pathlib import Path
 from zipfile import ZipFile
+from scripts.android_writer import check_apk
 
 with ZipFile(sys.argv[1]) as apk:
     engine = apk.read("lib/arm64-v8a/libspoke.so")
 if b"/Users/" in engine or b"compiler: /home/" in engine:
     sys.exit("The mail engine contains a builder's home path. Rebuild without --reuse-engine.")
+check_apk(Path(sys.argv[1]), Path(sys.argv[2]).read_text(), sys.argv[3] == "true")
 PYTHON
+  echo "On-device writer included: $writer"
 
   version_code="$code"
   google="$(field GOOGLE_REGISTERED)"
@@ -260,7 +271,7 @@ PYTHON
 test_name="Spoke IMAP POP throwaway test"
 case "$command" in
   build)
-    options=(-Pspoke.benchmark=false -Pspoke.probe=false -Pspoke.writer=false)
+    options=(-Pspoke.benchmark=false -Pspoke.probe=false "-Pspoke.writer=$with_writer")
     if [ "$subject" = registered ]; then
       need SPOKE_MICROSOFT_CLIENT_ID
       need SPOKE_ANDROID_MICROSOFT_SIGNATURE

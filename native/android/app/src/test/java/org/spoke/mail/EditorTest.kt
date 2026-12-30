@@ -29,9 +29,9 @@ class EditorTest {
         val stored get() = fake.drafts[editor.draft.id]
     }
     /** A reply in the sample quote thread, with suggestions turned on. */
-    private suspend fun TestScope.reply(window: CoroutineScope = backgroundScope): Setup {
+    private suspend fun TestScope.reply(window: CoroutineScope = backgroundScope, sample: Boolean = true): Setup {
         val host = testHost()
-        host.fake.install(); host.fake.assisted += "work"
+        host.fake.install(sample); host.fake.assisted += "work"
         lateinit var setup: Setup
         val draft = host.engine.compose("work", Mode.reply, "quote")
         setup = Setup(host, Editor(host, host.engine, window, host.fake.accounts.first(), draft) { setup.notices += it })
@@ -897,6 +897,28 @@ class EditorTest {
     }
 
     // Suggestions
+
+    @Test fun sampleAndConnectedLocalSuggestionsKeepSourcesAndEditedTextWithoutProviderAccess() = runTest {
+        for (sample in listOf(true, false)) {
+            val f = reply(sample = sample)
+            for (operation in listOf("sync", "backgroundSync", "endpoint", "pairing")) f.fake.failures[operation] = "offline"
+            val before = f.editor.draft
+            f.reviewed(this)
+            assertEquals(listOf("q2"), f.editor.review!!.sources.map { it.id })
+            assertEquals(before, f.editor.draft)
+            assertTrue(f.saves().isEmpty())
+            f.editor.editSuggestion("Could you confirm availability?")
+            advanceTimeBy(200); runCurrent()
+            f.editor.accept(); runCurrent()
+
+            assertEquals(before.copy(body = "Could you confirm availability?$signature", revision = before.revision + 1), f.editor.draft)
+            assertEquals(f.editor.draft, f.stored)
+            assertTrue(f.editor.saved)
+            for (operation in listOf("sync", "backgroundSync", "endpoint", "pairing", "queue")) {
+                assertTrue(f.fake.operations(operation).isEmpty())
+            }
+        }
+    }
 
     @Test fun suggestionsReadTheTextButNoFiles() = runTest {
         val it = reply()

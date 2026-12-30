@@ -75,6 +75,29 @@ class AndroidWriterTest(unittest.TestCase):
         self.assertEqual(self.check(FILES), [])
         self.assertEqual(self.check([("base/" + name, data) for name, data in FILES], ".aab"), [])
 
+    def test_direct_apk_matches_service_and_build_flag(self):
+        package = self.root / "Spoke.apk"
+        service = """    E: service (line=86)
+      A: android:name(0x01010003)="org.spoke.mail.IsolatedWriterService"
+      A: android:enabled(0x0101000e)=true
+      A: android:exported(0x01010010)=false
+      A: android:process(0x01010011)=":writer"
+      A: android:isolatedProcess(0x010103a9)=true
+"""
+        write_zip(package, FILES)
+        android_writer.check_apk(package, service, True)
+        for manifest in ("", service * 2, service.replace(":writer", ":main")):
+            with self.assertRaises(SystemExit):
+                android_writer.check_apk(package, manifest, True)
+        disabled = service.replace("enabled(0x0101000e)=true", "enabled(0x0101000e)=false")
+        with self.assertRaisesRegex(SystemExit, "liblitert-lm.so"):
+            android_writer.check_apk(package, disabled, False)
+        for files in (FILES[1:], FILES[:-1], FILES + [FILES[1]], FILES + [("assets/test.litertlm", b"model")],
+                      [(NOTICE, b"incomplete")] + FILES[1:]):
+            write_zip(package, files)
+            with self.assertRaises(SystemExit):
+                android_writer.check_apk(package, service, True)
+
     def test_archive_is_reverified_even_when_package_bytes_match(self):
         with ZipFile(self.archive, "a") as archive:
             archive.writestr("extra.txt", b"changed")

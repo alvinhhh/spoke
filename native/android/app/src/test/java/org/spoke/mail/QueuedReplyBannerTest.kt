@@ -34,9 +34,9 @@ class QueuedReplyBannerTest {
     private lateinit var vm: Mailbox
 
     /** Opens the work conversation about the quote with these messages waiting. */
-    private fun open(vararg waiting: Outbox, preview: InboxPreview = InboxPreview.One, prepare: () -> Unit = {}) {
-        fake.install()
-        host.settings = Settings(sample = true, preview = preview)
+    private fun open(vararg waiting: Outbox, preview: InboxPreview = InboxPreview.One, sample: Boolean = true, prepare: () -> Unit = {}) {
+        fake.install(sample)
+        host.settings = Settings(sample = sample, preview = preview)
         waiting.forEach { fake.outbox[it.draftId] = it }
         prepare()
         activity = ActivityScenario.launch(MainActivity::class.java)
@@ -129,6 +129,29 @@ class QueuedReplyBannerTest {
         rule.onNodeWithText(status).assertIsDisplayed()
         action("Change time").assertIsEnabled()
         action("Cancel and edit").assertIsEnabled()
+    }
+
+    @Test fun connectedSignInBlockedReplyCanBeRecoveredWithoutSigningInOrSending() {
+        val planned = reply("planned", NOW + 7200, "maya@paper.example").copy(needsSignIn = true)
+        open(planned, sample = false) { saveDraft() }
+        assertTrue(banner().lines().last().startsWith("Sign in again to send · Due "))
+        rule.runOnIdle { assertEquals(1, vm.stuck) }
+        banner().performClick()
+        rule.onNodeWithText("Sign in again to send · Due ", substring = true).assertIsDisplayed()
+        action("Cancel and edit").assertIsEnabled().performClick()
+        rule.waitForIdle()
+
+        assertTrue(fake.outbox.isEmpty())
+        assertEquals("send-planned", ticket("cancelSend"))
+        rule.runOnIdle {
+            assertEquals("work" to "planned", vm.editor!!.draft.accountId to vm.editor!!.draft.id)
+            assertEquals("See you then.", vm.editor!!.draft.body)
+            assertEquals(0, vm.stuck)
+        }
+        assertNull(host.google.asked)
+        assertNull(host.microsoft.asked)
+        assertTrue(fake.operations("queue").isEmpty())
+        assertTrue(fake.operations("connect").isEmpty())
     }
 
     @Test fun onlyASingleReplyThatIsStillQueuedCanBeChangedHere() {

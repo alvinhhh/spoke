@@ -229,6 +229,44 @@ class SyncTest {
         visible.cancelAndJoin()
     }
 
+    @Test fun successfulPullKeepsOutgoingAuthenticationFailureVisibleUntilItClears() = runTest {
+        val host = testHost()
+        val runner = sync(host)
+        val queued = Outbox("home", "planned", "Proofs", NOW + 7200, "queued", "ticket", needsSignIn = true)
+        host.fake.outbox[queued.draftId] = queued
+        host.fake.answers["status"] = Json.parseToJsonElement("""{"failed":0,"localAI":false,"outgoingError":"unauthorized"}""")
+        val visible = launch { runner.run() }
+        runCurrent()
+        assertEquals("unauthorized", runner.health.getValue("home").problem)
+        assertEquals(queued, host.fake.outbox.getValue(queued.draftId))
+
+        host.fake.answers.remove("status")
+        host.fake.outbox[queued.draftId] = queued.copy(needsSignIn = false)
+        runner.refresh(); runCurrent()
+        assertNull(runner.health.getValue("home").problem)
+        assertEquals(2, starts.size)
+        assertEquals("ticket", host.fake.outbox.getValue(queued.draftId).ticket)
+        assertNull(host.google.asked)
+        visible.cancelAndJoin()
+    }
+
+    @Test fun restoredAuthenticationRetriesImmediatelyAndClearsTheFailure() = runTest {
+        val host = testHost()
+        val runner = sync(host)
+        host.google.beforeSilent = { throw MailError("unauthorized") }
+        val visible = launch { runner.run() }
+        runCurrent()
+        assertEquals("unauthorized", runner.health.getValue("home").problem)
+        assertTrue(starts.isEmpty())
+
+        host.google.beforeSilent = {}
+        runner.refresh(); runCurrent()
+        assertNull(runner.health.getValue("home").problem)
+        assertEquals(listOf(0L), starts)
+        assertNull(host.google.asked)
+        visible.cancelAndJoin()
+    }
+
     @Test fun waitsAsLongAsTheProviderAsks() = runTest {
         val host = testHost()
         val sync = sync(host) { throw MailError("rateLimited") }

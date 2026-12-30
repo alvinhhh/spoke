@@ -98,6 +98,39 @@ def verify_bundle(library, notice, *, package=None, library_path=None, writer_pa
     return None
 
 
+def check_apk(package: Path, manifest: str, enabled: bool):
+    """Compare the compiled app flag, merged service declaration and APK contents."""
+    services = re.findall(r"(?m)^ +E: service .*\n((?: +A: .*\n?)*)", manifest)
+    workers = []
+    for service in services:
+        attrs = dict(re.findall(r'android:(\w+)\([^)]*\)="?([^"\s]+)', service))
+        if attrs.get("name") == "org.spoke.mail.IsolatedWriterService":
+            workers.append(attrs)
+    if len(workers) != 1 or workers[0].get("enabled") != str(enabled).lower():
+        raise SystemExit("Writer service does not match WRITER_INCLUDED.")
+    if (workers[0].get("isolatedProcess") != "true" or workers[0].get("exported") != "false"
+            or workers[0].get("process") != ":writer"):
+        raise SystemExit("Expected a private, isolated writer service.")
+    with ZipFile(package) as apk:
+        names = apk.namelist()
+        if any(name.lower().endswith(".litertlm") for name in names):
+            raise SystemExit("Do not bundle a model in the APK.")
+        prefix = "lib/arm64-v8a/"
+        for lib in (SONAME, "libisolated_writer.so"):
+            copies = [name for name in names if name.rsplit("/", 1)[-1] == lib]
+            if copies != ([prefix + lib] if enabled else []):
+                raise SystemExit(f"{lib} does not match WRITER_INCLUDED.")
+        if enabled:
+            notice = "assets/ThirdPartyNotices.txt"
+            if names.count(notice) != 1:
+                raise SystemExit("Expected one writer notice file.")
+            failure = verify_bundle(apk.read(prefix + SONAME), apk.read(notice), package=package,
+                                    library_path=prefix + SONAME, writer_path=prefix + "libisolated_writer.so",
+                                    notice_path=notice, writer=apk.read(prefix + "libisolated_writer.so"))
+            if failure:
+                raise SystemExit(failure)
+
+
 def build(archive: ZipFile, ndk: Path, output: Path):
     host = {"Darwin": "darwin", "Linux": "linux", "Windows": "windows"}[platform.system()]
     compiler = "clang++.exe" if host == "windows" else "clang++"

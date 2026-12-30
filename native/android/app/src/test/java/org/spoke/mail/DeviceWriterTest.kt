@@ -69,15 +69,16 @@ class DeviceWriterTest {
         }
     }
 
-    private class Fixture(scope: TestScope) {
+    private class Fixture(scope: TestScope, sample: Boolean = true) {
         val host = scope.testHost()
-        val fake = host.fake.install()
+        val fake = host.fake.install(sample)
         val local = Local(fake)
         val runtime = Runtime()
         val engine = Engine(local, 1, StandardTestDispatcher(scope.testScheduler), deviceRuntime = runtime)
         val account = fake.accounts.first { it.id == "work" }
         val draft = Draft("synthetic", account.id, "quote", to = "friend@example.org", subject = "Question",
             body = "Original", attachments = listOf(Attachment("file.txt", "text/plain", "YQ==")), revision = 5)
+        init { if (!sample) fake.drafts[draft.id] = draft }
         val notice = CompletableDeferred<Notice>()
         val editor = Editor(host, engine, host.scope, account, draft) { notice.complete(it) }
         fun unchanged() {
@@ -103,6 +104,33 @@ class DeviceWriterTest {
         assertEquals(WriterStep.Preview, writer.step)
         assertTrue(f.runtime.requests.isEmpty())
         return writer
+    }
+
+    @Test fun sampleAndConnectedMailCanReviewAndEditOnDeviceWithoutMailOrEndpointAccess() = runTest {
+        for (sample in listOf(true, false)) {
+            val f = Fixture(this, sample)
+            for (operation in listOf("sync", "backgroundSync", "connect", "endpoint", "pairing")) {
+                f.fake.failures[operation] = "offline"
+            }
+            val writer = preview(f)
+            assertEquals(listOf("A question"), writer.preview!!.sources.map { it.text })
+            writer.submit(); runCurrent()
+            assertEquals(WriterStep.Review, writer.step)
+            assertEquals("Suggestion", writer.message.text.toString())
+            f.unchanged()
+            writer.message.setTextAndPlaceCursorAtEnd("An edited reply")
+            writer.accept()
+            f.notice.await()
+            runCurrent()
+
+            assertEquals(f.draft.copy(body = "An edited reply", revision = 6), f.editor.draft)
+            assertNull(f.editor.deviceWriter)
+            assertEquals(1, f.runtime.requests.size)
+            assertEquals(1, f.local.calls("check").size)
+            for (operation in listOf("sync", "backgroundSync", "connect", "endpoint", "pairing", "queue")) {
+                assertTrue(f.fake.operations(operation).isEmpty())
+            }
+        }
     }
 
     @Test fun consentAndPreviewDoNotStartGeneration() = runTest {

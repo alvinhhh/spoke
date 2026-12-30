@@ -53,7 +53,7 @@ class PackageAndroidTest(unittest.TestCase):
     @classmethod
     def make_apk(cls, name, google=False, client="", signature="", *, path=None, enabled=None,
                  version="1.0.0", code=10000, package=None, debug=False, abi="arm64-v8a",
-                 engine=b"synthetic engine"):
+                 engine=b"synthetic engine", writer=False, worker_enabled=None, isolated=True, exported=False):
         folder = cls.shared / name
         source = folder / "org/spoke/mail/BuildConfig.java"
         source.parent.mkdir(parents=True)
@@ -63,10 +63,12 @@ public final class BuildConfig {{
   public static final String BUILD_TYPE = "{"debug" if debug else "release"}";
   public static final boolean DEBUG = {str(debug).lower()};
   public static final boolean GOOGLE_REGISTERED = {str(google).lower()};
+  public static final boolean WRITER_INCLUDED = {str(writer).lower()};
   public static final String MS_CLIENT = "{client}";
   public static final String MS_SIGNATURE = "{signature}";
 }}''')
         enabled = bool(client) if enabled is None else enabled
+        worker_enabled = writer if worker_enabled is None else worker_enabled
         if package is None:
             package = "org.spoke.mail" if google or client else "org.spoke.mail.imaptest"
         manifest = folder / "AndroidManifest.xml"
@@ -74,6 +76,8 @@ public final class BuildConfig {{
   package="{package}" android:versionCode="{code}" android:versionName="{version}">
   <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="36" />
   <application android:debuggable="{str(debug).lower()}">
+    <service android:name="org.spoke.mail.IsolatedWriterService" android:enabled="{str(worker_enabled).lower()}"
+        android:exported="{str(exported).lower()}" android:isolatedProcess="{str(isolated).lower()}" android:process=":writer" />
     <activity android:name="com.microsoft.identity.client.BrowserTabActivity"
       android:enabled="{str(enabled).lower()}" android:exported="true"><intent-filter>
       <action android:name="android.intent.action.VIEW" />
@@ -190,6 +194,11 @@ public final class BuildConfig {{
             ("x86", good | {"abi": "x86_64"}, "arm64-v8a"),
             ("mac-path", good | {"engine": b"compiler: /Users/example/sdk/clang -Os"}, "home path"),
             ("linux-path", good | {"engine": b"compiler: /home/example/ndk/clang -Os"}, "home path"),
+            ("worker-enabled", good | {"worker_enabled": True}, "service does not match"),
+            ("worker-disabled", good | {"writer": True, "worker_enabled": False}, "service does not match"),
+            ("worker-shared", good | {"writer": True, "isolated": False}, "isolated writer"),
+            ("worker-exported", good | {"writer": True, "exported": True}, "isolated writer"),
+            ("missing-runtime", good | {"writer": True}, "liblitert-lm.so does not match"),
         ]:
             with self.subTest(name):
                 self.package("sign", self.make_apk(name, **options), **self.signing, error=error)
@@ -199,6 +208,7 @@ public final class BuildConfig {{
         script = root / "scripts/package-android.sh"
         script.parent.mkdir(parents=True)
         shutil.copy(SCRIPT, script)
+        shutil.copy(SCRIPT.with_name("android_writer.py"), script.parent)
         log = self.folder / "log"
         built = root / "native/android/app/build/outputs/apk/release/app-release-unsigned.apk"
         built.parent.mkdir(parents=True)
@@ -221,9 +231,13 @@ public final class BuildConfig {{
         self.assertTrue(rust.endswith("benchmark="))
         self.assertIn(" key= ", gradle)
         for option in ("distribution=true", "googleRegistered=true", f"microsoftClientId={CLIENT}",
-                       f"microsoftSignature={self.signature}", "benchmark=false", "probe=false"):
+                       f"microsoftSignature={self.signature}", "benchmark=false", "probe=false", "writer=false"):
             self.assertIn(f" -Pspoke.{option} ", gradle)
         self.assertTrue((self.output / "Spoke-1.0.0-android-arm64-registered-unsigned.apk").is_file())
+
+        self.package("build", "registered", "--with-writer", script=script, **values,
+                     error="requested writer setting")
+        self.assertIn(" -Pspoke.writer=true ", log.read_text().splitlines()[-1])
 
         log.unlink()
         self.package("build", "imap-pop", "--reuse-engine", script=script, SPOKE_ANDROID_GOOGLE_SHA1="",

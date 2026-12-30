@@ -1,6 +1,7 @@
 package org.spoke.mail
 
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.*
 import kotlinx.serialization.json.*
@@ -206,6 +207,51 @@ class EndpointTest {
         assertNull(writer.reviewPreview)
         assertFalse(f.calls.any { it.action == "check" })
         assertEquals(f.draft, f.editor.draft)
+    }
+
+    @Test fun dismissedTaskCallbacksCannotPrepareRequestsOrAffectTheReplacementWriter() = runTest {
+        val f = Fixture(this)
+        f.configure()
+        runCurrent()
+        f.editor.startWriting()
+        val dismissed = checkNotNull(f.editor.writer)
+        f.editor.stopWriting()
+        f.editor.startWriting()
+        val replacement = checkNotNull(f.editor.writer)
+        val before = f.calls.toList()
+
+        dismissed.restart()
+        dismissed.prepare(); runCurrent()
+        dismissed.submit(approvedEndpoint); runCurrent()
+        dismissed.accept(); runCurrent()
+
+        assertEquals(before, f.calls)
+        assertSame(replacement, f.editor.writer)
+        assertEquals(WriterStep.Task, replacement.step)
+        assertEquals(f.draft, f.editor.draft)
+        assertTrue(f.fake.operations("queue").isEmpty())
+    }
+
+    @Test fun anImportStartedAfterPreviewBlocksSubmissionAndAcceptance() = runTest {
+        for (review in listOf(false, true)) {
+            val f = Fixture(this)
+            val writer = preview(f)
+            if (review) { writer.submit(approvedEndpoint); runCurrent() }
+            val file = CompletableDeferred<Attachment>()
+            f.editor.add(listOf({ _ -> file.await() }))
+            assertEquals(1, f.editor.importing)
+            val before = f.calls.toList()
+
+            if (review) writer.accept() else writer.submit(approvedEndpoint)
+            runCurrent()
+
+            assertEquals(listOf("cancel"), f.calls.drop(before.size).map { it.action })
+            assertNull(writer.preview)
+            assertNotNull(writer.problem)
+            assertEquals(f.draft, f.editor.draft)
+            assertTrue(f.fake.operations("queue").isEmpty())
+            f.editor.cancelImport()
+        }
     }
 
     @Test fun setupAndDiscoveryAreSeparateAndOnlyNetworkActionsReceiveAKey() = runTest {
@@ -636,6 +682,32 @@ class EndpointTest {
         assertEquals(f.draft, f.editor.draft)
         assertTrue(f.fake.operations("deviceModel").isEmpty())
         assertTrue(f.fake.operations("pairing").isEmpty())
+    }
+
+    @Test fun sampleAndConnectedProvidersReviewTheApprovedSourcesAndApplyOnlyTheEditedText() = runTest {
+        for (sample in listOf(true, false)) for (provider in Provider.entries) {
+            val f = Fixture(this, threadId = "quote", sample = sample, provider = provider)
+            f.bridge.sources = correction
+            f.configure(endpoint = if (f.account.localEndpointsOnly) localEndpoint else remoteEndpoint)
+            runCurrent()
+            f.editor.startWriting()
+            val writer = checkNotNull(f.editor.writer)
+            writer.prepare(); runCurrent()
+            writer.submit(approvedEndpoint); runCurrent()
+            assertEquals(listOf("I have USD 600.", "Correction: USD 650."), writer.reviewPreview!!.sources.map { it.text })
+            assertEquals(f.draft, f.editor.draft)
+            assertTrue(f.fake.operations("save").isEmpty())
+            assertTrue(f.fake.operations("queue").isEmpty())
+
+            writer.message.setTextAndPlaceCursorAtEnd("Please confirm USD 650.")
+            writer.accept(); runCurrent()
+
+            assertEquals(f.draft.copy(body = "Please confirm USD 650.\n-- \nSample", revision = 6), f.editor.draft)
+            assertEquals("Please confirm USD 650.", f.calls.single { it.action == "check" }.field("message"))
+            assertEquals(1, f.calls.count { it.action == "submit" })
+            assertNull(f.editor.writer)
+            assertTrue(f.fake.operations("queue").isEmpty())
+        }
     }
 
     @Test fun setupRejectsEachMissingApprovalBeforeChangingTheEndpointOrVault() = runTest {

@@ -366,6 +366,7 @@ function renderDownloads(builds) {
 
 let nextCheck = 0;
 let checking = false;
+let hasDownloads = false;
 async function checkDownloads() {
   if (checking || Date.now() < nextCheck) return;
   checking = true;
@@ -380,11 +381,14 @@ async function checkDownloads() {
     if (!response.ok) throw new Error('Unable to load releases');
     const builds = selectDownloads(await response.json());
     renderDownloads(builds);
-    notice.textContent = Object.keys(builds).length ? '' : 'No stable release yet. To run Spoke, build it from source.';
+    hasDownloads = Object.keys(builds).length > 0;
+    notice.textContent = hasDownloads ? '' : 'No stable release yet. To run Spoke, build it from source.';
     nextCheck = Date.now() + 5 * 60_000;
   } catch {
-    renderDownloads({});
-    notice.textContent = 'Couldn’t load downloads from GitHub.';
+    if (!hasDownloads) renderDownloads({});
+    notice.textContent = hasDownloads
+      ? 'Couldn’t refresh downloads. Showing links from the last check.'
+      : 'Couldn’t load downloads from GitHub.';
     nextCheck = Date.now() + 60_000;
     retry.hidden = false;
   } finally {

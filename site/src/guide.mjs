@@ -7,7 +7,7 @@ const pages = {
   },
   support: {
     title: 'Support',
-    description: 'Get help with Spoke downloads, mailbox sign-in, missing mail, scheduled sends and account removal.',
+    description: 'Install Spoke, connect a mailbox, find missing mail, check a pending send, set up writing tools or remove an account.',
   },
 };
 

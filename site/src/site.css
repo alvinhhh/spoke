@@ -366,7 +366,7 @@ footer .brand { font-size: 1rem }
 .guide p, .guide li { font-size: clamp(1rem, 1.45vw, 1.09rem); color: #bebec2; margin-top: 1em; line-height: 1.65; max-width: none; text-wrap: pretty; letter-spacing: -.012em }
 .guide .lead { margin-top: 0; color: var(--ink); font-size: clamp(1.16rem, 1.8vw, 1.35rem); line-height: 1.52; letter-spacing: -.026em }
 .guide .updated { color: var(--muted); font-size: .9rem }
-.guide ol { padding-left: 1.3em }
+.guide ol, .guide ul { padding-left: 1.3em }
 .guide li { padding-left: .35em }
 .guide li::marker { color: var(--accent); font-weight: 580 }
 .guide article a { text-decoration: underline; text-underline-offset: .2em; text-decoration-color: #737378; color: var(--ink) }

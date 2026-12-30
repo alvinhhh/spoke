@@ -20,14 +20,14 @@ The homepage links to [Privacy](https://spoke.alvinhua.ng/privacy) and [Support]
 
 ## Downloads
 
-Publish a stable [GitHub release](https://github.com/alvinhhh/spoke/releases) with the files below. The site picks them up without a redeploy.
+Publish a stable [GitHub release](https://github.com/alvinhhh/spoke/releases) with a numeric version tag such as `v1.0.0` and the files below. The site picks them up without a redeploy. Tags with suffixes such as `-rc.1` are ignored even if the release is marked stable.
 
 | Platform | Release assets |
 | --- | --- |
 | macOS on Apple silicon | `Spoke-mac-arm64.dmg` (also accepts `Spoke.dmg`), `Spoke-mac-arm64.zip` |
 | Windows x64 | `Spoke-Setup.exe`, `Spoke-win-x64.zip` |
 | Android arm64 | `Spoke-<major>.<minor>.<patch>-android-arm64.apk` |
-| iOS | Put `[App Store](https://apps.apple.com/…)` on its own line in the release notes, using the public listing URL without tracking parameters. |
+| iOS | Once Spoke Mail is available, put `[App Store](https://apps.apple.com/app/id6853884849)` on its own line in the release notes. Regional links to the same listing also work. Omit tracking parameters. |
 
 Windows downloads carry an **Unsigned** label. When both Windows packages are signed, remove `data-notice` from the Windows row and update the installation note on the support page.
 
@@ -35,7 +35,7 @@ The homepage checks the browser’s platform locally. It offers the DMG on macOS
 
 On a recognized platform the browser requests the [public release list](https://docs.github.com/en/rest/releases/releases#list-releases) when the page opens. Other browsers wait until Downloads comes into view. The site uses the same URL for every OS, without credentials, cookies or a referrer. GitHub receives standard request information such as the visitor’s IP address and browser headers. Returning to Downloads within five minutes reuses the result.
 
-The site checks the 100 most recent entries and selects the newest published stable release with a matching build for each platform. Upload the installer and ZIP together if both should appear. Drafts, prereleases and incomplete uploads are skipped. If one platform is missing, its build guide stays available.
+The site checks the 100 most recent entries and selects the newest published stable release with a matching build for each platform. Upload the installer and ZIP together if both should appear. Drafts, prereleases and incomplete uploads are skipped. If one platform is missing, its build guide stays available. A failed refresh keeps the last links on the open page until the next successful check. Reloading clears them.
 
 Before the first stable release, the homepage offers the [source ZIP](https://github.com/alvinhhh/spoke/archive/refs/heads/main.zip) and the build guide for the detected platform. The ZIP follows the public `main` branch and requires a local build. It also stays available in Downloads when JavaScript is disabled or the release lookup fails.
 

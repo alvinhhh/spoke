@@ -41,11 +41,35 @@ test('empty, incomplete, development, and unexpected downloads never produce an 
 
 test('Android uses the versioned APK and iOS uses the App Store link from release notes', () => {
   const mobile = release('v1.2.3', 3, ['Spoke-1.2.3-android-arm64.apk', 'Spoke.ipa']);
-  const url = 'https://apps.apple.com/us/app/spoke/id1234567890';
+  const url = 'https://apps.apple.com/us/app/spoke-mail/id6853884849';
   mobile.body = '## iOS\r\n[App Store](' + url + ')\r\n';
   const builds = selectDownloads([mobile]);
   assert.deepEqual(builds.ios.links, [{label: 'App Store', href: url}]);
   assert.deepEqual(builds.android.links, [{label: 'APK', href: mobile.assets[0].browser_download_url, size: 23456789}]);
+});
+
+test('only the Spoke Mail listing can be offered on iOS', () => {
+  const build = release('v1.0.0', 4, ['Spoke.ipa']);
+  for (const link of ['https://apps.apple.com/app/id6853884849',
+    'https://apps.apple.com/ca/app/spoke-mail/id6853884849']) {
+    build.body = '[App Store](' + link + ')';
+    assert.equal(selectDownloads([build]).ios.links[0].href, link);
+  }
+  for (const link of ['https://apps.apple.com/app/id1234567890',
+    'https://apps.apple.com/app/id68538848490',
+    'https://apps.apple.com/app/id6853884849?campaign=ad',
+    'https://apps.apple.com.example.org/app/id6853884849']) {
+    build.body = '[App Store](' + link + ')';
+    assert.deepEqual(selectDownloads([build]), {});
+  }
+});
+
+test('a mislabeled release candidate does not replace a stable download', () => {
+  const apk = 'Spoke-1.0.2-android-arm64.apk';
+  const stable = release('v1.0.0', 1, [apk]);
+  const candidate = release('v1.0.1-rc.1', 2, [apk]);
+  assert.deepEqual(selectDownloads([candidate,stable]), selectDownloads([stable]));
+  assert.equal(selectDownloads([stable]).android.links[0].href, stable.assets[0].browser_download_url);
 });
 
 test('client hints, including touch Windows and Macs with an Intel-style user agent', () => {

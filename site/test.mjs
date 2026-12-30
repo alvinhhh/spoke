@@ -17,9 +17,9 @@ try {
   let checks = 0;
   let releaseList = [];
   const build = {tag_name: 'v1.0.0', draft: false, prerelease: false, published_at: '2026-12-01T00:00:00Z',
-    body: '[App Store](https://apps.apple.com/us/app/spoke/id1234567890)',
+    body: '[App Store](https://apps.apple.com/us/app/spoke-mail/id6853884849)',
     assets: ['Spoke-mac-arm64.dmg', 'Spoke-mac-arm64.zip', 'Spoke-Setup.exe', 'Spoke-win-x64.zip',
-      'Spoke-1.0.0-android-arm64.apk'].map(name => ({ name, size: 25234932, state: 'uploaded',
+      'Spoke-1.0.2-android-arm64.apk'].map(name => ({ name, size: 25234932, state: 'uploaded',
         browser_download_url: 'https://github.com/alvinhhh/spoke/releases/download/v1.0.0/' + name })) };
   // Mock the one allowed GitHub request unless explicitly testing production.
   await context.route('**/*', async route => {
@@ -198,6 +198,29 @@ try {
     assert.equal(await $('[data-os="windows"] .package').last().getAttribute('href'), build.assets[3].browser_download_url);
     assert.equal(await $('[data-os="android"] .package').getAttribute('href'), build.assets[4].browser_download_url);
     assert.ok(await $('#retry').isHidden());
+    const destinations = build.assets.map(asset => asset.browser_download_url);
+    destinations.splice(4, 0, 'https://apps.apple.com/us/app/spoke-mail/id6853884849');
+    for (const [index, target] of destinations.entries()) {
+      await page.route(target, route => route.fulfill({status:204}), {times:1});
+      const [request] = await Promise.all([
+        page.waitForRequest(target), $('.package').nth(index).click(),
+      ]);
+      assert.ok(request.isNavigationRequest());
+      assert.equal((await request.allHeaders()).referer, undefined);
+    }
+    // A failed refresh leaves the open page usable. A successful withdrawal removes the links.
+    releaseList = {message: 'Unavailable'};
+    await page.clock.setFixedTime(new Date(Date.now() + 360_000));
+    await click('nav [href="#downloads"]');
+    await $('#retry').waitFor();
+    assert.match(await $('#release-status').textContent(), /last check/);
+    assert.equal(await heroHref(), build.assets[2].browser_download_url);
+    assert.equal(await $('.package').count(), 6);
+    releaseList = [];
+    await click('#retry');
+    await $('.package').first().waitFor({state:'detached'});
+    await checkSource();
+    assert.ok(await $('#retry').isHidden());
   }
   const before = checks;
   await click(await $('#other-builds').getAttribute('href') === '#downloads' ? '#other-builds' : 'nav [href="#downloads"]');
@@ -237,6 +260,14 @@ try {
     assert.equal(guide.url(), url + path + hash);
     assert.ok(await guide.locator(hash).isVisible());
     if (path === '/support') {
+      await guide.locator('.contents a[href="#writing"]').click();
+      await guide.waitForURL(url + '/support#writing');
+      assert.ok(await guide.locator('#writing').isVisible());
+      await guide.locator('a[href="/privacy#writing"]').click();
+      await guide.waitForURL(url + '/privacy#writing');
+      assert.ok(await guide.locator('#writing').isVisible());
+      await guide.goBack();
+      await guide.waitForURL(url + '/support#writing');
       await guide.locator('.contents a[href="#gmail"]').click();
       assert.ok(await guide.locator('#gmail').isVisible());
       await guide.locator('a[href="/privacy#google"]').click();
@@ -279,7 +310,7 @@ try {
       }, [platform, touches]);
       const initial = checks;
       await tab.goto(url);
-      const href = expected === 'store' ? 'https://apps.apple.com/us/app/spoke/id1234567890'
+      const href = expected === 'store' ? 'https://apps.apple.com/us/app/spoke-mail/id6853884849'
         : expected === 'guide' ? guide.replace('#windows', '#android')
         : expected === 'all' ? '#downloads' : build.assets[expected].browser_download_url;
       await tab.waitForFunction(target => document.querySelector('#get-spoke').getAttribute('href') === target, href);

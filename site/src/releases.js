@@ -26,13 +26,13 @@ const files = [
 ];
 
 // The App Store distribution IPA is for App Store Connect, not direct installation.
-const appStore = /^\[App Store\]\((https:\/\/apps\.apple\.com\/(?:[a-z]{2}\/)?app\/(?:[a-z0-9-]+\/)?id\d{6,12})\)\s*$/m;
+const appStore = /^\[App Store\]\((https:\/\/apps\.apple\.com\/(?:[a-z]{2}\/)?app\/(?:[a-z0-9-]+\/)?id6853884849)\)[ \t]*$/m;
 
 export function selectDownloads(releases) {
   if (!Array.isArray(releases)) throw new TypeError('Invalid release list');
   const stable = releases.filter(r => r?.draft === false && r.prerelease === false &&
     Number.isFinite(Date.parse(r.published_at)) && typeof r.tag_name === 'string' &&
-    /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(r.tag_name) && Array.isArray(r.assets))
+    /^v?\d+(?:\.\d+){0,2}$/.test(r.tag_name) && Array.isArray(r.assets))
     .sort((a, b) => Date.parse(b.published_at) - Date.parse(a.published_at));
 
   // Platforms can ship separately. Keep the installer and archive on the same version.

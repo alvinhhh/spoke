@@ -2,8 +2,14 @@
 <p>Leave out real messages, passwords, sign-in links and verification codes. Use <a href="https://github.com/alvinhhh/spoke/security/advisories/new">private reporting</a> for account mix-ups, unintended sends or exposed data.</p>
 
 <h2 id="install">Install Spoke</h2>
-<p>Check <a href="/#downloads">Downloads</a> for your device. The source code ZIP requires <a href="https://github.com/alvinhhh/spoke/blob/main/docs/build.md">building the app</a>. If there’s no installer for your platform, you can also <a href="/#inbox">try the sample inbox</a> in your browser.</p>
-<p>The Windows installer and portable ZIP are unsigned. Windows may show an unknown publisher warning. Check the file against the checksum on the <a href="https://github.com/alvinhhh/spoke/releases">GitHub release</a> before opening it.</p>
+<p>Check <a href="/#downloads">Downloads</a> for your device. If you see only <strong>Source code</strong>, you’ll need to <a href="https://github.com/alvinhhh/spoke/blob/main/docs/build.md">build the app</a>. You can also <a href="/#inbox">try the sample inbox</a> in your browser.</p>
+<ul>
+  <li><strong>Mac.</strong> On an Apple silicon Mac, open the DMG or extract the ZIP. Drag Spoke to Applications.</li>
+  <li><strong>Windows.</strong> Close Spoke before running <code>Spoke-Setup.exe</code>. For the portable version, extract the entire ZIP into a new folder and open <code>SpokeMail.exe</code>. Both versions use the same mail and settings on this PC.</li>
+  <li><strong>Android.</strong> Open the ARM64 APK. To update, install the new APK over the existing app. Uninstalling first removes local mail and drafts.</li>
+  <li><strong>iPhone and iPad.</strong> Look for the App Store link in Downloads. To try Spoke Mail without signing in, tap <strong>Demo</strong> on the setup screen. Messages in the demo never reach real recipients. <strong>Exit demo</strong> clears both sample mailboxes.</li>
+</ul>
+<p>The Windows files are unsigned. Windows may show an unknown publisher warning. Compare the file’s SHA-256 checksum with the one on the <a href="https://github.com/alvinhhh/spoke/releases">GitHub release</a> before opening it. See <a href="https://github.com/alvinhhh/spoke/blob/main/docs/windows-installation.md">Windows installation</a> for update and repair instructions.</p>
 
 <h2 id="sign-in">Connect a mailbox</h2>
 <p>Enter your email address. Spoke suggests a provider for common addresses. If you use a work or school address, choose Google for Google Workspace, Microsoft for Microsoft 365, or enter the server settings from your provider. Your administrator may need to allow the connection.</p>
@@ -23,6 +29,12 @@
 <h2 id="outbox">Check a pending send</h2>
 <p>Open <strong>Outbox</strong>. If delivery is uncertain, check the sending account’s <strong>Sent</strong> folder before trying again. The provider may have accepted the message even if Spoke lost the connection.</p>
 <p>Keep the device online and Spoke running for scheduled sends. Sleep and mobile background restrictions can delay delivery. Reopen Spoke to check overdue work.</p>
+
+<h2 id="writing">Writing tools</h2>
+<p>Choose a mailbox in <strong>Settings</strong>. Connect a <a href="https://github.com/alvinhhh/spoke/blob/main/docs/endpoints.md#use-a-local-model">local model server</a> such as Ollama or LM Studio, or use an <a href="https://github.com/alvinhhh/spoke/blob/main/docs/device-model.md">on-device model</a> where available. Gmail uses local models only.</p>
+<p>For Outlook, IMAP and POP3, you can also choose a <a href="https://github.com/alvinhhh/spoke/blob/main/docs/endpoints.md#use-a-cloud-provider">cloud provider</a>. An API key can incur charges even with a chat subscription. Mac and Windows also offer <a href="https://github.com/alvinhhh/spoke/blob/main/docs/chatgpt-api.md">Ask ChatGPT</a> and <a href="https://github.com/alvinhhh/spoke/blob/main/docs/handoff-api.md">Hand off reply</a> for Claude Code.</p>
+<p>Open a draft and choose a writing tool. Check the account, <a href="/privacy#writing">text and destination</a> before you approve the request. Edit or discard the suggestion. Inserting text leaves the draft open for you to send.</p>
+<p>If a local model won’t connect, make sure the server is running on the device where you opened the draft. On a phone, <code>localhost</code> means the phone. You can keep typing while the model is offline.</p>
 
 <h2 id="delete">Delete local data</h2>
 <p>Save unsent work first. Remove the mailbox in <strong>Settings → Accounts</strong> on each device before uninstalling. <a href="/privacy#remove">Remove local data and revoke access</a> explains what remains with your provider and how to disconnect Spoke.</p>

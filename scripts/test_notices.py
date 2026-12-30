@@ -2,7 +2,7 @@
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -19,6 +19,22 @@ class NoticeTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+
+    def test_nuget_notice_order_matches_on_windows_and_posix(self):
+        class PackagePath(type(self.root)):
+            def __lt__(self, other):
+                return PureWindowsPath(self) < PureWindowsPath(other)
+
+        (self.root / "example.nuspec").write_text(
+            '<package><metadata><license type="expression">MIT</license></metadata></package>')
+        (self.root / "tools").mkdir()
+        paths = ["NOTICE.txt", "license.txt", "tools/NOTICE.txt"]
+        for path in reversed(paths):
+            (self.root / path).write_text(path)
+        audit = notices.Audit("windows")
+        notices.add_nuget(audit, "Example", "1.0.0", PackagePath(self.root), True)
+        self.assertEqual([title for title, _ in audit.parts[0].texts],
+                         [f"{path} in Example 1.0.0" for path in paths])
 
     def test_bundled_notices_must_be_at_the_lookup_path(self):
         name = "ThirdPartyNotices.txt"

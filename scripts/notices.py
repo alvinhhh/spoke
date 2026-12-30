@@ -632,7 +632,10 @@ def add_windows(audit, assets):
 def add_nuget(audit, name, version, folder, pinned):
     spec = ElementTree.fromstring(re.sub(rb'\sxmlns="[^"]+"', b"", next(folder.glob("*.nuspec")).read_bytes()))
     license, url = spec.find("metadata/license"), spec.findtext("metadata/licenseUrl", "")
-    files = {path.relative_to(folder).as_posix(): read(path) for path in sorted(folder.rglob("*"))
+    # WindowsPath sorts case-insensitively, changing the notice numbers for
+    # packages that include both NOTICE.txt and license.txt.
+    paths = sorted(folder.rglob("*"), key=lambda path: path.parts)
+    files = {path.relative_to(folder).as_posix(): read(path) for path in paths
              if path.is_file() and path.suffix.lower() in (".txt", ".md", "") and LICENSE_FILE.search(path.name)}
     if license is not None and license.get("type") == "expression":
         stated = license.text.strip()

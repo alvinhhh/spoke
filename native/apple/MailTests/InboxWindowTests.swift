@@ -4153,6 +4153,19 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertGreaterThan(previousTop, 1, "The subject and history crowded out the message being answered")
         try click("reply.continue")
         try await ready { original.documentVisibleRect.minY > previousTop + 1 }
+
+        // Read an earlier message without moving the insertion point out of the draft.
+        original.contentView.scroll(to: .zero)
+        original.reflectScrolledClipView(original.contentView)
+        try await ready {
+            guard let history = controls["history.open.q1"] else { return false }
+            return original.documentVisibleRect.minY < 1 && history.minY > 0 && history.maxY < more.minY
+        }
+        try click("history.open.q1")
+        try await ready { controls["history.fold.q1"] != nil }
+        try await record(window, "reply-compact-history")
+        XCTAssertLessThan(original.documentVisibleRect.minY, previousTop,
+                          "Expanding history pulled the reader back to the latest sender")
         XCTAssertTrue(window.firstResponder === view)
         XCTAssertEqual(window.sheets.count, 0)
         let visible = try XCTUnwrap(view.enclosingScrollView?.contentSize.height)

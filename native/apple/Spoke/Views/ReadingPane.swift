@@ -170,21 +170,28 @@ private struct ThreadFrame: ViewModifier {
     let height: CGFloat?
     let replying: Bool
     let scroll: ScrollViewProxy
-    let nextPage: CGFloat?
+    @Binding var nextPage: CGFloat?
     let replyTarget: String?
     private struct Fit: Equatable {
         let content: CGFloat
         let viewport: CGFloat
+        var overflows: Bool { ReplyScroll.overflows(height: content, limit: viewport, padding: 10) }
     }
     @State private var fit: Fit?
 
     func body(content: Content) -> some View {
-        // Expanding a file can also shrink the editor. Don't compare a new
-        // message height with the previous, shorter scroll view.
-        let available = fit?.content == height ? fit?.viewport ?? 0 : 0
-        let overflow = replying && ReplyScroll.overflows(height: height ?? 0, limit: available, padding: 10)
-        let initialMessage = overflow && available < 240 ? replyTarget : nil
+        // Position from the last complete measurement. Clearing the target
+        // during reflow would jump back to the sender after opening history.
+        let initialMessage = fit.flatMap {
+            replying && $0.overflows && $0.viewport < 240 ? replyTarget : nil
+        }
+        // Expanding a file can shrink the editor. Wait for the matching
+        // viewport before reserving space for the paging button.
+        let overflow = replying && fit?.content == height && fit?.overflows == true
         content
+            .overlay(alignment: .bottom) {
+                if overflow, nextPage != nil { ReplyPageButton.fade }
+            }
             .padding(.bottom, overflow ? ReplyPageButton.height : 0)
             .frame(maxHeight: height)
             .onGeometryChange(for: Fit?.self) { area in
@@ -219,9 +226,14 @@ struct ReadingPane: View {
         let page: ReaderHistory.Arrival
         let height: CGFloat
         let pinned: Bool
+    }
+    private struct ThreadGeometry: Equatable {
+        let size: ThreadSize
         let nextPage: CGFloat?
     }
     @State private var measured: ThreadSize?
+    // Only the paging control needs the new destination on each scroll.
+    @State private var nextPage: CGFloat?
     @AppStorage("readerBesideList") private var split = false
     #else
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -496,15 +508,17 @@ struct ReadingPane: View {
                 .id("reply.content")
                 // Publish the page and height from one layout pass. Pinning a
                 // reply moves attachments into the header and changes both.
-                .onGeometryChange(for: ThreadSize?.self) { proxy in
+                .onGeometryChange(for: ThreadGeometry?.self) { proxy in
                     guard fitsContent else { return nil }
                     let viewport = replying && pinned ? proxy.bounds(of: .scrollView) : nil
                     let next = viewport.flatMap { ReplyScroll.next(height: proxy.size.height, viewport: $0, padding: 10) }
-                    return ThreadSize(page: arrival, height: ceil(proxy.size.height), pinned: pinned, nextPage: next)
-                } action: { size in
-                    guard let size, size.height > 0, model.selection == size.page.key,
+                    let size = ThreadSize(page: arrival, height: ceil(proxy.size.height), pinned: pinned)
+                    return ThreadGeometry(size: size, nextPage: next)
+                } action: { geometry in
+                    guard let size = geometry?.size, size.height > 0, model.selection == size.page.key,
                           model.selectionVersion == size.page.visit else { return }
-                    measured = size
+                    if measured != size { measured = size }
+                    nextPage = geometry?.nextPage
                 }
                 #else
                 .padding(.top, 15).padding(.horizontal, 21).padding(.bottom, 32)
@@ -514,7 +528,7 @@ struct ReadingPane: View {
             }
             #if os(macOS)
             .modifier(ThreadFrame(height: current?.height, replying: replying && pinned, scroll: scroll,
-                                  nextPage: current?.nextPage, replyTarget: replyTarget))
+                                  nextPage: $nextPage, replyTarget: replyTarget))
             #endif
             .id(arrival)
                 .onDisappear { history.cancelScroll(for: arrival) }

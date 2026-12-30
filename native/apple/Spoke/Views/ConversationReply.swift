@@ -221,6 +221,15 @@ enum ReplyScroll {
 
 struct ReplyPageButton: View {
     static let height: CGFloat = 28
+
+    static var fade: some View {
+        LinearGradient(colors: [MailColor.paper.opacity(0), MailColor.paper],
+                       startPoint: .top, endPoint: .bottom)
+            .frame(height: 14)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+
     let scroll: ScrollViewProxy
     let next: CGFloat
     let inset: CGFloat
@@ -372,9 +381,7 @@ private struct ReplyOriginal: View {
         .scrollBounceBehavior(.basedOnSize)
         .overlay(alignment: .bottom) {
             if nextPage != nil {
-                LinearGradient(colors: [MailColor.paper.opacity(0), MailColor.paper],
-                               startPoint: .top, endPoint: .bottom)
-                    .frame(height: 14).allowsHitTesting(false)
+                ReplyPageButton.fade
             }
         }
         .padding(.bottom, overflows ? ReplyPageButton.height : 0)

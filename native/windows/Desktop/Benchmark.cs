@@ -529,6 +529,33 @@ internal sealed partial class Workspace
                     throw new BenchmarkStop("A press followed the buttons to another conversation.");
                 if (done() is not [var own] || own.Key != row.Key)
                     throw new BenchmarkStop("Done followed the hover strip to another conversation.");
+
+                // A new message blocks Done in the reader. Row updates can still
+                // rebind a disabled checkmark before Back reveals the inbox.
+                app.Reveal(null);
+                if (app.panes || app.detail || !parts.Done.IsEnabled)
+                    throw new BenchmarkStop("Expected an enabled Done button in the full inbox.");
+                var hadNewMessage = app.readerHasNewMessage;
+                try
+                {
+                    app.detail = true;
+                    app.PlacePanes();
+                    app.readerHasNewMessage = true;
+                    app.RefreshDoneActions();
+                    if (app.CanFinish([row]) || !parts.Done.IsEnabled)
+                        throw new BenchmarkStop("The reader and hidden list shared a Done update.");
+                    app.Fill(item, row);
+                    if (parts.Done.IsEnabled)
+                        throw new BenchmarkStop("A rebound row ignored the newer message.");
+                }
+                finally
+                {
+                    app.readerHasNewMessage = hadNewMessage;
+                    app.detail = false;
+                    app.PlacePanes();
+                }
+                if (!parts.Done.IsEnabled)
+                    throw new BenchmarkStop("Returning to the inbox left Done disabled.");
             }
             finally
             {

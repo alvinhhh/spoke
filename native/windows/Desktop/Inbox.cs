@@ -542,8 +542,10 @@ internal sealed partial class Workspace
 
     private void PlacePanes()
     {
+        bool revealList = listPane.Visibility == Visibility.Collapsed && (panes || !detail);
         listPane.Visibility = Shown(panes || !detail);
         readerPane.Visibility = Shown(panes || detail);
+        if (revealList) RefreshDoneActions();
         PlaceGuide();
     }
 

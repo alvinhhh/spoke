@@ -1356,6 +1356,8 @@ internal sealed partial class Workspace
 
     private void RefreshDoneActions()
     {
+        // A full-page reader has its own commands. Recheck its list on return.
+        if (listPane.Visibility != Visibility.Visible) return;
         foreach (var (item, _) in realized)
             if (item.ContentTemplateRoot is Grid cell && rowParts.TryGetValue(cell, out var parts) &&
                 list.ItemFromContainer(item) is Entry { Source: Row row } entry)

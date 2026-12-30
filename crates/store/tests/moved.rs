@@ -195,6 +195,12 @@ fn take_move(m: &mut Mailbox, action: Mutation) -> i64 {
     let change = m.take_pending().unwrap().unwrap();
     assert_eq!(change.uid, SOURCE);
     assert_eq!(change.action, action);
+    let first = if action == Mutation::Trash {
+        TRASHED
+    } else {
+        ARCHIVED
+    };
+    m.record_move_bound(change.seq, SOURCE, first).unwrap();
     change.seq
 }
 
@@ -494,7 +500,98 @@ fn one_lost_edit_does_not_block_or_get_dismissed_by_bulk_undo() {
 }
 
 #[test]
-fn other_device_moved_a_queued_message_before_our_first_attempt() {
+fn retry_requires_a_fresh_destination_range_even_after_restart() {
+    for next in [None, Some("imap:QXJjaGl2ZQ:2:95")] {
+        let (dir, mut store) = mailbox();
+        let m = store.mailbox_mut("work").unwrap();
+        let seq = start_move(m, Mutation::Archive);
+        m.uncertain_pending(seq).unwrap();
+        m.verify_move(SOURCE, true).unwrap();
+        let retry = m.take_pending().unwrap().unwrap();
+        assert_eq!(retry.seq, seq);
+        if let Some(first) = next {
+            m.record_move_bound(seq, SOURCE, first).unwrap();
+        }
+        // The app quits while the retry is in flight. The original range
+        // included #94, but it predates this retry and cannot receive Undo.
+        drop(store);
+        let mut store = Store::open(dir.path(), &KEY).unwrap();
+        let m = store.mailbox_mut("work").unwrap();
+        m.undo("move").unwrap();
+        m.apply_sync(
+            &missing_source(vec![identified(ARCHIVED, "archive")]),
+            "{}",
+            true,
+        )
+        .unwrap();
+        check_failed_recovery(m, "retry");
+        assert_eq!(m.message(ARCHIVED).unwrap().folder, "archive");
+    }
+}
+
+#[test]
+fn recovery_checks_folder_generation_and_numeric_uid_after_restart() {
+    for (uid, matches) in [
+        ("imap:QXJjaGl2ZQ:2:9", false),
+        ("imap:QXJjaGl2ZQ:2:100", true),
+        ("imap:QXJjaGl2ZQ:3:100", false),
+        ("imap:QmFja3Vw:2:100", false),
+    ] {
+        let (dir, mut store) = mailbox();
+        let m = store.mailbox_mut("work").unwrap();
+        let seq = start_move(m, Mutation::Archive);
+        m.complete_pending_with_id(seq, true, false, None).unwrap();
+        drop(store);
+        let mut store = Store::open(dir.path(), &KEY).unwrap();
+        let m = store.mailbox_mut("work").unwrap();
+        m.undo("move").unwrap();
+        m.apply_sync(
+            &missing_source(vec![identified(uid, "archive")]),
+            "{}",
+            true,
+        )
+        .unwrap();
+        if matches {
+            check_reversal(m, uid);
+        } else {
+            check_failed_recovery(m, uid);
+            assert_eq!(m.message(uid).unwrap().folder, "archive");
+        }
+    }
+}
+
+#[test]
+fn an_interrupted_move_without_a_destination_range_cannot_claim_an_older_copy() {
+    for result in ["ok", "interrupted", "restart"] {
+        let (dir, mut store) = mailbox();
+        let m = store.mailbox_mut("work").unwrap();
+        m.apply(&arrivals(vec![identified(SOURCE, "inbox")]), None)
+            .unwrap();
+        m.mutate(&["order".into()], &Mutation::Archive, "move")
+            .unwrap();
+        let seq = m.take_pending().unwrap().unwrap().seq;
+        match result {
+            "ok" => m.complete_pending_with_id(seq, true, false, None).unwrap(),
+            "interrupted" => m.uncertain_pending(seq).unwrap(),
+            _ => {}
+        }
+        drop(store);
+        let mut store = Store::open(dir.path(), &KEY).unwrap();
+        let m = store.mailbox_mut("work").unwrap();
+        m.undo("move").unwrap();
+        m.apply_sync(
+            &missing_source(vec![identified(ARCHIVED, "archive")]),
+            "{}",
+            true,
+        )
+        .unwrap();
+        check_failed_recovery(m, result);
+        assert_eq!(m.message(ARCHIVED).unwrap().folder, "archive");
+    }
+}
+
+#[test]
+fn an_unsent_move_cannot_claim_a_copy_even_if_sync_just_discovered_it() {
     for existing in [false, true] {
         let (_dir, mut store) = mailbox();
         let m = store.mailbox_mut("work").unwrap();
@@ -511,14 +608,74 @@ fn other_device_moved_a_queued_message_before_our_first_attempt() {
         }
         m.apply_sync(&missing_source(vec![]), "{}", true).unwrap();
         m.apply_sync(&Page::default(), "{}", true).unwrap();
-        assert_eq!(m.lost_edits().unwrap(), u32::from(existing));
+        assert_eq!(m.lost_edits().unwrap(), 1);
         m.undo("move").unwrap();
-        if existing {
+        assert_eq!(m.take_pending().unwrap(), None);
+        assert_eq!(m.message(ARCHIVED).unwrap().folder, "archive");
+    }
+}
+
+#[test]
+fn a_confirmed_move_waits_for_its_first_echo_even_after_reopen() {
+    for removed in [false, true] {
+        let (dir, mut store) = mailbox();
+        let m = store.mailbox_mut("work").unwrap();
+        let seq = start_move(m, Mutation::Archive);
+        assert_eq!(m.next_recheck(i64::MAX).unwrap(), None);
+        m.complete_pending_with_id(seq, true, false, Some(ARCHIVED))
+            .unwrap();
+        drop(store);
+        let mut store = Store::open(dir.path(), &KEY).unwrap();
+        let m = store.mailbox_mut("work").unwrap();
+        assert_eq!(m.next_recheck(0).unwrap().as_deref(), Some(ARCHIVED));
+        let page = if removed {
+            Page {
+                removed: vec![ARCHIVED.into()],
+                ..Page::default()
+            }
+        } else {
+            arrivals(vec![identified(ARCHIVED, "archive")])
+        };
+        m.apply_sync(&page, "{}", true).unwrap();
+        assert_eq!(m.next_recheck(i64::MAX).unwrap(), None);
+        m.undo("move").unwrap();
+        if removed {
+            assert_eq!(m.message(ARCHIVED), Err(Error::Unavailable));
             assert_eq!(m.take_pending().unwrap(), None);
-            assert_eq!(m.message(ARCHIVED).unwrap().folder, "archive");
         } else {
             check_reversal(m, ARCHIVED);
         }
+    }
+}
+
+#[test]
+fn early_undo_and_later_flag_never_follow_a_copy_when_the_original_was_already_gone() {
+    for undo_before_lookup in [false, true] {
+        let (dir, mut store) = mailbox();
+        let m = store.mailbox_mut("work").unwrap();
+        let seq = start_move(m, Mutation::Archive);
+        if undo_before_lookup {
+            m.undo("move").unwrap();
+        }
+        m.missing_move_source(seq).unwrap();
+        if !undo_before_lookup {
+            m.undo("move").unwrap();
+        }
+        m.mutate(&["order".into()], &Mutation::Star { value: true }, "later")
+            .unwrap();
+        let page = missing_source(vec![identified(ARCHIVED, "archive")]);
+        m.apply_sync(&page, "{}", true).unwrap();
+        assert_eq!(m.take_pending().unwrap(), None);
+        drop(store);
+        let mut store = Store::open(dir.path(), &KEY).unwrap();
+        let m = store.mailbox_mut("work").unwrap();
+        m.apply_sync(&Page::default(), "{}", true).unwrap();
+        let copy = m.message(ARCHIVED).unwrap();
+        assert_eq!(copy.folder, "archive");
+        assert!(!copy.starred);
+        assert_eq!(m.message(SOURCE), Err(Error::Unavailable));
+        assert_eq!(m.take_pending().unwrap(), None);
+        assert!(m.lost_edits().unwrap() > 0);
     }
 }
 
@@ -554,6 +711,7 @@ fn backfilled_parent_cannot_break_a_move_or_redirect_its_undo() {
     m.mutate(std::slice::from_ref(&thread), &Mutation::Archive, "move")
         .unwrap();
     let move_id = m.take_pending().unwrap().unwrap().seq;
+    m.record_move_bound(move_id, SOURCE, ARCHIVED).unwrap();
     m.uncertain_pending(move_id).unwrap();
     let parent = Message {
         internet_id: reply.in_reply_to.clone(),

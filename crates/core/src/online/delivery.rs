@@ -589,7 +589,24 @@ impl Engine {
             };
             let Some(change) = change else { break };
             let mut result = if imap {
-                client.imap_change(&change.uid, &change.action, &change.internet_id)
+                client.imap_change(
+                    &change.uid,
+                    &change.action,
+                    &change.internet_id,
+                    &mut |first| {
+                        if cancel.load(Ordering::Acquire) {
+                            return Err(Remote::WindowClosed);
+                        }
+                        let state = self.lock().map_err(|_| Remote::Server)?;
+                        let mailbox = state
+                            .store
+                            .mailbox(id)
+                            .map_err(|_| Remote::AccountMismatch)?;
+                        mailbox
+                            .record_move_bound(change.seq, &change.uid, first)
+                            .map_err(|_| Remote::Server)
+                    },
+                )
             } else {
                 client.mutate_with_id(&change.uid, &change.action)
             };
@@ -610,9 +627,7 @@ impl Engine {
                             | spoke_model::Mutation::Trash
                     )
                 {
-                    // The source is gone. Prove a unique matching destination
-                    // before accepting the edit or releasing a queued reversal.
-                    mailbox.complete_pending_with_id(change.seq, true, false, None)?;
+                    mailbox.missing_move_source(change.seq)?;
                 } else if result == Err(Remote::Ambiguous) {
                     mailbox.uncertain_pending(change.seq)?;
                 } else {

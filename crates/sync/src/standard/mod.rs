@@ -39,11 +39,14 @@ pub trait MailProtocol: Send + Sync {
     }
     /// The network implementation checks the Message-ID on the writing connection.
     /// In-memory implementations can rely on their existing identity guarantees.
+    /// Before MOVE, record the earliest possible destination ID if known.
+    /// A failed checkpoint must stop the command before it reaches the server.
     fn imap_change(
         &self,
         id: &str,
         op: &Mutation,
         _expected_internet_id: &str,
+        _before_move: &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<Option<String>> {
         self.change(id, op)
     }
@@ -113,11 +116,13 @@ impl<T: Transport> Client<T> {
         id: &str,
         op: &Mutation,
         expected_internet_id: &str,
+        before_move: &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<Option<String>> {
         if self.account.provider != Provider::Imap {
             return Err(Error::Unsupported);
         }
-        self.protocol()?.imap_change(id, op, expected_internet_id)
+        self.protocol()?
+            .imap_change(id, op, expected_internet_id, before_move)
     }
 
     pub fn receive(&self, cursor: Option<&str>, limit: u16) -> Result<(Page, Coverage)> {

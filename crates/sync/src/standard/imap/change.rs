@@ -34,14 +34,15 @@ pub(super) fn apply<S: Read + Write>(
     place: &Place,
     op: &Mutation,
     expected: Option<&str>,
+    before_move: &mut dyn FnMut(&str) -> Result<()>,
 ) -> Result<Option<String>> {
     match op {
         Mutation::Star { value } => flag(session, place, "\\Flagged", *value, expected),
         Mutation::Read { value } => flag(session, place, "\\Seen", *value, expected),
         Mutation::Label { label, value } => flag(session, place, label, *value, expected),
-        Mutation::Archive => relocate(session, place, "archive", expected, true),
-        Mutation::Trash => relocate(session, place, "trash", expected, false),
-        Mutation::Move { folder } => relocate(session, place, folder, expected, false),
+        Mutation::Archive => relocate(session, place, "archive", expected, true, before_move),
+        Mutation::Trash => relocate(session, place, "trash", expected, false, before_move),
+        Mutation::Move { folder } => relocate(session, place, folder, expected, false, before_move),
     }
 }
 
@@ -206,6 +207,7 @@ fn relocate<S: Read + Write>(
     folder: &str,
     expected: Option<&str>,
     archive: bool,
+    before_move: &mut dyn FnMut(&str) -> Result<()>,
 ) -> Result<Option<String>> {
     let (listed, complete) = session.list_with_coverage().map_err(destination_error)?;
     let can_create = archive
@@ -244,11 +246,20 @@ fn relocate<S: Read + Write>(
     }
     // Even UIDPLUS servers can omit COPYUID. Record the lower bound before
     // moving so that a preexisting copy can never be mistaken for this move.
-    let clue = destination(session, &target.name).map_err(destination_error)?;
+    let known = destination(session, &target.name).map_err(destination_error)?;
+    let clue = known.filter(|mark| mark.next > 0);
     if !open(session, place, true)?.writable {
         return Err(Error::Forbidden);
     }
     let (_, witness) = source(session, place.uid, expected, clue.is_some())?;
+    if let Some(mark) = &clue {
+        let first = Place {
+            name: target.name.clone(),
+            validity: mark.validity,
+            uid: mark.next,
+        };
+        before_move(&first.id())?;
+    }
     let (status, copied) = session
         .relocate(place.uid, &target.name)
         .map_err(|_| Error::Ambiguous)?;
@@ -262,8 +273,8 @@ fn relocate<S: Read + Write>(
         return Err(Error::Conflict);
     }
     let uid = match (copied, clue, witness) {
-        (Some((validity, uid)), mark, _) => {
-            if mark.is_some_and(|mark| mark.validity != validity || uid < mark.next) {
+        (Some((validity, uid)), _, _) => {
+            if known.is_some_and(|mark| mark.validity != validity || uid < mark.next) {
                 return Err(Error::Ambiguous);
             }
             Some((validity, uid))
@@ -291,21 +302,25 @@ fn destination_error(error: Error) -> Error {
 
 /// STATUS and a read-only open can each be unavailable even when MOVE works.
 fn destination<S: Read + Write>(session: &mut Session<S>, name: &str) -> Result<Option<Mark>> {
-    if let Some(Ok(mark)) = session.marks(&[name])?.pop()
-        && mark.validity != 0
-        && mark.next != 0
-    {
-        return Ok(Some(mark));
+    // A server can report UIDVALIDITY without UIDNEXT. It can still rule out
+    // a contradictory COPYUID, even though it cannot prove a new arrival.
+    let known = session
+        .marks(&[name])?
+        .pop()
+        .and_then(Result::ok)
+        .filter(|mark| mark.validity != 0);
+    if known.is_some_and(|mark| mark.next != 0) {
+        return Ok(known);
     }
     match session.open(name, false)? {
         Err(Error::NotFound) => Err(Error::Unsupported),
-        Ok(now) if now.next > 0 => Ok(Some(Mark {
+        Ok(now) => Ok(Some(Mark {
             validity: now.validity,
             next: now.next,
             messages: session.exists,
             ..Mark::default()
         })),
-        _ => Ok(None),
+        Err(_) => Ok(known),
     }
 }
 

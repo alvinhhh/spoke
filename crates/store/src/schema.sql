@@ -167,6 +167,18 @@ CREATE TABLE IF NOT EXISTS imap_intents (
     seq INTEGER PRIMARY KEY REFERENCES changes(seq) ON DELETE CASCADE,
     prior_copy INTEGER NOT NULL
 );
+-- The first possible destination UID, including folder and UIDVALIDITY.
+-- A lost MOVE response must not transfer edits to mail that already existed.
+CREATE TABLE IF NOT EXISTS imap_move_bounds (
+    seq INTEGER PRIMARY KEY REFERENCES changes(seq) ON DELETE CASCADE,
+    first_uid TEXT NOT NULL
+);
+-- Keep the range through crash recovery, but never across attempts.
+CREATE TRIGGER IF NOT EXISTS clear_imap_move_bound AFTER UPDATE OF status ON changes
+WHEN old.status IN ('applying','checking') AND new.status NOT IN ('applying','checking')
+BEGIN
+    DELETE FROM imap_move_bounds WHERE seq=new.seq;
+END;
 -- An acknowledged MOVE with no mapped UID, or a MOVE interrupted in flight.
 -- Keep later edits attached to the old row until a complete pass can resolve it.
 CREATE TABLE IF NOT EXISTS imap_moves (

@@ -83,6 +83,19 @@ impl MailProtocol for Imap {
         assert_eq!(op, &action);
         result
     }
+    fn imap_change(
+        &self,
+        uid: &str,
+        op: &Mutation,
+        _: &str,
+        before_move: &mut dyn FnMut(&str) -> spoke_sync::Result<()>,
+    ) -> spoke_sync::Result<Option<String>> {
+        let result = self.change(uid, op);
+        if op == &Mutation::Archive && result != Err(Remote::NotFound) {
+            before_move(ARCHIVED)?;
+        }
+        result
+    }
     fn submit(
         &self,
         _: &Account,
@@ -185,6 +198,37 @@ fn check_restored(app: &Engine, id: &str) {
     assert_eq!(thread.len(), 1);
     assert_eq!(thread[0].id, RESTORED);
     assert_eq!(thread[0].folder, "inbox");
+}
+
+#[test]
+fn an_older_archived_copy_cannot_receive_undo_after_a_disconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    let id = start(&app, Mutation::Archive);
+    refresh(
+        &app,
+        &id,
+        [
+            Write(SOURCE, Mutation::Archive, Err(Remote::Ambiguous)),
+            page(vec![mail(SOURCE)]),
+            Missing(SOURCE),
+        ],
+        false,
+        true,
+    );
+    undo(&app, &id);
+    drop(app);
+
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    expire_backoff(&app, &id);
+    let old = "imap:QXJjaGl2ZQ:2:93";
+    refresh(&app, &id, [page(vec![mail(old)])], false, true);
+    refresh(&app, &id, [page(vec![])], false, false);
+    let state = app.lock().unwrap();
+    let mailbox = state.store.mailbox(&id).unwrap();
+    assert_eq!(mailbox.lost_edits().unwrap(), 1);
+    assert_eq!(mailbox.ready_edits().unwrap(), 0);
+    assert_eq!(mailbox.message(old).unwrap().folder, "archive");
 }
 
 #[test]
@@ -457,7 +501,7 @@ fn ambiguous_store_echo_preserves_the_original_flag_for_undo() {
 }
 
 #[test]
-fn source_gone_before_write_can_still_be_undone_in_the_new_folder() {
+fn source_gone_before_write_cannot_retarget_undo_to_an_unsynced_copy() {
     let dir = tempfile::tempdir().unwrap();
     let app = Engine::open(dir.path(), &KEY).unwrap();
     let id = start(&app, Mutation::Archive);
@@ -474,14 +518,62 @@ fn source_gone_before_write_can_still_be_undone_in_the_new_folder() {
             }),
         ],
         false,
-        false,
+        true,
     );
+    // The copy could have been in Archive before Spoke saw the Inbox.
+    // Losing the source cannot turn that copy into a target for Undo.
+    drop(app);
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    refresh(&app, &id, [page(vec![])], false, false);
     let mut state = app.lock().unwrap();
     let m = state.store.mailbox_mut(&id).unwrap();
-    assert_eq!(m.pending_counts().unwrap(), (0, 0));
-    assert_eq!(m.undo("edit").unwrap(), [THREAD]);
-    drop(state);
-    check_restored(&app, &id);
+    m.undo("edit").unwrap();
+    assert_eq!(m.message(ARCHIVED).unwrap().folder, "archive");
+    assert!(m.message(SOURCE).is_err());
+    assert_eq!(m.ready_edits().unwrap(), 0);
+    assert!(m.take_pending().unwrap().is_none());
+}
+
+#[test]
+fn confirmed_uid_is_retired_if_archive_is_renumbered_before_the_first_echo() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    let id = start(&app, Mutation::Archive);
+    {
+        let mut state = app.lock().unwrap();
+        let mailbox = state.store.mailbox_mut(&id).unwrap();
+        let change = mailbox.take_pending().unwrap().unwrap();
+        mailbox
+            .complete_pending_with_id(change.seq, true, false, Some(ARCHIVED))
+            .unwrap();
+    }
+    drop(app);
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    let mut state = app.lock().unwrap();
+    let mut replacement = mail("imap:QXJjaGl2ZQ:3:1");
+    replacement.account_id = id.clone();
+    let cursor = r#"{"v":1,"f":[{"n":"INBOX","v":1,"seen":1},{"n":"Archive","v":3,"seen":3}]}"#;
+    // The old archive UID was only in COPYUID and never in a listing.
+    // No page.removed entry will be delivered for it.
+    let arrival = Page {
+        messages: vec![replacement.clone()],
+        cursor: Some(cursor.into()),
+        ..Page::default()
+    };
+    commit_page(&mut state, &id, &arrival, cursor, true).unwrap();
+    assert!(state.store.mailbox(&id).unwrap().message(ARCHIVED).is_ok());
+    let end = Page {
+        cursor: Some(cursor.into()),
+        ..Page::default()
+    };
+    commit_page(&mut state, &id, &end, cursor, false).unwrap();
+    let mailbox = state.store.mailbox_mut(&id).unwrap();
+    assert!(mailbox.message(ARCHIVED).is_err());
+    assert_eq!(mailbox.message(&replacement.id).unwrap().folder, "archive");
+    assert_eq!(mailbox.thread(THREAD).unwrap().len(), 1);
+    mailbox.undo("edit").unwrap();
+    assert_eq!(mailbox.ready_edits().unwrap(), 0);
+    assert_eq!(mailbox.lost_edits().unwrap(), 0);
 }
 
 #[test]

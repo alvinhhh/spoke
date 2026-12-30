@@ -657,7 +657,7 @@ impl Mailbox {
             && self.account.provider == spoke_model::Provider::Imap
             && property(&c.op).0 == 0
         {
-            moves::hold(&tx, &c, true)?;
+            moves::hold(&tx, &c, moves::MoveResult::MovedWithoutUid)?;
             tx.commit()?;
             return Ok(());
         }
@@ -677,6 +677,10 @@ impl Mailbox {
                     moves::merge(&tx, &c.uid, uid)?;
                 } else {
                     rekey_move(&tx, &c.uid, uid)?;
+                    // The destination came from COPYUID, outside the sync
+                    // cursor. Until its first echo, a reset or expunge may
+                    // leave no removal record for it in the next listing.
+                    tx.execute("INSERT OR IGNORE INTO recheck(uid) VALUES(?1)", [uid])?;
                 }
                 c.uid = uid.to_owned();
             }
@@ -1002,6 +1006,42 @@ mod archive_submitted_tests {
                 assert_eq!(m.pending_counts().unwrap(), (0, 0));
             }
         }
+    }
+
+    #[test]
+    fn a_destination_bound_belongs_to_just_one_move_attempt() {
+        let mut m = mailbox(Provider::Imap, false);
+        let source = "imap:SU5CT1g:1:2";
+        let dest = "imap:QXJjaGl2ZQ:2:94";
+        add(&m, source, "thread", "inbox");
+        assert_eq!(submit(&mut m, &[source], "submitted"), 1);
+        let seq = m.take_pending().unwrap().unwrap().seq;
+        let count = |m: &Mailbox| {
+            m.db.query_row("SELECT count(*) FROM imap_move_bounds", [], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            m.record_move_bound(seq, source, "imap:name:2:0"),
+            Err(Error::Invalid)
+        );
+        assert_eq!(
+            m.record_move_bound(seq, "other", dest),
+            Err(Error::Conflict)
+        );
+        assert_eq!(count(&m), 0);
+        m.record_move_bound(seq, source, dest).unwrap();
+        m.uncertain_pending(seq).unwrap();
+        assert_eq!(count(&m), 1);
+        m.verify_move(source, true).unwrap();
+        assert_eq!(count(&m), 0);
+        assert_eq!(m.record_move_bound(seq, source, dest), Err(Error::Conflict));
+        assert_eq!(m.take_pending().unwrap().unwrap().seq, seq);
+        m.record_move_bound(seq, source, dest).unwrap();
+        m.complete_pending_with_id(seq, true, false, Some(dest))
+            .unwrap();
+        assert_eq!(count(&m), 0);
     }
 
     #[test]

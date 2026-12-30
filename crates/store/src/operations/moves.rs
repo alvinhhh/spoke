@@ -25,17 +25,25 @@ pub(super) fn remember(db: &Connection, seq: i64, m: &Message, op: &Mutation) ->
     Ok(())
 }
 
-pub(super) fn hold(db: &Connection, c: &Change, absent: bool) -> Result<()> {
+pub(super) enum MoveResult {
+    Interrupted,
+    MovedWithoutUid,
+    MissingBeforeWrite,
+}
+
+pub(super) fn hold(db: &Connection, c: &Change, result: MoveResult) -> Result<()> {
     let folder = target(&c.op).ok_or(Error::Invalid)?;
-    // A duplicate already in the target folder cannot establish the result of
-    // this move. A later proven COPYUID can still refer to a cached copy.
+    let absent = !matches!(result, MoveResult::Interrupted);
+    // If MOVE was never issued, even a copy first seen on the next page
+    // predates our write. Never transfer Undo or later edits to that copy.
+    let not_sent = matches!(result, MoveResult::MissingBeforeWrite);
     db.execute(
         "INSERT INTO imap_moves(uid,seq,destination,absent,prior_copy)
-         SELECT src.uid,?2,?3,?4,coalesce((SELECT prior_copy FROM imap_intents WHERE seq=?2),EXISTS(
+         SELECT src.uid,?2,?3,?4,?5 OR coalesce((SELECT prior_copy FROM imap_intents WHERE seq=?2),EXISTS(
            SELECT 1 FROM messages m WHERE m.internet_id=src.internet_id
            AND m.sent_at=src.sent_at AND m.folder=?3 AND m.uid<>src.uid
          )) FROM messages src WHERE src.uid=?1",
-        params![c.uid, c.seq, folder, absent],
+        params![c.uid, c.seq, folder, absent, not_sent],
     )?;
     db.execute("UPDATE changes SET status='checking',undone=CASE WHEN undone<2 THEN undone+2 ELSE undone END WHERE seq=?1", [c.seq])?;
     if !absent {
@@ -52,7 +60,7 @@ pub(crate) fn recover(db: &Connection, provider: Provider) -> Result<()> {
     if provider == Provider::Imap {
         for c in select(&tx, "status='applying' AND uid IS NOT NULL", [])? {
             if target(&c.op).is_some() {
-                hold(&tx, &c, false)?;
+                hold(&tx, &c, MoveResult::Interrupted)?;
             }
         }
     }
@@ -68,6 +76,44 @@ pub(crate) fn recover(db: &Connection, provider: Provider) -> Result<()> {
 }
 
 impl Mailbox {
+    /// Save the destination's UIDNEXT before issuing MOVE on the same connection.
+    /// If a server omits this information, only an explicit COPYUID can map the move.
+    pub fn record_move_bound(&self, seq: i64, source: &str, first_uid: &str) -> Result<()> {
+        if self.account.provider != Provider::Imap {
+            return Err(Error::WrongAccount);
+        }
+        if position(first_uid).is_none() {
+            return Err(Error::Invalid);
+        }
+        let tx = self.db.unchecked_transaction()?;
+        let change = select(&tx, "seq=?1 AND status='applying'", [seq])?
+            .pop()
+            .ok_or(Error::Conflict)?;
+        if change.uid != source || target(&change.op).is_none() {
+            return Err(Error::Conflict);
+        }
+        tx.execute(
+            "INSERT INTO imap_move_bounds(seq,first_uid) VALUES(?1,?2)",
+            params![seq, first_uid],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The server could not find the original UID during the preflight.
+    /// A later listing may restore it or confirm its disappearance.
+    pub fn missing_move_source(&self, seq: i64) -> Result<()> {
+        if self.account.provider != Provider::Imap {
+            return Err(Error::WrongAccount);
+        }
+        let tx = self.db.unchecked_transaction()?;
+        if let Some(c) = select(&tx, "seq=?1 AND status='applying'", [seq])?.pop() {
+            hold(&tx, &c, MoveResult::MissingBeforeWrite)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Used only when a write may have reached the server.
     pub fn uncertain_pending(&self, seq: i64) -> Result<()> {
         let tx = self.db.unchecked_transaction()?;
@@ -75,7 +121,7 @@ impl Mailbox {
             return Ok(());
         };
         if self.account.provider == Provider::Imap && target(&c.op).is_some() {
-            hold(&tx, &c, false)?;
+            hold(&tx, &c, MoveResult::Interrupted)?;
             tx.commit()?;
             Ok(())
         } else {
@@ -147,15 +193,15 @@ pub(crate) fn check_identity(
 
 pub(crate) fn missing(db: &Connection, uid: &str) -> Result<bool> {
     if db.execute("UPDATE imap_moves SET absent=1 WHERE uid=?1", [uid])? == 0 {
-        // A phone might have moved the message while our edit was still
-        // waiting for a connection. Reconcile it before retiring the queue.
+        // Another device can remove a message before we submit a queued
+        // move. Its destination is unknown even if we find identical mail.
         let Some(c) = queue(db, uid)?
             .into_iter()
             .find(|c| target(&c.op).is_some())
         else {
             return Ok(false);
         };
-        hold(db, &c, true)?;
+        hold(db, &c, MoveResult::MissingBeforeWrite)?;
     }
     db.execute("DELETE FROM recheck WHERE uid=?1", [uid])?;
     Ok(true)
@@ -358,6 +404,19 @@ pub(crate) fn lost(db: &Connection, old: &str) -> Result<()> {
     Ok(())
 }
 
+// Compare the opaque, encoded mailbox and its UIDVALIDITY as one prefix.
+// The final UID is numeric, so 100 follows 99.
+fn position(id: &str) -> Option<(&str, u32)> {
+    let (folder_epoch, uid) = id.strip_prefix("imap:")?.rsplit_once(':')?;
+    let (name, epoch) = folder_epoch.split_once(':')?;
+    let uid = uid.parse::<u32>().ok()?;
+    (!name.is_empty() && epoch.parse::<u32>().ok()? > 0 && uid > 0).then_some((folder_epoch, uid))
+}
+
+fn in_range(first: &str, candidate: &str) -> bool {
+    matches!((position(first), position(candidate)), (Some((a, lo)), Some((b, uid))) if a == b && uid >= lo)
+}
+
 fn candidate(db: &Connection, m: &Message, folder: &str) -> Result<Option<String>> {
     if m.internet_id.trim().is_empty() || m.at <= 0 {
         return Ok(None);
@@ -402,7 +461,8 @@ pub(crate) fn finish(
 ) -> Result<()> {
     let checks = db
         .prepare_cached(
-            "SELECT uid,seq,destination,prior_copy,passes FROM imap_moves WHERE absent=1",
+            "SELECT uid,seq,destination,prior_copy,passes,first_uid
+             FROM imap_moves LEFT JOIN imap_move_bounds USING(seq) WHERE absent=1",
         )?
         .query_map([], |r| {
             Ok((
@@ -411,13 +471,14 @@ pub(crate) fn finish(
                 r.get::<_, String>(2)?,
                 r.get::<_, bool>(3)?,
                 r.get::<_, i64>(4)?,
+                r.get::<_, Option<String>>(5)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     // Classify the entire set before changing any UIDs. Resolving one pair
     // cannot make a second, conflicting pair appear unique.
     let mut plans = Vec::new();
-    for (uid, seq, folder, prior, passes) in checks {
+    for (uid, seq, folder, prior, passes, first) in checks {
         let verified = may_merge(&uid);
         if covered.is_some_and(|folders| !verified || !folders.contains(&folder)) {
             continue;
@@ -425,10 +486,11 @@ pub(crate) fn finish(
         let m = load(db, &uid)?.ok_or(Error::Storage)?;
         // A complete listing can lose a folder altogether. Retire the old
         // change after the usual two passes without acting on a lookalike.
-        let replacement = if prior || !verified {
-            None
-        } else {
-            candidate(db, &m, &folder)?
+        let replacement = match first {
+            Some(first) if !prior && verified => {
+                candidate(db, &m, &folder)?.filter(|uid| in_range(&first, uid))
+            }
+            _ => None,
         };
         plans.push((uid, seq, m.thread_id, replacement, passes));
     }

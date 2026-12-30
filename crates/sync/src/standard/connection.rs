@@ -227,6 +227,7 @@ impl MailProtocol for Server {
         id: &str,
         op: &Mutation,
         expected_internet_id: &str,
+        before_move: &mut dyn FnMut(&str) -> Result<()>,
     ) -> Result<Option<String>> {
         if self.settings.provider != Provider::Imap {
             return Err(Error::Unsupported);
@@ -238,6 +239,7 @@ impl MailProtocol for Server {
             id,
             op,
             Some(expected_internet_id),
+            before_move,
         )
     }
 
@@ -372,7 +374,12 @@ mod tests {
         assert_eq!(server.probe(), Err(Error::WindowClosed));
         assert_eq!(server.imap_present("work", "id"), Err(Error::WindowClosed));
         assert_eq!(
-            server.imap_change("id", &Mutation::Archive, "one@example.test"),
+            server.imap_change(
+                "id",
+                &Mutation::Archive,
+                "one@example.test",
+                &mut |_| Ok(())
+            ),
             Err(Error::WindowClosed)
         );
         assert_eq!(

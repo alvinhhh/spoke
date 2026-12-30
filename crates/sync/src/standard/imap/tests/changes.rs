@@ -270,6 +270,7 @@ fn archive_checked(io: Connection) -> Result<Option<String>> {
         &id("INBOX", 11, 2),
         &Mutation::Archive,
         Some(TWO),
+        &mut |_| Ok(()),
     )
 }
 
@@ -542,6 +543,56 @@ fn a_refused_status_does_not_prevent_a_move_or_hide_its_id() {
 }
 
 #[test]
+fn a_known_archive_generation_guards_copyuid_even_when_uidnext_is_missing() {
+    for validity in [12, 13] {
+        for via_status in [true, false] {
+            let server = with_mail(MODERN);
+            let mut io = Connection::new(&server);
+            if via_status {
+                server.borrow_mut().folder("Archive").deny_examine = true;
+                io.replace_reply = Some((
+                    "STATUS ",
+                    if validity == 12 {
+                        "* STATUS \"Archive\" (MESSAGES 0 UIDVALIDITY 12)\r\n{tag} OK done"
+                    } else {
+                        "* STATUS \"Archive\" (MESSAGES 0 UIDVALIDITY 13)\r\n{tag} OK done"
+                    },
+                ));
+            } else {
+                server.borrow_mut().folder("Archive").status_failure = Some("NO refused");
+                io.replace_reply = Some((
+                    "EXAMINE ",
+                    if validity == 12 {
+                        "* 0 EXISTS\r\n* OK [UIDVALIDITY 12] valid\r\n{tag} OK [READ-ONLY] done"
+                    } else {
+                        "* 0 EXISTS\r\n* OK [UIDVALIDITY 13] valid\r\n{tag} OK [READ-ONLY] done"
+                    },
+                ));
+            }
+            let result = mutate_checked(
+                io,
+                "ada",
+                "pw",
+                &id("INBOX", 11, 2),
+                &Mutation::Archive,
+                Some(TWO),
+                &mut |_| panic!("no UIDNEXT to record"),
+            );
+            assert_eq!(sent(&server, "UID MOVE"), 1);
+            let expected = if validity == 12 {
+                Err(Error::Ambiguous)
+            } else {
+                Ok(Some(id("Archive", 13, 1)))
+            };
+            assert_eq!(
+                result, expected,
+                "validity {validity}, via STATUS {via_status}"
+            );
+        }
+    }
+}
+
+#[test]
 fn copyuid_needs_a_successful_move_and_an_absent_source() {
     for (fake, reply, expected) in [
         (
@@ -750,6 +801,7 @@ fn guarded(server: &Shared, op: &Mutation, expected: &str) -> Result<Option<Stri
         &id("INBOX", 11, 2),
         op,
         Some(expected),
+        &mut |_| Ok(()),
     );
     assert_harmless(server);
     result
@@ -929,8 +981,15 @@ fn a_blank_cached_id_requires_positive_evidence_of_an_absent_header() {
                 let server = with_mail(MODERN);
                 let mut io = Connection::new(&server);
                 io.replace_reply = Some(("UID FETCH", reply));
-                let result =
-                    mutate_checked(io, "ada", "pw", &id("INBOX", 11, 2), &op, Some(expected));
+                let result = mutate_checked(
+                    io,
+                    "ada",
+                    "pw",
+                    &id("INBOX", 11, 2),
+                    &op,
+                    Some(expected),
+                    &mut |_| Ok(()),
+                );
                 assert!(result.is_err(), "{reply}");
                 assert_eq!(sent(&server, "UID STORE") + sent(&server, "UID MOVE"), 0);
             }
@@ -976,9 +1035,47 @@ fn a_surviving_source_is_a_conflict_and_a_missing_target_is_unsupported() {
                 &id("INBOX", 11, 2),
                 &Mutation::Archive,
                 check,
+                &mut |_| Ok(()),
             );
             assert_eq!(result, Err(expected));
             assert_eq!(sent(&server, "UID MOVE"), 1);
         }
+    }
+}
+
+#[test]
+fn destination_range_must_be_saved_before_move_but_only_after_checking_the_source() {
+    for (expected, fail) in [(TWO, true), (TWO, false), ("other@example.test", false)] {
+        let server = with_mail(MODERN);
+        server.borrow_mut().deliver("Archive", "Old");
+        let mut saved = Vec::new();
+        let result = mutate_checked(
+            Connection::new(&server),
+            "ada",
+            "pw",
+            &id("INBOX", 11, 2),
+            &Mutation::Archive,
+            Some(expected),
+            &mut |first| {
+                assert_eq!(sent(&server, "UID MOVE"), 0);
+                saved.push(first.to_owned());
+                if fail { Err(Error::Server) } else { Ok(()) }
+            },
+        );
+        if expected != TWO {
+            assert!(saved.is_empty());
+            assert_eq!(result, Err(Error::Conflict));
+        } else {
+            assert_eq!(saved, [id("Archive", 13, 2)]);
+            if fail {
+                assert_eq!(result, Err(Error::Server));
+            } else {
+                assert_eq!(result, Ok(Some(id("Archive", 13, 2))));
+            }
+        }
+        assert_eq!(
+            sent(&server, "UID MOVE"),
+            usize::from(expected == TWO && !fail)
+        );
     }
 }

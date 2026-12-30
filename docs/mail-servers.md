@@ -15,7 +15,7 @@ Use Google or Microsoft sign-in for Gmail and Outlook. Those buttons appear in [
 
 **Done** moves IMAP mail to the server’s archive. If a new mailbox has no archive, Spoke can create **Archive** when you mark inbox mail Done. This requires a server that supports MOVE and a folder list that identifies the inbox unambiguously. Spoke never creates a trash folder.
 
-If the connection drops during an IMAP move and the server renumbers the archive, Spoke checks the mailbox again. If it can’t identify the moved message, Undo leaves other copies in place.
+If the connection drops during an IMAP move, Spoke checks both folders before applying Undo. If the original was already gone or the server renumbered the destination, Spoke leaves other copies in place. Check the destination folder before moving the message again.
 
 If a large POP3 download stalls, Spoke can show the sender and subject first on servers that support `TOP`. When the body arrives, the message keeps its place in the conversation, its read status, star and folder.
 

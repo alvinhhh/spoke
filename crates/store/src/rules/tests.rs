@@ -419,7 +419,9 @@ fn cleanup_waits_for_an_older_imap_move_to_resolve() {
     m.mutate(&["t-current".into()], &restore, "restore")
         .unwrap();
     let job = m.take_pending().unwrap().unwrap();
-    // MOVE succeeded without a destination UID. No source lookup is pending.
+    // Inbox UIDNEXT is known, but MOVE succeeded without a destination UID.
+    m.record_move_bound(job.seq, &job.uid, "imap:SU5CT1g:1:9")
+        .unwrap();
     m.complete_pending(job.seq, true, false).unwrap();
     assert!(m.cleanup_candidates(sender, NOW).unwrap().is_empty());
     let preview = run(&m, json!({"action":"cleanup","sender":sender}));

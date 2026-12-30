@@ -172,7 +172,7 @@ pub(super) fn mutate<S: Read + Write>(
     id: &str,
     op: &Mutation,
 ) -> Result<Option<String>> {
-    mutate_checked(io, username, secret, id, op, None)
+    mutate_checked(io, username, secret, id, op, None, &mut |_| Ok(()))
 }
 
 /// Some("") means the original message had no Message-ID. Only a successful
@@ -184,11 +184,12 @@ pub(super) fn mutate_checked<S: Read + Write>(
     id: &str,
     op: &Mutation,
     expected_internet_id: Option<&str>,
+    before_move: &mut dyn FnMut(&str) -> Result<()>,
 ) -> Result<Option<String>> {
     let place = Place::read(id)?;
     change::check(op)?;
     let mut session = Session::start(io, username, secret).map_err(session::unconfirmed)?;
-    let id = change::apply(&mut session, &place, op, expected_internet_id)?;
+    let id = change::apply(&mut session, &place, op, expected_internet_id, before_move)?;
     session.close();
     Ok(id)
 }

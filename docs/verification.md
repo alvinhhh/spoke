@@ -1,15 +1,15 @@
 # Verification matrix
 
-30 December 2026. Downloads remain private. Sign-in on earlier builds and results from virtual devices do not establish readiness on the current packages. See the [release gates](#release-gates).
+30 December 2026 · [Spoke 1.0.2 downloads and checksums](https://github.com/alvinhhh/spoke/releases/tag/v1.0.2) · [Source](https://github.com/alvinhhh/spoke/tree/e339984a59dfa1013dfd9f52d28032f89af5e24c)
 
 ## Current checks
 
-| Platform | Verified with fictional mail | Outstanding checks |
+| Platform | Results | Still to verify |
 |---|---|---|
-| macOS | The [split inbox test](../native/apple/MailTests/InboxWindowTests.swift) opens a 252-row list, narrows the window, then moves from the first row to the last. On macOS 27 the old layout left 40 points below the viewport. Anchoring the final selection kept it visible through five more resizes. | Verify the distributed build on a clean Mac, including sign-in, VoiceOver and performance during sync. |
-| iOS 1.0.0 (3) | The [simulator](https://github.com/alvinhhh/spoke/actions/runs/52752967216/job/163274268750) passed 144 tests on [4e69a58c](https://github.com/alvinhhh/spoke/tree/4e69a58c8a5f2e85de375de7e6701973866391d9). The Demo tests cover separate storage, sample replies, reset on exit and restrictions on connecting an account. | Physical device, real sign-in, notifications, accessibility and App Review. |
-| Android 1.0.2 (10002) | On [d63155be](https://github.com/alvinhhh/spoke/tree/d63155be2be971cdfff9359f3f9d6f39135e62d3), all 1,288 unit tests passed in both debug and release. Both lint runs had four warnings and one hint. The registered APK and the separately signed IMAP/POP3 test APK contained identical arm64 libraries. | Sign the registered APK with the production key. Verify the upgrade from 1.0.1 and test both providers on a phone. |
-| Windows 1.0.2 | The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52748521012/job/163259293932) passed 425 contract checks and two runs of 474 native checks on d63155be. The installer and portable ZIP matched across all 535 files. | Review the [Microsoft distribution terms](notices.md), then verify the unsigned packages and upgrade on a clean PC. |
+| macOS 1.0.0 (4) | [1,123 tests passed](https://github.com/alvinhhh/spoke/actions/runs/52771685509/job/163337787704). The Apple silicon ZIP contains a signed and notarized app. Gatekeeper accepted the extracted copy. | Upgrade with an existing profile, provider sign-in, VoiceOver and performance during sync. |
+| Windows 1.0.2 | [425 contract checks and two runs of 474 native checks passed](https://github.com/alvinhhh/spoke/actions/runs/52771685509/job/163337787812). All 535 app files matched between the x64 installer and portable ZIP. Both downloads are unsigned. | Upgrade from a previous release, provider sign-in and performance on a physical PC. |
+| Android 1.0.2 (10002) | [Debug and release](https://github.com/alvinhhh/spoke/actions/runs/52771685509/job/163337787357) each passed 1,292 tests. Lint reported four warnings and one hint per build. The signed APK upgraded 1.0.1 in place on an Android 16 emulator. The installed APK matched the published checksum. | Retaining a populated mailbox across upgrades, sign-in and notifications on a physical phone. |
+| iOS 1.0.0 (4) | [144 simulator tests passed](https://github.com/alvinhhh/spoke/actions/runs/52771685509/job/163337787932), including Demo storage, replies and reset on exit. No App Store release yet. | Physical device, live sign-in, notifications, accessibility and App Review. |
 
 ## Writing and summaries
 
@@ -303,7 +303,7 @@ An [earlier Windows run](https://github.com/alvinhhh/spoke/actions/runs/52262894
 
 ## Release gates
 
-Hold public downloads and App Store release until all four builds pass. Use manual release for App Review. Record the source revision and checksum of each candidate. Verify the installed app, sign-in, inbox sync, reply, Undo, offline recovery and upgrade on each target. Repeat affected checks when a binary changes. A hosted test with development registrations cannot verify the provider callbacks in a signed download.
+Check each platform separately. Record the source revision and checksum of each package. Use manual release for App Review. Verify the installed app, sign-in, inbox sync, reply, Undo, offline recovery and upgrade on each target. Repeat affected checks when a binary changes. A hosted test with development registrations cannot verify the provider callbacks in a signed download.
 
 - Google has verified the app branding. Gmail data access is under review. Check [provider registrations](registration.md) and test both providers with approved accounts. Exercise sign-in denial, revoked grants, tenant restrictions, expired cursors, attachments, concurrent draft edits and sender selection. External delivery tests require approval and designated recipients.
 - Verify model access, retention, human access, training settings and consent separately for each permitted route. A successful browser callback grants no permission to forward messages. Keep unsupported routes closed.

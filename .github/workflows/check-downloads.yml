@@ -1,0 +1,101 @@
+name: Check desktop downloads
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag
+        required: true
+        type: string
+      mac:
+        description: Mac ZIP SHA-256 (leave blank to skip Mac)
+        type: string
+      setup:
+        description: Windows installer SHA-256 (leave both Windows fields blank to skip Windows)
+        type: string
+      portable:
+        description: Windows portable ZIP SHA-256
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    if: inputs.mac != ''
+    runs-on: macos-26
+    timeout-minutes: 10
+    steps:
+      - name: Download and verify the Apple silicon ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          EXPECTED: ${{ inputs.mac }}
+        run: |
+          set -euo pipefail
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p Spoke-mac-arm64.zip
+          echo "$EXPECTED  Spoke-mac-arm64.zip" | shasum -a 256 -c -
+      - name: Check the signature, notarization and first window
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/Applications"
+          ditto -x -k Spoke-mac-arm64.zip "$RUNNER_TEMP/Applications"
+          app="$RUNNER_TEMP/Applications/Spoke.app"
+          codesign --verify --strict --deep "$app"
+          xcrun stapler validate "$app"
+          spctl --assess --type execute --verbose "$app"
+          "$app/Contents/MacOS/Spoke" &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          swift - "$pid" <<'SWIFT'
+          import Cocoa
+          let pid = Int(CommandLine.arguments[1])!
+          for _ in 0..<60 {
+              let windows = CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]] ?? []
+              if windows.contains(where: {
+                  ($0[kCGWindowOwnerPID as String] as? Int) == pid &&
+                  ($0[kCGWindowLayer as String] as? Int) == 0
+              }) {
+                  print("Spoke opened a window")
+                  exit(0)
+              }
+              Thread.sleep(forTimeInterval: 1)
+          }
+          fatalError("Spoke did not open a window")
+          SWIFT
+          kill -0 "$pid"
+
+  windows:
+    if: inputs.setup != '' || inputs.portable != ''
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Download and verify the installer and portable ZIP
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          SETUP: ${{ inputs.setup }}
+          PORTABLE: ${{ inputs.portable }}
+        run: |
+          if ($env:TAG -cnotmatch '\Av\d+\.\d+\.\d+\z') { throw 'Expected a release tag.' }
+          $files = @{ 'Spoke-Setup.exe' = $env:SETUP; 'Spoke-win-x64.zip' = $env:PORTABLE }
+          foreach ($file in $files.Keys) {
+              if ($files[$file] -cnotmatch '\A[0-9a-f]{64}\z') { throw "Missing SHA-256 for $file" }
+              gh release download $env:TAG -R $env:GITHUB_REPOSITORY -p $file
+              if ($LASTEXITCODE -ne 0 -or (Get-FileHash -LiteralPath $file).Hash -ne $files[$file]) {
+                  throw "Could not verify $file"
+              }
+              Write-Output "$file verified"
+          }
+      - name: Check first use, both shortcuts, portable launch, repair, rollback and uninstall
+        env:
+          SPOKE_DESKTOP_TEST: '1'
+        run: |
+          $reference = Join-Path $env:RUNNER_TEMP 'Spoke portable'
+          $portable = (Resolve-Path Spoke-win-x64.zip).Path
+          $setup = (Resolve-Path Spoke-Setup.exe).Path
+          Expand-Archive -LiteralPath $portable -DestinationPath $reference
+          ./native/windows/installer/direct/test-install.ps1 -Setup $setup -Reference $reference -Portable $portable

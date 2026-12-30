@@ -3,17 +3,7 @@
   "target": "x86_64-pc-windows-msvc",
   "license": "Apache-2.0",
   "bundle_sha256": "ffceb5b78573d6fbb48b0de7e4b29f22fc1cfaea00e46873c170dd464303a78f",
-  "open": [
-    {
-      "id": "microsoft-end-user-terms",
-      "what": "The Windows app presents the Microsoft component licenses on first use. The distributor still needs to review the redistribution conditions, including downstream terms and indemnification, and confirm they are met before release.",
-      "links": [
-        "https://www.nuget.org/packages/Microsoft.WindowsAppSDK/2.7.2/License",
-        "https://learn.microsoft.com/en-us/legal/windows-sdk/license",
-        "https://github.com/dotnet/core/blob/main/license-information-windows.md"
-      ]
-    }
-  ],
+  "open": [],
   "parts": [
     {"kind": "native", "name": "OpenSSL", "version": "4.1.0", "license": "Apache-2.0", "used": "Apache-2.0", "note": "Provides the ciphers for SQLCipher.", "source": "https://github.com/openssl/openssl", "texts": ["0ffddef9e48f8a09", "843ea8c2cd717779", "cd421532ba17011e", "857e0e56eed10279", "7716c8b61fc6bee6"]},
     {"kind": "native", "name": "SQLCipher", "version": "4.14.0", "license": "BSD-3-Clause", "used": "BSD-3-Clause", "note": "Copyright (c) 2008-2026, ZETETIC, LLC", "source": "https://www.zetetic.net/sqlcipher/license/", "texts": ["69ae5d997c788cd0", "a99e30ce1e4a77e2", "1f047ef96b4cb5a2"]},

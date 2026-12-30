@@ -7,7 +7,7 @@
 <p align="center">A native email client for macOS, Windows, iOS and Android.</p>
 
 <p align="center">
-  <a href="#run-spoke"><strong>Run Spoke</strong></a> ·
+  <a href="https://spoke.alvinhua.ng/#downloads"><strong>Download</strong></a> ·
   <a href="./docs/gallery.md">Gallery</a> ·
   <a href="./docs/build.md">Build</a> ·
   <a href="./docs/README.md">Docs</a> ·
@@ -21,9 +21,11 @@
   </picture></a>
 </p>
 
-Spoke connects directly to your mail server. Search works offline. The mail cache and search index are encrypted on disk. You don’t need a Spoke account or a server of your own.
+Spoke works with most email providers. Search downloaded mail offline, reply from the address that received a message, and press **E** to archive a conversation. The mail cache and search index are encrypted on disk.
 
-**Build from source.** Use [IMAP or POP3 with SMTP](docs/mail-servers.md) for providers that accept app passwords. Gmail and Outlook require a [build with provider sign-in](docs/registration.md). Public downloads aren’t available yet.
+[Download Spoke](https://spoke.alvinhua.ng/#downloads) for Apple silicon Macs, Windows x64 or Android ARM64. Windows has an installer and a portable ZIP. Both are unsigned. See the [release notes and checksums](https://github.com/alvinhhh/spoke/releases/latest). For iOS, [build from source](docs/build.md#ios).
+
+Use Microsoft sign-in for Outlook or [mail server settings](docs/mail-servers.md) for IMAP and POP3. Gmail access is under review. If Google shows an unverified app warning, cancel sign-in for now.
 
 ## Screenshots
 

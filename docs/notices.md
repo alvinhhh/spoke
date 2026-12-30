@@ -74,11 +74,13 @@ For Windows, follow the [ZIP verification steps](../native/windows/README.md#bui
 
 Run the offline regression tests from the project root with `python3 -B -m unittest discover -s scripts -p 'test_*.py'`.
 
-## Open items
+## Distribution review
 
 `open` in `notices/reviewed.json` holds what still needs an answer. Remove an entry once it is settled.
 
-- **Windows distribution.** Both direct downloads present the [Windows App SDK](https://www.nuget.org/packages/Microsoft.WindowsAppSDK/2.7.2/License), [Windows SDK](https://learn.microsoft.com/en-us/legal/windows-sdk/license) and [.NET Library](https://dotnet.microsoft.com/en-us/dotnet_library_license.htm) terms offline before opening a mailbox. The distributor still needs to confirm the downstream terms and indemnification conditions before release. The notices check keeps this item open until that review is complete.
+The publisher accepted the Microsoft redistribution conditions for the Windows 1.0.2 installer and portable ZIP on 30 December 2026. The download page links to the [exact terms for this release](https://github.com/alvinhhh/spoke/blob/v1.0.2/notices/windows/ThirdPartyNotices.txt). Both packages also present the terms offline before opening a mailbox.
+
+If you redistribute Spoke, review the [Windows App SDK](https://www.nuget.org/packages/Microsoft.WindowsAppSDK/2.7.2/License), [Windows SDK](https://learn.microsoft.com/en-us/legal/windows-sdk/license) and [.NET Library](https://dotnet.microsoft.com/en-us/dotnet_library_license.htm) terms for your distribution. Review them again when the bundled components or license texts change.
 
 The Windows installer and portable ZIP use the MSVC build of the engine. The inventory does not cover startup code added by the linker. A build using GNU would also need a review of mingw-w64 and GCC components.
 

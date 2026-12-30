@@ -238,16 +238,5 @@
     "nuget:Microsoft.Windows.SDK.BuildTools.MSIX": "Build tools."
   },
 
-  "open": [
-    {
-      "id": "microsoft-end-user-terms",
-      "apps": ["windows"],
-      "what": "The Windows app presents the Microsoft component licenses on first use. The distributor still needs to review the redistribution conditions, including downstream terms and indemnification, and confirm they are met before release.",
-      "links": [
-        "https://www.nuget.org/packages/Microsoft.WindowsAppSDK/2.7.2/License",
-        "https://learn.microsoft.com/en-us/legal/windows-sdk/license",
-        "https://github.com/dotnet/core/blob/main/license-information-windows.md"
-      ]
-    }
-  ]
+  "open": []
 }

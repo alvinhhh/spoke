@@ -64,6 +64,29 @@ class SampleSmokeTest {
         assertNull(engine.mailSettings("ada@icloud.com").pop3Settings)
     }
 
+    @Test fun replyAndForwardUseTheMessageOnScreen() = runBlocking {
+        val thread = engine.thread(quote)
+        val latest = thread.last { it.folder != "drafts" }
+        val source = latest.composeSource
+        assertFalse(source.version.isNullOrBlank())
+        val changed = source.copy(version = "outdated")
+        assertEquals("replyTargetChanged", failure {
+            engine.beginReply(quote, Mode.reply, source = thread.first().composeSource)
+        })
+        assertEquals("replyTargetChanged", failure {
+            engine.beginReply(quote, Mode.replyAll, source = changed)
+        })
+        assertEquals("replyTargetChanged", failure {
+            engine.compose(quote.accountId, Mode.forward, quote.threadId, source = changed)
+        })
+        val reply = engine.beginReply(quote, Mode.reply, source = source)
+        assertFalse(reply.resumed)
+        assertEquals(latest.id, engine.replySource(quote, reply.draft.id).message.id)
+        val forward = engine.compose(quote.accountId, Mode.forward, quote.threadId, source = source)
+        assertTrue(forward.attachments.isNotEmpty())
+        assertEquals(latest.attachments.size, forward.attachments.size)
+    }
+
     @Test fun pagedInboxUndoAndDraftReopen() = runBlocking {
         val inbox = engine.list(limit = 2)
         assertEquals(2, inbox.rows.size)

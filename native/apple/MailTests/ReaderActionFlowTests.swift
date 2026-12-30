@@ -479,6 +479,73 @@ final class ReaderActionFlowTests: XCTestCase {
         }
     }
 
+    func testReplyAndForwardRefreshInsteadOfTargetingAnUnseenMessage() async throws {
+        try await withInbox { mail, _ in
+            let row = try XCTUnwrap(mail.rows.first { $0.threadId == "quote" && $0.accountId == "work" })
+            mail.markReadOnOpen = false
+            mail.open(row.id)
+            try await ready { mail.messages.last?.id == "q2" }
+            mail.readSelection()
+            let full = mail.messages
+            XCTAssertNotNil(full.last?.composeVersion)
+            XCTAssertGreaterThan(full.count, 1)
+            for mode in [ComposeMode.reply, .replyAll, .forward] {
+                // The store has received q2, but the read for it hasn't drawn yet.
+                mail.messages = Array(full.prefix(1))
+                mail.compose(mode)
+                try await ready { !mail.working }
+                XCTAssertNil(mail.editor)
+                XCTAssertNil(mail.pendingEditor)
+                XCTAssertNil(mail.replyReview)
+                XCTAssertNil(mail.failure)
+                XCTAssertEqual(mail.notice?.message, MailFailure(code: "replyTargetChanged").errorDescription)
+                mail.notice = nil
+                try await ready { mail.hasNewMessage || mail.messages.last?.id == "q2" }
+                mail.revealLatest()
+                XCTAssertEqual(mail.selection, row.id)
+            }
+        }
+    }
+
+    func testReplacedReplySourceExpiresMenuPaletteAndSenderPicker() async throws {
+        try await withInbox { mail, _ in
+            let row = try XCTUnwrap(mail.rows.first { $0.threadId == "quote" && $0.accountId == "work" })
+            let account = try XCTUnwrap(mail.accounts.first { $0.id == row.accountId })
+            mail.markReadOnOpen = false
+            mail.open(row.id)
+            try await ready { mail.messages.last?.id == "q2" }
+            mail.readSelection()
+            let full = mail.messages
+            mail.messages[full.count - 1].composeVersion = "previous"
+            let menu = ReaderActions(row, in: mail)
+            XCTAssertTrue(menu.enabled)
+            let commands = [MailCommand.reply, .replyAll, .forward, .replyFrom, .replyAllFrom, .forwardFrom]
+            let entries = commands.map { PaletteEntry($0, in: mail) }
+            let done = PaletteEntry(.archive, in: mail)
+            mail.messages = full
+            for entry in entries {
+                XCTAssertNil(entry.resolve(in: mail))
+                menu.compose(entry.command)
+                XCTAssertFalse(mail.working)
+            }
+            XCTAssertEqual(done.resolve(in: mail), .archive)
+
+            mail.messages[full.count - 1].composeVersion = "previous"
+            mail.chooseAddress(.forward)
+            try await ready { !mail.working }
+            XCTAssertEqual(mail.sheet, .chooseFrom)
+            mail.announce("Done", receipt: "previous")
+            mail.messages = full
+            mail.compose(.forward, from: account, address: account.email)
+            XCTAssertNil(mail.sheet)
+            XCTAssertNil(mail.failure)
+            XCTAssertEqual(mail.notice?.receipt, "previous")
+            XCTAssertFalse(mail.working)
+            XCTAssertNil(mail.editor)
+            XCTAssertNil(mail.pendingEditor)
+        }
+    }
+
     func testDoneWaitsForNewMessageAcrossCommandSwipeDirectAndFilingActions() async throws {
         try await withInbox { mail, _ in
             let row = try XCTUnwrap(mail.rows.first { $0.threadId == "quote" && $0.accountId == "work" })

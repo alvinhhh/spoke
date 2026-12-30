@@ -202,9 +202,9 @@ internal sealed partial class Workspace
         return action switch
         {
             MailShortcut.New => () => Compose(ComposeMode.New),
-            MailShortcut.Reply when Conversation != null => () => Compose(ComposeMode.Reply),
-            MailShortcut.ReplyAll when Conversation != null => () => ReplyToAll(),
-            MailShortcut.Forward when Conversation != null => () => Compose(ComposeMode.Forward),
+            MailShortcut.Reply when Conversation != null => ComposeCommand(ComposeMode.Reply),
+            MailShortcut.ReplyAll when Conversation != null => ComposeCommand(ComposeMode.ReplyAll),
+            MailShortcut.Forward when Conversation != null => ComposeCommand(ComposeMode.Forward),
             MailShortcut.Next => () => Navigate(1),
             MailShortcut.Previous => () => Navigate(-1),
             MailShortcut.Select when FocusedRow is Entry row => Do(() => ToggleSelection(row)),
@@ -267,30 +267,6 @@ internal sealed partial class Workspace
     {
         if (list.SelectedItems.Contains(row)) list.SelectedItems.Remove(row);
         else list.SelectedItems.Add(row);
-    }
-
-    private async Task ReplyToAll(bool chooseSender = false)
-    {
-        if (Conversation is not ThreadKey thread) return;
-        if (ReadingConversation)
-        {
-            if (replyAllThread != thread) return;
-        }
-        else
-        {
-            // A list row does not carry the recipients. Check the latest message just as the reader does.
-            var check = CheckSelection(Targets);
-            var source = replyChecks.Start();
-            try
-            {
-                var messages = await mail.Thread(thread, source.Token);
-                int latest = Newest(messages);
-                if (!replyChecks.Active(source) || dialog != null || !check() ||
-                    latest < 0 || !MailShortcuts.CanReplyAll(messages[latest])) return;
-            }
-            finally { replyChecks.Finish(source); }
-        }
-        await Compose(ComposeMode.ReplyAll, chooseSender);
     }
 
     private async Task MoveOrLabel()
@@ -393,18 +369,18 @@ internal sealed partial class Workspace
         if (!inReply && rows is [{ Thread: not null }])
         {
             commands.InsertRange(2, new (string Name, string Keys, Func<Task> Run)[] {
-                (ReplyLabel(rows, compact: false), readingNow ? "Enter or R" : "R", ReaderChoice(() => Compose(ComposeMode.Reply))),
-                ("Forward", "F", ReaderChoice(() => Compose(ComposeMode.Forward))),
-                ("Reply from another address…", "", ReaderChoice(() => Compose(ComposeMode.Reply, true))),
-                ("Forward from another address…", "", ReaderChoice(() => Compose(ComposeMode.Forward, true)))
+                (ReplyLabel(rows, compact: false), readingNow ? "Enter or R" : "R", ReaderChoice(ComposeCommand(ComposeMode.Reply))),
+                ("Forward", "F", ReaderChoice(ComposeCommand(ComposeMode.Forward))),
+                ("Reply from another address…", "", ReaderChoice(ComposeCommand(ComposeMode.Reply, true))),
+                ("Forward from another address…", "", ReaderChoice(ComposeCommand(ComposeMode.Forward, true)))
             });
         }
         if (CanFinish(rows)) commands.Insert(6, ("Done", "E", RowChoice(Archive)));
         if (rows.Any(row => row.Source is Row { InInbox: false })) commands.Insert(6, ("Move to Inbox", "", RowChoice(ToInbox)));
         if (!inReply && rows is [{ Thread: ThreadKey thread }] && (!readingNow || replyAllThread == thread))
         {
-            commands.Insert(5, ("Reply all from another address…", "", ReaderChoice(() => ReplyToAll(true))));
-            commands.Insert(3, (ReplyLabel(rows, all: true, compact: false), "A or Shift+R", ReaderChoice(() => ReplyToAll())));
+            commands.Insert(5, ("Reply all from another address…", "", ReaderChoice(ComposeCommand(ComposeMode.ReplyAll, true))));
+            commands.Insert(3, (ReplyLabel(rows, all: true, compact: false), "A or Shift+R", ReaderChoice(ComposeCommand(ComposeMode.ReplyAll))));
         }
         // The palette takes keyboard focus. Selection can be empty after the
         // command, or span many rows, so keep the original cursor separately.

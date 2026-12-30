@@ -14,6 +14,7 @@ import kotlinx.coroutines.launch
 /** A reply that was written before anyone asked. It can only become a draft in the account and thread of [key]. */
 internal class PreparedReply(val key: ThreadKey, val review: Review) {
     var senders: List<String> = emptyList()
+    val source = review.thread.lastOrNull { it.folder != "drafts" }?.composeSource
 }
 
 /** Writing help for one open store. [open] shows a draft that was just made. */
@@ -66,7 +67,7 @@ internal class Writing(
         using = true; asking = null
         host.scope.launch {
             try {
-                val blank = try { engine.compose(reply.key.accountId, Mode.reply, reply.key.threadId, sender) }
+                val blank = try { engine.compose(reply.key.accountId, Mode.reply, reply.key.threadId, sender, reply.source) }
                 catch (e: MailError) {
                     if (e.code != "chooseSender" || sender != null) throw e
                     val options = engine.replySenders(mailbox, reply.review.thread)
@@ -79,7 +80,7 @@ internal class Writing(
                 val draft = engine.applySuggestion(reply.review.proposal.proposalId, blank, expectedRevision = -1)
                 remove(reply); open(draft, sender)
             } catch (e: MailError) {
-                if (e.code in setOf("conflict", "unavailable")) {
+                if (e.code in setOf("conflict", "unavailable", "replyTargetChanged")) {
                     remove(reply); notify(Notice("This reply is out of date. No draft was created."))
                 } else notify(Notice(e.writing()))
             } finally { using = false }

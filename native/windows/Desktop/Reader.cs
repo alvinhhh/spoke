@@ -40,6 +40,7 @@ internal sealed partial class Workspace
     private AppBarButton doneFollowUp = null!, laterFollowUp = null!, readerReminders = null!;
     private AppBarButton doneConversation = null!, moveToInbox = null!, showNewMessage = null!;
     private Row? readerRow;
+    private ComposeTarget? renderedTarget;
     private bool readerHasNewMessage;
     private ThreadKey? replyAllThread;
     private AppBarButton[] conversation = [], single = [];
@@ -49,6 +50,7 @@ internal sealed partial class Workspace
     private readonly ReaderVisit viewed = new();
     private Task viewedWrite = Task.CompletedTask;
     private Func<bool>? overflowSelection;
+    private ComposeTarget? overflowTarget;
 
     private Func<bool> ToolbarSelection()
     {
@@ -95,12 +97,19 @@ internal sealed partial class Workspace
         }
     }
 
-    private AppBarButton ReaderCommand(string label, string glyph, string keys, Func<Task> run, bool primary = false)
+    private AppBarButton ReaderCommand(string label, string glyph, string keys, Func<Task> run, bool primary = false, bool compose = false)
     {
+        Func<bool> Capture()
+        {
+            var check = primary ? ToolbarSelection() : overflowSelection ?? ToolbarSelection();
+            if (!compose) return check;
+            var target = overflowSelection != null ? overflowTarget : renderedTarget;
+            return () => target == renderedTarget && check();
+        }
         var button = new ReaderCommandButton
         {
             Label = label, Icon = Theme.Icon(glyph), KeyboardAcceleratorTextOverride = keys,
-            Capture = () => primary ? ToolbarSelection() : overflowSelection ?? ToolbarSelection()
+            Capture = Capture
         };
         button.Click += async (_, _) =>
         {
@@ -114,15 +123,15 @@ internal sealed partial class Workspace
     {
         AutomationProperties.SetName(readerPane, "Message");
         AutomationProperties.SetLandmarkType(readerPane, AutomationLandmarkType.Main);
-        replyButton = ReaderCommand("Reply", "\uE97A", "Enter or R", () => Compose(ComposeMode.Reply));
-        replyAll = ReaderCommand("Reply all", "\uE8C2", "A", () => Compose(ComposeMode.ReplyAll));
+        replyButton = ReaderCommand("Reply", "\uE97A", "Enter or R", () => Compose(ComposeMode.Reply), compose: true);
+        replyAll = ReaderCommand("Reply all", "\uE8C2", "A", () => Compose(ComposeMode.ReplyAll), compose: true);
         openDraft = Command("Open draft", "\uE70F", "", OpenConversationDraft);
         AutomationProperties.SetName(openDraft, "Open draft");
         AutomationProperties.SetAutomationId(openDraft, "OpenConversationDraft");
-        var forward = ReaderCommand("Forward", "\uEE35", "F", () => Compose(ComposeMode.Forward));
-        var replyFrom = ReaderCommand("Reply from another address…", "\uE97A", "", () => Compose(ComposeMode.Reply, true));
-        commands.Opened += (_, _) => overflowSelection = ToolbarSelection();
-        commands.Closed += (_, _) => overflowSelection = null;
+        var forward = ReaderCommand("Forward", "\uEE35", "F", () => Compose(ComposeMode.Forward), compose: true);
+        var replyFrom = ReaderCommand("Reply from another address…", "\uE97A", "", () => Compose(ComposeMode.Reply, true), compose: true);
+        commands.Opened += (_, _) => (overflowSelection, overflowTarget) = (ToolbarSelection(), renderedTarget);
+        commands.Closed += (_, _) => (overflowSelection, overflowTarget) = (null, null);
         var archive = doneConversation = ReaderCommand("Done", "\uE73E", "E", Archive, primary: true);
         AutomationProperties.SetAutomationId(archive, "DoneConversation");
         AutomationProperties.SetHelpText(archive, "Archive this conversation. Undo restores it.");
@@ -282,10 +291,11 @@ internal sealed partial class Workspace
         {
             var store = mail;
             var thread = shown?.Thread;
+            var target = renderedTarget;
             var selection = CheckSelection(Targets, readerAction: true);
             return () => thread != null && store == mail && composer == null && MailShown &&
                 readerPane.Visibility == Visibility.Visible && shown?.Thread == thread && Conversation == thread &&
-                ActiveReplies?.Panel == panel && selection();
+                ActiveReplies?.Panel == panel && target == renderedTarget && selection();
         }
         var button = Action(label, () =>
         {
@@ -305,6 +315,11 @@ internal sealed partial class Workspace
             if (button.FocusState != FocusState.Pointer && ActiveReplies?.Panel == panel)
                 button.StartBringIntoView(new() { AnimationDesired = false });
         };
+        button.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == VirtualKey.Space && !e.KeyStatus.WasKeyDown) pressed = Current();
+        };
+        button.LostFocus += (_, _) => pressed = null;
         button.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, _) => pressed = Current()), true);
         button.AddHandler(UIElement.PointerCanceledEvent, new PointerEventHandler((_, _) => pressed = null), true);
         return button;
@@ -476,6 +491,7 @@ internal sealed partial class Workspace
     {
         shown = null;
         readerRow = null;
+        renderedTarget = null;
         readerHasNewMessage = false;
         replyAllThread = null;
         readerFollowUps = null;
@@ -546,9 +562,6 @@ internal sealed partial class Workspace
                     At = Math.Max(opened.At, messages.Select(message => message.At).DefaultIfEmpty(opened.At).Max()),
                     Count = Math.Max(opened.Count, messages.Length)
                 } : null;
-                if (same && loaded.Newest >= 0 && !reader.Children.OfType<Letter>().Any(letter =>
-                    letter.Message.Id == messages[loaded.Newest].Id && letter.Message.AccountId == key.AccountId))
-                    readerHasNewMessage = true;
 #if SPOKE_BENCHMARK
                 BenchmarkCall.ApplyingReader(messages);
 #endif
@@ -563,9 +576,13 @@ internal sealed partial class Workspace
                 shown = entry with { Unread = messages.Any(m => m.Unread), Starred = messages.Any(m => m.Starred) };
                 // Even when search opens an earlier match, replies go to the latest non-draft.
                 int newest = loaded.Newest;
-                replyAllThread = newest >= 0 && (messages[newest].CanReplyAll ??
-                    messages[newest].To.Length + messages[newest].Cc.Length > 1) ? key : null;
+                var target = ComposeTarget.Rendered(key, messages, newest);
+                replyAllThread = target?.CanReplyAll == true ? key : null;
                 ShowThread(messages, newest, Note(entry), prepared: loaded);
+                // A refresh preserves the scroll position. The replacement may be offscreen,
+                // even when the provider reused the same message ID.
+                if (same && target != null && target.Source != renderedTarget?.Source) readerHasNewMessage = true;
+                renderedTarget = target;
                 viewed.Loaded(key, messages);
                 if (messages.Length > 0) QueueReaderFollowUps(key);
                 else readerFollowUps = null;

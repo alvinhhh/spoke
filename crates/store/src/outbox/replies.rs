@@ -170,6 +170,36 @@ fn copy_origin(tx: &Connection, previous: &str, id: &str, sender: &str, now: i64
 }
 
 impl Mailbox {
+    /// A provider may change a revision on read, or keep it when replacing a file.
+    /// Bind the action to the content, resolved envelope and exact file versions.
+    /// At display time the reader has already fetched those versions.
+    pub fn compose_version(
+        &self,
+        parent: &Message,
+        files: Option<&[Option<crate::AttachmentInfo>]>,
+        envelope: (&str, &str, &str),
+    ) -> Result<String> {
+        let loaded;
+        let files = match files {
+            Some(files) => files,
+            None => {
+                loaded = self.file_info(parent)?;
+                &loaded
+            }
+        };
+        let mut hash = Sha256::new();
+        hash.update(context(parent)?);
+        hash.update(json(&(
+            &parent.account_id,
+            &parent.thread_id,
+            &parent.id,
+            parent.labels.iter().any(|s| s == "spoke:body-unavailable"),
+            files,
+            envelope,
+        ))?);
+        Ok(format!("{:x}", hash.finalize()))
+    }
+
     pub fn was_detached_reply(&self, id: &str) -> Result<bool> {
         Ok(self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM reply_signatures WHERE draft=?1)",

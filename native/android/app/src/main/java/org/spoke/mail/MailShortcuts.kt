@@ -87,12 +87,13 @@ internal class MailSequence {
     val visit = vm.visit
     val listing = vm.listing
     val place = vm.place
+    val shown = vm.replyAnchor()
     val keys = activity.mailSequence
     val handle by rememberUpdatedState { event: KeyEvent ->
         if (commands.active) commands.consumeWhileOpening(event)
         else vm.visit === visit && vm.listing == listing && vm.place == place && vm.acceptsCommands() &&
             keys.handle(event, commands, vm::goTo) { code ->
-                commands.filingShortcut(code, filingRow) || vm.mailShortcut(code, messages, chooseSender, current, navigate)
+                commands.filingShortcut(code, filingRow) || vm.mailShortcut(code, messages, chooseSender, current, navigate, shown)
             }
     }
     DisposableEffect(activity, view, vm, visit, listing, place) {
@@ -111,7 +112,7 @@ internal class MailSequence {
 
 internal fun Mailbox.newMessage(chooseSender: () -> Unit) {
     val only = filter ?: accounts.singleOrNull()?.id
-    if (only == null) chooseSender() else compose(only, Mode.new)
+    if (only == null) chooseSender() else compose(only)
 }
 
 /** The open conversation's flags, read as its own toolbar reads them. */
@@ -133,7 +134,8 @@ internal fun Mailbox.readerFlags(): ReaderFlags? {
 }
 
 internal fun Mailbox.mailShortcut(code: Int, host: SnackbarHostState, chooseSender: () -> Unit,
-                                  current: (allowFirst: Boolean) -> Row?, navigate: (Int) -> Boolean): Boolean {
+                                  current: (allowFirst: Boolean) -> Row?, navigate: (Int) -> Boolean,
+                                  shown: ReplyAnchor? = replyAnchor()): Boolean {
     if (!acceptsCommands()) return false
     if (place != Place.Mail && code != KeyEvent.KEYCODE_C && code != KeyEvent.KEYCODE_Z) return false
     val key = opened
@@ -175,14 +177,15 @@ internal fun Mailbox.mailShortcut(code: Int, host: SnackbarHostState, chooseSend
                 open(current(true) ?: return false)
                 return true
             }
-            val owner = account(key.accountId) ?: return false
-            val latest = replyTarget() ?: return false
+            val anchor = shown?.takeIf { it.visit === visit } ?: return false
+            // Once the mail has changed, every reply key leads to the latest message, even without Reply all.
+            val latest = replyTarget()?.takeIf { anchor.answers(it) }
             val mode = when (code) {
-                KeyEvent.KEYCODE_A -> if (latest.hasAdditionalReplyRecipients(owner)) Mode.replyAll else return false
+                KeyEvent.KEYCODE_A -> if (latest?.hasAdditionalReplyRecipients(anchor.owner) != false) Mode.replyAll else return false
                 KeyEvent.KEYCODE_F -> Mode.forward
                 else -> Mode.reply
             }
-            compose(owner.id, mode)
+            reply(anchor, mode)
         }
         else -> return false
     }
@@ -194,7 +197,7 @@ internal fun Mailbox.mailShortcut(code: Int, host: SnackbarHostState, chooseSend
     var choosing by remember(vm) { mutableStateOf(false) }
     if (choosing) {
         Choice("Send from", vm.accounts.map { it.id to it.email }, null, dismiss = { choosing = false }) {
-            vm.compose(it, Mode.new)
+            vm.compose(it)
         }
     } else MailKeys(vm, messages, commands, { choosing = true }) { direction ->
         val rows = vm.page?.rows.orEmpty()

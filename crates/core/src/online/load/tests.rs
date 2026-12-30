@@ -177,6 +177,7 @@ fn forwarding_waits_for_the_full_message_and_includes_its_attachments() {
                 thread_id: Some(case.target.thread_id.clone()),
                 mode,
                 sender: sender.map(String::from),
+                expected_source: None,
             })
         };
         let sender = Some("worker@fastmail.com");
@@ -227,6 +228,7 @@ fn forwarding_a_complete_message_with_no_text_is_allowed() {
             thread_id: Some(case.target.thread_id),
             mode: crate::Mode::Forward,
             sender: None,
+            expected_source: None,
         })
         .unwrap();
     assert_eq!(forward["subject"], "Fwd: Filing reminder");

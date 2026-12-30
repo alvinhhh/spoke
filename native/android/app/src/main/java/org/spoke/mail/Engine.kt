@@ -251,18 +251,24 @@ internal class Engine internal constructor(
             if (rows.any { it.accountId != accountId }) throw MailError("wrongAccount")
         }
 
-    suspend fun compose(id: String, mode: Mode, threadId: String? = null, sender: String? = null) = request<Draft>("compose", edits) {
+    private fun JsonObjectBuilder.expected(source: ComposeSource?) {
+        if (source != null) put("expectedSource", codec.encodeToJsonElement(source))
+    }
+    suspend fun compose(id: String, mode: Mode, threadId: String? = null, sender: String? = null,
+                        source: ComposeSource? = null) = request<Draft>("compose", edits) {
         account(id); if (threadId != null) put("threadId", threadId); put("mode", mode.name)
         if (sender != null) put("sender", sender)
+        expected(source)
     }.also {
         if (it.accountId != id || (mode in listOf(Mode.reply, Mode.replyAll) && it.threadId != threadId)) throw MailError("wrongAccount")
         if (it.id.isBlank() || it.revision != 0L) throw MailError("internal")
     }
-    suspend fun beginReply(key: ThreadKey, mode: Mode, sender: String? = null): ReplyStart {
+    suspend fun beginReply(key: ThreadKey, mode: Mode, sender: String? = null, source: ComposeSource? = null): ReplyStart {
         require(mode == Mode.reply || mode == Mode.replyAll)
         return request<ReplyStart>("beginReply", edits) {
             thread(key); put("mode", mode.name)
             if (sender != null) put("sender", sender)
+            expected(source)
         }.also {
             if (it.draft.key != key) throw MailError("wrongAccount")
             if (it.draft.id.isBlank() || it.draft.revision < 0 || !it.resumed && it.draft.revision != 0L) throw MailError("internal")

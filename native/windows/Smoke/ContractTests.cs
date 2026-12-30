@@ -3,6 +3,7 @@ using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.Globalization;
 using System.Text.Json;
+using Spoke.Desktop;
 using static Spoke.Smoke.Expect;
 
 namespace Spoke.Smoke;
@@ -35,6 +36,7 @@ internal static class ContractTests
         ("edits during a slow removal", SlowRemoval),
         ("interrupted mailbox removal", InterruptedRemoval), ("removal and sign-in", RemoveAndSignIn),
         ("reconnect during a token refresh", ReconnectDuringRefresh),
+        ("compose from the rendered message", RenderedSource), ("compose from a list snapshot", ListedSource),
         ("compose sender and thread", ComposeRules), ("saved reply continued or replaced", SavedReplies),
         ("saved reply after a sender choice", SavedReplySender), ("saved reply that is gone or foreign", SavedReplyRefused),
         ("another reply in the conversation", OtherReplies), ("another reply that is unknown or foreign", OtherReplyRefused),
@@ -1873,6 +1875,101 @@ internal static class ContractTests
         }
     });
 
+    private static async Task RenderedSource()
+    {
+        var key = new ThreadKey("w", "t");
+        var first = NewMessage("a") with { ComposeVersion = "v1", CanReplyAll = true };
+        var other = NewMessage("b") with { ComposeVersion = "v2" };
+        var draft = NewMessage("draft") with { Folder = "drafts" };
+        Message[] thread = [first, draft];
+        var target = ComposeTarget.Rendered(key, thread, ReaderMessages.NewestIndex(thread))!;
+        That(target.Source == new ComposeSource("a", "v1") && target.CanReplyAll &&
+            ComposeTarget.Rendered(key, [draft], 0) == null && ComposeTarget.Rendered(key, [first with { AccountId = "h" }], 0) == null,
+            "Only the rendered non-draft in this mailbox can be a source");
+        That(target == ComposeTarget.Rendered(key, [first with { Revision = "read", Unread = false }], 0) &&
+            target != ComposeTarget.Rendered(key, [first with { ComposeVersion = "changed" }], 0) &&
+            target != ComposeTarget.Rendered(key, [first, other], 1), "Flag changes keep the target, replacements invalidate it");
+
+        That(ComposeTarget.Select(key, true, target, false, 41) == target &&
+            ComposeTarget.Select(key, true, target, true, 41) == null &&
+            ComposeTarget.Select(key, true, null, false, 41) == null &&
+            ComposeTarget.Select(new("h", "t"), true, target, false, 41) == null,
+            "Unseen, loading and foreign readers cannot fall back to a list snapshot");
+        That(ComposeTarget.Select(key, false, target, true, 41) is { ListVersion: 41, Source: null } &&
+            ComposeTarget.Select(key, false, target, false, null) == null,
+            "Returning to the list ignores the hidden reader, even for the same thread");
+        var latest = first;
+        bool choose = false;
+        var calls = new List<string>();
+        object Dispatch(JsonElement r)
+        {
+            var op = Field<string>(r, "op");
+            var mode = Field<ComposeMode>(r, "mode");
+            calls.Add(op);
+            if (mode == ComposeMode.New)
+            {
+                That(!r.TryGetProperty("expectedSource", out _), "New mail has no source");
+                return NewDraft(null);
+            }
+            var source = Field<ComposeSource>(r, "expectedSource");
+            That(source == target.Source, "Every attempt keeps the displayed ID and version");
+            if (source != new ComposeSource(latest.Id, latest.ComposeVersion)) throw new MailException("replyTargetChanged");
+            if (choose && !r.TryGetProperty("sender", out _)) throw new MailException("chooseSender");
+            return op == "beginReply" ? new ReplyStart(NewDraft(), false, false) : NewDraft(null);
+        }
+        await using var mail = new Mail(new Script().On("beginReply", Dispatch).On("compose", Dispatch));
+        Task<ReplyStart?> Reply(ComposeMode mode) =>
+            Composition.Reply(mail, Aliased, mode, "t", null, NoSender, NoQuestion, NoWarning, target.Source);
+        Task<Draft?> Forward(Func<string[], Task<string?>> sender) =>
+            Composition.Start(mail, Aliased, ComposeMode.Forward, "t", null, sender, target.Source);
+
+        That(await target.Resolve(mail, default) == target && await Reply(ComposeMode.Reply) != null &&
+            await Reply(ComposeMode.ReplyAll) != null && await Forward(NoSender) is { ThreadId: null } &&
+            await Composition.Start(mail, Work, ComposeMode.New, null, null, NoSender) != null,
+            "An unchanged reader dispatches directly without reloading");
+        latest = other;
+        await Fails("replyTargetChanged", () => Reply(ComposeMode.Reply));
+        await Fails("replyTargetChanged", () => Forward(NoSender));
+        latest = first with { ComposeVersion = "v3" };
+        await Fails("replyTargetChanged", () => Reply(ComposeMode.ReplyAll));
+        choose = true;
+        latest = first;
+        calls.Clear();
+        await Fails("replyTargetChanged", () => Forward(addresses =>
+        {
+            latest = other;
+            return Task.FromResult<string?>(addresses[1]);
+        }));
+        That(calls is ["compose", "compose"], "A sender retry cannot forward a later arrival");
+        That(new MailException("replyTargetChanged").Message == "This conversation changed. Check the latest message.",
+            "A stale request asks for review");
+    }
+
+    private static async Task ListedSource()
+    {
+        var key = new ThreadKey("w", "t");
+        var listed = new ComposeTarget(key, null, false, 41);
+        var change = new Changes(42, [key], false);
+        var calls = new List<string>();
+        await using var mail = new Mail(new Script().On("thread", _ =>
+        {
+            calls.Add("thread");
+            return new[] { NewMessage("b") with { ComposeVersion = "v2", CanReplyAll = true } };
+        }).On("changes", r =>
+        {
+            calls.Add("changes");
+            That(Field<long>(r, "since") == 41, "Check the cursor of the page that supplied this row");
+            return change;
+        }));
+        await Fails("replyTargetChanged", () => listed.Resolve(mail, default));
+        That(calls is ["thread", "changes"], "A store ahead of the list cannot silently replace its target");
+        change = new(42, [], true);
+        await Fails("replyTargetChanged", () => listed.Resolve(mail, default));
+        change = new(42, [new("h", "t")], false);
+        That(await listed.Resolve(mail, default) is { Source: { Id: "b", Version: "v2" }, CanReplyAll: true },
+            "Changes in a different mailbox leave the list target intact");
+    }
+
     private static async Task ComposeRules()
     {
         var senders = new List<string?>();
@@ -1958,9 +2055,11 @@ internal static class ContractTests
 
     private static async Task SavedReplySender()
     {
+        var source = new ComposeSource("a", "v1");
         var senders = new List<string?>();
         object? Sent(JsonElement r, Func<object> reply)
         {
+            That(Field<ComposeSource>(r, "expectedSource") == source, "Sender and saved reply choices preserve the source");
             var sender = r.TryGetProperty("sender", out var value) ? value.GetString() : null;
             senders.Add(sender);
             return sender == null ? throw new MailException("chooseSender") : reply();
@@ -1971,17 +2070,17 @@ internal static class ContractTests
         int choices = 0;
         Task<string?> Studio(string[] offered) { choices++; return Task.FromResult<string?>(offered[1]); }
         const string studio = "studio@work.example";
-        var fresh = await Composition.Reply(mail, Aliased, ComposeMode.Reply, "t", null, Studio, () => Task.FromResult(SavedReply.New), NoWarning);
+        var fresh = await Composition.Reply(mail, Aliased, ComposeMode.Reply, "t", null, Studio, () => Task.FromResult(SavedReply.New), NoWarning, source);
         That(fresh?.Draft.Id == "d2" && choices == 1 && senders is [null, studio, studio], "A new reply keeps the chosen address");
         choices = 0;
         senders.Clear();
-        var kept = await Composition.Reply(mail, Aliased, ComposeMode.Reply, "t", null, Studio, () => Task.FromResult(SavedReply.Continue), NoWarning);
+        var kept = await Composition.Reply(mail, Aliased, ComposeMode.Reply, "t", null, Studio, () => Task.FromResult(SavedReply.Continue), NoWarning, source);
         That(kept?.Draft.Id == "d1" && choices == 1 && senders is [null, studio, studio], "The second check uses it too");
         senders.Clear();
-        fresh = await Composition.Reply(mail, Work, ComposeMode.Reply, "t", studio, NoSender, () => Task.FromResult(SavedReply.New), NoWarning);
+        fresh = await Composition.Reply(mail, Work, ComposeMode.Reply, "t", studio, NoSender, () => Task.FromResult(SavedReply.New), NoWarning, source);
         That(fresh?.Draft.Id == "d2" && senders is [studio, studio], "So does one that was given");
         senders.Clear();
-        That(await Composition.Reply(mail, Work, ComposeMode.Reply, "t", null, _ => Task.FromResult<string?>(null), NoQuestion, NoWarning) == null &&
+        That(await Composition.Reply(mail, Work, ComposeMode.Reply, "t", null, _ => Task.FromResult<string?>(null), NoQuestion, NoWarning, source) == null &&
             senders is [null], "Without an address nothing opens");
     }
 
@@ -2029,6 +2128,9 @@ internal static class ContractTests
         object? Sent(JsonElement r, Func<object> reply)
         {
             calls.Add(Field<string>(r, "op"));
+            var source = r.GetProperty("expectedSource");
+            That(Field<string>(source, "id") == "a" && !source.TryGetProperty("version", out _),
+                "The warning keeps the source even when the message has no version");
             That(Field<ComposeMode>(r, "mode") == ComposeMode.ReplyAll && Field<string>(r, "accountId") == "w" && Field<string>(r, "threadId") == "t",
                 "Every request names the mailbox, thread and mode");
             if (!r.TryGetProperty("sender", out var sender)) throw new MailException("chooseSender");
@@ -2053,7 +2155,7 @@ internal static class ContractTests
                 That(shown == null, "One question");
                 shown = warning;
                 return Task.FromResult(another);
-            }))?.Draft;
+            }, new ComposeSource("a")))?.Draft;
         }
 
         foreach (var (name, outbox, places) in new (string, bool, string[])[]

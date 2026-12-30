@@ -74,7 +74,7 @@ class MessageLoadTest {
             runCurrent()
             assertEquals(1, host.fake.operations("loadMessage").size)
             assertEquals(MailError("syncBusy").description, vm.messageLoad?.problem)
-            assertEquals(mail, vm.messages.single())
+            assertEquals(host.fake.readerThread(key), vm.messages)
             assertNull(vm.notice)
 
             host.fake.failures.remove("loadMessage")
@@ -85,7 +85,8 @@ class MessageLoadTest {
             runCurrent()
             assertSame(visit, vm.visit)
             assertNull(vm.messageLoad)
-            assertEquals(complete, vm.messages.single())
+            assertEquals(host.fake.readerThread(key), vm.messages)
+            assertEquals(complete.body, vm.messages.single().body)
             assertEquals(complete.body, vm.page!!.rows.single().preview)
             assertEquals(2, host.fake.operations("loadMessage").size)
             assertFalse(vm.sync.refreshing)

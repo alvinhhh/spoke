@@ -116,6 +116,12 @@ private object Inline : CoroutineDispatcher() {
     override fun dispatch(context: CoroutineContext, block: Runnable) = block.run()
 }
 
+/** Starts what the reader offers now. Tests of a held offer keep a [ReplyAnchor] instead. */
+internal fun Mailbox.compose(accountId: String, mode: Mode, sender: String? = null) {
+    if (mode == Mode.new) compose(accountId, sender)
+    else replyAnchor()?.takeIf { it.owner.id == accountId }?.let { reply(it, mode, sender) }
+}
+
 /** Replaces the app when a test opens the real activity. */
 internal class TestApp : Application(), Host {
     val host = TestHost(CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate), Inline) { 0 }

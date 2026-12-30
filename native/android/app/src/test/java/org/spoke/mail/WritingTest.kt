@@ -320,6 +320,8 @@ class WritingTest {
         assertTrue(f.opened.isEmpty() && f.fake.drafts.isEmpty())
         assertNull(f.writing.reply(quote))
         assertEquals(listOf("This reply is out of date. No draft was created."), f.notices)
+        val source = f.fake.operations("compose").single().getValue("expectedSource").jsonObject
+        assertEquals(JsonPrimitive("q2"), source["id"])
     }
 
     @Test fun replyToTwoOwnAddressesAsksWhichOneAnswers() = runTest {

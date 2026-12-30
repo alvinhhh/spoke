@@ -195,6 +195,32 @@ fn reply_recipients(
     Ok((to, cc.join(", ")))
 }
 
+fn reader_target(
+    m: &Mailbox,
+    mail: &Message,
+    gmail: bool,
+    sent: bool,
+    files: Option<&[Option<spoke_store::AttachmentInfo>]>,
+) -> Result<(String, bool)> {
+    let sender = if gmail {
+        match gmail_sender(m, mail, sent, None) {
+            Ok(sender) => sender,
+            // Explicit primary selection is permitted when Gmail cannot
+            // choose automatically. Keep that reply action available.
+            Err(Error::ChooseSender) => m.account.email.clone(),
+            Err(error) => return Err(error),
+        }
+    } else {
+        // Every selectable address is already excluded by mine().
+        m.account.email.clone()
+    };
+    // Reply and Reply all have identical To. Only Reply all can add Cc,
+    // and reply_recipients never takes those addresses from Bcc.
+    let (to, cc) = reply_recipients(m, mail, &sender, sent, true)?;
+    let version = m.compose_version(mail, files, (&sender, &to, &cc))?;
+    Ok((version, !cc.is_empty()))
+}
+
 pub fn reader_thread(
     m: &Mailbox,
     mut messages: Vec<spoke_store::ReaderMessage>,
@@ -209,22 +235,10 @@ pub fn reader_thread(
         let mail = &latest.message;
         let gmail = !m.account.sample && m.account.provider == spoke_model::Provider::Gmail;
         let sent = gmail && m.sent_copy(mail)?;
-        let sender = if gmail {
-            match gmail_sender(m, mail, sent, None) {
-                Ok(sender) => sender,
-                // Explicit primary selection is permitted when Gmail cannot
-                // choose automatically. Keep that reply action available.
-                Err(Error::ChooseSender) => m.account.email.clone(),
-                Err(error) => return Err(error),
-            }
-        } else {
-            // Every selectable address is already excluded by mine().
-            m.account.email.clone()
-        };
-        // Reply and Reply all have identical To. Only Reply all can add Cc,
-        // and reply_recipients never takes those addresses from Bcc.
-        let (_, cc) = reply_recipients(m, mail, &sender, sent, true)?;
-        latest.can_reply_all = !cc.is_empty();
+        let (version, can_reply_all) =
+            reader_target(m, mail, gmail, sent, Some(&latest.attachment_info))?;
+        latest.compose_version = Some(version);
+        latest.can_reply_all = can_reply_all;
     }
     Ok(messages)
 }
@@ -275,14 +289,17 @@ pub fn begin_reply(
     thread_id: String,
     mode: Mode,
     explicit: Option<&str>,
+    expected: Option<&ComposeSource>,
     now: i64,
 ) -> Result<ReplyStart> {
     if !matches!(mode, Mode::Reply | Mode::ReplyAll) {
         return Err(Error::Invalid);
     }
-    start(m, Some(thread_id), mode, explicit, now, true)
+    start(m, Some(thread_id), mode, explicit, expected, now, true)
 }
 
+/// Test fixtures that create drafts without a reader.
+#[cfg(test)]
 pub fn compose(
     m: &Mailbox,
     thread_id: Option<String>,
@@ -290,8 +307,19 @@ pub fn compose(
     explicit: Option<&str>,
     now: i64,
 ) -> Result<Draft> {
+    compose_from(m, thread_id, mode, explicit, None, now)
+}
+
+pub fn compose_from(
+    m: &Mailbox,
+    thread_id: Option<String>,
+    mode: Mode,
+    explicit: Option<&str>,
+    expected: Option<&ComposeSource>,
+    now: i64,
+) -> Result<Draft> {
     // Copy and conflict recovery must always receive a new ID.
-    Ok(start(m, thread_id, mode, explicit, now, false)?.draft)
+    Ok(start(m, thread_id, mode, explicit, expected, now, false)?.draft)
 }
 
 fn start(
@@ -299,6 +327,7 @@ fn start(
     thread_id: Option<String>,
     mode: Mode,
     explicit: Option<&str>,
+    expected: Option<&ComposeSource>,
     now: i64,
     resume: bool,
 ) -> Result<ReplyStart> {
@@ -313,7 +342,7 @@ fn start(
     let mut sender = account.email.clone();
     let mut other_reply = None;
     if mode == Mode::New {
-        if thread_id.is_some() {
+        if thread_id.is_some() || expected.is_some() {
             return Err(Error::Invalid);
         }
         if let Some(chosen) = explicit {
@@ -324,18 +353,39 @@ fn start(
                 .to_owned();
         }
     } else {
-        let thread = m.thread(thread_id.as_deref().ok_or(Error::Invalid)?)?;
-        let mail = thread
-            .iter()
-            .rev()
-            .find(|x| x.folder != "drafts")
-            .ok_or(Error::Invalid)?;
+        let tid = thread_id.as_deref().ok_or(Error::Invalid)?;
+        let thread = match m.thread(tid) {
+            Err(spoke_store::Error::Unavailable) if expected.is_some() => {
+                return Err(Error::ReplyTargetChanged);
+            }
+            result => result?,
+        };
+        let mail =
+            thread
+                .iter()
+                .rev()
+                .find(|x| x.folder != "drafts")
+                .ok_or(if expected.is_some() {
+                    Error::ReplyTargetChanged
+                } else {
+                    Error::Invalid
+                })?;
+        // The store may already have newer mail than the native reader. Check
+        // before copying any files, resuming a draft or recording its origin.
+        if expected.is_some_and(|source| source.id != mail.id) {
+            return Err(Error::ReplyTargetChanged);
+        }
+        let sent = gmail && m.sent_copy(mail)?;
+        if let Some(version) = expected.and_then(|s| s.version.as_deref())
+            && reader_target(m, mail, gmail, sent, None)?.0 != version
+        {
+            return Err(Error::ReplyTargetChanged);
+        }
         // A header can address a reply, but it has neither the original
         // text nor the files a forward would copy.
         if mode == Mode::Forward && spoke_sync::body_unavailable(mail) {
             return Err(Error::LoadBeforeForward);
         }
-        let sent = gmail && m.sent_copy(mail)?;
         sender = if gmail {
             gmail_sender(m, mail, sent, explicit)?
         } else {

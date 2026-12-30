@@ -96,6 +96,13 @@ internal fun Mailbox.replyTarget(): Message? {
     }
 }
 
+/** The reply target as it is on screen now. Take it when an action is offered, never when it runs. */
+internal fun Mailbox.replyAnchor(): ReplyAnchor? {
+    val source = visit ?: return null
+    val message = replyTarget() ?: return null
+    return ReplyAnchor(source, account(message.accountId) ?: return null, message.composeSource)
+}
+
 /** Hold the same conversation from keypress (or command search) through confirmation. */
 internal class FilingTarget(private val vm: Mailbox, val target: Target.One, private val row: Row? = null) {
     private val visit = vm.visit
@@ -126,6 +133,7 @@ internal class CommandSession(vm: Mailbox, host: SnackbarHostState) {
     private val listing = vm.listing
     private val visit = vm.visit
     private val latest = vm.replyTarget()
+    private val anchor = vm.replyAnchor()
     private val undo = vm.visibleUndo(host)
     private val target = vm.opened?.let { Target.One(it) }
     private val flags = vm.readerFlags()
@@ -157,12 +165,11 @@ internal class CommandSession(vm: Mailbox, host: SnackbarHostState) {
         fun press(key: Int) = vm.mailShortcut(key, host, chooseSender, { null }, { false })
         when (command) {
             MailCommand.Reply, MailCommand.ReplyAll, MailCommand.Forward -> {
-                val message = vm.replyTarget() ?: return false
-                if (latest?.id != message.id || latest.revision != message.revision) return false
-                return press(when (command) {
-                    MailCommand.ReplyAll -> KeyEvent.KEYCODE_A
-                    MailCommand.Forward -> KeyEvent.KEYCODE_F
-                    else -> KeyEvent.KEYCODE_ENTER
+                if (anchor == null || place != Place.Mail) return false
+                vm.reply(anchor, when (command) {
+                    MailCommand.ReplyAll -> Mode.replyAll
+                    MailCommand.Forward -> Mode.forward
+                    else -> Mode.reply
                 })
             }
             MailCommand.Snooze, MailCommand.Move, MailCommand.Labels ->
@@ -271,7 +278,7 @@ internal class MailCommandMenu(private val vm: Mailbox, private val host: Snackb
     if (menu.choosing) {
         Choice("Send from", vm.accounts.map { it.id to it.email }, null, dismiss = { menu.choosing = false }) {
             menu.choosing = false
-            vm.compose(it, Mode.new)
+            vm.compose(it)
         }
     }
     menu.session?.let { session ->

@@ -233,14 +233,17 @@ final class Workspace {
     struct PendingEditor {
         let session: EditorSession
         let selectionAtStart: UInt64?
+        var source: ComposeSource? = nil
         var draftVisit: UInt64? = nil
     }
     private(set) var pendingEditor: PendingEditor?
     var pendingMode = ComposeMode.new
+    private var senderSource: ComposeSource?
     private(set) var senderChoices: [MailAccount: [String]] = [:]
     struct ReplyReview {
         let engine: MailEngine
         let key: MailKey
+        let source: ComposeSource
         let selectionVersion: UInt64
         let mode: ComposeMode
         let sender: String?
@@ -421,7 +424,10 @@ final class Workspace {
             if oldValue == .related { relatedThread = nil }
             if oldValue == .label { filing = nil }
             if oldValue == .snooze { snoozeRequest = nil }
-            if oldValue == .chooseFrom { senderChoices.removeAll() }
+            if oldValue == .chooseFrom {
+                senderChoices.removeAll()
+                senderSource = nil
+            }
             guard oldValue == .drafts || oldValue == .outbox else { return }
             sideGeneration &+= 1
             if oldValue == .drafts {
@@ -3054,6 +3060,22 @@ extension Workspace {
                                  addresses: [account.email] + (account.sample ? account.aliases : []), previousSender: nil)
     }
 
+    var composeSource: ComposeSource? {
+        guard !hasNewMessage, let key = selection,
+              let message = messages.last(where: { $0.folder != "drafts" }),
+              message.accountId == key.accountId, message.threadId == key.threadId else { return nil }
+        return ComposeSource(id: message.id, version: message.composeVersion)
+    }
+
+    private func replyTargetChanged() {
+        if sheet == .chooseFrom { sheet = nil }
+        // A refresh already offers Read new message. Keep any Undo or Show
+        // action in place while it is still usable.
+        if notice?.receipt == nil, notice?.restored == nil {
+            announce(MailFailure(code: "replyTargetChanged").localizedDescription)
+        }
+    }
+
     func chooseAddress(_ mode: ComposeMode) {
         guard let engine, replyReview == nil, threadDrafts == nil, threadDraftIssue == nil,
               editor == nil, pendingEditor == nil, !working else { return }
@@ -3061,8 +3083,9 @@ extension Workspace {
         let visit = sheetGeneration
         let scope = scopeGeneration
         let version = selectionVersion
+        let source = mode == .new ? nil : composeSource
         let list = mode == .new ? newMessageAccounts : accounts.filter { $0.id == key?.accountId }
-        guard !list.isEmpty, mode == .new || (key != nil && !hasNewMessage) else { return }
+        guard !list.isEmpty, mode == .new || source != nil else { return }
         working = true
         Task {
             defer { working = false }
@@ -3074,8 +3097,9 @@ extension Workspace {
                 guard self.engine === engine, editor == nil, pendingEditor == nil,
                       visit == sheetGeneration, scope == scopeGeneration,
                       mode == .new ? list == newMessageAccounts : list.allSatisfy({ accounts.contains($0) }),
-                      key == nil || (key == selection && version == selectionVersion && !hasNewMessage) else { return }
+                      key == nil || (key == selection && version == selectionVersion && source == composeSource) else { return }
                 pendingMode = mode
+                senderSource = source
                 senderChoices = options
                 sheet = .chooseFrom
             } catch { show(error) }
@@ -3084,7 +3108,8 @@ extension Workspace {
 
     func compose(_ mode: ComposeMode = .new, from chosen: MailAccount? = nil, address: String? = nil) {
         guard replyReview == nil, threadDrafts == nil, threadDraftIssue == nil else { return }
-        openComposer(mode, from: chosen, address: address, choice: .check)
+        let source = sheet == .chooseFrom ? senderSource ?? composeSource : composeSource
+        openComposer(mode, from: chosen, address: address, choice: .check, source: mode == .new ? nil : source)
     }
 
     private func scopeReplyList(to account: MailAccount) {
@@ -3417,16 +3442,18 @@ extension Workspace {
             return
         }
         openComposer(review.mode, from: account, address: review.sender,
-                     choice: continueDraft ? .resume(review.draft) : .fresh)
+                     choice: continueDraft ? .resume(review.draft) : .fresh, source: review.source)
     }
 
-    private func openComposer(_ mode: ComposeMode, from chosen: MailAccount?, address: String?, choice: ReplyChoice) {
+    private func openComposer(_ mode: ComposeMode, from chosen: MailAccount?, address: String?,
+                              choice: ReplyChoice, source: ComposeSource?) {
         guard let engine, editor == nil, pendingEditor == nil, !working else { return }
         let visit = sheetGeneration
         let scope = scopeGeneration
         let key = mode == .new ? nil : selection
         let version = selectionVersion
-        guard mode == .new || (key != nil && !hasNewMessage) else { return }
+        guard mode == .new || (key != nil && source != nil) else { return }
+        guard key == nil || source == composeSource else { return replyTargetChanged() }
         let account: MailAccount
         if let key {
             guard let source = accounts.first(where: { $0.id == key.accountId }),
@@ -3467,7 +3494,7 @@ extension Workspace {
                 let checkSaved: Bool
                 if case .fresh = choice { checkSaved = false } else { checkSaved = mode == .reply || mode == .replyAll }
                 let request = MailRequest(op: checkSaved ? "beginReply" : "compose", accountId: account.id,
-                                          threadId: key?.threadId, mode: mode, sender: address)
+                                          threadId: key?.threadId, mode: mode, expectedSource: source, sender: address)
                 if checkSaved {
                     start = try await engine.call(request, lane: .write)
                 } else {
@@ -3475,7 +3502,7 @@ extension Workspace {
                     start = MailReplyStart(draft: draft, resumed: false, recipientsChanged: false, otherReply: nil)
                 }
                 guard self.engine === engine, editor == nil, pendingEditor == nil, visit == sheetGeneration, scope == scopeGeneration,
-                      key == nil || (key == selection && version == selectionVersion && !hasNewMessage), accounts.contains(account) else { return }
+                      key == nil || (key == selection && version == selectionVersion && source == composeSource), accounts.contains(account) else { return }
                 guard start.draft.accountId == account.id,
                       start.draft.threadId == (mode == .forward ? nil : key?.threadId) else {
                     throw MailFailure(code: "wrongAccount")
@@ -3489,16 +3516,21 @@ extension Workspace {
                     // A saved draft can change while the dialog is on screen.
                     guard start.resumed, reviewed == start.draft else { throw MailFailure(code: "conflict") }
                 } else if start.recipientsChanged || start.otherReply != nil {
-                    guard start.resumed || start.otherReply != nil, let key else { throw MailFailure(code: "conflict") }
-                    replyReview = ReplyReview(engine: engine, key: key, selectionVersion: version, mode: mode, sender: address,
+                    guard start.resumed || start.otherReply != nil, let key, let source else { throw MailFailure(code: "conflict") }
+                    replyReview = ReplyReview(engine: engine, key: key, source: source, selectionVersion: version, mode: mode, sender: address,
                                               draft: start.draft, other: start.otherReply)
                     return
                 }
                 let prepared = mode == .reply && !start.resumed ? key.flatMap { preparedReplies[$0] } : nil
                 try await present(start.draft, existing: start.resumed, prepared: prepared,
-                                  selectionAtStart: key == nil ? nil : version, expectedSender: address, isForward: mode == .forward)
+                                  selectionAtStart: key == nil ? nil : version, source: source, expectedSender: address, isForward: mode == .forward)
+            } catch let failure as MailFailure where failure.code == "replyTargetChanged" {
+                guard self.engine === engine, visit == sheetGeneration, scope == scopeGeneration,
+                      let key, selection == key, version == selectionVersion else { return }
+                replyTargetChanged()
+                open(key)
             } catch let failure as MailFailure where failure.code == "chooseSender" {
-                guard self.engine === engine, visit == sheetGeneration, scope == scopeGeneration, key == nil || (key == selection && version == selectionVersion && !hasNewMessage) else { return }
+                guard self.engine === engine, visit == sheetGeneration, scope == scopeGeneration, key == nil || (key == selection && version == selectionVersion && source == composeSource) else { return }
                 guard case .check = choice else { show(MailFailure(code: "conflict")); return }
                 needAddress = true
             } catch { show(error) }
@@ -3507,13 +3539,13 @@ extension Workspace {
 
     // Sender lookup and dismissing the address picker both yield to sync.
     // A saved draft opened by ID does not target the latest message.
-    private func canPresentEditor(_ version: UInt64?, savedDraft: Bool) -> Bool {
+    private func canPresentEditor(_ version: UInt64?, source: ComposeSource?, savedDraft: Bool) -> Bool {
         guard let version else { return true }
-        return selectionVersion == version && (savedDraft || !hasNewMessage)
+        return selectionVersion == version && (savedDraft || (!hasNewMessage && (source == nil || source == composeSource)))
     }
 
     func present(_ d: ComposeDraft, existing: Bool = true, prepared: MailProposal? = nil,
-                 selectionAtStart: UInt64? = nil, expectedSender: String? = nil, isForward: Bool = false,
+                 selectionAtStart: UInt64? = nil, source: ComposeSource? = nil, expectedSender: String? = nil, isForward: Bool = false,
                  trackDraftVisit: Bool = false, origin: DraftLocation? = nil,
                  validate: @MainActor () async throws -> Void = {}) async throws {
         guard let engine, let account = accounts.first(where: { $0.id == d.accountId }), editor == nil else {
@@ -3542,11 +3574,11 @@ extension Workspace {
         try await validate()
         guard self.engine === engine, editor == nil, pendingEditor == nil,
               visit == sheetGeneration, scope == scopeGeneration, accounts.contains(account),
-              canPresentEditor(selectionAtStart, savedDraft: trackDraftVisit),
+              canPresentEditor(selectionAtStart, source: source, savedDraft: trackDraftVisit),
               existing || d.threadId == nil || (selection?.accountId == d.accountId && selection?.threadId == d.threadId) else { return }
         session.draftOrigin = origin
         if presentedSheet != nil {
-            pendingEditor = PendingEditor(session: session, selectionAtStart: selectionAtStart)
+            pendingEditor = PendingEditor(session: session, selectionAtStart: selectionAtStart, source: source)
             sheet = nil
             // Closing the sheet ends its visit. Anything after that is a departure.
             if trackDraftVisit {
@@ -3606,7 +3638,7 @@ extension Workspace {
         pendingEditor = nil
         let session = pending.session
         guard sheet == nil, editor == nil, session.engine === engine, accounts.contains(session.account),
-              canPresentEditor(pending.selectionAtStart, savedDraft: pending.draftVisit != nil),
+              canPresentEditor(pending.selectionAtStart, source: pending.source, savedDraft: pending.draftVisit != nil),
               pending.draftVisit == nil || pending.draftVisit == draftVisit else { return }
         activateEditor(session)
     }

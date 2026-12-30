@@ -440,6 +440,125 @@ fn add_message(dir: &TempDir, message: Message) {
         .unwrap();
 }
 
+fn displayed_quote(app: &Engine) -> (Message, Value) {
+    let thread = run(
+        app,
+        json!({"op":"thread","accountId":"work","threadId":"quote"}),
+    );
+    let last = thread
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|m| m["folder"] != "drafts")
+        .unwrap();
+    let source = json!({"id":last["id"],"version":last["composeVersion"]});
+    (serde_json::from_value(last.clone()).unwrap(), source)
+}
+
+fn assert_source_changed(app: &Engine, source: &Value) {
+    for (op, mode) in [
+        ("beginReply", "reply"),
+        ("beginReply", "replyAll"),
+        ("compose", "reply"),
+        ("compose", "replyAll"),
+        ("compose", "forward"),
+    ] {
+        let mut request = begin("quote", mode);
+        request["op"] = json!(op);
+        request["expectedSource"] = source.clone();
+        let result = call(app, request);
+        assert!(
+            result.is_err(),
+            "{op} {mode} switched to a different message"
+        );
+        assert_eq!(result.unwrap_err().to_string(), "replyTargetChanged");
+    }
+}
+
+#[test]
+fn reader_source_stays_on_screen_while_another_person_replies() {
+    let (dir, app) = sample();
+    let (mut next, source) = displayed_quote(&app);
+    let mut draft = fresh(&app, &begin("quote", "reply"));
+    draft["body"] = json!("Keep this private reply");
+    run(&app, json!({"op":"save","draft":draft}));
+    drop(app);
+
+    next.id = "new-person".into();
+    next.internet_id = "<new@another.example>".into();
+    next.from = "other@another.example".into();
+    next.reply_to.clear();
+    next.body = "Another person's note".into();
+    next.at += 1;
+    add_message(&dir, next);
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    assert_source_changed(&app, &source);
+    assert_source_changed(&app, &json!({"id":source["id"]}));
+    assert_eq!(run(&app, json!({"op":"drafts"})), json!([draft]));
+    let (_, current) = displayed_quote(&app);
+    let mut reply = begin("quote", "reply");
+    reply["expectedSource"] = current;
+    let new = fresh(&app, &reply);
+    assert_eq!(new["to"], "other@another.example");
+    assert_ne!(new["id"], draft["id"]);
+}
+
+#[test]
+fn reader_source_changes_with_the_address_text_or_file_but_not_with_flags() {
+    let (dir, app) = sample();
+    let (mut mail, initial) = displayed_quote(&app);
+    assert!(initial["version"].as_str().is_some_and(|s| !s.is_empty()));
+    drop(app);
+    // A reader response deliberately omits file bytes. A fresh provider
+    // snapshot must include them to represent a flags-only update.
+    {
+        let store = Store::open(dir.path(), &KEY).unwrap();
+        for (index, file) in mail.attachments.iter_mut().enumerate() {
+            *file = store
+                .mailbox("work")
+                .unwrap()
+                .attachment(&mail.id, index)
+                .unwrap();
+        }
+    }
+    mail.starred = !mail.starred;
+    mail.unread = !mail.unread;
+    mail.revision = "read-v2".into();
+    add_message(&dir, mail.clone());
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    let (_, flags) = displayed_quote(&app);
+    assert_eq!(flags, initial);
+    let mut request = begin("quote", "reply");
+    request["expectedSource"] = initial;
+    fresh(&app, &request);
+    drop(app);
+
+    let mut previous = flags;
+    for change in ["address", "text", "add file", "replace bytes"] {
+        match change {
+            "address" => mail.reply_to = "new@paper.example".into(),
+            "text" => mail.body = "Different terms".into(),
+            "add file" => {
+                mail.attachments = vec![spoke_core::model::Attachment {
+                    name: "quote.txt".into(),
+                    mime: "text/plain".into(),
+                    data: "QUFB".into(),
+                }]
+            }
+            _ => mail.attachments[0].data = "QkJC".into(),
+        }
+        // The provider ID, timestamp, and revision are deliberately unchanged.
+        add_message(&dir, mail.clone());
+        let app = Engine::open(dir.path(), &KEY).unwrap();
+        assert_source_changed(&app, &previous);
+        let (_, current) = displayed_quote(&app);
+        assert_eq!(current["id"], previous["id"]);
+        assert_ne!(current["version"], previous["version"], "{change}");
+        previous = current;
+    }
+}
+
 #[test]
 fn saved_reply_cannot_choose_an_alias_or_bypass_account_checks() {
     let (dir, app) = sample();

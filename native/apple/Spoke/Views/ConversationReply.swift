@@ -15,10 +15,14 @@ extension EditorSession.ReplySource {
     /// Reuse only the complete pair still on screen. A resumed draft can come
     /// from a different conversation or an older version of the same message.
     func previous(in messages: [MailMessage]) -> MailMessage? {
-        // Opening the thread can flip the read flag between the reader
-        // snapshot and the reply lookup. All other fields must still agree.
         guard newer == 0, earlier == 1, messages.count == 2, var latest = messages.last else { return nil }
+        // Opening the conversation can mark it read. The original lookup
+        // also omits action metadata that only belongs to the live reader.
         latest.unread = message.unread
+        if message.composeVersion == nil {
+            latest.composeVersion = nil
+            latest.canReplyAll = message.canReplyAll
+        }
         guard latest == message, message.reviewable,
               let first = messages.first, first.reviewable,
               first.accountId == message.accountId, first.threadId == message.threadId,

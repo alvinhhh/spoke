@@ -121,9 +121,9 @@ public static class Composition
 
     // Only replies stay in their thread. A forward starts a new conversation, so the engine returns it without one.
     public static async Task<Draft?> Start(Mail mail, Account account, ComposeMode mode, string? threadId,
-        string? sender, Func<string[], Task<string?>> choose)
+        string? sender, Func<string[], Task<string?>> choose, ComposeSource? expectedSource = null)
     {
-        var draft = await From(mail, account, sender, choose, from => mail.Compose(account.Id, mode, threadId, from));
+        var draft = await From(mail, account, sender, choose, from => mail.Compose(account.Id, mode, threadId, from, expectedSource));
         if (draft != null)
         {
             Review.CheckIdentity(draft, account, mode is ComposeMode.Reply or ComposeMode.ReplyAll ? threadId : null);
@@ -136,13 +136,14 @@ public static class Composition
     // or if the conversation may already have another reply. Only a yes to that (another) starts a new one.
     // The result says which of the two it is. The revision alone doesn't, because a saved reply can still have revision 0.
     public static async Task<ReplyStart?> Reply(Mail mail, Account account, ComposeMode mode, string threadId,
-        string? sender, Func<string[], Task<string?>> choose, Func<Task<SavedReply>> ask, Func<ReplyWarning, Task<bool>> another)
+        string? sender, Func<string[], Task<string?>> choose, Func<Task<SavedReply>> ask, Func<ReplyWarning, Task<bool>> another,
+        ComposeSource? expectedSource = null)
     {
         // An address chosen here also applies to a new reply.
         async Task<string?> Remember(string[] addresses) => sender = await choose(addresses);
         async Task<ReplyStart?> New() =>
-            await Start(mail, account, mode, threadId, sender, choose) is Draft fresh ? new(fresh, false, false) : null;
-        var start = await From(mail, account, sender, Remember, from => mail.BeginReply(account.Id, mode, threadId, from));
+            await Start(mail, account, mode, threadId, sender, choose, expectedSource) is Draft fresh ? new(fresh, false, false) : null;
+        var start = await From(mail, account, sender, Remember, from => mail.BeginReply(account.Id, mode, threadId, from, expectedSource));
         if (start == null) return null;
         Review.CheckIdentity(start.Draft, account, threadId);
         if (!start.Resumed && start.Draft.Revision != 0) throw new MailException("conflict");
@@ -158,7 +159,7 @@ public static class Composition
             case SavedReply.Continue:
                 // The answer was about this version. Mail that arrived or a draft that changed meanwhile needs a new look.
                 ReplyStart again;
-                try { again = await mail.BeginReply(account.Id, mode, threadId, sender); }
+                try { again = await mail.BeginReply(account.Id, mode, threadId, sender, expectedSource); }
                 catch (MailException e) when (e.Code == "chooseSender") { throw new MailException("conflict"); }
                 var before = start.Draft;
                 var after = again.Draft;

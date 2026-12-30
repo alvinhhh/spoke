@@ -109,8 +109,11 @@ internal val Account.usesGmailSenders get() = !sample && provider == Provider.gm
     val webLinks: List<WebLink> = emptyList(),
     val canReplyAll: Boolean? = null,
     val pictures: ReaderPictures? = null, val imagesScanned: Boolean = false,
+    /** What a reply or forward would copy. Only the newest message has it, and its flags never change it. */
+    val composeVersion: String? = null,
 ) {
     override fun toString() = "Message(<redacted>)"
+    internal val composeSource get() = ComposeSource(id, composeVersion)
     val isUnsent: Boolean get() = folder.equals("drafts", true) || folder.equals("outbox", true)
     val sender get() = senderName.ifBlank { from }
     val reviewable get() = id.isNotBlank() && folder != "drafts" && bcc.isEmpty() && attachments.all { it.data.isEmpty() }
@@ -118,6 +121,8 @@ internal val Account.usesGmailSenders get() = !sample && provider == Provider.gm
         attachmentInfo.size == attachments.size && it.bytes >= 0 && it.version.isNotBlank()
     }
 }
+/** The message a reply or forward was written for. The engine refuses it once another is the newest. */
+@Serializable internal data class ComposeSource(val id: String, val version: String? = null)
 @Serializable data class Draft(
     val id: String, val accountId: String, val threadId: String? = null,
     val to: String = "", val cc: String = "", val bcc: String = "",
@@ -280,6 +285,7 @@ class MailError(val code: String) : Exception() {
         "otherAccount" -> "This sign-in belongs to a different account than the mailbox. Use the original account."
         "syncBusy" -> "Sync is in progress. Try again when it finishes."
         "addressChanged" -> "The mailbox address changed. Review it in Settings."
+        "replyTargetChanged" -> "This conversation changed. Check the latest message."
         "chooseSender" -> "Choose the address to reply from."
         "senderUnavailable" -> "This From address is no longer available. Check the draft before sending."
         "offline" -> "Offline. Showing cached mail."

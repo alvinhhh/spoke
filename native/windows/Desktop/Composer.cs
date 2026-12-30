@@ -42,25 +42,70 @@ internal sealed partial class Workspace
     // The conversation whose page a new message was started from. Finishing the message returns there.
     private Entry? Under => composer != null ? composer.Origin : detail && !panes && shown?.Thread != null ? shown : null;
 
-    private Task Compose(ComposeMode mode) => Compose(mode, false);
-    private async Task Compose(ComposeMode mode, bool chooseSender)
+    private ComposeTarget? SelectedSource()
+    {
+        if (!MailShown || Targets is not [{ Thread: ThreadKey key, Source: Row row }]) return null;
+        bool useReader = composer == null && (panes || detail);
+        long? cursor = !useReader && listPane.Visibility == Visibility.Visible && rowVersions.TryGetValue(row, out var version)
+            ? version : null;
+        return ComposeTarget.Select(key, useReader, ReadingConversation ? renderedTarget : null, readerHasNewMessage, cursor);
+    }
+
+    // Menus and the command palette can stay open across a sync.
+    private Func<Task> ComposeCommand(ComposeMode mode, bool chooseSender = false)
+    {
+        var target = SelectedSource();
+        return () => Compose(mode, chooseSender, target);
+    }
+
+    private Task Compose(ComposeMode mode, bool chooseSender = false) =>
+        Compose(mode, chooseSender, mode == ComposeMode.New ? null : SelectedSource());
+
+    private void ReplyTargetChanged()
+    {
+        // Leave a running Undo available while the reader shows the new message.
+        if (!notice.IsOpen || notice.ActionButton == null)
+            Notify(new MailException("replyTargetChanged").Message);
+    }
+
+    private async Task Compose(ComposeMode mode, bool chooseSender, ComposeTarget? target)
     {
         if (accounts.Length == 0 || preparing && pendingReply is not { Active: false }) return;
-        var key = mode == ComposeMode.New ? null : Conversation;
-        if (mode != ComposeMode.New && key == null) { Notify("Select one message first."); return; }
+        if (mode != ComposeMode.New && (target == null || target != SelectedSource()))
+        {
+            if (target == null || target.Thread == Conversation) ReplyTargetChanged();
+            return;
+        }
+        var key = target?.Thread;
         draftReads.Cancel();
-        var request = pendingReply = key != null && mode is (ComposeMode.Reply or ComposeMode.ReplyAll)
-            ? new ReplyRequest(draftReads, key, composer?.Session) : null;
+        var request = pendingReply = key != null ? new ReplyRequest(draftReads, key, composer?.Session) : null;
         preparing = true;
+        var store = mail;
         try
         {
-            var store = mail;
             if (!MailShown) await CloseSettings();
             var origin = Under;
             var scope = AccountId;
-            bool SameScope() => !closing && store == mail && AccountId == scope &&
-                (request == null ? key == null || Conversation == key :
-                    MailShown && dialog == null && request.Current(Conversation, composer?.Session));
+            bool SameScope()
+            {
+                if (closing || store != mail || AccountId != scope) return false;
+                if (request == null) return true;
+                if (!MailShown || dialog != null || !request.Current(Conversation, composer?.Session)) return false;
+                if (target != SelectedSource()) throw new MailException("replyTargetChanged");
+                return true;
+            }
+            var source = target;
+            if (target is { Source: null })
+            {
+                var check = replyChecks.Start();
+                try
+                {
+                    source = await target.Resolve(store, check.Token);
+                    if (!replyChecks.Active(check) || !SameScope()) return;
+                }
+                finally { replyChecks.Finish(check); }
+            }
+            if (mode == ComposeMode.ReplyAll && source?.CanReplyAll != true) return;
             var account = key != null ? Owner(key.AccountId) : Scope.Count() == 1 ? Scope.Single() : null;
             string? sender = null;
             if (account == null || chooseSender || (mode == ComposeMode.New && account.LooksUpSenders))
@@ -105,7 +150,7 @@ internal sealed partial class Workspace
                     if (!Here()) return false;
                     if (answer == ContentDialogResult.Primary) found = warning.Outbox ? Kind.Outbox : Kind.Drafts;
                     return answer == ContentDialogResult.Secondary;
-                });
+                }, source!.Source);
                 (draft, stored) = (start?.Draft, start?.Resumed == true);
                 if (found is Kind kind)
                 {
@@ -115,7 +160,7 @@ internal sealed partial class Workspace
                     return;
                 }
             }
-            else draft = await Composition.Start(store, account, mode, key?.ThreadId, sender, Choose);
+            else draft = await Composition.Start(store, account, mode, key?.ThreadId, sender, Choose, source?.Source);
             if (draft == null || !Here()) return;
             // It may be the draft that is open. That stays, with what was typed since, unless the stored one is newer.
             if (composer is Editing open && (open.Account.Id, open.Session.Current.Id) == (draft.AccountId, draft.Id) &&
@@ -126,6 +171,14 @@ internal sealed partial class Workspace
                 Enter(open.Body);
             }
             else await Edit(draft, origin, here: Here, stored: stored, sender: sender);
+        }
+        catch (MailException error) when (error.Code == "replyTargetChanged" && request != null)
+        {
+            if (closing || !MailShown || store != mail || !request.Current(Conversation, composer?.Session)) return;
+            ReplyTargetChanged();
+            // The local store can be ahead of the page. Leave a newer navigation
+            // alone and never retry the reply against the replacement message.
+            if (composer == null && pages.IsIdle && target == SelectedSource()) await Load(reread: true);
         }
         finally
         {

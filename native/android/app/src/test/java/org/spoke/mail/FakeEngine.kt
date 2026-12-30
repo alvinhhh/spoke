@@ -77,9 +77,18 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     /** Mail that arrives by syncing. */
     fun deliver(message: Message) { messages.removeAll { it.id == message.id }; messages += message; changed(listOf(message.key)) }
     fun thread(key: ThreadKey) = messages.filter { it.key == key }.sortedBy { it.at }
-    fun readerThread(key: ThreadKey) = thread(key).map { mail ->
-        mail.copy(attachments = mail.attachments.map { it.copy(data = "") })
+    private fun latest(key: ThreadKey) = thread(key).lastOrNull { it.folder != "drafts" }
+    fun readerThread(key: ThreadKey) = latest(key).let { latest ->
+        thread(key).map { mail ->
+            mail.copy(attachments = mail.attachments.map { it.copy(data = "") },
+                composeVersion = if (mail.id == latest?.id) composeVersion(mail) else null)
+        }
     }
+    /** Everything a reply or forward copies. Reading, starring and filing leave it alone. */
+    private fun composeVersion(mail: Message) = mail.run {
+        "v" + listOf(from, replyTo, to, cc, subject, body, attachments, at, "spoke:body-unavailable" in labels).hashCode()
+    }
+    fun composeSource(key: ThreadKey) = latest(key)!!.let { ComposeSource(it.id, composeVersion(it)) }
     fun changed(keys: List<ThreadKey>) {
         history += keys
         lastMessageChange = history.size + 1
@@ -572,7 +581,14 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     private fun settle(request: JsonObject) {
         issues.computeIfPresent(request.text("accountId")) { _, was -> was.copy(drafts = was.drafts.filterNot { it.draftId == request.text("draftId") }) }
     }
+    private fun JsonObject.checkSource() {
+        val source = this["expectedSource"]?.jsonObject ?: return
+        val latest = latest(thread())
+        if (latest?.id != source.text("id") || source.maybe("version").let { it != null && it != composeVersion(latest) })
+            throw MailError("replyTargetChanged")
+    }
     private fun compose(request: JsonObject): JsonElement {
+        request.checkSource()
         val account = account(request.text("accountId"))
         val signature = if (account.signature.isEmpty()) "" else "\n\n-- \n${account.signature}"
         val draft = Draft("draft-${++ids}", account.id, body = signature)

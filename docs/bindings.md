@@ -37,7 +37,7 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | accounts | | Account[] (empty shows login) |
 | sample | | Account[] (isolated `spoke_open` handles only, idempotent, no delivery) |
 | list | accountId?, view? (inbox, unreadInbox, archive, all, starred, sent, trash, snoozed, important, needsReply, waiting, newsletters, followUps, reminders), query?, limit? (1–200), offset? | Page below. Any nonempty search covers all mail. |
-| thread | accountId, threadId | Message[] oldest first. The latest non-draft sets `canReplyAll` if Reply all adds recipients. Files have empty data and matching `attachmentInfo` entries. |
+| thread | accountId, threadId | Message[] oldest first. The latest non-draft carries `composeVersion` and sets `canReplyAll` if Reply all adds recipients. Files have empty data and matching `attachmentInfo` entries. |
 | inboxCounts | accountId (optional) | Unread conversation totals for the inbox and four groups, plus coverage |
 | contactContext | accountId, threadId | [Contact and thread follow-ups](#contact-and-thread-follow-ups) or null |
 | contactMessages | accountId, sourceThreadId, threadId, email | Visible messages in a related conversation, oldest first |
@@ -46,8 +46,8 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | mutate | keys:ThreadKey[], action:Mutation | Receipt below |
 | snooze | keys:ThreadKey[], until | Receipt |
 | undo | receipt:String | null |
-| compose | accountId, threadId?, mode (new, reply, replyAll, forward), sender? | A fresh Draft with a unique ID, revision 0, sending account and signature |
-| beginReply | accountId, threadId, mode (reply or replyAll), sender? | {draft:Draft,resumed:Bool,recipientsChanged:Bool,otherReply?:String}. Run on the edit queue for an interactive reply. |
+| compose | accountId, threadId?, mode (new, reply, replyAll, forward), sender?, expectedSource? | A fresh Draft with a unique ID, revision 0, sending account and signature |
+| beginReply | accountId, threadId, mode (reply or replyAll), sender?, expectedSource? | {draft:Draft,resumed:Bool,recipientsChanged:Bool,otherReply?:String}. Run on the edit queue for an interactive reply. |
 | replySource | accountId, threadId, draftId | {message:Message,newer:Int,earlier:Int}. Read the original on demand. |
 | replyConversation | accountId, threadId, draftId, messageId? | {messages:Message[],more:Bool}. Read a page of cached messages for a reply. |
 | senderOptions | accountId, draftId? | {accountId:String,email:String,addresses:String[],previousSender?:String}. Primary address first. |
@@ -161,6 +161,10 @@ For a missing body use `loadMessage` with the selected message’s ID and revisi
 A message in `thread` may contain `webLinks`, an array of unique destinations with `{start,length,host,url}`. The optional `repeats` array contains later start offsets of the same exact address, in order. Offsets and lengths use UTF-16 code units in the visible plain text. Rust returns at most 32 distinct literal HTTPS destinations and 32 more occurrences across the first 256 KiB of each message. Drafts and unavailable bodies have none. Validate every range, including repeats, against the text and reject overlaps. All visible copies lead to the same entry in the review list. Display the destination for review. Before copying or opening a link recheck the account, thread, message, revision and exact text range. Never fetch a preview.
 
 ## Draft recovery and sending identity
+
+Capture the latest delivered message when offering Reply, Reply all or Forward. Pass its `id` and `composeVersion` as `expectedSource` with fields `id` and `version`. Keep that same pair through sender selection, draft review and retries. Omit it for a new message.
+
+The engine checks the target before resuming a draft or copying attachments. A different message, changed recipients, edited text or replaced files can return `replyTargetChanged`. Refresh the conversation and let the user choose again. Read and star changes alone leave the version intact. A caller that supplies just an ID can detect a different message, but misses edits to that message. Omitting the whole field selects the latest stored message at execution time.
 
 An inbox row has `hasDraft` when the same mailbox has a reply in Drafts for that conversation. Queuing or discarding the last such reply removes the mark. Inbox previews never use the text of an unsent draft. A mark can refer to a reply to an older message or a draft that needs attention.
 

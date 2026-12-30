@@ -66,6 +66,7 @@ internal class ReaderActions(private val vm: Mailbox, private val key: ThreadKey
     val starred = starredNow()
     val unread = unreadNow()
     private val seen = seenNow()
+    val anchor = vm.replyAnchor()
 
     private fun row() = vm.page?.rows?.find { it.key == key }
     private fun starredNow() = row()?.starred ?: vm.messages.any { it.starred }
@@ -76,6 +77,7 @@ internal class ReaderActions(private val vm: Mailbox, private val key: ThreadKey
     fun current() = visit != null && vm.visit === visit && visit.key == key && vm.account(owner.id) == owner &&
         vm.place != Place.Settings && vm.editor == null && vm.setup == null && vm.labeling == null && !vm.removing
 
+    fun reply(mode: Mode) { if (current() && anchor != null) vm.reply(anchor, mode) }
     fun act(action: Mutation) { if (current()) vm.act(target, action) }
     // The label named one direction. Refuse it once a refresh has changed the flag.
     fun toggleStar() { if (starredNow() == starred) act(Mutation.star(!starred)) }

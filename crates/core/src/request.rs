@@ -35,6 +35,13 @@ pub enum ReplyAccess<Password = String> {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComposeSource {
+    pub id: String,
+    pub version: Option<String>,
+}
+
+#[derive(Deserialize)]
 pub struct ViewedMessage {
     pub id: String,
     pub revision: String,
@@ -144,12 +151,14 @@ pub enum Request {
         thread_id: Option<String>,
         mode: Mode,
         sender: Option<String>,
+        expected_source: Option<ComposeSource>,
     },
     BeginReply {
         account_id: String,
         thread_id: String,
         mode: Mode,
         sender: Option<String>,
+        expected_source: Option<ComposeSource>,
     },
     ReplySource {
         account_id: String,

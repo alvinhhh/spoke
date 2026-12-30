@@ -441,11 +441,18 @@ struct PaletteEntry: Identifiable, Equatable {
         case rows(Workspace.ActionSelection?)
     }
     private let target: Target
+    private let source: ComposeSource?
     private let flagLabel: String?
     var id: String { command.id }
 
     @MainActor init(_ command: MailCommand, in model: Workspace, selection: Workspace.ActionSelection? = nil) {
         self.command = command
+        switch command {
+        case .reply, .replyAll, .forward, .replyFrom, .replyAllFrom, .forwardFrom:
+            source = model.composeSource
+        default:
+            source = nil
+        }
         switch command {
         case .archive, .moveToInbox, .move, .trash, .snooze, .read, .star,
              .reply, .replyAll, .forward, .replyFrom, .replyAllFrom, .forwardFrom, .summarize:

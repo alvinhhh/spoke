@@ -254,6 +254,7 @@ struct MailMessage: Codable, Equatable, Identifiable, Sendable {
     }
     var receiptRequested: Bool? = nil
     var canReplyAll: Bool? = nil
+    var composeVersion: String? = nil
     let folder: String
     var sender: String { senderName.isEmpty ? from : senderName }
     var date: Date { Date(timeIntervalSince1970: Double(at)) }
@@ -746,6 +747,11 @@ struct ViewedMessage: Encodable, Sendable {
     var bodyMissing: Bool? = nil
 }
 
+struct ComposeSource: Encodable, Sendable, Equatable {
+    let id: String
+    let version: String?
+}
+
 struct MailRequest: Encodable, Sendable {
     let op: String
     var accountId, threadId, messageId, draftId: String?
@@ -761,6 +767,7 @@ struct MailRequest: Encodable, Sendable {
     var action: MailAction?
     var receipt: String?
     var mode: ComposeMode?
+    var expectedSource: ComposeSource?
     var draft: ComposeDraft?
     var until: Int64?
     var since: UInt64?
@@ -803,6 +810,7 @@ struct MailFailure: LocalizedError, Equatable, Sendable {
         case "invalid": return "Check the address, dates and attachment size."
         case "emptyReply": return "Write a reply or attach a file."
         case "loadBeforeForward": return "Load the full message before forwarding it."
+        case "replyTargetChanged": return "This conversation changed. Check the latest message."
         case "draftMissing": return "This draft was removed on another device and may have been sent there. Check Sent first."
         case "native": return "This version of Spoke needs a matching mail engine. Reinstall the app."
         case "storage": return "Couldn’t unlock the mail cache. Unlock this device and try again."

@@ -132,6 +132,12 @@ internal class ThreadVisit(val key: ThreadKey, val fromSearch: Boolean, match: S
     private var knownBodies: Map<String, Boolean>? = null
     private var unseenMessages by mutableStateOf(emptySet<String>())
     val hasNewMessage get() = unseenMessages.isNotEmpty()
+    private var composeVersions = emptyMap<String, String>()
+    // Kept apart, because changed recipients or files must hold back a reply but not Done.
+    private var changedMessages by mutableStateOf(emptySet<String>())
+    fun hasSeen(message: Message) = message.id !in unseenMessages && message.id !in changedMessages
+    /** Set when a reply was refused, until the conversation has scrolled to its latest message. */
+    var showLatest by mutableStateOf(false)
     var loadedMessageCount by mutableStateOf(0); private set
 
     /** New messages and text that replaces a header must enter the viewport before triage. */
@@ -157,10 +163,17 @@ internal class ThreadVisit(val key: ThreadKey, val fromSearch: Boolean, match: S
             unseenMessages = (unseenMessages + arrivals.keys).intersect(delivered.keys)
         }
         knownBodies = delivered
+        val versions = messages.mapNotNull { mail -> mail.composeVersion?.let { mail.id to it } }.toMap()
+        val changed = versions.filter { (id, version) -> composeVersions[id].let { it != null && it != version } }
+        changedMessages = (changedMessages + changed.keys).intersect(delivered.keys)
+        composeVersions = composeVersions + versions
         loadedMessageCount = messages.size
     }
 
-    fun acknowledgeMessages(visible: Set<String>) { unseenMessages = unseenMessages - visible }
+    fun acknowledgeMessages(visible: Set<String>) {
+        unseenMessages = unseenMessages - visible
+        changedMessages = changedMessages - visible
+    }
 
     // A new arrival can scroll into view by itself. Acknowledging it must not authorize remote images.
     fun openedWith(message: Message) = message.accountId == key.accountId && message.threadId == key.threadId &&
@@ -172,6 +185,11 @@ internal class ThreadVisit(val key: ThreadKey, val fromSearch: Boolean, match: S
         val message = messages.singleOrNull { current.identifies(key, it) } ?: return clearMatch()
         if (current.field == "body" && current.bodyRange != null && current.bodyHit(key, message) == null) clearMatch()
     }
+}
+
+/** The message a reply or forward was offered for. Later mail never takes its place. */
+internal class ReplyAnchor(val visit: ThreadVisit, val owner: Account, val source: ComposeSource) {
+    fun answers(latest: Message) = latest.composeSource == source && visit.hasSeen(latest)
 }
 
 internal class MessageLoad(message: Message) {
@@ -1544,25 +1562,41 @@ internal class Mailbox(
         }
     }
 
-    fun compose(accountId: String, mode: Mode, sender: String? = null) =
-        startEditor(accountId, mode, sender)
+    fun compose(accountId: String, sender: String? = null) = startEditor(accountId, Mode.new, sender)
 
-    fun chooseAddress(accountId: String, mode: Mode) {
-        if (account(accountId)?.usesGmailSenders == true) startEditor(accountId, mode, null, choose = true)
+    /** Reply, reply all or forward. The anchor stays the same through every question this asks. */
+    fun reply(anchor: ReplyAnchor, mode: Mode, sender: String? = null) =
+        startEditor(anchor.owner.id, mode, sender, anchor = anchor)
+
+    fun chooseAddress(anchor: ReplyAnchor, mode: Mode) {
+        if (anchor.owner.usesGmailSenders) startEditor(anchor.owner.id, mode, null, choose = true, anchor = anchor)
+    }
+
+    private fun ReplyAnchor.current() = scope.isActive && this@Mailbox.visit === visit && account(owner.id) == owner
+    private fun ReplyAnchor.stale() = replyTarget()?.let(::answers) != true
+    private fun showChange(anchor: ReplyAnchor) {
+        // Revealing the new message must not cover a time-limited Undo.
+        if (notice?.action == null) notice = Notice(MailError("replyTargetChanged").description)
+        anchor.visit.showLatest = true
     }
 
     private fun startEditor(accountId: String, mode: Mode, sender: String?, fresh: Boolean = false, reviewed: Draft? = null,
-                            choose: Boolean = false, contact: ContactSelection? = null) {
+                            choose: Boolean = false, contact: ContactSelection? = null, anchor: ReplyAnchor? = null) {
         // A tap on a saved draft owns the editor until that read finishes.
         if (editor != null || openingDraft?.isActive == true || removing) return
         val account = account(accountId) ?: return
-        val key = if (mode == Mode.new) null else opened?.takeIf { it.accountId == accountId } ?: return
+        if (if (mode == Mode.new) anchor != null else anchor?.current() != true) return
+        val key = anchor?.visit?.key
         if (key != null && filter != null && filter != accountId) return
+        if (anchor?.stale() == true) {
+            cancelCompose()
+            return showChange(anchor)
+        }
         clearCompose(keepReminder = true)
         val version = composeVersion
         var verifiedVersion = contact?.source?.version
         fun current() = scope.isActive && version == composeVersion && editor == null &&
-            this.account(accountId) == account && (key == null || opened == key) &&
+            this.account(accountId) == account && (anchor == null || anchor.current()) &&
             (contact == null || contact.source.copy(version = page?.version) == contactSource())
         // Only an accepted tap may outlive its list version. The store can be ahead
         // of the reader, so confirm the original address without taking a new target.
@@ -1581,8 +1615,9 @@ internal class Mailbox(
         }
         suspend fun ask(options: List<String>) {
             if (!confirmed()) return
+            if (anchor?.stale() == true) return showChange(anchor)
             senderChoice = SenderChoice(options, newMessage = mode == Mode.new) {
-                if (current() && it in options) startEditor(accountId, mode, it, contact = contact)
+                if (current() && it in options) startEditor(accountId, mode, it, contact = contact, anchor = anchor)
             }
         }
         prepareEditor(version) {
@@ -1594,8 +1629,8 @@ internal class Mailbox(
             }
             try {
                 val reply = if (!fresh && key != null && (mode == Mode.reply || mode == Mode.replyAll))
-                    engine.beginReply(key, mode, sender) else null
-                val created = reply?.draft ?: engine.compose(accountId, mode, key?.threadId, sender)
+                    engine.beginReply(key, mode, sender, anchor?.source) else null
+                val created = reply?.draft ?: engine.compose(accountId, mode, key?.threadId, sender, anchor?.source)
                 if (!confirmed()) return@prepareEditor
                 val draft = if (contact == null) created else {
                     if (created.threadId != null || created.to.isNotBlank() || created.cc.isNotBlank() || created.bcc.isNotBlank())
@@ -1609,7 +1644,7 @@ internal class Mailbox(
                     val source = ThreadDraftSource(visit ?: return@prepareEditor, account)
                     if (source.current()) threadDraftDialog = ThreadDraftDialog.Choice(source) {
                         if (current() && source.current() && threadDraftDialog?.source === source)
-                            startEditor(accountId, mode, sender, fresh = true)
+                            startEditor(accountId, mode, sender, fresh = true, anchor = anchor)
                     }
                 } else if (other != null) {
                     otherReply = OtherReplyChoice(other,
@@ -1619,21 +1654,29 @@ internal class Mailbox(
                                 show(other.destination)
                             }
                         },
-                        startNew = { if (current()) startEditor(accountId, mode, sender, fresh = true) },
+                        startNew = { if (current()) startEditor(accountId, mode, sender, fresh = true, anchor = anchor) },
                         cancel = { if (current()) cancelCompose() },
                     )
                 } else if (reviewed == null && reply?.recipientsChanged == true) {
                     savedReply = SavedReplyChoice(
-                        resume = { if (current()) startEditor(accountId, mode, sender, reviewed = draft) },
-                        startNew = { if (current()) startEditor(accountId, mode, sender, fresh = true) },
+                        resume = { if (current()) startEditor(accountId, mode, sender, reviewed = draft, anchor = anchor) },
+                        startNew = { if (current()) startEditor(accountId, mode, sender, fresh = true, anchor = anchor) },
                         cancel = { if (current()) cancelCompose() },
                     )
                 } else edit(account, draft, alreadySaved = reply?.resumed == true, expectedSender = sender,
                     forwarding = mode == Mode.forward)
             } catch (e: MailError) {
                 if (!current()) return@prepareEditor
+                if (anchor != null && e.code == "replyTargetChanged") {
+                    // The store is ahead of the reader. Load the change before pointing at it.
+                    reload(); loadThread()
+                    while (true) (reader?.takeIf { it.isActive } ?: break).join()
+                    if (current()) showChange(anchor)
+                    return@prepareEditor
+                }
                 if (e.code == "chooseSender" && (fresh || reviewed != null)) throw MailError("conflict")
                 if (e.code != "chooseSender" || sender != null) throw e
+                if (anchor?.stale() == true) return@prepareEditor showChange(anchor)
                 ask(engine.replySenders(account, messages))
             }
         }

@@ -18,6 +18,7 @@ public sealed record Account(string Id, string Provider, string Email, string Na
     [JsonIgnore] public bool LooksUpSenders => !Sample && Kind == Spoke.Provider.Gmail;
 }
 public sealed record ThreadKey(string AccountId, string ThreadId);
+public sealed record ComposeSource(string Id, string? Version = null);
 public sealed record Attachment(string Name, string Mime, string Data)
 {
     public override string ToString() => "Attachment(<redacted>)";
@@ -43,6 +44,8 @@ public sealed record Message(string AccountId, string Id, string ThreadId, strin
 
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? CanReplyAll { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ComposeVersion { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWriting)]
     public MessageLinks WebLinks { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
@@ -348,6 +351,7 @@ public sealed class MailException(string code) : Exception(code switch
     "changed" => "The draft changed. Review it again.",
     "attaching" => "Files are still being added. Wait or cancel them first.",
     "emptyReply" => "Write a reply or attach a file before sending.",
+    "replyTargetChanged" => "This conversation changed. Check the latest message.",
     "loadBeforeForward" => "Load the full message before forwarding it.",
     "originalGone" => "The original message for this reply couldn’t be identified on this device.",
     "originalChanged" => "The original message changed after this reply was started. Check the conversation.",

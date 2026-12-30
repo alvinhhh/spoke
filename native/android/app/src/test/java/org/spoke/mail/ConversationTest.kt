@@ -11,6 +11,7 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.text.font.FontWeight
 import androidx.core.view.allViews
+import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import java.time.ZoneOffset
 import java.util.Locale
@@ -537,6 +538,36 @@ class ConversationTest {
             rule.onNodeWithText("$action from another address…").performScrollTo().assertIsDisplayed().assertIsEnabled()
         }
         assertTrue(fake.operations("beginReply").isEmpty())
+    }
+
+    @Test fun anOpenMenuDoesNotReplyToVisibleMailThatArrivedAfterIt() {
+        (RuntimeEnvironment.getApplication() as TestApp).host.settings = Settings(sample = false)
+        fake.install(sample = false)
+        fake.accounts.replaceAll { if (it.id == key.accountId) it.copy(provider = Provider.gmail) else it }
+        fake.gmailAlternates[key.accountId] = listOf("prints@press.example")
+        activity = ActivityScenario.launch(MainActivity::class.java); rule.waitForIdle()
+        rule.onNode(hasText("Revised quote", substring = true) and hasClickAction()).performClick()
+        rule.waitForIdle()
+        fun choose() = rule.onNodeWithText("Reply from another address…").performScrollTo().performClick()
+        val more = rule.onNode(hasContentDescription("More") and hasClickAction())
+        more.performClick()
+        arrive { add(1) }
+        // The arrival is already on screen behind the menu, so only the held target can refuse this.
+        activity.onActivity { assertFalse(ViewModelProvider(it)[Shell::class.java].mailbox!!.visit!!.hasNewMessage) }
+        rule.onNodeWithText("Body 1").assertExists()
+        choose(); rule.waitForIdle()
+        assertTrue(fake.operations("beginReply").isEmpty())
+        rule.onNodeWithText("Send from").assertDoesNotExist()
+        rule.onNodeWithText("This conversation changed. Check the latest message.").assertIsDisplayed()
+        rule.onNodeWithText("Body 1").assertIsDisplayed()
+        // The menu opened now names the message that arrived.
+        more.performClick()
+        choose(); rule.waitForIdle()
+        rule.onNodeWithText("Send from").assertIsDisplayed()
+        rule.onNodeWithText("prints@press.example").performClick()
+        rule.waitForIdle()
+        assertEquals(Json.encodeToJsonElement(ComposeSource("n1", fake.composeSource(key).version)),
+            fake.operations("beginReply").single()["expectedSource"])
     }
 
     @Test fun latestHitInAQuoteKeepsTheOriginalOffsetsAndCanBeHiddenAgain() {

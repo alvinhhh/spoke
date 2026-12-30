@@ -239,11 +239,13 @@ public sealed partial class Mail : IAsyncDisposable
     public Task<Receipt> Snooze(ThreadKey[] keys, long until) =>
         Call<Receipt>(new { op = "snooze", keys, until }, lane: edits);
     public Task Undo(string receipt) => Call<Unit>(new { op = "undo", receipt }, lane: edits);
-    public Task<Draft> Compose(string accountId, ComposeMode mode = ComposeMode.New, string? threadId = null, string? sender = null) =>
-        Call<Draft>(new { op = "compose", accountId, mode, threadId, sender }, lane: edits);
+    public Task<Draft> Compose(string accountId, ComposeMode mode = ComposeMode.New, string? threadId = null, string? sender = null,
+        ComposeSource? expectedSource = null) =>
+        Call<Draft>(new { op = "compose", accountId, mode, threadId, sender, expectedSource }, lane: edits);
     // For a person who chose Reply or Reply all. Continues the reply they already saved for the latest message, if there is one.
-    public Task<ReplyStart> BeginReply(string accountId, ComposeMode mode, string threadId, string? sender = null) =>
-        Call<ReplyStart>(new { op = "beginReply", accountId, threadId, mode, sender }, lane: edits);
+    public Task<ReplyStart> BeginReply(string accountId, ComposeMode mode, string threadId, string? sender = null,
+        ComposeSource? expectedSource = null) =>
+        Call<ReplyStart>(new { op = "beginReply", accountId, threadId, mode, sender, expectedSource }, lane: edits);
     // Only reads what is stored here. The usual words for these codes are about connections and drafts.
     public async Task<ReplySource> ReplySource(ThreadKey key, string draftId, CancellationToken ct = default)
     {

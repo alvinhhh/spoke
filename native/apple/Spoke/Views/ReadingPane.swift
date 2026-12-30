@@ -768,6 +768,7 @@ struct ReaderActions {
     private let model: Workspace
     private let visit: UInt64
     private let key: MailKey
+    private let source: ComposeSource?
     private let starred: Bool
     private let unread: Bool
 
@@ -775,6 +776,7 @@ struct ReaderActions {
         self.model = model
         visit = model.readerVisitID
         key = row.id
+        source = model.composeSource
         starred = row.starred
         unread = row.unread
     }
@@ -795,7 +797,7 @@ struct ReaderActions {
     }
 
     func compose(_ command: MailCommand) {
-        guard enabled else { return }
+        guard enabled, let source, source == model.composeSource else { return }
         command.run(in: model)
     }
 
@@ -1150,11 +1152,11 @@ struct ReplyTools: View {
             button.contextMenu {
                 switch command {
                 case .reply:
-                    Button("Reply from another address…") { model.chooseAddress(.reply) }
+                    Button("Reply from another address…") { actions.compose(.replyFrom) }
                 case .replyAll:
-                    Button("Reply all from another address…") { model.chooseAddress(.replyAll) }
+                    Button("Reply all from another address…") { actions.compose(.replyAllFrom) }
                 default:
-                    Button("Forward from another address…") { model.chooseAddress(.forward) }
+                    Button("Forward from another address…") { actions.compose(.forwardFrom) }
                 }
             }
         } else {

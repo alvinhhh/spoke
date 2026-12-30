@@ -47,6 +47,7 @@ fn thread_inbox_and_search_read_committed_mail_while_writer_holds_state() {
             thread_id: "quote".into(),
             mode: Mode::Reply,
             sender: None,
+            expected_source: None,
         })
         .unwrap();
     let draft = reply["draft"]["id"].as_str().unwrap();

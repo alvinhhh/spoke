@@ -136,6 +136,21 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
     val images = remember(vm, visit, account) { visit?.takeIf { it.key == key }?.let { vm.imagePreferences(account, it) } }
     var backToMatch by rememberSaveable(visit, matchId, earlier) { mutableStateOf(false) }
     var revealId by remember(visit, matchId, earlier) { mutableStateOf<String?>(null) }
+    fun reveal(destination: Int) {
+        val unfold = destination < hidden
+        if (unfold) unfolded = true
+        // Only a tap requests a scroll. Keep the destination fixed across mail arrivals.
+        revealId = thread[destination].id
+        list.requestScrollToItem(firstMessage + destination - if (unfold) 0 else hidden)
+    }
+    // A refused reply was also a tap. Take it to the mail that has to be read first.
+    if (visit?.showLatest == true && delivered != null) SideEffect {
+        visit.showLatest = false
+        reveal(latest)
+        if (earlier) backToMatch = true
+    }
+    // An open menu keeps the message it was opened on.
+    var menuAnchor by remember(visit) { mutableStateOf<ReplyAnchor?>(null) }
     val more = remember(key) { MoreState() }
     val docked = LocalContactPaneVisible.current
     var contact by remember(visit, docked) { mutableStateOf(false) }
@@ -161,12 +176,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
             }, actions = actions@{
                 if (draftOnly != null) return@actions
                 if (earlier) JumpToMessage(backToMatch) {
-                    val destination = if (backToMatch) match else latest
-                    val unfold = destination < hidden
-                    if (unfold) unfolded = true
-                    // Only a tap requests a scroll. Keep the destination fixed across mail arrivals.
-                    revealId = thread[destination].id
-                    list.requestScrollToItem(firstMessage + destination - if (unfold) 0 else hidden)
+                    reveal(if (backToMatch) match else latest)
                     backToMatch = !backToMatch
                 }
                 ConversationDone(vm, key, compact = earlier, current = actions::current)
@@ -178,10 +188,10 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                     Item("Snooze") { more.snoozing = true },
                     if (!docked) Item("Contact") { if (vm.visit === visit) contact = true } else null,
                 ) + moveItems(vm, target) + labelItem(vm, listOf(account.id), more) + listOfNotNull(
-                    if (account.usesGmailSenders) Item("${replyLabels.reply} from another address…", delivered != null) { vm.chooseAddress(account.id, Mode.reply) } else null,
+                    if (account.usesGmailSenders) Item("${replyLabels.reply} from another address…", delivered != null) { menuAnchor?.let { vm.chooseAddress(it, Mode.reply) } } else null,
                     if (account.usesGmailSenders && delivered?.hasAdditionalReplyRecipients(account) == true)
-                        Item("${replyLabels.replyAll} from another address…") { vm.chooseAddress(account.id, Mode.replyAll) } else null,
-                    if (account.usesGmailSenders) Item("${replyLabels.forward} from another address…", delivered != null) { vm.chooseAddress(account.id, Mode.forward) } else null,
+                        Item("${replyLabels.replyAll} from another address…") { menuAnchor?.let { vm.chooseAddress(it, Mode.replyAll) } } else null,
+                    if (account.usesGmailSenders) Item("${replyLabels.forward} from another address…", delivered != null) { menuAnchor?.let { vm.chooseAddress(it, Mode.forward) } } else null,
                     Item("Commands", action = commands),
                     Item(ORGANIZE) { vm.organize(account.id) },
                     row?.let { Item("Change group") { more.grouping = true } },
@@ -199,7 +209,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                             vm.notice = Notice("Couldn’t open the share sheet. Select the text to copy instead.")
                         }
                     },
-                )).map(actions::guard))
+                )).map(actions::guard), opened = { menuAnchor = actions.anchor })
             })
         }
     }, bottomBar = {
@@ -555,7 +565,7 @@ private class QueuedReplyLines(val recipient: String?, val sender: String?, val 
     ActionBar(layout, modifier) {
         if (name.isNotEmpty() && !inside && !compact) Text("Account: $name", Modifier.fillMaxWidth().padding(horizontal = Edge - 12.dp),
             MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
-        FilledTonalButton(enabled = latest != null, onClick = { if (actions.current()) vm.compose(account.id, Mode.reply) },
+        FilledTonalButton(enabled = latest != null, onClick = { actions.reply(Mode.reply) },
             modifier = Modifier.padding(start = if (compact) 0.dp else Edge - 12.dp).heightIn(min = 48.dp),
             contentPadding = PaddingValues(horizontal = 12.dp)) {
             Icon(Symbols.Reply, null, Modifier.size(18.dp)); Text(labels.reply, Modifier.padding(start = 8.dp))
@@ -566,10 +576,10 @@ private class QueuedReplyLines(val recipient: String?, val sender: String?, val 
         }
         val others: @Composable () -> Unit = {
             if (latest?.hasAdditionalReplyRecipients(account) == true) ReplyAction(ReplyAllIcon, labels.replyAll, compact) {
-                if (actions.current()) vm.compose(account.id, Mode.replyAll)
+                actions.reply(Mode.replyAll)
             }
             ReplyAction(Icons.AutoMirrored.Outlined.ArrowForward, labels.forward, compact, latest != null) {
-                if (actions.current()) vm.compose(account.id, Mode.forward)
+                actions.reply(Mode.forward)
             }
             if (draftVisit != null) ReplyAction(Icons.Outlined.Edit, "Open draft", compact, latest != null && !vm.openingThreadDraft) {
                 vm.openThreadDraft(draftVisit)

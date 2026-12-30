@@ -511,7 +511,7 @@ private fun LazyListScope.end(vm: Mailbox) {
                         Text(vm.listAccountName(account.id), style = MaterialTheme.typography.bodyLarge)
                         Text(account.email, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
                     }
-                }, onClick = { setChoosing(false); vm.compose(account.id, Mode.new) })
+                }, onClick = { setChoosing(false); vm.compose(account.id) })
             }
         }
     }

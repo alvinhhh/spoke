@@ -249,10 +249,11 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
 
 internal class Item(val text: String, val enabled: Boolean = true, val action: () -> Unit)
 
-@Composable internal fun Overflow(items: List<Item>, name: String = "More", icon: ImageVector = Icons.Outlined.MoreVert, enabled: Boolean = true) {
+@Composable internal fun Overflow(items: List<Item>, name: String = "More", icon: ImageVector = Icons.Outlined.MoreVert, enabled: Boolean = true,
+                                  opened: () -> Unit = {}) {
     var show by remember { mutableStateOf(false) }
     Box {
-        Action(icon, name, enabled = enabled) { show = true }
+        Action(icon, name, enabled = enabled) { opened(); show = true }
         DropdownMenu(show, { show = false }) {
             items.forEach { item ->
                 DropdownMenuItem(text = { Text(item.text, style = MaterialTheme.typography.bodyLarge) }, enabled = item.enabled,

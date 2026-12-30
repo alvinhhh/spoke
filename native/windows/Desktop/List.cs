@@ -96,6 +96,8 @@ internal sealed partial class Workspace
     private bool rebuilding;
     private InboxLayout layout;
     private bool lines => layout == InboxLayout.SingleLine;
+    // Keep the cursor outside Entry so unrelated changes do not redraw every list item.
+    private Dictionary<Row, long> rowVersions = [];
     private int nextOffset;
     private long listInput, windowInput;
     private FocusState listFocus = FocusState.Programmatic;
@@ -429,6 +431,7 @@ internal sealed partial class Workspace
     {
         Reveal(null);
         realized.Clear();
+        rowVersions.Clear();
         sharedNames = null;
         // Never leave a previous result actionable while the next page loads.
         // Keep the grouped view attached within a mailbox so WinUI can reuse
@@ -566,9 +569,11 @@ internal sealed partial class Workspace
                 ? new SelectionWindow(list.SelectedItems.OfType<Entry>().Select(entry => entry.Source).OfType<Row>(),
                     current.Kind == Kind.Reminders)
                 : null;
-            var (entries, older, page) = await ReaderVisit.Fresh(() => viewedWrite,
+            var (entries, older, page, versions) = await ReaderVisit.Fresh(() => viewedWrite,
                 () => Fetch(current, query, count, offset, source.Token, follow, selectionWindow), source.Token);
             if (!Current()) return false;
+            if (!append) rowVersions = versions;
+            else foreach (var (row, cursor) in versions) rowVersions.TryAdd(row, cursor);
             if (page != null) RefreshInboxCounts(page.Version);
             nextOffset = offset + entries.Count;
             // Only Poll advances the change cursor. A new list page does not
@@ -664,10 +669,11 @@ internal sealed partial class Workspace
         UpdateCommands();
     }
 
-    private async Task<(List<Entry> Entries, bool Older, MailPage? Page)> Fetch(Location current, string query, int count, int offset,
+    private async Task<(List<Entry> Entries, bool Older, MailPage? Page, Dictionary<Row, long> Versions)> Fetch(Location current, string query, int count, int offset,
         CancellationToken ct, ThreadKey? follow, SelectionWindow? selectionWindow)
     {
         var entries = new List<Entry>();
+        var versions = new Dictionary<Row, long>();
         var culture = CultureInfo.CurrentCulture;
         switch (current.Kind)
         {
@@ -694,7 +700,7 @@ internal sealed partial class Workspace
                     if (!drafts.More || drafts.Rows.Length == 0 || entries.Count >= count) break;
                     drafts = await mail.Drafts(draftAccount, Math.Min(count - entries.Count, 200), offset + entries.Count, ct, includePreview: true);
                 }
-                return ([.. entries.OrderBy(e => e.Heading != Attention)], drafts.More, null);
+                return ([.. entries.OrderBy(e => e.Heading != Attention)], drafts.More, null, versions);
             case Kind.Outbox:
                 string[] order = [Attention, "Waiting", "Sent"];
                 var mailboxes = Scope.Select(a => a.Id).ToHashSet();
@@ -703,7 +709,7 @@ internal sealed partial class Workspace
                     {
                         "uncertain" or "failed" => order[0], "submitted" => order[2], _ => order[1]
                     }, State(item), Named(item.Subject), item.RowDetail, item.State == "queued" ? When(item.Due) : Soon(item.Due)));
-                return ([.. entries.OrderBy(e => Array.IndexOf(order, e.Heading))], false, null);
+                return ([.. entries.OrderBy(e => Array.IndexOf(order, e.Heading))], false, null, versions);
         }
         var view = current.Kind == Kind.Reminders ? View.FollowUps : current.View;
         long now = view == View.FollowUps ? Now : 0;
@@ -713,6 +719,7 @@ internal sealed partial class Workspace
             page = await mail.List(AccountId, view, query, Math.Min(count - entries.Count, 200), offset + entries.Count, ct);
             foreach (var row in page.Rows)
             {
+                versions.TryAdd(row, page.Version);
                 if (view == View.FollowUps)
                 {
                     if (row.FollowUp is not { Count: > 0 } item) throw new MailException("internal");
@@ -736,7 +743,7 @@ internal sealed partial class Workspace
             bool missing = selectionWindow?.NeedsMore(page.Rows) == true;
             if ((follow != null || missing) && entries.Count >= count) count += 200;
         } while (page.More && page.Rows.Length > 0 && entries.Count < count);
-        return (entries, page.More, page);
+        return (entries, page.More, page, versions);
     }
 
     // A line break inside a row would break its single line.
@@ -1596,10 +1603,10 @@ internal sealed partial class Workspace
         if (rows.All(r => r.Thread == null)) return flyout;
         if (rows.Length == 1)
         {
-            var reply = item(ReplyLabel(rows, compact: false), () => Compose(ComposeMode.Reply), ReadingConversation ? "Enter or R" : "R");
-            var forward = item("Forward", () => Compose(ComposeMode.Forward), "F");
+            var reply = item(ReplyLabel(rows, compact: false), ComposeCommand(ComposeMode.Reply), ReadingConversation ? "Enter or R" : "R");
+            var forward = item("Forward", ComposeCommand(ComposeMode.Forward), "F");
             if (!ReadingConversation || replyAllThread == rows[0].Thread)
-                Add(reply, item(ReplyLabel(rows, all: true, compact: false), () => ReplyToAll(), "A or Shift+R"), forward);
+                Add(reply, item(ReplyLabel(rows, all: true, compact: false), ComposeCommand(ComposeMode.ReplyAll), "A or Shift+R"), forward);
             else Add(reply, forward);
         }
         if (CanFinish(rows)) Add(item("Done", OnMenuRows(rows, Archive), "E"));

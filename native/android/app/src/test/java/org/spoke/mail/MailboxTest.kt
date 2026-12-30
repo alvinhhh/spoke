@@ -2291,7 +2291,7 @@ class MailboxTest {
         host.fake.answers["beginReply"] = Json.encodeToJsonElement(ReplyStart(draft, resumed = true, recipientsChanged = false))
         vm.open(quote); runCurrent()
         vm.compose("work", Mode.reply); runCurrent()
-        assertEquals(Json.parseToJsonElement("""{"op":"beginReply","accountId":"work","threadId":"quote","mode":"reply"}"""),
+        assertEquals(Json.parseToJsonElement("""{"op":"beginReply","accountId":"work","threadId":"quote","mode":"reply","expectedSource":${Json.encodeToJsonElement(host.fake.composeSource(quote))}}"""),
             host.fake.operations("beginReply").single())
         assertNull(vm.savedReply)
         assertEquals(draft, vm.editor?.draft)
@@ -2643,7 +2643,7 @@ class MailboxTest {
         assertNotEquals(draft.id, vm.editor!!.draft.id)
         assertEquals("", vm.editor!!.draft.bcc)
         assertEquals(4, host.fake.operations("beginReply").size)
-        assertEquals(Json.parseToJsonElement("""{"op":"compose","accountId":"work","threadId":"quote","mode":"replyAll","sender":"$sender"}"""),
+        assertEquals(Json.parseToJsonElement("""{"op":"compose","accountId":"work","threadId":"quote","mode":"replyAll","sender":"$sender","expectedSource":${Json.encodeToJsonElement(host.fake.composeSource(quote))}}"""),
             host.fake.operations("compose").single())
         assertEquals(draft, host.fake.drafts[draft.id])
         assertTrue(host.fake.operations("queue").isEmpty())
@@ -2745,7 +2745,7 @@ class MailboxTest {
         assertNotEquals("preview", vm.editor!!.draft.id)
         assertNotEquals(draft.id, vm.editor!!.draft.id)
         assertEquals(1, host.fake.operations("beginReply").size)
-        assertEquals(Json.parseToJsonElement("""{"op":"compose","accountId":"work","threadId":"quote","mode":"replyAll","sender":"$sender"}"""),
+        assertEquals(Json.parseToJsonElement("""{"op":"compose","accountId":"work","threadId":"quote","mode":"replyAll","sender":"$sender","expectedSource":${Json.encodeToJsonElement(host.fake.composeSource(quote))}}"""),
             host.fake.operations("compose").single())
         assertEquals(draft, host.fake.drafts[draft.id])
         assertEquals(item, host.fake.outbox[draft.id])

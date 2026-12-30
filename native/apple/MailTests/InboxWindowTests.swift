@@ -342,6 +342,12 @@ final class InboxWindowTests: XCTestCase {
         let pair = [earlier, reply.message]
         XCTAssertEqual(reply.previous(in: mail.messages)?.id, "q1")
         XCTAssertEqual(reply.previous(in: pair), earlier)
+        var displayed = reply.message
+        displayed.composeVersion = "reader-only"
+        displayed.canReplyAll = true
+        XCTAssertEqual(reply.previous(in: [earlier, displayed]), earlier)
+        displayed.attachmentInfo = nil
+        XCTAssertNil(reply.previous(in: [earlier, displayed]))
         XCTAssertNil(reply.previous(in: [earlier]))
         XCTAssertNil(reply.previous(in: [reply.message, earlier]))
         XCTAssertNil(reply.previous(in: [reply.message, reply.message]))

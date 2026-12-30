@@ -34,6 +34,7 @@ internal static class LibraryTests
         ("mailbox overview in sample mail", Overview),
         ("unseen draft versions in sample mail", UnseenVersions),
         ("original of a reply in sample mail", Original),
+        ("reply and forward match the displayed message", DisplayedMessage),
         ("conversation of a reply in sample mail", ReplyConversationTests.Native),
         ("empty reply refused in sample mail", EmptyReply),
         ("local rules in a sample mailbox", LocalRules),
@@ -290,6 +291,27 @@ internal static class LibraryTests
         await Refused(Quote, latest);
         That((await mail.ThreadDrafts(Quote)).Rows.Length == 0 && (await mail.Outbox("work")).Single().DraftId == queued.DraftId,
             "A pending send leaves the draft list");
+    }
+
+    private static async Task DisplayedMessage()
+    {
+        await using var store = await Store.Sample();
+        var mail = store.Mail;
+        var thread = await mail.Thread(Quote);
+        var latest = thread.Last(m => m.Folder != "drafts");
+        var source = new ComposeSource(latest.Id, latest.ComposeVersion);
+        That(!string.IsNullOrEmpty(source.Version), "The current message has a reply version");
+        var earlier = source with { Id = thread[0].Id };
+        var changed = source with { Version = "outdated" };
+        await Fails("replyTargetChanged", () => mail.BeginReply("work", ComposeMode.Reply, "quote", expectedSource: earlier));
+        await Fails("replyTargetChanged", () => mail.BeginReply("work", ComposeMode.ReplyAll, "quote", expectedSource: changed));
+        await Fails("replyTargetChanged", () => mail.Compose("work", ComposeMode.Forward, "quote", expectedSource: changed));
+        var reply = await mail.BeginReply("work", ComposeMode.Reply, "quote", expectedSource: source);
+        var original = await mail.ReplySource(Quote, reply.Draft.Id);
+        That(original.Message.Id == latest.Id && !reply.Resumed, "The matching reply keeps its original");
+        var forward = await mail.Compose("work", ComposeMode.Forward, "quote", expectedSource: source);
+        That(forward.Attachments.Length > 0 && forward.Attachments.Length == latest.Attachments.Length,
+            "The matching forward includes the displayed files");
     }
 
     private static async Task Original()

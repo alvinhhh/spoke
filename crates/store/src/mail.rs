@@ -43,6 +43,9 @@ pub struct ReaderMessage {
     pub message: Message,
     /// Set by the composer for the latest non-draft in a thread response.
     pub can_reply_all: bool,
+    /// Present on the message that Reply and Forward would use.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compose_version: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub attachment_info: Vec<Option<AttachmentInfo>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -752,6 +755,7 @@ impl Mailbox {
         Ok(ReaderMessage {
             pictures,
             can_reply_all: false,
+            compose_version: None,
             web_links: if message.folder == "drafts"
                 || message.labels.iter().any(|s| s == "spoke:body-unavailable")
             {
@@ -764,7 +768,7 @@ impl Mailbox {
         })
     }
 
-    fn file_info(&self, message: &Message) -> Result<Vec<Option<AttachmentInfo>>> {
+    pub(crate) fn file_info(&self, message: &Message) -> Result<Vec<Option<AttachmentInfo>>> {
         if message.attachments.is_empty() {
             return Ok(Vec::new());
         }

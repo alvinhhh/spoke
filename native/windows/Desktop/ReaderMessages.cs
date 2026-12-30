@@ -43,3 +43,40 @@ internal sealed record ReaderMessages(Message[] Items, int Newest, ReaderBody?[]
         return new(messages, newest, bodies);
     }
 }
+
+// Reader actions name the displayed letter. A list row has no message ID, so
+// keep its change cursor until we can verify a thread read against that row.
+internal sealed record ComposeTarget(ThreadKey Thread, ComposeSource? Source, bool CanReplyAll, long? ListVersion = null)
+{
+    // A hidden reader may still hold the previous visit. A visible reader
+    // that is loading or has unseen mail cannot use the list as a fallback.
+    internal static ComposeTarget? Select(ThreadKey key, bool useReader, ComposeTarget? reader, bool unseen, long? listVersion)
+    {
+        if (useReader) return !unseen && reader?.Thread == key ? reader : null;
+        return listVersion.HasValue ? new(key, null, false, listVersion) : null;
+    }
+
+    internal static ComposeTarget? Rendered(ThreadKey key, Message[] messages, int newest)
+    {
+        if (newest < 0) return null;
+        var message = messages[newest];
+        if (message.Folder == "drafts" || string.IsNullOrWhiteSpace(message.Id) ||
+            (message.AccountId, message.ThreadId) != (key.AccountId, key.ThreadId)) return null;
+        return new(key, new(message.Id, message.ComposeVersion), MailShortcuts.CanReplyAll(message));
+    }
+
+    internal async Task<ComposeTarget> Resolve(Mail mail, CancellationToken ct)
+    {
+        if (Source != null) return this;
+        if (ListVersion is not long since) throw new MailException("replyTargetChanged");
+        Message[] messages;
+        try { messages = await mail.Thread(Thread, ct); }
+        catch (MailException e) when (e.Code == "unavailable") { throw new MailException("replyTargetChanged"); }
+        // Check after reading. A delivery before or during the read must not
+        // become the target. Later changes are checked atomically by the engine.
+        var changes = await mail.Changes(since);
+        ct.ThrowIfCancellationRequested();
+        if (changes.Version < since || changes.AffectsMessages(Thread)) throw new MailException("replyTargetChanged");
+        return Rendered(Thread, messages, ReaderMessages.NewestIndex(messages)) ?? throw new MailException("replyTargetChanged");
+    }
+}

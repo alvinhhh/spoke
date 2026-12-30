@@ -1,5 +1,8 @@
 package org.spoke.mail
 
+import android.os.SystemClock
+import android.view.InputDevice
+import android.view.KeyEvent
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -288,6 +291,52 @@ class ConversationActionsScreenTest {
         done().assertIsDisplayed().performClick()
         rule.waitForIdle()
         assertEquals(Json.encodeToJsonElement(listOf(key)), archiveRequests().single()["keys"])
+    }
+
+    @Test fun aHeldReplyLeadsToUnseenMailBeforeReplying() {
+        lateinit var held: () -> Boolean
+        checkReplyAfterArrival({ held = button("Reply").fetchSemanticsNode().config[SemanticsActions.OnClick].action!! }) {
+            rule.runOnIdle { held() }
+        }
+    }
+
+    @Test fun forwardOverUnseenMailLeadsThereInsteadOfDoingNothing() {
+        checkReplyAfterArrival { button("Forward").assertIsEnabled().performTouchInput { click() } }
+    }
+
+    @Test fun theReplyKeyLeadsToUnseenMailBeforeReplying() {
+        checkReplyAfterArrival {
+            activity.onActivity {
+                val now = SystemClock.uptimeMillis()
+                it.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_R, 0, 0, 3, 0, 0, InputDevice.SOURCE_KEYBOARD))
+            }
+        }
+    }
+
+    private fun checkReplyAfterArrival(hold: () -> Unit = {}, act: () -> Unit) {
+        open { deliver(thread(key).last().copy(body = (1..70).joinToString("\n") { "Existing message line $it" })) }
+        hold()
+        rule.runOnIdle {
+            fake.deliver(fake.thread(key).last().copy(id = "unseen-arrival", at = NOW + 1, body = "New arrival body"))
+        }
+        ShadowLooper.idleMainLooper(3000, TimeUnit.MILLISECONDS)
+        rule.waitForIdle()
+        rule.runOnIdle { assertTrue(vm.visit!!.hasNewMessage) }
+        act()
+        rule.waitForIdle()
+        assertTrue(fake.operations("beginReply").isEmpty() && fake.operations("compose").isEmpty())
+        rule.onNodeWithText("New arrival body").assertIsDisplayed()
+        rule.onNodeWithText("This conversation changed. Check the latest message.").assertIsDisplayed()
+        rule.runOnIdle {
+            assertNull(vm.editor)
+            assertFalse(vm.visit!!.hasNewMessage)
+            assertFalse(vm.visit!!.showLatest)
+        }
+        button("Reply").performTouchInput { click() }
+        rule.waitForIdle()
+        assertRequest("beginReply", "reply")
+        assertEquals(Json.encodeToJsonElement(fake.composeSource(key)), fake.operations("beginReply").single()["expectedSource"])
+        rule.runOnIdle { assertNotNull(vm.editor) }
     }
 
     @Test fun summaryConsentDoesNotFollowTheSameThreadIntoANewVisit() {

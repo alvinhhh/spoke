@@ -22,7 +22,7 @@ mod sample;
 mod snippets;
 
 use online::SyncMode;
-pub use request::{Mode, ReplyAccess, Request, ServerPassword};
+pub use request::{ComposeSource, Mode, ReplyAccess, Request, ServerPassword};
 use serde::Serialize;
 use serde_json::{Value, json};
 pub use spoke_model as model;
@@ -61,6 +61,8 @@ pub enum Error {
     EmptyReply,
     #[error("loadBeforeForward")]
     LoadBeforeForward,
+    #[error("replyTargetChanged")]
+    ReplyTargetChanged,
     #[error("conflict")]
     Conflict,
     #[error("uncertain")]
@@ -915,12 +917,14 @@ impl Engine {
                 thread_id,
                 mode,
                 sender,
+                expected_source,
             } => {
-                return value(&compose::compose(
+                return value(&compose::compose_from(
                     state.store.mailbox(&account_id)?,
                     thread_id,
                     mode,
                     sender.as_deref(),
+                    expected_source.as_ref(),
                     clock,
                 )?);
             }
@@ -929,12 +933,14 @@ impl Engine {
                 thread_id,
                 mode,
                 sender,
+                expected_source,
             } => {
                 return value(&compose::begin_reply(
                     state.store.mailbox(&account_id)?,
                     thread_id,
                     mode,
                     sender.as_deref(),
+                    expected_source.as_ref(),
                     clock,
                 )?);
             }

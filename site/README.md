@@ -29,6 +29,8 @@ Publish a stable [GitHub release](https://github.com/alvinhhh/spoke/releases) wi
 | Android arm64 | `Spoke-<major>.<minor>.<patch>-android-arm64.apk` |
 | iOS | Once Spoke Mail is available, put `[App Store](https://apps.apple.com/app/id6853884849)` on its own line in the release notes. Regional links to the same listing also work. Omit tracking parameters. |
 
+For each Windows download, the site links to `notices/windows/ThirdPartyNotices.txt` at the selected release tag. Verify that it matches the file in both packages. **Accept and download** opens the selected file on GitHub. The site doesn’t save the choice. Direct links to GitHub assets skip this dialog.
+
 Windows downloads carry an **Unsigned** label. When both Windows packages are signed, remove `data-notice` from the Windows row and update the installation note on the support page.
 
 The homepage checks the browser’s platform locally. It offers the DMG on macOS, the installer on Windows, the APK on Android and the App Store listing on iPhone or iPad. If only a ZIP is available, the button selects it. The button shows the build’s processor architecture so visitors can check compatibility. **All downloads** lists the other formats and platforms.

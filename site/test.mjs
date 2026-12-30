@@ -140,14 +140,25 @@ try {
     }
     await click('.slide');
     await key('ArrowLeft');
-    assert.equal(await $('dialog img').getAttribute('src'), url + '/images/' + shots.at(-1)[0] + '.webp');
+    assert.equal(await $('.lightbox img').getAttribute('src'), url + '/images/' + shots.at(-1)[0] + '.webp');
     await key('ArrowRight');
     await key('Escape');
-    assert.ok(await $('dialog').isHidden());
+    assert.ok(await $('.lightbox').isHidden());
   }
   const guide = 'https://github.com/alvinhhh/spoke/blob/main/docs/build.md#windows';
   const sourceZip = 'https://github.com/alvinhhh/spoke/archive/refs/heads/main.zip';
   const heroHref = () => $('#get-spoke').getAttribute('href');
+  const reviewWindows = async (trigger, tag, target) => {
+    assert.equal(await trigger.getAttribute('aria-haspopup'), 'dialog');
+    assert.equal(await trigger.getAttribute('href'), null);
+    await trigger.click();
+    assert.ok(await $('#windows-download').isVisible());
+    assert.equal(await $('#windows-download button').evaluate(b => b === document.activeElement), true);
+    assert.ok((await $('#windows-file').textContent()).includes(tag));
+    assert.equal(await $('#windows-terms a').getAttribute('href'),
+      'https://raw.githubusercontent.com/alvinhhh/spoke/refs/tags/' + tag + '/notices/windows/ThirdPartyNotices.txt');
+    assert.equal(await $('#windows-download .primary').getAttribute('href'), target);
+  };
   const checkSource = async () => {
     assert.equal(await heroHref(), sourceZip);
     assert.match(await $('#get-spoke').textContent(), /Download source code.*ZIP · Build required/);
@@ -160,10 +171,22 @@ try {
   if (live) {
     assert.ok(releaseResponse.ok(), 'GitHub release list unavailable');
     const published = selectDownloads(await releaseResponse.json());
-    if (Object.keys(published).length) assert.equal(await heroHref(), published.windows?.links[0]?.href ?? guide);
+    if (published.windows) {
+      await reviewWindows($('#get-spoke'), published.windows.tag, published.windows.links[0].href);
+      await key('Escape');
+    } else if (Object.keys(published).length) assert.equal(await heroHref(), guide);
     else await checkSource();
-    const expected = Object.values(published).flatMap(x => x.links.map(a => a.href));
-    assert.deepEqual((await $('.package').evaluateAll(nodes => nodes.map(a => a.href))).sort(), expected.sort());
+    assert.equal(await $('.package').count(), Object.values(published).flatMap(x => x.links).length);
+    for (const [platform, {tag, links}] of Object.entries(published)) {
+      const controls = $('[data-os="' + platform + '"] .package');
+      assert.equal(await controls.count(), links.length);
+      for (const [i, file] of links.entries()) {
+        if (platform === 'windows') {
+          await reviewWindows(controls.nth(i), tag, file.href);
+          await click('#windows-download button');
+        } else assert.equal(await controls.nth(i).getAttribute('href'), file.href);
+      }
+    }
     assert.ok(await $('#retry').isHidden());
   } else {
     assert.equal(await $('.build-links a[href*="build.md"]').count(), 4);
@@ -190,23 +213,36 @@ try {
     await click('#retry');
     await $('.package').first().waitFor();
     assert.equal(await $('.package').count(), 6);
-    assert.equal(await heroHref(), build.assets[2].browser_download_url);
     assert.match(await $('#get-spoke').textContent(), /Download for Windows.*x64 · Installer · Unsigned/);
     assert.match(await $('[data-os="windows"] small').textContent(), /Unsigned/);
     assert.equal(await $('.package[aria-label*="Unsigned"]').count(), 2);
     assert.equal(await $('#other-builds').getAttribute('href'), '#downloads');
-    assert.equal(await $('[data-os="windows"] .package').last().getAttribute('href'), build.assets[3].browser_download_url);
+    await reviewWindows($('#get-spoke'), build.tag_name, build.assets[2].browser_download_url);
+    assert.match(await $('#windows-file').textContent(), /Installer.*Unsigned/);
+    await key('Escape');
+    assert.ok(await $('#get-spoke').evaluate(b => b === document.activeElement));
+    await reviewWindows($('[data-os="windows"] .package').last(), build.tag_name, build.assets[3].browser_download_url);
+    assert.match(await $('#windows-file').textContent(), /Portable ZIP.*Unsigned/);
+    await click('#windows-download button');
+    await page.waitForFunction(() => !document.querySelector('#windows-download .primary').hasAttribute('href'));
+    assert.ok(await $('[data-os="windows"] .package').last().evaluate(b => b === document.activeElement));
     assert.equal(await $('[data-os="android"] .package').getAttribute('href'), build.assets[4].browser_download_url);
     assert.ok(await $('#retry').isHidden());
     const destinations = build.assets.map(asset => asset.browser_download_url);
     destinations.splice(4, 0, 'https://apps.apple.com/us/app/spoke-mail/id6853884849');
     for (const [index, target] of destinations.entries()) {
+      let action = $('.package').nth(index);
+      if (index === 2 || index === 3) {
+        await reviewWindows(action, build.tag_name, target);
+        action = $('#windows-download .primary');
+      }
       await page.route(target, route => route.fulfill({status:204}), {times:1});
       const [request] = await Promise.all([
-        page.waitForRequest(target), $('.package').nth(index).click(),
+        page.waitForRequest(target), action.click(),
       ]);
       assert.ok(request.isNavigationRequest());
       assert.equal((await request.allHeaders()).referer, undefined);
+      assert.ok(await $('#windows-download').isHidden());
     }
     // A failed refresh leaves the open page usable. A successful withdrawal removes the links.
     releaseList = {message: 'Unavailable'};
@@ -214,11 +250,29 @@ try {
     await click('nav [href="#downloads"]');
     await $('#retry').waitFor();
     assert.match(await $('#release-status').textContent(), /last check/);
-    assert.equal(await heroHref(), build.assets[2].browser_download_url);
+    await reviewWindows($('#get-spoke'), build.tag_name, build.assets[2].browser_download_url);
+    await key('Escape');
     assert.equal(await $('.package').count(), 6);
-    releaseList = [];
-    await click('#retry');
+    // An unchanged release keeps the exact choice open. Withdrawal cancels the pending download.
+    for (const releases of [[build], []]) {
+      let reply;
+      const waiting = new Promise(resolve => { reply = resolve; });
+      await page.route(releasesURL, route => reply(route), {times:1});
+      if (!releases.length) await page.clock.setFixedTime(new Date(Date.now() + 720_000));
+      await Promise.all([page.waitForRequest(releasesURL), click(releases.length ? '#retry' : 'nav [href="#downloads"]')]);
+      const route = await waiting;
+      await reviewWindows($('#get-spoke'), build.tag_name, build.assets[2].browser_download_url);
+      await route.fulfill({json: releases, headers: {'access-control-allow-origin': '*'}});
+      await page.waitForFunction(() => !document.querySelector('#release-status').textContent.startsWith('Checking'));
+      if (releases.length) {
+        assert.ok(await $('#windows-download').isVisible());
+        await key('Escape');
+      }
+    }
     await $('.package').first().waitFor({state:'detached'});
+    assert.ok(await $('#windows-download').isHidden());
+    assert.equal(await $('#get-spoke').getAttribute('aria-haspopup'), null);
+    releaseList = [];
     await checkSource();
     assert.ok(await $('#retry').isHidden());
   }
@@ -298,6 +352,11 @@ try {
       ['Linux', 0, 1000, build.assets, 'all'],
     ]) {
       releaseList = [{...build, assets: files}];
+      if (platform === 'Windows') {
+        const tag_name = 'v1.2.3';
+        releaseList = [{...build, tag_name, assets: files.map(asset => ({...asset,
+          browser_download_url: asset.browser_download_url.replace(build.tag_name, tag_name)}))}];
+      }
       const tab = await context.newPage();
       tab.on('pageerror', err => errors.push(err.message));
       await tab.setViewportSize({width, height: 844});
@@ -313,13 +372,21 @@ try {
       const href = expected === 'store' ? 'https://apps.apple.com/us/app/spoke-mail/id6853884849'
         : expected === 'guide' ? guide.replace('#windows', '#android')
         : expected === 'all' ? '#downloads' : build.assets[expected].browser_download_url;
-      await tab.waitForFunction(target => document.querySelector('#get-spoke').getAttribute('href') === target, href);
+      if (platform === 'Windows') {
+        await tab.locator('button#get-spoke').click();
+        assert.equal(await tab.locator('#windows-download .primary').getAttribute('href'), href.replace('v1.0.0','v1.2.3'));
+        assert.match(await tab.locator('#windows-terms a').getAttribute('href'), /\/v1\.2\.3\//);
+        assert.ok(await tab.locator('#windows-download').evaluate(d => d.scrollWidth <= d.clientWidth));
+        const report = await new AxeBuilder({page:tab}).withTags(['wcag2a','wcag2aa','wcag21aa','wcag22aa']).analyze();
+        for (const v of report.violations) errors.push([width,v.id,v.nodes.map(n=>[n.target,n.failureSummary])]);
+        await tab.keyboard.press('Escape');
+      } else await tab.waitForFunction(target => document.querySelector('#get-spoke').getAttribute('href') === target, href);
       await tab.evaluate(() => document.fonts.ready);
       const label = await tab.locator('#get-spoke').textContent();
       assert.equal(label.includes('Unsigned'), platform === 'Windows');
       assert.equal(checks - initial, expected === 'all' ? 0 : 1, platform);
       assert.equal(await tab.locator('.actions [href="#downloads"]').count(), 1);
-      assert.ok(await tab.locator('.actions a').evaluateAll(links =>
+      assert.ok(await tab.locator('.actions .button').evaluateAll(links =>
         links.every(link => link.scrollWidth <= link.clientWidth + 1 && link.scrollHeight <= link.clientHeight + 1)));
       await tab.close();
     }

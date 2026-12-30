@@ -177,10 +177,19 @@
     <a href="/notices.txt">Licenses</a>
     <a href="https://github.com/alvinhhh/spoke" aria-label="Spoke on GitHub">{{github}}</a>
   </footer>
-  <dialog aria-label="Expanded screenshot">
+  <dialog class="lightbox" aria-label="Expanded screenshot">
     <button aria-label="Close screenshot" autofocus>{{close}}</button>
     <img alt="">
     <div><button aria-label="Previous screenshot">{{left}}</button><span aria-live="polite"></span><button aria-label="Next screenshot">{{right}}</button></div>
+  </dialog>
+  <dialog id="windows-download" aria-labelledby="windows-title" aria-describedby="windows-file windows-terms">
+    <h2 id="windows-title">Spoke for Windows</h2>
+    <p id="windows-file"></p>
+    <p id="windows-terms">Spoke uses the Apache 2.0 license. The included Microsoft components have separate <a target="_blank" rel="noopener noreferrer">license terms for use and redistribution{{external}}</a>.</p>
+    <div>
+      <button class="button" autofocus>Cancel</button>
+      <a class="button primary">Accept and download</a>
+    </div>
   </dialog>
 </body>
 </html>

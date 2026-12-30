@@ -180,7 +180,7 @@ sample.addEventListener('keydown', event => {
 });
 
 // Screenshot navigation shares position between the page and its full-size view.
-const dialog = $('dialog');
+const dialog = $('.lightbox');
 const slide = $('.slide');
 const photo = $('.slide img');
 const options = $$('.switcher button');
@@ -207,9 +207,9 @@ function show() {
   $('#progress').textContent = (position + 1) + ' / ' + collection.length;
   options.forEach(tab => tab.setAttribute('aria-pressed', String(tab.dataset.platform === platform)));
   if (dialog.open) {
-    $('dialog img').src = photo.src;
-    $('dialog img').alt = photo.alt;
-    $('dialog div span').textContent = label + ' · ' + title;
+    $('.lightbox img').src = photo.src;
+    $('.lightbox img').alt = photo.alt;
+    $('.lightbox div span').textContent = label + ' · ' + title;
   }
 }
 function advance(delta) {
@@ -222,15 +222,15 @@ $$('[data-platform]').forEach(tab => tab.addEventListener('click', () => {
   position = 0;
   show();
 }));
-$('.previous').onclick = $('#back').onclick = $('dialog div button:first-child').onclick = () => advance(-1);
-$('.following').onclick = $('#forward').onclick = $('dialog div button:last-child').onclick = () => advance(1);
+$('.previous').onclick = $('#back').onclick = $('.lightbox div button:first-child').onclick = () => advance(-1);
+$('.following').onclick = $('#forward').onclick = $('.lightbox div button:last-child').onclick = () => advance(1);
 slide.addEventListener('click', event => {
   if (event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
   event.preventDefault();
   dialog.showModal();
   show();
 });
-$('dialog > button').onclick = () => dialog.close();
+$('.lightbox > button').onclick = () => dialog.close();
 dialog.onclick = event => { if (event.target === dialog) dialog.close(); };
 for (const scope of [$('.apps'), dialog]) {
   scope.addEventListener('keydown', e => {
@@ -245,7 +245,7 @@ for (const scope of [$('.apps'), dialog]) {
     } else advance(step);
   });
   let touch;
-  const surface = scope === dialog ? $('dialog img') : slide;
+  const surface = scope === dialog ? $('.lightbox img') : slide;
   surface.addEventListener('touchstart', e => { touch = e.touches.length === 1 ? e.touches[0] : null; }, {passive:true});
   surface.addEventListener('touchend', e => {
     if (!touch) return;
@@ -303,17 +303,49 @@ const platforms = $$('.build-links [data-os]').map(row => ({
 
 const device = detectOS(navigator);
 const suggested = platforms.find(item => item.id === device);
-const mainLink = $('#get-spoke');
+let mainLink = $('#get-spoke');
 const other = $('#other-builds');
 const source = $('#source-zip');
 const downloadIcon = mainLink.querySelector('.i-download');
 const externalIcon = $('.release-links .i-external');
 const githubIcon = other.querySelector('.i-github');
 
+const windowsDialog = $('#windows-download');
+const accept = $('#windows-download .primary');
+const terms = $('#windows-terms a');
+$('#windows-download button').onclick = accept.onclick = () => windowsDialog.close();
+windowsDialog.onclose = () => {
+  if (windowsDialog.open) return;
+  accept.removeAttribute('href');
+  terms.removeAttribute('href');
+};
+
+function downloadControl(platform, build, file) {
+  if (platform.id !== 'windows' || !file) {
+    const link = document.createElement('a');
+    link.href = file?.href ?? platform.guide.href;
+    return link;
+  }
+  const button = document.createElement('button');
+  button.setAttribute('aria-haspopup', 'dialog');
+  button.onclick = () => {
+    $('#windows-file').textContent = [file.label, build.tag, platform.arch, platform.warning].filter(Boolean).join(' · ');
+    terms.href = 'https://raw.githubusercontent.com/alvinhhh/spoke/refs/tags/' + build.tag + '/notices/windows/ThirdPartyNotices.txt';
+    accept.href = file.href;
+    windowsDialog.showModal();
+  };
+  return button;
+}
+
 function showSuggestion(builds) {
   if (!suggested) return;
   const { name, arch, logo, guide, warning } = suggested;
   const file = builds[device]?.links[0];
+  const control = downloadControl(suggested, builds[device], file);
+  control.id = mainLink.id;
+  control.className = mainLink.className;
+  mainLink.replaceWith(control);
+  mainLink = control;
   const label = document.createElement('span');
   if (!Object.keys(builds).length) {
     label.textContent = 'Download source code';
@@ -337,23 +369,28 @@ function showSuggestion(builds) {
   } else if (file) {
     label.textContent = 'View on the App Store';
   }
-  mainLink.href = file?.href ?? guide.href;
   mainLink.replaceChildren(logo.cloneNode(true), label,
     (file?.size ? downloadIcon : externalIcon).cloneNode(true));
 }
 
+let displayed = {};
 function renderDownloads(builds) {
-  showSuggestion(builds);
-  for (const {id, name, arch, detail, actions, guide, warning} of platforms) {
+  // A check that returns the same files should leave keyboard focus and any open prompt alone.
+  const changed = id => JSON.stringify(displayed[id]) !== JSON.stringify(builds[id]);
+  if (windowsDialog.open && changed('windows')) windowsDialog.close();
+  if (!Object.keys(displayed).length || !Object.keys(builds).length || changed(device)) showSuggestion(builds);
+  for (const platform of platforms) {
+    const {id, name, arch, detail, actions, guide, warning} = platform;
+    if (!changed(id)) continue;
     const build = builds[id];
     detail.textContent = [arch, build?.tag, build && warning].filter(Boolean).join(' · ');
     if (!build) {
       actions.replaceChildren(guide);
       continue;
     }
-    const links = build.links.map(({label, href, size}) => {
-      const link = document.createElement('a');
-      link.href = href;
+    const links = build.links.map(file => {
+      const {label, href, size} = file;
+      const link = downloadControl(platform, build, file);
       link.className = 'package';
       link.setAttribute('aria-label', size ? ['Download', name, label, warning].filter(Boolean).join(' ') : 'View Spoke on the App Store');
       if (size) link.title = href.split('/').pop() + ' · ' + (size / 1e6).toFixed(1) + ' MB';
@@ -362,6 +399,7 @@ function renderDownloads(builds) {
     });
     actions.replaceChildren(...links);
   }
+  displayed = builds;
 }
 
 let nextCheck = 0;

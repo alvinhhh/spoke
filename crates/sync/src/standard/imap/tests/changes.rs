@@ -97,10 +97,10 @@ fn a_change_to_mail_that_is_gone_is_not_reported_as_done() {
     for caps in [MODERN, BASIC] {
         let server = with_mail(caps);
         let before = state(&server);
-        for place in [
-            id("INBOX", 11, 9),
-            id("INBOX", 12, 2),
-            id("Elsewhere", 11, 2),
+        for (place, expected) in [
+            (id("INBOX", 11, 9), Error::NotFound),
+            (id("INBOX", 12, 2), Error::Conflict),
+            (id("Elsewhere", 11, 2), Error::NotFound),
         ] {
             for op in [
                 Mutation::Star { value: true },
@@ -108,13 +108,13 @@ fn a_change_to_mail_that_is_gone_is_not_reported_as_done() {
                 Mutation::Read { value: true },
                 label("Work", true),
             ] {
-                assert_eq!(change(&server, &place, &op), Err(Error::NotFound));
+                assert_eq!(change(&server, &place, &op), Err(expected));
             }
             for op in [Mutation::Archive, to("inbox")] {
                 let result = change(&server, &place, &op);
                 // Without a safe move there is no need to look for the message.
                 let refused = caps == BASIC && result == Err(Error::Unsupported);
-                assert!(refused || result == Err(Error::NotFound), "{result:?}");
+                assert!(refused || result == Err(expected), "{result:?}");
             }
         }
         assert_eq!(state(&server), before);
@@ -381,10 +381,10 @@ fn concurrent_archive_creation_needs_a_confirmed_role_and_unchanged_source() {
                 _ => s.folder("INBOX").validity += 1,
             }),
         ));
-        let expected = if change < 2 {
-            Error::Unsupported
-        } else {
-            Error::NotFound
+        let expected = match change {
+            2 => Error::NotFound,
+            3 => Error::Conflict,
+            _ => Error::Unsupported,
         };
         assert_eq!(archive_checked(Connection::new(&server)), Err(expected));
         assert!(server.borrow().meanwhile.is_none());
@@ -768,7 +768,7 @@ fn presence_reads_only_uid_and_flags_and_requires_a_complete_answer() {
     for prefix in ["SELECT", "LIST", "STATUS"] {
         assert_eq!(sent(&server, prefix), 0);
     }
-    assert_eq!(check(&id("INBOX", 99, 2)), Ok(false));
+    assert_eq!(check(&id("INBOX", 99, 2)), Err(Error::Conflict));
     assert_eq!(check(&id("Elsewhere", 11, 2)), Ok(false));
     assert_eq!(sent(&server, "UID FETCH"), 1);
     assert_eq!(check(&id("INBOX", 11, 9)), Ok(false));
@@ -781,6 +781,18 @@ fn presence_reads_only_uid_and_flags_and_requires_a_complete_answer() {
         present(Untouched, "ada", "pw", "invalid"),
         Err(Error::Invalid)
     );
+}
+
+#[test]
+fn renumbered_source_is_not_proof_of_a_move() {
+    let server = with_mail(MODERN);
+    server.borrow_mut().folder("INBOX").validity += 1;
+    let before = state(&server);
+    for op in [Mutation::Archive, Mutation::Trash, to("sent")] {
+        assert_eq!(guarded(&server, &op, TWO), Err(Error::Conflict));
+    }
+    assert_eq!(state(&server), before);
+    assert_eq!(sent(&server, "UID "), 0);
 }
 
 #[test]

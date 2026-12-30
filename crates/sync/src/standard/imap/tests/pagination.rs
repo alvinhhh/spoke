@@ -324,10 +324,16 @@ fn inbox_status_recovers_during_a_long_archive_backfill() {
     }
     let newest = server.borrow_mut().deliver("INBOX", "New arrival");
     let inbox = id("INBOX", 11, newest);
-    for _ in 0..4 {
+    for round in 0..4 {
         let (ids, _) = store.call(Connection::new(&server), 1, false).unwrap();
         assert!(!store.done);
+        let inventory = Inventory::read(store.cursor.as_deref().unwrap());
+        if round == 0 {
+            // The connection recovered but this page skipped the source.
+            assert_eq!(inventory.same_generation(&inbox), None);
+        }
         if ids.first() == Some(&inbox) {
+            assert_eq!(inventory.same_generation(&inbox), Some(true));
             break;
         }
     }

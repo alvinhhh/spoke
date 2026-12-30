@@ -9,8 +9,17 @@ pub struct Inventory {
     version: u8,
     #[serde(default)]
     pub complete: Vec<String>,
+    #[serde(rename = "f", default)]
+    folders: Vec<Generation>,
     #[serde(rename = "g", default)]
     gone: Vec<Gone>,
+}
+
+#[derive(serde::Deserialize)]
+struct Generation {
+    #[serde(rename = "n")]
+    name: String,
+    seen: Option<u32>,
 }
 
 impl Inventory {
@@ -18,12 +27,21 @@ impl Inventory {
         let mut inventory: Self = serde_json::from_str(cursor).unwrap_or_default();
         if inventory.version != super::cursor::VERSION {
             inventory.gone.clear();
+            inventory.folders.clear();
         }
         inventory
     }
 
     pub fn has_retirements(&self) -> bool {
         !self.gone.is_empty()
+    }
+
+    /// A missing STATUS or a folder omitted from LIST cannot prove that a
+    /// cached UID still belongs to the same mailbox generation.
+    pub fn same_generation(&self, id: &str) -> Option<bool> {
+        let place = Place::read(id).ok()?;
+        let seen = self.folders.iter().find(|f| f.name == place.name)?.seen?;
+        (seen != 0).then_some(seen == place.validity)
     }
 
     /// The caller must independently compare cached content. The checkpoint

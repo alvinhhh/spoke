@@ -105,10 +105,7 @@ pub(super) fn message<S: Read + Write>(
     let listed = folders::arrange(session.list()?);
     let folder = listed.into_iter().find(|m| m.name == place.name);
     // A partial LIST or an uncoded refusal is not evidence of deletion.
-    // EXAMINE can still establish that the old UID is no longer valid.
-    if session.open(&place.name, false)??.validity != place.validity {
-        return Err(Error::NotFound);
-    }
+    change::open(&mut session, &place, false)?;
     let folder = folder.ok_or(Error::Forbidden)?.folder;
     let (status, mut items) = Source::items(&mut session, &place.uid.to_string())?;
     accept(status, Error::Server)?;
@@ -164,7 +161,7 @@ pub(super) fn present<S: Read + Write>(
 /// After a move, `None` means that the server did not confirm the new ID. The old one is
 /// no longer valid. The next pages remove it and return the message under the new one.
 ///
-/// `NotFound` means that the ID no longer refers to a message, and nothing changed.
+/// `NotFound` means the source is missing. A renumbered mailbox returns `Conflict`.
 /// `Unsupported` means that the server cannot do this safely, or cannot keep it.
 /// After `Ambiguous` the change may have been made. A `Conflict` can mean a copy
 /// was made but the source survived. Do not retry that move automatically.

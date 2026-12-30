@@ -461,7 +461,7 @@ pub(super) fn commit_page(
 ) -> Result<(usize, u32)> {
     let m = state.store.mailbox_mut(id)?;
     let was_incomplete = m.get::<bool>("incomplete")?.unwrap_or(!m.account.sample);
-    let touched = if more && m.account.provider == Provider::Imap {
+    let touched = if m.account.provider == Provider::Imap {
         let inventory = page
             .next
             .as_deref()
@@ -472,8 +472,9 @@ pub(super) fn commit_page(
         m.apply_imap_inventory(
             page,
             cursor,
-            &inventory.complete,
-            inventory.has_retirements().then_some(&replaces),
+            more.then_some(&inventory.complete),
+            (more && inventory.has_retirements()).then_some(&replaces),
+            &|uid| inventory.same_generation(uid),
         )?
     } else {
         m.apply_sync(page, cursor, !more)?

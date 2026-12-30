@@ -398,6 +398,7 @@ pub(crate) fn finish(
     touched: &mut BTreeSet<String>,
     covered: Option<&[String]>,
     end_of_pass: bool,
+    may_merge: impl Fn(&str) -> bool,
 ) -> Result<()> {
     let checks = db
         .prepare_cached(
@@ -417,11 +418,14 @@ pub(crate) fn finish(
     // cannot make a second, conflicting pair appear unique.
     let mut plans = Vec::new();
     for (uid, seq, folder, prior, passes) in checks {
-        if covered.is_some_and(|folders| !folders.contains(&folder)) {
+        let verified = may_merge(&uid);
+        if covered.is_some_and(|folders| !verified || !folders.contains(&folder)) {
             continue;
         }
         let m = load(db, &uid)?.ok_or(Error::Storage)?;
-        let replacement = if prior {
+        // A complete listing can lose a folder altogether. Retire the old
+        // change after the usual two passes without acting on a lookalike.
+        let replacement = if prior || !verified {
             None
         } else {
             candidate(db, &m, &folder)?

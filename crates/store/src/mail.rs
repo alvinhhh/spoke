@@ -420,10 +420,11 @@ enum PageSource<'a> {
         cursor: &'a str,
         complete: bool,
     },
-    PartialImap {
+    Imap {
         cursor: &'a str,
-        folders: &'a [String],
+        folders: Option<&'a [String]>,
         supersedes: Option<Supersedes<'a>>,
+        same_generation: &'a dyn Fn(&str) -> Option<bool>,
     },
 }
 
@@ -520,27 +521,30 @@ impl Mailbox {
         state: &str,
         folders: &[String],
     ) -> Result<Vec<String>> {
-        self.apply_imap_inventory(page, state, folders, None)
+        self.apply_imap_inventory(page, state, Some(folders), None, &|_| Some(true))
     }
 
     /// During a UIDVALIDITY reset the adapter can identify retired UIDs.
-    /// A new UID alone never authorizes discarding the old message.
+    /// A new UID alone never authorizes discarding the old message. A
+    /// complete pass covers every folder, so it needs no list of destinations.
     pub fn apply_imap_inventory(
         &mut self,
         page: &Page,
         state: &str,
-        folders: &[String],
+        folders: Option<&[String]>,
         supersedes: Option<Supersedes<'_>>,
+        same_generation: &dyn Fn(&str) -> Option<bool>,
     ) -> Result<Vec<String>> {
         if self.account.provider != spoke_model::Provider::Imap {
             return Err(Error::WrongAccount);
         }
         self.apply_page(
             page,
-            PageSource::PartialImap {
+            PageSource::Imap {
                 cursor: state,
                 folders,
                 supersedes,
+                same_generation,
             },
         )
     }
@@ -548,9 +552,13 @@ impl Mailbox {
     fn apply_page(&mut self, page: &Page, source: PageSource<'_>) -> Result<Vec<String>> {
         #[cfg(feature = "benchmark")]
         let start = std::time::Instant::now();
-        let supersedes = match source {
-            PageSource::PartialImap { supersedes, .. } => supersedes,
-            _ => None,
+        let (supersedes, same_generation) = match source {
+            PageSource::Imap {
+                supersedes,
+                same_generation,
+                ..
+            } => (supersedes, Some(same_generation)),
+            _ => (None, None),
         };
         let (checkpoint, covered, end_of_pass, incomplete) = match source {
             PageSource::Import(checkpoint) => (checkpoint, Some(&[][..]), false, None),
@@ -567,13 +575,13 @@ impl Mailbox {
                 Some(!complete),
             ),
             // The end of an IMAP listing pass can still leave other folders incomplete.
-            PageSource::PartialImap {
+            PageSource::Imap {
                 cursor, folders, ..
             } => (
                 Some(("sync", cursor)),
-                Some(folders),
+                folders,
                 page.next.is_none(),
-                Some(true),
+                Some(folders.is_some()),
             ),
         };
         let imap = self.account.provider == spoke_model::Provider::Imap;
@@ -584,8 +592,24 @@ impl Mailbox {
         {
             tx.execute("DELETE FROM provider_matches", [])?;
         }
-        for id in &page.removed {
-            if imap && operations::moves::missing(&tx, id)? {
+        // After an expired cursor, the adapter no longer knows which UIDs it
+        // delivered. Only retire those marked for recheck once a full pass
+        // confirms a new generation and has delivered the replacements.
+        let mut retired = Vec::new();
+        if let Some(check) = same_generation.filter(|_| covered.is_none()) {
+            let mut query = tx.prepare_cached("SELECT uid FROM recheck")?;
+            for row in query.query_map([], |r| r.get::<_, String>(0))? {
+                let id = row?;
+                if check(&id) == Some(false) {
+                    retired.push(id);
+                }
+            }
+        }
+        let may_merge = |id: &str| same_generation.is_none_or(|check| check(id) == Some(true));
+        for id in page.removed.iter().chain(&retired) {
+            // Removing an obsolete UID during a rebuild says nothing about
+            // whether a pending MOVE reached its destination.
+            if imap && may_merge(id) && operations::moves::missing(&tx, id)? {
                 continue;
             }
             let existing: Option<(i64, String)> = tx
@@ -651,7 +675,7 @@ impl Mailbox {
             }
         }
         if imap && covered.is_none_or(|folders| !folders.is_empty()) {
-            operations::moves::finish(&tx, &mut touched, covered, end_of_pass)?;
+            operations::moves::finish(&tx, &mut touched, covered, end_of_pass, may_merge)?;
         }
         for tid in &touched {
             rebuild(&tx, tid)?;
@@ -1160,8 +1184,9 @@ mod checkpoint_tests {
             m.apply_imap_inventory(
                 &partial,
                 "{}",
-                &[],
+                Some(&[]),
                 Some(&|new, old| new == "new" && old == "old" && case != "other_generation"),
+                &|_| Some(true),
             )
             .unwrap();
             drop(store);

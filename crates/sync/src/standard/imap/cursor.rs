@@ -42,6 +42,10 @@ pub(super) struct Folder {
     pub new_destination: bool,
     #[serde(rename = "v", default, skip_serializing_if = "is_default")]
     pub validity: u32,
+    /// UIDVALIDITY confirmed on this page. The cached validity can survive
+    /// several pages while this folder is inaccessible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<u32>,
     #[serde(rename = "x", default, skip_serializing_if = "is_default")]
     pub next: u32,
     /// Changes up to here are known. Zero if the server does not number them.

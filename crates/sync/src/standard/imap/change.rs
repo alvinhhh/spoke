@@ -55,14 +55,18 @@ pub(super) fn present<S: Read + Write>(session: &mut Session<S>, place: &Place) 
     }
 }
 
-/// Opens the folder of a message. If the UIDs were given out again, the
-/// one in the ID could now belong to another message.
-fn open<S: Read + Write>(session: &mut Session<S>, place: &Place, write: bool) -> Result<Selected> {
+/// A new UIDVALIDITY invalidates the lookup. It does not prove the original
+/// message is gone, which would let Undo act on a copy in another folder.
+pub(super) fn open<S: Read + Write>(
+    session: &mut Session<S>,
+    place: &Place,
+    write: bool,
+) -> Result<Selected> {
     let now = session.open(&place.name, write)??;
     if now.validity == place.validity {
         Ok(now)
     } else {
-        Err(Error::NotFound)
+        Err(Error::Conflict)
     }
 }
 

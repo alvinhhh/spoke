@@ -330,6 +330,9 @@ fn a_renumbered_folder_keeps_each_message_until_its_replacement_arrives() {
             store.call(Connection::new(&server), 10, false).unwrap();
             assert_eq!(store.done, calls == 4);
             let inventory = Inventory::read(store.cursor.as_deref().unwrap());
+            for uid in old.keys() {
+                assert_eq!(inventory.same_generation(uid), Some(false));
+            }
             let visible = store.mail.values().filter(|m| {
                 !store.mail.values().any(|new| {
                     m.internet_id == new.internet_id && inventory.supersedes(&new.id, &m.id)
@@ -895,7 +898,8 @@ fn one_message_can_be_loaded_again_while_it_exists() {
         for (id, message) in &store.mail {
             assert_eq!(&load(id).unwrap(), message);
         }
-        for (name, validity, uid) in [("INBOX", 11, 10), ("INBOX", 12, 1), ("Other", 11, 1)] {
+        assert_eq!(load(&id("INBOX", 12, 1)), Err(Error::Conflict));
+        for (name, validity, uid) in [("INBOX", 11, 10), ("Other", 11, 1)] {
             assert_eq!(load(&id(name, validity, uid)), Err(Error::NotFound));
         }
         server.borrow_mut().flag("INBOX", 1, "\\Deleted", true);

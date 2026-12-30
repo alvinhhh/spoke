@@ -982,23 +982,38 @@ impl<S: Read + Write> Run<'_, S> {
         self.limited |= !more && !self.state.gone.is_empty();
         self.state.idle = !more;
         self.state.covered.clear();
-        if healthy {
-            for (folder, now) in self.state.folders.iter_mut().zip(&self.now) {
-                folder.cooldown = folder.cooldown.saturating_sub(1);
-                folder.defer_visit &= more;
-                if !now.shut
-                    && !now.due
-                    && !now.title.is_empty()
-                    && now.mark.is_some()
-                    && folder.mark == now.mark
-                    && folder.want.is_empty()
-                    && folder.stale.is_empty()
-                    && now.failed.is_empty()
-                    && !self.state.gone.iter().any(|gone| gone.name == folder.name)
-                {
-                    folder.new_destination = false;
-                    self.state.covered.push(now.title.clone());
-                }
+        for (folder, now) in self.state.folders.iter_mut().zip(&self.now) {
+            folder.seen = None;
+            if !healthy {
+                continue;
+            }
+            // STATUS can be skipped after a disconnect. A cached UIDVALIDITY
+            // alone cannot verify a MOVE source. Empty folders need no SELECT.
+            if !now.shut && !now.due {
+                folder.seen = now
+                    .mark
+                    .filter(|mark| {
+                        mark.validity == folder.validity
+                            || (mark.messages == 0
+                                && folder.have.is_empty()
+                                && folder.want.is_empty())
+                    })
+                    .map(|mark| mark.validity);
+            }
+            folder.cooldown = folder.cooldown.saturating_sub(1);
+            folder.defer_visit &= more;
+            if !now.shut
+                && !now.due
+                && !now.title.is_empty()
+                && now.mark.is_some()
+                && folder.mark == now.mark
+                && folder.want.is_empty()
+                && folder.stale.is_empty()
+                && now.failed.is_empty()
+                && !self.state.gone.iter().any(|gone| gone.name == folder.name)
+            {
+                folder.new_destination = false;
+                self.state.covered.push(now.title.clone());
             }
         }
         let text = Some(self.state.write()?);

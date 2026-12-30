@@ -131,6 +131,29 @@ final class ReaderActionFlowTests: XCTestCase {
         }
     }
 
+    func testFilingAndSnoozeDoNotHideAReplyThatArrivesDuringThePicker() async throws {
+        try await withInbox { mail, _ in
+            let row = try XCTUnwrap(mail.selectedRow)
+            let index = try XCTUnwrap(mail.rows.firstIndex { $0.id == row.id })
+            mail.presentFiling()
+            XCTAssertEqual(mail.filingKeys, [row.id])
+            mail.rows[index].unread.toggle()
+            XCTAssertEqual(mail.filingKeys, [row.id])
+            mail.rows[index].at += 1
+            XCTAssertTrue(mail.filingKeys.isEmpty)
+            mail.file(.trash, label: "Moved to Trash")
+            mail.sheet = nil
+            XCTAssertFalse(mail.hasPendingEdits)
+            mail.presentSnooze([row.id])
+            let request = try XCTUnwrap(mail.snoozeRequest)
+            mail.rows[index].count += 1
+            mail.confirmSnooze(request, until: Date(timeIntervalSinceNow: 3600))
+            XCTAssertNil(mail.sheet)
+            XCTAssertFalse(mail.hasPendingEdits)
+            XCTAssertTrue(mail.undo.isEmpty)
+        }
+    }
+
     func testSnoozePickerCannotFollowSelectionOrSubmitAgainAfterDismissal() async throws {
         try await withInbox { mail, _ in
             mail.markReadOnOpen = false
@@ -160,6 +183,39 @@ final class ReaderActionFlowTests: XCTestCase {
             XCTAssertEqual(mail.undo.count, 1)
             XCTAssertEqual(mail.selection, row.id)
             XCTAssertFalse(mail.rows.contains { $0.id == next.id })
+        }
+    }
+
+    func testListMenuStaysWithTheDisplayedMessageAndFlags() async throws {
+        try await withInbox { mail, _ in
+            mail.markReadOnOpen = false
+            let index = try XCTUnwrap(mail.rows.firstIndex { $0.accountId == "work" && $0.threadId == "quote" })
+            let row = mail.rows[index]
+            mail.rows[index].starred.toggle()
+            mail.rows[index].unread.toggle()
+            SwipeCommand.read.run(row, in: mail)
+            SwipeCommand.star.run(row, in: mail)
+            XCTAssertFalse(mail.hasPendingEdits)
+            let refreshed = mail.rows[index]
+            mail.rows[index].at += 1
+            mail.rows[index].count += 1
+            for action in SwipeCommand.allCases {
+                action.run(refreshed, in: mail)
+                XCTAssertFalse(mail.hasPendingEdits, action.title)
+                XCTAssertNil(mail.snoozeRequest, action.title)
+            }
+            mail.navigate(.inbox, account: "personal")
+            try await settle(mail)
+            SwipeCommand.trash.run(row, in: mail)
+            XCTAssertFalse(mail.hasPendingEdits)
+            XCTAssertTrue(mail.undo.isEmpty)
+            mail.navigate(.inbox, account: "work")
+            try await settle(mail)
+            let live = try XCTUnwrap(mail.rows.first { $0.id == row.id })
+            SwipeCommand.archive.run(live, in: mail)
+            try await settle(mail)
+            XCTAssertFalse(mail.rows.contains { $0.id == row.id })
+            XCTAssertEqual(mail.undo.count, 1)
         }
     }
 

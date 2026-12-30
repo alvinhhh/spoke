@@ -110,6 +110,17 @@ internal sealed partial class Workspace
         };
     }
 
+    // CheckSelection protects the keys. A sync can also add mail to the same
+    // thread. Keep the read and star direction promised by the original label.
+    private Func<Task> OnMenuRows(Entry[] rows, Func<Entry[], Task> change) => () =>
+    {
+        if (!rows.Any(r => r.Source is Row) ||
+            FilingSelection.Matches(rows.Select(r => r.Source).OfType<Row>(), Targets.Select(r => r.Source).OfType<Row>()))
+            return change(rows);
+        Notify("The conversation changed. Choose the message again.");
+        return Task.CompletedTask;
+    };
+
     private delegate MenuFlyoutItem MenuChoice(string name, Func<Task> run, string keys = "");
 
     private MenuChoice ForRows(Entry[] rows) => ForSelection(CheckSelection(rows, readerAction: true));

@@ -432,21 +432,33 @@ struct PaletteHover {
 }
 #endif
 
-// The same filing command can remain available after a refresh selects
-// another conversation. Return and a deferred sheet action must keep their target.
+// A refresh must not redirect Return or a deferred command to a different
+// conversation, a new reply, or the opposite of the displayed action.
 struct PaletteEntry: Identifiable, Equatable {
     let command: MailCommand
-    private let filingKeys: Set<MailKey>?
+    private enum Target: Equatable {
+        case mailbox
+        case rows(Workspace.ActionSelection?)
+    }
+    private let target: Target
+    private let flagLabel: String?
     var id: String { command.id }
 
-    @MainActor init(_ command: MailCommand, in model: Workspace) {
+    @MainActor init(_ command: MailCommand, in model: Workspace, selection: Workspace.ActionSelection? = nil) {
         self.command = command
-        filingKeys = command == .archive || command == .moveToInbox ? Set(model.activeKeys) : nil
+        switch command {
+        case .archive, .moveToInbox, .move, .trash, .snooze, .read, .star,
+             .reply, .replyAll, .forward, .replyFrom, .replyAllFrom, .forwardFrom, .summarize:
+            target = .rows(selection ?? model.actionSelection(for: model.activeKeys))
+        default:
+            target = .mailbox
+        }
+        flagLabel = command == .read || command == .star ? command.label(in: model) : nil
     }
 
     @MainActor func resolve(in model: Workspace) -> MailCommand? {
-        if let filingKeys, filingKeys != Set(model.activeKeys) { return nil }
-        return command
+        if case .rows(nil) = target { return nil }
+        return self == PaletteEntry(command, in: model) ? command : nil
     }
 }
 
@@ -518,9 +530,10 @@ struct Palette: View {
             commands.remove(at: index)
             commands.append(.trash)
         }
+        let selection = model.actionSelection(for: model.activeKeys)
         return commands.filter {
             $0.matches(terms, in: model, isShown: visibility($0)?.wrappedValue)
-        }.map { PaletteEntry($0, in: model) }
+        }.map { PaletteEntry($0, in: model, selection: selection) }
     }
 
     private var selectionLabel: String? {

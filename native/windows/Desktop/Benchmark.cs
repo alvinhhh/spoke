@@ -265,7 +265,7 @@ internal sealed partial class Workspace
                 if (run.Smoke && run.Scenario == "idle")
                 {
                     await CheckSearchPosition();
-                    CheckMenuSelection();
+                    await CheckMenuSelection();
                     CheckQuickActions();
                     await CheckReaderCommands();
                 }
@@ -540,13 +540,40 @@ internal sealed partial class Workspace
 
         // A sync can replace the selection while the person is choosing
         // a snooze time. Exercise the same guard the menus and chooser use.
-        private void CheckMenuSelection()
+        private async Task CheckMenuSelection()
         {
             var rows = app.Rows.Take(2).ToArray();
             if (rows.Length != 2) throw new BenchmarkStop("The sample inbox needs two rows.");
             app.Choose(rows[0]);
             var check = app.CheckSelection(app.Targets);
             if (!check()) throw new BenchmarkStop("A menu rejected its own selection.");
+            // Simulate a refresh between showing the label and invoking it.
+            // Capture the planned change without writing to the benchmark mailbox.
+            Entry[]? applied = null;
+            Task Capture(Entry[] targets) { applied = targets; return Task.CompletedTask; }
+            foreach (bool multiple in new[] { false, true })
+            {
+                if (multiple) app.Quietly(() => app.list.SelectedItems.Add(rows[1]));
+                var current = app.Targets;
+                if (current.Length != (multiple ? 2 : 1)) throw new BenchmarkStop("Unexpected menu selection.");
+                bool unread = !current.Any(r => r.Unread);
+                bool starred = !current.All(r => r.Starred);
+                var original = current.Select(r => r with { Unread = unread, Starred = starred }).ToArray();
+                applied = null;
+                await app.OnMenuRows(original, Capture)();
+                if (applied == null || ReadLabel(applied) != ReadLabel(original) || StarLabel(applied) != StarLabel(original))
+                    throw new BenchmarkStop("A menu reversed the displayed read or star action.");
+                var source = (Row)original[0].Source;
+                foreach (var previous in new[] { source with { At = source.At - 1 }, source with { Count = source.Count - 1 } })
+                {
+                    original[0] = original[0] with { Source = previous };
+                    applied = null;
+                    await app.OnMenuRows(original, Capture)();
+                    if (applied != null || !app.notice.IsOpen)
+                        throw new BenchmarkStop("A menu change included a new reply.");
+                    app.notice.IsOpen = false;
+                }
+            }
             app.Choose(rows[1]);
             if (check()) throw new BenchmarkStop("A menu followed a different selection.");
             app.notice.IsOpen = false;

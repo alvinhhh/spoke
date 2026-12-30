@@ -9,6 +9,38 @@ final class PaletteDestinationTests: XCTestCase {
         return MailCommand.palette(in: mail).filter { $0.matches(terms, in: mail) }
     }
 
+    func testDelayedActionsKeepTheirConversationAndFlagDirectionAcrossSync() {
+        let mail = Workspace()
+        let work = MailRow(accountId: "work", threadId: "quote", sender: "Maya", subject: "Estimate",
+                           preview: "", at: 2, unread: true, starred: false, count: 2,
+                           hasAttachments: false, category: "", reason: "", folder: "inbox")
+        var other = work
+        other.accountId = "personal"
+        mail.rows = [work, other]
+        mail.selection = work.id
+        let read = PaletteEntry(.read, in: mail)
+        let star = PaletteEntry(.star, in: mail)
+        let done = PaletteEntry(.archive, in: mail)
+        let reply = PaletteEntry(.reply, in: mail)
+        mail.rows[0].unread = false
+        XCTAssertNil(read.resolve(in: mail))
+        XCTAssertEqual(star.resolve(in: mail), .star)
+        mail.rows[0].starred = true
+        XCTAssertNil(star.resolve(in: mail))
+        XCTAssertEqual(done.resolve(in: mail), .archive)
+        mail.selection = other.id
+        XCTAssertNil(reply.resolve(in: mail))
+        mail.marked = [other.id, work.id]
+        for action in [MailCommand.archive, .trash, .snooze, .move, .read, .star] {
+            let entry = PaletteEntry(action, in: mail)
+            mail.rows.reverse()
+            XCTAssertEqual(entry.resolve(in: mail), action)
+            mail.rows[0].count += 1
+            XCTAssertNil(entry.resolve(in: mail))
+            XCTAssertNil(PaletteSelection.selected(entry).active(in: [PaletteEntry(action, in: mail)]))
+        }
+    }
+
     func testDoneKeepsTheMailboxVisibleWhenNewMailBlocksFiling() throws {
         let mail = Workspace()
         let row = MailRow(accountId: "work", threadId: "quote", sender: "Maya", subject: "Estimate",

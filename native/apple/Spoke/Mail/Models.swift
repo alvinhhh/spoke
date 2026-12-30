@@ -137,6 +137,19 @@ struct MailRow: Codable, Hashable, Identifiable, Sendable {
     var inInbox: Bool? = nil
     // Older responses identify only the newest message's folder.
     var isInInbox: Bool { inInbox ?? (folder == "inbox") }
+
+    struct ActionTarget: Hashable {
+        let key: MailKey
+        let at: Int64
+        let count: Int
+        let folder: String
+        let inInbox: Bool
+    }
+
+    var actionTarget: ActionTarget {
+        ActionTarget(key: id, at: at, count: count, folder: folder, inInbox: isInInbox)
+    }
+
     var replyLabel: String {
         if searchMatch?.earlier == true { return "Reply to latest" }
         return hasDraft == true ? "Reply or resume draft" : "Reply"

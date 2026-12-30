@@ -598,6 +598,7 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
         SwipeToDismissBoxState(SwipeToDismissBoxValue.Settled, positionalThreshold = { it * 0.35f })
     }
     val scope = rememberCoroutineScope()
+    var resetting by remember(row.key) { mutableStateOf(false) }
     val haptics = LocalHapticFeedback.current
     LaunchedEffect(state.targetValue) {
         if (state.targetValue != SwipeToDismissBoxValue.Settled) haptics.performHapticFeedback(HapticFeedbackType.GestureThresholdActivate)
@@ -619,15 +620,21 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
     }
     SwipeToDismissBox(state, enableDismissFromStartToEnd = allowed(settings.right) != Swipe.Off, modifier = modifier,
         enableDismissFromEndToStart = allowed(settings.left) != Swipe.Off, gesturesEnabled = !selecting,
-        onDismiss = { value -> vm.swipe(row, swipe(value)); scope.launch { state.reset() } },
+        onDismiss = { value ->
+            if (!resetting) {
+                resetting = true
+                vm.swipe(row, swipe(value))
+                scope.launch { try { state.reset() } finally { resetting = false } }
+            }
+        },
         backgroundContent = { SwipeHint(row, swipe(state.dismissDirection), state.dismissDirection == SwipeToDismissBoxValue.StartToEnd) }) {
         val fill = if (chosen || (open || highlighted) && !selecting) colors.secondaryContainer else colors.surface
         HStack(Modifier.fillMaxWidth().background(fill)
             .onFocusChanged { focused = it.isFocused; if (focused) onFocus() }
             .rowHover(interactions).combinedClickable(interactionSource = interactions, indication = LocalIndication.current,
-            onClickLabel = if (selecting) toggleLabel else "Open", onLongClickLabel = toggleLabel, onLongClick = { vm.toggle(row.key) },
+            onClickLabel = if (selecting) toggleLabel else "Open", onLongClickLabel = toggleLabel, onLongClick = { vm.toggleRow(row) },
             onClick = {
-                if (selecting) vm.toggle(row.key) else {
+                if (selecting) vm.toggleRow(row) else {
                     // A split window keeps the row mounted. A second Enter belongs to the reader.
                     if (focused) focus.clearFocus()
                     vm.open(row)
@@ -641,16 +648,20 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
                     toggleableState = ToggleableState(chosen)
                 } else if (open) selected = true
                 customActions = listOfNotNull(
-                    CustomAccessibilityAction(toggleLabel) { vm.toggle(row.key); true },
+                    CustomAccessibilityAction(toggleLabel) { vm.toggleRow(row) },
                     if (!selecting && canDone) CustomAccessibilityAction("Done") {
-                        if (vm.selected == null && vm.canDone(target)) { vm.act(target, Mutation.archive); true } else false
+                        vm.rowAction(row, Mutation.archive)
                     } else null,
                     if (!selecting && vm.canRestoreToInbox(row.key)) CustomAccessibilityAction("Move to Inbox") {
-                        if (vm.selected == null && vm.canRestoreToInbox(row.key)) { vm.act(target, Mutation.move("inbox")); true } else false
+                        vm.rowAction(row, Mutation.move("inbox"))
                     } else null,
-                    CustomAccessibilityAction("Move to Trash") { vm.act(target, Mutation.trash); true },
-                    CustomAccessibilityAction(if (row.unread) "Mark read" else "Mark unread") { vm.act(target, Mutation.read(row.unread)); true },
-                    CustomAccessibilityAction(if (row.starred) "Remove star" else "Star") { vm.act(target, Mutation.star(!row.starred)); true },
+                    if (!selecting) CustomAccessibilityAction("Move to Trash") { vm.rowAction(row, Mutation.trash) } else null,
+                    if (!selecting) CustomAccessibilityAction(if (row.unread) "Mark read" else "Mark unread") {
+                        vm.rowAction(row, Mutation.read(row.unread))
+                    } else null,
+                    if (!selecting) CustomAccessibilityAction(if (row.starred) "Remove star" else "Star") {
+                        vm.rowAction(row, Mutation.star(!row.starred))
+                    } else null,
                 )
             }.padding(start = ListEdge, end = 8.dp)) {
             val item = row.followUp

@@ -1377,18 +1377,87 @@ class MailboxTest {
     }
 
     @Test fun swipesDoWhatSettingsSay() = runTest {
+        val actions = mapOf(
+            Swipe.Archive to """{"kind":"archive"}""", Swipe.Trash to """{"kind":"trash"}""",
+            Swipe.Read to """{"kind":"read","value":true}""", Swipe.Star to """{"kind":"star","value":false}""",
+            Swipe.Off to null
+        )
+        for ((swipe, action) in actions) {
+            val host = testHost()
+            val vm = open(host)
+            val row = vm.page!!.rows.first()
+            vm.swipe(row, swipe); runCurrent()
+            val mutations = host.fake.operations("mutate")
+            if (action == null) assertTrue(mutations.isEmpty())
+            else assertEquals(Json.parseToJsonElement(action), mutations.single()["action"])
+        }
+    }
+
+    @Test fun aDismissedWorkRowCannotEditMailAfterNavigation() = runTest {
         val host = testHost()
         val vm = open(host)
-        val row = vm.page!!.rows.first()
-        mapOf(Swipe.Archive to """{"kind":"archive"}""", Swipe.Trash to """{"kind":"trash"}""",
-            Swipe.Read to """{"kind":"read","value":true}""", Swipe.Star to """{"kind":"star","value":false}""").forEach { (swipe, action) ->
-            host.fake.calls.clear()
-            vm.swipe(row, swipe); runCurrent()
-            assertEquals(Json.parseToJsonElement(action), host.fake.operations("mutate").single()["action"])
+        val row = vm.page!!.rows.single { it.key == quote }
+        fun dismiss() {
+            for (swipe in Swipe.entries) vm.swipe(row, swipe)
+            runCurrent()
+            assertTrue(host.fake.operations("mutate").isEmpty())
+            assertNull(vm.notice)
         }
-        host.fake.calls.clear()
-        vm.swipe(row, Swipe.Off); runCurrent()
+        vm.choose(weekend.accountId)
+        dismiss()
+        assertTrue(weekend in vm.keys())
+        assertFalse(quote in vm.keys())
+        dismiss()
+        vm.choose(quote.accountId); runCurrent()
+        vm.show(Place.Drafts)
+        dismiss()
+    }
+
+    @Test fun aListButtonOrSpokenActionOnlyActsOnTheRowItDescribed() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        val before = vm.page!!.rows.single { it.key == quote }
+        val actions = listOf(Mutation.archive, Mutation.trash, Mutation.read(before.unread), Mutation.star(!before.starred))
+        for (old in listOf(before.copy(at = before.at - 1), before.copy(count = before.count - 1))) {
+            for (action in actions) assertFalse(vm.rowAction(old, action))
+        }
+        assertFalse(vm.rowAction(before.copy(unread = !before.unread), Mutation.read(!before.unread)))
+        assertFalse(vm.rowAction(before.copy(starred = !before.starred), Mutation.star(before.starred)))
+        vm.choose(weekend.accountId); runCurrent()
+        for (action in actions) assertFalse(vm.rowAction(before, action))
+        assertFalse(vm.toggleRow(before))
+        assertNull(vm.selected)
+        runCurrent()
         assertTrue(host.fake.operations("mutate").isEmpty())
+        vm.choose(quote.accountId); runCurrent()
+        val current = vm.page!!.rows.single { it.key == quote }
+        assertTrue(vm.rowAction(current, Mutation.archive)); runCurrent()
+        assertFalse(vm.rowAction(current, Mutation.trash))
+        vm.choose(quote.accountId, Folder.archive); runCurrent()
+        val done = vm.page!!.rows.single { it.key == quote }
+        vm.choose(weekend.accountId); runCurrent()
+        assertFalse(vm.rowAction(done, Mutation.move("inbox")))
+        vm.choose(quote.accountId, Folder.archive); runCurrent()
+        assertTrue(vm.rowAction(done, Mutation.move("inbox"))); runCurrent()
+        assertEquals(2, host.fake.operations("mutate").size)
+    }
+
+    @Test fun oneSwipeCannotReverseItselfButTheNextSwipeCan() = runTest {
+        for (swipe in listOf(Swipe.Read, Swipe.Star)) {
+            val host = testHost()
+            val vm = open(host)
+            fun row() = vm.page!!.rows.single { it.key == quote }
+            val before = row()
+            vm.swipe(before, swipe)
+            vm.swipe(before, swipe)
+            runCurrent()
+            vm.swipe(before, swipe); runCurrent()
+            assertEquals(swipe.name, 1, host.fake.operations("mutate").size)
+            assertNotEquals(before, row())
+            vm.swipe(row(), swipe); runCurrent()
+            assertEquals(2, host.fake.operations("mutate").size)
+            assertEquals(before, row())
+        }
     }
 
     @Test fun snoozedMailReturnsAtTheChosenTime() = runTest {

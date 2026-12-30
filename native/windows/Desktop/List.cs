@@ -1583,7 +1583,8 @@ internal sealed partial class Workspace
         var item = ForRows(rows);
         if (rows.Length == 1)
         {
-            var open = item("Open", () => OpenEntry(row), ReadingConversation ? "" : "Enter");
+            var open = item("Open", () => Rows.FirstOrDefault(r => r.Key == row.Key) is Entry current
+                ? OpenEntry(current) : Task.CompletedTask, ReadingConversation ? "" : "Enter");
             if (DraftCommand(rows) is { } draft) Add(open, item("Open draft", draft));
             else Add(open);
         }
@@ -1598,12 +1599,13 @@ internal sealed partial class Workspace
                 Add(reply, item(ReplyLabel(rows, all: true, compact: false), () => ReplyToAll(), "A or Shift+R"), forward);
             else Add(reply, forward);
         }
-        if (CanFinish(rows)) Add(item("Done", Archive, "E"));
-        else if (rows.Any(row => row.Source is Row { InInbox: false })) Add(item("Move to Inbox", ToInbox));
-        Add(item(StarLabel(rows), ToggleStar, "S"), item(ReadLabel(rows), ToggleRead, "U"), item("Move or label…", MoveOrLabel, "V or L"),
+        if (CanFinish(rows)) Add(item("Done", OnMenuRows(rows, Archive), "E"));
+        else if (rows.Any(row => row.Source is Row { InInbox: false })) Add(item("Move to Inbox", OnMenuRows(rows, ToInbox)));
+        Add(item(StarLabel(rows), OnMenuRows(rows, ToggleStar), "S"), item(ReadLabel(rows), OnMenuRows(rows, ToggleRead), "U"),
+            item("Move or label…", MoveOrLabel, "V or L"),
             Submenu("Snooze", SnoozeChoices(item)), Submenu("Category", CategoryChoices(item)), Submenu("Label", LabelChoices(item)));
         if (rows.Length == 1) Add(item("Sender cleanup…", CleanupSender));
-        Add(item("Move to trash", Trash, "Delete"));
+        Add(item("Move to trash", OnMenuRows(rows, Trash), "Delete"));
         return flyout;
     }
 }

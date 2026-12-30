@@ -116,11 +116,7 @@ internal class ReaderActions(private val vm: Mailbox, private val key: ThreadKey
     if (!row.isInInbox && !restore) return
     Box(modifier.size(48.dp)) {
         if (vm.selected == null) ThreadActionButton(restore, subject = row.subject, enabled = restore || vm.canDone(target)) {
-            if (vm.selected == null) {
-                if (restore) {
-                    if (vm.canRestoreToInbox(row.key)) vm.act(target, Mutation.move("inbox"))
-                } else vm.act(target, Mutation.archive)
-            }
+            vm.rowAction(row, if (restore) Mutation.move("inbox") else Mutation.archive)
         }
     }
 }

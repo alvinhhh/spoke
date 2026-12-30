@@ -37,16 +37,23 @@ enum SwipeCommand: String, CaseIterable, Identifiable {
         return model.folder == .archive || row.folder == "archive" || !model.query.isEmpty ? .moveToInbox : nil
     }
 
+    // Each row already has its own inbox membership. Observing the selection
+    // here would rebuild every visible swipe when a reader opens or closes.
     @MainActor func available(_ row: MailRow, in model: Workspace) -> Bool {
         switch self {
-        case .archive: return row.isInInbox && model.canMarkDone([row.id])
+        case .archive: return row.isInInbox && model.canFileConversations
         case .moveToInbox: return !row.isInInbox && model.canFileConversations
         default: return true
         }
     }
 
     @MainActor func run(_ row: MailRow, in model: Workspace) {
-        guard available(row, in: model) else { return }
+        // A swipe or context menu can outlive the page it came from.
+        guard let current = model.currentRow(for: row.id),
+              current.actionTarget == row.actionTarget,
+              available(current, in: model) else { return }
+        if self == .star && current.starred != row.starred { return }
+        if self == .read && current.unread != row.unread { return }
         switch self {
         case .archive: model.perform(.archive, label: "Done", on: [row.id])
         case .moveToInbox: model.perform(.restore, label: "Moved to Inbox", on: [row.id])

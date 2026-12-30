@@ -1,5 +1,6 @@
 #if os(iOS)
 import SwiftUI
+import Observation
 import XCTest
 @testable import Spoke
 
@@ -814,6 +815,81 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testOpeningAConversationDoesNotInvalidateOtherSwipeActions() async throws {
+        try await withInbox { mail, _ in
+            let row = try XCTUnwrap(mail.rows.first { $0.id == weekend })
+            withObservationTracking {
+                XCTAssertTrue(SwipeCommand.archive.available(row, in: mail))
+                XCTAssertFalse(mail.marked.contains(row.id))
+            } onChange: {
+                XCTFail("An unrelated selection or a single swipe changed the row's controls")
+            }
+            mail.open(quote, showMobile: true)
+            try await settle(mail)
+            mail.leaveReader()
+            let other = try XCTUnwrap(mail.rows.first { $0.id == quote })
+            SwipeCommand.archive.run(other, in: mail)
+            try await settle(mail)
+            XCTAssertFalse(mail.rows.contains { $0.id == quote })
+            XCTAssertTrue(mail.rows.contains { $0.id == weekend })
+            XCTAssertEqual(mail.undo.count, 1)
+        }
+    }
+
+    func testDelayedRowActionsDoNotIncludeANewReply() async throws {
+        try await withInbox { mail, _ in
+            let row = try XCTUnwrap(mail.rows.first { $0.id == quote })
+            var earlier = row
+            earlier.at -= 1
+            var fewer = row
+            fewer.count -= 1
+            var moved = row
+            moved.inInbox = !row.isInInbox
+            for stale in [earlier, fewer, moved] {
+                for command in SwipeCommand.allCases {
+                    command.run(stale, in: mail)
+                    XCTAssertFalse(mail.hasPendingEdits, command.title)
+                    XCTAssertNil(mail.snoozeRequest, command.title)
+                }
+            }
+            XCTAssertTrue(mail.undo.isEmpty)
+            XCTAssertEqual(mail.rows.first { $0.id == quote }, row)
+        }
+    }
+
+    func testFileSwipeRechecksTheMailboxAndMembershipWhenItFinishes() async throws {
+        try await withInbox { mail, _ in
+            let row = try XCTUnwrap(mail.rows.first { $0.id == quote })
+            SwipeCommand.archive.run(row, in: mail)
+            try await settle(mail)
+            mail.navigate(.archive, account: quote.accountId)
+            try await settle(mail)
+            let done = try XCTUnwrap(mail.rows.first { $0.id == quote })
+            XCTAssertFalse(done.isInInbox)
+            SwipeCommand.archive.run(row, in: mail)
+            XCTAssertFalse(mail.hasPendingEdits)
+            mail.navigate(.inbox, account: weekend.accountId)
+            try await settle(mail)
+            for command in SwipeCommand.allCases {
+                command.run(command == .moveToInbox ? done : row, in: mail)
+                XCTAssertFalse(mail.hasPendingEdits, command.title)
+                XCTAssertNil(mail.snoozeRequest, command.title)
+            }
+            mail.navigate(.archive, account: quote.accountId)
+            try await settle(mail)
+            XCTAssertTrue(mail.rows.contains { $0.id == quote })
+            SwipeCommand.moveToInbox.run(done, in: mail)
+            try await settle(mail)
+            XCTAssertFalse(mail.rows.contains { $0.id == quote })
+            mail.navigate(.inbox, account: quote.accountId)
+            try await settle(mail)
+            XCTAssertTrue(mail.rows.contains { $0.id == quote })
+            SwipeCommand.moveToInbox.run(done, in: mail)
+            XCTAssertFalse(mail.hasPendingEdits)
+            XCTAssertNil(mail.failure)
+        }
+    }
+
     func testSwipeTargetsTheRowAndUndoRestoresIt() async throws {
         try await withInbox { mail, _ in
             let starting = mail.rows
@@ -823,8 +899,19 @@ final class InboxFlowTests: XCTestCase {
             SwipeCommand.read.run(target, in: mail)
             try await settle(mail)
             XCTAssertEqual(mail.rows.first { $0.id == weekend }?.unread, !target.unread)
+            SwipeCommand.read.run(target, in: mail)
+            XCTAssertFalse(mail.hasPendingEdits)
             XCTAssertEqual(mail.selection, quote)
             XCTAssertEqual(mail.rows.first { $0.id == quote }, starting.first { $0.id == quote })
+            MailCommand.undo.run(in: mail)
+            try await settle(mail)
+            XCTAssertEqual(mail.rows, starting)
+            SwipeCommand.star.run(target, in: mail)
+            try await settle(mail)
+            XCTAssertEqual(mail.rows.first { $0.id == weekend }?.starred, !target.starred)
+            SwipeCommand.star.run(target, in: mail)
+            XCTAssertFalse(mail.hasPendingEdits)
+            XCTAssertEqual(mail.undo.count, 1)
             MailCommand.undo.run(in: mail)
             try await settle(mail)
             XCTAssertEqual(mail.rows, starting)
@@ -931,6 +1018,64 @@ final class InboxFlowTests: XCTestCase {
             mail.open(weekend, showMobile: true)
             try await settle(mail)
             XCTAssertEqual(mail.selectedRow?.id, weekend)
+        }
+    }
+
+    private struct CompactStack: View {
+        let mail: Workspace
+        var body: some View {
+            MailStack(model: mail, split: false, reading: mail.mobileThread)
+        }
+    }
+
+    func testSwitchingMailboxesBeforeTheNextLayoutReturnsToTheInbox() async throws {
+        try await withInbox { mail, _ in
+            let engine = try XCTUnwrap(mail.engine)
+            let messages: [MailMessage] = try await engine.call(
+                .init(op: "thread", accountId: quote.accountId, threadId: quote.threadId))
+            let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+            let window = UIWindow(windowScene: scene)
+            window.rootViewController = UIHostingController(rootView: CompactStack(mail: mail))
+            window.isHidden = false
+            defer { window.isHidden = true; window.rootViewController = nil }
+            @MainActor func navigation(in controller: UIViewController?) -> MailNavigation? {
+                if let stack = controller as? MailNavigation { return stack }
+                for child in controller?.children ?? [] {
+                    if let stack = navigation(in: child) { return stack }
+                }
+                return nil
+            }
+            try await until { navigation(in: window.rootViewController)?.viewIfLoaded?.window === window }
+            let stack = try XCTUnwrap(navigation(in: window.rootViewController))
+            let inbox = try XCTUnwrap(stack.topViewController)
+
+            @MainActor func finish() throws {
+                let generation = try XCTUnwrap(mail.beginThreadRead(quote, showMobile: true))
+                mail.finishThreadRead(.success(messages), for: quote, generation: generation)
+                XCTAssertTrue(mail.mobileThread)
+            }
+
+            // Open and dismiss in one main-actor turn after initial presentation has settled.
+            try finish()
+            try await until { stack.viewControllers.count == 2 && stack.topViewController?.viewIfLoaded?.window === window }
+            mail.leaveReader()
+            try await until { stack.topViewController === inbox && stack.isNavigationBarHidden }
+            window.layoutIfNeeded()
+            try withTransaction(Transaction(animation: nil)) {
+                try finish()
+                mail.leaveReader()
+            }
+            window.layoutIfNeeded()
+            try await until { stack.topViewController === inbox && stack.isNavigationBarHidden }
+
+            try finish()
+            mail.navigate(.inbox, account: "personal")
+            XCTAssertFalse(mail.mobileThread)
+            try await settle(mail)
+            try await until { stack.topViewController === inbox && stack.isNavigationBarHidden }
+            XCTAssertEqual(stack.viewControllers.count, 1)
+            XCTAssertTrue(mail.rows.contains { $0.id == weekend })
+            XCTAssertTrue(mail.rows.allSatisfy { $0.accountId == "personal" })
         }
     }
 

@@ -381,6 +381,8 @@ internal class Mailbox(
         unreadOnly && !searching && terms.isEmpty() && account(key.accountId) != null &&
         (filter == null || filter == key.accountId)
     private var loadedPage by mutableStateOf<Page?>(null)
+    // Retain the pre-open row only until the list catches up with the automatic read.
+    private var openedUnread: Row? = null
     // A sync can pause without changing any rows or the stored list version.
     val page: Page? by derivedStateOf {
         val loaded = loadedPage ?: return@derivedStateOf null
@@ -474,6 +476,7 @@ internal class Mailbox(
         return last.followUp?.let { it.due <= due } == true
     }
     private fun show(next: Page) {
+        openedUnread = null
         loadedPage = next
         // An empty Inbox needs current provider completeness even when history counting is paused.
         if (wholeInbox && next.rows.isEmpty()) records.refresh()
@@ -486,6 +489,7 @@ internal class Mailbox(
     }
     private fun restart(wait: Long = 0) {
         if (otherNotice === backInInbox) otherNotice = null
+        openedUnread = null
         window = PAGE; loadedPage = null; selected = null; listProblem = null; reload(wait)
     }
 
@@ -833,15 +837,46 @@ internal class Mailbox(
         perform(target, "Snoozed until $label", "snoozed until $label", hides = true, closes = true) { engine.snooze(it, until) }
         scheduleWake(until)
     }
+    // A dismissal or accessibility action can finish after a page refresh.
+    private fun currentRow(row: Row): Row? {
+        if (place != Place.Mail || filter != null && filter != row.accountId || account(row.accountId) == null) return null
+        return page?.rows?.find { it.key == row.key }?.takeIf {
+            it.count == row.count && it.at == row.at && it.isInInbox == row.isInInbox && it.folder == row.folder
+        }
+    }
+
+    fun toggleRow(row: Row): Boolean {
+        if (currentRow(row) == null) return false
+        toggle(row.key)
+        return true
+    }
+
+    fun rowAction(row: Row, action: Mutation): Boolean {
+        if (selected != null) return false
+        val current = currentRow(row) ?: return false
+        val target = Target.One(row.key)
+        when (action.kind) {
+            "read" -> if (action.value != current.unread) return false
+            "star" -> if (action.value == current.starred) return false
+            "archive" -> if (!canDone(target)) return false
+            "move" -> if (action.folder != "inbox" || !canRestoreToInbox(row.key)) return false
+            "trash" -> Unit
+            else -> return false
+        }
+        act(target, action)
+        return true
+    }
+
     fun swipe(row: Row, swipe: Swipe) {
-        if (selected != null) return
-        act(Target.One(row.key), when (swipe) {
+        val action = when (swipe) {
             Swipe.Archive -> Mutation.archive
             Swipe.Trash -> Mutation.trash
-            Swipe.Read -> Mutation.read(page?.rows?.find { it.key == row.key }?.unread ?: row.unread)
+            // Back can precede the list refresh after opening an unread conversation.
+            Swipe.Read -> Mutation.read(row.unread && openedUnread !== row)
             Swipe.Star -> Mutation.star(!row.starred)
             Swipe.Off -> return
-        })
+        }
+        rowAction(row, action)
     }
 
     private fun canNameArchive(key: ThreadKey?) = key != null && sample &&
@@ -986,7 +1021,7 @@ internal class Mailbox(
     private val known = mutableMapOf<String, Set<String>>()
 
     fun open(row: Row) {
-        if (row !in page?.rows.orEmpty() || account(row.accountId) == null || filter != null && filter != row.accountId) return
+        if (place != Place.Mail || row !in page?.rows.orEmpty() || account(row.accountId) == null || filter != null && filter != row.accountId) return
         open(ThreadVisit(row.key, terms.isNotBlank(), row.matchFor(terms)))
     }
     fun open(key: ThreadKey) = open(ThreadVisit(key, false, null))
@@ -1117,8 +1152,12 @@ internal class Mailbox(
         fun replace(before: Row, after: Row) {
             loadedPage = loadedPage?.let { shown -> shown.copy(rows = shown.rows.map { if (it === before) after else it }) }
         }
-        if (row != null && read != null) replace(row, read)
+        if (row != null && read != null) {
+            openedUnread = row
+            replace(row, read)
+        }
         fun rollback() {
+            if (openedUnread === row) openedUnread = null
             // A later gesture or another account may already own either snapshot.
             if (messages === preview) messages = loaded
             if (row != null && read != null) replace(read, row)

@@ -190,7 +190,7 @@ final class Workspace {
             #if os(macOS)
             releaseReaderFrame()
             #endif
-            waitingMessages = nil
+            if waitingMessages != nil { waitingMessages = nil }
             pendingRead = nil
             refreshAfterRead = nil
             updateSelectedRow()
@@ -198,7 +198,7 @@ final class Workspace {
             threadFailure = nil
             messageTask?.cancel()
             messageLoadIssue = nil
-            replyReview = nil
+            if replyReview != nil { replyReview = nil }
             if pendingMode != .new && sheet == .chooseFrom { sheet = nil }
         }
     }
@@ -1754,30 +1754,48 @@ final class Workspace {
         if more && target > rows.count - 5 && !fetching { loadMore() }
     }
 
+    // Match the mail that was visible when a menu opened. Reading or starring a
+    // message elsewhere should not invalidate an unrelated filing action.
+    struct ActionSelection: Equatable {
+        fileprivate let scope: UInt64
+        fileprivate let targets: Set<MailRow.ActionTarget>
+    }
+
+    func actionSelection(for keys: [MailKey]) -> ActionSelection? {
+        guard let first = keys.first else { return nil }
+        if keys.count == 1 {
+            guard let row = currentRow(for: first) else { return nil }
+            return ActionSelection(scope: scopeGeneration, targets: [row.actionTarget])
+        }
+        let wanted = Set(keys)
+        let targets = Set(rows.lazy.filter { wanted.contains($0.id) }.map(\.actionTarget))
+        guard targets.count == wanted.count else { return nil }
+        return ActionSelection(scope: scopeGeneration, targets: targets)
+    }
+
     // A reader menu belongs to its conversation even with other rows marked.
     // Commands from the list belong to the selection that opened the sheet.
     private struct Filing {
         let keys: [MailKey]
         let readerVisit: UInt64?
-        let scope: UInt64
+        let selection: ActionSelection
     }
     private var filing: Filing?
 
     func presentFiling(for reader: MailKey? = nil) {
         guard !working, reader == nil || reader == selection else { return }
         let keys = reader.map { [$0] } ?? activeKeys
-        guard !keys.isEmpty else { return }
-        filing = Filing(keys: keys, readerVisit: reader == nil ? nil : readerVisitID, scope: scopeGeneration)
+        guard let snapshot = actionSelection(for: keys) else { return }
+        filing = Filing(keys: keys, readerVisit: reader == nil ? nil : readerVisitID, selection: snapshot)
         sheet = .label
     }
 
     var filingKeys: [MailKey] {
-        guard let filing, filing.scope == scopeGeneration, sheet == .label else { return [] }
+        guard let filing, sheet == .label, filing.selection == actionSelection(for: filing.keys) else { return [] }
         if let visit = filing.readerVisit {
             guard visit == readerVisitID, selectedRow?.id == filing.keys.first else { return [] }
         } else {
-            let targets = Set(filing.keys)
-            guard targets == Set(activeKeys), targets.isSubset(of: rows.lazy.map(\.id)) else { return [] }
+            guard Set(filing.keys) == Set(activeKeys) else { return [] }
         }
         return filing.keys
     }
@@ -1802,12 +1820,15 @@ final class Workspace {
         canFileConversations && areInInbox(keys)
     }
 
+    func currentRow(for key: MailKey) -> MailRow? {
+        // A read message can remain open after it leaves the unread list.
+        if let selectedRow, selectedRow.id == key { return selectedRow }
+        return rows.first { $0.id == key }
+    }
+
     func areInInbox(_ keys: [MailKey]) -> Bool {
         guard let first = keys.first else { return false }
-        if keys.count == 1 {
-            if selectedRow?.id == first { return selectedRow?.isInInbox == true }
-            return rows.first(where: { $0.id == first })?.isInInbox == true
-        }
+        if keys.count == 1 { return currentRow(for: first)?.isInInbox == true }
         var remaining = Set(keys)
         for row in rows {
             guard remaining.remove(row.id) != nil else { continue }
@@ -1820,13 +1841,13 @@ final class Workspace {
     struct SnoozeRequest {
         let id = UUID()
         fileprivate let keys: [MailKey]
-        fileprivate let scope: UInt64
+        fileprivate let selection: ActionSelection
         fileprivate let readerVisit: UInt64?
     }
 
     func presentSnooze(_ keys: [MailKey], fromReader: Bool = false) {
-        guard !keys.isEmpty, sheet != .snooze else { return }
-        snoozeRequest = SnoozeRequest(keys: keys, scope: scopeGeneration, readerVisit: fromReader ? readerVisitID : nil)
+        guard sheet != .snooze, let snapshot = actionSelection(for: keys) else { return }
+        snoozeRequest = SnoozeRequest(keys: keys, selection: snapshot, readerVisit: fromReader ? readerVisitID : nil)
         sheet = .snooze
     }
 
@@ -1834,7 +1855,7 @@ final class Workspace {
     func confirmSnooze(_ request: SnoozeRequest?, until date: Date) {
         guard let request, sheet == .snooze, snoozeRequest?.id == request.id else { return }
         sheet = nil
-        guard request.scope == scopeGeneration else { return }
+        guard request.selection == actionSelection(for: request.keys) else { return }
         if let visit = request.readerVisit {
             guard readerVisible, visit == readerVisitID, selectedRow?.id == request.keys.first else { return }
         }
@@ -1925,9 +1946,10 @@ final class Workspace {
                 trimUndoHistory()
                 refreshCountsAfterEdit()
                 if scopeGeneration == scope {
-                    let appliedSelection = !marked.isDisjoint(with: keys)
-                    marked.subtract(keys)
-                    if appliedSelection && marked.isEmpty { selecting = false }
+                    if !marked.isDisjoint(with: keys) {
+                        marked.subtract(keys)
+                        if marked.isEmpty { selecting = false }
+                    }
                     if let selected = selection, keys.contains(selected), ["archive","trash","move"].contains(request.action?.kind ?? "") || request.op == "snooze" {
                         resetReadVisit()
                         updateSelectedRow()

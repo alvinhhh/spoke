@@ -299,11 +299,11 @@ internal sealed partial class Workspace
         if (rows.Length == 0 || rows.Any(row => row.Thread == null)) return;
         var check = CheckSelection(rows, readerAction: true);
         var options = new Dictionary<string, Func<Task>>();
-        if (CanFinish(rows)) options.Add("Done", () => Archive(rows));
-        if (rows.Any(row => row.Source is Row { InInbox: false })) options.Add("Move to Inbox", () => ToInbox(rows));
+        if (CanFinish(rows)) options.Add("Done", OnMenuRows(rows, Archive));
+        if (rows.Any(row => row.Source is Row { InInbox: false })) options.Add("Move to Inbox", OnMenuRows(rows, ToInbox));
         options.Add("Add a label…", () => Label(true));
         options.Add("Remove a label…", () => Label(false));
-        options.Add("Move to trash", () => Trash(rows));
+        options.Add("Move to trash", OnMenuRows(rows, Trash));
         if (await Pick("Move or label", options.Keys.ToArray(), name => name, "Continue") is string choice && check())
             await options[choice]();
     }
@@ -368,13 +368,14 @@ internal sealed partial class Workspace
             Notify("The conversation changed. Choose the message again.");
             return Task.CompletedTask;
         };
+        Func<Task> RowChoice(Func<Entry[], Task> change) => ReaderChoice(OnMenuRows(rows, change));
         var undoStep = last;
         bool readingNow = ReadingConversation, inReply = ReadingReply;
         var commands = new List<(string Name, string Keys, Func<Task> Run)>
         {
             ("New message", "C", () => Compose(ComposeMode.New)), ("New message from another address", "", () => Compose(ComposeMode.New, true)),
-            ("Move or label…", "V or L", ReaderChoice(MoveOrLabel)), ("Move to trash", "Delete", ReaderChoice(Trash)),
-            (StarLabel(rows), "S", ReaderChoice(ToggleStar)), (ReadLabel(rows), "U", ReaderChoice(ToggleRead)),
+            ("Move or label…", "V or L", ReaderChoice(MoveOrLabel)), ("Move to trash", "Delete", RowChoice(Trash)),
+            (StarLabel(rows), "S", RowChoice(ToggleStar)), (ReadLabel(rows), "U", RowChoice(ToggleRead)),
             ("Undo", "Z or Ctrl+Z", () => Undo(undoStep)), ("Snooze…", "H", ReaderChoice(SnoozeUntil)), ("Add a label…", "", () => Label(true)), ("Remove a label…", "", () => Label(false)),
             ("Auto-label rules…", "", () => OpenTool(ShowRules)), ("Local labels and exceptions…", "", LocalLabels),
             ("Sender cleanup…", "", CleanupSender), ("Inbox achievements…", "", () => OpenTool(ShowAchievements)),
@@ -388,14 +389,6 @@ internal sealed partial class Workspace
         };
         // Settings covers the selected conversation.
         if (MailShown) commands.Insert(commands.Count - 1, ("Summarize", "", Summarize));
-        Task FileRows(Func<Entry[], Task> file)
-        {
-            // CheckSelection guards the keys. A sync can also replace the contents of the same thread.
-            if (FilingSelection.Matches(rows.Select(r => r.Source).OfType<Row>(), Targets.Select(r => r.Source).OfType<Row>()))
-                return file(rows);
-            Notify("The conversation changed. Choose the message again.");
-            return Task.CompletedTask;
-        }
         if (!inReply && rows is [{ Thread: not null }])
         {
             commands.InsertRange(2, new (string Name, string Keys, Func<Task> Run)[] {
@@ -405,8 +398,8 @@ internal sealed partial class Workspace
                 ("Forward from another address…", "", ReaderChoice(() => Compose(ComposeMode.Forward, true)))
             });
         }
-        if (CanFinish(rows)) commands.Insert(6, ("Done", "E", ReaderChoice(() => FileRows(Archive))));
-        if (rows.Any(row => row.Source is Row { InInbox: false })) commands.Insert(6, ("Move to Inbox", "", ReaderChoice(() => FileRows(ToInbox))));
+        if (CanFinish(rows)) commands.Insert(6, ("Done", "E", RowChoice(Archive)));
+        if (rows.Any(row => row.Source is Row { InInbox: false })) commands.Insert(6, ("Move to Inbox", "", RowChoice(ToInbox)));
         if (!inReply && rows is [{ Thread: ThreadKey thread }] && (!readingNow || replyAllThread == thread))
         {
             commands.Insert(5, ("Reply all from another address…", "", ReaderChoice(() => ReplyToAll(true))));

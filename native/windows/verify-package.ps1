@@ -2,6 +2,7 @@
 [CmdletBinding()]
 param(
     [string] $Archive = (Join-Path $PSScriptRoot 'Desktop/bin/package/Spoke-win-x64-development.zip'),
+    [switch] $CheckNotices,
     [string] $Python = $(if ($IsWindows) { 'python' } else { 'python3' })
 )
 $ErrorActionPreference = 'Stop'
@@ -27,6 +28,11 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Cannot restore the Windows dependency graph.' }
     & $Python -B $check $archivePath --assets $assets
     if ($LASTEXITCODE -ne 0) { throw 'Windows package verification failed.' }
+    if ($CheckNotices) {
+        $notices = Join-Path $PSScriptRoot '../../scripts/notices.py'
+        & $Python -B $notices check --app windows --windows-assets $assets --built "windows=$archivePath"
+        if ($LASTEXITCODE -ne 0) { throw 'Windows dependency notices are out of date.' }
+    }
 } finally {
     $work.Delete($true)
 }

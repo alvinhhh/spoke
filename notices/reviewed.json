@@ -226,6 +226,7 @@
   },
 
   "not_shipped": {
+    "nuget:Microsoft.NETCore.App.Ref": "Reference assemblies and analyzers for compilation. Runtime files come from Microsoft.NETCore.App.Runtime.win-x64.",
     "nuget:Microsoft.Windows.SDK.BuildTools": "Build tools.",
     "nuget:Microsoft.Windows.SDK.BuildTools.MSIX": "Build tools."
   },

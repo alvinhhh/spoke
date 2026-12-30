@@ -9,7 +9,7 @@ Each app has to carry the license texts of the software inside it. `scripts/noti
 | `notices/reviewed.json` | Facts that no package states, kept by hand with their sources. |
 | `notices/upstream/` | License texts that packages leave out, copied from the projects' own sources. |
 
-Generated on 25 December 2026 with Rust 1.100.0 and .NET 11.0.1, for arm64 on macOS, iOS and Android and x64 on Windows. This is an engineering check, not legal advice.
+The arm64 inventories for macOS, iOS and Android use Rust 1.100.0. Windows x64 uses Rust 1.101.0 (MSVC) and .NET 11.0.1. Use the toolchain that built each binary when regenerating its inventory.
 
 ## Sign-in marks
 
@@ -19,8 +19,9 @@ The sign-in buttons use the [Google G](https://developers.google.com/identity/br
 
 ```sh
 cargo fetch --locked
-python3 scripts/notices.py generate
+python3 scripts/notices.py generate --app macos
 python3 scripts/notices.py check --app macos --built macos=target/release/libspoke.a
+python3 scripts/notices.py check --release --app macos --built macos=Spoke-mac-arm64.zip
 ```
 
 Python 3.9 or later is enough. The script downloads nothing and reads what a build leaves behind. `--app` limits a run to the apps this computer can build.
@@ -40,9 +41,9 @@ Python 3.9 or later is enough. The script downloads nothing and reads what a bui
 - something given with `--built` contains Rust crates that `Cargo.lock` does not select
 - a finished app given with `--built` lacks the current notice file.
 
-`--built` takes a static library, an app folder, an APK or a ZIP. A static library names all its crates, a finished app only those that appear in its error messages.
+`--built` takes a static library, a `.app` folder, an IPA, an APK, an Android App Bundle or a ZIP. The checker looks for a single notice file where the installed app reads it. A static library names its crates. A finished binary may only identify a subset in embedded source paths.
 
-The Rust and .NET toolchains are not pinned, so a new version is only a warning. `--release` makes warnings and open items errors, and asks for a finished app with `--built`.
+CI runs `check` on the native products. It checks the Android APK and App Bundle before and after adding the optional local writer. Changes to pinned dependencies fail the build. Toolchain changes and unresolved items produce warnings. For distribution, run `check --release` against the finished package. That makes either warning a failure.
 
 ## What is listed
 
@@ -69,7 +70,7 @@ The Android build excludes the optional Surface Duo display-mask library because
 
 For Apple builds that include provider SDKs, `scripts/build-apple.sh` runs [check_msal.py](../scripts/check_msal.py). It compares the [MSAL release](https://github.com/AzureAD/microsoft-authentication-library-for-objc/releases/tag/2.19.2), pinned IdentityCore revision, both licenses and the original framework binary hashes. It checks exported arm64 class names against source declarations, verifies linked library names and compares the embedded framework UUIDs with the selected slices. This does not establish source equivalence for private code in the binary.
 
-For Windows, follow the [ZIP verification steps](../native/windows/README.md#build-the-package). The checker compares packaged dependencies with the restored NuGet archives and the Windows App Runtime MSIX inside its package. It checks the committed notice digest and requires all declared dependencies. `--json` shows file hashes and matching origins. The eight project outputs, including the modified .NET launcher and native mail engine, have separate build and runtime checks.
+For Windows, follow the [ZIP verification steps](../native/windows/README.md#build-the-package). The checker compares packaged dependencies with the restored NuGet archives and the Windows App Runtime MSIX inside its package. It checks the notice digest, the .NET runtime version, the launcher’s code and read-only data, WinUI resources, metadata and language files. It also compares the crate paths in the engine and handoff tool with the inventory. `--json` shows file hashes and matching origins. The project binaries still need separate build and runtime checks.
 
 Run the offline regression tests from the project root with `python3 -B -m unittest discover -s scripts -p 'test_*.py'`.
 

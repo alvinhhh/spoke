@@ -35,6 +35,11 @@ $work = [IO.Directory]::CreateTempSubdirectory('spoke-inspect-')
 try {
     & $SevenZip x -y "-o$($work.FullName)" $setup | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Cannot extract the NSIS setup file.' }
+    # The installer includes this plugin in addition to the portable files.
+    $plugin = Join-Path $work.FullName '$PLUGINSDIR/System.dll'
+    if ((Get-FileHash -LiteralPath $plugin).Hash -ne '1556ee1bf1cb477124e1269b534ed81653ba71994dab7903ee3782b75acc2810') {
+        throw 'The System.dll plugin differs from the NSIS 3.13 bundle.'
+    }
     $folder = Join-Path $work.FullName 'Incoming'
     $version = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $folder 'SpokeMail.dll')).FileVersion
     Assert-SetupResources $setup $version
@@ -76,5 +81,5 @@ try {
         [void]$expected.Remove($name)
     }
     if ($expected.Count) { throw "Missing setup files: $($expected.Keys -join ', ')" }
-    Write-Output "Verified $count payload files, removal inventory, setup and uninstall manifests, and portable ZIP SHA-256 $original."
+    Write-Output "Verified $count payload files, NSIS plugin, removal inventory, setup and uninstall manifests, and portable ZIP SHA-256 $original."
 } finally { $work.Delete($true) }

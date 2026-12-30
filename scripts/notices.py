@@ -578,7 +578,11 @@ def add_android(audit):
         audit.add("maven", f"{group}:{artifact}", version, maven_license(cache, group, artifact, version),
                   archive_notices(files[0], f"{artifact} {version}"))
     script = read(project / "build.gradle.kts")
-    for name, version in re.findall(r'^\s*implementation\("([^":]+:[^":]+):?([^"]*)"\)', script, re.M):
+    # A platform (such as the Compose BOM) has no archive hash but can
+    # change every version it supplies to the release configuration.
+    declaration = r'(?:implementation\((?:platform\()?|val\s+\w+\s*=\s*platform\()'
+    declarations = rf'^\s*{declaration}"([^":]+:[^":]+):?([^"]*)"\)'
+    for name, version in re.findall(declarations, script, re.M):
         if name not in found or (version and found[name] != version):
             audit.problem(f"build.gradle.kts asks for {name}:{version}; the Gradle report is older. Rebuild first")
 
@@ -595,9 +599,9 @@ def nuget_sections(title, text):
             for i, piece in enumerate(pieces)]
 
 
-def add_windows(audit):
+def add_windows(audit, assets):
     project = ROOT / "native/windows/Desktop"
-    assets = project / "obj/project.assets.json"
+    assets = assets or project / "obj/project.assets.json"
     if not assets.exists():
         raise Problem("NuGet's asset file is missing; run native/windows/build.ps1 or dotnet restore")
     graph = json.loads(read(assets))
@@ -657,7 +661,7 @@ def stated_terms(mark):
 # Output
 
 
-def collect(app):
+def collect(app, windows_assets=None):
     audit = Audit(app)
     for item in reviewed()["other"]:
         if app in item["apps"]:
@@ -669,7 +673,12 @@ def collect(app):
                       source=item["source"], note=item["note"])
     add_rust(audit)
     add_std(audit)
-    {"macos": add_swift, "ios": add_swift, "android": add_android, "windows": add_windows}[app](audit)
+    if app == "windows":
+        add_windows(audit, windows_assets)
+    elif app == "android":
+        add_android(audit)
+    else:
+        add_swift(audit)
     order = list(SECTIONS)
     audit.parts.sort(key=lambda part: (order.index(part.kind), part.name.lower(), part.version))
     return audit
@@ -757,8 +766,8 @@ def paths(app):
     return NOTICES / app / "ThirdPartyNotices.txt", NOTICES / "inventory" / f"{app}.json"
 
 
-def generate(apps):
-    audits = [collect(app) for app in apps]
+def generate(apps, windows_assets=None):
+    audits = [collect(app, windows_assets) for app in apps]
     problems = [f"{audit.app}: {message}" for audit in audits for message in audit.problems]
     if set(apps) == set(TARGETS):
         used = set().union(*(audit.used_reviews for audit in audits))
@@ -794,11 +803,11 @@ def compare(then, now, release):
     return errors, warnings
 
 
-def check(app, built, release):
+def check(app, built, release, windows_assets=None):
     """Compare the committed notices with this machine's build. Returns (errors, warnings)."""
     if not all(path.exists() for path in paths(app)):
         return [f"{app}: no committed notices; run python3 scripts/notices.py generate"], []
-    audit = collect(app)
+    audit = collect(app, windows_assets)
     fresh = render(audit)
     committed = tuple(path.read_bytes().decode().replace("\r\n", "\n") for path in paths(app))
     then, now = json.loads(committed[1]), json.loads(fresh[1])
@@ -862,8 +871,6 @@ def check_package(audit, path, bundle):
             errors.append(f"{path.name} contains a model file")
         elif "spoke" in file.lower():  # Microsoft's libraries contain crates of their own.
             crates |= crates_named(data)
-    if not notices:
-        errors.append(f"{path.name} does not contain {name}")
     if android and (writer or runtime):
         if len(writer) != 1 or len(runtime) != 1 or len(notices) != 1:
             errors.append(f"{path.name} needs one writer, one runtime and one notice")
@@ -881,8 +888,18 @@ def check_package(audit, path, bundle):
         prefix = "base/" if path.suffix.lower() == ".aab" else ""
         if notices != [(prefix + "assets/" + name, bundle.encode("utf-8"))]:
             errors.append(f"{path.name} needs one exact copy of {name} in its assets")
-    elif any(data.replace(b"\r\n", b"\n") != bundle.encode("utf-8") for _, data in notices):
-        errors.append(f"{path.name} contains another version of {name}")
+    else:
+        # Check the location the app reads. A copy in a nested framework
+        # or elsewhere in the archive won't appear in Settings.
+        root = {"macos": "Spoke.app/", "ios": "Payload/Spoke.app/", "windows": ""}[audit.app]
+        if path.is_dir() and path.suffix == ".app":
+            root = ""
+        resource = "Contents/Resources/" if audit.app == "macos" else ""
+        expected = root + resource + name
+        if len(notices) != 1 or notices[0][0] != expected:
+            errors.append(f"{path.name} needs one copy of {expected}")
+        elif notices[0][1].replace(b"\r\n", b"\n") != bundle.encode("utf-8"):
+            errors.append(f"{path.name} contains another version of {name}")
     return errors + other_build(path, crates - {" ".join(crate) for crate in audit.crates})
 
 
@@ -928,6 +945,8 @@ def main():
     parser.add_argument("--app", action="append", choices=TARGETS, help="limit the run to one app; repeatable")
     parser.add_argument("--built", action="append", default=[], metavar="APP=PATH",
                         help="with check: a static library, app folder, APK or ZIP to look into; repeatable")
+    parser.add_argument("--windows-assets", type=Path, metavar="PATH",
+                        help="use the project.assets.json from the Windows package verification restore")
     parser.add_argument("--release", action="store_true",
                         help="with check: also fail on open items, toolchain changes and a missing --built app")
     options = parser.parse_args()
@@ -940,9 +959,9 @@ def main():
         built[app].append(Path(path))
     try:
         if options.command == "generate":
-            errors, warnings = generate(apps), []
+            errors, warnings = generate(apps, options.windows_assets), []
         else:
-            results = [check(app, built[app], options.release) for app in apps]
+            results = [check(app, built[app], options.release, options.windows_assets) for app in apps]
             errors, warnings = ([line for result in results for line in result[i]] for i in (0, 1))
     except Problem as problem:
         errors, warnings = [str(problem)], []

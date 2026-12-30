@@ -12,7 +12,7 @@ For the portable build, extract the entire `Spoke-win-x64.zip` to a new folder a
 
 ### Build and verify the direct downloads
 
-Use PowerShell 7.4+, NSIS 3.13 and 7-Zip with NSIS support. Start with the ZIP produced by `native/windows/build.ps1 -Distribution` after its dependency and notice checks. Use the matching release engine with `spoke-handoff.exe` next to it. The two client IDs are public registration values. The stable version must match the app assembly and dependency manifest.
+Use PowerShell 7.4+, the NSIS 3.13 bundle linked below and 7-Zip with NSIS support. Start with the ZIP produced by `native/windows/build.ps1 -Distribution`. The packager repeats the [dependency and notice checks](../native/windows/README.md#build-the-package) on its private copy before compiling. It needs the x64 MSVC Rust target and cached Cargo sources. Use the matching release engine with `spoke-handoff.exe` next to it. The two client IDs are public registration values. The stable version must match the app assembly and dependency manifest.
 
 ```powershell
 $direct = './native/windows/installer/direct'
@@ -25,9 +25,9 @@ $output = './dist/windows-1.0.1'
 & "$direct/verify.ps1" -Archive $archive -Output $output
 ```
 
-Choose a new output directory. The packager writes an **unsigned** `Spoke-Setup.exe` and a byte-for-byte copy of `Spoke-win-x64.zip`. Verification extracts the installer without running it, checks the setup and uninstall manifests and versions, then compares the removal inventory and every payload hash with the original ZIP. These checks do not establish publisher trust.
+Choose a new output directory. The packager writes an **unsigned** `Spoke-Setup.exe` and a byte-for-byte copy of `Spoke-win-x64.zip`. Verification extracts the installer without running it, checks the NSIS System plugin, setup and uninstall manifests and versions, then compares the removal inventory and every payload hash with the original ZIP. These checks do not establish publisher trust.
 
-Pass `-MakeNSIS` to the packager or `-SevenZip` to the verifier if the tools are outside PATH. On macOS and Linux the [NSIS 3.13 bundle](https://github.com/electron-userland/electron-builder-binaries/releases/download/nsis%402.0.4/nsis-bundle-3.13.tar.gz) contains the `nsis-bundle/makensis` wrapper. Verify archive SHA-256 `c18e9ad9684cf4c5bbd7b768cbf1b056d40771d7bd9ae1b513346452decf89d2` before extracting. For an isolated compile and extraction test, run `test.ps1 -Archive <registered-zip>` with both tool paths. This test derives its references from the input and discards its outputs.
+Pass `-MakeNSIS` to the packager or `-SevenZip` to the verifier if the tools are outside PATH. The [NSIS 3.13 bundle](https://github.com/electron-userland/electron-builder-binaries/releases/download/nsis%402.0.4/nsis-bundle-3.13.tar.gz) contains `nsis-bundle/windows/makensis.exe` for Windows and the `nsis-bundle/makensis` wrapper for macOS and Linux. Verify archive SHA-256 `c18e9ad9684cf4c5bbd7b768cbf1b056d40771d7bd9ae1b513346452decf89d2` before extracting. For an isolated compile and extraction test, run `test.ps1 -Archive <registered-zip>` with both tool paths. This test derives its references from the input and discards its outputs.
 
 The hosted Windows test launches the portable app and both shortcuts with test registrations. It reviews incoming and outgoing mail settings without connecting, attempts an update with each copy running, then checks that repair and uninstall preserve the profile.
 

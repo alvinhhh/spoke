@@ -64,6 +64,8 @@ jobs:
       - run: scripts/test-apple-launch.sh
       - run: scripts/build-rust.sh macos && scripts/test-swift.sh release
       - run: scripts/build-apple.sh macos Release
+      - name: Check Mac dependencies and bundled notices
+        run: python3 -B scripts/notices.py check --app macos --built macos=target/apple-Release/Build/Products/Release/Spoke.app
       - name: Run Mac mail tests
         timeout-minutes: 20
         run: scripts/build-apple.sh test Debug
@@ -100,6 +102,8 @@ jobs:
           export SPOKE_SIMULATOR_ID="$id"
           scripts/build-apple.sh test-simulator Debug
       - run: scripts/build-rust.sh ios && scripts/build-apple.sh ios Release
+      - name: Check iOS dependencies and bundled notices
+        run: python3 -B scripts/notices.py check --app ios --built ios=target/apple-Release/Build/Products/Release-iphoneos/Spoke.app
       - run: SPOKE_APPLE_SPEC=registered.yml scripts/build-apple.sh simulator Release
       - run: scripts/test-mac-google.sh
       - name: Show failed Apple test assertions
@@ -141,6 +145,9 @@ jobs:
         run: |
           ./gradlew --no-daemon --max-workers=2 :app:testDebugUnitTest :app:lintDebug :app:verifyDebugNative :app:assembleDebugAndroidTest :app:verifyReleaseNative
           "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 app/build/outputs/apk/release/app-release-unsigned.apk
+          python3 -B ../../scripts/notices.py check --app android \
+            --built android=app/build/outputs/apk/release/app-release-unsigned.apk \
+            --built android=app/build/outputs/bundle/release/app-release.aab
 
       - name: Build Android with the isolated CPU writer
         working-directory: native/android
@@ -148,6 +155,9 @@ jobs:
           python3 -B ../../scripts/android_writer.py --fetch
           ./gradlew --no-daemon --max-workers=2 -Pspoke.writer=true :app:verifyDebugNative :app:assembleDebugAndroidTest :app:verifyReleaseNative
           "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c -P 16 4 app/build/outputs/apk/release/app-release-unsigned.apk
+          python3 -B ../../scripts/notices.py check --app android \
+            --built android=app/build/outputs/apk/release/app-release-unsigned.apk \
+            --built android=app/build/outputs/bundle/release/app-release.aab
 
   windows:
     runs-on: windows-2025
@@ -186,7 +196,7 @@ jobs:
           "failedLocks=$failedLocks" >> $env:GITHUB_OUTPUT
         id: windows_build
       - name: Verify Windows dependencies against the published files
-        run: ./native/windows/verify-package.ps1
+        run: ./native/windows/verify-package.ps1 -CheckNotices
       - name: Build the isolated desktop test client
         id: windows_fixture
         run: ./native/windows/build.ps1 -SampleApp

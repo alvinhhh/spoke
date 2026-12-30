@@ -3,6 +3,7 @@ import base64
 import hashlib
 import io
 import json
+import struct
 import tempfile
 import unittest
 import zipfile
@@ -23,6 +24,19 @@ def archive(files):
     return buffer.getvalue()
 
 
+def apphost(*, code=b"host", strings=b".NET 1.0", resources=b""):
+    image = bytearray(512)
+    image[:2] = b"MZ"
+    struct.pack_into("<I", image, 60, 64)
+    struct.pack_into("<4sHH", image, 64, b"PE\0\0", 0x8664, 3)
+    struct.pack_into("<H", image, 84, 240)
+    for index, (name, content) in enumerate(((b".text", code), (b".rdata", strings), (b".rsrc", resources))):
+        struct.pack_into("<8sIIII", image, 328 + index * 40, name, len(content), (1 + index) * 4096,
+                         len(content), len(image))
+        image.extend(content)
+    return bytes(image)
+
+
 class WindowsPackageTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -41,14 +55,20 @@ class WindowsPackageTests(unittest.TestCase):
             "resources.pri": b"index", "de-DE/Controls.dll.mui": b"translation", "Dependency.dll": b"wrong"
         })})
         self.package("Lib", {"lib/net/Dependency.dll": b"managed", "metadata/Metadata.winmd": b"metadata"})
-        self.package("Runtime", {"data/RuntimeList.xml": b'<FileList><File Path="native/Host.dll" /></FileList>',
-                                 "native/Host.dll": b"runtime"}, pack=True)
+        self.package("Microsoft.NETCore.App.Runtime.win-x64", {
+            "data/RuntimeList.xml": b'<FileList><File Path="native/Host.dll" /></FileList>',
+            "native/Host.dll": b"runtime"}, pack=True)
+        self.package("Microsoft.NETCore.App.Host.win-x64", {
+            "runtimes/win-x64/native/apphost.exe": apphost()}, pack=True)
+        self.files["SpokeMail.exe"] = apphost(resources=b"Spoke icon")
+        self.runtime = {"tfm": "net1.0", "includedFrameworks": [{"name": "Microsoft.NETCore.App", "version": "1.0"}]}
         self.deps["libraries"]["Lib/1.0"] = {"type": "package", "sha512": "sha512-restore"}
-        self.deps["libraries"]["runtimepack.Runtime/1.0"] = {"type": "runtimepack"}
+        self.deps["libraries"]["runtimepack.Microsoft.NETCore.App.Runtime.win-x64/1.0"] = {"type": "runtimepack"}
         managed = {"lib/net/Dependency.dll": {}}
         self.assets["targets"]["net/win-x64"]["Lib/1.0"]["runtime"] = managed
         self.deps["targets"]["net/win-x64"]["Lib/1.0"] = {"runtime": managed}
-        self.deps["targets"]["net/win-x64"]["runtimepack.Runtime/1.0"] = {"native": {"Host.dll": {}}}
+        runtime_pack = "runtimepack.Microsoft.NETCore.App.Runtime.win-x64/1.0"
+        self.deps["targets"]["net/win-x64"][runtime_pack] = {"native": {"Host.dll": {}}}
 
     def package(self, name, files, pack=False):
         self.inventory["parts"].append(dict(kind="nuget", name=name, version="1.0"))
@@ -68,6 +88,7 @@ class WindowsPackageTests(unittest.TestCase):
         path.with_suffix(".nupkg.sha512").write_text(base64.b64encode(hashlib.sha512(data).digest()).decode())
 
     def check(self):
+        self.files["SpokeMail.runtimeconfig.json"] = json.dumps({"runtimeOptions": self.runtime})
         self.files[verifier.DEPS] = json.dumps(self.deps)
         package, assets, inventory = (self.root / p for p in ("app.zip", "project.assets.json", "inventory.json"))
         package.write_bytes(archive(self.files))
@@ -82,6 +103,13 @@ class WindowsPackageTests(unittest.TestCase):
         files = {item["file"]: item for item in report["matches"]}
         self.assertEqual(files["Host.dll"]["source"], "native/Host.dll")
         self.assertEqual(files["resources.pri"]["source"], verifier.MSIX + "!resources.pri")
+
+    def test_apphost_must_match_the_restored_host_pack_except_for_resources(self):
+        for image in (apphost(code=b"stale code"), apphost(strings=b".NET 0.9"), b"", apphost()[:-1]):
+            with self.subTest(size=len(image)):
+                self.files["SpokeMail.exe"] = image
+                with self.assertRaisesRegex(ValueError, "apphost"):
+                    self.check()
 
     def test_wrong_bytes_cannot_fall_back_to_another_package(self):
         self.files["Dependency.dll"] = b"wrong"  # Identical file in the MSIX, wrong declared owner.
@@ -99,6 +127,43 @@ class WindowsPackageTests(unittest.TestCase):
                 self.files[name] = b"managed"
                 self.check()
             del self.files[name]
+
+    def test_required_component_resources_cannot_disappear(self):
+        self.package("Microsoft.WindowsAppSDK.WinUI", {
+            "runtimes-framework/win-x64/native/de-DE/Controls.dll.mui": b"translation",
+            "metadata/Metadata.winmd": b"metadata",
+            "runtimes-framework/win-x64/native/restartAgent.exe": b"helper",
+            "runtimes-framework/win-x64/native/DeploymentAgent.exe": b"not for app-local use",
+            "runtimes-framework/win-arm64/native/Foo.dll": b"other architecture",
+        })
+        self.files["restartAgent.exe"] = b"helper"
+        self.assertEqual(self.check()["missing"], [])
+        for name in ("de-DE/Controls.dll.mui", "Metadata.winmd", "restartAgent.exe"):
+            with self.subTest(name=name):
+                content = self.files.pop(name)
+                self.assertEqual(self.check()["missing"], [name.casefold()])
+                self.files[name] = content
+
+    def test_unlisted_rust_crate_in_either_binary(self):
+        self.inventory["parts"].append(dict(kind="crate", name="mail-parser", version="1.0.0"))
+        for binary in ("spoke.dll", "spoke-handoff.exe"):
+            with self.subTest(binary=binary):
+                self.files[binary] = rb"registry\src\index.crates.io-test\mail-parser-1.0.0\src\lib.rs"
+                self.check()
+                self.files[binary] += b"\0registry/src/index.crates.io-test/mail-parser-1.0.1/src/lib.rs"
+                with self.assertRaisesRegex(ValueError, binary + ".*mail-parser 1.0.1"):
+                    self.check()
+                self.files[binary] = b"project"
+
+    def test_runtime_config_must_use_the_published_runtime(self):
+        self.runtime["includedFrameworks"][0]["version"] = "1.1"
+        with self.assertRaisesRegex(ValueError, "runtimeconfig"):
+            self.check()
+
+    def test_runtime_config_cannot_use_an_installed_framework(self):
+        self.runtime["framework"] = self.runtime.pop("includedFrameworks")[0]
+        with self.assertRaisesRegex(ValueError, "runtimeconfig"):
+            self.check()
 
     def test_changed_notice(self):
         self.files["ThirdPartyNotices.txt"] += b"changed"

@@ -35,6 +35,8 @@ try {
     & (Join-Path $PSScriptRoot '../../check-package.ps1') -Folder $payload -Library $Library -Distribution `
         -GoogleClientId $GoogleClientId -MicrosoftClientId $MicrosoftClientId
 
+    & (Join-Path $PSScriptRoot '../../verify-package.ps1') -Archive $copy -CheckNotices
+
     $script = Join-Path $work.FullName 'setup.nsi'
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'setup.nsi') -Destination $script
     $flag = if ($IsWindows) { '/' } else { '-' }

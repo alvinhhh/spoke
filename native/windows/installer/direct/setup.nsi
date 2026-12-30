@@ -1,3 +1,10 @@
+# The 3.13 cross-platform bundle reports its build date as the version.
+!if "${NSIS_VERSION}" != "v3.13"
+  !if "${NSIS_VERSION}" != "v28-Oct-2026.cvs"
+    !error "Use the NSIS 3.13 bundle from docs/windows-installation.md."
+  !endif
+!endif
+
 Unicode true
 RequestExecutionLevel user
 ManifestSupportedOS all

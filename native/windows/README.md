@@ -30,7 +30,9 @@ To compare the finished ZIP with the restored NuGet packages and the committed n
 pwsh -NoProfile -File native/windows/verify-package.ps1
 ```
 
-The verifier restores a separate `win-x64` graph to a temporary directory. That includes an archive for the .NET app host even when the Windows SDK already provides it. It uses the installed SDK's dependency pruning data and removes the temporary build files on exit. Use `-Archive` to select another ZIP or `-Python` to select the interpreter. The verifier checks dependency bytes and the bundled notices. A `-Distribution` build runs it before moving the ZIP to its final path. The build checks the app's own files separately.
+The verifier restores a separate `win-x64` graph to a temporary directory. That includes an archive for the .NET app host even when the Windows SDK already provides it. It uses the installed SDK's dependency pruning data and removes the temporary build files on exit. Use `-Archive` to select another ZIP or `-Python` to select the interpreter. It checks the dependency bytes, .NET runtime configuration, WinUI files, Rust crate paths and notice digest. For `SpokeMail.exe` it compares code and read-only data with the restored .NET app host. Publishing changes the DLL name and adds Spoke’s icon and manifest. A `-Distribution` build runs these checks before moving the ZIP to its final path.
+
+CI adds `-CheckNotices` to compare the inventory with Cargo, the Rust standard library and the same NuGet restore. To run it locally, install the MSVC Rust target and run `cargo fetch --locked` first. [Distribution checks](../../docs/notices.md#commands) also require the toolchain versions to match and all open items to be resolved.
 
 | Parameter | Default |
 |---|---|

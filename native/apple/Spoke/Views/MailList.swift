@@ -180,6 +180,7 @@ struct MailList: View {
     var showsReadingPane = false
     #elseif os(macOS)
     @State private var splitPosition: InboxEntry.ID?
+    @State private var splitAtTop = true
     @State private var quickActions = SplitActionLayout.none
     @State private var lastArchiveClick: TimeInterval?
     #endif
@@ -227,6 +228,9 @@ struct MailList: View {
         ScrollView {
             LazyVStack(spacing: 0, content: rows)
                 .scrollTargetLayout()
+                .onGeometryChange(for: Bool.self) { proxy in
+                    proxy.frame(in: .scrollView).minY >= -1
+                } action: { splitAtTop = $0 }
                 .frame(maxWidth: .infinity)
         }
         .scrollPosition(id: $splitPosition)
@@ -291,8 +295,16 @@ struct MailList: View {
             } action: { quickActions = $0 }
             .environment(\.splitInboxLabels, model.accountId == nil && model.accounts.count > 1
                          ? MailAccount.inboxLabels(model.accounts) : [:])
+            .onChange(of: model.rows.first?.id) { _, first in
+                // Let new mail enter at the top without pulling someone back
+                // to the first page when they have scrolled into older mail.
+                if splitAtTop { splitPosition = first.map(InboxEntry.ID.heading) }
+            }
             .onChange(of: model.selection, initial: true) {
-                guard let key = model.selection else { return }
+                guard let key = model.selection else {
+                    splitPosition = nil
+                    return
+                }
                 splitPosition = model.rows.first?.id == key ? .heading(key) : .conversation(key)
             }
             #endif

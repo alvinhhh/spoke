@@ -2324,37 +2324,41 @@ final class InboxWindowTests: XCTestCase {
         return window
     }
 
-    func testSplitListRevealsSelectionWhenOpeningWithALongInbox() async throws {
-        let mail = Workspace()
+    private func splitRows() -> [MailRow] {
         let time = Int64(Date().timeIntervalSince1970)
-        mail.rows = (0..<252).map { index in
+        return (0..<252).map { index in
             MailRow(accountId: index.isMultiple(of: 2) ? "work" : "personal",
                     threadId: String(index / 2), sender: "Pat \(index)",
                     subject: "Print run \(index)", preview: index.isMultiple(of: 3) ? "" : "Which stock?",
                     at: time - Int64(index) * 3600, unread: true, starred: false, count: 1,
                     hasAttachments: false, category: "people", reason: "", folder: "inbox")
         }
+    }
+
+    private func splitScroll(_ parent: NSView) -> NSScrollView? {
+        if let scroll = parent as? NSScrollView { return scroll }
+        for child in parent.subviews {
+            if let match = splitScroll(child) { return match }
+        }
+        return nil
+    }
+
+    func testSplitListRevealsSelectionWhenOpeningWithALongInbox() async throws {
+        let mail = Workspace()
+        mail.rows = splitRows()
         mail.loading = false
         mail.selection = mail.rows.last?.id
         let window = splitInbox(mail)
         defer { window.close() }
         let host = try XCTUnwrap(window.contentView)
 
-        func viewport(_ parent: NSView) -> NSScrollView? {
-            if let scroll = parent as? NSScrollView { return scroll }
-            for child in parent.subviews {
-                if let match = viewport(child) { return match }
-            }
-            return nil
-        }
-
         try await ready(waitingFor: "the selected conversation at the bottom of the split list") {
             host.layoutSubtreeIfNeeded()
-            guard let scroll = viewport(host), let document = scroll.documentView else { return false }
+            guard let scroll = self.splitScroll(host), let document = scroll.documentView else { return false }
             return document.bounds.height > scroll.bounds.height * 2
                 && abs(scroll.documentVisibleRect.maxY - document.bounds.maxY) <= 1
         }
-        let scroll = try XCTUnwrap(viewport(host))
+        let scroll = try XCTUnwrap(self.splitScroll(host))
         window.setContentSize(NSSize(width: 295, height: 320))
         mail.selection = mail.rows.first?.id
         try await ready(waitingFor: "the day heading above the first conversation") {
@@ -2367,6 +2371,91 @@ final class InboxWindowTests: XCTestCase {
             guard let document = scroll.documentView else { return false }
             return abs(scroll.documentVisibleRect.maxY - document.bounds.maxY) <= 1
         }
+    }
+
+    func testSplitListKeepsNewMailInSightOnlyAtTheTop() async throws {
+        let mail = Workspace()
+        let rows = splitRows()
+        mail.rows = Array(rows.dropFirst())
+        mail.loading = false
+        mail.selection = rows[1].id
+        let window = splitInbox(mail)
+        defer { window.close() }
+        let host = try XCTUnwrap(window.contentView)
+        try await ready(waitingFor: "the first page") {
+            host.layoutSubtreeIfNeeded()
+            return (self.splitScroll(host)?.documentView?.bounds.height ?? 0) > host.bounds.height * 3
+        }
+        let scroll = try XCTUnwrap(splitScroll(host))
+        let document = try XCTUnwrap(scroll.documentView)
+        mail.selection = rows[3].id
+        // Give the selection its own layout pass before the incoming page.
+        try await Task.sleep(for: .milliseconds(75))
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(scroll.documentVisibleRect.minY, 0, accuracy: 1)
+        let before = document.bounds.height
+        mail.rows = rows
+        try await ready(waitingFor: "new mail above a selected row") {
+            host.layoutSubtreeIfNeeded()
+            return document.bounds.height != before
+        }
+        try await Task.sleep(for: .milliseconds(75))
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(scroll.documentVisibleRect.minY, 0, accuracy: 1)
+        XCTAssertEqual(mail.selection, rows[3].id)
+
+        mail.selection = rows[90].id
+        try await ready(waitingFor: "the selection on a later page") {
+            host.layoutSubtreeIfNeeded()
+            return scroll.documentVisibleRect.minY > scroll.bounds.height * 3
+        }
+        for page in [Array(rows.dropFirst()), rows] {
+            let height = document.bounds.height
+            let offset = scroll.documentVisibleRect.minY
+            mail.rows = page
+            try await ready(waitingFor: "a change above the visible page") {
+                host.layoutSubtreeIfNeeded()
+                return document.bounds.height != height
+            }
+            try await Task.sleep(for: .milliseconds(75))
+            host.layoutSubtreeIfNeeded()
+            // Lazy row measurements can change as the page fills in.
+            XCTAssertEqual(scroll.documentVisibleRect.minY, offset, accuracy: scroll.bounds.height / 2)
+            XCTAssertEqual(mail.selection, rows[90].id)
+        }
+    }
+
+    func testSplitListStartsAtTheFirstSearchResultBeforeSelection() async throws {
+        let mail = Workspace()
+        let rows = splitRows()
+        mail.rows = rows
+        mail.loading = false
+        mail.selection = rows[90].id
+        let window = splitInbox(mail)
+        defer { window.close() }
+        let host = try XCTUnwrap(window.contentView)
+        try await ready(waitingFor: "a conversation far down the inbox") {
+            host.layoutSubtreeIfNeeded()
+            return (self.splitScroll(host)?.documentVisibleRect.minY ?? 0) > host.bounds.height * 3
+        }
+        let scroll = try XCTUnwrap(splitScroll(host))
+        mail.query = "Print"
+        mail.fetching = true
+        mail.selection = nil
+        mail.rows = []
+        try await ready(waitingFor: "the previous page to clear") {
+            host.layoutSubtreeIfNeeded()
+            return scroll.documentView?.bounds.height == 0
+        }
+        // The old selection is still present, but it is far from the best match.
+        mail.rows = Array(rows.dropFirst(40))
+        mail.fetching = false
+        try await ready(waitingFor: "a fresh search at the top") {
+            host.layoutSubtreeIfNeeded()
+            return (scroll.documentView?.bounds.height ?? 0) > host.bounds.height * 3
+                && abs(scroll.documentVisibleRect.minY) <= 1
+        }
+        XCTAssertNil(mail.selection)
     }
 
     func testSplitListLoadsOlderMailWithoutMovingTheSelection() async throws {

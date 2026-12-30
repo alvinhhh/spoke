@@ -348,6 +348,21 @@ try {
     const heading = document.querySelector('#writing').getBoundingClientRect();
     return heading.top >= document.querySelector('.nav').getBoundingClientRect().bottom && heading.bottom <= innerHeight;
   });
+  const writing = page.locator('article');
+  const topics = await writing.getByRole('heading', {level: 3}).allTextContents();
+  assert.deepEqual(topics.slice(0, 3), ['Built-in replies and summaries', 'Write with a local model', 'ChatGPT, Claude Code and cloud providers']);
+  for (const [name, guide] of [
+    ['local model server', 'endpoints.md#use-a-local-model'],
+    ['download or import a model', 'device-model.md#android'],
+    ['pair the phone with a Mac', 'pairing.md#draft-a-reply'],
+    ['Ask ChatGPT', 'chatgpt-api.md'],
+    ['Hand off reply', 'handoff-api.md'],
+    ['cloud provider', 'endpoints.md#use-a-cloud-provider']
+  ]) {
+    const link = writing.getByRole('link', {name, exact: true});
+    assert.equal(await link.getAttribute('href'), 'https://github.com/alvinhhh/spoke/blob/main/docs/' + guide);
+    await link.click({trial: true});
+  }
   await page.getByRole('link', {name: 'text and destination'}).click();
   await page.waitForURL(url + '/privacy#writing');
   assert.ok(await page.locator('#writing').isVisible());

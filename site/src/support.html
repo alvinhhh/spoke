@@ -31,16 +31,21 @@
 <p>Keep the device online and Spoke running for scheduled sends. Sleep and mobile background restrictions can delay delivery. Reopen Spoke to check overdue work.</p>
 
 <h2 id="writing">Writing tools</h2>
-<p>Enable writing for the mailbox you’re replying from. Gmail uses local models only.</p>
+<p>Choose writing tools separately for each mailbox. Gmail uses local tools only.</p>
+<h3>Built-in replies and summaries</h3>
+<p>In Settings, turn on <strong>Local templates</strong> on Mac, iPhone or iPad, <strong>Local suggestions</strong> on Windows, or <strong>Suggestions</strong> on Android. Choose <strong>Summarize</strong> in a conversation to see a summary and its sources. These tools work without a model or subscription.</p>
+<p>In the same mailbox’s writing settings, you can turn on prepared replies for unread mail. Pause them, set a daily limit or exclude senders there. The suggestion stays separate from your draft until you use it.</p>
+<h3>Write with a local model</h3>
 <ul>
   <li><strong>Mac, iPhone and iPad.</strong> If Apple Intelligence is available, turn it on for the mailbox in <strong>Settings</strong>. Open a reply and choose <strong>Writing tools → Suggest a draft</strong>.</li>
-  <li><strong>Windows.</strong> For offline writing with either download, run a <a href="https://github.com/alvinhhh/spoke/blob/main/docs/endpoints.md#use-a-local-model">local model server</a> such as Ollama or LM Studio with cloud forwarding off. Select the model in the mailbox settings. In a draft, press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>M</kbd>.</li>
+  <li><strong>Windows.</strong> Run a <a href="https://github.com/alvinhhh/spoke/blob/main/docs/endpoints.md#use-a-local-model">local model server</a> such as Ollama or LM Studio with cloud forwarding off. Select the model in the mailbox settings. In a draft, press <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>M</kbd>.</li>
   <li><strong>Android.</strong> If you see <strong>Settings → On-device model</strong>, <a href="https://github.com/alvinhhh/spoke/blob/main/docs/device-model.md#android">download or import a model</a> and select the mailbox under <strong>Allow writing in</strong>. In a draft, tap <strong>More → Write on this device</strong>.</li>
 </ul>
-<p>Outlook, IMAP and POP3 also support <a href="https://github.com/alvinhhh/spoke/blob/main/docs/endpoints.md#use-a-cloud-provider">cloud providers</a>. API keys can incur charges even with a chat subscription.</p>
-<p>For those mailboxes, open <strong>Writing tools</strong> on Mac or <strong>More</strong> on Windows in a reply. Choose <a href="https://github.com/alvinhhh/spoke/blob/main/docs/chatgpt-api.md">Ask ChatGPT</a> to use your plan or <a href="https://github.com/alvinhhh/spoke/blob/main/docs/handoff-api.md">Hand off reply</a> for Claude Code.</p>
+<p>On a phone, <code>localhost</code> means the phone. For Outlook, IMAP or POP3, you can <a href="https://github.com/alvinhhh/spoke/blob/main/docs/pairing.md#draft-a-reply">pair the phone with a Mac</a> running Apple Intelligence on the same private network. The Windows installer and portable ZIP can’t host paired phones.</p>
+<h3>ChatGPT, Claude Code and cloud providers</h3>
+<p>For Outlook, IMAP or POP3, open a reply and choose <strong>Writing tools</strong> on Mac or <strong>More</strong> on Windows. <a href="https://github.com/alvinhhh/spoke/blob/main/docs/chatgpt-api.md">Ask ChatGPT</a> uses your plan, including credits if enabled. For <a href="https://github.com/alvinhhh/spoke/blob/main/docs/handoff-api.md">Hand off reply</a>, start a separate Claude Code session and approve the text to share.</p>
+<p>These mailboxes can also use a <a href="https://github.com/alvinhhh/spoke/blob/main/docs/endpoints.md#use-a-cloud-provider">cloud provider</a> with an API key. API usage can cost extra even with a chat subscription.</p>
 <p>Check the account, <a href="/privacy#writing">text and destination</a> before approving a request. Review names, dates and amounts against the conversation. Edit or discard the suggestion. Inserting text leaves the draft open for you to send.</p>
-<p>If a local server won’t connect, check that it’s running on the device where you opened the draft. On a phone, <code>localhost</code> means the phone. To use a supported computer on the same network with Outlook, IMAP or POP3, <a href="https://github.com/alvinhhh/spoke/blob/main/docs/pairing.md#draft-a-reply">pair the devices</a> first.</p>
 
 <h2 id="delete">Delete local data</h2>
 <p>Save unsent work first. Remove the mailbox in <strong>Settings → Accounts</strong> on each device before uninstalling. <a href="/privacy#remove">Remove local data and revoke access</a> explains what remains with your provider and how to disconnect Spoke.</p>

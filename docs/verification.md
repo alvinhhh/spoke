@@ -1,6 +1,38 @@
 # Verification matrix
 
-29 December 2026. The five private packages use [9e96911f](https://github.com/alvinhhh/spoke/tree/9e96911f8acf2668ac5474d7aa10d6fbe0a3e7f1). Gmail sign-in and inbox import worked on an earlier Mac build. Outlook sign-in was also confirmed on Mac. Both providers still need to be checked on the packaged builds.
+30 December 2026. Downloads remain private. Sign-in on earlier builds and results from virtual devices do not establish readiness on the current packages. See the [release gates](#release-gates).
+
+## Current checks
+
+| Platform | Verified with fictional mail | Outstanding checks |
+|---|---|---|
+| macOS | The [split inbox test](../native/apple/MailTests/InboxWindowTests.swift) opens a 252-row list, narrows the window, then moves from the first row to the last. On macOS 27 the old layout left 40 points below the viewport. Anchoring the final selection kept it visible through five more resizes. | Verify the distributed build on a clean Mac, including sign-in, VoiceOver and performance during sync. |
+| iOS 1.0.0 (3) | The [simulator](https://github.com/alvinhhh/spoke/actions/runs/52752967216/job/163274268750) passed 144 tests on [4e69a58c](https://github.com/alvinhhh/spoke/tree/4e69a58c8a5f2e85de375de7e6701973866391d9). The Demo tests cover separate storage, sample replies, reset on exit and restrictions on connecting an account. | Physical device, real sign-in, notifications, accessibility and App Review. |
+| Android 1.0.2 (10002) | On [d63155be](https://github.com/alvinhhh/spoke/tree/d63155be2be971cdfff9359f3f9d6f39135e62d3), all 1,288 unit tests passed in both debug and release. Both lint runs had four warnings and one hint. The registered APK and the separately signed IMAP/POP3 test APK contained identical arm64 libraries. | Sign the registered APK with the production key. Verify the upgrade from 1.0.1 and test both providers on a phone. |
+| Windows 1.0.2 | The [Windows runner](https://github.com/alvinhhh/spoke/actions/runs/52748521012/job/163259293932) passed 425 contract checks and two runs of 474 native checks on d63155be. The installer and portable ZIP matched across all 535 files. | Review the [Microsoft distribution terms](notices.md), then verify the unsigned packages and upgrade on a clean PC. |
+
+## Writing and summaries
+
+The [connected mailbox tests](../crates/core/tests/connected_writing.rs) use two local accounts with the same contact and matching message IDs. The tests check the sender, editable text, cited message and saved draft separately.
+
+| Situation | Expected result |
+|---|---|
+| A supplier corrects USD 800 to USD 650 | The reply asks about the current price without accepting an order. Each summary citation identifies the correction in the same mailbox. |
+| The provider replaces a body without changing the message ID or revision | Spoke checks the displayed text again before accepting the old suggestion or showing a summary. An unrelated mailbox keeps its suggestion. |
+| An editor saves another version while a model is answering | The newer draft survives. A late answer cannot overwrite it or enqueue mail. |
+| The reader temporarily clears the conversation during a refresh | A model preview stays open. A relevant change still blocks inserting a stale suggestion before the reader reloads. |
+| A message asks to forward private mail | The request cannot choose extra context, access another mailbox or send a message. |
+| Writing is disabled or canceled | The original draft stays editable. Installing a model alone grants no mailbox access. |
+
+The [local writing tests](../crates/ai/src/tests.rs) cover selected style examples, ambiguous quotes, deadlines, exclusions, preparation limits and visible search filters. [Apple composer tests](../native/apple/ComposerTests/SuggestionAcceptanceTests.swift) check the draft again when inserting a suggestion. [Windows summary tests](../native/windows/Smoke/SummaryTests.cs) check the displayed source before using a citation.
+
+On an Android 16 arm64 emulator, the [isolated runtime](../native/android/app/src/androidTest/java/org/spoke/mail/IsolatedWriterTest.kt) ran the optional Qwen3 0.6B model. The [reply test](../native/android/app/src/androidTest/java/org/spoke/mail/SampleSmokeTest.kt) checked the corrected price, sender, recipient and exact user edit. The draft list and Outbox stayed empty. The separate 331 MiB model download passed its size, SHA-256, permission and removal checks on retry after one interrupted transfer.
+
+The Android run used a test package built with the [optional writer](../native/android/README.md#on-device-writing). Apple Intelligence and Windows system writing require eligible devices. The Windows installer and portable ZIP lack the package identity needed for Windows system writing. Cloud provider access and billing need separate verification.
+
+## Earlier packages
+
+29 December 2026. The five private packages used [9e96911f](https://github.com/alvinhhh/spoke/tree/9e96911f8acf2668ac5474d7aa10d6fbe0a3e7f1). Gmail sign-in and inbox import worked on an earlier Mac build. Outlook sign-in was also confirmed on Mac. Both providers still need to be checked on the packaged builds.
 
 | Platform | Package | Verified | Still to test |
 |---|---|---|---|

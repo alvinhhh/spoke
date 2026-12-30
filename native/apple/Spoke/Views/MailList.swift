@@ -223,6 +223,7 @@ struct MailList: View {
     @ViewBuilder
     private func inboxViewport<Rows: View>(@ViewBuilder rows: () -> Rows) -> some View {
         #if os(macOS)
+        let lastSelected = model.rows.count > 1 && model.rows.last?.id == model.selection
         // Mounting a long List inside the resizable split view can reenter
         // AppKit's row delegate while it is still measuring the first page.
         ScrollView {
@@ -233,7 +234,9 @@ struct MailList: View {
                 } action: { splitAtTop = $0 }
                 .frame(maxWidth: .infinity)
         }
-        .scrollPosition(id: $splitPosition)
+        // The stack revises its height estimate after a resize. Keep the last
+        // row visible as it settles. A single row uses the day heading.
+        .scrollPosition(id: $splitPosition, anchor: lastSelected ? .bottom : nil)
         #else
         List(content: rows)
             .listStyle(.plain).scrollContentBackground(.hidden)

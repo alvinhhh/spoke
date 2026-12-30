@@ -376,10 +376,13 @@ fn start(
             return Err(Error::ReplyTargetChanged);
         }
         let sent = gmail && m.sent_copy(mail)?;
-        if let Some(version) = expected.and_then(|s| s.version.as_deref())
-            && reader_target(m, mail, gmail, sent, None)?.0 != version
-        {
-            return Err(Error::ReplyTargetChanged);
+        if let Some(source) = expected {
+            let Some(version) = source.version.as_deref() else {
+                return Err(Error::ReplyTargetChanged);
+            };
+            if reader_target(m, mail, gmail, sent, None)?.0 != version {
+                return Err(Error::ReplyTargetChanged);
+            }
         }
         // A header can address a reply, but it has neither the original
         // text nor the files a forward would copy.

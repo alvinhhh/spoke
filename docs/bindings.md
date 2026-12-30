@@ -164,7 +164,7 @@ A message in `thread` may contain `webLinks`, an array of unique destinations wi
 
 Capture the latest delivered message when offering Reply, Reply all or Forward. Pass its `id` and `composeVersion` as `expectedSource` with fields `id` and `version`. Keep that same pair through sender selection, draft review and retries. Omit it for a new message.
 
-The engine checks the target before resuming a draft or copying attachments. A different message, changed recipients, edited text or replaced files can return `replyTargetChanged`. Refresh the conversation and let the user choose again. Read and star changes alone leave the version intact. A caller that supplies just an ID can detect a different message, but misses edits to that message. Omitting the whole field selects the latest stored message at execution time.
+The engine checks the target before resuming a draft or copying attachments. A missing version, different message, changed recipients, edited text or replaced files can return `replyTargetChanged`. Refresh the conversation and let the user choose again. Read and star changes alone leave the version intact. Omitting the entire `expectedSource` field selects the latest stored message at execution time.
 
 An inbox row has `hasDraft` when the same mailbox has a reply in Drafts for that conversation. Queuing or discarding the last such reply removes the mark. Inbox previews never use the text of an unsent draft. A mark can refer to a reply to an older message or a draft that needs attention.
 

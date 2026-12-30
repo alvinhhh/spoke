@@ -552,6 +552,14 @@ fn reader_source_changes_with_the_address_text_or_file_but_not_with_flags() {
         add_message(&dir, mail.clone());
         let app = Engine::open(dir.path(), &KEY).unwrap();
         assert_source_changed(&app, &previous);
+        // Without the revision an ID cannot distinguish a change to the
+        // recipient list, quoted text or files in the same message.
+        if change == "address" {
+            assert_source_changed(&app, &json!({"id":previous["id"]}));
+            for version in [Value::Null, json!("")] {
+                assert_source_changed(&app, &json!({"id":previous["id"], "version":version}));
+            }
+        }
         let (_, current) = displayed_quote(&app);
         assert_eq!(current["id"], previous["id"]);
         assert_ne!(current["version"], previous["version"], "{change}");

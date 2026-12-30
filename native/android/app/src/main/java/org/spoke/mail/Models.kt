@@ -67,7 +67,7 @@ internal val Account.usesGmailSenders get() = !sample && provider == Provider.gm
     val preview: String, val at: Long, val unread: Boolean, val starred: Boolean,
     val count: Int, val hasAttachments: Boolean, val category: String, val reason: String,
     val folder: String, val hasDraft: Boolean = false, val searchMatch: SearchMatch? = null,
-    val followUp: FollowUp? = null, val inInbox: Boolean? = null,
+    val followUp: FollowUp? = null, val inInbox: Boolean? = null, val related: Boolean = false,
 ) {
     val key get() = ThreadKey(accountId, threadId)
     // Older responses omit membership; folder only describes the newest message.
@@ -87,7 +87,7 @@ internal val Account.usesGmailSenders get() = !sample && provider == Provider.gm
 }
 @Serializable data class Page(
     val rows: List<Row>, val more: Boolean, val incomplete: Boolean,
-    val offline: Boolean, val version: Long,
+    val offline: Boolean, val version: Long, val canTryRelated: Boolean = false,
 )
 @Serializable data class Attachment(val name: String, val mime: String, val data: String = "")
 @Serializable data class AttachmentInfo(val bytes: Long, val version: String, val canPreviewText: Boolean = false) {

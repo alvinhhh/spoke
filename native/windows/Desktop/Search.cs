@@ -10,6 +10,7 @@ internal sealed partial class Workspace
     private readonly Grid finder = new() { ColumnSpacing = 4, Visibility = Visibility.Collapsed };
     private readonly AutoSuggestBox search = new() { PlaceholderText = "Search all mail", UpdateTextOnSelect = false };
     private readonly MenuFlyout searches = new();
+    private readonly ToggleMenuFlyoutItem relatedSearch = new() { Text = "Include related results" };
     private QuerySlot online => results.Provider;
     private ProviderSearch? providerSearch;
     private Button findMore = null!;
@@ -77,6 +78,13 @@ internal sealed partial class Workspace
         };
         var filter = IconButton("\uE71C", "Search filters");
         filter.Flyout = searches;
+        searches.Opening += (_, _) =>
+        {
+            relatedSearch.IsChecked = SearchFilters.Parse(Query).Related;
+            relatedSearch.IsEnabled = !composing && (relatedSearch.IsChecked ||
+                System.Text.Encoding.UTF8.GetByteCount(SearchFilters.ToggleRelated(Query)) <= 2048);
+        };
+        relatedSearch.Click += (_, _) => _ = Run(() => Find(SearchFilters.ToggleRelated(Query), edit: true));
         var close = Action("Cancel", CloseSearch, quiet: true);
         Name(close, "Close search", "Esc");
         finder.ColumnDefinitions.Add(new());
@@ -200,6 +208,7 @@ internal sealed partial class Workspace
         if (saved.Count == 0) search.ItemsSource = null;
         else if (searching && HasFocus(search)) SuggestSearches();
         searches.Items.Clear();
+        searches.Items.Add(relatedSearch);
         searches.Items.Add(Choice("Set filters…", ChooseFilters));
         searches.Items.Add(Choice("Save this search…", SaveSearch));
         if (saved.Count == 0) return;
@@ -257,6 +266,7 @@ internal sealed partial class Workspace
         DateOnly first = today.AddYears(-100), last = today.AddYears(100);
         CalendarDatePicker Picker(string name) => new() { Header = name, MinDate = Noon(first), MaxDate = Noon(last) };
         CalendarDatePicker after = Picker("On or after"), before = Picker("Before");
+        CheckBox related = new() { Content = "Include related results from this device" };
         CheckBox files = new() { Content = "Has attachments" }, unread = new() { Content = "Unread" }, starred = new() { Content = "Starred" };
         static DateTimeOffset Noon(DateOnly day) => new(day.ToDateTime(new(12, 0)));
         void Set(SearchFilters filters)
@@ -264,19 +274,20 @@ internal sealed partial class Workspace
             filters = filters.WithDatesIn(first, last);
             (from.Text, to.Text, subject.Text, words.Text) = (filters.From, filters.To, filters.Subject, filters.Words);
             (files.IsChecked, unread.IsChecked, starred.IsChecked) = (filters.Attachment, filters.Unread, filters.Starred);
+            related.IsChecked = filters.Related;
             after.Date = filters.After is DateOnly start ? Noon(start) : null;
             before.Date = filters.Before is DateOnly end ? Noon(end) : null;
         }
         static DateOnly? Chosen(CalendarDatePicker picker) => picker.Date is DateTimeOffset day ? DateOnly.FromDateTime(day.Date) : null;
         SearchFilters Read() => new(from.Text, to.Text, subject.Text, words.Text, Chosen(after), Chosen(before),
-            files.IsChecked == true, unread.IsChecked == true, starred.IsChecked == true);
+            files.IsChecked == true, unread.IsChecked == true, starred.IsChecked == true, related.IsChecked == true);
         var query = Query;
         var generation = results.Generation;
         var editing = searching;
         bool Current() => !closing && scope == SearchMailbox && editing == searching && generation == results.Generation && query == Query;
         Set(SearchFilters.Parse(query));
         var form = Column(12);
-        foreach (var item in new UIElement[] { from, to, subject, words, Line(after, before), Theme.Text("Dates use UTC.", Theme.Secondary),
+        foreach (var item in new UIElement[] { from, to, subject, words, related, Line(after, before), Theme.Text("Dates use UTC.", Theme.Secondary),
             files, unread, starred }) form.Children.Add(item);
 
         // The ordinary filters are usable while the mailbox settings load.
@@ -320,7 +331,7 @@ internal sealed partial class Workspace
                 };
                 foreach (var input in new[] { from, to, subject, words })
                     input.TextChanging += (_, _) => results.FilterSuggestions.Cancel();
-                foreach (var flag in new[] { files, unread, starred })
+                foreach (var flag in new[] { files, unread, starred, related })
                 {
                     flag.Checked += (_, _) => results.FilterSuggestions.Cancel();
                     flag.Unchecked += (_, _) => results.FilterSuggestions.Cancel();
@@ -336,6 +347,7 @@ internal sealed partial class Workspace
                     await results.SuggestFilters(original, ct => mail.DescribeSearch(account.Id, text, ct), filters =>
                     {
                         if (!Editing() || wish.Text.Trim() != text || Read() != original) return;
+                        filters = filters with { Related = original.Related };
                         suggestion = new(suggestion?.Manual(original) ?? original, filters);
                         Set(filters);
                     }, work.Token);

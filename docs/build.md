@@ -81,6 +81,12 @@ For iPhone tests, choose an installed iPhone in Xcode’s Devices and Simulators
 
 The [CI jobs](../.github/workflows/ci.yml) check the Rust workspace and build the four native clients without real accounts. Mac and iPhone run in parallel. Each job reports its own build and test results. The [performance guide](benchmark.md) covers engine timing and separate native frame measurements on 50,000 messages.
 
+## Related search vocabulary
+
+The [English search vocabulary](../crates/store/src/query/neighbors.tsv) ships with the Rust core. Building the app needs no Python packages or model files. To regenerate the table, download `model.safetensors` and `vocab.txt` from [the pinned potion-base-8M revision](https://huggingface.co/minishlab/potion-base-8M/tree/bf8b056651a2c21b8d2565580b8569da283cab23) into one directory. With NumPy installed, run `python3 scripts/search_neighbors.py /path/to/directory`. The script checks both files and keeps up to five neighbors per word by cosine similarity. [Common mail phrases](../crates/store/src/query/related.rs) supplement the vocabulary.
+
+Run `cargo test --release -p spoke-bench --test pipeline related_search -- --ignored --nocapture` for first-page timings over 50,000 synthetic messages in two encrypted mailboxes. This measures the Rust engine through response encoding, excluding native rendering.
+
 ## Project layout
 
 - [Model](../crates/model/src/lib.rs), [encrypted mailboxes](../crates/store/src/lib.rs), [provider adapters](../crates/sync/README.md) and [application commands](../crates/core/src/request.rs).

@@ -1,6 +1,6 @@
 namespace Spoke;
 
-public enum InboxEmptyAction { None, Done, Snoozed, ShowInbox, ClearFilters }
+public enum InboxEmptyAction { None, Done, Snoozed, ShowInbox, ClearFilters, TryRelated }
 
 // One full-inbox status from every account in view. Inbox pages leave out snoozed mail, so an empty page
 // can't stand in for these counts. Access from the window dispatcher only.

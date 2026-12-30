@@ -267,6 +267,11 @@ private fun LazyListScope.end(vm: Mailbox) {
                     else -> "No matches for “${vm.terms}”"
                 }
                 EmptyResult(title) {
+                    if (page.canTryRelated && !vm.searchTokens.openQuote && !vm.searchTokens.pending) {
+                        EmptyAction("Try related results") {
+                            if (vm.query == query && vm.page?.canTryRelated == true) vm.toggleSearch(SearchFlag.Related)
+                        }
+                    }
                     if (filtered) EmptyAction("Clear filters") { vm.clearSearchFlags(query) }
                 }
             }
@@ -687,7 +692,7 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
                     row.unread, row.count, row.hasAttachments, row.starred,
                     hasDraft = (row.hasDraft || row.folder == "drafts" && vm.terms.isNotBlank()) && match?.folder != "drafts",
                     searchPreview = searchPreview, previewLines = settings.preview.lines, earlierMatchTime = earlier,
-                    latestTime = item == null && row.labelsLatest(match), queuedReply = queuedReply)
+                    latestTime = item == null && row.labelsLatest(match), queuedReply = queuedReply, related = row.related)
                 if (item != null) FollowUpLine(vm, row.key, item, clock, inList = true)
             }
             CompositionLocalProvider(LocalContentColor provides colors.onSurfaceVariant) {
@@ -783,7 +788,11 @@ private class Filters(vm: Mailbox) {
             senders.forEach { SenderFilter(vm, it) }
             for (flag in SearchFlag.entries) {
                 val active = flag in vm.searchTokens
-                val action = if (active) "Remove filter" else "Apply filter"
+                val action = when {
+                    active -> "Remove filter"
+                    flag == SearchFlag.Related -> "Include similar wording from mail on this device"
+                    else -> "Apply filter"
+                }
                 FilterOption(flag.title, active, Modifier.semantics { onClick(action, null) }) { vm.toggleSearch(flag) }
             }
         }

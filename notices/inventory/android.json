@@ -2,7 +2,7 @@
   "app": "android",
   "target": "aarch64-linux-android",
   "license": "Apache-2.0",
-  "bundle_sha256": "c57d2eec0e1d3ed9e53a9014956fa6a57ee1f6758e96c2a7b469d7aecfbb5ec7",
+  "bundle_sha256": "ceda522d50436c7199c7c330e1342c58d22e0ee7d504e0eaf20e40f83b2dd0c6",
   "open": [],
   "parts": [
     {"kind": "source", "name": "Material Icons", "license": "Apache-2.0", "used": "Apache-2.0", "note": "Icon outlines in Symbols.kt.", "source": "https://github.com/google/material-design-icons", "texts": ["0ffddef9e48f8a09"]},
@@ -265,6 +265,7 @@
     {"kind": "maven", "name": "org.jetbrains.kotlinx:kotlinx-serialization-json-jvm", "version": "1.9.0", "license": "Apache-2.0", "used": "Apache-2.0", "texts": ["0ffddef9e48f8a09"]},
     {"kind": "maven", "name": "org.jetbrains:annotations", "version": "23.0.0", "license": "Apache-2.0", "used": "Apache-2.0", "texts": ["0ffddef9e48f8a09"]},
     {"kind": "maven", "name": "org.jspecify:jspecify", "version": "1.0.0", "license": "Apache-2.0", "used": "Apache-2.0", "texts": ["0ffddef9e48f8a09"]},
-    {"kind": "maven", "name": "org.slf4j:slf4j-api", "version": "2.0.9", "license": "MIT", "used": "MIT", "texts": ["5608aba241e037a4"]}
+    {"kind": "maven", "name": "org.slf4j:slf4j-api", "version": "2.0.9", "license": "MIT", "used": "MIT", "texts": ["5608aba241e037a4"]},
+    {"kind": "model", "name": "MinishLab potion-base-8M", "license": "MIT", "used": "MIT", "note": "Word associations for related search.", "source": "https://huggingface.co/minishlab/potion-base-8M/tree/bf8b056651a2c21b8d2565580b8569da283cab23", "texts": ["3a16a774ba4f02fe"]}
   ]
 }

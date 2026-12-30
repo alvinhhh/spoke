@@ -8,6 +8,62 @@ use spoke_store::Store;
 const QUERY: &str = "from:maya renewal";
 
 #[test]
+fn related_search_identifies_the_word_in_the_original_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Engine::open(dir.path(), &[65; 32]).unwrap();
+    app.execute(Request::Sample).unwrap();
+    let page = |account: Option<&str>, query: &str| {
+        app.execute(Request::List {
+            account_id: account.map(str::to_owned),
+            query: Some(query.into()),
+            view: None,
+            limit: None,
+            offset: None,
+        })
+        .unwrap()
+    };
+    let search = |account, query| page(account, query)["rows"].clone();
+    assert_eq!(page(None, "pictures")["canTryRelated"], true);
+    for query in [
+        "is:related pictures",
+        "photos",
+        "from:pictures",
+        r#""pictures""#,
+        "810050",
+    ] {
+        assert!(page(None, query).get("canTryRelated").is_none(), "{query}");
+    }
+    assert_eq!(search(None, "pictures"), json!([]));
+    assert_eq!(search(None, r#"is:related "pictures""#), json!([]));
+    assert_eq!(search(Some("personal"), "is:related pictures"), json!([]));
+    let all = search(None, "is:related pictures");
+    assert!(all.as_array().unwrap().iter().all(|r| r["related"] == true));
+    assert!(
+        all.as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["threadId"] == "credits")
+    );
+    let mut rows = search(None, "from:theo is:related pictures");
+    assert_eq!(rows.as_array().unwrap().len(), 1);
+    let row = &mut rows[0];
+    assert_eq!(row["accountId"], "work");
+    assert_eq!(row["threadId"], "launch");
+    assert_eq!(
+        row.as_object_mut().unwrap().remove("related"),
+        Some(json!(true))
+    );
+    let hit = &row["searchMatch"];
+    assert_eq!(hit["messageId"], "w1");
+    assert_eq!(hit["field"], "body");
+    let text = hit["text"].as_str().unwrap();
+    let offset = text.find("photos").unwrap();
+    assert_eq!(hit["highlights"], json!([{"start": offset, "length": 6}]));
+    assert_eq!(rows, search(None, "from:theo photos"));
+    assert_eq!(rows, search(Some("work"), "from:theo photos is:related"));
+}
+
+#[test]
 fn switching_scope_keeps_provider_and_body_matches_separate_during_backfill() {
     let dir = tempfile::tempdir().unwrap();
     let key = [82; 32];

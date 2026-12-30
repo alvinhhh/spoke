@@ -45,6 +45,7 @@ SECTIONS = {
     "swift": "Swift packages, in builds with Google or Microsoft sign-in",
     "maven": "Android libraries, by Maven coordinate",
     "nuget": "NuGet packages (https://www.nuget.org/packages/NAME/VERSION)",
+    "model": "On-device search",
 }
 
 # Licenses that may ship without another review. Where a package offers a

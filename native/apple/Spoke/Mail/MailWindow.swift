@@ -30,10 +30,11 @@ struct MailWindow: Sendable {
     let query: String
     let offset: Int
     let count: Int
-    // Scrolling to an older conversation needs only its key and date.
+    // A related match can be newer than the literal matches above it.
     struct Anchor: Sendable {
         let id: MailKey
         let at: Int64
+        var related = false
     }
     private let retaining: Anchor?
     private let marked: [MailRow]
@@ -44,7 +45,7 @@ struct MailWindow: Sendable {
         self.marked = adding == nil ? marked : []
         self.dueOnly = dueOnly && view == .reminders && query.isEmpty
         self.accountId = accountId
-        let anchor = reveal ?? retaining.map { Anchor(id: $0.id, at: $0.at) }
+        let anchor = reveal ?? retaining.map { Anchor(id: $0.id, at: $0.at, related: $0.related == true) }
         self.retaining = adding == nil && (accountId == nil || accountId == anchor?.id.accountId) ? anchor : nil
         self.view = view
         self.query = query
@@ -100,7 +101,11 @@ struct MailWindow: Sendable {
     private func needsOlderRows(_ rows: [MailRow], seen: Set<MailKey>? = nil) -> Bool {
         guard let last = rows.last else { return false }
         let reminders = view == .reminders && query.isEmpty
-        if let retaining, reminders || last.at >= retaining.at,
+        func mayFollow(_ at: Int64, related: Bool) -> Bool {
+            if (last.related == true) != related { return related }
+            return last.at >= at
+        }
+        if let retaining, reminders || mayFollow(retaining.at, related: retaining.related),
            !(seen?.contains(retaining.id) ?? rows.contains { $0.id == retaining.id }) {
             return true
         }
@@ -111,7 +116,7 @@ struct MailWindow: Sendable {
             if reminders, let due = row.followUp?.due, let boundary = last.followUp?.due {
                 return boundary <= due
             }
-            return last.at >= row.at
+            return mayFollow(row.at, related: row.related == true)
         }
     }
 }

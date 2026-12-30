@@ -344,6 +344,20 @@ mod tests {
     use Provider::{Gmail, Graph};
 
     #[test]
+    fn providers_receive_only_the_literals_even_when_local_related_search_is_on() {
+        for provider in [Gmail, Graph] {
+            assert_eq!(
+                Plan::new(provider, "is:related from:maya flight receipts").unwrap(),
+                Plan::new(provider, "from:maya flight receipts").unwrap()
+            );
+            assert_eq!(
+                Plan::new(provider, "is:related").unwrap().criteria,
+                Match::Local
+            );
+        }
+    }
+
+    #[test]
     fn graph_keeps_phrases_distinct_from_separate_terms() {
         for (input, expected) in [
             ("filing renewal", "filing AND renewal"),

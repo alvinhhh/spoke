@@ -813,7 +813,7 @@ private struct TableEntry {
         let compare = row.searchMatch?.showsLatest(in: row) == true
         let latest = compare ? "Latest message, " + row.date.formatted() + ", " + row.preview
             : row.followUp?.status(due: due) ?? row.date.formatted()
-        return [row.listName, subject, account?.inboxAccessibilityName ?? "", latest, row.searchMatch?.spoken ?? ""]
+        return [row.listName, row.related == true ? "Related" : "", subject, account?.inboxAccessibilityName ?? "", latest, row.searchMatch?.spoken ?? ""]
             .filter { !$0.isEmpty }.joined(separator: ", ")
     }
 

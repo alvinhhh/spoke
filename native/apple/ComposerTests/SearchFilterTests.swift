@@ -2,6 +2,37 @@ import XCTest
 @testable import Spoke
 
 final class SearchFilterTests: XCTestCase {
+    @MainActor
+    func testRefreshKeepsANewerRelatedResultBehindOlderLiteralMatches() async throws {
+        let ordinary = (1...60).map { index in
+            MailRow(accountId: "work", threadId: "t-\(index)", sender: "Maya", subject: "Pictures",
+                    preview: "", at: Int64(100 - index), unread: true, starred: false, count: 1,
+                    hasAttachments: false, category: "", reason: "", folder: "inbox")
+        }
+        let photo = MailRow(accountId: "work", threadId: "new", sender: "Theo", subject: "Photos",
+                            preview: "", at: 200, unread: true, starred: false, count: 1,
+                            hasAttachments: false, category: "", reason: "", folder: "inbox", related: true)
+        for retain in [true, false] {
+            let window = MailWindow(accountId: nil, view: .inbox, query: "is:related pictures", visible: 60,
+                                    adding: nil, retaining: retain ? photo : nil, marked: retain ? [] : [photo])
+            let page = try await window.load { request in
+                let first = request.offset == 0
+                return MailPage(rows: first ? ordinary : [photo], more: first, incomplete: false,
+                                offline: false, version: 1)
+            }
+            XCTAssertEqual(page.rows, ordinary + [photo])
+        }
+    }
+
+    func testRelatedOnlyChangesTheUnquotedSearchOperator() throws {
+        let text = #"from:maya "is:related" subject:"trip details" flight receipts"#
+        XCTAssertFalse(MailSearchFlags(text).contains(.related))
+        let added = try XCTUnwrap(MailSearchFlags(text).toggling(.related))
+        XCTAssertEqual(added, "is:related " + text)
+        XCTAssertEqual(MailSearchFlags("IS:RELATED " + added).toggling(.related), text)
+        XCTAssertEqual(MailSearchFlags(added).removingFlags, text)
+    }
+
     func testSenderFilterPreservesQuotedTermsAndCompoundSearches() throws {
         let text = #"has:attachment  subject:"first from:Maya" is:starred after:2026-04-08"#
         let filters = MailSearchFlags(text)

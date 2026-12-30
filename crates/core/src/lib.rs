@@ -677,6 +677,7 @@ impl Engine {
                     more,
                     incomplete,
                     offline,
+                    can_try_related,
                 } = reader.list(
                     account_id.as_deref(),
                     view.unwrap_or_default(),
@@ -686,7 +687,10 @@ impl Engine {
                     cancel.clone(),
                 )?;
                 check(&cancel)?;
-                let page = json!({"rows":rows,"more":more,"incomplete":incomplete,"offline":offline,"version":version});
+                let mut page = json!({"rows":rows,"more":more,"incomplete":incomplete,"offline":offline,"version":version});
+                if can_try_related {
+                    page["canTryRelated"] = json!(true);
+                }
                 #[cfg(feature = "benchmark")]
                 let page = benchmark::list_times(page, requested, acquired);
                 return Ok(page);

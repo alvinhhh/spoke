@@ -26,6 +26,7 @@ pub struct Matches {
     pub more: bool,
     pub incomplete: bool,
     pub offline: bool,
+    pub can_try_related: bool,
 }
 
 #[derive(Default, Serialize)]
@@ -272,6 +273,7 @@ impl InboxRead<'_> {
             more: false,
             incomplete: false,
             offline: false,
+            can_try_related: false,
         };
         let filter = Filter::for_query(query)?;
         let limit = page
@@ -329,7 +331,7 @@ impl InboxRead<'_> {
         }
         // Match each mailbox's ordering before applying the global offset.
         let by_due = view == View::FollowUps && filter.is_none();
-        matches.rows.sort_unstable_by(|a, b| {
+        let compare = |a: &Row, b: &Row| {
             let order = if by_due {
                 let due = |row: &Row| row.follow_up.as_ref().map(|f| f.due);
                 due(a).cmp(&due(b))
@@ -339,13 +341,52 @@ impl InboxRead<'_> {
             order
                 .then_with(|| a.account_id.cmp(&b.account_id))
                 .then_with(|| a.thread_id.cmp(&b.thread_id))
-        });
+        };
+        matches.rows.sort_unstable_by(compare);
+        // Only look for related mail if the page (including the lookahead)
+        // can reach it. Finish the literal search across *all* mailboxes
+        // before filling the remaining slots in the same read snapshots.
+        let mut expanded = None;
+        if matches.rows.len() < limit
+            && let Some(plan) = filter.as_ref().and_then(Filter::expanded)
+        {
+            let mut related = Vec::new();
+            for &m in &accounts {
+                related.extend(m.related_rows(
+                    &matches.rows,
+                    &plan,
+                    clock,
+                    limit,
+                    cancel.clone(),
+                )?);
+            }
+            related.sort_unstable_by(compare);
+            matches.rows.extend(related);
+            expanded = Some(plan);
+        }
         matches.more = matches.rows.len() > page.end;
+        // Don't run another query on every miss. Offer a wider search only
+        // when the user's words have alternatives and the flag will fit.
+        matches.can_try_related = page.start == 0
+            && matches.rows.is_empty()
+            && query.len() + "is:related ".len() <= 2048
+            && filter.as_ref().is_some_and(Filter::can_try_related);
         matches.rows.truncate(page.end);
         matches.rows.drain(..page.start.min(matches.rows.len()));
         if let Some(filter) = filter {
+            let boundary = matches.rows.partition_point(|row| !row.related);
+            let (literal, related) = matches.rows.split_at_mut(boundary);
             for (m, tx) in accounts.into_iter().zip(snapshots) {
-                if let Err(error) = m.add_excerpts(&mut matches.rows, &filter, &cancel) {
+                for (rows, plan) in [
+                    (&mut *literal, &filter),
+                    (&mut *related, expanded.as_ref().unwrap_or(&filter)),
+                ] {
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    let Err(error) = m.add_excerpts(rows, plan, &cancel) else {
+                        continue;
+                    };
                     if matches!(error, Error::Cancelled)
                         || cancel.load(std::sync::atomic::Ordering::Acquire)
                     {
@@ -353,7 +394,7 @@ impl InboxRead<'_> {
                     }
                     // Local passages are optional. Preserve the distinction
                     // between confirmed matches and missing-content results.
-                    for row in &mut matches.rows {
+                    for row in rows {
                         if row.account_id == m.account.id
                             && !matches!(
                                 row.search_match.as_ref().map(|m| m.field),

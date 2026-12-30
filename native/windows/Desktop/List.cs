@@ -736,7 +736,7 @@ internal sealed partial class Workspace
                 // A passage from the latest message takes the place of its preview. An older one goes below it.
                 var preview = match == null || match.ShowsLatest(row) ? Flat(row.Preview) : "";
                 entries.Add(new(row, (row.AccountId, row.ThreadId), row.Key, heading, Flat(row.Sender),
-                    (row.HasDraft ? "Draft · " : "") + Named(row.Subject), preview, time,
+                    (row.Related ? "Related · " : "") + (row.HasDraft ? "Draft · " : "") + Named(row.Subject), preview, time,
                     row.Unread, row.Starred, row.HasAttachments, Match: match, Context: match?.Context(today, culture) ?? ""));
             }
             // Rescheduling can move the selected conversation past the last loaded page.
@@ -785,6 +785,8 @@ internal sealed partial class Workspace
             InboxEmptyAction.Done when ShowingInboxCoverage => Go(View.Archive),
             InboxEmptyAction.Snoozed when ShowingInboxCoverage => Go(View.Snoozed),
             InboxEmptyAction.ShowInbox when place == UnreadInbox && Query == "" => Go(Inbox),
+            InboxEmptyAction.TryRelated when !composing && Query != "" && !SearchFilters.Parse(Query).Related =>
+                Find(SearchFilters.ToggleRelated(Query), edit: true),
             InboxEmptyAction.ClearFilters when !composing && SearchFilters.WithoutFlags(Query) is { } rest => Find(rest, edit: true),
             _ => Task.CompletedTask
         };
@@ -804,6 +806,7 @@ internal sealed partial class Workspace
             if (kind == Kind.Mail && !Rows.Any())
             {
                 if (Query == "" && place == UnreadInbox) action = InboxEmptyAction.ShowInbox;
+                else if (Query != "" && page?.CanTryRelated == true) action = InboxEmptyAction.TryRelated;
                 else if (Query != "" && SearchFilters.WithoutFlags(Query) != null) action = InboxEmptyAction.ClearFilters;
             }
             ShowCoverage(Coverage(kind, page), action);
@@ -829,6 +832,7 @@ internal sealed partial class Workspace
             InboxEmptyAction.Snoozed => "View Snoozed",
             InboxEmptyAction.ShowInbox => "Show Inbox",
             InboxEmptyAction.ClearFilters => "Clear filters",
+            InboxEmptyAction.TryRelated => "Try related results",
             _ => throw new ArgumentOutOfRangeException(nameof(action))
         };
         inboxLink.Visibility = Shown(action != InboxEmptyAction.None);

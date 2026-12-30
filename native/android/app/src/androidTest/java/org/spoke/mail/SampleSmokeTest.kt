@@ -87,6 +87,23 @@ class SampleSmokeTest {
         assertEquals(latest.attachments.size, forward.attachments.size)
     }
 
+    @Test fun relatedSearchOpensTheMatchingWordInTheRightMailbox() = runBlocking {
+        val empty = engine.list(query = "pictures")
+        assertTrue(empty.rows.isEmpty() && empty.canTryRelated)
+        assertFalse(engine.list(query = "\"pictures\"").canTryRelated)
+        val query = "from:theo is:related pictures"
+        val personal = engine.list("personal", query = query)
+        assertTrue(personal.rows.isEmpty() && !personal.canTryRelated)
+        val row = engine.list(query = query).rows.single()
+        assertTrue(row.related)
+        assertEquals(ThreadKey("work", "launch"), row.key)
+        val hit = checkNotNull(row.matchFor(query))
+        val message = engine.thread(row.key).single { hit.identifies(row.key, it) }
+        val range = checkNotNull(hit.bodyHit(row.key, message))
+        assertEquals("photos", message.body.substring(range.start, range.start + range.length))
+        assertEquals(row.copy(related = false), engine.list(query = "from:theo photos").rows.single())
+    }
+
     @Test fun pagedInboxUndoAndDraftReopen() = runBlocking {
         val inbox = engine.list(limit = 2)
         assertEquals(2, inbox.rows.size)

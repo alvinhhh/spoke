@@ -214,6 +214,7 @@ struct Passage {
 struct Matcher<'db> {
     stmt: rusqlite::CachedStatement<'db>,
     phrases: Vec<(SearchField, Vec<String>)>,
+    related: bool,
     remaining: usize,
 }
 
@@ -221,17 +222,30 @@ impl<'db> Matcher<'db> {
     fn new(db: &'db Connection, filter: &Filter) -> Result<Self> {
         let mut stmt = db.prepare_cached(TOKENS)?;
         let mut phrases = Vec::new();
-        for (field, word) in &filter.text {
-            let tokens = stmt
-                .query_map([word], |r| r.get(0))?
-                .collect::<rusqlite::Result<Vec<String>>>()?;
-            if !tokens.is_empty() {
-                phrases.push((*field, tokens));
+        let related = !filter.alternatives.is_empty();
+        // Show the actual words that made this a related result, even if
+        // an ordinary term or a sender filter matched earlier in the mail.
+        if related {
+            for word in filter.alternatives.values().flatten() {
+                phrases.push((
+                    SearchField::Any,
+                    word.split_ascii_whitespace().map(str::to_owned).collect(),
+                ));
+            }
+        } else {
+            for (field, word) in &filter.text {
+                let tokens = stmt
+                    .query_map([word], |r| r.get(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
+                if !tokens.is_empty() {
+                    phrases.push((*field, tokens));
+                }
             }
         }
         Ok(Self {
             stmt,
             phrases,
+            related,
             remaining: 0,
         })
     }
@@ -244,7 +258,10 @@ impl<'db> Matcher<'db> {
         reserve: usize,
         cancel: &AtomicBool,
     ) -> Result<Option<Passage>> {
-        if text.is_empty() || self.remaining <= reserve {
+        if text.is_empty()
+            || self.remaining <= reserve
+            || self.related && matches!(field, SearchField::Sender | SearchField::Recipients)
+        {
             return Ok(None);
         }
         let phrases: Vec<_> = self
@@ -279,7 +296,12 @@ impl<'db> Matcher<'db> {
                 let Some((last, earlier)) = phrase.split_last() else {
                     continue;
                 };
-                if !token.starts_with(last) || earlier.len() > history.len() {
+                let matches = if self.related {
+                    token == last
+                } else {
+                    token.starts_with(last)
+                };
+                if !matches || earlier.len() > history.len() {
                     continue;
                 }
                 self.remaining = self.remaining.saturating_sub(earlier.len());

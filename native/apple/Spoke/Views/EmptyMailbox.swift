@@ -15,13 +15,19 @@ struct EmptyMailbox: View {
                     }
                 } else if !model.query.isEmpty {
                     let flags = MailSearchFlags(model.query)
+                    if model.canTryRelated, !flags.contains(.related), let wider = flags.toggling(.related) {
+                        PlaceholderAction("Try related results", id: "mail.search.tryRelated") {
+                            guard model.query == flags.text, model.canTryRelated else { return }
+                            model.search(wider)
+                        }
+                    }
                     if let original = flags.removingFlags {
                         PlaceholderAction("Clear filters", id: "mail.search.clearFlags") {
                             guard model.query == flags.text else { return }
                             model.search(original)
                             model.searchFocus = true
                         }
-                    } else if !model.editingSearch {
+                    } else if !model.editingSearch && !model.canTryRelated {
                         PlaceholderAction("Edit search", id: "mail.search.edit") {
                             model.searchFocus = true
                         }

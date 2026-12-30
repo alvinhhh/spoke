@@ -31,6 +31,10 @@ pub struct Row {
     pub in_inbox: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_match: Option<SearchMatch>,
+    /// This conversation matched only through the local word model. Keep
+    /// the label even if no safe passage can be shown.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub related: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub follow_up: Option<crate::follow_up::FollowUp>,
 }

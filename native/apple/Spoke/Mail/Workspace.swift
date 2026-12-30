@@ -180,6 +180,7 @@ final class Workspace {
     var query = "" {
         didSet { if query != oldValue { resetOnlineSearch() } }
     }
+    private(set) var canTryRelated = false
     var more = false
     var incomplete = false
     var offline = false
@@ -1410,6 +1411,7 @@ final class Workspace {
                 more = page.more
                 incomplete = page.incomplete
                 offline = page.offline
+                canTryRelated = page.canTryRelated == true
                 if !departing.isEmpty {
                     let remaining = departing.intersection(rows.lazy.map(\.id))
                     if remaining.count != departing.count { departing = remaining }
@@ -2914,6 +2916,7 @@ extension Workspace {
 
     private func resetOnlineSearch() {
         pendingProviderSearch = false
+        canTryRelated = false
         remoteTask?.cancel()
         if !onlinePages.isEmpty { onlinePages.removeAll() }
         if onlineRequest != nil { onlineRequest = nil }

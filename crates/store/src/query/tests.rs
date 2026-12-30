@@ -2,6 +2,7 @@ use super::*;
 use spoke_model::{Attachment, Message, Page};
 
 mod archive;
+mod related;
 
 #[test]
 fn quoted_operators_are_literal_search_phrases() {
@@ -9,6 +10,7 @@ fn quoted_operators_are_literal_search_phrases() {
         "from:Maya Chen",
         "recipient:Sales Team",
         "is:unread",
+        "is:related",
         "has:attachment",
         "date:later",
         "label:Project Atlas",

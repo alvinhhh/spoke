@@ -135,6 +135,7 @@ struct MailRow: Codable, Hashable, Identifiable, Sendable {
     var searchMatch: SearchMatch? = nil
     var followUp: FollowUp? = nil
     var inInbox: Bool? = nil
+    var related: Bool? = nil
     // Older responses identify only the newest message's folder.
     var isInInbox: Bool { inInbox ?? (folder == "inbox") }
 
@@ -296,6 +297,7 @@ struct MailPage: Decodable, Sendable {
     let rows: [MailRow]
     let more, incomplete, offline: Bool
     let version: UInt64
+    var canTryRelated: Bool? = nil
 }
 struct MailReceipt: Decodable, Sendable {
     let receipt: String

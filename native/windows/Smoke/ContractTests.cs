@@ -96,6 +96,11 @@ internal static class ContractTests
             """);
         That(page.Offline && page.Incomplete && page.Rows[0].At == 4102444800 && page.Rows[0].Key != new ThreadKey("w", "a/a"),
             "Partial offline page and opaque keys");
+        That(!page.CanTryRelated && !page.Rows[0].Related, "Ordinary results omit the related flags");
+        var emptySearch = Wire.Decode<MailPage>("""
+            {"ok":true,"data":{"rows":[],"more":false,"offline":true,"incomplete":false,"version":4,"canTryRelated":true}}
+            """);
+        That(emptySearch.CanTryRelated, "An offline search can offer a second try");
         var old = Wire.Decode<Suggestion>("""{"ok":true,"data":{"text":"Yes","sourceIds":["m"],"revision":2}}""");
         var bound = Wire.Decode<Suggestion>("""{"ok":true,"data":{"text":"Yes","sourceIds":[],"revision":2,"proposalId":"p"}}""");
         That(old.ProposalId == null && bound.ProposalId == "p", "Proposal ID is optional");
@@ -1188,6 +1193,12 @@ internal static class ContractTests
         That((SearchFilters.Parse("label:\"Big  Clients\" after:2026-06-01 after:2026-01-01 \"never closed") with { Unread = true }).ToQuery() ==
             "after:2026-06-01 is:unread label:\"Big  Clients\" \"never closed", "Unread is added to the whole search");
 
+        const string literal = "from:maya  \"is:related\" flight receipts is:unread";
+        That(!SearchFilters.Parse(literal).Related && SearchFilters.Parse("IS:RELATED " + literal).Related, "Only bare related is a flag");
+        That(SearchFilters.ToggleRelated(literal) == "is:related " + literal, "Related keeps typed spacing");
+        That(SearchFilters.ToggleRelated("IS:related is:related " + literal) == literal, "Remove repeated flags without clearing other filters");
+        Reads("is:related flight receipts", new(Words: "flight receipts", Related: true), "is:related flight receipts");
+        That(SearchFilters.WithoutFlags("is:related \"is:related\"") == "\"is:related\"", "Keep quoted related");
         That(SearchFilters.WithoutFlags("has:attachments IS:starred is:unread is:unread") == "", "Only flags");
         That(SearchFilters.WithoutFlags("subject:\"is:unread\" is:STARRED") == null, "No matching flags");
         That(SearchFilters.WithoutFlags("is:unread from:Kim  subject:\"two  words\" has:attachment before:") ==

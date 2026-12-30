@@ -422,12 +422,24 @@ class MailboxTest {
         assertEquals(all, vm.keys())
     }
 
+    @Test fun relatedSearchKeepsPhrasesAndSelection() {
+        val query = """subject:"airline" "is:related" flight receipts"""
+        val tokens = SearchTokens(query)
+        assertFalse(SearchFlag.Related in tokens)
+        val selected = TextRange(query.length, 3)
+        val added = tokens.toggle(SearchFlag.Related, selected)
+        assertEquals("is:related $query", added.text)
+        val restored = SearchTokens(added.text).toggle(SearchFlag.Related, added.selection)
+        assertEquals(query, restored.text)
+        assertEquals(selected, restored.selection)
+    }
+
     @Test fun searchFlagsFollowStoreTokensAndRemoveEveryAliasWithoutChangingOtherText() = runTest {
         val vm = open(testHost())
         vm.choose("work", Folder.sent)
         vm.openSearch()
         val words = """subject:"a is:unread b"  label:"has:attachment is:starred" is:Unread HAS:Attachments İS:unread"""
-        val input = """IS:"unread" "is:unread" $words HA"S":attachments has:attachment iS:starred"""
+        val input = """IS:RELATED is:related IS:"unread" "is:unread" $words HA"S":attachments has:attachment iS:starred"""
         val start = input.indexOf("label:")
         assertTrue(vm.editSearch("", TextFieldValue(input, TextRange(start + 5, start))))
         for (flag in SearchFlag.entries) {

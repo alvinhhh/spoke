@@ -24,6 +24,10 @@
       "https://github.com/AzureAD/microsoft-authentication-library-for-dotnet/blob/aa95fe1ff49f4c186926c7633e731dc8806f80fa/LICENSE",
       "https://github.com/AzureAD/azure-activedirectory-identitymodel-extensions-for-dotnet/blob/c8f7d87bcda35557a68f6cb9c55856a2ee733856/LICENSE.txt"
     ],
+    "model2vec.txt": [
+      "https://huggingface.co/minishlab/potion-base-8M/tree/bf8b056651a2c21b8d2565580b8569da283cab23",
+      "https://github.com/MinishLab/model2vec/blob/2a3e6f79fe894453f0f70d259bb49e967b7bd2bb/LICENSE"
+    ],
     "msal-common.txt": [
       "https://github.com/AzureAD/microsoft-authentication-library-common-for-android/blob/v25.1.1/LICENSE",
       "https://github.com/AzureAD/microsoft-authentication-library-common-for-objc/blob/6690a6aa4210ed84dbaebabdbc84c182ca47b9bc/LICENSE"
@@ -102,6 +106,15 @@
   },
 
   "other": [
+    {
+      "kind": "model",
+      "name": "MinishLab potion-base-8M",
+      "apps": ["macos", "ios", "windows", "android"],
+      "evidence": ["crates/store/src/query/related.rs", "neighbors.tsv"],
+      "license": "MIT",
+      "source": "https://huggingface.co/minishlab/potion-base-8M/tree/bf8b056651a2c21b8d2565580b8569da283cab23",
+      "note": "Word associations for related search."
+    },
     {
       "kind": "source",
       "name": "Material Icons",
@@ -189,6 +202,7 @@
   },
 
   "packages": {
+    "model:MinishLab potion-base-8M": {"texts": ["model2vec.txt"]},
     "crate:mail-builder": {
       "contains": ["BSD-3-Clause"], "texts": ["stringencoders.txt"],
       "note": "Its base64 table comes from stringencoders, under BSD-3-Clause."

@@ -3,6 +3,7 @@ use super::*;
 mod contact;
 mod excerpt;
 mod follow_up;
+mod related;
 #[cfg(test)]
 mod tests;
 pub use contact::{ContactContext, ContactThread};
@@ -68,6 +69,10 @@ pub struct Filter {
     pub starred: bool,
     pub folder: Option<String>,
     pub label: Option<String>,
+    // Only unquoted free text can be expanded. Provider plans always use text.
+    include_related: bool,
+    expandable: Vec<usize>,
+    alternatives: BTreeMap<usize, Vec<&'static str>>,
 }
 fn date(v: &str) -> Result<i64> {
     let format = time::macros::format_description!("[year]-[month]-[day]");
@@ -91,13 +96,64 @@ fn tokens(input: &str) -> impl Iterator<Item = &str> {
 impl Filter {
     pub(crate) fn for_query(input: &str) -> Result<Option<Self>> {
         let input = input.trim();
-        (!input.is_empty()).then(|| Self::parse(input)).transpose()
+        if input.is_empty() {
+            return Ok(None);
+        }
+        let filter = Self::parse(input)?;
+        // Turning on Related before typing leaves the current view in place.
+        if filter.include_related
+            && tokens(input).all(|term| term.eq_ignore_ascii_case("is:related"))
+        {
+            return Ok(None);
+        }
+        Ok(Some(filter))
+    }
+
+    pub(crate) fn can_try_related(&self) -> bool {
+        !self.include_related
+            && self
+                .expandable
+                .iter()
+                .any(|&i| !related::neighbors(&self.text[i].1).is_empty())
+    }
+
+    pub(crate) fn expanded(&self) -> Option<Self> {
+        if !self.include_related {
+            return None;
+        }
+        let alternatives: BTreeMap<_, _> = self
+            .expandable
+            .iter()
+            .filter_map(|&i| {
+                let words = related::neighbors(&self.text[i].1);
+                (!words.is_empty()).then_some((i, words))
+            })
+            .take(6)
+            .collect();
+        (!alternatives.is_empty()).then(|| Self {
+            alternatives,
+            ..self.clone()
+        })
     }
 
     fn expression(&self) -> String {
         self.text
             .iter()
-            .map(|(field, word)| format!("{}\"{word}\"*", field.column()))
+            .enumerate()
+            .map(|(i, (field, word))| {
+                let literal = format!("{}\"{word}\"*", field.column());
+                let Some(words) = self.alternatives.get(&i) else {
+                    return literal;
+                };
+                // A term can match literally anywhere as before. Model terms
+                // are whole words in content, never addresses or sender names.
+                let choices = words
+                    .iter()
+                    .map(|word| format!("\"{word}\""))
+                    .collect::<Vec<_>>()
+                    .join(" OR ");
+                format!("({literal} OR {{subject body filename}} : ({choices}))")
+            })
             .collect::<Vec<_>>()
             .join(" AND ")
     }
@@ -143,6 +199,7 @@ impl Filter {
             starred: false,
             folder: None,
             label: None,
+            ..
         } = self
         else {
             return None;
@@ -150,7 +207,11 @@ impl Filter {
         let [(SearchField::Any, word)] = text.as_slice() else {
             return None;
         };
-        Some(format!("\"{word}\"*"))
+        Some(if self.alternatives.is_empty() {
+            format!("\"{word}\"*")
+        } else {
+            self.expression()
+        })
     }
 
     // Date clauses are conjunctive. Keep even an empty intersection so
@@ -166,6 +227,10 @@ impl Filter {
         }
         let mut f = Self::default();
         for raw in tokens(input) {
+            if raw.eq_ignore_ascii_case("is:related") {
+                f.include_related = true;
+                continue;
+            }
             // Read the key before removing quotes. "from:Maya Chen" is a
             // literal phrase, while from:"Maya Chen" scopes it to the sender.
             let prefix = raw.split_once(':').map_or("", |(key, _)| key);
@@ -230,6 +295,9 @@ impl Filter {
             if !term.chars().any(char::is_alphanumeric) {
                 return Err(Error::Invalid);
             }
+            if field == SearchField::Any && !raw.contains('"') {
+                f.expandable.push(f.text.len());
+            }
             // Prefix on the final token gives incremental search without exposing FTS syntax.
             f.text.push((field, term.to_owned()));
         }
@@ -280,7 +348,35 @@ impl Mailbox {
         cancel: Arc<AtomicBool>,
     ) -> Result<Vec<Row>> {
         let filter = Filter::for_query(query)?;
-        self.list_filtered(view, filter.as_ref(), now, limit, cancel)
+        let mut rows = self.list_filtered(view, filter.as_ref(), now, limit, cancel.clone())?;
+        if rows.len() < limit
+            && let Some(related) = filter.as_ref().and_then(Filter::expanded)
+        {
+            let extra = self.related_rows(&rows, &related, now, limit, cancel)?;
+            rows.extend(extra.into_iter().take(limit - rows.len()));
+        }
+        Ok(rows)
+    }
+
+    pub(crate) fn related_rows(
+        &self,
+        exact: &[Row],
+        expanded: &Filter,
+        now: i64,
+        limit: usize,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Vec<Row>> {
+        let known: std::collections::BTreeSet<_> = exact
+            .iter()
+            .filter(|row| row.account_id == self.account.id)
+            .map(|row| &row.thread_id)
+            .collect();
+        let mut rows = self.list_filtered(View::All, Some(expanded), now, limit, cancel)?;
+        rows.retain(|row| !known.contains(&row.thread_id));
+        for row in &mut rows {
+            row.related = true;
+        }
+        Ok(rows)
     }
 
     pub(crate) fn list_filtered(
@@ -434,6 +530,7 @@ impl Mailbox {
             has_draft: r.get(12)?,
             in_inbox: r.get(14)?,
             search_match: None,
+            related: false,
             follow_up: None,
         })
     }

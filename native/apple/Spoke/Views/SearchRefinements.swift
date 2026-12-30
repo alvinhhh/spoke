@@ -3,12 +3,14 @@ import SwiftUI
 /// The search field stays the source of truth, including pasted and saved searches.
 struct MailSearchFlags {
     enum Flag: String, CaseIterable {
+        case related = "is:related"
         case unread = "is:unread"
         case starred = "is:starred"
         case files = "has:attachment"
 
         var title: String {
             switch self {
+            case .related: "Related"
             case .unread: "Unread"
             case .starred: "Starred"
             case .files: "Attachments"
@@ -17,6 +19,7 @@ struct MailSearchFlags {
 
         var symbol: String {
             switch self {
+            case .related: "sparkle.magnifyingglass"
             case .unread: "envelope.badge"
             case .starred: "star"
             case .files: "paperclip"
@@ -32,11 +35,16 @@ struct MailSearchFlags {
 
         init(_ raw: Substring) {
             self.raw = raw
+            if raw.lowercased() == Flag.related.rawValue {
+                flag = .related
+                return
+            }
             // The index strips quotes, folds the operator name and preserves value case.
             let word = raw.replacingOccurrences(of: "\"", with: "")
             guard let colon = word.firstIndex(of: ":") else { return }
             let field = word[..<colon].lowercased()
             let key = field + word[colon...]
+            guard key.lowercased() != Flag.related.rawValue else { return }
             flag = Flag(rawValue: key == "has:attachments" ? "has:attachment" : key)
             if field == "from" || field == "sender" {
                 sender = String(word[word.index(after: colon)...])
@@ -221,7 +229,8 @@ struct SearchRefinements: View {
         #if os(macOS)
         .buttonStyle(QuietButton())
         .desktopIdentifier("mail.search." + id)
-        .help(enabled ? title : "Shorten the search to add a filter")
+        .help(enabled ? (id == MailSearchFlags.Flag.related.rawValue
+            ? "Include similar wording from mail on this device" : title) : "Shorten the search to add a filter")
         #else
         .buttonStyle(.plain)
         .accessibilityIdentifier("mail.search." + id)

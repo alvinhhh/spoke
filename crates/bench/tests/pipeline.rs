@@ -102,3 +102,69 @@ fn a_directory_with_files_is_left_alone() {
         assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 1);
     }
 }
+
+/// cargo test --release -p spoke-bench --test pipeline related_search -- --ignored --nocapture
+#[test]
+#[ignore = "seeds both encrypted mailboxes with 50,000 synthetic messages"]
+fn related_search_first_page() {
+    use spoke_core::{Engine, Request};
+    use std::time::Instant;
+
+    let root = Temp::new("related");
+    let engine = Engine::open(&root.0, &[93; 32]).unwrap();
+    let seed = engine
+        .execute(Request::BenchmarkSeed { per_account: None })
+        .unwrap();
+    assert_eq!(seed["messages"], 50_000);
+    let list = |query: &str| {
+        engine
+            .execute(Request::List {
+                account_id: None,
+                view: None,
+                query: Some(query.into()),
+                limit: Some(60),
+                offset: None,
+            })
+            .unwrap()
+    };
+    let mut saw_related = false;
+    for query in [
+        "trips",
+        "invoices",
+        "flight receipts",
+        "quarterly forecast",
+        "has:attachment trips",
+        "postponed",
+    ] {
+        let expanded = format!("is:related {query}");
+        let exact = list(query);
+        let literal = exact["rows"].as_array().unwrap();
+        let mut timings = Vec::new();
+        let mut added = 0;
+        for _ in 0..100 {
+            let start = Instant::now();
+            let result = list(&expanded);
+            timings.push(start.elapsed());
+            let rows = result["rows"].as_array().unwrap();
+            assert!(
+                rows.starts_with(literal),
+                "literal results changed for {query}"
+            );
+            assert!(
+                rows[literal.len()..]
+                    .iter()
+                    .all(|row| row["related"] == true)
+            );
+            added = rows.len() - literal.len();
+            saw_related |= added != 0;
+        }
+        timings.sort_unstable();
+        println!(
+            "{query}: {} literal, {added} related, p50 {:?}, p95 {:?}",
+            literal.len(),
+            timings[49],
+            timings[94]
+        );
+    }
+    assert!(saw_related);
+}

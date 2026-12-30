@@ -2,7 +2,7 @@
   "app": "ios",
   "target": "aarch64-apple-ios",
   "license": "Apache-2.0",
-  "bundle_sha256": "4c9cea52427ab4073bab31a24adac25decc69da9e8fbdc7964a4c188e131c441",
+  "bundle_sha256": "5e3a1a59d302c83a72835c6f0a3d4f58436fa1e977e4b87502fa5e98fab2801f",
   "open": [],
   "parts": [
     {"kind": "native", "name": "SQLCipher", "version": "4.14.0", "license": "BSD-3-Clause", "used": "BSD-3-Clause", "note": "Copyright (c) 2008-2026, ZETETIC, LLC", "source": "https://www.zetetic.net/sqlcipher/license/", "texts": ["69ae5d997c788cd0", "a99e30ce1e4a77e2", "1f047ef96b4cb5a2"]},
@@ -139,6 +139,7 @@
     {"kind": "swift", "name": "GTMAppAuth", "version": "6.1.0", "license": "Apache-2.0", "used": "Apache-2.0", "source": "https://github.com/google/GTMAppAuth", "texts": ["0ffddef9e48f8a09"]},
     {"kind": "swift", "name": "GTMSessionFetcher", "version": "5.3.1", "license": "Apache-2.0", "used": "Apache-2.0", "source": "https://github.com/google/gtm-session-fetcher", "texts": ["0ffddef9e48f8a09"]},
     {"kind": "swift", "name": "MSAL", "version": "2.19.2", "license": "MIT", "used": "MIT", "note": "Includes IdentityCore at 6690a6aa4210ed84dbaebabdbc84c182ca47b9bc.", "source": "https://github.com/AzureAD/microsoft-authentication-library-for-objc", "texts": ["50da1661589023a2", "4ba5a40d46aac411"]},
-    {"kind": "swift", "name": "RecaptchaInterop", "version": "101.0.0", "license": "Apache-2.0", "used": "Apache-2.0", "source": "https://github.com/google/interop-ios-for-google-sdks", "texts": ["0ffddef9e48f8a09"]}
+    {"kind": "swift", "name": "RecaptchaInterop", "version": "101.0.0", "license": "Apache-2.0", "used": "Apache-2.0", "source": "https://github.com/google/interop-ios-for-google-sdks", "texts": ["0ffddef9e48f8a09"]},
+    {"kind": "model", "name": "MinishLab potion-base-8M", "license": "MIT", "used": "MIT", "note": "Word associations for related search.", "source": "https://huggingface.co/minishlab/potion-base-8M/tree/bf8b056651a2c21b8d2565580b8569da283cab23", "texts": ["3a16a774ba4f02fe"]}
   ]
 }

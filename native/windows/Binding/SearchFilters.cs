@@ -5,14 +5,19 @@ namespace Spoke;
 
 // The visible form of a query. Filters stay ordinary search text, so they can be read, edited, saved and shared between views.
 public sealed partial record SearchFilters(string From = "", string To = "", string Subject = "", string Words = "",
-    DateOnly? After = null, DateOnly? Before = null, bool Attachment = false, bool Unread = false, bool Starred = false)
+    DateOnly? After = null, DateOnly? Before = null, bool Attachment = false, bool Unread = false, bool Starred = false, bool Related = false)
 {
     // Terms split as in the engine: a quote may open anywhere in a term, and an unclosed one runs to the end.
     [GeneratedRegex("""(?:"[^"]*(?:"|\z)|[^\s"])+""")]
     private static partial Regex Token();
 
-    // Clear only the three checkboxes. Keep other search text, including quotes and unfinished fields.
-    public static string? WithoutFlags(string query)
+    private static bool IsRelated(string token) => token.Equals("is:related", StringComparison.OrdinalIgnoreCase);
+
+    // Keep quoted phrases, partially typed fields and spacing intact.
+    public static string ToggleRelated(string query) =>
+        WithoutFlags(query, onlyRelated: true) ?? "is:related " + query;
+
+    public static string? WithoutFlags(string query, bool onlyRelated = false)
     {
         int start = 0;
         var result = new System.Text.StringBuilder();
@@ -20,8 +25,8 @@ public sealed partial record SearchFilters(string From = "", string To = "", str
         {
             string term = token.Value.Replace("\"", "");
             int colon = term.IndexOf(':');
-            if (colon < 0 || term[..colon].ToLowerInvariant() + term[colon..] is not
-                ("is:unread" or "is:starred" or "has:attachment" or "has:attachments")) continue;
+            if (!IsRelated(token.Value) && (onlyRelated || colon < 0 || term[..colon].ToLowerInvariant() + term[colon..] is not
+                ("is:unread" or "is:starred" or "has:attachment" or "has:attachments"))) continue;
             result.Append(query, start, token.Index - start);
             start = token.Index + token.Length;
             if (start < query.Length) start++;
@@ -50,6 +55,7 @@ public sealed partial record SearchFilters(string From = "", string To = "", str
                 "before" when Day(value) is DateOnly day => filters.Between(null, day),
                 "date" when Day(value) is DateOnly day && day < DateOnly.MaxValue => filters.Between(day, day.AddDays(1)),
                 "has" when value is "attachment" or "attachments" => filters with { Attachment = true },
+                "is" when IsRelated(token.Value) => filters with { Related = true },
                 "is" when value == "unread" => filters with { Unread = true },
                 "is" when value == "starred" => filters with { Starred = true },
                 _ => null
@@ -89,6 +95,7 @@ public sealed partial record SearchFilters(string From = "", string To = "", str
         return string.Join(' ', new[]
         {
             Term("from", From), Term("to", To), Term("subject", Subject), Date("after", After), Date("before", Before),
+            Related ? "is:related" : null,
             Attachment ? "has:attachment" : null, Unread ? "is:unread" : null, Starred ? "is:starred" : null,
             Words.Trim() is { Length: > 0 } words ? words : null
         }.OfType<string>());

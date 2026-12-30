@@ -1,2 +1,3 @@
 # Package verification compares these bytes on all build hosts.
 notices/*/ThirdPartyNotices.txt text eol=lf
+crates/store/src/query/neighbors.tsv text eol=lf linguist-generated=true

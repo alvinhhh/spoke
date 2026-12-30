@@ -498,6 +498,8 @@ internal class Mailbox(
         if (chosen.isEmpty()) return false
         val missing = page?.rows?.lastOrNull { it.key in chosen && it.key !in found } ?: return false
         val last = rows.lastOrNull() ?: return false
+        // A newer related conversation can follow an older literal match.
+        if (last.related != missing.related) return missing.related
         if (folder != Folder.reminders || terms.isNotEmpty()) return last.at >= missing.at
         val due = missing.followUp?.due ?: return last.at >= missing.at
         return last.followUp?.let { it.due <= due } == true

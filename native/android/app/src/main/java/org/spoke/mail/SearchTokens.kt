@@ -8,7 +8,7 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
 
 internal enum class SearchFlag(val title: String, val token: String) {
-    Unread("Unread", "is:unread"), Starred("Starred", "is:starred"), Files("Has files", "has:attachment")
+    Related("Related", "is:related"), Unread("Unread", "is:unread"), Starred("Starred", "is:starred"), Files("Has files", "has:attachment")
 }
 
 /** One sender the search asks for. The store requires every one of them, so each is edited on its own. */
@@ -55,7 +55,8 @@ internal class SearchTokens(private val text: String) {
                 val part = tail.replace("\"", "")
                 val sender = sender(part)?.let { SearchSender(from.size, tail, it) }
                 if (sender != null) from += sender
-                tokens += Token(start, i, flag(part), sender)
+                val flag = if (tail.lowercase() == SearchFlag.Related.token) SearchFlag.Related else flag(part)
+                tokens += Token(start, i, flag, sender)
             }
             start = i + 1
         }

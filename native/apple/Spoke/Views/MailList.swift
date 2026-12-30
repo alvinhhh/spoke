@@ -734,6 +734,12 @@ struct ConversationLabel: View, Equatable {
     }
 
     private var large: Bool { textSize.isAccessibilitySize }
+    @ViewBuilder private var relatedMark: some View {
+        if row.related == true {
+            Text("Related").font(.caption.weight(.semibold)).foregroundStyle(MailColor.accent)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+    }
     private var showsLatest: Bool { row.searchMatch?.showsLatest(in: row) == true }
 
     // A search still explains its hit when previews are hidden. Neither the
@@ -784,6 +790,7 @@ struct ConversationLabel: View, Equatable {
                     }
                 }
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    relatedMark
                     if row.hasDraft == true {
                         Text("Draft").font(.caption.weight(.semibold)).foregroundStyle(MailColor.read)
                             .fixedSize(horizontal: true, vertical: false)
@@ -888,6 +895,7 @@ struct ConversationLabel: View, Equatable {
             }
             if textSize >= .xxLarge { accountName }
             HStack(alignment: .firstTextBaseline, spacing: 5) {
+                relatedMark
                 Text(row.subject.isEmpty ? "(No subject)" : row.subject)
                     .font(.subheadline.weight(row.unread ? .medium : .regular))
                     .foregroundStyle(row.unread ? MailColor.ink : MailColor.read)

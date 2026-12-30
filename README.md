@@ -114,6 +114,8 @@ Writing tools are optional. Choose an [on-device model](docs/device-model.md) or
 
 The [Rust workspace](Cargo.toml) handles mail, sync, search and account policy. The native clients use [SwiftUI](native/apple), [Jetpack Compose](native/android) and [WinUI 3](native/windows).
 
+Source builds include [related search](docs/gallery.md#commands-and-search). Try `is:related pictures` to find mail about photos. It runs on the device with no model download.
+
 [macOS](docs/build.md#macos) · [Windows](native/windows/README.md) · [iOS](docs/build.md#ios) · [Android](docs/build.md#android)
 
 [Native bindings](docs/bindings.md) · [Tests](docs/verification.md) · [Benchmarks](docs/benchmark.md) · [Privacy](docs/privacy.md) · [Security](SECURITY.md)

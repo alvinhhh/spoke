@@ -113,7 +113,7 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
                                count: Int = 1, files: Boolean = false, starred: Boolean = false,
                                hasDraft: Boolean = false, copies: String? = null, searchPreview: AnnotatedString? = null,
                                previewLines: Int? = null, earlierMatchTime: String? = null, latestTime: Boolean = false,
-                               queuedReply: Boolean = false) {
+                               queuedReply: Boolean = false, related: Boolean = false) {
     val type = MaterialTheme.typography
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val fontScale = LocalDensity.current.fontScale
@@ -128,7 +128,7 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
         contentDescription = listOfNotNull(
             title, if (count > 1) "$count messages" else null, if (hasDraft) "Draft" else null,
             if (queuedReply) "Reply in Outbox" else null,
-            detail, if (files) "Has files" else null, if (starred) "Starred" else null,
+            if (related) "Related" else null, detail, if (files) "Has files" else null, if (starred) "Starred" else null,
             accountDescription, if (latestTime) "Latest message, $fullTime" else fullTime,
             preview?.takeIf { it.isNotBlank() },
             searchPreview?.let {
@@ -185,12 +185,14 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
                         maxLines = lines + 1, overflow = TextOverflow.Ellipsis)
                 }
             }
+            if (related && stack) Text("Related", style = type.labelMedium, color = MaterialTheme.colorScheme.primary)
             if (stack) {
                 Text(detail, style = subjectStyle, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 snippet()
             }
             HStack(Modifier.fillMaxWidth(), gap, Alignment.CenterVertically) {
                 // A send time must stay whole beside the account, even in a narrow window.
+                if (related && !stack) Text("Related", style = type.labelMedium, color = MaterialTheme.colorScheme.primary)
                 if (!stack) Rest(detail, subjectStyle, lines = if (vm.place == Place.Outbox) Int.MAX_VALUE else lines)
                 if (queuedReply && !stack) queued()
                 if (files) Icon(Symbols.Attach, null, Modifier.size(15.dp), tint = quiet)

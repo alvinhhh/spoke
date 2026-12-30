@@ -375,8 +375,7 @@ impl Service {
     fn begin(&self, m: &Mailbox, draft: &Draft, order: Order, cancel: &Cancel) -> Result<Value> {
         let live = Live::load(m, draft)?;
         let context = Context::gather(&live, &order)?;
-        let instructions = context.instructions(&order);
-        let prompt = context.prompt(&order);
+        let (instructions, prompt) = context.device_input(&order);
         let request = Open::new(&live, None, Stage::Writing(order));
         let reply = json!({
             "requestId": request.id,

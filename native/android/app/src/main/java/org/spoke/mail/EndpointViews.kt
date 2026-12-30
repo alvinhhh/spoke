@@ -323,15 +323,7 @@ private const val localApproval = "I’ve checked that forwarding is off and acc
     SelectionContainer { Text(result.text) }
     Detail("Check details before using this text. Warnings can miss errors.")
     result.warnings.forEach {
-        val label = when (it.kind) {
-            "amount" -> "Check amount"
-            "link" -> "Check link or address"
-            "attachment" -> "No attachment"
-            "placeholder" -> "Fill in"
-            "commitment" -> "Check commitment"
-            else -> "Check detail"
-        }
-        Problem("$label — ${it.text}")
+        Problem("${writingWarningLabel(it.kind)} — ${it.text}")
     }
     if (preview != null) ApprovedSources(preview)
     else if (writer.problem == null) Problem("The draft or model provider changed. Review a new request.")

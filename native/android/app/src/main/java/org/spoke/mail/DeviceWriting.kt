@@ -10,6 +10,16 @@ import kotlinx.serialization.json.*
 @Serializable internal class DeviceSource(val id: String, val own: Boolean, val text: String)
 @Serializable internal class DeviceWarning(val kind: String, val text: String)
 
+internal fun writingWarningLabel(kind: String) = when (kind) {
+    "amount" -> "Check amount"
+    "originalDetail" -> "Check original detail"
+    "link" -> "Check link or address"
+    "attachment" -> "No attachment"
+    "placeholder" -> "Fill in"
+    "commitment" -> "Check commitment"
+    else -> "Check detail"
+}
+
 @Serializable internal data class DeviceRequest(
     val requestId: String, val accountId: String, val draftId: String, val threadId: String?,
     val instructions: String, val prompt: String, val sourceIds: List<String>, val sources: List<DeviceSource>,

@@ -135,6 +135,11 @@ final class DeviceWritingTests: XCTestCase {
         XCTAssertEqual(draft.body, DraftShape.inlineReply.body)
     }
 
+    func testOriginalDetailPointsBackToTheDraft() {
+        let warning = WritingWarning(kind: "originalDetail", text: "Friday")
+        XCTAssertEqual(warning.description, "Check that the suggestion keeps “Friday” from the draft.")
+    }
+
     func testEditedReviewPreviewsWithoutConsumingTheProposal() async throws {
         let shape = DraftShape.inlineReply
         await review(shape.body)

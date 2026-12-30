@@ -412,7 +412,8 @@ internal sealed partial class Workspace
         var detail = warning.Kind switch
         {
             "amount" => "amount", "attachment" => "attachment", "commitment" => "commitment",
-            "link" => "link or address", "placeholder" => "placeholder", _ => "detail"
+            "link" => "link or address", "placeholder" => "placeholder",
+            "originalDetail" => "original detail", _ => "detail"
         };
         return $"Check {detail} · {warning.Text}";
     }

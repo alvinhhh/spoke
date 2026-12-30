@@ -136,6 +136,8 @@ internal class DeviceWriter(
     private val runtime = access.runtime
     private val client = access.client
     private var basis = editor.draft
+    private var original = ""
+    private var requestInstruction = ""
     private var sender = editor.from
     private var work: Job? = null
     private var modelVersion = -1L
@@ -153,6 +155,16 @@ internal class DeviceWriter(
     var proposal by mutableStateOf<DeviceProposal?>(null); private set
     var message by mutableStateOf(TextFieldState()); private set
     var problem by mutableStateOf<String?>(null); private set
+    val unchanged get() = message.text.isNotBlank() && message.text.toString().trim() == original
+    val repeatsInstruction: Boolean get() {
+        val answer = proposal?.message ?: return false
+        if (message.text.toString() != answer) return false
+        val text = answer.trim()
+        if (text.isEmpty() || !requestInstruction.startsWith(text)) return false
+        // A model may repeat the first sentence and leave out a length or tone instruction.
+        return requestInstruction.length == text.length ||
+            (text.last() in ".!?" && requestInstruction[text.length].isWhitespace())
+    }
     val warnings get() = if (step == WriterStep.Review && preview != null && !closed)
         reviewWarnings.warnings(message.text.toString()) else emptyList()
     val warningProblem get() = if (step == WriterStep.Review && preview != null && !closed)
@@ -188,7 +200,9 @@ internal class DeviceWriter(
             catch (e: Exception) {
                 ensureActive()
                 invalidate(when (e.code) {
-                    "invalid" -> "Check the instructions and draft length."
+                    "invalid" -> if (next == WriterStep.Requesting)
+                        "The model returned no usable message. Try again or change the instructions."
+                    else "Check the instructions and draft length."
                     "denied" -> "Allow on-device writing for this mailbox in Settings."
                     "conflict", "unavailable" -> "The draft or request changed. Review a new request."
                     else -> "Couldn’t finish on this device. Check the model or shorten the request."
@@ -238,6 +252,8 @@ internal class DeviceWriter(
                 throw MailError("conflict")
             }
             approvedModel = expected
+            original = BodyParts(basis.body).message.trim()
+            requestInstruction = text.trim()
             preview = request
             step = WriterStep.Preview
             expire(request.expiresAt)
@@ -268,7 +284,7 @@ internal class DeviceWriter(
         val answer = proposal ?: return
         val edited = message.text.toString()
         if (step != WriterStep.Review || problem != null || preview == null ||
-            edited.isBlank() || !current(answer.expiresAt)) return
+            edited.isBlank() || unchanged || !current(answer.expiresAt)) return
         stopWarnings()
         run(WriterStep.Checking) {
             val checked = client.check(id, answer, basis, edited)
@@ -315,6 +331,8 @@ internal class DeviceWriter(
         work = null
         preview?.let { forget(it.requestId) }
         preview = null
+        requestInstruction = ""
+        original = ""
         problem = reason
         step = if (proposal == null) WriterStep.Task else WriterStep.Review
     }

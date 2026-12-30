@@ -243,18 +243,12 @@ private val WriterModel.summary get() = if (this == ExampleModelDownload.model) 
     val tail = result.text.removePrefix(result.message)
     if (tail.isNotBlank()) Explanation(tail.trimStart())
     Column(Modifier.testTag("device-review-warnings").semantics { liveRegion = LiveRegionMode.Polite }) {
+        if (ready && writer.unchanged) Problem("The text matches the draft. Edit it or start over.")
+        else if (ready && writer.repeatsInstruction) Problem("The suggestion repeats the instructions. Check the wording.")
         if (writer.warningsPending) Explanation("Checking edited message…")
         writer.warningProblem?.let { Explanation(it) }
         writer.warnings.forEach {
-            val label = when (it.kind) {
-                "amount" -> "Check amount"
-                "link" -> "Check link or address"
-                "attachment" -> "No attachment"
-                "placeholder" -> "Fill in"
-                "commitment" -> "Check commitment"
-                else -> "Check detail"
-            }
-            Problem("$label — ${it.text}")
+            Problem("${writingWarningLabel(it.kind)} — ${it.text}")
         }
     }
     if (request != null) {
@@ -269,7 +263,7 @@ private val WriterModel.summary get() = if (this == ExampleModelDownload.model) 
     }
     if (ready) Explanation("Check names and details before replacing the message. Expires ${clock.full(result.expiresAt)}.")
     Box(Modifier.testTag("device-review-accept").semantics(mergeDescendants = true) {}) {
-        MainButton("Replace message", enabled = ready && writer.message.text.isNotBlank(), onClick = writer::accept)
+        MainButton("Replace message", enabled = ready && writer.message.text.isNotBlank() && !writer.unchanged, onClick = writer::accept)
     }
     TextButton(enabled = writer.step != WriterStep.Checking, onClick = writer::restart) { Text("Start over") }
 }

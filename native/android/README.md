@@ -105,7 +105,9 @@ On an ARM64 emulator, use the same isolated test package with the ARM64 engine. 
   -Pandroid.testInstrumentationRunnerArguments.class=org.spoke.mail.SampleSmokeTest,org.spoke.mail.RecoverySmokeTest,org.spoke.mail.RecoveryProcessTest,org.spoke.mail.VaultTest,org.spoke.mail.FirstRunTest
 ```
 
-With the writer build, include both `org.spoke.mail.IsolatedWriterTest` and `org.spoke.mail.SampleSmokeTest` in the instrumentation class list. `IsolatedWriterTest` checks missing and invalid input, process separation and idle cancellation. Model generation, cancellation during inference and the corrected-quote workflow are skipped unless `spokeTestModel=1` is set. With the [exact test model](../../docs/device-model.md#android) at `no_backup/spoke-test.litertlm` in the debug app's private directory, run:
+`SampleSmokeTest.translationReviewChecksThePriceAndDayAgainAfterEdits` uses a supplied translation to check the packaged engine and the Android client. It drops a price while retaining a quantity, changes a weekday and restores both details. The test checks the edited draft and the empty Outbox. It needs no model or network.
+
+With the writer build, include both `org.spoke.mail.IsolatedWriterTest` and `org.spoke.mail.SampleSmokeTest` in the instrumentation class list. `IsolatedWriterTest` checks missing and invalid input, process separation and idle cancellation. Model generation, cancellation during inference and the corrected-quote workflow are skipped unless `spokeTestModel=1` is set. Place the [exact test model](../../docs/device-model.md#android) at `no_backup/spoke-test.litertlm` in the debug app's private directory and run the following command.
 
 ```sh
 ./gradlew -Pspoke.writer=true :app:connectedDebugAndroidTest \

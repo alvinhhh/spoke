@@ -69,15 +69,7 @@ internal sealed partial class Workspace
         var edited = Input("Proposed message", lines: true);
         edited.Text = suggested;
         var review = Column(10, Theme.Text("Check facts and commitments. Warnings can miss errors."));
-        foreach (var warning in warnings)
-        {
-            var kind = warning.Kind switch
-            {
-                "amount" => "amount", "attachment" => "attachment", "commitment" => "commitment",
-                "link" => "link or address", "placeholder" => "placeholder", _ => "detail"
-            };
-            review.Children.Add(ModelText($"Check {kind} · {warning.Text}"));
-        }
+        foreach (var warning in warnings) review.Children.Add(ModelText(WarningLine(warning)));
         review.Children.Add(edited);
         review.Children.Add(excerpts);
         if (text.Length > suggested.Length)

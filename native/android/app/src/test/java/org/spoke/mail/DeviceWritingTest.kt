@@ -53,6 +53,15 @@ class DeviceWritingTest {
     }
     private fun JsonObject.changing(name: String, value: JsonElement) = JsonObject(this + (name to value))
 
+    @Test fun warningAboutTheOriginalIsDifferentFromAnAddedDetail() = runBlocking {
+        val original = Json.parseToJsonElement("""[{"kind":"originalDetail","text":"Friday"}]""")
+        replies["finish"] = review.changing("warnings", original)
+        val warning = suggest().warnings.single()
+        assertEquals("Check original detail", writingWarningLabel(warning.kind))
+        assertEquals("Friday", warning.text)
+        assertEquals("Check detail", writingWarningLabel("detail"))
+    }
+
     @Test fun consentAndCancellationOnlyTouchTheLocalDeviceModel() = runBlocking {
         assertFalse(client.enabled(account))
         client.consent(account, true)

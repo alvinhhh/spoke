@@ -20,11 +20,12 @@ private struct DeviceCommand: Encodable, Sendable {
 
 private struct DeviceConsent: Decodable, Sendable { let enabled: Bool }
 
-/// Something in a model's text that the engine found no support for.
+/// Something to compare with the draft or conversation before using a suggestion.
 extension WritingWarning {
     var description: String {
         switch kind {
         case "amount": "Check the amount “\(text)” against the latest message."
+        case "originalDetail": "Check that the suggestion keeps “\(text)” from the draft."
         case "attachment": "The reply mentions a file, but none is attached."
         case "commitment": "Check that you intend to agree to “\(text)”."
         case "link": "Check the address or file “\(text)”."

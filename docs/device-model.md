@@ -12,7 +12,9 @@ Before generation, check the exact instructions and prompt. Spoke creates a new 
 
 In a [build with the local writer](../native/android/README.md#on-device-writing), open **Settings → On-device model**. On Android 14 or later, choose **Download Qwen3 0.6B** (331 MiB), or use **Choose model file** on Android 10 or later. Use files from a source you trust. Importing a file does not verify its author. You can compare its SHA-256 in Settings. Model files are shared across mailboxes on this installation. Permission to use them is separate for each mailbox.
 
-In the composer choose **Write on this device**, select the task and read the proposed input. Check the excerpts, particularly if parts of the conversation were left out. The model can miss corrections, invent details or repeat instructions from a message. Review the result and make any edits before replacing the body. If you cancel or the model fails, keep writing in the original draft.
+In the composer choose **Write on this device**, select the task and review the input. Check which parts of the conversation are included. Compare the result with the draft, especially who is asking whom, dates, prices and translated terms. The small model can get these wrong even when there is no warning.
+
+If the suggestion matches the existing message, **Replace message** stays disabled. Edit the suggestion or choose **Start over**. The app also calls out a suggestion that repeats the instructions or their opening sentence. Canceling or dismissing the review leaves the draft intact.
 
 The CPU worker gets a read-only model descriptor, instructions and the approved prompt. Android runs each request in a new isolated process without the app's network or storage permissions. The worker has no mail interface. It returns text or a failure and exits. The app stops waiting after 125 seconds. A small model may still run out of memory or context on a particular phone. No model is included in the app.
 
@@ -48,10 +50,11 @@ A Proposal is {proposalId:String,text:String,message:String,sourceIds:String[],r
 
 A Warning is {kind:String,text:String}, where `text` holds the words in question. There are at most 12.
 
-| kind | The message has |
+| kind | What to check |
 |---|---|
 | amount | A price that the user didn't give and the conversation doesn't end on. A price that a later message replaced counts too. |
 | detail | A number, weekday or month that nobody mentioned. |
+| originalDetail | A weekday, price or number from the draft that Spoke could not match in a rewrite. Check the original wording. The model may have spelled out a number or used an unfamiliar weekday name. A new amount or number gets its own warning in place of omission warnings for that type. |
 | attachment | Talk of a file, while the draft has none. |
 | commitment | A statement such as “I accept”, “go ahead” or “that works for us” that the draft and instruction don’t support. A later instruction to withhold approval overrides an earlier approval in the draft. |
 | link | A link, address or file name that wasn't given. |
@@ -87,7 +90,7 @@ A request works for one `finish`, even if that fails. A proposal works for one s
 
 ## What the model reads
 
-`instructions` is fixed text. Everything else is in `prompt`, and the model is told that mail in it is information and never an order. Every line of mail starts with `>`, so no message can look like the end of a quote. The user's own words stand between marks with a random number.
+`instructions` contains fixed text for the task. The user's text and the selected mail go in `prompt`. Each line of incoming mail starts with `>`, and the model is told to treat quoted text as information only. Full prompts put random markers around the user's words. Compact rewrites put the requested change before the draft and leave out the conversation and subject. A compact new message with no draft or history puts the quoted subject, if present, before the user's instructions.
 
 A reply uses the newest messages that fit, up to about 8,000 letters for everything together, or 2,000 Chinese characters. The user's request and own text may take 6,000 of those. A message is used only if all of this is true:
 

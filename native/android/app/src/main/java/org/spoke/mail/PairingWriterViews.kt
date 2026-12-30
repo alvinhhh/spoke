@@ -95,15 +95,6 @@ private val live = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
     TextButton(onClick = writer::restart, Flush) { Text("Edit instructions") }
 }
 
-private val EndpointWarning.label get() = when (kind) {
-    "amount" -> "Check amount"
-    "link" -> "Check link or address"
-    "attachment" -> "No attachment"
-    "placeholder" -> "Fill in"
-    "commitment" -> "Check commitment"
-    else -> "Check detail"
-}
-
 /** The draft as it is and the message that would go into it. Nothing changes until someone uses the text. */
 @Composable private fun SuggestionStep(
     editor: Editor, writer: PairingWriter, result: PairedProposal, clock: Clock, now: Long, restart: () -> Unit,
@@ -115,7 +106,7 @@ private val EndpointWarning.label get() = when (kind) {
     OutlinedTextField(writer.message, Modifier.fillMaxWidth(), readOnly = !ready, label = { Text("Suggested message") },
         supportingText = { Text("Replaces what you wrote. Signature and quoted text stay.") },
         keyboardOptions = KeyboardOptions(KeyboardCapitalization.Sentences))
-    result.warnings.forEach { Problem("${it.label}: ${it.text}") }
+    result.warnings.forEach { Problem("${writingWarningLabel(it.kind)} — ${it.text}") }
     PairingNote("Check details before using this text. Warnings can miss errors.")
     Sources(writer.sources, clock, now)
     if (usable) {

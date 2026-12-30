@@ -50,6 +50,8 @@ pub enum Kind {
     Amount,
     /// A number or day that nobody mentioned.
     Detail,
+    /// A detail in the original draft that could not be matched in a rewrite.
+    OriginalDetail,
     /// Talk of a file, and the draft has none.
     Attachment,
     /// A decision that the user didn't state.
@@ -63,7 +65,7 @@ pub enum Kind {
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Warning {
     pub kind: Kind,
-    /// The words in question, as the message has them.
+    /// The words to check, from the draft for OriginalDetail and the suggestion otherwise.
     pub text: String,
 }
 
@@ -99,20 +101,51 @@ pub fn warnings(message: &str, context: &Context, order: &Order, files: bool) ->
     };
 
     let known = Known::new(&order.instruction, &context.draft, &mail);
-    for number in numbers(message) {
-        if !known.covers(&number) {
-            let kind = match number.currency {
-                Currency::None => Kind::Detail,
-                _ => Kind::Amount,
-            };
-            add(kind, number.text);
+    let proposed = numbers(message);
+    let mut new_amount = false;
+    let mut new_number = false;
+    for number in &proposed {
+        if !known.covers(number) {
+            if number.currency == Currency::None {
+                new_number = true;
+                add(Kind::Detail, number.text);
+            } else {
+                new_amount = true;
+                add(Kind::Amount, number.text);
+            }
         }
     }
-    // In another language these words are bound to differ.
+    // A new reply need not restate the conversation. A rewrite should preserve the user's
+    // details. Ask for a comparison, since a model can spell out a number or use a weekday
+    // in a language the calendar below doesn't recognize.
+    let calendar_words: Vec<_> = calendar(message).collect();
+    if order.task != Task::Write {
+        let mut matched: HashSet<_> = calendar_words.iter().map(|&(day, _)| day).collect();
+        for (day, text) in calendar(&context.draft) {
+            if day < WEEKDAYS.len() && matched.insert(day) {
+                add(Kind::OriginalDetail, text);
+            }
+        }
+        // Compare normalized prices separately from quantities. A changed price already
+        // has a warning on the replacement. Avoid a second warning for the same change.
+        let mut retained = Known::default();
+        retained.record(proposed, false, &HashSet::new());
+        for number in numbers(&context.draft) {
+            let warned = match number.currency {
+                Currency::Code(_) => new_amount,
+                Currency::None => new_number,
+                Currency::Ambiguous => continue,
+            };
+            if !warned && !retained.covers(&number) {
+                add(Kind::OriginalDetail, number.text);
+            }
+        }
+    }
+    // Translated month names and ordinary words can coincide.
     let translated = order.task == Task::Translate;
     if !translated {
         let days: HashSet<usize> = calendar(&given).map(|(day, _)| day).collect();
-        for (day, text) in calendar(message) {
+        for (day, text) in calendar_words {
             if !days.contains(&day) {
                 add(Kind::Detail, text);
             }
@@ -159,6 +192,7 @@ pub fn warnings(message: &str, context: &Context, order: &Order, files: bool) ->
 }
 
 /// Numbers that the message may use.
+#[derive(Default)]
 struct Known {
     numbers: HashSet<String>,
     amounts: HashSet<(String, &'static str)>,
@@ -168,10 +202,7 @@ impl Known {
     /// `mail` is oldest first. Only the newest prices in it count, because a later message can
     /// correct an earlier one.
     fn new(instruction: &str, draft: &str, mail: &[&str]) -> Self {
-        let mut known = Self {
-            numbers: HashSet::new(),
-            amounts: HashSet::new(),
-        };
+        let mut known = Self::default();
         let mut newer_price = false;
         let mut retired = HashSet::new();
         // Read each source once, newest first. A single correction may name both
@@ -518,16 +549,19 @@ fn listed<'a>(word: &'a str, lower: &str, names: &str, whole: bool) -> Option<&'
     })
 }
 
+const WEEKDAYS: [&str; 7] = [
+    "monday|montag|lundi|lunes|lunedì|maandag|måndag|mandag|月曜|周一|星期一|월요일",
+    "tuesday|dienstag|mardi|martes|martedì|dinsdag|tisdag|tirsdag|火曜|周二|星期二|화요일",
+    "wednesday|mittwoch|mercredi|miércoles|mercoledì|woensdag|onsdag|水曜|周三|星期三|수요일",
+    "thursday|donnerstag|jeudi|jueves|giovedì|donderdag|torsdag|木曜|周四|星期四|목요일",
+    "friday|freitag|vendredi|viernes|venerdì|vrijdag|fredag|金曜|周五|星期五|금요일",
+    "saturday|samstag|samedi|sábado|sabato|zaterdag|lördag|lørdag|土曜|周六|星期六|토요일",
+    "sunday|sonntag|dimanche|domingo|domenica|zondag|söndag|søndag|日曜|周日|星期日|일요일",
+];
+
 /// Weekdays and months by position. May is missing, because it is also a common word.
 fn calendar(text: &str) -> impl Iterator<Item = (usize, &str)> {
-    const NAMES: [&str; 18] = [
-        "monday|montag|lundi|lunes|lunedì|maandag|måndag|mandag|月曜|周一|星期一|월요일",
-        "tuesday|dienstag|mardi|martes|martedì|dinsdag|tisdag|tirsdag|火曜|周二|星期二|화요일",
-        "wednesday|mittwoch|mercredi|miércoles|mercoledì|woensdag|onsdag|水曜|周三|星期三|수요일",
-        "thursday|donnerstag|jeudi|jueves|giovedì|donderdag|torsdag|木曜|周四|星期四|목요일",
-        "friday|freitag|vendredi|viernes|venerdì|vrijdag|fredag|金曜|周五|星期五|금요일",
-        "saturday|samstag|samedi|sábado|sabato|zaterdag|lördag|lørdag|土曜|周六|星期六|토요일",
-        "sunday|sonntag|dimanche|domingo|domenica|zondag|söndag|søndag|日曜|周日|星期日|일요일",
+    const MONTHS: [&str; 11] = [
         "januar|janvier|enero|gennaio|janeiro",
         "februar|février|febrero|febbraio|fevereiro",
         "march|märz|mars|marzo|março|maart",
@@ -542,8 +576,9 @@ fn calendar(text: &str) -> impl Iterator<Item = (usize, &str)> {
     ];
     words(text).flat_map(|(_, word)| {
         let lower = word.to_lowercase();
-        let found = NAMES
+        let found = WEEKDAYS
             .iter()
+            .chain(MONTHS.iter())
             .enumerate()
             .filter_map(move |(at, names)| Some((at, listed(word, &lower, names, false)?)));
         found.collect::<Vec<_>>()

@@ -165,6 +165,9 @@ internal static class DeviceModelTests
             await Fails("conflict", () => client.Preview(stale, proposal));
         await Fails("unavailable", () => client.Preview(Reply, proposal with { ExpiresAt = 1 }));
         That(previews == 0, "Invalid review identity or revision is rejected before calling the engine");
+        response = new DeviceModelPreview([new("originalDetail", "Friday")]);
+        That((await client.Preview(Reply, proposal, Edited)).Warnings is [{ Kind: "originalDetail", Text: "Friday" }],
+            "A detail from the original draft reaches review");
         foreach (var invalid in new ModelWarning[]?[]
         {
             null, [null!], [new("unknown", "Friday")], [new("detail", " ")],

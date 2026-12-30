@@ -42,7 +42,7 @@ public sealed record DeviceModelPreview([property: JsonRequired] ModelWarning[] 
 
     internal static bool Valid(ModelWarning[]? warnings) => warnings is { Length: <= 12 } &&
         warnings.All(w => w != null && !string.IsNullOrWhiteSpace(w.Text) &&
-            w.Kind is "amount" or "detail" or "attachment" or "commitment" or "link" or "placeholder");
+            w.Kind is "amount" or "detail" or "originalDetail" or "attachment" or "commitment" or "link" or "placeholder");
 }
 
 public sealed partial class Mail

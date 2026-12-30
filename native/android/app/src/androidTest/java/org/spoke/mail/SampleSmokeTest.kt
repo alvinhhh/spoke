@@ -259,6 +259,30 @@ class SampleSmokeTest {
         assertTrue(engine.draftRows().isEmpty() && engine.outbox().isEmpty())
     }
 
+    @Test fun translationReviewChecksThePriceAndDayAgainAfterEdits() = runBlocking {
+        val writer = DeviceWriting(engine)
+        writer.consent("work", true)
+        val original = engine.compose("work", Mode.reply, "quote")
+        val draft = original.copy(
+            body = BodyParts(original.body).with("Please confirm delivery of 2 boxes on Friday for USD 650."),
+            revision = original.revision + 1,
+        )
+        val request = writer.begin("work", draft, "translate", "Spanish")
+        assertTrue(request.sources.isEmpty() && request.sourceIds.isEmpty())
+        assertFalse(request.prompt.contains("800"))
+        val review = writer.finish("work", request, draft, "Entrega de 2 cajas el viernes.")
+        assertEquals("originalDetail", review.warnings.single().kind)
+        assertEquals("USD 650", review.warnings.single().text)
+        val changed = writer.preview("work", review, draft, "Entrega de 2 cajas el lunes por 650 USD.")
+        assertEquals("Friday", changed.warnings.single().text)
+        val corrected = "¿Puede confirmar la entrega de 2 cajas el viernes por 650 USD?"
+        assertTrue(writer.preview("work", review, draft, corrected).warnings.isEmpty())
+        val used = writer.check("work", review, draft, corrected)
+        assertEquals(draft.copy(body = BodyParts(draft.body).with(corrected), revision = draft.revision + 1), used)
+        assertFalse(writer.enabled("personal"))
+        assertTrue(engine.draftRows().isEmpty() && engine.outbox().isEmpty())
+    }
+
     private fun sandbox(app: Context) = object : ContextWrapper(app) {
         override fun getApplicationContext(): Context = this
         override fun getNoBackupFilesDir(): File = directory

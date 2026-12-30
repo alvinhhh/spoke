@@ -133,6 +133,55 @@ class DeviceWriterTest {
         }
     }
 
+    @Test fun unchangedAnswerKeepsTheDraftAndCanBeEditedBeforeApplying() = runTest {
+        val f = Fixture(this)
+        f.runtime.answer = { "Original" }
+        val writer = preview(f)
+        writer.submit(); runCurrent()
+        assertTrue(writer.unchanged)
+        writer.accept(); runCurrent()
+        assertTrue(f.local.calls("check").isEmpty())
+        assertEquals(WriterStep.Review, writer.step)
+        f.unchanged()
+        writer.message.setTextAndPlaceCursorAtEnd("I made an edit.")
+        assertFalse(writer.unchanged)
+        writer.accept()
+        f.notice.await()
+        runCurrent()
+        assertEquals("I made an edit.", f.editor.draft.body)
+        assertEquals(1, f.local.calls("check").size)
+        assertTrue(f.fake.operations("queue").isEmpty())
+    }
+
+    @Test fun copiedInstructionsAreIdentifiedOnlyWhileTheGeneratedTextIsShown() = runTest {
+        for (answer in listOf("Ask Maya to confirm.", "Ask Maya to confirm. Keep it short.", "Ask Maya")) {
+            val f = Fixture(this)
+            f.runtime.answer = { answer }
+            val writer = open(f)
+            writer.instruction.setTextAndPlaceCursorAtEnd("Ask Maya to confirm. Keep it short.")
+            writer.prepare(); runCurrent()
+            writer.submit(); runCurrent()
+            assertEquals(answer != "Ask Maya", writer.repeatsInstruction)
+            writer.message.setTextAndPlaceCursorAtEnd("Maya, could you confirm?")
+            assertFalse(writer.repeatsInstruction)
+            writer.restart()
+            assertFalse(writer.repeatsInstruction)
+            f.unchanged()
+        }
+    }
+
+    @Test fun invalidGenerationExplainsHowToRecoverWithoutChangingTheDraft() = runTest {
+        val f = Fixture(this)
+        f.runtime.answer = { throw MailError("invalid") }
+        val writer = preview(f)
+        writer.submit(); runCurrent()
+        assertEquals(WriterStep.Task, writer.step)
+        assertTrue(writer.problem.orEmpty().contains("no usable message"))
+        assertEquals("Answer the question", writer.instruction.text.toString())
+        assertNull(writer.proposal)
+        f.unchanged()
+    }
+
     @Test fun consentAndPreviewDoNotStartGeneration() = runTest {
         val f = Fixture(this)
         f.local.enabled = false

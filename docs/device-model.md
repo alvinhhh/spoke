@@ -56,7 +56,7 @@ A Warning is {kind:String,text:String}, where `text` holds the words in question
 | detail | A number, weekday or month that nobody mentioned. |
 | originalDetail | A weekday, price or number from the draft that Spoke could not match in a rewrite. Check the original wording. The model may have spelled out a number or used an unfamiliar weekday name. A new amount or number gets its own warning in place of omission warnings for that type. |
 | attachment | Talk of a file, while the draft has none. |
-| commitment | A statement such as “I accept”, “go ahead” or “that works for us” that the draft and instruction don’t support. A later instruction to withhold approval overrides an earlier approval in the draft. |
+| commitment | An unsupported agreement, offer or promise. A request such as “Can you collect the tickets?” does not authorize “I can collect them” or “I’ll pick them up.” The check distinguishes some common English offers from promises and catches phrases such as “go ahead” and “that works for us.” A later instruction to withhold approval overrides an earlier approval in the draft. |
 | link | A link, address or file name that wasn't given. |
 | placeholder | A note in square brackets that the user has to replace. |
 

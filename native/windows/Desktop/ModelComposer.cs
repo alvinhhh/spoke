@@ -68,7 +68,7 @@ internal sealed partial class Workspace
         if (!text.StartsWith(suggested, StringComparison.Ordinal)) throw new MailException("invalid");
         var edited = Input("Proposed message", lines: true);
         edited.Text = suggested;
-        var review = Column(10, Theme.Text("Check facts and commitments. Warnings can miss errors."));
+        var review = Column(10, Theme.Text("Warnings cover only the original suggestion. Check facts and commitments after editing."));
         foreach (var warning in warnings) review.Children.Add(ModelText(WarningLine(warning)));
         review.Children.Add(edited);
         review.Children.Add(excerpts);

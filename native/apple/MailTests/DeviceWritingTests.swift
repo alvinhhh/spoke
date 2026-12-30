@@ -140,6 +140,11 @@ final class DeviceWritingTests: XCTestCase {
         XCTAssertEqual(warning.description, "Check that the suggestion keeps “Friday” from the draft.")
     }
 
+    func testAnOfferIsReviewedAsACommitment() {
+        let warning = WritingWarning(kind: "commitment", text: "I can collect")
+        XCTAssertEqual(warning.description, "Check the commitment “I can collect”.")
+    }
+
     func testEditedReviewPreviewsWithoutConsumingTheProposal() async throws {
         let shape = DraftShape.inlineReply
         await review(shape.body)

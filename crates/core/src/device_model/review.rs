@@ -167,6 +167,14 @@ pub fn warnings(message: &str, context: &Context, order: &Order, files: bool) ->
             if intent != Intent::Agree && approval(&verb) {
                 stated.retain(|key, value| *value != Intent::Agree || !approval(key));
             }
+            if intent != Intent::Agree && matches!(verb.as_str(), "promise" | "commit" | "offer") {
+                stated.retain(|key, _| {
+                    !matches!(
+                        key.split_once(':'),
+                        Some(("promise" | "offer" | "could", _))
+                    )
+                });
+            }
             stated.insert(verb, intent);
         }
         for (verb, intent, text) in decisions(message, Source::Suggestion) {
@@ -639,13 +647,52 @@ fn assent(words: &[(usize, &str, String)]) -> Option<usize> {
     }
 }
 
+/// The action a writer might offer or promise to perform and the length to highlight.
+fn action<'a>(words: &'a [(usize, &str, String)]) -> Option<(&'a str, usize)> {
+    let at = |i: usize| words.get(i).map_or("", |(_, _, w)| w.as_str());
+    let item = match (at(0), at(1), at(2)) {
+        ("pick", "up", _) => ("pick up", 2),
+        ("pick", "it" | "them", "up") => ("pick up", 3),
+        ("drop", "off", _) => ("drop off", 2),
+        ("drop", "it" | "them", "off") => ("drop off", 3),
+        ("follow", "up", _) => ("follow up", 2),
+        ("take", "care", "of") => ("take care of", 3),
+        (
+            "arrange" | "assist" | "book" | "bring" | "collect" | "deliver" | "forward" | "handle"
+            | "help" | "mail" | "organize" | "prepare" | "provide" | "reserve" | "schedule"
+            | "send" | "ship" | "submit" | "transfer",
+            _,
+            _,
+        ) => (at(0), 1),
+        _ => return None,
+    };
+    Some(item)
+}
+
+/// "Can you collect it?" gives no permission to say "I can collect it." A statement of
+/// ability is also different from a promise to do it. Leave descriptions such as
+/// "We deliver mail" alone.
+fn undertaking(modifiers: &[(usize, &str, String)]) -> Option<&'static str> {
+    for (_, _, word) in modifiers.iter().rev() {
+        match word.as_str() {
+            "will" | "ll" | "shall" | "going" | "won" => return Some("promise"),
+            "could" => return Some("could"),
+            "can" | "cannot" | "able" | "happy" | "glad" | "pleased" | "ready" => {
+                return Some("offer");
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// The decision, its direction and the words to show. In instructions the user can
 /// give a command ("Accept the quote") without a subject.
 fn decisions(text: &str, source: Source) -> Vec<(String, Intent, &str)> {
     const VERBS: &str = "accept|accepted|agree|agreed|approve|approved|confirm|confirmed|promise|\
-        guarantee|commit|decline|refuse|reject|cancel|order|buy|pay|sign|proceed";
+        guarantee|commit|offer|decline|refuse|reject|cancel|order|buy|pay|sign|proceed";
     // What can stand between "I" or "we" and the verb.
-    const BETWEEN: &str = "will|would|can|cannot|am|are|m|re|ll|ve|d|t|don|won|do|not|have|shall|\
+    const BETWEEN: &str = "will|would|can|could|cannot|am|are|m|re|ll|ve|d|t|don|won|do|not|have|shall|\
         like|love|want|going|to|be|able|happy|glad|pleased|ready|hereby|gladly|happily|also|now|\
         fully|formally|definitely|never|ever|yet";
     // In these languages the verb alone says who decides.
@@ -665,8 +712,10 @@ fn decisions(text: &str, source: Source) -> Vec<(String, Intent, &str)> {
             let Some((prefix, _)) = sentence.split_once([',', ';', '，']) else {
                 continue;
             };
-            let start = prefix.trim_start().to_ascii_lowercase();
-            if !start.starts_with("i ") && !start.starts_with("we ") {
+            if !words(prefix)
+                .next()
+                .is_some_and(|(_, w)| w.eq_ignore_ascii_case("i") || w.eq_ignore_ascii_case("we"))
+            {
                 continue;
             }
             prefix
@@ -695,11 +744,22 @@ fn decisions(text: &str, source: Source) -> Vec<(String, Intent, &str)> {
                 found.push((format!("assent:{}", phrase.to_lowercase()), intent, phrase));
                 continue;
             }
+            // A new instruction such as "Don't pick up the order" supersedes both
+            // "I can pick up" and "I will pick up" in the draft.
+            if source == Source::Instruction
+                && i > 0
+                && negates(&words[i - 1].2)
+                && let Some((name, count)) = action(&words[i..])
+            {
+                let (at, last, _) = &words[i + count - 1];
+                let phrase = &sentence[*start..at + last.len()];
+                for kind in ["offer", "promise", "could"] {
+                    found.push((format!("{kind}:{name}"), Intent::Unclear, phrase));
+                }
+            }
             let mut rest = i + 1..words.len();
             let verb = match lower.as_str() {
-                "i" | "we" => rest
-                    .find(|&j| !any(BETWEEN, &words[j].2))
-                    .filter(|&j| any(VERBS, &words[j].2)),
+                "i" | "we" => rest.find(|&j| !any(BETWEEN, &words[j].2)),
                 "go" => rest.next().filter(|&j| words[j].2 == "ahead"),
                 "please" => rest.next().filter(|&j| words[j].2 == "proceed"),
                 // Restrict bare imperatives to avoid treating "the order" or
@@ -713,12 +773,25 @@ fn decisions(text: &str, source: Source) -> Vec<(String, Intent, &str)> {
                 _ => None,
             };
             if let Some(j) = verb {
-                let (at, last, verb) = &words[j];
-                let stem = match verb.as_str() {
-                    "agreed" => "agree",
-                    "approved" => "approve",
-                    "ahead" => "go ahead",
-                    _ => verb.strip_suffix("ed").unwrap_or(verb),
+                let verb = &words[j].2;
+                let mut end = j;
+                let key = if matches!(lower.as_str(), "i" | "we") && !any(VERBS, verb) {
+                    let Some(kind) = undertaking(&words[i + 1..j]) else {
+                        continue;
+                    };
+                    let Some((name, count)) = action(&words[j..]) else {
+                        continue;
+                    };
+                    end = j + count - 1;
+                    format!("{kind}:{name}")
+                } else {
+                    match verb.as_str() {
+                        "agreed" => "agree",
+                        "approved" => "approve",
+                        "ahead" => "go ahead",
+                        _ => verb.strip_suffix("ed").unwrap_or(verb),
+                    }
+                    .to_owned()
                 };
                 // "Don't" and "can't" end in a separate "t" after tokenization.
                 let before = if verb == "ahead" { i } else { j };
@@ -727,7 +800,16 @@ fn decisions(text: &str, source: Source) -> Vec<(String, Intent, &str)> {
                     .rev()
                     .take_while(|(_, _, w)| any(BETWEEN, w))
                     .any(|(_, _, w)| negates(w));
-                let intent = if qualified {
+                // "Ask when I can collect" is an inquiry. "I'll collect when ready"
+                // is a promise. The position of the question word matters.
+                let inquiry = source != Source::Suggestion
+                    && i > 0
+                    && matches!(lower.as_str(), "i" | "we")
+                    && matches!(words[i - 1].2.as_str(), "when" | "where" | "how");
+                let possible = source != Source::Suggestion
+                    && any(VERBS, verb)
+                    && words[i..j].iter().any(|(_, _, w)| w == "could");
+                let intent = if qualified || inquiry || possible {
                     Intent::Unclear
                 } else if negative {
                     Intent::Negate
@@ -737,7 +819,8 @@ fn decisions(text: &str, source: Source) -> Vec<(String, Intent, &str)> {
                 } else {
                     Intent::Agree
                 };
-                found.push((stem.into(), intent, &sentence[*start..at + last.len()]));
+                let (at, last, _) = &words[end];
+                found.push((key, intent, &sentence[*start..at + last.len()]));
             } else if let Some(text) = listed(word, lower, OTHERS, true) {
                 found.push((
                     text.to_lowercase(),

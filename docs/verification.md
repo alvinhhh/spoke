@@ -18,6 +18,7 @@ The [connected mailbox tests](../crates/core/tests/connected_writing.rs) use two
 | Situation | Expected result |
 |---|---|
 | A supplier corrects USD 800 to USD 650 | The reply asks about the current price without accepting an order. Each summary citation identifies the correction in the same mailbox. |
+| A rewrite turns “Can you collect the tickets?” into “I’ll pick them up” | Review highlights the new promise. Restoring the request clears the warning and leaves the original draft alone until the user accepts the edit. |
 | A translation keeps a quantity but drops a price or changes the delivery day | Review identifies the unmatched detail from the draft. Editing the translation to restore the amount and weekday clears the warning. |
 | The Android model returns the draft unchanged | The original remains editable. Replacing the message is disabled until the text changes. |
 | The provider replaces a body without changing the message ID or revision | Spoke checks the displayed text again before accepting the old suggestion or showing a summary. An unrelated mailbox keeps its suggestion. |

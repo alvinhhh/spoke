@@ -103,7 +103,8 @@ On Mac and Windows, [sign in with ChatGPT](chatgpt-api.md) for the chosen Outloo
 4. Show the separate proposal and compare it with the current draft. The result has
    `proposalId`, `message`, `text` including the retained signature and quoted tail, `sourceIds`,
    `revision`, `expiresAt` and `warnings`. Warnings flag possible unsupported details.
-   They cannot verify every claim. Keep unsaved edits visible throughout generation.
+   These warnings cover the original suggestion. Editing the message does not send it
+   back to the provider or refresh the warnings. Keep unsaved edits visible throughout generation.
 5. On acceptance call `check` with `proposalId`, the full current `draft` and optionally an edited
    `message` without the retained tail. This consumes the proposal, checks for changes and
    returns a new draft with the revision incremented. Apply it only if the editor still

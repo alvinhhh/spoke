@@ -27,7 +27,7 @@ extension WritingWarning {
         case "amount": "Check the amount “\(text)” against the latest message."
         case "originalDetail": "Check that the suggestion keeps “\(text)” from the draft."
         case "attachment": "The reply mentions a file, but none is attached."
-        case "commitment": "Check that you intend to agree to “\(text)”."
+        case "commitment": "Check the commitment “\(text)”."
         case "link": "Check the address or file “\(text)”."
         case "placeholder": "Replace “\(text)” before sending."
         default: "Check “\(text)”. It doesn’t appear in the conversation."

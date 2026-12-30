@@ -283,6 +283,27 @@ class SampleSmokeTest {
         assertTrue(engine.draftRows().isEmpty() && engine.outbox().isEmpty())
     }
 
+    @Test fun aRequestCannotAuthorizeAnOfferFromTheSender() = runBlocking {
+        val writer = DeviceWriting(engine)
+        writer.consent("work", true)
+        val original = engine.compose("work", Mode.reply, "quote")
+        val draft = original.copy(
+            body = BodyParts(original.body).with("Can you collect the tickets?"),
+            revision = original.revision + 1,
+        )
+        val request = writer.begin("work", draft, "changeTone", "Polite")
+        val review = writer.finish("work", request, draft, "I can collect the tickets.")
+        assertEquals("commitment", review.warnings.single().kind)
+        assertEquals("I can collect", review.warnings.single().text)
+        val edited = writer.preview("work", review, draft, "We’ll pick them up, is that okay?")
+        assertEquals("We’ll pick them up", edited.warnings.single().text)
+        val corrected = "Could you please collect the tickets?"
+        assertTrue(writer.preview("work", review, draft, corrected).warnings.isEmpty())
+        assertEquals(BodyParts(draft.body).with(corrected), writer.check("work", review, draft, corrected).body)
+        assertFalse(writer.enabled("personal"))
+        assertTrue(engine.draftRows().isEmpty() && engine.outbox().isEmpty())
+    }
+
     private fun sandbox(app: Context) = object : ContextWrapper(app) {
         override fun getApplicationContext(): Context = this
         override fun getNoBackupFilesDir(): File = directory

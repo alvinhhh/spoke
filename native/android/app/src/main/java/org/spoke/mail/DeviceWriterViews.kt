@@ -261,7 +261,12 @@ private val WriterModel.summary get() = if (this == ExampleModelDownload.model) 
             if (expanded) SelectionContainer { Text(source.text, style = MaterialTheme.typography.bodyMedium) }
         }
     }
-    if (ready) Explanation("Check names and details before replacing the message. Expires ${clock.full(result.expiresAt)}.")
+    if (ready) {
+        val review = if (writer.task == WritingTask.translate)
+            "Check for untranslated words and changes in meaning."
+        else "Check names, dates and who will do what."
+        Explanation("$review Expires ${clock.full(result.expiresAt)}.")
+    }
     Box(Modifier.testTag("device-review-accept").semantics(mergeDescendants = true) {}) {
         MainButton("Replace message", enabled = ready && writer.message.text.isNotBlank() && !writer.unchanged, onClick = writer::accept)
     }

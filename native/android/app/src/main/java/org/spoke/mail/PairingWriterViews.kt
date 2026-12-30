@@ -106,8 +106,8 @@ private val live = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
     OutlinedTextField(writer.message, Modifier.fillMaxWidth(), readOnly = !ready, label = { Text("Suggested message") },
         supportingText = { Text("Replaces what you wrote. Signature and quoted text stay.") },
         keyboardOptions = KeyboardOptions(KeyboardCapitalization.Sentences))
+    PairingNote(writingReviewNote(writer.edited))
     result.warnings.forEach { Problem("${writingWarningLabel(it.kind)} — ${it.text}") }
-    PairingNote("Check details before using this text. Warnings can miss errors.")
     Sources(writer.sources, clock, now)
     if (usable) {
         PairingNote("Expires ${clock.full(result.expiresAt)}")

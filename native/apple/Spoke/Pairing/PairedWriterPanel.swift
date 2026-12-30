@@ -228,7 +228,7 @@ struct PairedWriterPanel: View {
                 .disabled(writer.step == .adding)
         }
         if !proposal.warnings.isEmpty {
-            section("Check before sending") {
+            section(writer.hasOwnEdits ? "Warnings for the original suggestion" : "Check before sending") {
                 ForEach(proposal.warnings, id: \.self) { ComposerNotice(symbol: "questionmark.circle", text: $0.description) }
             }
         }

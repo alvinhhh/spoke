@@ -922,7 +922,7 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
                 "link" -> "Check the address or file $detail."
                 "attachment" -> "The reply mentions a file, but none is attached."
                 "placeholder" -> "Replace $detail before sending."
-                "commitment" -> "Check that you intend to agree to $detail."
+                "commitment" -> "Check the commitment $detail."
                 "originalDetail" -> "Check that the suggestion keeps $detail from the draft."
                 "detail" -> "$detail isn’t in the draft or its sources."
                 else -> "Check $detail before using this text."

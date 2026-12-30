@@ -302,7 +302,7 @@ class PairingScreenTest {
 
         meanwhile { pairing.write(REPLY) }
         field("Suggested message").assertTextContains(REPLY)
-        found("Check amount: USD 700")
+        found("Check amount — USD 700")
         found("Based on")
         assertTrue(used.isEmpty())
         reach("Use this text")
@@ -322,7 +322,10 @@ class PairingScreenTest {
         composer { pair(); permitted += "work" }
         reach("Preview request"); reach("Approve request")
         meanwhile { pairing.write(REPLY) }
+        gone("Warnings apply to the original suggestion.")
         field("Suggested message").performTextReplacement("Please go ahead.")
+        found("Warnings apply to the original suggestion.")
+        found("Check amount — USD 700")
         reach("Dismiss")
         shown("Discard your changes?")
         tap("Keep")

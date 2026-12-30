@@ -1476,6 +1476,27 @@ fn compact_edits_use_only_the_requested_change_and_the_writers_text() {
 }
 
 #[test]
+fn compact_shortening_leaves_room_for_separate_requests_and_formatting() {
+    for (draft, instruction, single) in [
+        ("Please bring the prints on Friday. Thank you.", "", true),
+        ("Can you bring the prints? What will it cost?", "", false),
+        ("どこですか？ 何時ですか？", "", false),
+        ("A short update.\n\nThe next step.", "", false),
+        ("Please bring the prints.", "Use two sentences.", false),
+    ] {
+        let context = Context {
+            draft: draft.into(),
+            ..Context::default()
+        };
+        let mut order = Order::new(Task::Shorten, instruction);
+        order.compact = true;
+        let (_, prompt) = context.device_input(&order);
+        assert_eq!(prompt.contains("one short sentence"), single, "{prompt}");
+        assert!(prompt.ends_with(draft) && prompt.contains(instruction));
+    }
+}
+
+#[test]
 fn a_compact_new_email_keeps_the_subject_quoted_and_the_request_separate() {
     let app = App::new();
     let mut draft: Draft = serde_json::from_value(
@@ -1499,6 +1520,8 @@ fn a_compact_new_email_keeps_the_subject_quoted_and_the_request_separate() {
     let request = begin(&draft);
     let prompt = request["prompt"].as_str().unwrap();
     assert!(prompt.find("\n> Studio visit\n").unwrap() < prompt.find(instruction).unwrap());
+    assert!(prompt.contains("Address the recipient directly"));
+    assert!(!prompt.contains("greeting"));
     assert!(
         request["instructions"]
             .as_str()

@@ -10,6 +10,11 @@ import kotlinx.serialization.json.*
 @Serializable internal class DeviceSource(val id: String, val own: Boolean, val text: String)
 @Serializable internal class DeviceWarning(val kind: String, val text: String)
 
+/** Paired and endpoint reviews keep the warnings returned with the original suggestion. */
+internal fun writingReviewNote(edited: Boolean) = if (edited)
+    "Warnings apply to the original suggestion."
+else "Check details before using this text. Warnings can miss errors."
+
 internal fun writingWarningLabel(kind: String) = when (kind) {
     "amount" -> "Check amount"
     "originalDetail" -> "Check original detail"

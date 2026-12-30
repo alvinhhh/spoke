@@ -321,7 +321,7 @@ private const val localApproval = "I’ve checked that forwarding is off and acc
     SelectionContainer { Text(editor.draft.body.ifEmpty { "Empty draft" }) }
     Heading("Suggested draft")
     SelectionContainer { Text(result.text) }
-    Detail("Check details before using this text. Warnings can miss errors.")
+    Detail(writingReviewNote(writer.message.text.toString() != result.message))
     result.warnings.forEach {
         Problem("${writingWarningLabel(it.kind)} — ${it.text}")
     }

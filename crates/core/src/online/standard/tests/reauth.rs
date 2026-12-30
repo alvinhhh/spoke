@@ -16,6 +16,69 @@ fn queued(app: &Engine, id: &str) -> (Value, Value) {
 }
 
 #[test]
+fn incoming_login_failure_pauses_only_that_accounts_send_timer() {
+    for provider in [Provider::Imap, Provider::Pop3] {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [86; 32];
+        let app = Engine::open_connected(dir.path(), &key).unwrap();
+        let mut first = fake(provider);
+        first.send_failure = None;
+        let mut second = fake(provider);
+        second.send_failure = None;
+        second.settings.email = "other@example.test".into();
+        let id = first.register(&app);
+        let other_id = second.register(&app);
+        queue_delivery(&app, &id);
+        queue_delivery(&app, &other_id);
+        let schedule = |app: &Engine| app.execute(crate::Request::DeliverySchedule).unwrap();
+        let status = |app: &Engine| {
+            app.execute(crate::Request::Status {
+                account_id: id.clone(),
+            })
+            .unwrap()
+        };
+        let before = schedule(&app);
+        let pending = queued(&app, &id);
+        assert!(before[&id].is_number() && before[&other_id].is_number());
+        assert_eq!(
+            app.refresh_servers::<Fake>(&id, SyncMode::ReceiveOnly, &Arc::default(), |_, _| {
+                Err(Remote::Unauthorized)
+            }),
+            Err(Error::Unauthorized)
+        );
+        drop(app);
+
+        let app = Engine::open_connected(dir.path(), &key).unwrap();
+        assert_eq!(first.refresh(&app, &id), Err(Error::Unauthorized));
+        assert_eq!(first.sent.load(Ordering::Relaxed), 0);
+        assert_eq!(status(&app)["outgoingError"], Value::Null);
+        assert_eq!(status(&app)["nextSendAt"], Value::Null);
+        assert_eq!(schedule(&app), json!({&other_id: before[&other_id]}));
+        second.refresh(&app, &other_id).unwrap();
+        assert_eq!(second.sent.load(Ordering::Relaxed), 1);
+        assert_eq!(schedule(&app), json!({}));
+
+        let prepared = app
+            .prepare_servers(&first, Some(&id), &Arc::default())
+            .unwrap();
+        assert_eq!(schedule(&app), json!({}));
+        assert_eq!(queued(&app, &id), pending);
+        app.execute(
+            serde_json::from_value(json!({
+                "op": "resumeStandard", "accountId": id, "receipt": prepared["receipt"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(schedule(&app), json!({&id: before[&id]}));
+        assert_eq!(status(&app)["nextSendAt"], before[&id]);
+        first.refresh(&app, &id).unwrap();
+        assert_eq!(first.sent.load(Ordering::Relaxed), 1);
+        assert_eq!(schedule(&app), json!({}));
+    }
+}
+
+#[test]
 fn failed_reauth_preserves_queued_delivery_and_only_the_bound_account_retries() {
     for provider in [Provider::Imap, Provider::Pop3] {
         let dir = tempfile::tempdir().unwrap();

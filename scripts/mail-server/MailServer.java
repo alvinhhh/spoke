@@ -22,6 +22,10 @@ class MailServer {
         var copy = mail.setUser(users.get(4), users.get(4), users.get(5));
         var blind = mail.setUser(users.get(6), users.get(6), users.get(7));
         var forward = mail.setUser(users.get(8), users.get(8), users.get(9));
+        var shared = Files.readAllLines(Path.of("shared"));
+        var origin = mail.setUser(shared.get(0), shared.get(0), shared.get(1));
+        var primary = mail.setUser(shared.get(2), shared.get(2), shared.get(3));
+        var secondary = mail.setUser(shared.get(4), shared.get(4), shared.get(5));
         try {
             var folders = mail.getManagers().getImapHostManager();
             var archive = folders.createMailbox(sender, "Archive");
@@ -47,6 +51,13 @@ class MailServer {
                     || folders.getInbox(blind).getMessageCount() != 1
                     || folders.getInbox(forward).getMessageCount() != 2) {
                 throw new IllegalStateException("Unexpected mailbox counts after SMTP recovery");
+            }
+            // Two replies to the sender. Each recipient gets the original
+            // and the other recipient's reply, even after repeated syncs.
+            for (var user : List.of(origin, primary, secondary)) {
+                if (folders.getInbox(user).getMessageCount() != 2) {
+                    throw new IllegalStateException("Unexpected delivery count in shared conversation");
+                }
             }
             int approvals = 0;
             for (var message : mail.getReceivedMessages()) {

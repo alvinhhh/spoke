@@ -21,6 +21,7 @@ DIGEST = "8f019f365616fd530a0ca68460a29bd65df646301f89ac4b762981813f0d1387"
 TESTS = [
     ("spoke-sync", "standard::tls::real_server::smtp_delivery_over_imap_and_pop3"),
     ("spoke-core", "online::standard::tests::greenmail::reply_through_outbox_after_restart"),
+    ("spoke-core", "online::standard::tests::greenmail::shared::reply_all_after_one_account_loses_access"),
 ]
 
 
@@ -45,9 +46,10 @@ def greenmail(work):
 
 def identity(work):
     (work / "store-password").write_text(secrets.token_hex(24))
-    # Address/password pairs for sender, recipient, Cc, Bcc and forward destination.
-    users = [f"{secrets.token_hex(12)}@example.test\n{secrets.token_hex(24)}\n" for _ in range(5)]
-    (work / "users").write_text("".join(users))
+    # Keep the two-account exchange independent of the crash and forwarding tests.
+    for name, count in (("users", 5), ("shared", 3)):
+        users = [f"{secrets.token_hex(12)}@example.test\n{secrets.token_hex(24)}\n" for _ in range(count)]
+        (work / name).write_text("".join(users))
     store = ["-alias", "mail", "-storetype", "PKCS12", "-keystore", "server.p12",
              "-storepass:file", "store-password"]
     subprocess.run(["keytool", "-genkeypair", *store, "-keyalg", "EC", "-validity", "1",

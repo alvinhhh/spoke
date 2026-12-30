@@ -1,9 +1,11 @@
-//! Five disposable GreenMail accounts exchange an original, a reply all,
+//! Disposable GreenMail accounts exchange an original, a reply all,
 //! a private reply, a forward and an interrupted send. Read copies through both
 //! protocols after restarting the local outbox.
 use super::*;
 use spoke_sync::standard::Server;
 use std::{fs, path::PathBuf};
+
+mod shared;
 
 struct Login<'a> {
     email: &'a str,
@@ -52,20 +54,21 @@ impl Login<'_> {
         account["id"].as_str().unwrap().to_owned()
     }
 
-    fn reconnect(&self, app: &Engine, id: &str) {
+    fn refuse_login(&self, app: &Engine, id: &str, mode: SyncMode) {
         let rejected = Login {
             password: "wrong-test-password",
             ..*self
         };
         assert_eq!(
-            app.refresh_servers(
-                id,
-                SyncMode::Foreground,
-                &Arc::default(),
-                |settings, deadline| { rejected.server(settings, deadline) }
-            ),
+            app.refresh_servers(id, mode, &Arc::default(), |settings, deadline| {
+                rejected.server(settings, deadline)
+            }),
             Err(Error::Unauthorized)
         );
+    }
+
+    fn reconnect(&self, app: &Engine, id: &str) {
+        self.refuse_login(app, id, SyncMode::Foreground);
         let server = self
             .server(
                 app.server_settings(id).unwrap(),

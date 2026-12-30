@@ -2280,7 +2280,11 @@ private struct ComposerContent: View {
 
     private func closeSuggestion() {
         checking?.cancel()
-        suggestion.clear()
+        if checking != nil && host.assistance.tool == .device {
+            suggestion.retireDeviceProposal()
+        } else {
+            suggestion.clear()
+        }
         showsSuggestion = false
         host.assistance.dismiss?()
     }
@@ -2345,10 +2349,8 @@ private struct ComposerContent: View {
         checking = Task { @MainActor in
             defer {
                 checking = nil
-                // A successful device check consumes its proposal even if
-                // the user closed the panel just before the response arrived.
                 if host.assistance.tool == .device && suggestion.request?.id == requestId {
-                    suggestion.clear()
+                    suggestion.retireDeviceProposal()
                     host.assistance.dismiss?()
                 }
             }
@@ -2380,6 +2382,7 @@ private struct ComposerContent: View {
         switch phase {
         case .ready: AccessibilityNotification.Announcement("Suggested draft ready to review").post()
         case .failed: AccessibilityNotification.Announcement("The suggestion failed. Your message was not changed.").post()
+        case .recovery: AccessibilityNotification.Announcement("Your edits are available to copy.").post()
         case .idle, .streaming, .stopped: break
         }
     }

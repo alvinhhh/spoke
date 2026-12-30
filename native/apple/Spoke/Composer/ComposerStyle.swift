@@ -404,7 +404,7 @@ enum ComposerSendHold: Equatable {
     init?(_ phase: SuggestionSession.Phase, isShown: Bool, hasText: Bool) {
         switch phase {
         case .streaming: self = .generating
-        case .ready, .stopped:
+        case .ready, .stopped, .recovery:
             guard isShown else { return nil }
             self = .reviewing
         case .failed:

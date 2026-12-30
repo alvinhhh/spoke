@@ -167,6 +167,14 @@ final class EditorSession: Identifiable {
         showTarget(nil)
     }
 
+    func writingVersion(for messages: [MailMessage]) -> String {
+        // A change notification can arrive while the reader still has the old messages.
+        let visible = messages.lazy.filter {
+            $0.accountId == self.account.id && $0.threadId == self.draft.threadId
+        }.map { $0.id + "/" + $0.revision + "/" + ($0.contentVersion ?? "") }.joined(separator: "|")
+        return "\(replyVersion)|\(visible)"
+    }
+
     #if os(macOS)
     var expandedReply = false
     #endif
@@ -980,9 +988,7 @@ struct ComposeHost: View {
     }
 
     private var writingVersion: String {
-        workspace.messages.lazy.filter {
-            $0.accountId == session.account.id && $0.threadId == session.draft.threadId
-        }.map { $0.id + "/" + $0.revision + "/" + ($0.contentVersion ?? "") }.joined(separator: "|")
+        session.writingVersion(for: workspace.messages)
     }
 
     var body: some View {

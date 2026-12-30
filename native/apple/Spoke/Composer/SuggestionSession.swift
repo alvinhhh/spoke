@@ -27,6 +27,8 @@ final class SuggestionSession {
         case ready
         /// Stopped early by the user, or because something changed.
         case stopped
+        /// The proposal was retired. Only the user's edited text remains.
+        case recovery
         case failed(String)
     }
 
@@ -64,7 +66,7 @@ final class SuggestionSession {
     var isEditing: Bool { editID != nil }
 
     var reviewText: String {
-        split == nil ? text.trimmingCharacters(in: .newlines) : text
+        split == nil && !isEdited ? text.trimmingCharacters(in: .newlines) : text
     }
 
     /// Stays true after Done, because edited text always needs its own check.
@@ -145,6 +147,18 @@ final class SuggestionSession {
         editID = nil
         isEdited = false
         editCheck = .passed
+    }
+
+    /// The device may already have consumed this proposal. Never offer it
+    /// again, even if the check was cancelled before the result arrived.
+    func retireDeviceProposal() {
+        let edited = isEdited ? text : nil
+        clear()
+        if let edited, !edited.isEmpty {
+            text = edited
+            isEdited = true
+            phase = .recovery
+        }
     }
 
     // MARK: Editing

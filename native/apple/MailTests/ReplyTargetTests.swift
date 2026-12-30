@@ -62,6 +62,20 @@ final class ReplyTargetTests: XCTestCase {
         return mail
     }
 
+    func testReplyChangeInvalidatesWritingBeforeTheReaderRefreshes() async throws {
+        let mail = try await openReply()
+        let editor = try XCTUnwrap(mail.editor)
+        let key = MailKey(accountId: editor.account.id, threadId: try XCTUnwrap(editor.replyThread))
+        let visible = mail.messages
+        let version = editor.writingVersion(for: visible)
+        let other = MailKey(accountId: "other", threadId: key.threadId)
+        editor.observeReplyChanges(.init(keys: [other], version: 1, reset: false))
+        XCTAssertEqual(editor.writingVersion(for: visible), version)
+        editor.observeReplyChanges(.init(keys: [key], version: 2, reset: false))
+        XCTAssertNotEqual(editor.writingVersion(for: visible), version)
+        XCTAssertEqual(mail.messages, visible)
+    }
+
     #if os(macOS)
     private func messageEditors(in view: NSView) -> [MessageTextView] {
         if let body = view as? MessageTextView { return [body] }

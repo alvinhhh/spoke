@@ -192,13 +192,15 @@ fn binding(
         .is_none()
         .then_some((&draft.id, &draft.body));
     let people = (&draft.to, &draft.cc, &draft.bcc);
-    let mut discarded: Vec<_> = messages
+    // A message can leave spam before its body is available again. Tracking
+    // only its ID would make those two states look identical during review.
+    let mut excluded: Vec<_> = messages
         .iter()
-        .filter(|m| local::discarded(m) || body_unavailable(m))
+        .map(|m| (&m.id, local::discarded(m), body_unavailable(m)))
+        .filter(|&(_, discarded, unavailable)| discarded || unavailable)
         .collect();
-    discarded.sort_unstable_by_key(|m| &m.id);
-    let discarded: Vec<_> = discarded.iter().map(|m| &m.id).collect();
-    let bound = (&draft.thread_id, people, text, discarded);
+    excluded.sort_unstable();
+    let bound = (&draft.thread_id, people, text, excluded);
     digest(
         account,
         messages,

@@ -374,6 +374,10 @@ struct SuggestionReviewView: View {
                 Spacer()
                 Button("Stop") { session.stop() }
             }
+        case .recovery:
+            ComposerNotice(
+                symbol: "exclamationmark.circle",
+                text: "This suggestion can no longer be applied. Copy your edits before asking again.")
         case .stopped:
             if case .outdated(let reason) = fit {
                 ComposerNotice(symbol: "clock.arrow.circlepath", text: reason, isProblem: true)

@@ -976,6 +976,23 @@ fn unsaved_fields_survive_but_new_text_or_recipients_do_not_pass() {
 }
 
 #[test]
+fn a_restored_correction_with_an_unavailable_body_invalidates_a_reply() {
+    let (s, a, mut m, d) = fixture();
+    m[0].folder = "spam".into();
+    let p = suggest(&s, &a, &m, &d, Task::Reply, None, 1).unwrap();
+    assert!(p.apply(&s, &a, &m, &d, 2).is_ok());
+
+    // Restoring from spam need not change the revision or erase the cached text.
+    m[0].folder = "Inbox".into();
+    m[0].labels.push("spoke:body-unavailable".into());
+    assert_eq!(
+        suggest(&s, &a, &m, &d, Task::Reply, None, 2),
+        Err(Error::Unavailable)
+    );
+    assert_eq!(p.apply(&s, &a, &m, &d, 2), Err(Error::Stale));
+}
+
+#[test]
 fn summaries_attribute_facts_and_drop_replaced_prices() {
     let (s, a, _, _) = fixture();
     let named = |id: &str, name: &str, address: &str, at, body: &str| Message {

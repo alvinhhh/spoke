@@ -593,6 +593,33 @@ final class SuggestionEditingTests: XCTestCase {
         }
     }
 
+    func testRetiringADeviceProposalKeepsOnlyTheEditForCopying() async throws {
+        let draft = reply(), checker = Checker()
+        try await suggest("Suggested", for: draft)
+        session.beginEditing()
+        let edited = "My revised answer.\n"
+        edit(edited, draft, checker)
+        session.finishEditing()
+        await wait { checker.calls.count == 1 }
+        checker.finish(0)
+        await wait { self.session.isAcceptable }
+
+        session.retireDeviceProposal()
+        XCTAssertEqual(session.phase, .recovery)
+        XCTAssertEqual(Array(session.reviewText.utf8), Array(edited.utf8))
+        XCTAssertNil(session.request)
+        XCTAssertNil(session.split)
+        XCTAssertTrue(session.sources.isEmpty)
+        XCTAssertFalse(session.isAcceptable)
+        XCTAssertFalse(session.canEdit)
+        XCTAssertNil(preview(draft))
+        XCTAssertEqual(ComposerSendHold(session.phase, isShown: true, hasText: true), .reviewing)
+        XCTAssertNil(session.accept(.replaceMessage, into: draft, reviewedMessage: "Mine.", threadVersion: "v1"))
+        session.clear()
+        XCTAssertEqual(session.text, "")
+        XCTAssertEqual(session.phase, .idle)
+    }
+
     func testAFailedCheckKeepsTheEditAndCanBeRepeated() async throws {
         let draft = reply(), checker = Checker()
         try await suggest("Suggested", for: draft)

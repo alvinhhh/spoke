@@ -429,9 +429,7 @@ pub(super) fn next_send_at(m: &Mailbox) -> Result<Option<i64>> {
     let Some(due) = m.next_send_at()? else {
         return Ok(None);
     };
-    if m.get("loginRequired")?.unwrap_or(false)
-        || m.get::<String>("outgoingError")?.as_deref() == Some("smtpLogin")
-    {
+    if m.delivery_needs_sign_in()? {
         return Ok(None);
     }
     Ok(Some(

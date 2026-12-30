@@ -1311,6 +1311,26 @@ class MailboxTest {
         assertNull(vm.trouble("work", "old"))
     }
 
+    @Test fun outboxPollPicksUpSignInChangesWithoutANewTicketOrMailVersion() = runTest {
+        val host = testHost()
+        val work = Outbox("work", "later", "Proofs", NOW + 7200, "queued", "ticket", "quote")
+        val personal = work.copy(accountId = "personal", draftId = "other")
+        host.fake.outbox[work.draftId] = work
+        host.fake.outbox[personal.draftId] = personal
+        val vm = open(host)
+        val visible = launch { vm.foreground() }
+        vm.narrow("personal"); vm.show(Place.Drafts); runCurrent()
+        for (blocked in listOf(true, false)) {
+            val updated = work.copy(needsSignIn = blocked)
+            host.fake.outbox[work.draftId] = updated
+            advanceTimeBy(2500); runCurrent()
+            assertEquals(listOf(updated, personal), vm.outbox)
+            assertEquals(listOf(personal), vm.shownOutbox)
+            assertEquals(if (blocked) 1 else 0, vm.stuck)
+        }
+        visible.cancelAndJoin()
+    }
+
     @Test fun aFailedOverviewRecoversWithoutAnotherEditOrVersionChange() = runTest {
         for (newVersion in listOf(false, true)) {
             val host = testHost()

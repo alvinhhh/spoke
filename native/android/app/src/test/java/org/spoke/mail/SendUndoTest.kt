@@ -357,6 +357,21 @@ class SendUndoTest {
         assertTrue(host.fake.operations("cancelSend").isEmpty())
     }
 
+    @Test fun signInChangesTheNoticeWithoutLosingUndo() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        val draft = prepare(vm, "Private subject")
+        vm.send(); runCurrent()
+        val queued = vm.outbox.single()
+        host.fake.outbox[draft.id] = queued.copy(needsSignIn = true)
+        vm.loadBoxes(); runCurrent()
+        val shown = requireNotNull(vm.sendUndo)
+        assertEquals("Sign in again to send", shown.text)
+        assertTrue(vm.finishSendNotice(shown, performed = true))
+        runCurrent()
+        assertEquals(draft, vm.editor!!.draft)
+    }
+
     @Test fun dismissalOrAChangedOutboxRowRetiresOnlyThatTicket() = runTest {
         for (change in listOf("dismiss", "missing", "replace", "sending", "failed", "uncertain")) {
             val host = testHost()

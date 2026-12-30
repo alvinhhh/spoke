@@ -672,7 +672,8 @@ internal sealed partial class Workspace : Window
             }
         }
         if (mail == null || sample) return true;
-        int soon = (await mail.Outbox()).Count(o => o.State == "queued" && o.Due <= Now + 60);
+        // Mail that needs a new sign-in is not about to send, however long ago it was due.
+        int soon = (await mail.Outbox()).Count(o => o.State == "queued" && !o.NeedsSignIn && o.Due <= Now + 60);
         return soon == 0 || await Ask("Close before sending?", (soon == 1 ? "One message is" : $"{soon} messages are") +
             " about to send. If you close now, delivery continues the next time Spoke is open and online.", "Close", "Keep open", safe: false);
     }

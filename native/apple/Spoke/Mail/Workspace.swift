@@ -2668,6 +2668,10 @@ extension Workspace {
                     let status = code == "rateLimited" ? await syncStatus(account, engine: engine) : nil
                     if Task.isCancelled { break }
                     syncRecovery.failed(account, code: code, retryAfter: status?.retryAfter, at: .now)
+                    if code == "unauthorized", account.provider.isStandard,
+                       engine === self.engine, outbox.contains(where: { $0.accountId == account.id && $0.state == "queued" }) {
+                        try? await loadSideLists()
+                    }
                 }
                 alerts?.betweenMailboxes(account.id, in: targets)
             }
@@ -3638,7 +3642,7 @@ extension Workspace {
               updated.due == date.unixSeconds, updated.state == "queued",
               updated.threadId == item.threadId, updated.doneAfterSend == item.doneAfterSend,
               !updated.ticket.isEmpty, updated.ticket != item.ticket else { throw MailFailure(code: "conflict") }
-        nextDeliveryCheck = min(nextDeliveryCheck, date)
+        if !updated.waitingForSignIn { nextDeliveryCheck = min(nextDeliveryCheck, date) }
         forgetSends { $0.account.id == item.accountId && $0.ticket == item.ticket }
         // Never reinsert a row removed by a newer refresh or a mailbox switch.
         if let index = outbox.firstIndex(of: item) {
@@ -3799,7 +3803,7 @@ extension Workspace {
     func didQueue(_ session: EditorSession, intent: ComposerSendIntent = .send, now: Date = .now) {
         guard editor === session, engine === session.engine, let item = session.queuedItem,
               item.accountId == session.account.id, item.draftId == session.id else { return }
-        if item.state == "queued" { nextDeliveryCheck = min(nextDeliveryCheck, item.date) }
+        if item.state == "queued", !item.waitingForSignIn { nextDeliveryCheck = min(nextDeliveryCheck, item.date) }
         closeEditor(session.id)
         guard accounts.contains(session.account), accountId == nil || accountId == item.accountId else { return }
         // The write already returned the durable row. A pre-send overview can
@@ -3828,7 +3832,7 @@ extension Workspace {
         guard item.state == "queued", remaining > 0 else {
             switch item.state {
             case "submitted": announce("Submitted to provider")
-            case "sending", "queued": announce("Sending…")
+            case "sending", "queued": announce(item.waitingForSignIn ? "Sign in again to send" : "Sending…")
             default: announce("Delivery unconfirmed. Check Outbox and Sent.")
             }
             return
@@ -3836,9 +3840,14 @@ extension Workspace {
         let time = Duration.seconds(remaining)
         let overlap = undoEntries.contains { $0.send != nil }
         sendNumber = overlap ? sendNumber + 1 : 1
-        let title = intent == .sendAndDone
-            ? (scheduled ? "Scheduled · Done after sending" : "Sending, then Done")
-            : (scheduled ? "Scheduled" : "Sending…")
+        let title: String
+        if item.waitingForSignIn {
+            title = "Sign in again to send"
+        } else if intent == .sendAndDone {
+            title = scheduled ? "Scheduled · Done after sending" : "Sending, then Done"
+        } else {
+            title = scheduled ? "Scheduled" : "Sending…"
+        }
         let label = overlap ? "\(title) #\(sendNumber)" : title
         let send = QueuedSend(account: session.account, ticket: item.ticket, draftId: item.draftId,
                               sender: session.sender, thread: session.replyThread, revision: session.draft.revision,

@@ -72,6 +72,9 @@ pub struct Outbox {
     /// The sender captured for this attempt. Older queues may have no recorded sender.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub from_preview: String,
+    /// The mailbox currently needs credentials. A reconnect keeps the same ticket.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub needs_sign_in: bool,
     pub due: i64,
     pub state: String,
 }
@@ -591,6 +594,7 @@ impl Mailbox {
         if d.remind_at.is_some_and(|at| at <= due) {
             return Err(Error::Invalid);
         }
+        let needs_sign_in = self.delivery_needs_sign_in()?;
         let tx = self.db.transaction()?;
         store_edit(&tx, &self.account, d, now, expected, false)?;
         if senders::copy_already_sent(&tx, d)? {
@@ -674,6 +678,7 @@ impl Mailbox {
             draft_id: d.id.clone(),
             thread_id: d.thread_id.clone(),
             done_after_send: done && state == "queued",
+            needs_sign_in: needs_sign_in && state == "queued",
             ticket,
             subject: d.subject.clone(),
             to_preview: overview::address_preview(Some(recipient)),
@@ -692,6 +697,7 @@ impl Mailbox {
         if until < now.saturating_add(DEFAULT_UNDO_SECONDS) || until > 253_402_300_799 {
             return Err(Error::Invalid);
         }
+        let needs_sign_in = self.delivery_needs_sign_in()?;
         let tx = self.db.transaction()?;
         let next = random_id();
         if tx.execute(
@@ -752,6 +758,7 @@ impl Mailbox {
             draft_id: d.id,
             thread_id: d.thread_id,
             done_after_send,
+            needs_sign_in,
             ticket: next,
             subject: d.subject,
             to_preview: overview::address_preview(Some(d.to)),
@@ -759,6 +766,11 @@ impl Mailbox {
             state: "queued".into(),
         })
     }
+    pub fn delivery_needs_sign_in(&self) -> Result<bool> {
+        Ok(self.get("loginRequired")?.unwrap_or(false)
+            || self.get::<String>("outgoingError")?.as_deref() == Some("smtpLogin"))
+    }
+
     /// Earliest queued attempt this mailbox can claim, including preflight backoff.
     /// Only claim() may actually start delivery.
     pub fn next_send_at(&self) -> Result<Option<i64>> {
@@ -797,9 +809,16 @@ impl Mailbox {
                 done_after_send: r.get(6)?,
                 to_preview: overview::address_preview(r.get(7)?),
                 from_preview: overview::address_preview(r.get(8)?),
+                needs_sign_in: false,
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        let mut items = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        if !items.is_empty() && self.delivery_needs_sign_in()? {
+            for item in &mut items {
+                item.needs_sign_in = item.state == "queued";
+            }
+        }
+        Ok(items)
     }
     /// Only a matching outbox record can confirm submission. A draft may
     /// have been withdrawn and queued again, even with the same Message-ID.

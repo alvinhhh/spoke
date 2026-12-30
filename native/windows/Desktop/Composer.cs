@@ -1270,8 +1270,7 @@ internal sealed partial class Workspace
             }
             return;
         }
-        var message = draft.SendAt != null ? (sendAndDone ? $"Sends {When(item.Due)} · Done after sending." : $"Sends {When(item.Due)}.")
-            : sendAndDone ? "Sending, then Done." : "Sending…";
+        var message = item.QueuedNotice(draft.SendAt != null, sendAndDone, When);
         var undo = new SendUndo(store, item, open.Session.Current, () => Now, undoSeconds);
         Task? refresh = null;
         IUndoStep? step = null;

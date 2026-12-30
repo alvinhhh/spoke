@@ -147,8 +147,13 @@ fn reply_all_after_one_account_loses_access() {
     drop(app);
     let app = open();
     assert_eq!(schedule(&app), json!({&b: pending_b["due"]}));
-    assert_eq!(outbox(&app), queued);
+    let mut held = pending_a.clone();
+    held["needsSignIn"] = json!(true);
+    let after = outbox(&app);
+    let items = after.as_array().unwrap();
+    assert!(items.len() == 2 && items.contains(&held) && items.contains(&pending_b));
     first.reconnect(&app, &a);
+    assert_eq!(outbox(&app), queued);
     assert_eq!(
         schedule(&app),
         json!({&a: pending_a["due"], &b: pending_b["due"]})
@@ -170,7 +175,7 @@ fn reply_all_after_one_account_loses_access() {
     // Only the other mailbox should wake while SMTP needs a new password.
     assert!(schedule(&app) == json!({&b: pending_b["due"]}));
     second.sync(&app, &b, SyncMode::Background);
-    assert!(outbox(&app) == json!([pending_a]));
+    assert!(outbox(&app) == json!([held]));
     assert_eq!(schedule(&app), json!({}));
     first.reconnect(&app, &a);
     let resumed = schedule(&app);

@@ -914,6 +914,38 @@ internal static class ReminderAlertTests
             That(window.Checks == 1 && window.Syncs == 1 && window.Port.Posts.SequenceEqual([A]), $"{code}: cached mail decides, without a retry or a sync");
             That(window.Pump.Problem("work") == null && window.Pump.PausedUntil("work") == null, $"{code}: the next sync reports for itself");
         }
+        foreach (var provider in new[] { "imap", "pop3" })
+        {
+            Account[] standard = [Account("work") with { Provider = provider }];
+            foreach (var code in new[] { "unauthorized", "offline", "unavailable", "wrongAccount" })
+            {
+                await using var window = await Background.Stale();
+                window.Accounts = standard;
+                window.Check = _ => throw new MailException(code);
+                for (int i = 0; i < 10; i++) await window.Tick(5);
+                That(window.Checks == 1 && window.Syncs == 1 && window.Port.Posts.SequenceEqual([A]) && window.Pump.PausedUntil("work") == null,
+                    $"{provider} {code}: a check keeps its cadence and the alert");
+                That(window.Pump.Problem("work") == (code == "unauthorized" ? code : null), $"{provider} {code}: only a refused password is reported");
+                await window.Tick(149);
+                That(window.Syncs == 1, $"{provider} {code}: the next sync is not brought forward");
+                await window.Tick(1);
+                That(window.Syncs == 2 && window.Pump.Problem("work") == null, $"{provider} {code}: it comes on time and reports for itself");
+            }
+
+            await using var unread = await Background.Stale();
+            unread.Accounts = standard;
+            unread.Secret = (_, _) => throw new MailException("unauthorized");
+            for (int i = 0; i < 10; i++) await unread.Tick(5);
+            That(unread.Checks == 0 && unread.Secrets == 2 && unread.Pump.Problem("work") == null, $"{provider}: a password that can’t be read is no refusal");
+
+            await using var renewed = await Background.Stale();
+            renewed.Accounts = standard;
+            string? before = "not synced";
+            renewed.Check = _ => { renewed.Pump.Request(); throw new MailException("unauthorized"); };
+            renewed.Sync = () => { before = renewed.Pump.Problem("work"); return new(false, 0); };
+            await renewed.Tick(5);
+            That(renewed.Checks == 1 && renewed.Syncs == 2 && before == null, $"{provider}: a reconnect during the check outlives the old refusal");
+        }
         await using var late = await Background.Stale();
         late.Check = _ =>
         {

@@ -110,12 +110,33 @@ class QueuedReplyBannerTest {
         assertTrue(fake.operations("queue").isEmpty())
     }
 
+    @Test fun signInReplacesOnlyTheSendPromiseAndKeepsTheTimeAndControls() {
+        val planned = reply("planned", NOW + 7200, "maya@paper.example", done = true)
+        open(planned)
+        val original = banner().lines().last()
+        assertTrue(original.startsWith("Sends "))
+        val blocked = planned.copy(needsSignIn = true)
+        replace(blocked)
+        val status = "Sign in again to send · Due " + original.removePrefix("Sends ")
+        assertEquals(status, banner().lines().last())
+        assertTrue(banner().name().endsWith(status))
+        action("Change time").assertIsEnabled()
+        action("Cancel and edit").assertIsEnabled()
+        replace(planned, blocked.copy(accountId = "personal", draftId = "personal"))
+        assertEquals(original, banner().lines().last())
+        replace(blocked)
+        banner().performClick()
+        rule.onNodeWithText(status).assertIsDisplayed()
+        action("Change time").assertIsEnabled()
+        action("Cancel and edit").assertIsEnabled()
+    }
+
     @Test fun onlyASingleReplyThatIsStillQueuedCanBeChangedHere() {
         val planned = reply("planned", NOW + 7200, "maya@paper.example")
         open(planned)
         action("Cancel and edit").assertIsDisplayed()
         for ((state, text) in listOf("sending" to "Sending now", "failed" to "Not sent", "uncertain" to "Delivery not confirmed")) {
-            replace(planned.copy(state = state))
+            replace(planned.copy(state = state, needsSignIn = true))
             assertEquals(listOf("Reply in Outbox", "To: maya@paper.example", text), banner().assertIsDisplayed().lines())
             assertNoActions()
         }
@@ -136,7 +157,7 @@ class QueuedReplyBannerTest {
     }
 
     @Test fun outboxAlsoWarnsWhenTheQueueAndTheDeliveryReportDisagree() {
-        val item = reply("planned", NOW + 7200, "maya@paper.example")
+        val item = reply("planned", NOW + 7200, "maya@paper.example").copy(needsSignIn = true)
         open(item) {
             saveDraft()
             fake.issues["work"] = DeliveryIssues(emptyList(), listOf(UncertainSend("work", "planned", "id", false)), emptyList())

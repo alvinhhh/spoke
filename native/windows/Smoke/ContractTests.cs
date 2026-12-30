@@ -23,6 +23,7 @@ internal static class ContractTests
         ("queued replies by mailbox and conversation", QueuedReplies),
         ("outbox recipients are only displayed", OutboxRecipients),
         ("outbox senders are only displayed", OutboxSenders),
+        ("queued mail that needs a sign-in makes no promise", OutboxSignIn),
         ("grouped result pages", GroupedPages), ("list updates in place", InPlace), ("row place after Done and Undo", RowPlace),
         ("mailbox labels", Labels),
         ("sync progress without focus", SyncProgress), ("sync back-off", SyncBackOff), ("provider rate limit", RateLimit),
@@ -850,6 +851,56 @@ internal static class ContractTests
         That(inactive.All(item => item.FilingNote == "") && Outgoing.ReplyNotices(inactive, _ => "").Count == 0,
             "A new snapshot without a queued reply clears the notice and never promises filing");
         return Task.CompletedTask;
+    }
+
+    private static async Task OutboxSignIn()
+    {
+        static Outgoing Read(string extra = "") => Wire.Decode<Outgoing>(
+            """{"ok":true,"data":{"accountId":"w","draftId":"d1","subject":"Quote","due":2000000100,"state":"queued","ticket":"one","threadId":"t","toPreview":"kim@client.example" """ +
+            extra + "}}");
+        var ready = Read();
+        var held = Read(""","needsSignIn":true""");
+        That(!ready.NeedsSignIn && !ready.AwaitsSignIn && held.AwaitsSignIn && held with { NeedsSignIn = false } == ready && held != ready,
+            "An older payload needs no sign-in, and the flag changes nothing but the display");
+
+        string Waiting(Outgoing item, long now = Start) => item.WaitingText(_ => "soon", now);
+        var plain = ready with { ThreadId = null };
+        That(Waiting(ready) == "Reply queued · soon" && Waiting(plain) == "Scheduled for soon" && Waiting(plain, plain.Due) == "Waiting to send",
+            "Without the flag the open message reads as before");
+        That(Waiting(held) == "Sign in again to send · Reply queued for soon" &&
+            Waiting(held with { ThreadId = null }, held.Due) == "Sign in again to send · Queued for soon", "The chosen time stays next to what holds it up");
+
+        string Queued(Outgoing item, bool scheduled, bool done) => item.QueuedNotice(scheduled, done, _ => "soon");
+        That(Queued(ready, false, false) == "Sending…" && Queued(ready, false, true) == "Sending, then Done." &&
+            Queued(ready, true, false) == "Sends soon." && Queued(ready, true, true) == "Sends soon · Done after sending.", "Ordinary notices stay the same");
+        That(Queued(held, false, false) == "Queued. Sign in again to send." && Queued(held, false, true) == "Queued. Sign in again to send · Done after sending." &&
+            Queued(held, true, false) == "Queued for soon. Sign in again to send.", "Nothing claims to be sending while the sign-in is missing");
+        That(ready.MovedNotice(_ => "soon") == "Sends soon." && (ready with { DoneAfterSend = true }).MovedNotice(_ => "soon") == "Sends soon · Done after sending." &&
+            held.MovedNotice(_ => "soon") == "Queued for soon. Sign in again to send.", "A new time makes no promise either");
+
+        var key = new ThreadKey("w", "t");
+        var second = held with { DraftId = "d2", Ticket = "two", Due = held.Due + 60 };
+        That(Outgoing.ReplyNotices([held], _ => "soon")[key] == "Sign in again to send · Reply queued for soon · To kim@client.example" &&
+            Outgoing.ReplyNotices([second, held], _ => "soon")[key] == "Sign in again to send · 2 replies queued, first for soon · To kim@client.example",
+            "The open conversation says so too");
+        That(Outgoing.ReaderReplies([held], _ => "soon", Start)[key].Item is { } target && target == ready &&
+            Outgoing.ReaderReplies([ready], _ => "soon", Start)[key].Item == target, "Losing or regaining the sign-in keeps the same ticket and its actions");
+
+        foreach (var state in new[] { "sending", "uncertain", "failed", "submitted" })
+        {
+            var item = held with { State = state };
+            That(!item.AwaitsSignIn && Outgoing.ReplyNotices([item], _ => "soon").Count == 0, state + " is never replaced by a sign-in message");
+        }
+
+        var engine = new Recorder(new Script()
+            .On("cancelSend", _ => NewDraft())
+            .On("rescheduleSend", r => held with { Due = r.GetProperty("until").GetInt64(), Ticket = "two" }));
+        await using var mail = new Mail(engine);
+        var undo = new SendUndo(mail, held, NewDraft(), () => Start);
+        That(undo.Offered && undo.Matches(ready), "Undo still recognizes its ticket");
+        That(await mail.RescheduleSend(held, Start + 900) is { AwaitsSignIn: true, Ticket: "two" }, "A held message can still be moved");
+        await mail.CancelSend(held);
+        That(engine.Calls.Length == 2 && engine.Calls.All(call => !call.Request.GetRawText().Contains("needsSignIn")), "No request carries the flag");
     }
 
     private static async Task OutboxRecipients()

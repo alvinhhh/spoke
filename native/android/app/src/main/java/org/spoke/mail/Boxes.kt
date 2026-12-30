@@ -173,8 +173,17 @@ private fun addressLine(label: String, preview: String?) =
 internal val Outbox.toLine: String? get() = addressLine("To", toPreview)
 internal val Outbox.fromLine: String? get() = addressLine("From", fromPreview)
 
+internal const val SIGN_IN_TO_SEND = "Sign in again to send"
+
 internal fun Outbox.status(now: Long, clock: Clock, uncertain: Boolean) = if (uncertain) "Delivery not confirmed" else when (state) {
-    "queued" -> (if (due > now) "Sends " else "Waiting to send · Due ") + clock.full(due) + if (doneAfterSend) " · Done after sending" else ""
+    "queued" -> {
+        val prefix = when {
+            needsSignIn -> "$SIGN_IN_TO_SEND · Due "
+            due > now -> "Sends "
+            else -> "Waiting to send · Due "
+        }
+        prefix + clock.full(due) + if (doneAfterSend) " · Done after sending" else ""
+    }
     "sending" -> "Sending now"
     "failed" -> "Not sent"
     else -> "Delivery not confirmed"

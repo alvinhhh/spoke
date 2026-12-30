@@ -1,6 +1,6 @@
 use super::*;
 
-fn queued(app: &Engine, id: &str) -> (Value, Value) {
+fn queued(app: &Engine, id: &str, needs_sign_in: bool) -> (Value, Value) {
     let state = app.lock().unwrap();
     let m = state.store.mailbox(id).unwrap();
     let outbox = m.outbox().unwrap();
@@ -9,10 +9,13 @@ fn queued(app: &Engine, id: &str) -> (Value, Value) {
     assert_eq!(outbox[0].state, "queued");
     let draft = m.draft(&outbox[0].draft_id).unwrap().unwrap();
     assert_eq!(draft.account_id, id);
-    (
-        serde_json::to_value(outbox).unwrap(),
-        serde_json::to_value(draft).unwrap(),
-    )
+    let mut rows = serde_json::to_value(outbox).unwrap();
+    // Only the sign-in prompt can change without replacing the ticket.
+    assert_eq!(
+        rows[0].as_object_mut().unwrap().remove("needsSignIn"),
+        needs_sign_in.then_some(json!(true))
+    );
+    (rows, serde_json::to_value(draft).unwrap())
 }
 
 #[test]
@@ -38,7 +41,7 @@ fn incoming_login_failure_pauses_only_that_accounts_send_timer() {
             .unwrap()
         };
         let before = schedule(&app);
-        let pending = queued(&app, &id);
+        let pending = queued(&app, &id, false);
         assert!(before[&id].is_number() && before[&other_id].is_number());
         assert_eq!(
             app.refresh_servers::<Fake>(&id, SyncMode::ReceiveOnly, &Arc::default(), |_, _| {
@@ -62,7 +65,7 @@ fn incoming_login_failure_pauses_only_that_accounts_send_timer() {
             .prepare_servers(&first, Some(&id), &Arc::default())
             .unwrap();
         assert_eq!(schedule(&app), json!({}));
-        assert_eq!(queued(&app, &id), pending);
+        assert_eq!(queued(&app, &id, true), pending);
         app.execute(
             serde_json::from_value(json!({
                 "op": "resumeStandard", "accountId": id, "receipt": prepared["receipt"]
@@ -72,6 +75,7 @@ fn incoming_login_failure_pauses_only_that_accounts_send_timer() {
         .unwrap();
         assert_eq!(schedule(&app), json!({&id: before[&id]}));
         assert_eq!(status(&app)["nextSendAt"], before[&id]);
+        assert_eq!(queued(&app, &id, false), pending);
         first.refresh(&app, &id).unwrap();
         assert_eq!(first.sent.load(Ordering::Relaxed), 1);
         assert_eq!(schedule(&app), json!({}));
@@ -105,8 +109,8 @@ fn failed_reauth_preserves_queued_delivery_and_only_the_bound_account_retries() 
         // Let the ordinary one-second auth retry become due. Both accounts
         // must then remain blocked solely by their saved login failure.
         let ready = std::time::UNIX_EPOCH + std::time::Duration::from_secs(now() as u64 + 1);
-        let first_queue = queued(&app, &first_id);
-        let second_queue = queued(&app, &second_id);
+        let first_queue = queued(&app, &first_id, true);
+        let second_queue = queued(&app, &second_id, true);
 
         assert_eq!(
             app.connect_servers(&second, Some(&first_id), &Arc::default()),
@@ -117,8 +121,8 @@ fn failed_reauth_preserves_queued_delivery_and_only_the_bound_account_retries() 
             app.connect_servers(&first, Some(&first_id), &Arc::default()),
             Err(Error::Unauthorized)
         );
-        assert_eq!(queued(&app, &first_id), first_queue);
-        assert_eq!(queued(&app, &second_id), second_queue);
+        assert_eq!(queued(&app, &first_id, true), first_queue);
+        assert_eq!(queued(&app, &second_id, true), second_queue);
         assert_eq!(app.lock().unwrap().store.accounts().len(), 2);
         drop(app);
 
@@ -137,8 +141,8 @@ fn failed_reauth_preserves_queued_delivery_and_only_the_bound_account_retries() 
             );
             assert_eq!(server.sent.load(Ordering::Relaxed), 1);
         }
-        assert_eq!(queued(&app, &first_id), first_queue);
-        assert_eq!(queued(&app, &second_id), second_queue);
+        assert_eq!(queued(&app, &first_id, true), first_queue);
+        assert_eq!(queued(&app, &second_id, true), second_queue);
 
         // Re-entering the same address through Add Account also needs a
         // vault commit. Dropping the first response must not release SMTP.
@@ -164,14 +168,14 @@ fn failed_reauth_preserves_queued_delivery_and_only_the_bound_account_retries() 
         assert_eq!(confirm(&second_id, &approved), Err(Error::Conflict));
         assert_eq!(confirm(&first_id, &approved), Ok(Value::Null));
         assert_eq!(confirm(&first_id, &approved), Err(Error::Conflict));
-        assert_eq!(queued(&app, &first_id), first_queue);
-        assert_eq!(queued(&app, &second_id), second_queue);
+        assert_eq!(queued(&app, &first_id, false), first_queue);
+        assert_eq!(queued(&app, &second_id, true), second_queue);
         assert_eq!(first.sent.load(Ordering::Relaxed), 1);
         first.refresh(&app, &first_id).unwrap();
         second.refresh(&app, &second_id).unwrap();
         assert_eq!(first.sent.load(Ordering::Relaxed), 2);
         assert_eq!(second.sent.load(Ordering::Relaxed), 1);
-        assert_eq!(queued(&app, &second_id), second_queue);
+        assert_eq!(queued(&app, &second_id, true), second_queue);
         {
             let state = app.lock().unwrap();
             let m = state.store.mailbox(&first_id).unwrap();
@@ -187,7 +191,7 @@ fn failed_reauth_preserves_queued_delivery_and_only_the_bound_account_retries() 
 
         app.connect_servers(&second, Some(&second_id), &Arc::default())
             .unwrap();
-        assert_eq!(queued(&app, &second_id), second_queue);
+        assert_eq!(queued(&app, &second_id, false), second_queue);
         second.refresh(&app, &second_id).unwrap();
         for (server, id) in [(&first, &first_id), (&second, &second_id)] {
             server.refresh(&app, id).unwrap();

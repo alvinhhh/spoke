@@ -508,7 +508,7 @@ class EngineTest {
         val item = """"accountId":"work","draftId":"d","subject":"Subject","due":$NOW,"state":"queued","ticket":"t""""
         fake.answers["outbox"] = Json.parseToJsonElement(
             """[{$item},{$item,"threadId":"quote","doneAfterSend":true,"toPreview":"maya@paper.example"},
-                {$item,"fromPreview":"  Proofs\tDesk <alias@paper.example>  "}]""")
+                {$item,"fromPreview":"  Proofs\tDesk <alias@paper.example>  "},{$item,"needsSignIn":true}]""")
         val plain = Outbox("work", "d", "Subject", NOW, "queued", "t")
         val rows = engine.outbox()
         assertEquals(plain, rows[0])
@@ -516,6 +516,9 @@ class EngineTest {
         assertNull(rows[1].fromLine)
         assertNull(plain.copy(fromPreview = " \t\n ").fromLine)
         assertEquals("From: Proofs Desk <alias@paper.example>", rows[2].fromLine)
+        assertFalse(rows[0].needsSignIn)
+        assertEquals(plain.copy(needsSignIn = true), rows[3])
+        assertTrue(rows[0].sameSend(rows[3]))
         assertFalse(rows.toString().contains("paper.example"))
         engine.close()
     }

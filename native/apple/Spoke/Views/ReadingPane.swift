@@ -663,12 +663,12 @@ private struct PendingReply: View {
             #endif
             layout {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Image(systemName: "clock").accessibilityHidden(true)
+                    Image(systemName: first.waitingForSignIn ? "person.crop.circle.badge.exclamationmark" : "clock")
+                        .accessibilityHidden(true)
                     VStack(alignment: .leading, spacing: 3) {
                         if replies.count == 1 {
                             TimelineView(.periodic(from: .now, by: 60)) { context in
-                                let time = first.date.deliveryTime(relativeTo: context.date)
-                                Text(first.date <= context.date ? "Waiting to send · \(time)" : "Reply scheduled · \(time)")
+                                Text(first.queuedLabel(at: context.date, reply: true))
                             }
                             if showsAddresses {
                                 if let recipient = first.recipientLine {
@@ -688,6 +688,7 @@ private struct PendingReply: View {
                             }
                         } else {
                             Text("\(replies.count) replies in Outbox")
+                            if first.waitingForSignIn { Text("Sign in again to send") }
                         }
                     }
                     .fixedSize(horizontal: false, vertical: true)

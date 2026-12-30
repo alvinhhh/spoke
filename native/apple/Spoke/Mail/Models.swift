@@ -317,6 +317,23 @@ struct MailQueue: Decodable, Equatable, Identifiable, Sendable {
     var doneAfterSend: Bool?
     var toPreview: String?
     var fromPreview: String?
+    var needsSignIn: Bool?
+    var waitingForSignIn: Bool { state == "queued" && needsSignIn == true }
+
+    func sameQueuedMessage(as other: Self) -> Bool {
+        guard state == "queued", !ticket.isEmpty else { return false }
+        var updated = self
+        updated.needsSignIn = other.needsSignIn
+        return updated == other
+    }
+
+    func queuedLabel(at now: Date, reply: Bool = false) -> String {
+        let time = date.deliveryTime(relativeTo: now)
+        if waitingForSignIn { return "Sign in again to send · \(time)" }
+        if date <= now { return "Waiting to send · \(time)" }
+        return reply ? "Reply scheduled · \(time)" : "Scheduled · \(time)"
+    }
+
     var recipientLine: String? { addressLine("To", toPreview) }
     var senderLine: String? { addressLine("From", fromPreview) }
 

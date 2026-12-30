@@ -1407,7 +1407,7 @@ internal class Mailbox(
     val shownDrafts get() = drafts.filter { filter == null || it.accountId == filter }
     val shownOutbox get() = outbox.filter { filter == null || it.accountId == filter }
     /** Messages in any mailbox that will not go out without a decision. */
-    val stuck get() = outbox.count { it.state == "failed" || it.state == "uncertain" }
+    val stuck get() = outbox.count { it.state == "failed" || it.state == "uncertain" || (it.state == "queued" && it.needsSignIn) }
     /** The error code of the last failed look at drafts and outbox. */
     var boxProblem by mutableStateOf<String?>(null); private set
     private var issues by mutableStateOf(emptyMap<String, DeliveryIssues>())

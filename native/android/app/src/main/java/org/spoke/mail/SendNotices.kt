@@ -22,8 +22,12 @@ internal class SendNotices(
     private val perform: (Notice) -> Unit,
 ) {
     private class Offer(
-        val number: Long, val owner: Account, val item: Outbox, val expiresElapsedMillis: Long, val notice: Notice,
+        val number: Long, val owner: Account, val item: Outbox, val expiresElapsedMillis: Long,
+        val queued: Notice, val blocked: Notice,
     ) {
+        var needsSignIn by mutableStateOf(item.needsSignIn)
+        val notice get() = if (needsSignIn) blocked else queued
+
         fun remainingMillis(host: Host) =
             minOf(expiresElapsedMillis - host.elapsedMillis(), item.dueMillis - host.nowMillis())
     }
@@ -45,9 +49,12 @@ internal class SendNotices(
         val window = minOf(undoSend.seconds * 1000L, item.dueMillis - now)
         fun sameDraft(offer: Offer) = offer.item.accountId == item.accountId && offer.item.draftId == item.draftId
         if (offers.any { sameDraft(it) && (it.number >= number || it.item.sameSend(item)) }) return
-        lateinit var shown: Notice
-        shown = Notice(if (number == 1L) label else "$label · #$number", action) { perform(shown) }
-        val offer = Offer(number, owner, item, elapsed + window, shown)
+        fun notice(text: String): Notice {
+            lateinit var shown: Notice
+            shown = Notice(if (number == 1L) text else "$text · #$number", action) { perform(shown) }
+            return shown
+        }
+        val offer = Offer(number, owner, item, elapsed + window, notice(label), notice(SIGN_IN_TO_SEND))
         offers = (offers.filterNot(::sameDraft) + offer).sortedByDescending { it.number }
         scope.launch {
             // Android delays can pause in deep sleep, and wall time can jump while a delay runs.
@@ -76,6 +83,10 @@ internal class SendNotices(
     }
 
     fun reconcile(outbox: List<Outbox>) {
-        offers = offers.filter { offer -> outbox.any { it.state == "queued" && it.sameSend(offer.item) } }
+        offers = offers.filter { offer ->
+            val row = outbox.firstOrNull { it.state == "queued" && it.sameSend(offer.item) } ?: return@filter false
+            offer.needsSignIn = row.needsSignIn
+            true
+        }
     }
 }

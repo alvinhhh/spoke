@@ -1384,9 +1384,7 @@ internal sealed partial class Workspace
         Button[] waiting = string.IsNullOrWhiteSpace(item.Ticket) ? [edit] : [edit, Action("Change time…", () => ChangeTime(item))];
         var (text, actions) = item.State switch
         {
-            "queued" when item.IsQueuedReply => ($"Reply queued · {When(item.Due)}", waiting),
-            "queued" when item.Due > Now => ($"Scheduled for {When(item.Due)}", waiting),
-            "queued" => ("Waiting to send", waiting),
+            "queued" => (item.WaitingText(When, Now), waiting),
             "sending" => ("Sending…", []),
             "uncertain" => ("Delivery unconfirmed. Check Sent before trying again.", [sent, again]),
             "failed" => ("The mail provider rejected this message.", [edit, retry]),
@@ -1470,7 +1468,7 @@ internal sealed partial class Workspace
         {
             // Said only while the mailbox of this message is still the one on screen.
             if (Scope.Any(a => a.Id == moved.AccountId))
-                Notify(moved.FilingNote.Length == 0 ? $"Sends {When(moved.Due)}." : $"Sends {When(moved.Due)} · {moved.FilingNote}.");
+                Notify(moved.MovedNotice(When));
         }
         await CountOutbox();
         // Keep the reader and selection in place when the action came from a conversation.

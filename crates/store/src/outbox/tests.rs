@@ -132,6 +132,41 @@ fn only_a_committed_checked_save_requires_a_base_for_later_edits() {
 }
 
 #[test]
+fn sign_in_holds_preserve_rescheduling_and_never_mask_uncertain_delivery() {
+    let mut m = mailbox();
+    let letter = draft("one", "Pending");
+    compose(&m, &letter);
+    m.set("loginRequired", &true).unwrap();
+    let queued = m.queue(&letter, 110).unwrap();
+    assert!(queued.needs_sign_in);
+    assert_eq!(
+        m.outbox().unwrap().as_slice(),
+        std::slice::from_ref(&queued)
+    );
+    let moved = m
+        .reschedule_send(&letter.id, &queued.ticket, 250, 115)
+        .unwrap();
+    assert!(moved.needs_sign_in);
+    assert_eq!(moved.due, 250);
+    assert_ne!(queued.ticket, moved.ticket);
+    reopen(&m);
+    assert_eq!(m.outbox().unwrap().as_slice(), std::slice::from_ref(&moved));
+    m.set("loginRequired", &false).unwrap();
+    let resumed = m.outbox().unwrap().remove(0);
+    assert!(!resumed.needs_sign_in);
+    assert_eq!(resumed.ticket, moved.ticket);
+    let attempt = m.claim(250).unwrap().unwrap();
+    m.set("outgoingError", &"smtpLogin").unwrap();
+    let sending = m.outbox().unwrap().remove(0);
+    assert_eq!(sending.state, "sending");
+    assert!(!sending.needs_sign_in);
+    m.settle(&attempt, SendOutcome::Unknown).unwrap();
+    let uncertain = m.outbox().unwrap().remove(0);
+    assert_eq!(uncertain.state, "uncertain");
+    assert!(!uncertain.needs_sign_in);
+}
+
+#[test]
 fn recipient_preview_follows_the_exact_queued_copy() {
     let mut m = mailbox();
     let mut letter = draft("one", "Private body");

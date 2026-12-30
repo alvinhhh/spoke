@@ -36,6 +36,39 @@ final class SendUndoNavigationTests: XCTestCase {
         XCTAssertEqual(item.cancellation.ticket, request.ticket)
     }
 
+    func testSignInHoldKeepsTheTimeAndTicketAndStopsPromisingDelivery() throws {
+        let decoder = JSONDecoder()
+        func message(_ state: String = "queued", _ account: String = "work", ticket: String = "one") throws -> MailQueue {
+            try decoder.decode(MailQueue.self, from: JSONSerialization.data(withJSONObject: [
+                "accountId": account, "draftId": "draft", "subject": "Quote", "state": state,
+                "ticket": ticket, "due": 200, "needsSignIn": true
+            ] as [String: Any]))
+        }
+        let held = try message()
+        var resumed = held
+        resumed.needsSignIn = nil
+        let before = Date(timeIntervalSince1970: 100)
+        let after = Date(timeIntervalSince1970: 201)
+        XCTAssertTrue(held.waitingForSignIn)
+        for now in [before, after] {
+            let expected = "Sign in again to send · " + held.date.deliveryTime(relativeTo: now)
+            XCTAssertEqual(held.queuedLabel(at: now), expected)
+            XCTAssertEqual(held.queuedLabel(at: now, reply: true), expected)
+        }
+        XCTAssertTrue(resumed.queuedLabel(at: before, reply: true).hasPrefix("Reply scheduled"))
+        XCTAssertTrue(resumed.queuedLabel(at: before).hasPrefix("Scheduled"))
+        XCTAssertTrue(resumed.queuedLabel(at: after).hasPrefix("Waiting to send"))
+        XCTAssertTrue(resumed.sameQueuedMessage(as: held))
+        XCTAssertEqual(resumed.cancellation.ticket, held.cancellation.ticket)
+        XCTAssertFalse(try held.sameQueuedMessage(as: message("queued", "personal")))
+        XCTAssertFalse(try held.sameQueuedMessage(as: message(ticket: "replacement")))
+        for state in ["sending", "failed", "uncertain"] {
+            let other = try message(state)
+            XCTAssertFalse(other.waitingForSignIn)
+            XCTAssertFalse(other.sameQueuedMessage(as: held))
+        }
+    }
+
     func testOutboxClockFollowsTheLastQueuedReplyForEachMailbox() {
         let mail = Workspace()
         let key = MailKey(accountId: "work", threadId: "shared")

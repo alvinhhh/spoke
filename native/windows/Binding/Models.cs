@@ -94,8 +94,11 @@ public sealed record Receipt([property: JsonPropertyName("receipt")] string Rece
 // Keep both out of notifications and identify a queued message by its account, draft and ticket.
 // FromPreview never picks a sender: Identity does.
 public sealed record Outgoing(string AccountId, string DraftId, string Subject, long Due, string State, string Ticket = "",
-    string? ThreadId = null, bool DoneAfterSend = false, string? ToPreview = null, string? FromPreview = null)
+    string? ThreadId = null, bool DoneAfterSend = false, string? ToPreview = null, string? FromPreview = null, bool NeedsSignIn = false)
 {
+    public const string SignInNote = "Sign in again to send";
+    // Only a waiting message is held up by the sign-in. Any other delivery state matters more.
+    [JsonIgnore] public bool AwaitsSignIn => NeedsSignIn && State == "queued";
     [JsonIgnore] public bool IsQueuedReply => State == "queued" && !string.IsNullOrWhiteSpace(AccountId) &&
         !string.IsNullOrWhiteSpace(ThreadId);
     [JsonIgnore] public string FilingNote => DoneAfterSend && IsQueuedReply ? "Done after sending" : "";
@@ -104,6 +107,17 @@ public sealed record Outgoing(string AccountId, string DraftId, string Subject, 
     [JsonIgnore] public string FromLine => AddressLine("From ", FromPreview);
     // The note goes first, so a long address can't push it out of a narrow row.
     [JsonIgnore] public string RowDetail => Joined(FilingNote, ToLine, FromLine);
+
+    // The chosen time is kept, but nothing leaves at that time until somebody signs in.
+    public string WaitingText(Func<long, string> when, long now) =>
+        AwaitsSignIn ? $"{SignInNote} · {(IsQueuedReply ? "Reply queued" : "Queued")} for {when(Due)}"
+        : IsQueuedReply ? $"Reply queued · {when(Due)}"
+        : Due > now ? $"Scheduled for {when(Due)}" : "Waiting to send";
+    public string QueuedNotice(bool scheduled, bool done, Func<long, string> when) =>
+        AwaitsSignIn ? (scheduled ? $"Queued for {when(Due)}. " : "Queued. ") + SignInNote + (done ? " · Done after sending." : ".")
+        : scheduled ? (done ? $"Sends {when(Due)} · Done after sending." : $"Sends {when(Due)}.")
+        : done ? "Sending, then Done." : "Sending…";
+    public string MovedNotice(Func<long, string> when) => QueuedNotice(true, FilingNote.Length > 0, when);
 
     private static string AddressLine(string label, string? address) =>
         string.IsNullOrWhiteSpace(address) ? "" : label + address.ReplaceLineEndings(" ").Trim();
@@ -117,7 +131,9 @@ public sealed record Outgoing(string AccountId, string DraftId, string Subject, 
             var next = group.First();
             var due = when(next.Due);
             var count = group.Count();
-            var label = count == 1 ? $"Reply queued · {due}" : $"{count} replies queued · Next {due}";
+            var label = next.AwaitsSignIn
+                ? $"{SignInNote} · {(count == 1 ? "Reply queued for" : $"{count} replies queued, first for")} {due}"
+                : count == 1 ? $"Reply queued · {due}" : $"{count} replies queued · Next {due}";
             var detail = Joined(next.FilingNote, next.ToLine);
             // Leave room for the conversation and Open Outbox, even with a long recipient list.
             const int limit = 120;
@@ -136,7 +152,7 @@ public sealed record Outgoing(string AccountId, string DraftId, string Subject, 
     }
 
     // The summary can span filing groups. Never turn its first time or recipient into a choice of send.
-    // Only the text includes the sender. A preview change alone must not invalidate a ticket.
+    // Only the text includes the sender and the sign-in note. A change to either alone must not invalidate a ticket.
     public static Dictionary<ThreadKey, (string Text, Outgoing? Item)> ReaderReplies(Outgoing[] items, Func<long, string> when, long now)
     {
         var pending = items.Where(item => item.State != "submitted").ToLookup(item => (item.AccountId, item.ThreadId));
@@ -149,7 +165,7 @@ public sealed record Outgoing(string AccountId, string DraftId, string Subject, 
             return item.IsQueuedReply && item.Due > now && Timeline.Local(item.Due, System.Globalization.CultureInfo.CurrentCulture) != null &&
                 !string.IsNullOrWhiteSpace(item.DraftId) && !string.IsNullOrWhiteSpace(item.Ticket) &&
                 !string.IsNullOrWhiteSpace(item.ToPreview) && drafts[(item.AccountId, item.DraftId)].Count() == 1
-                ? item with { FromPreview = null } : null;
+                ? item with { FromPreview = null, NeedsSignIn = false } : null;
         }
         return ReplyNotices(items, when).ToDictionary(pair => pair.Key, pair => (pair.Value, Single(pair.Key)));
     }

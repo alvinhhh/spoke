@@ -231,7 +231,8 @@ struct MailSheet: View {
             }
             .onChange(of: model.visibleOutbox) {
                 if let item = editingTime, !model.visibleOutbox.contains(item) {
-                    editingTime = nil
+                    // A login change leaves the same queued send and its chosen time intact.
+                    editingTime = model.visibleOutbox.first { $0.sameQueuedMessage(as: item) }
                     timeProblem = nil
                 }
             }
@@ -320,15 +321,15 @@ struct MailSheet: View {
     private func sendTime(_ item: MailQueue, proposed: Date? = nil) -> some View {
         if item.state != "failed" {
             TimelineView(.periodic(from: .now, by: 60)) { context in
-                let time = item.date.deliveryTime(relativeTo: context.date)
                 if let proposed {
+                    let time = item.date.deliveryTime(relativeTo: context.date)
                     let next = proposed.deliveryTime(relativeTo: context.date)
                     Label("\(time) → \(next)", systemImage: "clock")
                         .accessibilityLabel("Change send time from \(time) to \(next)")
                         .font(.callout).foregroundStyle(MailColor.ink)
                         .fixedSize(horizontal: false, vertical: true)
                 } else {
-                    Label(item.date <= context.date ? "Waiting to send · \(time)" : "Scheduled · \(time)", systemImage: "clock")
+                    Label(item.queuedLabel(at: context.date), systemImage: item.waitingForSignIn ? "person.crop.circle.badge.exclamationmark" : "clock")
                         .font(.callout).foregroundStyle(MailColor.read)
                 }
             }

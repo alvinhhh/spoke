@@ -188,7 +188,7 @@ enum class Group(val title: String) {
 @Serializable data class Outbox(
     val accountId: String, val draftId: String, val subject: String, val due: Long, val state: String, val ticket: String,
     val threadId: String? = null, val doneAfterSend: Boolean = false, val toPreview: String? = null,
-    val fromPreview: String? = null,
+    val fromPreview: String? = null, val needsSignIn: Boolean = false,
 ) {
     override fun toString() = "Outbox(<redacted>)"
 }

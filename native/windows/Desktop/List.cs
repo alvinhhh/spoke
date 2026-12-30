@@ -744,6 +744,7 @@ internal sealed partial class Workspace
     private static string Named(string subject) => Flat(subject) is { Length: > 0 } text ? text : "(No subject)";
     private static string State(Outgoing item) => item.State switch
     {
+        "queued" when item.AwaitsSignIn => Outgoing.SignInNote,
         "queued" when item.IsQueuedReply => "Queued reply",
         "queued" => "Waiting to send", "sending" => "Sending", "uncertain" => "Not confirmed",
         "failed" => "Not sent", "submitted" => "Sent to provider", _ => item.State

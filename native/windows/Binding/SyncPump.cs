@@ -148,8 +148,9 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         finally { Running = false; }
     }
 
-    // Receives only, on account of a waiting alert. The next sync keeps its time, its backoff and its reported problem,
-    // because this neither sends nor applies anything. Returns whether Request interrupted it, so that a sync follows at once.
+    // Receives only, on account of a waiting alert. The next sync keeps its time and its backoff, because this neither
+    // sends nor applies anything. It also keeps its reported problem, unless the engine recorded a refused app password.
+    // Returns whether Request interrupted it, so that a sync follows at once.
     private async Task<bool> CheckReplies(Account account, Lane lane, Func<Task> changed, CancellationToken ct)
     {
         var now = clock.GetUtcNow();
@@ -168,7 +169,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             if (lane.Blocked > now) return false;
             ct.ThrowIfCancellationRequested();
             int arrived = 0;
-            bool limited = false;
+            bool limited = false, asked = false;
             if (!limit.IsCancellationRequested)
             {
                 (lane.Checked, lane.Pulling, lane.Completed) = (true, true, 0);
@@ -186,12 +187,17 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                         lane.Completed = ++revision;
                         return lane.Next == default && lane.Blocked <= clock.GetUtcNow();
                     }
+                    asked = true;
                     arrived = (await mail.CheckReplies(account, access, limit.Token)).Changed;
                 }
                 // A failure or the time limit counts as an attempt. An ended pump does not.
                 catch (Exception e) when (e is not ObjectDisposedException && !(e is OperationCanceledException && ct.IsCancellationRequested))
                 {
                     limited = e is MailException { Code: "rateLimited" };
+                    // The engine holds an IMAP or POP3 mailbox after one refused app password, so this lasts until a new sign-in.
+                    // Failing to read the password proves nothing, and a reconnect meanwhile has the next sync report for itself.
+                    if (asked && account.Standard && !lane.Requested && e is MailException { Code: "unauthorized" })
+                        lane.Problem = "unauthorized";
                 }
                 finally { lane.Pulling = false; }
                 now = clock.GetUtcNow();

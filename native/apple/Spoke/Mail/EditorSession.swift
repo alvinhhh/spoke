@@ -979,6 +979,12 @@ struct ComposeHost: View {
         try? await workspace.loadSideLists()
     }
 
+    private var writingVersion: String {
+        workspace.messages.lazy.filter {
+            $0.accountId == session.account.id && $0.threadId == session.draft.threadId
+        }.map { $0.id + "/" + $0.revision + "/" + ($0.contentVersion ?? "") }.joined(separator: "|")
+    }
+
     var body: some View {
         let account = session.account
         let local = workspace.enabledAI.contains(account.id)
@@ -989,8 +995,15 @@ struct ComposeHost: View {
         let signatures = account.signature.isEmpty ? [] : [
             ComposerSignature(id: account.id, accountId: account.id, name: account.shortName, text: account.signature, isDefault: true)
         ]
-        let thread = workspace.messages.filter { $0.accountId == account.id && $0.threadId == session.draft.threadId }
-        let version = thread.map { $0.id + "/" + $0.revision }.joined(separator: "|")
+        let version = writingVersion
+        let current: @MainActor () -> Bool = {
+            guard workspace.editor === session, !session.busy, !session.inOutbox,
+                  version == writingVersion, session.reading == nil else { return false }
+            let templates = workspace.enabledAI.contains(account.id)
+            let deviceAllowed = workspace.deviceMailboxes.contains(account.id)
+            let selected = selectedTool ?? (templates ? .templates : .device)
+            return selected == tool && (tool == .device ? deviceAllowed : templates)
+        }
         let access: ComposerAIAccess = tools.contains(tool)
             ? .allowed(destination: tool == .device ? "Apple Intelligence on this device" : "local templates",
                        sharedContext: session.draft.threadId == nil ? nil : "this conversation")
@@ -1001,12 +1014,7 @@ struct ComposeHost: View {
                 return try await session.recheckSuggestion(id, input, edited)
             case .device:
                 @MainActor func isCurrent() -> Bool {
-                    let messages = workspace.messages.filter {
-                        $0.accountId == account.id && $0.threadId == session.draft.threadId
-                    }
-                    let currentVersion = messages.map { $0.id + "/" + $0.revision }.joined(separator: "|")
-                    return workspace.deviceMailboxes.contains(account.id) && !session.busy && !session.inOutbox
-                        && SuggestionReviewInput(draft: session.draft, threadVersion: currentVersion) == input
+                    current() && SuggestionReviewInput(draft: session.draft, threadVersion: version) == input
                 }
                 guard isCurrent() else { throw MailFailure(code: "conflict") }
                 let warnings = try await session.deviceWriter.preview(id, input: input, message: edited)
@@ -1028,13 +1036,13 @@ struct ComposeHost: View {
                     }
                 }
             }, check: { id, snapshot, body in
-                guard session.draft == snapshot, !session.busy, !session.inOutbox else { throw MailFailure(code: "conflict") }
+                guard current(), session.draft.matchesWrite(snapshot) else { throw MailFailure(code: "conflict") }
                 switch tool {
                 case .templates: try await session.checkSuggestion(id, snapshot, body)
                 case .device: try await session.deviceWriter.check(id, snapshot: snapshot, reviewed: body)
                 }
-                guard session.draft == snapshot, !session.busy, !session.inOutbox else { throw MailFailure(code: "conflict") }
-            }, recheck: recheck, dismiss: session.cancelSuggestion)
+                guard current(), session.draft.matchesWrite(snapshot) else { throw MailFailure(code: "conflict") }
+            }, isCurrent: current, recheck: recheck, dismiss: session.cancelSuggestion)
         VStack(spacing: 0) {
             #if os(iOS)
             if workspace.isDemo {

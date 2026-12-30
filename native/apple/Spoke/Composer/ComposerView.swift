@@ -404,11 +404,16 @@ private struct ComposerContent: View {
             #endif
         }
         .onChange(of: canEdit) {
+            if !canEdit { checking?.cancel() }
             guard !canEdit, imports.isLoading else { return }
             reportImportProblem("Files that were still being added were not attached.")
             imports.cancel()
         }
-        .onChange(of: host.assistance.threadVersion) { suggestion.stop() }
+        .onChange(of: host.assistance.threadVersion) {
+            // A check that is still running compares with the thread as it was.
+            checking?.cancel()
+            suggestion.stop()
+        }
         .onChange(of: host.assistance.access) {
             checking?.cancel()
             suggestion.clear()
@@ -416,7 +421,13 @@ private struct ComposerContent: View {
         }
         .onChange(of: suggestion.phase) { _, phase in announce(phase) }
         .onChange(of: showsSuggestion) {
-            if showsSuggestion { closeWriters() } else { suggestion.finishEditing() }
+            if showsSuggestion {
+                closeWriters()
+            } else {
+                // Nothing is added once the review is out of sight.
+                checking?.cancel()
+                suggestion.finishEditing()
+            }
         }
         .onChange(of: panelVisible) {
             if !panelVisible, canEdit, focus == nil { bodyHandle.focus() }
@@ -2281,6 +2292,7 @@ private struct ComposerContent: View {
             fit: suggestion.fit(with: draft, threadVersion: host.assistance.threadVersion),
             message: MessageBody(draft.body).message,
             canAccept: canEdit,
+            checking: checking != nil,
             action: $suggestionAction,
             instruction: $suggestionInstruction,
             isInstructionFocused: $isInstructing,
@@ -2291,7 +2303,6 @@ private struct ComposerContent: View {
             onOpenSource: host.actions.openSource,
             onConversation: host.reviewConversation,
             onClose: closeSuggestion)
-            .disabled(checking != nil)
     }
 
     private func requestSuggestion() {
@@ -2305,7 +2316,7 @@ private struct ComposerContent: View {
             SuggestionRequest(
                 draft: draft, threadVersion: host.assistance.threadVersion,
                 action: suggestionAction, instruction: suggestionInstruction),
-            using: handler)
+            for: draft, using: handler)
     }
 
     private var reviewInput: SuggestionReviewInput {
@@ -2323,7 +2334,7 @@ private struct ComposerContent: View {
     }
 
     private func acceptSuggestion(_ placement: SuggestionPlacement, _ reviewedMessage: String) {
-        guard canEdit, checking == nil, host.assistance.access.isAllowed,
+        guard canEdit, checking == nil, suggestionsVisible, host.assistance.access.isAllowed, host.assistance.isCurrent(),
               let requestId = suggestion.request?.id, bodyReady() else { return }
         let snapshot = draft
         let version = host.assistance.threadVersion
@@ -2332,14 +2343,22 @@ private struct ComposerContent: View {
             return
         }
         checking = Task { @MainActor in
-            defer { checking = nil }
+            defer {
+                checking = nil
+                // A successful device check consumes its proposal even if
+                // the user closed the panel just before the response arrived.
+                if host.assistance.tool == .device && suggestion.request?.id == requestId {
+                    suggestion.clear()
+                    host.assistance.dismiss?()
+                }
+            }
             do {
+                try Task.checkCancellation()
                 try await host.assistance.check?(requestId, snapshot, body)
                 try Task.checkCancellation()
-                guard bodyReady() else { return }
-                guard canEdit, let current = editor.current, current == snapshot,
-                      current.body.utf8.elementsEqual(snapshot.body.utf8), suggestion.request?.id == requestId,
-                      host.assistance.threadVersion == version,
+                guard suggestionsVisible, bodyReady() else { return }
+                guard canEdit, let current = editor.current, current.matchesWrite(snapshot),
+                      suggestion.request?.id == requestId, host.assistance.isCurrent(),
                       host.assistance.access.isAllowed,
                       suggestion.accept(placement, into: snapshot, reviewedMessage: reviewedMessage, threadVersion: version) == body else {
                     problem = "The draft changed. Review it again."
@@ -2349,9 +2368,9 @@ private struct ComposerContent: View {
                 host.assistance.dismiss?()
                 showsSuggestion = false
                 bodyHandle.focus()
-            } catch is CancellationError {
-                return
             } catch {
+                // Closing the review can make the host refuse, which is not a problem to report.
+                if Task.isCancelled || error is CancellationError { return }
                 problem = "Couldn’t verify this suggestion. Request a new one."
             }
         }

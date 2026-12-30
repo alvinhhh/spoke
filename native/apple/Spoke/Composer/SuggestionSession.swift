@@ -72,6 +72,8 @@ final class SuggestionSession {
     private(set) var editCheck: EditCheck = .passed
 
     private var acceptance: Acceptance?
+    /// Who the draft was for. Kept out of the request, because a writer is not given it there.
+    private var recipients: [String]?
     /// What the current text was checked against, once that succeeded.
     private var checkedInput: SuggestionReviewInput?
     @ObservationIgnored private var task: Task<Void, Never>?
@@ -93,10 +95,14 @@ final class SuggestionSession {
 
     private var trimmedText: String { text.trimmingCharacters(in: .whitespacesAndNewlines) }
 
-    func start(_ newRequest: SuggestionRequest, using handler: @escaping SuggestionHandler) {
+    /// `draft` is the one the request was made from. With it, the suggestion is only good for the
+    /// same recipients. An earlier acceptance can still be undone while its text is untouched.
+    func start(
+        _ newRequest: SuggestionRequest, for draft: ComposeDraft? = nil, using handler: @escaping SuggestionHandler
+    ) {
         clear()
-        acceptance = nil
         request = newRequest
+        recipients = draft.map(Self.recipients)
         phase = .streaming
         task = Task { [weak self] in
             // The task starts after this method returns, and it may have been cleared by then.
@@ -128,6 +134,7 @@ final class SuggestionSession {
         task?.cancel()
         task = nil
         request = nil
+        recipients = nil
         phase = .idle
         text = ""
         split = nil
@@ -221,12 +228,18 @@ final class SuggestionSession {
         guard request.threadVersion == threadVersion else {
             return .outdated("This thread has a newer message. Ask for a new suggestion.")
         }
+        if let recipients, !zip(recipients, Self.recipients(of: draft)).allSatisfy({ $0.utf8.elementsEqual($1.utf8) }) {
+            // The engine refuses these as well. The text may greet or quote someone else.
+            return .outdated("The recipients changed. Ask for a new suggestion.")
+        }
         if let split {
             // The engine refuses its text for any other body, so don't offer to add it.
             return split.fits(draft.body) ? .unchanged : .outdated("Your message changed. Ask for a new suggestion.")
         }
         return MessageBody(draft.body).message.utf8.elementsEqual(request.text.utf8) ? .unchanged : .draftEdited
     }
+
+    private static func recipients(of draft: ComposeDraft) -> [String] { [draft.to, draft.cc, draft.bcc] }
 
     /// Returns the new body, or nil if it is not safe to apply. `reviewedMessage` is the text
     /// the user was shown next to the suggestion, which is the engine's part of the draft if there

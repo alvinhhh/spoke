@@ -114,6 +114,54 @@ final class SuggestionSessionTests: XCTestCase {
         XCTAssertEqual(session.fit(with: draft, threadVersion: "v1"), .unchanged)
     }
 
+    func testChangedRecipientsMakeASuggestionUnusableUntilTheyAreRestored() async {
+        let draft = reply("")
+        let stream = stream!
+        session.start(
+            SuggestionRequest(draft: draft, threadVersion: "v1", action: .write, instruction: ""), for: draft
+        ) { _ in stream }
+        feed.yield(.text("Hi Dana, USD 650 works."))
+        await wait { !self.session.text.isEmpty }
+        var others = [draft, draft, draft]
+        others[0].to = "robin@example.com"
+        others[1].cc = "robin@example.com"
+        others[2].bcc = "robin@example.com"
+        let reason = SuggestionFit.outdated("The recipients changed. Ask for a new suggestion.")
+        XCTAssertEqual(session.fit(with: others[0], threadVersion: "v1"), reason, "Changed while it was written")
+        feed.finish()
+        await wait { self.session.phase == .ready }
+
+        for other in others {
+            XCTAssertEqual(session.fit(with: other, threadVersion: "v1"), reason)
+            XCTAssertNil(session.accept(.replaceMessage, into: other, reviewedMessage: "", threadVersion: "v1"))
+        }
+        // The subject, files and times may change during a review.
+        var edited = draft
+        edited.subject = "Quote"
+        edited.sendAt = 4_000_000_000
+        XCTAssertEqual(session.fit(with: edited, threadVersion: "v1"), .unchanged)
+        XCTAssertEqual(
+            session.accept(.replaceMessage, into: draft, reviewedMessage: "", threadVersion: "v1"),
+            "Hi Dana, USD 650 works.")
+    }
+
+    func testAskingAgainKeepsUndoForTheReplacedText() async {
+        var draft = reply("My own words")
+        begin(draft)
+        feed.yield(.text("Suggested"))
+        feed.finish()
+        await wait { self.session.phase == .ready }
+        draft.body = session.accept(
+            .replaceMessage, into: draft, reviewedMessage: "My own words", threadVersion: "v1")!
+
+        (stream, feed) = Stream.makeStream()
+        begin(draft)
+        feed.yield(.text("Another"))
+        await wait { self.session.text == "Another" }
+        session.clear()
+        XCTAssertEqual(session.undoAcceptance(in: draft), "My own words")
+    }
+
     func testStoppingCancelsTheStreamAndIgnoresLateText() async {
         let ended = expectation(description: "Host sees the cancellation")
         feed.onTermination = { _ in ended.fulfill() }
@@ -597,6 +645,23 @@ final class SuggestionEditingTests: XCTestCase {
         checker.finish(1)
         await wait { self.session.isAcceptable }
         XCTAssertNotNil(preview(draft), "Taking the change back is enough")
+    }
+
+    func testAnEditIsNotCheckedForOtherRecipients() async throws {
+        let draft = reply(), checker = Checker()
+        let split = try XCTUnwrap(DraftSplit(of: draft.body, message: "Suggested", text: "Suggested" + Self.kept))
+        session.start(
+            SuggestionRequest(draft: draft, threadVersion: "v1", action: .shorten, instruction: ""), for: draft
+        ) { _ in AsyncThrowingStream { $0.yield(.split(split)); $0.finish() } }
+        await wait { self.session.phase == .ready }
+        session.beginEditing()
+        var other = draft
+        other.to = "robin@example.com"
+        edit("Edited", other, checker)
+        XCTAssertEqual(session.editCheck, .waiting)
+        await settle()
+        XCTAssertTrue(checker.calls.isEmpty)
+        XCTAssertEqual(session.text, "Edited")
     }
 
     func testTextThatCannotBeCheckedIsRefused() async throws {

@@ -1,0 +1,188 @@
+import AppKit
+import Observation
+import SwiftUI
+import XCTest
+@testable import Spoke
+
+/// Accepts a suggestion in the composer itself, in a window that is never shown. The writer, the
+/// check and the outbox are made up.
+@MainActor
+final class SuggestionAcceptanceTests: XCTestCase {
+    @MainActor @Observable
+    fileprivate final class Host {
+        static let own = "Mine.", kept = "\n\n-- \nSam\n\n> USD 650?"
+        var draft = ComposeDraft(
+            id: "d1", accountId: "work", threadId: "t1", to: "dana@example.com", subject: "Quote", body: own + kept)
+        var version = "v1"
+        var allowed = true
+        var tool = WritingTool.templates
+        var status = ComposerStatus()
+        @ObservationIgnored var saved: [ComposeDraft] = []
+        @ObservationIgnored var queued = 0
+        @ObservationIgnored var requests = 0
+        @ObservationIgnored var checks = 0
+        @ObservationIgnored var dismissals = 0
+        @ObservationIgnored private var gate: CheckedContinuation<Void, Error>?
+
+        func request(_ request: SuggestionRequest) throws -> AsyncThrowingStream<SuggestionEvent, Error> {
+            requests += 1
+            let split = try XCTUnwrap(
+                DraftSplit(of: draft.body, message: "Suggested", text: "Suggested" + Self.kept))
+            return AsyncThrowingStream { $0.yield(.split(split)); $0.finish() }
+        }
+
+        /// Waits for the test, even if it was canceled.
+        func check() async throws {
+            checks += 1
+            try await withCheckedThrowingContinuation { gate = $0 }
+        }
+
+        func finishCheck(_ result: Result<Void, Error> = .success(())) {
+            gate?.resume(with: result)
+            gate = nil
+        }
+    }
+
+    private struct Composer: View {
+        @Bindable var host: Host
+        let input: ComposerInput
+
+        var body: some View {
+            let version = host.version
+            ComposerView(
+                draft: $host.draft, input: input,
+                identities: [ComposerIdentity(accountId: "work", label: "Work", name: "Sam", address: "sam@example.com")],
+                status: host.status,
+                assistance: ComposerAssistance(
+                    access: .allowed(destination: "local templates", sharedContext: nil),
+                    tool: host.tool, tools: [host.tool], threadVersion: version, prepared: true,
+                    request: { try host.request($0) }, check: { _, _, _ in try await host.check() },
+                    isCurrent: { host.version == version && host.allowed && host.status.outbox.allowsEditing },
+                    dismiss: { host.dismissals += 1 }),
+                actions: ComposerActions(
+                    autosave: { host.saved.append($0) }, queueSend: { _ in host.queued += 1 },
+                    cancelSend: {}, close: {}, discard: { _ in }))
+        }
+    }
+
+    private var host: Host!
+    private var window: NSWindow!
+
+    override func setUp() async throws {
+        host = Host()
+        window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1_000, height: 640), styleMask: [.titled], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSHostingView(rootView: Composer(host: host, input: ComposerInput()))
+        window.contentView?.layoutSubtreeIfNeeded()
+    }
+
+    override func tearDown() async throws {
+        host.finishCheck()
+        window.contentView = nil
+        window.close()
+    }
+
+    private func press(_ command: ComposerCommand) throws {
+        var flags: NSEvent.ModifierFlags = []
+        if command.modifiers.contains(.command) { flags.insert(.command) }
+        if command.modifiers.contains(.shift) { flags.insert(.shift) }
+        if command.modifiers.contains(.option) { flags.insert(.option) }
+        if command.modifiers.contains(.control) { flags.insert(.control) }
+        let key = String(command.key.character)
+        let event = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: window.windowNumber,
+            context: nil, characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: 0))
+        _ = window.performKeyEquivalent(with: event)
+    }
+
+    private func settle() async { try? await Task.sleep(for: .milliseconds(150)) }
+
+    /// Presses the shortcut until the review is on screen and takes it.
+    private func acceptAndWaitForCheck(line: UInt = #line) async throws {
+        let deadline = Date().addingTimeInterval(15)
+        while host.checks == 0, Date() < deadline {
+            window.contentView?.layoutSubtreeIfNeeded()
+            if host.requests > 0 { try press(.acceptSuggestion) }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(host.checks, 1, line: line)
+        XCTAssertEqual(host.draft.body, Host.own + Host.kept, "Nothing changes before the check", line: line)
+    }
+
+    func testAcceptingChangesTheDraftOnceAndSendsNothing() async throws {
+        try await acceptAndWaitForCheck()
+        host.finishCheck()
+        await settle()
+        XCTAssertEqual(host.draft.body, "Suggested" + Host.kept)
+        XCTAssertEqual(host.saved.map(\.body), ["Suggested" + Host.kept])
+        XCTAssertEqual(host.queued, 0)
+    }
+
+    func testANewMessageDuringTheCheckKeepsTheDraft() async throws {
+        try await acceptAndWaitForCheck()
+        host.version = "v2"
+        // Resume in the same turn, before a SwiftUI update can cancel the task.
+        host.finishCheck()
+        await settle()
+        XCTAssertEqual(host.draft.body, Host.own + Host.kept)
+        XCTAssertTrue(host.saved.isEmpty)
+    }
+
+    func testRevocationDuringTheCheckKeepsTheDraft() async throws {
+        try await acceptAndWaitForCheck()
+        host.allowed = false
+        host.finishCheck()
+        await settle()
+        XCTAssertEqual(host.draft.body, Host.own + Host.kept)
+        XCTAssertTrue(host.saved.isEmpty)
+        XCTAssertEqual(host.queued, 0)
+    }
+
+    func testLockedOutboxDuringTheCheckKeepsTheDraft() async throws {
+        try await acceptAndWaitForCheck()
+        host.status.outbox = .sending
+        host.finishCheck()
+        await settle()
+        XCTAssertEqual(host.draft.body, Host.own + Host.kept)
+        XCTAssertTrue(host.saved.isEmpty)
+        XCTAssertEqual(host.queued, 0)
+    }
+
+    func testHiddenDeviceCheckCannotOfferASpentSuggestion() async throws {
+        host.tool = .device
+        try await acceptAndWaitForCheck()
+        let previous = host.dismissals
+        try press(.suggest)
+        host.finishCheck()
+        await settle()
+        XCTAssertGreaterThan(host.dismissals, previous)
+        try press(.suggest)
+        await settle()
+        try press(.acceptSuggestion)
+        await settle()
+        XCTAssertEqual(host.checks, 1)
+        XCTAssertTrue(host.saved.isEmpty)
+        XCTAssertEqual(host.queued, 0)
+    }
+
+    func testHidingTheReviewDuringTheCheckKeepsTheDraft() async throws {
+        try await acceptAndWaitForCheck()
+        try press(.suggest)
+        await settle()
+        host.finishCheck()
+        await settle()
+        XCTAssertEqual(host.draft.body, Host.own + Host.kept)
+        XCTAssertTrue(host.saved.isEmpty)
+    }
+
+    func testChangedRecipientsDuringTheCheckKeepTheDraft() async throws {
+        try await acceptAndWaitForCheck()
+        host.draft.to = "robin@example.com"
+        host.finishCheck()
+        await settle()
+        XCTAssertEqual(host.draft.body, Host.own + Host.kept)
+        XCTAssertEqual(host.draft.to, "robin@example.com")
+        XCTAssertTrue(host.saved.isEmpty)
+    }
+}

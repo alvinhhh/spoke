@@ -9,6 +9,7 @@ struct SuggestionReviewView: View {
     /// The user's current text, up to the signature line or a quote at the end.
     let message: String
     let canAccept: Bool
+    let checking: Bool
     /// Held by the composer, so they survive a change of layout.
     @Binding var action: SuggestionAction
     @Binding var instruction: String
@@ -59,6 +60,7 @@ struct SuggestionReviewView: View {
                         VStack(alignment: .leading, spacing: 12) {
                             if scrollHeader { heading }
                             content(pinned: pinned, editorHeight: editorHeight)
+                                .disabled(checking)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(14)
@@ -82,6 +84,7 @@ struct SuggestionReviewView: View {
                         }
                     }
                     .padding(.horizontal, 14).padding(.vertical, 10)
+                    .disabled(checking)
                 }
             }
         }
@@ -116,6 +119,7 @@ struct SuggestionReviewView: View {
                 #if os(iOS)
                 if let onConversation {
                     Button("Conversation", action: onConversation)
+                        .disabled(checking)
                         .font(.callout).touchTarget()
                         .accessibilityHint("View the messages without changing this draft")
                 }
@@ -366,12 +370,16 @@ struct SuggestionReviewView: View {
         case .streaming:
             HStack {
                 ProgressView().controlSize(.small)
-                Text("Writing a suggestion. You can keep editing.").font(.callout)
+                Text("Writing a suggestion…").font(.callout)
                 Spacer()
                 Button("Stop") { session.stop() }
             }
         case .stopped:
-            ComposerNotice(symbol: "stop.circle", text: "Stopped. Request a new suggestion to continue.")
+            if case .outdated(let reason) = fit {
+                ComposerNotice(symbol: "clock.arrow.circlepath", text: reason, isProblem: true)
+            } else {
+                ComposerNotice(symbol: "stop.circle", text: "Stopped. Request a new suggestion to continue.")
+            }
         case .failed(let reason):
             ComposerNotice(
                 symbol: "exclamationmark.triangle",

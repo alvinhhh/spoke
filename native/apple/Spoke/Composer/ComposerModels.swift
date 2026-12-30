@@ -364,6 +364,8 @@ struct ComposerAssistance {
     var request: SuggestionHandler?
     var prepared: Bool
     var check: (@MainActor (UUID, ComposeDraft, String) async throws -> Void)?
+    /// Reads live host state on the main actor, even before SwiftUI redraws.
+    var isCurrent: @MainActor () -> Bool
     /// Suggestions can be edited before they are accepted only if this can check the edit.
     var recheck: SuggestionRecheck?
     var dismiss: (@MainActor () -> Void)?
@@ -379,6 +381,7 @@ struct ComposerAssistance {
         prepared: Bool = false,
         request: SuggestionHandler? = nil,
         check: (@MainActor (UUID, ComposeDraft, String) async throws -> Void)? = nil,
+        isCurrent: @escaping @MainActor () -> Bool = { true },
         recheck: SuggestionRecheck? = nil,
         dismiss: (@MainActor () -> Void)? = nil
     ) {
@@ -390,6 +393,7 @@ struct ComposerAssistance {
         self.prepared = prepared
         self.request = request
         self.check = check
+        self.isCurrent = isCurrent
         self.recheck = recheck
         self.dismiss = dismiss
     }

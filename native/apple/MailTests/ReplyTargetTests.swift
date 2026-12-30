@@ -68,11 +68,18 @@ final class ReplyTargetTests: XCTestCase {
         let key = MailKey(accountId: editor.account.id, threadId: try XCTUnwrap(editor.replyThread))
         let visible = mail.messages
         let version = editor.writingVersion(for: visible)
+        let loading = editor.writingVersion(for: [])
+        XCTAssertFalse(version.sources.isEmpty)
+        XCTAssertTrue(loading.sources.isEmpty)
         let other = MailKey(accountId: "other", threadId: key.threadId)
         editor.observeReplyChanges(.init(keys: [other], version: 1, reset: false))
         XCTAssertEqual(editor.writingVersion(for: visible), version)
         editor.observeReplyChanges(.init(keys: [key], version: 2, reset: false))
-        XCTAssertNotEqual(editor.writingVersion(for: visible), version)
+        let pending = editor.writingVersion(for: visible)
+        XCTAssertNotEqual(pending.token, version.token)
+        XCTAssertEqual(pending.sources, version.sources)
+        XCTAssertNotEqual(editor.writingVersion(for: []).token, loading.token)
+        XCTAssertTrue(editor.writingVersion(for: []).sources.isEmpty)
         XCTAssertEqual(mail.messages, visible)
     }
 

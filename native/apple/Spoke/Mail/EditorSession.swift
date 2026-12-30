@@ -167,12 +167,20 @@ final class EditorSession: Identifiable {
         showTarget(nil)
     }
 
-    func writingVersion(for messages: [MailMessage]) -> String {
-        // A change notification can arrive while the reader still has the old messages.
+    struct WritingVersion: Equatable {
+        let revision: UInt64
+        let sources: String
+
+        // A change notification can arrive before the reader refreshes, even
+        // when there are no visible messages to use as an acceptance guard.
+        var token: String { "\(revision)|\(sources)" }
+    }
+
+    func writingVersion(for messages: [MailMessage]) -> WritingVersion {
         let visible = messages.lazy.filter {
             $0.accountId == self.account.id && $0.threadId == self.draft.threadId
         }.map { $0.id + "/" + $0.revision + "/" + ($0.contentVersion ?? "") }.joined(separator: "|")
-        return "\(replyVersion)|\(visible)"
+        return WritingVersion(revision: replyVersion, sources: visible)
     }
 
     #if os(macOS)
@@ -987,7 +995,7 @@ struct ComposeHost: View {
         try? await workspace.loadSideLists()
     }
 
-    private var writingVersion: String {
+    private var writingVersion: EditorSession.WritingVersion {
         session.writingVersion(for: workspace.messages)
     }
 
@@ -1001,10 +1009,11 @@ struct ComposeHost: View {
         let signatures = account.signature.isEmpty ? [] : [
             ComposerSignature(id: account.id, accountId: account.id, name: account.shortName, text: account.signature, isDefault: true)
         ]
-        let version = writingVersion
+        let context = writingVersion
+        let version = context.token
         let current: @MainActor () -> Bool = {
             guard workspace.editor === session, !session.busy, !session.inOutbox,
-                  version == writingVersion, session.reading == nil else { return false }
+                  context == writingVersion, session.reading == nil else { return false }
             let templates = workspace.enabledAI.contains(account.id)
             let deviceAllowed = workspace.deviceMailboxes.contains(account.id)
             let selected = selectedTool ?? (templates ? .templates : .device)
@@ -1147,8 +1156,9 @@ struct ComposeHost: View {
                 workspace.closeEditor(session.id)
             }
         }
-        // The list can also be empty for a moment. The engine makes sure of its own copy in any case.
-        .onChange(of: version) { old, new in
+        // Loading the reader or briefly clearing it during a refresh does
+        // not replace a preview. The engine rechecks its sources on use.
+        .onChange(of: context.sources) { old, new in
             guard !old.isEmpty, !new.isEmpty else { return }
             session.endpointWriter?.conversationChanged()
             session.pairedWriter?.conversationChanged()

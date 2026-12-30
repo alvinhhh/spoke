@@ -97,6 +97,14 @@ rustup target add x86_64-linux-android
   -Pandroid.testInstrumentationRunnerArguments.class=org.spoke.mail.SampleSmokeTest,org.spoke.mail.RecoverySmokeTest,org.spoke.mail.RecoveryProcessTest,org.spoke.mail.VaultTest,org.spoke.mail.FirstRunTest
 ```
 
+On an ARM64 emulator, use the same isolated test package with the ARM64 engine. Connect only the test emulator before running the suite.
+
+```sh
+../../scripts/build-rust.sh android
+./gradlew -Pspoke.emulatorTests=true -Pspoke.emulatorAbi=arm64-v8a :app:connectedDebugAndroidTest \
+  -Pandroid.testInstrumentationRunnerArguments.class=org.spoke.mail.SampleSmokeTest,org.spoke.mail.RecoverySmokeTest,org.spoke.mail.RecoveryProcessTest,org.spoke.mail.VaultTest,org.spoke.mail.FirstRunTest
+```
+
 With the writer build, include both `org.spoke.mail.IsolatedWriterTest` and `org.spoke.mail.SampleSmokeTest` in the instrumentation class list. `IsolatedWriterTest` checks missing and invalid input, process separation and idle cancellation. Model generation, cancellation during inference and the corrected-quote workflow are skipped unless `spokeTestModel=1` is set. With the [exact test model](../../docs/device-model.md#android) at `no_backup/spoke-test.litertlm` in the debug app's private directory, run:
 
 ```sh

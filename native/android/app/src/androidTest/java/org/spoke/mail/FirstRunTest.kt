@@ -22,8 +22,8 @@ class FirstRunTest {
         performImeAction()
     }
 
-    private fun awaitNode(matcher: SemanticsMatcher): SemanticsNodeInteraction {
-        screen.waitUntil(20_000) { screen.onAllNodes(matcher).fetchSemanticsNodes().size == 1 }
+    private fun awaitNode(step: String, matcher: SemanticsMatcher): SemanticsNodeInteraction {
+        screen.waitUntil(step, 20_000) { screen.onAllNodes(matcher).fetchSemanticsNodes().size == 1 }
         return screen.onNode(matcher)
     }
 
@@ -36,21 +36,21 @@ class FirstRunTest {
             val address = field("Email address")
             val incoming = field("Incoming server")
             val outgoing = field("Outgoing server")
-            awaitNode(address and isFocused()).assertIsDisplayed()
+            awaitNode("first email field", address and isFocused()).assertIsDisplayed()
             button("Continue").assertIsNotEnabled()
             screen.onNodeWithText("Try sample inbox").assertDoesNotExist()
 
             screen.onNode(address).submit("lee@studio")
-            awaitNode(address and SemanticsMatcher.keyIsDefined(SemanticsProperties.Error)).assertIsFocused()
+            awaitNode("incomplete address", address and SemanticsMatcher.keyIsDefined(SemanticsProperties.Error)).assertIsFocused()
             screen.onNode(address).submit("lee@studio.example")
-            awaitNode(incoming and isFocused()).submit("imap.studio.example")
-            awaitNode(outgoing and isFocused()).performTextReplacement("smtp.studio.example")
+            awaitNode("first incoming server", incoming and isFocused()).submit("imap.studio.example")
+            awaitNode("first outgoing server", outgoing and isFocused()).performTextReplacement("smtp.studio.example")
 
             activity.recreate()
-            awaitNode(incoming).assertTextContains("imap.studio.example")
+            awaitNode("servers after recreation", incoming).assertTextContains("imap.studio.example")
             screen.onNode(outgoing).assertTextContains("smtp.studio.example")
             button("Continue").assertIsEnabled().performClick()
-            awaitNode(field("App password"))
+            awaitNode("password review", field("App password"))
             screen.onNodeWithText("imap.studio.example").assertExists()
             screen.onNodeWithText("smtp.studio.example").assertExists()
             button("Connect").assertIsNotEnabled()
@@ -60,7 +60,7 @@ class FirstRunTest {
             val receive = field("Incoming app password")
             val send = field("Outgoing app password")
             val masked = SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString("••••••"))
-            awaitNode(receive).performScrollTo().performTextInput("test-a")
+            awaitNode("separate passwords", receive).performScrollTo().performTextInput("test-a")
             screen.onNode(receive).assert(masked)
             button("Connect").assertIsNotEnabled()
             screen.onNode(send).performScrollTo().performTextInput("test-b")
@@ -68,18 +68,18 @@ class FirstRunTest {
             button("Connect").assertIsEnabled()
 
             button("Edit servers").performScrollTo().performClick()
-            awaitNode(incoming).assertTextContains("imap.studio.example")
+            awaitNode("edit servers with split passwords", incoming).assertTextContains("imap.studio.example")
             button("Continue").performClick()
             val empty = SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString(""))
-            awaitNode(receive).assert(empty)
+            awaitNode("passwords after editing servers", receive).assert(empty)
             screen.onNode(send).assert(empty)
             button("Connect").assertIsNotEnabled()
 
             button("Edit servers").performScrollTo().performClick()
-            awaitNode(incoming).assertTextContains("imap.studio.example")
+            awaitNode("second server edit", incoming).assertTextContains("imap.studio.example")
             button("Edit").performScrollTo().performClick()
-            awaitNode(address and isFocused()).submit("jo@other.example")
-            awaitNode(incoming and isFocused()).assert(empty)
+            awaitNode("change address", address and isFocused()).submit("jo@other.example")
+            awaitNode("new mailbox servers", incoming and isFocused()).assert(empty)
             screen.onNode(outgoing).assert(empty)
             screen.onNodeWithText("imap.studio.example").assertDoesNotExist()
             screen.onNodeWithText("smtp.studio.example").assertDoesNotExist()

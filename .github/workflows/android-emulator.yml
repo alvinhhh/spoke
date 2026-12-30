@@ -61,22 +61,39 @@ jobs:
           scripts/build-rust.sh android-emulator
           test -s target/x86_64-linux-android/release/libspoke.so
       - name: Test account setup, encrypted mail, drafts, scheduled sends and Android Keystore
+        id: device_tests
         working-directory: native/android
         run: |
           ./gradlew --no-daemon --max-workers=2 -Pspoke.emulatorTests=true :app:pixelApi35DebugAndroidTest \
             -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect \
             -Pandroid.testInstrumentationRunnerArguments.class=org.spoke.mail.SampleSmokeTest,org.spoke.mail.RecoverySmokeTest,org.spoke.mail.RecoveryProcessTest,org.spoke.mail.VaultTest,org.spoke.mail.FirstRunTest
+      - name: Check device test results
+        if: success() || (failure() && steps.device_tests.outcome == 'failure')
+        working-directory: native/android
+        run: |
           python3 - <<'PY'
+          import re
           from pathlib import Path
           from xml.etree import ElementTree
           results = Path("app/build/emulator/outputs/androidTest-results")
           passed = set()
+          failed = 0
           for report in results.rglob("TEST-*.xml"):
               for test in ElementTree.parse(report).iter("testcase"):
-                  if not any(test.find(tag) is not None for tag in ("failure", "error", "skipped")):
+                  failure = test.find("failure")
+                  if failure is None:
+                      failure = test.find("error")
+                  if failure is not None:
+                      failed += 1
+                      # Keep the helper and its caller. Failure text can contain field values.
+                      frames = re.findall(r"org\.spoke\.mail\.\w+Test[\w.$]*\((\w+Test\.kt:\d+)\)", "".join(failure.itertext()))
+                      if frames:
+                          print("Instrumented test failed at " + " in ".join(frames[:2]))
+                  elif test.find("skipped") is None:
                       passed.add(test.get("name"))
           required = {
               "manualSetupSurvivesRecreationAndResetsForAnotherAddress",
+              "replyAndForwardUseTheMessageOnScreen",
               "draftAndScheduledSendSurviveAKilledProcessWithoutDuplicates",
               "deliveryDeadlinesSurviveReopenAndCancelIndependently",
               "restoredDeadlineEnqueuesOneNetworkWake",
@@ -85,6 +102,8 @@ jobs:
               "pagedInboxUndoAndDraftReopen",
               "aSecretOnlyOpensForItsOwnMailbox",
           }
+          if failed:
+              raise SystemExit(f"{failed} instrumented tests failed")
           if required - passed:
               raise SystemExit(f"Missing passing instrumented tests: {sorted(required - passed)}")
           print(f"{len(passed)} distinct instrumented tests passed.")

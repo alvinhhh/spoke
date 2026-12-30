@@ -22,6 +22,11 @@ val msSignature = providers.gradleProperty("spoke.microsoftSignature").orNull.or
 val distribution = providers.gradleProperty("spoke.distribution").orNull?.toBooleanStrict() ?: false
 val directTest = providers.gradleProperty("spoke.directTest").orNull?.toBooleanStrict() ?: false
 val emulatorTests = providers.gradleProperty("spoke.emulatorTests").orNull?.toBooleanStrict() ?: false
+val emulatorAbi = providers.gradleProperty("spoke.emulatorAbi").orNull
+require(emulatorAbi == null || emulatorTests && emulatorAbi in setOf("x86_64", "arm64-v8a")) {
+    "Use spoke.emulatorAbi only with emulatorTests and an x86_64 or arm64-v8a test device."
+}
+val engineAbi = emulatorAbi ?: if (emulatorTests) "x86_64" else "arm64-v8a"
 if (emulatorTests) {
     require(!distribution && !probing && !benchmarking && !directTest && !withWriter &&
         !googleRegistered && msClient.isEmpty() && msSignature.isEmpty()) {
@@ -69,7 +74,7 @@ android {
         versionName = "1.0.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // The engine is built for this ABI only. Other devices refuse the APK instead of opening it without an engine.
-        ndk { abiFilters += if (emulatorTests) "x86_64" else "arm64-v8a" }
+        ndk { abiFilters += engineAbi }
         buildConfigField("boolean", "GOOGLE_REGISTERED", "$googleRegistered")
         buildConfigField("String", "MS_CLIENT", "\"$msClient\"")
         buildConfigField("String", "MS_SIGNATURE", "\"$msSignature\"")
@@ -85,7 +90,7 @@ android {
     }
     packaging.resources.excludes += setOf("META-INF/DEPENDENCIES", "META-INF/INDEX.LIST")
     testOptions.unitTests.isIncludeAndroidResources = true
-    if (emulatorTests) {
+    if (emulatorTests && engineAbi == "x86_64") {
         testOptions.managedDevices.localDevices.create("pixelApi35") {
             device = "Pixel 2"
             apiLevel = 35
@@ -171,10 +176,11 @@ val cargoJni = tasks.register<Sync>("copyCargoJni") {
 }
 if (emulatorTests) {
     androidComponents.beforeVariants { if (it.buildType != "debug") it.enable = false }
-    val library = rootProject.file("../../target/x86_64-linux-android/release/libspoke.so")
+    val arch = if (engineAbi == "arm64-v8a") "aarch64" else "x86_64"
+    val library = rootProject.file("../../target/$arch-linux-android/release/libspoke.so")
     val emulatorJni = tasks.register<Sync>("copyEmulatorJni") {
         inputs.file(library)
-        from(library) { into("x86_64") }
+        from(library) { into(engineAbi) }
         into(layout.buildDirectory.dir("generated/emulatorJni"))
     }
     android.sourceSets["main"].jniLibs.setSrcDirs(listOf(emulatorJni.map { it.destinationDir }))

@@ -274,18 +274,18 @@ public sealed record ReplySource([property: JsonRequired] Message Message, [prop
     {
         <= 0 => "", 1 => "1 newer message in this conversation", _ => $"{Newer} newer messages in this conversation"
     };
+    private static string Count(int count, string when) => $"{count} {when} " + (count == 1 ? "message" : "messages");
+
     [JsonIgnore] public string ConversationLabel => (Earlier, Newer) switch
     {
-        (> 0, > 0) => $"Conversation · {Earlier} earlier, {Newer} newer",
-        (> 0, _) => $"Conversation · {Earlier} earlier",
-        (_, > 0) => $"Conversation · {Newer} newer",
-        _ => "Conversation"
+        (> 0, 0) => "Show " + Count(Earlier, "earlier"),
+        (0, > 0) => "Show " + Count(Newer, "newer"),
+        _ => "Show conversation"
     };
     [JsonIgnore] public string ConversationHelp
     {
         get
         {
-            static string Count(int count, string when) => $"{count} {when} " + (count == 1 ? "message" : "messages");
             var counts = (Earlier, Newer) switch
             {
                 (> 0, > 0) => $"{Count(Earlier, "earlier")} and {Count(Newer, "newer")}. ",

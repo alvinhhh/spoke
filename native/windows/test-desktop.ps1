@@ -745,7 +745,7 @@ function Assert-WorkReply([string] $DraftSubject, [string] $DraftBody) {
     }
     if ($script:ui.AreaHolds('Message being answered', [string[]] ('USD 800'))) { throw 'The first estimate also shows above the reply.' }
     Wait-Until 'the reply header actions' $StepSeconds {
-        $script:ui.Shows($button, 'Hide original') -and $script:ui.Shows($button, 'Show conversation') -and
+        $script:ui.Shows($button, 'Hide original') -and $script:ui.Shows($button, 'Show 1 earlier message') -and
             $script:ui.Shows($button, 'Add Cc and Bcc')
     }
     # Both stay in the toolbar. Schedule is named in full even when it shows only its icon.
@@ -843,6 +843,12 @@ function Test-ReplySources {
     Wait-Until 'both prices from Subject' $StepSeconds { $script:ui.ComparesQuotes($conversation) }
     Wait-Until 'Esc from the conversation' $StepSeconds { $script:ui.Escape($conversation) }
     Wait-Until 'focus back in Subject' $StepSeconds { $script:ui.FocusedEdit('Subject', "Re: $subject") }
+    Wait-Until 'Ctrl+Shift+H on the draft close button' $StepSeconds { $script:ui.ConversationFromClose() }
+    Wait-Until 'conversation with the close button hidden' $StepSeconds {
+        $script:ui.ComparesQuotes($conversation) -and $script:ui.CanReturnToDraft()
+    }
+    Wait-Until 'Esc after opening history from the close button' $StepSeconds { $script:ui.Escape($conversation) }
+    Wait-Until 'Subject still focused' $StepSeconds { $script:ui.FocusedEdit('Subject', "Re: $subject") }
     Wait-Until 'focus in To' $StepSeconds { $script:ui.FocusReplyField('To') }
     Wait-Until 'original from To' $StepSeconds { $script:ui.ReplyShortcut($false, 'To') }
     Wait-Until 'corrected price from To' $StepSeconds { $script:ui.AreaHolds($original, $corrected) }
@@ -851,10 +857,11 @@ function Test-ReplySources {
     Wait-Until 'focus in the reply body' $StepSeconds { $script:ui.FocusReplyField('Message') }
 
     # One step from the reply to both quotes.
-    Wait-Until 'the button that shows the conversation' $StepSeconds { $script:ui.Press('Show conversation') }
+    Wait-Until 'the button that shows the conversation' $StepSeconds { $script:ui.Press('Show 1 earlier message') }
     Wait-Until 'the two quote previews above the draft' $StepSeconds {
         $script:ui.ComparesQuotes($conversation) -and $script:ui.ReplyBelow($conversation)
     }
+    Wait-Until 'one way back to the draft' $StepSeconds { $script:ui.CanReturnToDraft() }
     Save-Screenshot 'conversation'
     # The file opens from the comparison, and closing it leaves both quotes and the draft in place.
     Wait-Until 'the file of the corrected quote' $StepSeconds { $script:ui.Press('Preview print-quote.txt') }
@@ -901,9 +908,9 @@ function Assert-BackInReply([string] $Area) {
     }
 }
 
-# Back saves edits and leaves an untouched reply out of Drafts.
-function Close-Reply {
-    Wait-Until 'the button that closes the reply' $StepSeconds { $script:ui.Press('Back') }
+function Close-Reply([switch] $Saved) {
+    $label = if ($Saved) { 'Save and close' } else { 'Close' }
+    Wait-Until "the reply action $label" $StepSeconds { $script:ui.Press($label, 'CloseComposer') }
     Wait-Until 'the reply to close' $StepSeconds { $script:ui.Absent($edit, 'Message') }
     Wait-Until 'the quote to come back' $StepSeconds {
         $script:ui.Shows($button, 'Back to the list') -and $script:ui.Shows($text, 'Maya Patel <maya@paper.example>')
@@ -944,7 +951,7 @@ function Test-InboxDraft([string] $DraftSubject, [string] $DraftBody) {
         $script:ui.RowSelected([string[]] @('Open draft')) -and $script:ui.Press('Run')
     }
     Assert-WorkReply $DraftSubject $DraftBody
-    Wait-Until 'Back from the inbox draft' $StepSeconds { $script:ui.Press('Back') }
+    Wait-Until 'Save and close the inbox draft' $StepSeconds { $script:ui.Press('Save and close', 'CloseComposer') }
     Wait-Until 'the selected inbox row after closing the draft' $StepSeconds {
         $script:ui.Absent($edit, 'Message') -and $script:ui.Absent($button, 'Back to the list') -and
             $script:ui.RowSelected($saved) -and $script:ui.FocusedQuote($false, $saved)
@@ -1065,7 +1072,7 @@ function Test-SendAndDone([string] $DraftSubject, [string] $DraftBody) {
     Wait-Until 'the original text to be saved again' $StepSeconds {
         $script:ui.WriteQuoteDraft($DraftSubject, $DraftBody) -and $script:ui.Shows($text, 'Draft saved')
     }
-    Wait-Until 'Back from the withdrawn reply' $StepSeconds { $script:ui.Press('Back') }
+    Wait-Until 'Save and close the withdrawn reply' $StepSeconds { $script:ui.Press('Save and close', 'CloseComposer') }
     Wait-Until 'the unchanged Work conversation in the sample inbox' $StepSeconds {
         $script:ui.Absent($edit, 'Message') -and $script:ui.ShowsParts($row, $quote) -and
             $script:ui.RowAbsent($queuedQuote) -and (Test-CombinedScope)
@@ -1162,7 +1169,7 @@ function Test-SavedDraftReturn([string] $DraftSubject, [string] $DraftBody) {
     Wait-Until 'the original draft text to be saved again' $StepSeconds {
         $script:ui.WriteQuoteDraft($DraftSubject, $DraftBody) -and $script:ui.Shows($text, 'Draft saved')
     }
-    Wait-Until 'Back from the restored draft' $StepSeconds { $script:ui.Press('Back') }
+    Wait-Until 'Save and close the restored draft' $StepSeconds { $script:ui.Press('Save and close', 'CloseComposer') }
     Send-SpokeKeys 'j' -OnRow $draft
     Send-SpokeKeys '{DELETE}' -OnRow $other -KeepDraft $draft
     Wait-Until 'only the Work draft left in Drafts' $StepSeconds {
@@ -1194,7 +1201,7 @@ function Test-OpenConversationDraft {
         $script:ui.WriteQuoteDraft($draftSubject, $draftBody)
     }
     Wait-Until 'the quote draft to be saved' $StepSeconds { $script:ui.Shows($text, 'Draft saved') }
-    Close-Reply
+    Close-Reply -Saved
     Wait-Until 'Open draft on the original quote in the reader' $StepSeconds {
         $script:ui.Shows($text, $subject) -and $script:ui.Press('Open draft', 'OpenConversationDraft')
     }
@@ -1228,7 +1235,7 @@ function Test-OpenConversationDraft {
             $script:ui.ReplyBelow('Message being answered')
     }
     Test-QueuedReply $draftSubject $draftBody
-    Close-Reply
+    Close-Reply -Saved
 
     Test-InboxDraft $draftSubject $draftBody
     Write-Output 'Passed: the cold inbox palette opens the saved Work reply and Back returns to its row.'
@@ -1252,7 +1259,7 @@ function Test-OpenConversationDraft {
     Assert-WorkReply $draftSubject $draftBody
     Save-Screenshot 'reopened-draft'
     Test-SnippetInsertion $draftSubject $draftBody
-    Close-Reply
+    Close-Reply -Saved
 }
 
 function Test-SnippetInsertion([string] $DraftSubject, [string] $DraftBody) {

@@ -40,6 +40,8 @@ public sealed class DraftSession(Mail mail, Draft draft, string sender, bool sto
     private readonly string openedId = draft.Id, openedTo = draft.To, openedCc = draft.Cc;
     private readonly string openedAccount = draft.AccountId;
     private readonly string? openedThread = draft.ThreadId;
+    public string CloseLabel => Stored || Dirty ? "Save and close" : "Close";
+
     public string SendLabel(bool andDone = false) =>
         (Current.SendAt == null ? "Send" : "Schedule") + (andDone ? " & Done" : "");
 

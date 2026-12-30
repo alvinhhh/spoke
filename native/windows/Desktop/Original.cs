@@ -70,7 +70,6 @@ internal sealed partial class Workspace
         open.HistoryRefresh = reload;
         reader.Children.Clear();
         reader.Children.Add(Column(0, note, reload, content));
-        open.ShowHistory(true);
         // Opening history puts the focus on the page. A thin frame still shows that without outweighing the messages.
         if (!new Windows.UI.ViewManagement.AccessibilitySettings().HighContrast)
             (reading.FocusVisualPrimaryThickness, reading.FocusVisualSecondaryThickness) = (new(1), new(0));
@@ -79,6 +78,9 @@ internal sealed partial class Workspace
         // button stays available even if reading the first page takes a while.
         _ = Run(load);
         Enter(reading);
+        // Move focus before hiding Close or Hide original. Otherwise WinUI
+        // can focus a different editor field and change where Escape returns.
+        open.ShowHistory(true);
         reading.ChangeView(null, 0, null, true);
         return Task.CompletedTask;
     }

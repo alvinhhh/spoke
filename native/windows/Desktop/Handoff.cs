@@ -58,7 +58,12 @@ internal sealed partial class Workspace
             handoffs.Finish(source);
             handingOff = false;
             if (!finishing) open.Pane.IsEnabled = true;
-            if (here) Enter(open.Body);
+            if (here)
+            {
+                // Preview can save a previously untouched reply without an editor change.
+                open.RefreshClose();
+                Enter(open.Body);
+            }
             if (here && ended != null) Notify($"{ended} " + outcome switch
             {
                 HandoffOutcome.Read => "Your session already has the conversation. Ending didn’t take it back.",

@@ -781,6 +781,22 @@ public sealed class SpokeTestWindow
             ReplyChord("Message", 0x0D);
     }
 
+    public bool ConversationFromClose()
+    {
+        return Try(delegate
+        {
+            var root = automation.ElementFromHandle(window);
+            var close = Find(root, Button, n => true, true, "CloseComposer");
+            if (close == null) return false;
+            if (!(bool)close.GetCurrentPropertyValue(HasKeyboardFocus))
+            {
+                close.SetFocus();
+                return false;
+            }
+            return ControlShift(close, 'H');
+        });
+    }
+
     private bool ReplyChord(string field, ushort key)
     {
         return Try(delegate
@@ -789,11 +805,16 @@ public sealed class SpokeTestWindow
             if (editor == null) return false;
             var box = Find(editor, Edit, n => n == field, true);
             if (box == null) return false;
-            return SendKeys(box, new[] {
-                new Input { Type = 1, Key = 0x11 }, new Input { Type = 1, Key = 0x10 },
-                new Input { Type = 1, Key = key }, new Input { Type = 1, Key = key, Flags = 2 },
-                new Input { Type = 1, Key = 0x10, Flags = 2 }, new Input { Type = 1, Key = 0x11, Flags = 2 }
-            });
+            return ControlShift(box, key);
+        });
+    }
+
+    private bool ControlShift(IUIAutomationElement target, ushort key)
+    {
+        return SendKeys(target, new[] {
+            new Input { Type = 1, Key = 0x11 }, new Input { Type = 1, Key = 0x10 },
+            new Input { Type = 1, Key = key }, new Input { Type = 1, Key = key, Flags = 2 },
+            new Input { Type = 1, Key = 0x10, Flags = 2 }, new Input { Type = 1, Key = 0x11, Flags = 2 }
         });
     }
 
@@ -845,7 +866,7 @@ public sealed class SpokeTestWindow
             if (editor == null) return false;
             var draft = (double[])editor.GetCurrentPropertyValue(BoundingRectangle);
             double right = 0;
-            foreach (var label in new[] { "Show conversation", "Preview print-quote.txt", "Save print-quote.txt", "Hide original" })
+            foreach (var label in new[] { "Show 1 earlier message", "Preview print-quote.txt", "Save print-quote.txt", "Hide original" })
             {
                 var button = Find(Button, n => n == label, true);
                 if (button == null) return false;
@@ -943,6 +964,16 @@ public sealed class SpokeTestWindow
             }
             Problem = "The conversation does not have focus.";
             return false;
+        });
+    }
+
+    public bool CanReturnToDraft()
+    {
+        return Try(delegate
+        {
+            var root = automation.ElementFromHandle(window);
+            return Find(root, Button, n => n == "Back to draft", true) != null &&
+                Find(root, Button, n => true, false, "CloseComposer") == null;
         });
     }
 

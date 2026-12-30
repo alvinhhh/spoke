@@ -45,6 +45,7 @@ internal static class DraftSessionTests
         ("Send & Done approval stays with one account and tracking choice", () => MissingReviewScope(true)),
         ("lost send response prevents a second send", () => LostSend(false)),
         ("lost Send & Done response prevents a second send", () => LostSend(true)),
+        ("closing a reply names what happens to the draft", CloseAction),
         ("an empty reply is told from a written one", EmptyReply),
         ("a refused empty reply stays editable", RefusedEmptyReply),
         ("discarded draft stays closed", Closed),
@@ -924,6 +925,26 @@ internal static class DraftSessionTests
                 engine.Calls.Select(c => c.Op).SequenceEqual([op, "openDraft"]),
                 "No retry or recovery copy after an ambiguous send and " + result);
         }
+    }
+
+    private static async Task CloseAction()
+    {
+        var engine = new Recorder(new Script().On("save", r => Sent(r)));
+        await using var mail = new Mail(engine);
+        var reply = Letter with { Revision = 0, ThreadId = "quote", Body = "" };
+        var editor = new DraftSession(mail, reply, Sender);
+        That(editor.CloseLabel == "Close" && !editor.Stored && !editor.Dirty, "A new reply closes without saving");
+        editor.Edit(d => d with { Body = "Tuesday" });
+        That(editor.CloseLabel == "Save and close" && editor.Dirty, "Save the edit on close");
+        await editor.Flush();
+        That(editor.CloseLabel == "Save and close" && editor.SavedInStore, "Autosave keeps the same close action");
+        editor.Edit(d => d with { Body = "" });
+        That(editor.CloseLabel == "Save and close", "Clearing the body is still an edit");
+        var stored = new DraftSession(mail, reply, Sender, stored: true);
+        That(stored.CloseLabel == "Save and close", "An opened draft can have revision zero");
+        var preview = new DraftSession(mail, reply with { Id = "second" }, Sender);
+        await preview.Save();
+        That(preview.CloseLabel == "Save and close" && preview.SavedInStore, "Preview can save an unedited reply");
     }
 
     private static Task EmptyReply()

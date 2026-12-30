@@ -15,7 +15,7 @@ internal sealed partial class Workspace
 {
     private sealed record Editing(DraftSession Session, Account Account, Entry? Origin, ScrollViewer Pane, Grid Layout, TextBox Body,
         StackPanel Trouble, DispatcherTimer Autosave, Action ShowDetails, InfoBar ModelProgress, Action ShowChoices, InfoBar SenderNote,
-        Border Space, TextBox Subject, Action<bool> NameOriginal, Action<ReplySource?> NameConversation, Action<bool> ShowHistory, TextBlock State,
+        Border Space, TextBox Subject, Action<bool> NameOriginal, Action<ReplySource?> NameConversation, Action<bool> ShowHistory, Action RefreshClose, TextBlock State,
         InfoBar FileProgress, Grid Sources, Border SourceFile, Action<bool> AddCopies)
     {
         public TextBox? LastField { get; set; }
@@ -269,52 +269,43 @@ internal sealed partial class Workspace
         conversation.Content = conversationFace;
         var sourceFile = new Border { HorizontalAlignment = HorizontalAlignment.Right };
         bool showingHistory = false;
-        var close = IconButton("\uE72B", "Back", "Esc");
-        var backFace = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        var backText = Theme.Text("Back");
-        var backKey = Theme.Text("Esc", Theme.Secondary);
-        backText.VerticalAlignment = backKey.VerticalAlignment = VerticalAlignment.Center;
-        backFace.Children.Add(Theme.Icon("\uE72B"));
-        backFace.Children.Add(backText);
-        backFace.Children.Add(backKey);
-        close.Content = backFace;
+        var close = IconButton("\uE8BB", session.CloseLabel, "Esc");
+        AutomationProperties.SetAutomationId(close, "CloseComposer");
+        var closeFace = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var closeText = Theme.Text("");
+        var closeKey = Theme.Text("Esc", Theme.Secondary);
+        closeText.VerticalAlignment = closeKey.VerticalAlignment = VerticalAlignment.Center;
+        closeFace.Children.Add(Theme.Icon("\uE8BB"));
+        closeFace.Children.Add(closeText);
+        closeFace.Children.Add(closeKey);
+        close.Content = closeFace;
         close.Width = double.NaN;
         close.MinWidth = 40;
         close.Padding = new(8, 0, 8, 0);
         close.Click += async (_, _) => await Run(showingHistory ? ShowConversation : SaveAndClose);
-        // Back follows Esc. While reading the conversation, return to the
-        // open draft first. Untouched new messages leave no draft behind.
-        string? backHint = null;
-        void HintClose()
+        void RefreshClose()
         {
-            string hint = showingHistory ? "Return to the draft" :
-                !session.Stored && !session.Dirty ? "Close without saving an empty draft" : "Save and close";
-            if (backHint == hint) return;
-            backHint = hint;
-            ToolTipService.SetToolTip(close, Hint(hint, "Esc"));
-            AutomationProperties.SetHelpText(close, hint);
+            var label = session.CloseLabel;
+            if (closeText.Text == label) return;
+            closeText.Text = label;
+            Name(close, label, "Esc");
         }
         ReplySource? sourceInfo = null;
         void NameConversation(ReplySource? source)
         {
             sourceInfo = source;
-            var label = showingHistory ? "Back to draft" : source switch
-            {
-                { Earlier: > 0, Newer: 0 } => source.Earlier == 1 ? "1 earlier message" : $"{source.Earlier} earlier messages",
-                { Earlier: 0, Newer: > 0 } => source.Newer == 1 ? "1 newer message" : $"{source.Newer} newer messages",
-                _ => source?.ConversationLabel ?? "Conversation"
-            };
+            var label = showingHistory ? "Back to draft" : source?.ConversationLabel ?? "Show conversation";
             if (conversationText.Text == label) return;
             conversationText.Text = label;
             var help = showingHistory ? "Return to the reply." : source?.ConversationHelp ?? "Opens the conversation, newest first.";
-            Name(conversation, showingHistory ? "Back to draft" : "Show conversation", showingHistory ? "Esc" : "Ctrl+Shift+H");
+            Name(conversation, label, showingHistory ? "Esc" : "Ctrl+Shift+H");
             AutomationProperties.SetHelpText(conversation, help);
             ToolTipService.SetToolTip(conversation, Hint(help, showingHistory ? "Esc" : "Ctrl+Shift+H"));
         }
         void ShowHistory(bool show)
         {
             showingHistory = show;
-            HintClose();
+            close.Visibility = Shown(!show);
             sourceFile.Visibility = Shown(!show && reading.Visibility == Visibility.Visible);
             threadIcon.Glyph = show ? "\uE72B" : "\uE8F2";
             original.Visibility = Shown(!show);
@@ -393,8 +384,8 @@ internal sealed partial class Workspace
         form.SizeChanged += (_, e) =>
         {
             double width = (e.NewSize.Width + 2 * gutter) / display.TextScaleFactor;
-            backKey.Visibility = Shown(width >= 620);
-            backText.Visibility = Shown(width >= 440);
+            closeKey.Visibility = Shown(width >= 720);
+            closeText.Visibility = Shown(width >= 480);
             bool small = width < 500;
             if (small != (copies.Content is FontIcon)) copies.Content = small ? Theme.Icon("") : "Cc, Bcc";
         };
@@ -577,7 +568,7 @@ internal sealed partial class Workspace
         bool? wasEmpty = null, wasJoined = null;
         void AllowSend()
         {
-            HintClose();
+            RefreshClose();
             if (sendText.Text != session.SendLabel())
             {
                 sendText.Text = session.SendLabel();
@@ -678,7 +669,7 @@ internal sealed partial class Workspace
         space.SizeChanged += (_, _) => FitOriginal();
         AutomationProperties.SetName(pane, "Message editor");
         var editing = composer = new(session, account, origin, pane, layout, body, trouble, autosave, ShowDetails, progress, showChoices, senderNote,
-            space, subject, NameOriginal, NameConversation, ShowHistory, state, fileProgress, sources, sourceFile, AddCopies);
+            space, subject, NameOriginal, NameConversation, ShowHistory, RefreshClose, state, fileProgress, sources, sourceFile, AddCopies);
         foreach (var field in new[] { to, cc, bcc, subject, body })
             field.GotFocus += (_, _) => editing.LastField = field;
         if (card) readerPane.Children.Insert(readerPane.Children.IndexOf(reading), sources);

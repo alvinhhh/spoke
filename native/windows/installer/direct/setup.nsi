@@ -20,7 +20,7 @@ VIAddVersionKey "ProductName" "Spoke"
 VIAddVersionKey "ProductVersion" "${VERSION}"
 VIAddVersionKey "FileVersion" "${VERSION}.0"
 VIAddVersionKey "FileDescription" "Spoke Setup"
-VIAddVersionKey "LegalCopyright" "Spoke contributors"
+VIAddVersionKey "LegalCopyright" "Copyright © 2026 Spoke contributors"
 
 !include LogicLib.nsh
 !include WinVer.nsh

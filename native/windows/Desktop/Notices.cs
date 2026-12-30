@@ -33,7 +33,7 @@ internal sealed partial class Workspace
                 if (text.Length == 0) throw new IOException();
                 var box = new TextBox
                 {
-                    Text = text, IsReadOnly = true, AcceptsReturn = true,
+                    Text = $"{App.CopyrightNotice}\r\n\r\n{text}", IsReadOnly = true, AcceptsReturn = true,
                     TextWrapping = TextWrapping.Wrap, MaxLength = 0,
                     HorizontalAlignment = HorizontalAlignment.Stretch,
                     VerticalAlignment = VerticalAlignment.Stretch

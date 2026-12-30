@@ -13,6 +13,9 @@ namespace Spoke.Desktop;
 // The XAML compiler normally writes this. The app has no XAML files, so it is written here.
 internal sealed partial class App : Application, IXamlMetadataProvider
 {
+    internal static string CopyrightNotice =>
+        typeof(App).Assembly.GetCustomAttribute<AssemblyCopyrightAttribute>()!.Copyright;
+
     private Window? window;
     // Created on first use, because WinUI can ask while the base constructor is still running.
     private XamlControlsXamlMetaDataProvider? controls;

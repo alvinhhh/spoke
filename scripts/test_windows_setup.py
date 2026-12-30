@@ -36,6 +36,15 @@ class WindowsSetupTests(unittest.TestCase):
         cls.project = (DESKTOP / "Spoke.Desktop.csproj").read_text(encoding="utf-8")
         cls.theme = (DESKTOP / "Theme.cs").read_text(encoding="utf-8")
 
+    def test_installer_and_app_display_the_same_copyright_notice(self):
+        copyright_notice = ET.fromstring(self.project).findtext(".//Copyright")
+        self.assertEqual(copyright_notice, "Copyright © 2026 Spoke contributors")
+        setup = (DESKTOP.parent / "installer/direct/setup.nsi").read_text(encoding="utf-8")
+        self.assertIn(f'VIAddVersionKey "LegalCopyright" "{copyright_notice}"', setup)
+        self.assertIn("GetCustomAttribute<AssemblyCopyrightAttribute>()", self.app)
+        self.assertIn("App.CopyrightNotice", self.settings)
+        self.assertIn("App.CopyrightNotice", (DESKTOP / "Notices.cs").read_text(encoding="utf-8"))
+
     def test_configured_providers_are_outlined_peers(self):
         for provider, label, mark in (("Gmail", "Google", "GoogleSignIn.png"), ("Graph", "Microsoft", "Microsoft.svg")):
             self.assertIn(f"if (route.Offers(Provider.{provider}, all))", self.form)

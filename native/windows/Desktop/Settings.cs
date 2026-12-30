@@ -81,6 +81,7 @@ internal sealed partial class Workspace
             page.Children.Add(section);
         }
         page.Children.Add(Column(4, Theme.Text("About", Theme.Strong),
+            Theme.Text(App.CopyrightNotice, Theme.Secondary),
             HelpLinks(Action("Third-party notices", ShowNotices, quiet: true))));
         var focused = MailShown ? null : FocusedSetting();
         double offset = MailShown ? 0 : settings.VerticalOffset;

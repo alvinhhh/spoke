@@ -361,6 +361,7 @@ internal sealed partial class Workspace
     {
         var rows = Targets;
         var check = CheckSelection(rows);
+        var restoreFocus = CaptureMailFocus();
         var readerTarget = ReaderTarget(rows);
         Func<Task> ReaderChoice(Func<Task> run) => () =>
         {
@@ -383,7 +384,7 @@ internal sealed partial class Workspace
             ("Writing style…", "", () => OpenTool(ShowStyle)), ("Prepared replies…", "", () => OpenTool(ShowPreparedReplies)),
             ("Next message", "J", () => Navigate(1)), ("Previous message", "K", () => Navigate(-1)),
             ("Back", "Esc", () => StepBack()?.Invoke() ?? Task.CompletedTask), ("Next area of the window", "F6", Do(() => NextPane(false))),
-            ("Search", "/ or Ctrl+F", OpenSearch), ("Search filters…", "", ChooseFilters), ("Save this search…", "", SaveSearch),
+            ("Search", "/ or Ctrl+F", OpenSearch), ("Search filters…", "", () => ChooseFilters(restoreFocus)), ("Save this search…", "", SaveSearch),
             (look.ReadingPane ? "Hide reading pane" : "Show reading pane", "P", TogglePane),
             ("Refresh", "F5", Refresh), ("Settings", "Ctrl+,", ShowSettings)
         };
@@ -552,7 +553,8 @@ internal sealed partial class Workspace
         Filter();
         Steer(filter, choices);
         await Show(form);
-        if (chosen != null && check()) await chosen();
+        if (chosen == null) restoreFocus?.Invoke();
+        else if (check()) await chosen();
     }
 
     // The arrow keys move the selection of a list while the focus stays in the field that filters it.

@@ -224,7 +224,30 @@ internal sealed partial class Workspace
         if (scope == SearchMailbox) Notify("Search saved.");
     }
 
-    private async Task ChooseFilters()
+    // A second dialog opened by the palette can leave focus on the closed
+    // palette's parent. Remember the keyboard cursor before either dialog opens.
+    private Action? CaptureMailFocus()
+    {
+        var key = FocusedRow?.Key;
+        bool field = searching && HasFocus(search);
+        if (!field && key == null) return null;
+        // Undo can restore a selection quietly while the dialog is open.
+        var selection = list.SelectedItems.OfType<Entry>().Select(row => row.Key).ToHashSet();
+        var origin = (SearchMailbox, place, Query, searching, results.Generation, results.SelectionVersion, composer);
+        return () =>
+        {
+            if (closing || dialog != null || !MailShown || OverlayOpen || listPane.Visibility != Visibility.Visible ||
+                origin != (SearchMailbox, place, Query, searching, results.Generation, results.SelectionVersion, composer)) return;
+            if (field) Enter(search);
+            else if (selection.SetEquals(list.SelectedItems.OfType<Entry>().Select(item => item.Key)) &&
+                     Rows.FirstOrDefault(item => item.Key == key) is Entry row)
+                FocusList(row, tryRealized: true);
+        };
+    }
+
+    private Task ChooseFilters() => ChooseFilters(CaptureMailFocus());
+
+    private async Task ChooseFilters(Action? restoreFocus)
     {
         var scope = SearchMailbox;
         TextBox from = Input("From"), to = Input("To"), subject = Input("Subject"), words = Input("Contains");
@@ -323,7 +346,13 @@ internal sealed partial class Workspace
         _ = Run(OfferDescription);
         try
         {
-            if (await answer != ContentDialogResult.Primary || !Current()) return;
+            var result = await answer;
+            if (!Current()) return;
+            if (result != ContentDialogResult.Primary)
+            {
+                restoreFocus?.Invoke();
+                return;
+            }
         }
         finally
         {

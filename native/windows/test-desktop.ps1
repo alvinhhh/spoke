@@ -492,8 +492,8 @@ function Test-DoneShortcut([bool] $Visible) {
     } catch [System.Windows.Automation.ElementNotAvailableException] { return $false }
 }
 
-function Test-SearchAndReturn {
-    Send-SpokeKeys '^k' -OnRow $quote
+function Test-DismissFilters([string[]] $ExpectedRow) {
+    Send-SpokeKeys '^k' -OnRow $ExpectedRow
     Send-SpokeKeys 'search filters' -InPalette
     Wait-Until 'Search filters in the palette' $StepSeconds {
         $script:ui.RowSelected([string[]] @('Search filters'))
@@ -503,8 +503,21 @@ function Test-SearchAndReturn {
         $script:ui.Shows($edit, 'From') -and $script:ui.Press('Cancel')
     }
     Wait-Until 'the selected message after dismissing filters' $StepSeconds {
-        $script:ui.Absent($button, 'Close search') -and $script:ui.RowSelected($quote) -and
-            $script:ui.FocusedQuote($false, $quote)
+        $script:ui.Absent($button, 'Close search') -and $script:ui.RowSelected($ExpectedRow) -and
+            $script:ui.FocusedQuote($false, $ExpectedRow)
+    }
+}
+
+function Test-SearchAndReturn {
+    Test-DismissFilters $quote
+    # Returning to the first row unconditionally would also pass the first check.
+    Send-SpokeKeys 'j' -OnRow $quote
+    Test-DismissFilters $weekend
+    Send-SpokeKeys '^k' -OnRow $weekend
+    Send-SpokeKeys '{ESC}' -InPalette
+    Send-SpokeKeys 'k' -OnRow $weekend
+    Wait-Until 'K to move back to the work message after closing Commands' $StepSeconds {
+        $script:ui.RowSelected($quote) -and $script:ui.FocusedQuote($false, $quote)
     }
 
     Wait-Until 'the Search button' $StepSeconds { $script:ui.Press('Search') }

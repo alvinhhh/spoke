@@ -264,7 +264,9 @@ pwsh -NoProfile -File native/windows/build.ps1 -Distribution -GoogleClientId "<W
 | Windows download | A [trusted certificate](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/code-signing-options). New files can still show a [SmartScreen warning](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation). | A signing step |
 | Microsoft Store | An MSIX, which Microsoft signs, or an [MSI or EXE](https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/code-signing-options) that you sign. Generative AI must be [disclosed](https://learn.microsoft.com/en-us/windows/apps/publish/store-policies). | Either package |
 
-Provide app reviewers with a dedicated test mailbox containing only fictional mail. Include access instructions in the store’s private review notes.
+If reviewers need a live account, use a dedicated test mailbox containing only fictional mail. Put access instructions in the store’s private review notes.
+
+On iPhone and iPad, **Demo** on the email setup screen opens two fictional mailboxes without signing in. Reviewers can search, archive, undo, draft and reply. Send saves a copy in the demo’s Sent folder. **Exit demo** clears the session. Live sign-in, sync and delivery require a mail provider. Get [Apple’s approval under guideline 2.1(a)](https://developer.apple.com/app-store/review/guidelines/#app-completeness) before relying on the demo in place of a review account.
 
 ## Forks and development builds
 

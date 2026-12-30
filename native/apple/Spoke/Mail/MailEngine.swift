@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import SpokeRust
 
@@ -69,6 +70,30 @@ final class MailEngine: @unchecked Sendable {
     }
 
     static func open(directory: URL, key: String) async throws -> MailEngine {
+        #if SPOKE_TEST_HOST || SPOKE_BENCHMARK || SPOKE_CALLBACK_PROBE
+        try await open(directory: directory, key: key, connectedOnly: false)
+        #else
+        try await open(directory: directory, key: key, connectedOnly: true)
+        #endif
+    }
+
+    #if os(iOS)
+    /// A demo cannot reuse an existing store, even if a directory was left behind by a crash.
+    static func openDemo(directory: URL) async throws -> MailEngine {
+        try await Task.detached(priority: .userInitiated) {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            do {
+                let key = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0).base64EncodedString() }
+                return try await open(directory: directory, key: key, connectedOnly: false)
+            } catch {
+                try? FileManager.default.removeItem(at: directory)
+                throw error
+            }
+        }.value
+    }
+    #endif
+
+    private static func open(directory: URL, key: String, connectedOnly: Bool) async throws -> MailEngine {
         try await Task.detached(priority: .userInitiated) {
             #if SPOKE_CALLBACK_PROBE
             let expected = "spoke.v1.callback"
@@ -82,11 +107,7 @@ final class MailEngine: @unchecked Sendable {
             }
             let h = directory.path.withCString { path in
                 key.withCString { secret in
-                    #if SPOKE_TEST_HOST || SPOKE_BENCHMARK || SPOKE_CALLBACK_PROBE
-                    spoke_open(path, secret)
-                    #else
-                    spoke_open_connected(path, secret)
-                    #endif
+                    connectedOnly ? spoke_open_connected(path, secret) : spoke_open(path, secret)
                 }
             }
             guard h != 0 else { throw MailFailure(code: "storage") }

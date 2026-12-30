@@ -20,6 +20,14 @@ struct Notice: Identifiable {
 
 @MainActor @Observable
 final class Workspace {
+    private let demoPreferences: UserDefaults?
+    var isDemo: Bool { demoPreferences != nil }
+    var preferences: UserDefaults { demoPreferences ?? .standard }
+
+    init(demoPreferences: UserDefaults? = nil) {
+        self.demoPreferences = demoPreferences
+    }
+
     enum Screen: String, Identifiable {
         case folders, commands, options, accounts, autoLabels, related, drafts, threadDrafts, outbox, chooseFrom, snooze, followUp, label, saved, ai, connect, firstServer, servers
         var id: String { rawValue }
@@ -467,6 +475,7 @@ final class Workspace {
     // the new account and is still loading its status and folders.
     var presentedSheet: Screen? {
         if sheet == .firstServer { return nil }
+        if isDemo && (sheet == .connect || sheet == .servers) { return nil }
         #if os(macOS)
         if sheet == .commands || sheet == .drafts { return nil }
         #endif
@@ -768,7 +777,10 @@ final class Workspace {
     @ObservationIgnored var firstVisible: MailKey?
     var restoreScroll: MailKey?
     #endif
-    @ObservationIgnored private(set) lazy var access = AccountAccess()
+    @ObservationIgnored private(set) lazy var access: AccountAccess = {
+        guard isDemo else { return AccountAccess() }
+        return AccountAccess(host: AccountHost(vault: .unavailable), allowsSignIn: false)
+    }()
     @ObservationIgnored private var loadTask: Task<Void, Never>?
     @ObservationIgnored private var threadTask: Task<Void, Never>?
     @ObservationIgnored private var readerDelay: Task<Void, Never>?
@@ -828,7 +840,7 @@ final class Workspace {
     }
 
     func start(background: Bool = false, retry: Bool = false) async {
-        guard !MailRun.testHost, !initializing && engine == nil else { return }
+        guard !isDemo, !MailRun.testHost, !initializing && engine == nil else { return }
         if MailRun.needsChoice {
             guard !background, loading else { return }
             initializing = true
@@ -893,6 +905,7 @@ final class Workspace {
     func loadAccounts() async throws {
         guard let engine else { return }
         let values: [MailAccount] = try await engine.call(.init(op: "accounts"))
+        if isDemo && (values.isEmpty || !values.allSatisfy(\.sample)) { throw MailFailure(code: "wrongAccount") }
         accounts = values.sorted { $0.id == "work" && $1.id != "work" }
         connected = !accounts.isEmpty
         if !accounts.contains(where: { $0.id == accountId }) { accountId = nil }
@@ -933,7 +946,7 @@ final class Workspace {
     #endif
 
     func signIn(_ provider: MailProvider, existing: MailAccount? = nil, loginHint: String? = nil) {
-        guard let engine, !working else { return }
+        guard !isDemo, let engine, !working else { return }
         if provider.isStandard {
             serverAccount = existing
             sheet = existing == nil && accounts.isEmpty ? .firstServer : .servers
@@ -997,6 +1010,7 @@ final class Workspace {
     }
 
     func remove(_ account: MailAccount, discard: Bool) async throws {
+        guard !isDemo else { throw MailFailure(code: "unavailable") }
         guard let engine else { return }
         guard !removingAccount, !changingAddress else { throw MailFailure(code: "conflict") }
         removingAccount = true
@@ -3496,7 +3510,7 @@ extension Workspace {
             throw MailFailure(code: "wrongAccount")
         }
         let session = EditorSession(engine: engine, draft: d, account: account, sender: sender, existing: existing,
-                                    isForward: isForward, endpointKeys: access.endpointKeys, pairing: pairing)
+                                    isForward: isForward, endpointKeys: isDemo ? nil : access.endpointKeys, pairing: pairing)
         session.senderUnavailable = revoked
         if let prepared, let id = prepared.proposalId, preparingMailboxes.contains(d.accountId) {
             let check = MailRequest(op: "checkSuggestion", accountId: d.accountId, draft: d, proposalId: id)
@@ -3531,7 +3545,8 @@ extension Workspace {
             throw MailFailure(code: "wrongAccount")
         }
         let replacement = EditorSession(engine: engine, draft: copy, account: account, sender: account.email,
-                                        existing: true, isForward: source.isForward, endpointKeys: access.endpointKeys, pairing: pairing)
+                                        existing: true, isForward: source.isForward,
+                                        endpointKeys: isDemo ? nil : access.endpointKeys, pairing: pairing)
         if let origin = source.draftOrigin {
             replacement.draftOrigin = DraftLocation(key: .init(accountId: account.id, draftId: copy.id),
                 account: origin.account, loaded: origin.loaded, scope: origin.scope)

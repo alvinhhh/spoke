@@ -105,19 +105,21 @@ struct AccountSettings: View {
                 action("Achievements…") { panel = .achievements }
                 if let alerts = model.alerts { ReminderAlertSetting(alerts: alerts, account: account) }
             }
-            Section {
-                if !account.sample {
-                    ReviewAccess(account: account)
-                        #if os(macOS)
-                        .menuStyle(.button).buttonStyle(.plain).foregroundStyle(MailColor.accent)
-                        #endif
-                        .accessibilityValue(Text(verbatim: account.email))
-                        .help(Text(verbatim: account.email))
+            if !model.isDemo {
+                Section {
+                    if !account.sample {
+                        ReviewAccess(account: account)
+                            #if os(macOS)
+                            .menuStyle(.button).buttonStyle(.plain).foregroundStyle(MailColor.accent)
+                            #endif
+                            .accessibilityValue(Text(verbatim: account.email))
+                            .help(Text(verbatim: account.email))
+                    }
+                    action("Remove account…", role: .destructive) { removing = account }
+                } footer: {
+                    Text("Removing \(account.email) from this device also deletes local drafts, queued mail and scheduled mail.")
+                        .mailAddressLayout().fixedSize(horizontal: false, vertical: true)
                 }
-                action("Remove account…", role: .destructive) { removing = account }
-            } footer: {
-                Text("Removing \(account.email) from this device also deletes local drafts, queued mail and scheduled mail.")
-                    .mailAddressLayout().fixedSize(horizontal: false, vertical: true)
             }
         }
         .formStyle(.grouped)

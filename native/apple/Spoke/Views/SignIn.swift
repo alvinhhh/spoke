@@ -129,16 +129,27 @@ private struct MailPreview: View {
 struct SignInHeading: View {
     var introduction: ConnectionRoutes?
     var compact = false
+    #if os(iOS)
+    @State private var showingDemo = false
+    #endif
     @ScaledMetric(relativeTo: .largeTitle) private var headline: CGFloat = 49
     @Environment(\.dynamicTypeSize) private var typeSize
 
     var body: some View {
         VStack(alignment: introduction != nil ? .leading : .center, spacing: compact ? 10 : 22) {
-            HStack(spacing: 9) {
-                Emblem().frame(width: 32, height: 32).accessibilityHidden(true)
-                Text("Spoke").font(.title2.bold()).tracking(-0.6)
+            #if os(iOS)
+            if introduction != nil {
+                ViewThatFits(in: .horizontal) {
+                    HStack { brand.fixedSize(); Spacer(minLength: 12); demoButton.fixedSize() }
+                    VStack(alignment: .leading, spacing: 6) { brand; demoButton }
+                }
+                .fullScreenCover(isPresented: $showingDemo) { DemoInbox() }
+            } else {
+                brand
             }
-            .accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
+            #else
+            brand
+            #endif
             if let introduction {
                 VStack(alignment: .leading, spacing: 14) {
                     if !compact && !typeSize.isAccessibilitySize {
@@ -158,6 +169,28 @@ struct SignInHeading: View {
         }
         .frame(maxWidth: .infinity, alignment: introduction != nil ? .leading : .center)
     }
+
+    private var brand: some View {
+        HStack(spacing: 9) {
+            Emblem().frame(width: 32, height: 32).accessibilityHidden(true)
+            Text("Spoke").font(.title2.bold()).tracking(-0.6)
+        }
+        .accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader)
+    }
+
+    #if os(iOS)
+    private var demoButton: some View {
+        Button { showingDemo = true } label: {
+            Label("Demo", systemImage: "play.circle")
+                .font(.subheadline.weight(.medium))
+                .frame(minHeight: 44).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).foregroundStyle(MailColor.accent)
+        .accessibilityLabel("Open demo inbox")
+        .accessibilityHint("Explore two sample accounts without signing in.")
+        .accessibilityIdentifier("setup.demo")
+    }
+    #endif
 }
 
 struct SignInStyle: ButtonStyle {

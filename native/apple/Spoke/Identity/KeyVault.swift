@@ -146,6 +146,11 @@ struct KeyVault: Sendable {
         return UnavailableKeychain()
     }
 
+    static var unavailable: KeyVault {
+        KeyVault(bundle: "demo", keychain: UnavailableKeychain(), usesDataProtection: false,
+                 isOnlyInstallation: false) { _ in throw Failure.keychain(errSecInteractionNotAllowed) }
+    }
+
     static var system: KeyVault {
         KeyVault(
             bundle: Bundle.main.bundleIdentifier ?? "Spoke", folder: folder,

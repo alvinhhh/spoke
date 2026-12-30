@@ -32,12 +32,13 @@ final class MailNavigation: UINavigationController, UINavigationControllerDelega
     init(model: Workspace) {
         self.model = model
         inbox = UIHostingController(rootView: InboxRoot(model: model, split: false))
-        reader = UIHostingController(rootView: CompactReader().environment(model).tint(ComposerStyle.accent))
+        reader = UIHostingController(rootView: CompactReader().environment(model)
+            .defaultAppStorage(model.preferences).tint(ComposerStyle.accent))
         super.init(nibName: nil, bundle: nil)
         inbox.navigationItem.backButtonDisplayMode = .minimal
         reader.navigationItem.rightBarButtonItem = UIBarButtonItem(customView:
             UIHostingConfiguration {
-                CompactReaderControls().environment(model)
+                CompactReaderControls().environment(model).defaultAppStorage(model.preferences)
             }.margins(.all, 0).makeContentView()
         )
         navigationBar.tintColor = .label
@@ -127,7 +128,8 @@ private struct InboxRoot: View {
     let model: Workspace
     let split: Bool
     var body: some View {
-        MailList(showsReadingPane: split).environment(model).tint(ComposerStyle.accent)
+        MailList(showsReadingPane: split).environment(model)
+            .defaultAppStorage(model.preferences).tint(ComposerStyle.accent)
     }
 }
 

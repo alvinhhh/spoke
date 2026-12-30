@@ -64,6 +64,138 @@ final class InboxFlowTests: XCTestCase {
         session.draft.revision += 1
     }
 
+    private func navigation(in controller: UIViewController?) -> MailNavigation? {
+        if let stack = controller as? MailNavigation { return stack }
+        for child in controller?.children ?? [] {
+            if let stack = navigation(in: child) { return stack }
+        }
+        return nil
+    }
+
+    func testDemoPresentsAnIndependentInboxAndCleansUpOnDismissal() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let original = Workspace()
+        let window = UIWindow(windowScene: scene)
+        let host = UIViewController()
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true; window.rootViewController = nil }
+
+        let temporary = FileManager.default.temporaryDirectory
+        func demos() throws -> Set<String> {
+            Set(try FileManager.default.contentsOfDirectory(atPath: temporary.path)
+                .filter { $0.hasPrefix("SpokeDemo-") })
+        }
+        let existing = try demos()
+        let cover = UIHostingController(rootView: DemoInbox().environment(original))
+        cover.modalPresentationStyle = .fullScreen
+        host.present(cover, animated: false)
+        try await until { self.navigation(in: cover)?.viewIfLoaded?.window === window }
+        XCTAssertEqual(try demos().subtracting(existing).count, 1)
+        XCTAssertTrue(original.accounts.isEmpty)
+        XCTAssertNil(original.engine)
+        XCTAssertFalse(original.isDemo)
+        host.dismiss(animated: false)
+        try await until { host.presentedViewController == nil && (try? demos()) == existing }
+    }
+
+    func testDemoCannotConnectAnAccountOrReuseAnotherStore() async throws {
+        let demo = try await DemoInboxSession.open()
+        defer { Task { await demo.close() } }
+        let mail = demo.mail
+        try await settle(mail)
+        let engine = try XCTUnwrap(mail.engine)
+        XCTAssertTrue(mail.isDemo && mail.isSample)
+        XCTAssertEqual(mail.accounts.map(\.id), ["work", "personal"])
+        XCTAssertNil(mail.alerts)
+        XCTAssertNil(mail.pairing)
+        await mail.start()
+        XCTAssertTrue(mail.engine === engine)
+        for provider in [MailProvider.gmail, .graph, .imap, .pop3] {
+            XCTAssertFalse(mail.access.offersSignIn(provider))
+            mail.signIn(provider)
+            XCTAssertNil(mail.sheet)
+        }
+        do {
+            _ = try await mail.access.connect(.gmail, engine: engine)
+            XCTFail("Demo accepted an account")
+        } catch let error as MailFailure {
+            XCTAssertEqual(error.code, "unavailable")
+        }
+        let settings = MailServerSettings(provider: .imap, email: "casey@example.test", username: "casey",
+                                          incomingHost: "imap.example.test", incomingPort: 993, smtpUsername: "casey",
+                                          smtpHost: "smtp.example.test", smtpPort: 465, startTls: false)
+        do {
+            _ = try await mail.access.connect(settings, password: "example", engine: engine)
+            XCTFail("Demo accepted a mail server")
+        } catch let error as MailFailure {
+            XCTAssertEqual(error.code, "unavailable")
+        }
+        do {
+            try await mail.remove(try XCTUnwrap(mail.accounts.first), discard: true)
+            XCTFail("Demo removed an account")
+        } catch let error as MailFailure {
+            XCTAssertEqual(error.code, "unavailable")
+        }
+        let marker = demo.directory.appendingPathComponent("existing")
+        try Data([1]).write(to: marker)
+        do {
+            let other = try await MailEngine.openDemo(directory: demo.directory)
+            await other.shutdown()
+            XCTFail("Demo reopened an existing mail directory")
+        } catch {
+            XCTAssertEqual(try Data(contentsOf: marker), Data([1]))
+        }
+        await demo.close()
+        XCTAssertNil(mail.engine)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: demo.directory.path))
+    }
+
+    func testDemoReplyMovesToSampleSentAndExitResetsMailAndSettings() async throws {
+        let demo = try await DemoInboxSession.open()
+        defer { Task { await demo.close() } }
+        let mail = demo.mail
+        try await settle(mail)
+        let engine = try XCTUnwrap(mail.engine)
+        let flag = UUID().uuidString
+        mail.preferences.set(true, forKey: flag)
+        XCTAssertNil(UserDefaults.standard.object(forKey: flag))
+        XCTAssertTrue(mail.areInInbox([quote, weekend]))
+        mail.perform(.archive, label: "Done", on: [weekend])
+        try await settle(mail)
+        XCTAssertFalse(mail.areInInbox([weekend]))
+        MailCommand.undo.run(in: mail)
+        try await settle(mail)
+        XCTAssertTrue(mail.areInInbox([weekend]))
+        let editor = try await reply(to: quote, in: mail)
+        XCTAssertNil(editor.endpointWriter)
+        XCTAssertNil(editor.pairedWriter)
+        write("Demo reply for the print run.", in: editor)
+        try await editor.queue(editor.draft, undoDelay: .five)
+        let queued = try XCTUnwrap(editor.queuedItem)
+        XCTAssertEqual(queued.accountId, quote.accountId)
+        mail.didQueue(editor)
+        try await Task.sleep(for: .seconds(max(0, queued.date.timeIntervalSinceNow) + 0.05))
+        await mail.tick(allowRefresh: false)
+        let request = MailRequest(op: "thread", accountId: quote.accountId, threadId: quote.threadId)
+        let messages: [MailMessage] = try await engine.call(request)
+        let sent = try XCTUnwrap(messages.first { $0.id == "sent-\(editor.id)" })
+        XCTAssertEqual(sent.folder, "sent")
+        XCTAssertTrue(sent.body.contains("Demo reply for the print run."))
+        await demo.close()
+        XCTAssertNil(mail.preferences.object(forKey: flag))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: demo.directory.path))
+
+        let next = try await DemoInboxSession.open()
+        defer { Task { await next.close() } }
+        try await settle(next.mail)
+        XCTAssertNotEqual(demo.directory, next.directory)
+        let fresh: [MailMessage] = try await XCTUnwrap(next.mail.engine).call(request)
+        XCTAssertFalse(fresh.contains { $0.id == sent.id })
+        XCTAssertTrue(next.mail.areInInbox([quote, weekend]))
+        await next.close()
+    }
+
     func testReplyButtonFramesUseTheSameRowsForMeasurementAndPlacement() {
         let ideal = [CGSize(width: 120, height: 44), CGSize(width: 386.0 / 3, height: 48),
                      CGSize(width: 259.0 / 3, height: 44)]
@@ -1038,14 +1170,7 @@ final class InboxFlowTests: XCTestCase {
             window.rootViewController = UIHostingController(rootView: CompactStack(mail: mail))
             window.isHidden = false
             defer { window.isHidden = true; window.rootViewController = nil }
-            @MainActor func navigation(in controller: UIViewController?) -> MailNavigation? {
-                if let stack = controller as? MailNavigation { return stack }
-                for child in controller?.children ?? [] {
-                    if let stack = navigation(in: child) { return stack }
-                }
-                return nil
-            }
-            try await until { navigation(in: window.rootViewController)?.viewIfLoaded?.window === window }
+            try await until { self.navigation(in: window.rootViewController)?.viewIfLoaded?.window === window }
             let stack = try XCTUnwrap(navigation(in: window.rootViewController))
             let inbox = try XCTUnwrap(stack.topViewController)
 

@@ -131,6 +131,7 @@ final class AccountAccess {
     /// The only thing a sample account can have in the vault. A connected one has its sign-in as well.
     let endpointKeys: EndpointKeys
     private let host: AccountHost
+    private let allowsSignIn: Bool
     private var active = [String: NativeToken]()
     private var refused = Set<String>()
     private var unsaved = [String: Credential]()
@@ -145,13 +146,15 @@ final class AccountAccess {
     private var cleanup: Task<Void, Error>?
     private var removals = 0
 
-    init(host: AccountHost) {
+    init(host: AccountHost, allowsSignIn: Bool = true) {
         self.host = host
+        self.allowsSignIn = allowsSignIn
         endpointKeys = EndpointKeys(vault: host.vault)
     }
     convenience init() { self.init(host: AccountHost()) }
 
     func offersSignIn(_ provider: MailProvider) -> Bool {
+        guard allowsSignIn else { return false }
         switch provider {
         case .imap, .pop3: return true
         case .gmail, .graph: return (try? host.client(provider).isEmpty) == false
@@ -304,6 +307,8 @@ final class AccountAccess {
     // MARK: Signing in
 
     private func exclusively(_ work: @escaping @MainActor () async throws -> MailAccount) async throws -> MailAccount {
+        // Both OAuth and manual server setup pass here before contacting a provider.
+        guard allowsSignIn else { throw MailFailure(code: "unavailable") }
         guard signIn == nil, removals == 0 else { throw MailFailure(code: "conflict") }
         let cleanup = cleanup
         let task = Task {

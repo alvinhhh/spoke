@@ -1036,6 +1036,13 @@ struct ComposeHost: View {
                 guard session.draft == snapshot, !session.busy, !session.inOutbox else { throw MailFailure(code: "conflict") }
             }, recheck: recheck, dismiss: session.cancelSuggestion)
         VStack(spacing: 0) {
+            #if os(iOS)
+            if workspace.isDemo {
+                Text("Demo · Send saves to Sent without delivering mail.")
+                    .font(.footnote).foregroundStyle(MailColor.muted)
+                    .padding(.horizontal).padding(.vertical, 6)
+            }
+            #endif
             if session.senderUnavailable && !session.needsRecovery {
                 VStack(alignment: .leading, spacing: 5) {
                     Text("This account can’t send from \(session.sender) anymore.").foregroundStyle(.secondary)

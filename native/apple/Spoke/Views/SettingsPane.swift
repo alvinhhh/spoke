@@ -146,7 +146,9 @@ private struct SettingsHome: View {
                 ForEach(model.accounts) { account in
                     NavigationLink(value: account.id) { AccountSummary(account: account) }
                 }
-                SettingsAction("Add account") { model.sheet = .connect }
+                if !model.isDemo {
+                    SettingsAction("Add account") { model.sheet = .connect }
+                }
             }
             Section("Inbox") {
                 PreviewLengthPicker()
@@ -197,7 +199,7 @@ struct AISettings: View {
                         }
                     }
                 }
-                if EndpointClient.isOffered(for: account) {
+                if !model.isDemo && EndpointClient.isOffered(for: account) {
                     Section(ModelServerControls.title(for: account)) { ModelServerControls(account: account) }
                 }
                 #if os(macOS)

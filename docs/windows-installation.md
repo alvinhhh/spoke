@@ -17,9 +17,9 @@ Use PowerShell 7.4+, NSIS 3.13 and 7-Zip with NSIS support. Start with the ZIP p
 ```powershell
 $direct = './native/windows/installer/direct'
 $archive = './native/windows/Desktop/bin/package/Spoke-win-x64.zip'
-$output = './dist/windows-1.0.0'
+$output = './dist/windows-1.0.1'
 & "$direct/test.ps1"
-& "$direct/pack.ps1" -Archive $archive -Output $output -Version 1.0.0 `
+& "$direct/pack.ps1" -Archive $archive -Output $output -Version 1.0.1 `
     -Library ./target/x86_64-pc-windows-msvc/release/spoke.dll `
     -GoogleClientId $env:GOOGLE_CLIENT_ID -MicrosoftClientId $env:MICROSOFT_CLIENT_ID
 & "$direct/verify.ps1" -Archive $archive -Output $output
@@ -105,7 +105,7 @@ After a development build, omit `-Distribution` to use the development ZIP and a
 
 ```powershell
 pwsh -NoProfile -File native/windows/installer/pack.ps1 -Library ./target/x86_64-pc-windows-msvc/release/spoke.dll `
-    -IdentityName Example.Spoke -Publisher 'CN=Example' -PublisherDisplayName Example -Version 1.0.0.0
+    -IdentityName Example.Spoke -Publisher 'CN=Example' -PublisherDisplayName Example -Version 1.0.1.0
 ```
 
 The manifest requests full trust for the desktop app and access to the Windows AI models for [optional local writing](device-model.md). Check that the supported Windows SDK accepts the capability and that the app still starts when Windows AI is unavailable. On an eligible PC, test installation, consent, cancellation, editing and refusal with sample mail.

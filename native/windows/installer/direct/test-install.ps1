@@ -149,9 +149,28 @@ try {
     $locked = [IO.File]::Open($exe, 'Open', 'Read', 'None')
     try { Invoke-Installer $Setup 2 } finally { $locked.Dispose() }
     Assert-Installed
-    Set-ItemProperty -LiteralPath $registration -Name DisplayVersion -Value '2.0.0'
-    Invoke-Installer $Setup 2
-    if ((Get-ItemProperty -LiteralPath $registration).DisplayVersion -ne '2.0.0') { throw 'Downgrade accepted.' }
+    # Use adjacent patch versions too. A major-version comparison alone
+    # would let an older private installer replace a newer build.
+    $release = [version]$version
+    $newer = @('2.0.0')
+    if ($release.Build -lt 65535) {
+        $newer += "$($release.Major).$($release.Minor).$($release.Build + 1)"
+    }
+    foreach ($installedVersion in $newer) {
+        Set-ItemProperty -LiteralPath $registration -Name DisplayVersion -Value $installedVersion
+        Invoke-Installer $Setup 2
+        if ((Get-ItemProperty -LiteralPath $registration).DisplayVersion -ne $installedVersion) {
+            throw 'Downgrade accepted.'
+        }
+        Assert-Profile
+    }
+    if ($release.Build -gt 0) {
+        $older = "$($release.Major).$($release.Minor).$($release.Build - 1)"
+        Set-ItemProperty -LiteralPath $registration -Name DisplayVersion -Value $older
+        Invoke-Installer $Setup
+        Assert-Installed
+        Assert-Payload
+    }
 
     # An interrupted update may leave the original payload in Previous.
     Set-ItemProperty -LiteralPath $registration -Name DisplayVersion -Value '0.9.0'
@@ -188,5 +207,5 @@ try {
     [IO.File]::Delete($desktop)
     [IO.File]::Delete($sentinel)
     if ($createdProfile) { [IO.Directory]::Delete($profileDir) }
-    Write-Output 'Install, lock protection, downgrade refusal, recovery, repair and uninstall passed.'
+    Write-Output 'Install, lock protection, patch upgrade, downgrade refusal, recovery, repair and uninstall passed.'
 } finally { $work.Delete($true) }

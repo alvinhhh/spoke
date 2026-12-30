@@ -2313,6 +2313,86 @@ final class InboxWindowTests: XCTestCase {
         await mail.engine?.shutdown()
     }
 
+    private func splitInbox(_ mail: Workspace) -> NSWindow {
+        let host = NSHostingView(rootView: MailList().environment(mail))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 500),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        window.orderForLayout()
+        return window
+    }
+
+    func testSplitListRevealsSelectionWhenOpeningWithALongInbox() async throws {
+        let mail = Workspace()
+        let time = Int64(Date().timeIntervalSince1970)
+        mail.rows = (0..<252).map { index in
+            MailRow(accountId: index.isMultiple(of: 2) ? "work" : "personal",
+                    threadId: String(index / 2), sender: "Pat \(index)",
+                    subject: "Print run \(index)", preview: index.isMultiple(of: 3) ? "" : "Which stock?",
+                    at: time - Int64(index) * 3600, unread: true, starred: false, count: 1,
+                    hasAttachments: false, category: "people", reason: "", folder: "inbox")
+        }
+        mail.loading = false
+        mail.selection = mail.rows.last?.id
+        let window = splitInbox(mail)
+        defer { window.close() }
+        let host = try XCTUnwrap(window.contentView)
+
+        func viewport(_ parent: NSView) -> NSScrollView? {
+            if let scroll = parent as? NSScrollView { return scroll }
+            for child in parent.subviews {
+                if let match = viewport(child) { return match }
+            }
+            return nil
+        }
+
+        try await ready(waitingFor: "the selected conversation at the bottom of the split list") {
+            host.layoutSubtreeIfNeeded()
+            guard let scroll = viewport(host), let document = scroll.documentView else { return false }
+            return document.bounds.height > scroll.bounds.height * 2
+                && abs(scroll.documentVisibleRect.maxY - document.bounds.maxY) <= 1
+        }
+        let scroll = try XCTUnwrap(viewport(host))
+        window.setContentSize(NSSize(width: 295, height: 320))
+        mail.selection = mail.rows.first?.id
+        try await ready(waitingFor: "the day heading above the first conversation") {
+            host.layoutSubtreeIfNeeded()
+            return abs(scroll.documentVisibleRect.minY) <= 1
+        }
+        mail.selection = mail.rows.last?.id
+        try await ready(waitingFor: "the last conversation after narrowing the split list") {
+            host.layoutSubtreeIfNeeded()
+            guard let document = scroll.documentView else { return false }
+            return abs(scroll.documentVisibleRect.maxY - document.bounds.maxY) <= 1
+        }
+    }
+
+    func testSplitListLoadsOlderMailWithoutMovingTheSelection() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let page = mail.rows.map(\.id)
+        let first = try XCTUnwrap(page.first)
+        XCTAssertGreaterThan(page.count, 1)
+        mail.rows = Array(mail.rows.prefix(1))
+        mail.selection = first
+        mail.more = true
+        let window = splitInbox(mail)
+        defer { window.close() }
+        try await ready(waitingFor: "the older conversations to load") {
+            !mail.fetching && !mail.more && mail.rows.count > 1
+        }
+        XCTAssertEqual(mail.rows.map(\.id), page)
+        XCTAssertEqual(mail.selection, first)
+        mail.step(1)
+        XCTAssertEqual(mail.selection, page.dropFirst().first)
+        mail.step(-1)
+        XCTAssertEqual(mail.selection, first)
+        await mail.engine?.shutdown()
+    }
+
     func testUnseenInboxChangesShareOneDeadlineAndReconcileTheLastPage() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

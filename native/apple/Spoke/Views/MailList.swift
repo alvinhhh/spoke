@@ -179,6 +179,7 @@ struct MailList: View {
     #if os(iOS)
     var showsReadingPane = false
     #elseif os(macOS)
+    @State private var splitPosition: InboxEntry.ID?
     @State private var quickActions = SplitActionLayout.none
     @State private var lastArchiveClick: TimeInterval?
     #endif
@@ -218,9 +219,27 @@ struct MailList: View {
         #endif
     }
 
+    @ViewBuilder
+    private func inboxViewport<Rows: View>(@ViewBuilder rows: () -> Rows) -> some View {
+        #if os(macOS)
+        // Mounting a long List inside the resizable split view can reenter
+        // AppKit's row delegate while it is still measuring the first page.
+        ScrollView {
+            LazyVStack(spacing: 0, content: rows)
+                .scrollTargetLayout()
+                .frame(maxWidth: .infinity)
+        }
+        .scrollPosition(id: $splitPosition)
+        #else
+        List(content: rows)
+            .listStyle(.plain).scrollContentBackground(.hidden)
+            .environment(\.defaultMinListRowHeight, 1)
+        #endif
+    }
+
     private var conversations: some View {
         ScrollViewReader { scroll in
-            List {
+            inboxViewport {
                 let page = model.rows
                 // List can still draw a retiring cell while a newer query is
                 // pending. Its contents belong to this page, not that query.
@@ -258,9 +277,6 @@ struct MailList: View {
                 #else
                 ForEach(InboxEntry.items(page, now: now)) { entry in
                     entryView(entry, row: page[entry.index], query: pageQuery, sharedNames: sharedNames)
-                        .listRowInsets(EdgeInsets())
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
                 }
                 #endif
                 if model.more {
@@ -268,9 +284,6 @@ struct MailList: View {
                         .frame(minHeight: 44)
                 }
             }
-            .listStyle(.plain).scrollContentBackground(.hidden)
-            // AppKit rejects a zero row height. The contents size each row.
-            .environment(\.defaultMinListRowHeight, 1)
             #if os(macOS)
             .contentMargins(.horizontal, 0, for: .scrollContent)
             .onGeometryChange(for: SplitActionLayout.self) { proxy in
@@ -278,8 +291,9 @@ struct MailList: View {
             } action: { quickActions = $0 }
             .environment(\.splitInboxLabels, model.accountId == nil && model.accounts.count > 1
                          ? MailAccount.inboxLabels(model.accounts) : [:])
-            .onChange(of: model.selection) {
-                if let key = model.selection { scroll.scrollTo(InboxEntry.ID.conversation(key)) }
+            .onChange(of: model.selection, initial: true) {
+                guard let key = model.selection else { return }
+                splitPosition = model.rows.first?.id == key ? .heading(key) : .conversation(key)
             }
             #endif
             #if SPOKE_BENCHMARK
@@ -326,9 +340,6 @@ struct MailList: View {
                     let first = entry.index == 0
                     if first || model.benchmarkVictim == row.id { BenchmarkMarker(.row(row.id, query, first: first)) }
                 }
-                #endif
-                #if os(macOS)
-                .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
                 #endif
                 .onAppear { model.reachedEnd(row.id) }
         }

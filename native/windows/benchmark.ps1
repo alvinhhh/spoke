@@ -745,7 +745,15 @@ function Get-LayoutCounts($Runs) {
         foreach ($attempt in $run.samples) {
             if ($attempt.trial -lt 0 -or -not $attempt.PSObject.Properties['layout'] -or $null -eq $attempt.layout) { continue }
             $layout = $attempt.layout
+            $overlap = 0L
+            if ($attempt.name -clike 'thread.*' -and $layout.mergeStartNs -gt 0 -and $layout.mergeEndNs -gt 0) {
+                $reader = $attempt.calls[0].reader
+                $from = [Math]::Max([long] $reader.preparedNs, [long] $layout.mergeStartNs)
+                $to = [Math]::Min([long] $reader.applyingNs, [long] $layout.mergeEndNs)
+                $overlap = [Math]::Max(0L, $to - $from)
+            }
             [pscustomobject]@{
+                overlap = $overlap
                 load = $run.scenario; action = $attempt.name
                 alreadyOpen = $layout.noticeOpen
                 resized = [Math]::Abs($layout.listHeight - $layout.drawnHeight) -gt 0.1
@@ -759,6 +767,10 @@ function Get-LayoutCounts($Runs) {
         $row = [ordered]@{ load = $group.Group[0].load; action = $group.Group[0].action; n = $group.Count }
         foreach ($field in 'alreadyOpen', 'resized', 'noticeBeforeDraw', 'mergeBeforeDraw', 'mergeBeforeCopy') {
             $row[$field] = @($group.Group.Where({ $_.$field })).Count
+        }
+        if ($row.action -clike 'thread.*') {
+            $row.waiting = @($group.Group.Where({ $_.overlap -gt 0 })).Count
+            $row.maxOverlapMs = Format-Time (($group.Group.overlap | Measure-Object -Maximum).Maximum)
         }
         [pscustomobject]$row
     }
@@ -961,8 +973,16 @@ function Write-Report([object[]] $Items) {
         }
         $layout = @(Get-LayoutCounts $runs)
         if ($layout.Count) {
-            'Archive and Undo counts. The list height is compared at input and first draw. Merge means applying a refreshed page.'
-            $layout | Format-Table -Property * -AutoSize | Out-String -Width 220
+            $actions = $layout.Where({ $_.action -cnotlike 'thread.*' })
+            if ($actions.Count) {
+                'Archive and Undo counts. The list height is compared at input and first draw. Merge means applying a refreshed page.'
+                $actions | Format-Table -Property * -AutoSize | Out-String -Width 220
+            }
+            $reads = $layout.Where({ $_.action -clike 'thread.*' })
+            if ($reads.Count) {
+                'First list update after opening a conversation. Waiting counts updates overlapping the return to the UI thread.'
+                $reads | Format-Table load, action, n, mergeBeforeDraw, mergeBeforeCopy, waiting, maxOverlapMs -AutoSize | Out-String -Width 220
+            }
         }
         $copyTimes = @(Get-CopyTimes $rows)
         if ($copyTimes.Count -gt 0) {
@@ -1367,6 +1387,22 @@ function Test-Script {
     Assert-That ($readerRows.Count -eq 3 -and $readerRows[0].queue -eq 1000000L -and $readerRows[0].decode -eq 1000000L -and
         $readerRows[0].afterDecode -eq 100000L -and $readerRows[0].prepareBody -eq 400000L -and
         $readerRows[0].returnToUi -eq 1000000L -and $readerRows[0].render -eq 2500000L) 'Self-test: reader timing split.'
+    $open = $panels.samples.Where({ $_.name -ceq 'thread.single' -and $_.trial -eq 0 })[0].PSObject.Copy()
+    $reader = $open.calls[0].reader
+    $open | Add-Member -NotePropertyName layout -NotePropertyValue ([pscustomobject]@{
+        noticeOpen = $false; listHeight = 470; drawnHeight = 0; noticeNs = 0L
+        mergeStartNs = $reader.preparedNs - 500000L; mergeEndNs = $reader.applyingNs - 250000L
+    })
+    $during = [pscustomobject]@{ scenario = 'sync'; samples = @($open) }
+    $trace = Get-LayoutCounts $during
+    Assert-That ($trace.waiting -eq 1 -and $trace.maxOverlapMs -ceq '0.8') 'Self-test: clip the list update to the UI wait.'
+    $open.layout.mergeStartNs = $reader.applyingNs
+    $open.layout.mergeEndNs = $open.drawnNs
+    $trace = Get-LayoutCounts $during
+    Assert-That ($trace.waiting -eq 0 -and $trace.mergeBeforeDraw -eq 1 -and $trace.maxOverlapMs -ceq '0.0') 'Self-test: an update during render is outside the UI wait.'
+    $open.layout.mergeStartNs = $open.layout.mergeEndNs = 0L
+    $trace = Get-LayoutCounts $during
+    Assert-That ($trace.waiting -eq 0 -and $trace.mergeBeforeDraw -eq 0 -and $trace.mergeBeforeCopy -eq 0) 'Self-test: no page update during a read.'
     $workOpen = ($measured | Where-Object { $_.trial -eq 0 -and $_.name -ceq 'thread.single' }).PSObject.Copy()
     $workOpen.target = 'work-t000001'
     $workOpen.hidden = $null

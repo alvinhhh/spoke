@@ -178,7 +178,8 @@ internal sealed partial class Workspace
             {
                 if (trial is not { Start: > 0, Received: 0 } current || e.Key != current.Key) return;
                 current.Received = BenchmarkClock.Now;
-                if (current.Name is "archive" or "archive.paged" or "undo" or "undo.paged")
+                if (current.Name is "archive" or "archive.paged" or "undo" or "undo.paged" ||
+                    current.Name.StartsWith("thread.", StringComparison.Ordinal))
                     layout = new(app.notice.IsOpen, app.list.ActualHeight);
             };
             // Raised on this thread right after a frame has gone to the compositor. What the controls hold then is what that frame shows.

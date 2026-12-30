@@ -1890,13 +1890,14 @@ internal static class ContractTests
             target != ComposeTarget.Rendered(key, [first with { ComposeVersion = "changed" }], 0) &&
             target != ComposeTarget.Rendered(key, [first, other], 1), "Flag changes keep the target, replacements invalidate it");
 
-        That(ComposeTarget.Select(key, true, target, false, 41) == target &&
-            ComposeTarget.Select(key, true, target, true, 41) == null &&
-            ComposeTarget.Select(key, true, null, false, 41) == null &&
-            ComposeTarget.Select(new("h", "t"), true, target, false, 41) == null,
+        var row = ListedRow();
+        That(ComposeTarget.Select(row, true, target, false, 41) == target &&
+            ComposeTarget.Select(row, true, target, true, 41) == null &&
+            ComposeTarget.Select(row, true, null, false, 41) == null &&
+            ComposeTarget.Select(row with { AccountId = "h" }, true, target, false, 41) == null,
             "Unseen, loading and foreign readers cannot fall back to a list snapshot");
-        That(ComposeTarget.Select(key, false, target, true, 41) is { ListVersion: 41, Source: null } &&
-            ComposeTarget.Select(key, false, target, false, null) == null,
+        That(ComposeTarget.Select(row, false, target, true, 41) is { ListVersion: 41, Source: null } &&
+            ComposeTarget.Select(row, false, target, false, null) == null,
             "Returning to the list ignores the hidden reader, even for the same thread");
         var latest = first;
         bool choose = false;
@@ -1945,10 +1946,28 @@ internal static class ContractTests
             "A stale request asks for review");
     }
 
+    private static Row ListedRow() =>
+        new("w", "t", "Jamie", "Meeting", "Tuesday", 12, true, false, 2, false, "", "", "inbox");
+
     private static async Task ListedSource()
     {
-        var key = new ThreadKey("w", "t");
-        var listed = new ComposeTarget(key, null, false, 41);
+        var row = ListedRow();
+        var key = row.Key;
+        static ComposeTarget FromPage(Row row, long cursor) => ComposeTarget.Select(row, false, null, false, cursor)!;
+        var listed = FromPage(row, 41);
+        var refreshed = FromPage(ListedRow(), 42);
+        That(listed.StillSelected(refreshed) && listed.ListVersion == 41,
+            "An unrelated mailbox refresh keeps the original reply cursor");
+        That(!refreshed.StillSelected(listed) && !listed.StillSelected(null) &&
+            !listed.StillSelected(FromPage(row with { Count = 3 }, 42)) &&
+            !listed.StillSelected(FromPage(row with { Sender = "Another sender" }, 42)) &&
+            !listed.StillSelected(FromPage(row with { AccountId = "h" }, 42)) &&
+            !listed.StillSelected(FromPage(row with { ThreadId = "elsewhere" }, 42)),
+            "An older page, changed row or different selection cannot inherit the command");
+        var rendered = new ComposeTarget(key, new("a", "v1"), false);
+        That(!listed.StillSelected(rendered) && !rendered.StillSelected(listed) &&
+            !rendered.StillSelected(rendered with { Source = new("a", "v2") }),
+            "Reader and list commands are tied to different snapshots");
         var change = new Changes(42, [key], false);
         var calls = new List<string>();
         await using var mail = new Mail(new Script().On("thread", _ =>

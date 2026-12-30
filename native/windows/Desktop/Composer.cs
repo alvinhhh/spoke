@@ -44,11 +44,11 @@ internal sealed partial class Workspace
 
     private ComposeTarget? SelectedSource()
     {
-        if (!MailShown || Targets is not [{ Thread: ThreadKey key, Source: Row row }]) return null;
+        if (!MailShown || Targets is not [{ Thread: ThreadKey key, Source: Row row }] || row.Key != key) return null;
         bool useReader = composer == null && (panes || detail);
         long? cursor = !useReader && listPane.Visibility == Visibility.Visible && rowVersions.TryGetValue(row, out var version)
             ? version : null;
-        return ComposeTarget.Select(key, useReader, ReadingConversation ? renderedTarget : null, readerHasNewMessage, cursor);
+        return ComposeTarget.Select(row, useReader, ReadingConversation ? renderedTarget : null, readerHasNewMessage, cursor);
     }
 
     // Menus and the command palette can stay open across a sync.
@@ -71,7 +71,7 @@ internal sealed partial class Workspace
     private async Task Compose(ComposeMode mode, bool chooseSender, ComposeTarget? target)
     {
         if (accounts.Length == 0 || preparing && pendingReply is not { Active: false }) return;
-        if (mode != ComposeMode.New && (target == null || target != SelectedSource()))
+        if (mode != ComposeMode.New && target?.StillSelected(SelectedSource()) != true)
         {
             if (target == null || target.Thread == Conversation) ReplyTargetChanged();
             return;
@@ -91,7 +91,7 @@ internal sealed partial class Workspace
                 if (closing || store != mail || AccountId != scope) return false;
                 if (request == null) return true;
                 if (!MailShown || dialog != null || !request.Current(Conversation, composer?.Session)) return false;
-                if (target != SelectedSource()) throw new MailException("replyTargetChanged");
+                if (target?.StillSelected(SelectedSource()) != true) throw new MailException("replyTargetChanged");
                 return true;
             }
             var source = target;
@@ -178,7 +178,7 @@ internal sealed partial class Workspace
             ReplyTargetChanged();
             // The local store can be ahead of the page. Leave a newer navigation
             // alone and never retry the reply against the replacement message.
-            if (composer == null && pages.IsIdle && target == SelectedSource()) await Load(reread: true);
+            if (composer == null && pages.IsIdle && target?.StillSelected(SelectedSource()) == true) await Load(reread: true);
         }
         finally
         {

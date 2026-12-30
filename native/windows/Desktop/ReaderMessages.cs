@@ -46,14 +46,21 @@ internal sealed record ReaderMessages(Message[] Items, int Newest, ReaderBody?[]
 
 // Reader actions name the displayed letter. A list row has no message ID, so
 // keep its change cursor until we can verify a thread read against that row.
-internal sealed record ComposeTarget(ThreadKey Thread, ComposeSource? Source, bool CanReplyAll, long? ListVersion = null)
+internal sealed record ComposeTarget(ThreadKey Thread, ComposeSource? Source, bool CanReplyAll, long? ListVersion = null,
+    Row? ListedRow = null)
 {
+    // A page cursor advances for mail in other accounts too. Keep checking
+    // changes from the original cursor even when the same row is refreshed.
+    internal bool StillSelected(ComposeTarget? current) =>
+        this == current || (ListedRow != null && current?.ListedRow == ListedRow &&
+            current.Thread == Thread && current.ListVersion > ListVersion);
+
     // A hidden reader may still hold the previous visit. A visible reader
     // that is loading or has unseen mail cannot use the list as a fallback.
-    internal static ComposeTarget? Select(ThreadKey key, bool useReader, ComposeTarget? reader, bool unseen, long? listVersion)
+    internal static ComposeTarget? Select(Row row, bool useReader, ComposeTarget? reader, bool unseen, long? listVersion)
     {
-        if (useReader) return !unseen && reader?.Thread == key ? reader : null;
-        return listVersion.HasValue ? new(key, null, false, listVersion) : null;
+        if (useReader) return !unseen && reader?.Thread == row.Key ? reader : null;
+        return listVersion.HasValue ? new(row.Key, null, false, listVersion, row) : null;
     }
 
     internal static ComposeTarget? Rendered(ThreadKey key, Message[] messages, int newest)

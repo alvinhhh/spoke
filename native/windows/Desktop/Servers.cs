@@ -37,24 +37,33 @@ internal sealed partial class Workspace
         var owner = mail;
         if (!CanConnect(owner)) return;
         if (!account.Standard) await SignIn(account.Kind ?? throw new MailException("unavailable"), account);
-        else if (!Removing()) await ConnectServers(owner, await Connection.Servers(owner, account), account);
+        else if (!Removing()) await ConnectServers(owner, new ServerReview(await Connection.Servers(owner, account)), account);
     }
 
-    // Incomplete servers are filled in first. Connecting starts only from the dialog that shows both of them.
-    private async Task ConnectServers(Mail owner, MailServerSettings settings, Account? expected = null, MailServerSettings? pop3 = null)
+    private sealed class ServerReview(MailServerSettings settings, MailServerSettings? pop3 = null)
+    {
+        public string Email { get; } = settings.Email;
+        public ServerForm Form { get; set; } = new(settings, pop3);
+        public bool Separate { get; set; }
+    }
+
+    // Connecting starts only from the dialog that shows both servers.
+    private async Task ConnectServers(Mail owner, ServerReview review, Account? expected = null)
     {
         if (!CanConnect(owner)) return;
-        bool preferSeparate = expected != null && await auth.PreferSeparatePasswords(expected, work.Token);
-        var servers = new ServerForm(settings, pop3);
+        if (expected != null) review.Separate = await auth.PreferSeparatePasswords(expected, work.Token);
+        var settings = review.Form.Settings;
         bool edit = settings.Problem != null;
         while (CanConnect(owner) && !Removing())
         {
             if (edit)
             {
+                var servers = review.Form.CopyForEditing();
                 if (await EditServers(servers) is not MailServerSettings edited || !CanConnect(owner)) return;
+                review.Form = servers;
                 settings = edited;
             }
-            (var account, edit, preferSeparate) = await ConfirmServers(owner, settings, expected, preferSeparate);
+            (var account, edit, review.Separate) = await ConfirmServers(owner, settings, expected, review.Separate);
             if (account != null) { await Connected(owner, account); return; }
             if (!edit) return;
         }

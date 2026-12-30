@@ -77,6 +77,15 @@ public sealed class ServerForm
         Outgoing = new(settings.SmtpHost, settings.SmtpUsername, Text(settings.SmtpPort), settings.StartTls);
     }
 
+    // Edits become the next review only after Continue. Preserve both protocols,
+    // including unfinished entries that aren't in the active server settings.
+    public ServerForm CopyForEditing()
+    {
+        var copy = new ServerForm(Settings) { Outgoing = Outgoing };
+        foreach (var (protocol, entry) in incoming) copy.incoming[protocol] = entry;
+        return copy;
+    }
+
     private static ServerEntry Received(MailServerSettings settings) =>
         new(settings.IncomingHost, settings.Username, Text(settings.IncomingPort), settings.IncomingStartTls);
     private static string Text(int port) => port.ToString(CultureInfo.InvariantCulture);

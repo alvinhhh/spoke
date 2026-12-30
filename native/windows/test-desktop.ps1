@@ -197,7 +197,7 @@ function Test-SetupWhileOpen {
         throw 'Setup did not refuse to replace a running copy of Spoke.'
     }
     Wait-Until 'the same window after refusing an update' $StepSeconds {
-        $script:ui.Shows($text, 'Spoke') -and $script:ui.PreviewHolds('Email address', 'sample@web.de')
+        $script:ui.Shows($text, 'Spoke') -and $script:ui.PreviewHolds('Email address', 'other@web.de')
     }
 }
 
@@ -1448,6 +1448,18 @@ function Test-FollowUps {
     Save-Screenshot 'follow-up-undone'
 }
 
+function Wait-AddressAfterReview([string]$Address) {
+    if ($Direct) {
+        Wait-Until 'Back from provider choices' $StepSeconds {
+            $script:ui.Absent($button, 'Edit servers') -and $script:ui.Shows($button, 'Use IMAP or POP3') -and
+                $script:ui.Press('Back')
+        }
+    }
+    Wait-Until "Back to $Address" $StepSeconds {
+        $script:ui.FocusedEdit('Email address', $Address) -and $script:ui.Absent($button, 'Try sample inbox')
+    }
+}
+
 function Test-ServerReview {
     Wait-Until 'focus in the empty email field' $StepSeconds {
         $script:ui.FocusedEdit('Email address', '') -and $script:ui.Disabled('Continue') -and
@@ -1580,16 +1592,22 @@ function Test-ServerReview {
         $script:ui.ShowsParts($text, 'smtp.web.de', '2525', 'SMTP, TLS') -and
         $script:ui.Disabled('Connect') -and $script:ui.EditBeforePassword($true) -and $script:ui.Press('Back')
     }
-    if ($Direct) {
-        Wait-Until 'a provider override after leaving review' $StepSeconds {
-            $script:ui.Absent($button, 'Edit servers') -and $script:ui.Shows($button, 'Use IMAP or POP3') -and
-                $script:ui.Press('Back')
-        }
+    Wait-AddressAfterReview 'sample@web.de'
+    Wait-Until 'Continue after Back with the same address' $StepSeconds { $script:ui.Press('Continue') }
+    Wait-Until 'the same servers and two empty password fields after Back' $StepSeconds {
+        $script:ui.ShowsParts($text, 'smtp.web.de', '2525', 'SMTP, TLS') -and
+        $script:ui.ShowsParts($text, 'User name', 'sample-out') -and
+        $script:ui.Disabled('Connect') -and $script:ui.EditBeforePassword($true) -and $script:ui.Press('Back')
     }
-    Wait-Until 'a return to the same email address' $StepSeconds {
-        $script:ui.FocusedEdit('Email address', 'sample@web.de') -and $script:ui.Absent($button, 'Try sample inbox')
+    Wait-AddressAfterReview 'sample@web.de'
+    Send-SpokeKeys '^aother@web.de{ENTER}'
+    Wait-Until 'a different address starts with its own defaults' $StepSeconds {
+        $script:ui.ShowsParts($text, 'smtp.web.de', '587', 'STARTTLS') -and
+        $script:ui.ShowsParts($text, 'User name for both servers', 'other@web.de') -and
+        $script:ui.Disabled('Connect') -and $script:ui.EditBeforePassword() -and $script:ui.Press('Back')
     }
-    Write-Output 'Passed: email setup showed both destinations and allowed review without connecting.'
+    Wait-AddressAfterReview 'other@web.de'
+    Write-Output 'Passed: Back kept the password choice and server edits only for the same address.'
 }
 
 # ---- Run

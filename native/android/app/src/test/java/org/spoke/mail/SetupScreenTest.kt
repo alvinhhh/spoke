@@ -463,9 +463,12 @@ class SetupScreenTest {
             connect().assertIsEnabled()
             tap("Edit servers")
             tap("Continue")
-            input("App password").assertExists()
-            input("Outgoing app password").assertDoesNotExist()
-            rule.onNode(hasText(separate) and isToggleable()).assertIsOff()
+            input("App password").assertDoesNotExist()
+            rule.onNode(hasText(separate) and isToggleable()).assertIsOn()
+            for (label in listOf("Incoming app password", "Outgoing app password")) {
+                assertEquals("", input(label).fetchSemanticsNode().config[SemanticsProperties.EditableText].text)
+                rule.onNodeWithContentDescription("Show $label", ignoreCase = true).assertExists()
+            }
             connect().assertIsNotEnabled()
             assertTrue(host.fake.operations("prepareStandard").isEmpty())
         }

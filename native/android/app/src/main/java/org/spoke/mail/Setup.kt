@@ -35,13 +35,16 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.editableText
 import androidx.compose.ui.semantics.error
+import androidx.compose.ui.semantics.isSensitiveData
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
@@ -150,6 +153,8 @@ internal class Setup(
     var password by mutableStateOf(TextFieldState()); private set
     var outgoingPassword by mutableStateOf(TextFieldState()); private set
     var differentSmtpPassword by mutableStateOf(false); private set
+    // Only the choice survives a trip back to the servers or address screen.
+    private var separateForAddress: String? = null
     private var savedSeparate by mutableStateOf<Boolean?>(null)
     val canRetrySaved get() = savedSeparate == differentSmtpPassword
     var confirmation by mutableStateOf<MailServerSettings?>(null); private set
@@ -213,6 +218,7 @@ internal class Setup(
             failure = null
         }
         if (found?.email != typed) found = null
+        if (separateForAddress != typed) separateForAddress = null
     }
 
     init { if (expected != null) loadServers(expected) }
@@ -269,6 +275,7 @@ internal class Setup(
         if (step != Step.Address || expected != null || route != null) return
         val email = typed
         found = null
+        if (separateForAddress != email) separateForAddress = null
         if (formAddress != email) discardForm()
         if (visitedServers && known) {
             failure = null
@@ -343,6 +350,7 @@ internal class Setup(
         if (step != Step.Connect || connecting || different == differentSmtpPassword) return
         clearPasswords()
         differentSmtpPassword = different
+        if (expected == null) separateForAddress = typed.takeIf { different }
         failure = null
     }
 
@@ -351,7 +359,7 @@ internal class Setup(
         if (expected == null && formAddress != typed) return
         clearConfirmation()
         savedSeparate = savedMode
-        differentSmtpPassword = expected != null && savedMode != false
+        differentSmtpPassword = if (expected != null) savedMode != false else separateForAddress == typed
         confirmation = servers
         failure = null
         step = Step.Connect
@@ -892,12 +900,20 @@ private fun encryption(startTls: Boolean, incoming: Provider? = null) = when {
     if (setup.canChooseSignIn) OtherSignIns(!setup.connecting, setup::chooseSignIn)
 }
 
+// Accessibility reads EditableText even when the secure field is visually masked.
+// Preserve the field's editing actions and the separate InputText used by Autofill.
+internal fun Modifier.maskCredential(state: TextFieldState) = semantics {
+    isSensitiveData = true
+    editableText = AnnotatedString("•".repeat(state.text.length))
+}
+
 @Composable private fun PasswordInput(state: TextFieldState, label: String, enabled: Boolean,
                                      action: ImeAction, modifier: Modifier = Modifier, showKeyboard: Boolean = true,
                                      next: (() -> Unit)? = null) {
     var visible by remember(state, enabled) { mutableStateOf(false) }
     val whitespaceOnly = state.text.isNotEmpty() && state.text.isBlank()
-    OutlinedSecureTextField(state, modifier.fillMaxWidth().padding(top = 16.dp), enabled = enabled, label = { Text(label) },
+    OutlinedSecureTextField(state, modifier.fillMaxWidth().padding(top = 16.dp).maskCredential(state),
+        enabled = enabled, label = { Text(label) },
         shape = MaterialTheme.shapes.medium,
         isError = whitespaceOnly,
         supportingText = if (whitespaceOnly) { { Text("A password can’t contain only spaces.") } } else null,

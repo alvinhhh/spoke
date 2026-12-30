@@ -84,6 +84,8 @@ internal sealed partial class Workspace
     {
         var owner = mail;
         var lookup = new QuerySlot();
+        // Back keeps only the reviewed destinations and password choice for this address.
+        ServerReview? reviewed = null;
         var address = Input("Email address");
         AutomationProperties.SetName(address, "Email address");
         address.IsSpellCheckEnabled = address.IsTextPredictionEnabled = false;
@@ -113,6 +115,7 @@ internal sealed partial class Workspace
         address.TextChanging += (_, _) =>
         {
             lookup.Cancel();
+            if (reviewed?.Email != address.Text.Trim()) reviewed = null;
             note.IsOpen = false;
             next.IsEnabled = !string.IsNullOrWhiteSpace(address.Text);
         };
@@ -161,7 +164,10 @@ internal sealed partial class Workspace
             if (route.ServersOnly) entry.Visibility = Visibility.Collapsed;
             try
             {
-                await ConnectServers(owner, route.Found.Settings ?? MailServerSettings.Blank(route.Email), pop3: route.Found.Pop3Settings);
+                if (address.Text.Trim() != route.Email) return;
+                if (reviewed?.Email != route.Email)
+                    reviewed = new ServerReview(route.Found.Settings ?? MailServerSettings.Blank(route.Email), route.Found.Pop3Settings);
+                await ConnectServers(owner, reviewed);
             }
             finally
             {

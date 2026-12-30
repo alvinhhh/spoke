@@ -178,7 +178,7 @@ private const val localApproval = "I’ve checked that forwarding is off and acc
                         else "Saving sends no mail. You approve each request separately.")
                     if (account.sample) Detail(fictional)
                     val reuse = saved.canReuseKeyFor(route)
-                    OutlinedSecureTextField(secret, Modifier.fillMaxWidth(), enabled = !busy,
+                    OutlinedSecureTextField(secret, Modifier.fillMaxWidth().maskCredential(secret), enabled = !busy,
                         label = { Text(if (route.loopback) "Local service key (optional)" else "API key") },
                         textObfuscationMode = TextObfuscationMode.Hidden,
                         keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),

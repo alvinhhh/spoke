@@ -282,6 +282,69 @@ class SetupTest {
         assertEquals(FASTMAIL.email, done.single().email)
     }
 
+    @Test fun editingServersKeepsThePasswordChoiceButRequiresFreshPasswords() = runTest {
+        val host = testHost()
+        val setup = setup(host)
+        find(setup, "sam@studio.example")
+        setup.useServers()
+        val form = setup.form!!
+        form.host.type("imap.studio.example")
+        form.smtpHost.type("smtp.studio.example")
+        setup.review()
+        setup.useDifferentSmtpPassword(true)
+        val incoming = setup.password
+        val outgoing = setup.outgoingPassword
+        incoming.type(host.fake.accepted)
+        outgoing.type("smtp-only")
+
+        setup.edit()
+        form.smtpHost.type("other.studio.example")
+        setup.review()
+        assertEquals("other.studio.example", setup.confirmation?.smtpHost)
+        assertTrue(setup.differentSmtpPassword)
+        assertFalse(setup.canRetrySaved)
+        assertTrue(incoming.text.isEmpty() && outgoing.text.isEmpty())
+        assertTrue(setup.password.text.isEmpty() && setup.outgoingPassword.text.isEmpty())
+        setup.password.type(host.fake.accepted)
+        setup.connect(); runCurrent()
+        assertTrue(host.fake.operations("prepareStandard").isEmpty())
+        setup.outgoingPassword.type("new-smtp")
+        assertTrue(setup.ready)
+
+        assertTrue(setup.back())
+        setup.review()
+        assertTrue(setup.differentSmtpPassword)
+        assertFalse(setup.ready)
+        setup.useDifferentSmtpPassword(false)
+        setup.edit(); setup.review()
+        assertFalse(setup.differentSmtpPassword)
+        setup.password.type(host.fake.accepted)
+        assertTrue(setup.ready)
+    }
+
+    @Test fun differentPasswordsStayWithTheSameAddress() = runTest {
+        val setup = setup()
+        find(setup, FASTMAIL.email)
+        setup.useDifferentSmtpPassword(true)
+        assertTrue(setup.back())
+        find(setup, FASTMAIL.email)
+        assertTrue(setup.differentSmtpPassword)
+        setup.chooseSignIn()
+        setup.useServers()
+        assertTrue(setup.differentSmtpPassword)
+        setup.edit()
+        setup.editAddress()
+        find(setup, FASTMAIL.email)
+        setup.review()
+        assertTrue(setup.differentSmtpPassword)
+        setup.edit()
+        setup.editAddress()
+        find(setup, "other@icloud.com")
+        assertEquals(Setup.Step.Connect, setup.step)
+        assertFalse(setup.differentSmtpPassword)
+        assertFalse(setup.ready)
+    }
+
     @Test fun bothPasswordsAreErasedOnServerEditsBackAndDismissal() = runTest {
         val host = testHost()
         val setup = setup(host)

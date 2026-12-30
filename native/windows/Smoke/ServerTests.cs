@@ -169,6 +169,23 @@ internal static class ServerTests
         }
         form = new(Servers, PopServers with { SmtpHost = "other.mail.example", SmtpUsername = "other", SmtpPort = 2525 }) { Provider = Provider.Pop3 };
         That(form.Settings == PopServers, "A suggestion for POP3 does not change sending");
+
+        var review = new ServerForm(custom, PopServers);
+        var edit = review.CopyForEditing();
+        edit.Provider = Provider.Pop3;
+        edit.Outgoing = edit.Outgoing with { Port = "2525" };
+        That(review.Settings == custom, "Leaving the editor before Continue keeps the reviewed servers");
+        review = edit;
+        var reopened = review.CopyForEditing();
+        That(reopened.Provider == Provider.Pop3 && reopened.Incoming.Host == PopServers.IncomingHost,
+            "Returning to the same address keeps POP3");
+        reopened.Provider = Provider.Imap;
+        That(reopened.Settings == custom with { SmtpPort = 2525 }, "IMAP is still available with its edits after reviewing POP3");
+        reopened.Incoming = reopened.Incoming with { Host = "" };
+        That(review.Provider == Provider.Pop3 && review.Incoming.Host == PopServers.IncomingHost,
+            "A cancelled edit cannot change the reviewed protocol");
+        review.Provider = Provider.Imap;
+        That(review.Settings == custom with { SmtpPort = 2525 }, "A cancelled edit cannot clear the previous IMAP host");
         return Task.CompletedTask;
     }
 

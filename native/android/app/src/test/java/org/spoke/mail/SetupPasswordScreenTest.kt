@@ -246,7 +246,25 @@ class SetupPasswordScreenTest {
         }
     }
 
-    @Test fun backAndEditReturnToHiddenEmptyPasswordFieldsOnACompactPhone() {
+    @Test fun passwordAccessibilityTextStaysMaskedWhenTogglingVisibility() {
+        host.settings = Settings(sample = false)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            review()
+            val label = "App password"
+            type(label, "synthetic")
+            val mask = AnnotatedString("•".repeat(9))
+            for (action in listOf("Show", "Hide", "Show")) {
+                password(label)
+                    .assert(SemanticsMatcher.expectValue(SemanticsProperties.EditableText, mask))
+                    .assert(SemanticsMatcher.expectValue(SemanticsProperties.IsSensitiveData, true))
+                visibility(action, label).performScrollTo().performClick()
+            }
+            button("Connect").assertIsEnabled()
+            assertTrue(host.fake.operations("prepareStandard").isEmpty())
+        }
+    }
+
+    @Test fun backAndEditKeepThePasswordChoiceAndClearBothFieldsOnACompactPhone() {
         host.settings = Settings(sample = false)
         ActivityScenario.launch(MainActivity::class.java).use {
             review()
@@ -262,12 +280,11 @@ class SetupPasswordScreenTest {
                 if (leave == "Back") rule.onNodeWithContentDescription("Back").performClick()
                 else button("Edit servers").performScrollTo().performClick()
                 button("Continue").performClick()
-                choice().performScrollTo().assertIsOff()
-                visibility("Show", "App password").assertExists()
-                visibility("Hide", "App password").assertDoesNotExist()
+                choice().performScrollTo().assertIsOn()
+                password("App password").assertDoesNotExist()
                 button("Connect").assertIsNotEnabled()
-                choice().performClick()
                 for (label in listOf("Incoming app password", "Outgoing app password")) {
+                    emptyPassword(label)
                     visibility("Show", label).assertExists()
                     visibility("Hide", label).assertDoesNotExist()
                 }

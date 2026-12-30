@@ -337,6 +337,17 @@ try {
     }
     await guide.close();
   }
+  // On phones the guide's table of contents is hidden. Follow the direct link from the homepage.
+  await page.setViewportSize({width: 320, height: 640});
+  await page.getByRole('link', {name: 'draft replies offline'}).click();
+  await page.waitForURL(url + '/support#writing');
+  await page.waitForFunction(() => {
+    const heading = document.querySelector('#writing').getBoundingClientRect();
+    return heading.top >= document.querySelector('.nav').getBoundingClientRect().bottom && heading.bottom <= innerHeight;
+  });
+  await page.getByRole('link', {name: 'text and destination'}).click();
+  await page.waitForURL(url + '/privacy#writing');
+  assert.ok(await page.locator('#writing').isVisible());
   assert.equal(checks, priorChecks, 'Policy and support pages should never fetch GitHub releases');
   console.log('Privacy, support, Gmail permissions, contact links and account removal passed');
   if (!live) {

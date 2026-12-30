@@ -41,6 +41,7 @@ final class ReaderActionFlowTests: XCTestCase {
             mail.markReadOnOpen = false
             mail.open(key)
             try await ready { mail.messages.last?.id == "q2" }
+            XCTAssertTrue(mail.messages.allSatisfy { $0.contentVersion?.isEmpty == false })
             try await mail.setLocal(true, for: key.accountId)
             mail.summarize()
             mail.open(key)

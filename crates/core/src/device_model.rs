@@ -115,27 +115,19 @@ impl<'a> Live<'a> {
         if m.own_address(&sender).is_none() {
             return Err(Error::WrongAccount);
         }
-        if m.outbox()?.iter().any(|item| item.draft_id == draft.id) {
-            return Err(Error::Conflict);
-        }
-        // Edits may be unsaved, but an older copy must not replace saved text.
-        let saved = m.draft(&draft.id)?;
-        if let Some(saved) = &saved {
-            let same = saved.body == draft.body
-                && saved.to == draft.to
-                && saved.cc == draft.cc
-                && saved.bcc == draft.bcc;
-            if saved.revision > draft.revision || saved.revision == draft.revision && !same {
-                return Err(Error::Conflict);
-            }
-        }
+        let saved = checked_saved_draft(m, draft)?;
         let mut messages = match draft.thread_id.as_deref().map(|id| m.thread(id)) {
             // Emptied since the draft was made.
             None | Some(Err(spoke_store::Error::Unavailable)) => Vec::new(),
             Some(found) => found?,
         };
         // The provider's copy of a draft can turn up in its own conversation.
-        messages.retain(|mail| !prompt::in_folder(mail, &["drafts", "outbox"]));
+        if messages.iter().any(|mail| {
+            mail.account_id != m.account.id || Some(&mail.thread_id) != draft.thread_id.as_ref()
+        }) {
+            return Err(Error::WrongAccount);
+        }
+        messages.retain(|mail| !mail.is_unsent());
         Ok(Self {
             m,
             draft,
@@ -153,16 +145,56 @@ impl<'a> Live<'a> {
 
     /// Clients may leave file data out until the last step. Saving such a copy would lose files.
     pub(crate) fn keeps_files(&self) -> bool {
-        let files = &self.draft.attachments;
-        self.saved.as_ref().is_none_or(|saved| {
-            // An unsaved edit may remove a file, but not empty it.
-            let edited = saved.revision < self.draft.revision;
-            saved.attachments.iter().all(|file| {
-                let emptied = |f: &Attachment| f.name == file.name && f.data.is_empty();
-                files.contains(file) || edited && !files.iter().any(emptied)
-            })
-        })
+        keeps_files(self.saved.as_ref(), self.draft)
     }
+}
+
+/// An editor can be ahead of autosave, but two copies of one revision
+/// must agree on every field except files omitted for review.
+pub(crate) fn checked_saved_draft(m: &Mailbox, draft: &Draft) -> Result<Option<Draft>> {
+    if m.outbox()?.iter().any(|item| item.draft_id == draft.id) {
+        return Err(Error::Conflict);
+    }
+    let saved = m.draft(&draft.id)?;
+    if let Some(saved) = &saved {
+        let same = saved.body == draft.body
+            && saved.to == draft.to
+            && saved.cc == draft.cc
+            && saved.bcc == draft.bcc
+            && saved.subject == draft.subject
+            && saved.send_at == draft.send_at
+            && saved.remind_at == draft.remind_at;
+        if saved.revision > draft.revision || saved.revision == draft.revision && !same {
+            return Err(Error::Conflict);
+        }
+    }
+    Ok(saved)
+}
+
+/// A later edit can remove files. An empty placeholder for a saved
+/// attachment must never replace its contents.
+pub(crate) fn keeps_files(saved: Option<&Draft>, draft: &Draft) -> bool {
+    let Some(saved) = saved else { return true };
+    if saved.revision == draft.revision {
+        return saved.attachments == draft.attachments;
+    }
+    if draft.attachments.iter().all(|file| !file.data.is_empty()) {
+        return true;
+    }
+    // Consume exact matches first, including genuine zero-byte files. Only
+    // leftover empty entries can be placeholders for missing saved contents.
+    let mut remaining: Vec<&Attachment> = saved.attachments.iter().collect();
+    let mut empty = Vec::new();
+    for file in &draft.attachments {
+        if let Some(index) = remaining.iter().position(|&old| old == file) {
+            remaining.swap_remove(index);
+        } else if file.data.is_empty() {
+            empty.push(file.name.as_str());
+        }
+    }
+    !remaining
+        .iter()
+        .any(|file| !file.data.is_empty() && empty.contains(&file.name.as_str()))
 }
 
 /// Binds a request to everything it was made from, without keeping any of it. The subject, files
@@ -176,7 +208,7 @@ fn snapshot(m: &Mailbox, sender: &str, draft: &Draft, messages: &[Message]) -> R
     for mail in messages {
         let people = (&mail.from, &mail.reply_to, &mail.to, &mail.cc);
         let text = (&mail.subject, &mail.body);
-        let usable = prompt::usable(mail);
+        let usable = (prompt::usable(mail), spoke_sync::body_unavailable(mail));
         serde_json::to_writer(&mut digest, &(&mail.id, mail.at, people, text, usable))?;
     }
     Ok(digest.finalize().into())

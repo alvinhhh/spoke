@@ -773,7 +773,9 @@ pub(crate) fn standing<'r, 'm>(
     let direct = source.reply_to.trim().is_empty() || is(&source.reply_to);
     let contested = thread.iter().zip(readings).enumerate().any(|(i, (m, r))| {
         let again = is(&m.from) && r.talk;
-        i != at && m.at >= source.at && (again || r.contests(price))
+        // Even a different participant may have withdrawn the offer in a
+        // message whose body has not been loaded yet.
+        m.at >= source.at && (crate::body_unavailable(m) || i != at && (again || r.contests(price)))
     });
     let theirs = !discarded(source) && !own_address(account, sender);
     (direct && theirs && !contested).then_some((price, source))

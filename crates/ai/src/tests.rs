@@ -1149,6 +1149,178 @@ fn a_profile_is_picked_for_its_recipient_alone() {
 }
 
 #[test]
+fn a_manual_suggestion_cannot_restore_an_older_unsaved_revision() {
+    let (s, a, m, d) = fixture();
+    let offer = suggest(&s, &a, &m, &d, Task::Reply, None, 10).unwrap();
+    let offer: Suggestion = serde_json::from_value(json!(offer)).unwrap();
+    let old = Draft {
+        revision: d.revision - 1,
+        ..d.clone()
+    };
+    assert_eq!(offer.apply(&s, &a, &m, &old, 11), Err(Error::Stale));
+    assert!(offer.apply(&s, &a, &m, &d, 11).is_ok());
+}
+
+#[test]
+fn predraft_rechecks_automation_and_a_single_reply_target() {
+    let (mut s, a, m, d) = fixture();
+    s.predraft.enabled = true;
+    s.predraft.daily_limit = 3;
+    let offer = predraft(&mut s, &a, &m, &d, None, 10, false).unwrap();
+    for changed in [
+        Message {
+            auto_submitted: true,
+            ..m[0].clone()
+        },
+        Message {
+            labels: vec!["CATEGORY_PROMOTIONS".into()],
+            ..m[0].clone()
+        },
+        Message {
+            reply_to: "other@example.test, third@example.test".into(),
+            ..m[0].clone()
+        },
+        Message {
+            reply_to: a.email.clone(),
+            ..m[0].clone()
+        },
+    ] {
+        let changed = [changed, m[1].clone()];
+        assert!(offer.apply(&s, &a, &changed, &d, 11).is_err());
+        assert_eq!(
+            predraft(&mut s, &a, &changed, &d, None, 11, false),
+            Err(Error::Skipped)
+        );
+        assert_eq!(s.predraft.used, 1);
+    }
+    let other = Draft {
+        to: "other@example.test".into(),
+        ..d
+    };
+    assert_eq!(
+        predraft(&mut s, &a, &m, &other, None, 11, false),
+        Err(Error::Skipped)
+    );
+}
+
+#[test]
+fn a_missing_correction_cannot_leave_an_older_price_standing() {
+    let (s, a, mut m, d) = fixture();
+    let proposal = suggest(&s, &a, &m, &d, Task::Reply, None, 10).unwrap();
+    m[0].labels.push("spoke:body-unavailable".into());
+    assert_eq!(proposal.apply(&s, &a, &m, &d, 11), Err(Error::Stale));
+    assert_eq!(
+        suggest(&s, &a, &m, &d, Task::Reply, None, 11),
+        Err(Error::Unavailable)
+    );
+    m[0].labels.clear();
+    let mut missing = said("m3", "team@example.test", 40, "");
+    missing.labels.push("spoke:body-unavailable".into());
+    m.push(missing);
+    assert_eq!(
+        suggest(&s, &a, &m, &d, Task::Reply, None, 11),
+        Err(Error::Unavailable)
+    );
+    let instruction = Task::Compose("Ask them to hold the corrected quote through Friday".into());
+    let hold = suggest(&s, &a, &m, &d, instruction, None, 11).unwrap();
+    assert!(hold.sources.is_empty() && !hold.body.contains("650"));
+}
+
+#[test]
+fn distinct_deliveries_with_the_same_text_each_use_a_slot() {
+    let (mut s, a, mut m, d) = fixture();
+    s.predraft.enabled = true;
+    s.predraft.daily_limit = 2;
+    predraft(&mut s, &a, &m, &d, None, 10, false).unwrap();
+    m[0].id = "new-delivery".into();
+    predraft(&mut s, &a, &m, &d, None, 11, false).unwrap();
+    assert_eq!(s.predraft.used, 2);
+    m[0].id = "another".into();
+    assert_eq!(
+        predraft(&mut s, &a, &m, &d, None, 12, false),
+        Err(Error::Limited)
+    );
+}
+
+#[test]
+fn a_legacy_charge_cannot_identify_an_identical_new_delivery() {
+    let (mut s, a, mut m, d) = fixture();
+    let last = &m[0];
+    let old = serde_json::to_vec(&(&last.from, last.at, &last.subject, &last.body)).unwrap();
+    let old = u64::from_be_bytes(Sha256::digest(old)[..8].try_into().unwrap());
+    s.predraft = serde_json::from_value(json!({
+        "enabled":false, "dailyLimit":3, "day":0, "used":1, "seen":[old]
+    }))
+    .unwrap();
+    let original = std::mem::replace(&mut m[0].id, "new".into());
+    let run = |s: &mut Settings, m: &[Message], t| predraft(s, &a, m, &d, None, t, false);
+    let before = s.clone();
+    assert_eq!(run(&mut s, &m, 10), Err(Error::Skipped));
+    assert_eq!(s, before);
+    s.predraft.enabled = true;
+    run(&mut s, &m, 11).unwrap();
+    assert_eq!(s.predraft.used, 2);
+    s = serde_json::from_value(json!(s)).unwrap();
+    m[0].revision = "starred".into();
+    run(&mut s, &m, 12).unwrap();
+    assert_eq!(s.predraft.used, 2);
+    // The old charge cannot prove which delivery was prepared before migration.
+    m[0].id = original;
+    run(&mut s, &m, 13).unwrap();
+    assert_eq!(s.predraft.used, 3);
+    m[0].id = "third".into();
+    assert_eq!(run(&mut s, &m, 86399), Err(Error::Limited));
+    run(&mut s, &m, 86400).unwrap();
+    assert_eq!((s.predraft.day, s.predraft.used), (Some(1), 1));
+    run(&mut s, &m, 86401).unwrap();
+    assert_eq!(s.predraft.used, 1);
+}
+
+#[test]
+fn opening_mail_keeps_only_the_prepared_reply_valid() {
+    let (mut s, a, mut m, d) = fixture();
+    s.predraft.enabled = true;
+    s.predraft.daily_limit = 1;
+    let manual = suggest(&s, &a, &m, &d, Task::Reply, None, 10).unwrap();
+    let prepared = predraft(&mut s, &a, &m, &d, None, 10, false).unwrap();
+    let prepared: Suggestion = serde_json::from_value(json!(prepared)).unwrap();
+    for message in &mut m {
+        message.unread = false;
+        message.revision.push_str("-read");
+    }
+    assert_eq!(manual.apply(&s, &a, &m, &d, 11), Err(Error::Stale));
+    assert_eq!(
+        predraft(&mut s, &a, &m, &d, None, 11, false),
+        Err(Error::Skipped)
+    );
+    assert_eq!(
+        prepared.apply(&s, &a, &m, &d, 11).unwrap().body,
+        prepared.body
+    );
+    assert_eq!(s.predraft.used, 1);
+    let mut swapped = prepared.clone();
+    swapped.sources[0] = Source::from(&m[1]);
+    assert!(swapped.apply(&s, &a, &m, &d, 11).is_err());
+    swapped.sources.clear();
+    assert!(swapped.apply(&s, &a, &m, &d, 11).is_err());
+    for change in [
+        |m: &mut [Message]| m[0].id.push('2'),
+        |m: &mut [Message]| m[0].internet_id.push('2'),
+        |m: &mut [Message]| m[0].folder = "Archive".into(),
+        |m: &mut [Message]| m[0].body.push('!'),
+        |m: &mut [Message]| m[0].reply_to = "other@example.test".into(),
+        |m: &mut [Message]| m[0].bcc.push("other@example.test".into()),
+        |m: &mut [Message]| m[1].at += 1,
+        |m: &mut [Message]| m[1].body.push('!'),
+        |m: &mut [Message]| m[1].labels.push("spoke:body-unavailable".into()),
+    ] {
+        let mut changed = m.clone();
+        change(&mut changed);
+        assert!(prepared.apply(&s, &a, &changed, &d, 11).is_err());
+    }
+}
+
+#[test]
 fn each_message_is_charged_once() {
     let (mut s, a, mut m, d) = fixture();
     s.predraft.enabled = true;

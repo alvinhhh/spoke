@@ -1215,7 +1215,7 @@ internal class Mailbox(
                 current.checkMatch(loaded)
                 current.checkNewMessages(thread)
                 fun sources(mail: List<Message>) = mail.mapNotNull {
-                    if (it.isUnsent) null else Triple(it.id, it.revision, it.body)
+                    if (it.isUnsent) null else Triple(it.id, it.revision, it.contentVersion ?: it.body)
                 }
                 if ((summary != null || summarizing) && sources(loaded) != sources(messages)) closeSummary()
                 draftOnlySubject = if (loaded.isEmpty()) thread.lastOrNull()?.subject else null

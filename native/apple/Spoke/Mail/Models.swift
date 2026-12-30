@@ -255,6 +255,7 @@ struct MailMessage: Codable, Equatable, Identifiable, Sendable {
     var receiptRequested: Bool? = nil
     var canReplyAll: Bool? = nil
     var composeVersion: String? = nil
+    var contentVersion: String? = nil
     let folder: String
     var sender: String { senderName.isEmpty ? from : senderName }
     var date: Date { Date(timeIntervalSince1970: Double(at)) }
@@ -745,6 +746,7 @@ enum UndoSendDelay: Int, CaseIterable, Sendable {
 struct ViewedMessage: Encodable, Sendable {
     let id, revision: String
     var bodyMissing: Bool? = nil
+    var contentVersion: String? = nil
 }
 
 struct ComposeSource: Encodable, Sendable, Equatable {

@@ -827,8 +827,8 @@ class MailboxTest {
         fake.assisted += quote.accountId
         val base = fake.thread(quote).last().copy(unread = false, revision = "r1", labels = emptyList())
         fake.messages.removeAll { it.threadId == quote.threadId }
-        fake.deliver(base.copy(id = "first", at = NOW - 3))
-        fake.deliver(base.copy(id = "later", at = NOW - 2, labels = listOf("spoke:body-unavailable")))
+        fake.deliver(base.copy(id = "first", at = NOW - 3, contentVersion = "c1"))
+        fake.deliver(base.copy(id = "later", at = NOW - 2, contentVersion = "c2", labels = listOf("spoke:body-unavailable")))
         fake.deliver(base.copy(id = "writing", at = NOW - 1, folder = "Drafts"))
         fake.deliver(base.copy(id = "queued", at = NOW, folder = "outbox"))
         val vm = open(host)
@@ -836,7 +836,8 @@ class MailboxTest {
         fake.failures["summary"] = "conflict"
         vm.summarize(); runCurrent()
         assertEquals(Json.parseToJsonElement("""{"op":"summary","accountId":"work","threadId":"quote",
-            "messages":[{"id":"first","revision":"r1"},{"id":"later","revision":"r1","bodyMissing":true}]}"""),
+            "messages":[{"id":"first","revision":"r1","contentVersion":"c1"},
+                {"id":"later","revision":"r1","contentVersion":"c2","bodyMissing":true}]}"""),
             fake.operations("summary").single())
         assertNull(vm.summary)
         assertFalse(vm.summarizing)

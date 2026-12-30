@@ -125,6 +125,15 @@ impl Context {
     /// Quote the newest mail that fits and that everyone who gets the reply may see.
     fn quote(&mut self, live: &Live<'_>, order: &Order) -> Result<()> {
         let readers = Readers::of(live)?;
+        // A missing correction can leave an older price looking current, even
+        // when the cache still has some text. Check before trimming the thread.
+        if live
+            .messages
+            .iter()
+            .any(|mail| spoke_sync::body_unavailable(mail) && readers.may_see(live, mail).is_some())
+        {
+            return Err(Error::Unavailable);
+        }
         let used = size(&order.instruction) + size(&self.draft) + size(&self.subject);
         let budget = if order.compact { 2_200 } else { MAX_ALL };
         let mut room = budget.saturating_sub(used);

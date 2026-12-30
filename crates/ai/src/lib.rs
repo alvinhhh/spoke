@@ -167,9 +167,16 @@ fn conversation<'a>(account: &Account, messages: &'a [Message]) -> Result<Vec<&'
     Ok(ordered)
 }
 
+fn body_unavailable(message: &Message) -> bool {
+    message
+        .labels
+        .iter()
+        .any(|label| label == "spoke:body-unavailable")
+}
+
 /// Binds an approval to the whole draft and thread as they are now.
 fn snapshot(account: &Account, messages: &[Message], draft: &Draft) -> Result<[u8; 32]> {
-    digest(account, messages, draft, draft, thread)
+    digest(account, messages, draft, draft, thread, None)
 }
 
 /// Binds a suggestion to the recipients, text and conversation it was made for.
@@ -179,15 +186,27 @@ fn binding(
     account: &Account,
     messages: &[Message],
     draft: &Draft,
-    background: bool,
+    prepared_sources: Option<&[Source]>,
 ) -> Result<[u8; 32]> {
-    let text = (!background).then_some((&draft.id, &draft.body));
+    let text = prepared_sources
+        .is_none()
+        .then_some((&draft.id, &draft.body));
     let people = (&draft.to, &draft.cc, &draft.bcc);
-    let mut discarded: Vec<_> = messages.iter().filter(|m| local::discarded(m)).collect();
+    let mut discarded: Vec<_> = messages
+        .iter()
+        .filter(|m| local::discarded(m) || body_unavailable(m))
+        .collect();
     discarded.sort_unstable_by_key(|m| &m.id);
     let discarded: Vec<_> = discarded.iter().map(|m| &m.id).collect();
     let bound = (&draft.thread_id, people, text, discarded);
-    digest(account, messages, draft, &bound, conversation)
+    digest(
+        account,
+        messages,
+        draft,
+        &bound,
+        conversation,
+        prepared_sources,
+    )
 }
 
 type Select = for<'a> fn(&Account, &'a [Message]) -> Result<Vec<&'a Message>>;
@@ -200,6 +219,7 @@ fn digest(
     draft: &Draft,
     bound: &impl Serialize,
     select: Select,
+    prepared_sources: Option<&[Source]>,
 ) -> Result<[u8; 32]> {
     if draft.account_id != account.id || account.id.trim().is_empty() {
         return Err(Error::Scope);
@@ -213,8 +233,26 @@ fn digest(
     };
     let mut digest = Sha256::new();
     serde_json::to_writer(&mut digest, &(account, bound)).map_err(|_| Error::Protocol)?;
+    if let Some(sources) = prepared_sources {
+        // Pin the original citations, even if another message in this thread
+        // has identical text. Opening the thread can advance live revisions.
+        serde_json::to_writer(&mut digest, sources).map_err(|_| Error::Protocol)?;
+    }
     for m in ordered {
-        // Read flags and stars can change merely by opening the review.
+        if prepared_sources.is_some() {
+            serde_json::to_writer(
+                &mut digest,
+                &(
+                    &m.internet_id,
+                    &m.in_reply_to,
+                    &m.references,
+                    &m.bcc,
+                    local::discarded(m),
+                    body_unavailable(m),
+                ),
+            )
+            .map_err(|_| Error::Protocol)?;
+        }
         // Attachment bytes are never needed as message context.
         serde_json::to_writer(
             &mut digest,
@@ -222,7 +260,7 @@ fn digest(
                 &m.account_id,
                 &m.thread_id,
                 &m.id,
-                &m.revision,
+                prepared_sources.is_none().then_some(&m.revision),
                 m.at,
                 &m.from,
                 &m.reply_to,
@@ -253,6 +291,8 @@ pub struct Suggestion {
     pub sources: Vec<Source>,
     pub expires_at: i64,
     created_at: i64,
+    #[serde(default)]
+    draft_revision: i64,
     original: [u8; 32],
     route: Route,
     background: bool,
@@ -281,18 +321,27 @@ impl Suggestion {
         if now < self.created_at || now >= self.expires_at {
             return Err(Error::Expired);
         }
-        if binding(account, messages, draft, self.background)? != self.original {
+        let prepared_sources = self.background.then_some(self.sources.as_slice());
+        if !self.background && draft.revision < self.draft_revision
+            || binding(account, messages, draft, prepared_sources)? != self.original
+        {
             return Err(Error::Stale);
         }
-        if self
-            .sources
-            .iter()
-            .any(|source| !messages.iter().any(|m| *source == Source::from(m)))
-        {
+        if self.sources.iter().any(|source| {
+            !messages.iter().any(|m| {
+                source.account_id == m.account_id
+                    && source.thread_id == m.thread_id
+                    && source.message_id == m.id
+                    && (self.background || source.revision == m.revision)
+            })
+        }) {
             return Err(Error::Scope);
         }
         if self.background {
-            settings.predraft.eligible(account, messages, draft)?;
+            let last = settings.predraft.eligible(account, messages, draft)?;
+            if classify(account, last).0 != Category::NeedsReply {
+                return Err(Error::Skipped);
+            }
         }
         if self.body.trim().is_empty() {
             return Err(Error::Empty);
@@ -322,6 +371,9 @@ fn reply(
     use local::Topic;
     let ordered = conversation(account, messages)?;
     let (&latest, earlier) = ordered.split_last().ok_or(Error::Empty)?;
+    if body_unavailable(latest) {
+        return Err(Error::Unavailable);
+    }
     let readings = local::read(account, &ordered);
     let person = recipient(account, draft);
     if let Some((price, source)) =
@@ -372,7 +424,7 @@ pub fn suggest(
 ) -> Result<Suggestion> {
     use local::Command;
     settings.check(account)?;
-    let original = binding(account, messages, draft, false)?;
+    let original = binding(account, messages, draft, None)?;
     if let Some(style) = profile {
         style.check(account, draft)?;
     }
@@ -444,6 +496,7 @@ pub fn suggest(
         body,
         sources,
         created_at: now,
+        draft_revision: draft.revision,
         expires_at: now.saturating_add(900),
         original,
         route: settings.route,
@@ -479,9 +532,22 @@ fn excludes(entry: &str, address: &str) -> bool {
 }
 
 impl Predraft {
-    fn eligible(&self, account: &Account, messages: &[Message], draft: &Draft) -> Result<()> {
+    fn eligible<'a>(
+        &self,
+        account: &Account,
+        messages: &'a [Message],
+        draft: &Draft,
+    ) -> Result<&'a Message> {
         let ordered = conversation(account, messages)?;
         let last = ordered.last().ok_or(Error::Empty)?;
+        let target = if last.reply_to.is_empty() {
+            &last.from
+        } else {
+            &last.reply_to
+        };
+        let addressed = mailbox(target)
+            .zip(recipient(account, draft))
+            .is_some_and(|(target, to)| target.eq_ignore_ascii_case(to));
         let blocked = |m: &&Message| {
             [m.from.as_str(), m.reply_to.as_str()]
                 .iter()
@@ -493,6 +559,8 @@ impl Predraft {
         };
         if !self.enabled
             || self.paused
+            || !addressed
+            || body_unavailable(last)
             || !message_text(account, &draft.body).trim().is_empty()
             || !last.folder.eq_ignore_ascii_case("inbox")
             || !mailbox(&last.from).is_some_and(|from| !own_address(account, from))
@@ -500,15 +568,16 @@ impl Predraft {
         {
             return Err(Error::Skipped);
         }
-        Ok(())
+        Ok(last)
     }
 }
 
-/// Identifies a message by content. Providers change its revision whenever it
-/// is read, starred or moved.
-fn content(m: &Message) -> Result<u64> {
-    let bytes = serde_json::to_vec(&(&m.from, m.at, &m.subject, &m.body));
-    let digest = Sha256::digest(bytes.map_err(|_| Error::Protocol)?);
+/// Identical text can arrive twice. Keep the delivery identity separate from
+/// mutable provider flags and revision numbers.
+fn charge_key(fields: impl Serialize) -> Result<u64> {
+    let mut hash = Sha256::new();
+    serde_json::to_writer(&mut hash, &fields).map_err(|_| Error::Protocol)?;
+    let digest = hash.finalize();
     Ok(digest.iter().take(8).fold(0, |n, b| n << 8 | u64::from(*b)))
 }
 
@@ -526,13 +595,10 @@ pub fn predraft(
 ) -> Result<Suggestion> {
     settings.check(account)?;
     let p = &settings.predraft;
-    let last = *conversation(account, messages)?
-        .last()
-        .ok_or(Error::Empty)?;
+    let last = p.eligible(account, messages, draft)?;
     if foreground_busy || !last.unread {
         return Err(Error::Skipped);
     }
-    p.eligible(account, messages, draft)?;
     let day = now.div_euclid(86400);
     if p.day.is_some_and(|saved| day < saved) {
         return Err(Error::Expired);
@@ -554,11 +620,14 @@ pub fn predraft(
         now,
     )?;
     proposal.background = true;
-    proposal.original = binding(account, messages, draft, true)?;
-    let key = content(last)?;
+    proposal.original = binding(account, messages, draft, Some(&proposal.sources))?;
+    let content = charge_key((&last.from, last.at, &last.subject, &last.body))?;
+    let key = charge_key((&last.id, content))?;
     let p = &mut settings.predraft;
     p.day = Some(day);
     p.used = used;
+    // Legacy content-only charges still count towards today's limit. They
+    // cannot prove which delivery was charged, so only an exact key is free.
     if !p.seen.contains(&key) {
         p.used += 1;
         p.seen.push(key);

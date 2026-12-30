@@ -3027,7 +3027,8 @@ extension Workspace {
         let visible = messages.compactMap { message -> ViewedMessage? in
             guard !message.isUnsent else { return nil }
             return ViewedMessage(id: message.id, revision: message.revision,
-                                 bodyMissing: message.labels.contains("spoke:body-unavailable"))
+                                 bodyMissing: message.labels.contains("spoke:body-unavailable"),
+                                 contentVersion: message.contentVersion)
         }
         summaryTask = Task { [weak self] in
             guard !Task.isCancelled, let self else { return }

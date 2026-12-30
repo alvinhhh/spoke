@@ -45,6 +45,8 @@ pub struct ComposeSource {
 pub struct ViewedMessage {
     pub id: String,
     pub revision: String,
+    #[serde(rename = "contentVersion")]
+    pub content_version: Option<String>,
     #[serde(default, rename = "bodyMissing")]
     pub body_missing: bool,
 }

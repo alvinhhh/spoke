@@ -967,6 +967,8 @@ internal static class LibraryTests
         That(summary is var (words, cited) && words.Length > 0 && cited.Length > 0, "Summary sources are the versions in the thread");
         var missing = shown.Select(m => m with { Labels = [..m.Labels, "spoke:body-unavailable"] }).ToArray();
         await Fails("conflict", () => mail.Summary(Quote, default, missing));
+        var changed = shown.Select(m => m with { ContentVersion = "stale" }).ToArray();
+        await Fails("conflict", () => mail.Summary(Quote, default, changed));
 
         proposal = await form.Session.Suggest("Short reply", default);
         await mail.SetLocalAI("work", false);

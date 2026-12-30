@@ -37,7 +37,7 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | accounts | | Account[] (empty shows login) |
 | sample | | Account[] (isolated `spoke_open` handles only, idempotent, no delivery) |
 | list | accountId?, view? (inbox, unreadInbox, archive, all, starred, sent, trash, snoozed, important, needsReply, waiting, newsletters, followUps, reminders), query?, limit? (1–200), offset? | Page below. Any nonempty search covers all mail. |
-| thread | accountId, threadId | Message[] oldest first. The latest non-draft carries `composeVersion` and sets `canReplyAll` if Reply all adds recipients. Files have empty data and matching `attachmentInfo` entries. |
+| thread | accountId, threadId | Message[] oldest first. Each message carries a `contentVersion` for summary checks. The latest non-draft carries `composeVersion` and sets `canReplyAll` if Reply all adds recipients. Files have empty data and matching `attachmentInfo` entries. |
 | inboxCounts | accountId (optional) | Unread conversation totals for the inbox and four groups, plus coverage |
 | contactContext | accountId, threadId | [Contact and thread follow-ups](#contact-and-thread-follow-ups) or null |
 | contactMessages | accountId, sourceThreadId, threadId, email | Visible messages in a related conversation, oldest first |
@@ -98,7 +98,7 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | deviceModel | accountId, action, action-specific fields | [On-device writing](device-model.md#commands). `begin` accepts `compact` for smaller contexts. The app shows the exact input, runs local inference and returns proposed text to `finish` for review. |
 | setLocalAI | accountId, enabled:Bool | null. Only after consent. |
 | suggest | accountId, threadId, instruction:String, draft:Draft | Suggestion below. Do not apply automatically. |
-| summary | accountId, threadId, messages?:{id:String,revision:String,bodyMissing?:Bool}[] | Suggestion with source references. Pass the displayed messages in thread order, excluding drafts and outbox items. Set `bodyMissing` for `spoke:body-unavailable`. A mismatch returns `conflict` before analysis. |
+| summary | accountId, threadId, messages?:{id:String,revision:String,contentVersion:String,bodyMissing?:Bool}[] | Suggestion with source references. Pass the displayed messages in thread order, excluding drafts and outbox items. Echo each `contentVersion` from the reader and set `bodyMissing` for `spoke:body-unavailable`. A changed body or sender returns `conflict` even when the provider revision is unchanged. |
 | googleStart | clientId:String | {url:String,session:String} opens system browser on desktop |
 | googleFinish | session:String | {accessToken:String,refreshToken:String,expiresAt:Long} waits for loopback on worker |
 | googleRefresh | clientId:String, refreshToken:String | same token object |
@@ -277,7 +277,7 @@ After a successful, validated list, withdraw the store's obsolete notification I
 
 A suggestion returns a proposalId, expiresAt, revision, sourceIds, message, text and warnings. Show the message on its own if the editor keeps the signature and quote separately. The text field contains a full replacement body. Never append both fields.
 
-For `suggest`, pass `hasAttachments` and omit file contents and names from the draft. This lets the local review check references to attached files. For `applySuggestion`, include the complete draft so the save retains all files.
+For `suggest`, pass `hasAttachments` and omit file contents and names from the draft. This lets the local review check references to attached files. For `applySuggestion`, include the complete draft so the save retains all files. If the editor is ahead of a saved draft, `expectedRevision` is required to identify the last acknowledged save.
 
 If the user edits a proposed message, call `suggestionWarnings` with accountId, proposalId, draft, editedBody and hasAttachments. Leave file data out. Pass only the editable text in editedBody, up to 16,384 Unicode scalar values. The response contains a list of `{kind, text}` warnings. The engine checks the current account, recipients, draft, thread and expiry, then compares the edit with the draft and cited mail on this device. It does not consume the proposal or contact a model. Ignore a response if the user has since edited or dismissed the suggestion. A clean result is no guarantee that a statement is correct.
 

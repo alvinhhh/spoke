@@ -230,11 +230,12 @@ internal class Engine internal constructor(
         thread(key)
         versions(messages)
     }
-    private fun JsonObjectBuilder.versions(messages: List<Message>) {
+    private fun JsonObjectBuilder.versions(messages: List<Message>, includeContent: Boolean = false) {
         putJsonArray("messages") {
             for (message in messages) addJsonObject {
                 put("id", message.id)
                 put("revision", message.revision)
+                if (includeContent) message.contentVersion?.let { put("contentVersion", it) }
                 if ("spoke:body-unavailable" in message.labels) put("bodyMissing", true)
             }
         }
@@ -637,7 +638,7 @@ internal class Engine internal constructor(
     }
     suspend fun summary(key: ThreadKey, visible: List<Message>) = request<Summary>("summary") {
         thread(key)
-        versions(visible.filterNot { it.isUnsent })
+        versions(visible.filterNot { it.isUnsent }, includeContent = true)
     }
     suspend fun status(id: String) = request<Status>("status") { account(id) }
     suspend fun dismissLostEdits(id: String) = request<Unit>("dismissLostEdits", edits) { account(id) }

@@ -521,7 +521,7 @@ public sealed partial class Mail : IAsyncDisposable
             op = "summary", key.AccountId, key.ThreadId,
             messages = visible?.Where(m => !m.IsUnsent()).Select(m => new
             {
-                m.Id, m.Revision, bodyMissing = m.Labels.Contains("spoke:body-unavailable")
+                m.Id, m.Revision, m.ContentVersion, bodyMissing = m.Labels.Contains("spoke:body-unavailable")
             }).ToArray()
         }, ct);
     public Task<MailStatus> Status(string accountId) => Call<MailStatus>(new { op = "status", accountId });

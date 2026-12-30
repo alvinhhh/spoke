@@ -198,6 +198,9 @@ fn sender(account: &Account, m: &Message) -> String {
 }
 
 fn automated(m: &Message, lines: &[&str]) -> Option<&'static str> {
+    if m.auto_submitted {
+        return Some("The sender marked this message as automated");
+    }
     let from = mailbox(&m.from).unwrap_or(&m.from).to_ascii_lowercase();
     let local = from.split('@').next().unwrap_or_default();
     let name = local.replace(['-', '_', '.'], "");

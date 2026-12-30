@@ -41,6 +41,8 @@ pub struct Row {
 pub struct ReaderMessage {
     #[serde(flatten)]
     pub message: Message,
+    /// The text and attribution displayed when the reader was opened.
+    pub content_version: String,
     /// Set by the composer for the latest non-draft in a thread response.
     pub can_reply_all: bool,
     /// Present on the message that Reply and Forward would use.
@@ -52,6 +54,28 @@ pub struct ReaderMessage {
     pub web_links: Vec<links::WebLink>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pictures: Option<PictureLayout>,
+}
+
+impl ReaderMessage {
+    /// Provider revisions can stay the same when a cached body is replaced.
+    /// Keep this local to the reader so a summary needs no second copy of the body.
+    pub fn content_version(mail: &Message) -> Result<String> {
+        let mut hash = Sha256::new();
+        hash.update(json(&(
+            &mail.account_id,
+            &mail.thread_id,
+            &mail.id,
+            &mail.from,
+            &mail.sender_name,
+            &mail.reply_to,
+            &mail.subject,
+            mail.at,
+            mail.auto_submitted,
+            mail.labels.iter().any(|s| s == "spoke:body-unavailable"),
+        ))?);
+        hash.update(mail.body.as_bytes());
+        Ok(format!("{:x}", hash.finalize()))
+    }
 }
 
 #[derive(Serialize)]
@@ -754,6 +778,7 @@ impl Mailbox {
         message.body_images.clear();
         Ok(ReaderMessage {
             pictures,
+            content_version: ReaderMessage::content_version(&message)?,
             can_reply_all: false,
             compose_version: None,
             web_links: if message.folder == "drafts"

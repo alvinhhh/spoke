@@ -110,6 +110,149 @@ fn mail(id: &str, at: i64, body: &str) -> Message {
 }
 
 #[test]
+fn a_missing_body_changes_the_device_review_even_when_the_text_is_retained() {
+    let app = App::new();
+    let message = mail("m1", 1, "Can you confirm the venue?");
+    app.deliver(vec![message.clone()]);
+    let draft = app.reply("plans");
+    let snapshot = |message: Message| {
+        let state = app.engine.lock().unwrap();
+        let m = state.store.mailbox("work").unwrap();
+        super::snapshot(m, &m.sender(&draft).unwrap(), &draft, &[message]).unwrap()
+    };
+    let missing = Message {
+        labels: vec!["spoke:body-unavailable".into()],
+        ..message.clone()
+    };
+    assert_ne!(snapshot(message), snapshot(missing));
+}
+
+#[test]
+fn an_unavailable_correction_blocks_writing_until_the_price_can_be_reviewed() {
+    for cached in ["", "Revised quote follows."] {
+        let app = App::new();
+        app.deliver(vec![mail("old", 1, "Quote: USD 800.")]);
+        let mut draft = app.reply("plans");
+        draft.body = "Can you hold USD 800?".into();
+        let proposal = app.finish(&app.begin(&draft), &draft, &draft.body).unwrap();
+        app.deliver(vec![Message {
+            labels: vec![spoke_sync::BODY_UNAVAILABLE.into()],
+            ..mail("correction", 2, cached)
+        }]);
+        assert_eq!(app.preview(&proposal, &draft, None), Err(Error::Conflict));
+        let begin = |task: &str, compact: bool| {
+            app.run(
+                json!({"op":"deviceModel","action":"begin","accountId":"work",
+                "draft":draft,"task":task,"instruction":"Ask about the price.","compact":compact}),
+            )
+        };
+        for compact in [false, true] {
+            assert_eq!(begin("write", compact), Err(Error::Unavailable));
+        }
+        let edit = begin("shorten", false).unwrap();
+        assert_eq!(edit["sourceIds"], json!([]));
+        app.finish(&edit, &draft, "Can you hold it?").unwrap();
+
+        app.deliver(vec![mail("correction", 2, "Updated quote: USD 650.")]);
+        let proposal = app.finish(&app.begin(&draft), &draft, &draft.body).unwrap();
+        assert_eq!(
+            proposal["warnings"],
+            json!([{"kind":"amount","text":"USD 800"}])
+        );
+    }
+}
+
+#[test]
+fn unavailable_mail_outside_the_reply_sources_does_not_block_writing() {
+    let app = App::new();
+    app.deliver(vec![mail("old", 1, "Quote: USD 800.")]);
+    let draft = app.reply("plans");
+    let missing = |id| Message {
+        labels: vec![spoke_sync::BODY_UNAVAILABLE.into()],
+        ..mail(id, 2, "")
+    };
+    app.deliver(vec![
+        Message {
+            folder: "spam".into(),
+            ..missing("spam")
+        },
+        Message {
+            folder: "drafts".into(),
+            ..missing("draft")
+        },
+        Message {
+            thread_id: "other".into(),
+            ..missing("other")
+        },
+        Message {
+            from: "lena@northwind.example".into(),
+            ..missing("aside")
+        },
+    ]);
+    assert_eq!(app.begin(&draft)["sourceIds"], json!(["old"]));
+}
+
+#[test]
+fn later_edits_match_each_saved_attachment_only_once() {
+    let file = Attachment {
+        name: "plan.txt".into(),
+        mime: "text/plain".into(),
+        data: "cGxhbg==".into(),
+    };
+    let empty = Attachment {
+        data: String::new(),
+        ..file.clone()
+    };
+    let saved = Draft {
+        attachments: vec![file.clone(), file.clone(), empty.clone()],
+        ..Default::default()
+    };
+    let keeps = |attachments| {
+        let edited = Draft {
+            revision: saved.revision + 1,
+            attachments,
+            ..Default::default()
+        };
+        keeps_files(Some(&saved), &edited)
+    };
+    assert!(!keeps(vec![empty.clone(), file.clone(), empty.clone()]));
+    assert!(keeps(vec![empty.clone(), file.clone(), file.clone()]));
+    assert!(keeps(vec![empty.clone(), file.clone()]));
+    assert!(keeps(vec![empty]));
+    assert!(keeps(vec![]));
+}
+
+#[test]
+fn the_saved_schedule_and_file_count_survive_lightweight_review() {
+    let app = App::new();
+    let mut draft = app.reply("quote");
+    draft.revision = 1;
+    draft.send_at = Some(now() + 3600);
+    let file = Attachment {
+        name: "plan.txt".into(),
+        mime: "text/plain".into(),
+        data: "cGxhbg==".into(),
+    };
+    draft.attachments = vec![file.clone(), file];
+    let state = app.engine.lock().unwrap();
+    let m = state.store.mailbox("work").unwrap();
+    m.save(&draft, now()).unwrap();
+    let old = Draft {
+        send_at: None,
+        ..draft.clone()
+    };
+    assert!(matches!(Live::load(m, &old), Err(Error::Conflict)));
+    draft.attachments.pop();
+    assert!(!Live::load(m, &draft).unwrap().keeps_files());
+    draft.revision += 1;
+    assert!(Live::load(m, &draft).unwrap().keeps_files());
+    let mut placeholder = draft.attachments[0].clone();
+    placeholder.data.clear();
+    draft.attachments.push(placeholder);
+    assert!(!Live::load(m, &draft).unwrap().keeps_files());
+}
+
+#[test]
 fn new_or_changed_mail_ends_a_request_and_a_review() {
     let app = App::new();
     let first = || mail("m1", 0, "Shall we meet?");

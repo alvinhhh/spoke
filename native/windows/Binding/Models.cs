@@ -46,6 +46,8 @@ public sealed record Message(string AccountId, string Id, string ThreadId, strin
     public bool? CanReplyAll { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public string? ComposeVersion { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ContentVersion { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWriting)]
     public MessageLinks WebLinks { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]

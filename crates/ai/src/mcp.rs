@@ -65,6 +65,7 @@ pub struct Scope {
     pub withheld: usize,
     snapshot: [u8; 32],
     review: [u8; 32],
+    draft_revision: i64,
     /// Only for a connected mailbox. Never put it in `shared`, a log or an error.
     code: Option<String>,
 }
@@ -81,6 +82,7 @@ impl PartialEq for Scope {
             withheld,
             snapshot,
             review,
+            draft_revision,
             code,
         } = self;
         *shared == other.shared
@@ -91,6 +93,7 @@ impl PartialEq for Scope {
             && *withheld == other.withheld
             && *snapshot == other.snapshot
             && *review == other.review
+            && *draft_revision == other.draft_revision
             // Each scope gets its own code, so only having one can match.
             && code.is_some() == other.code.is_some()
     }
@@ -135,7 +138,8 @@ impl Scope {
             omitted: 0,
             withheld: 0,
             snapshot,
-            review: binding(live.account, live.messages, live.draft, false)?,
+            review: binding(live.account, live.messages, live.draft, None)?,
+            draft_revision: live.draft.revision,
             code,
         };
         let mut subject = "";
@@ -500,6 +504,7 @@ impl Handoff {
             body,
             sources: self.scope.sources.clone(),
             original: self.scope.review,
+            draft_revision: self.scope.draft_revision,
             route: Route::ClaudeCode,
             created_at: now,
             // The same time to review as any other suggestion. Nothing more leaves the app.

@@ -111,6 +111,7 @@ internal val Account.usesGmailSenders get() = !sample && provider == Provider.gm
     val pictures: ReaderPictures? = null, val imagesScanned: Boolean = false,
     /** What a reply or forward would copy. Only the newest message has it, and its flags never change it. */
     val composeVersion: String? = null,
+    val contentVersion: String? = null,
 ) {
     override fun toString() = "Message(<redacted>)"
     internal val composeSource get() = ComposeSource(id, composeVersion)

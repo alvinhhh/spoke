@@ -1,3 +1,4 @@
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using Microsoft.UI.Dispatching;
@@ -12,7 +13,7 @@ namespace Spoke.Desktop;
 // The XAML compiler normally writes this. The app has no XAML files, so it is written here.
 internal sealed partial class App : Application, IXamlMetadataProvider
 {
-    private Workspace? window;
+    private Window? window;
     // Created on first use, because WinUI can ask while the base constructor is still running.
     private XamlControlsXamlMetaDataProvider? controls;
     private XamlControlsXamlMetaDataProvider Controls => controls ??= new();
@@ -67,10 +68,28 @@ internal sealed partial class App : Application, IXamlMetadataProvider
 #endif
         Theme.Apply(Resources);
 #if SPOKE_BENCHMARK
-        var root = BenchmarkRun.Current.Root;
+        OpenWorkspace(BenchmarkRun.Current.Root);
+#else
+        var local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        var root = Path.Combine(local, "SpokeMail");
+        // Both the installed and portable app must finish review before opening any profile or notification.
+        var hash = typeof(App).Assembly.GetCustomAttributes<AssemblyMetadataAttribute>()
+            .SingleOrDefault(a => a.Key == "BundledNoticesHash")?.Value;
+        var terms = MicrosoftTerms.Load(Path.Combine(AppContext.BaseDirectory, "ThirdPartyNotices.txt"), hash, root);
+        if (terms?.Accepted == true) OpenWorkspace(root);
+        else
+        {
+            window = new TermsWindow(terms, () => OpenWorkspace(root));
+            window.Activate();
+        }
+#endif
+    }
+
+    private void OpenWorkspace(string root)
+    {
+#if SPOKE_BENCHMARK
         IAlertPort? notifications = null;
 #else
-        var root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SpokeMail");
         var notifications = new WindowsAlerts(root);
 #endif
         // Fictional mail belongs to the two test programs, which open nothing else. No switch or control leads there.

@@ -51,6 +51,12 @@ The script
 
 The ZIP is an unsigned development build for Windows 10 version 2004 or later. Keep the unpacked files together and start `SpokeMail.exe`. No runtime has to be installed first. See [Windows installation](../../docs/windows-installation.md) for MSIX packaging, registration and signing checks.
 
+## Installer and portable ZIP
+
+Build the MSVC engine, handoff program and managed app from one revision. On another host, [retrieve the tested Windows engine](../../docs/windows-installation.md#using-the-engine-tested-on-windows) and supply a host library built from the same revision for the binding tests. Use the [direct download instructions](../../docs/windows-installation.md#build-and-verify-the-direct-downloads) with the public desktop client IDs.
+
+The packager extracts Setup and compares its payload, removal inventory and manifests against the portable ZIP before writing either file. Keep the source revision and engine hashes with both outputs. Test both launches, repair, upgrade and removal on Windows.
+
 ## Check the sources
 
 ```sh
@@ -140,6 +146,7 @@ Opening a conversation marks its loaded messages as read. With the reading pane 
 - **Writing style and prepared replies.** Both need local suggestions, and turning those off erases the style. A style is learned only from the sent messages chosen for it and keeps their greeting and spacing, not their text. A reply is prepared when you start to answer a message that asks for something. It waits above the fields, counts once toward the daily limit, and is neither saved nor sent without your review. Excluding a domain also excludes its subdomains.
 - **Read receipts and tracked images.** In Settings, choose **Manage** for a mailbox. A receipt request needs no service, and recipients can decline it. Tracked images need an image service. Spoke includes none. It accepts one only after a dialog has shown the full address and **Use service** was chosen. New settings then start with images on and receipts off. A draft follows its mailbox until you choose differently in it. Sending or closing the draft waits until that choice is saved, and stops if it can't be. Saving the text never waits for it. **Tracked images** shows what this device knows. Only **Check now** and **Revoke** ask the service, once each. After an error the earlier result stays. A deletion that the service did not confirm is listed as such and can be tried again. Loads never show that a message was read. Incoming [remote images](../../docs/privacy.md#remote-content-and-read-receipts) are blocked by default.
 - **Writing tools.** Choose **Model provider** in Settings for Outlook, IMAP or POP3. Use an API key or a server on this PC. For Gmail, choose **Local model server** and disable forwarding. In a draft, choose **Ask a model** or **Ask a local model**. Check the text, destination and possible charges before approving. Review the suggestion before replacing the message. Editing the draft cancels the request. Cancellation cannot recall text already sent.
+- **ChatGPT.** Outlook, IMAP and POP3 mailboxes offer **Ask ChatGPT** in the composer's More menu and command palette. Connect the mailbox's ChatGPT plan in Settings and test a model first. Sample mail uses built-in examples on its ChatGPT settings page instead. Gmail does not offer ChatGPT drafting. The direct installer and portable ZIP do not offer **Write on this PC**, which needs an MSIX package identity, a supported Windows version and compatible Windows AI hardware and runtime.
 
 ## Check on Windows
 

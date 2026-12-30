@@ -175,11 +175,36 @@ function Start-Spoke([switch] $Sample, [string] $Arguments, [string] $Shortcut) 
     }
     $script:app = $launched
     if ($Arguments) { return }
+    Connect-SpokeWindow
+}
+
+function Connect-SpokeWindow([IntPtr] $Previous = [IntPtr]::Zero) {
     Wait-Until 'the Spoke window' $StartSeconds {
         $script:app.Refresh()
-        [SpokeTestWindow]::IsAppWindow($script:app.MainWindowHandle)
+        $script:app.MainWindowHandle -ne $Previous -and [SpokeTestWindow]::IsAppWindow($script:app.MainWindowHandle)
     }
     $script:ui = New-Object SpokeTestWindow $script:app.MainWindowHandle, $script:app.Id
+}
+
+function Test-FirstUse([string] $Decision) {
+    Wait-Until 'Microsoft component terms before mail opens' $StartSeconds {
+        $script:ui.Shows($text, 'Microsoft component terms') -and
+        $script:ui.Shows($edit, 'Windows SDK, Windows App SDK and .NET Library License') -and
+        $script:ui.Shows($button, 'Accept') -and !$script:ui.Disabled('Accept') -and
+        $script:ui.Shows($button, 'Decline and exit') -and
+        $script:ui.Absent($edit, 'Email address')
+    }
+    if (Test-Path -LiteralPath $storage) { throw 'Spoke opened storage before a decision.' }
+    $review = $script:app.MainWindowHandle
+    if (!$script:ui.Press($Decision)) { throw 'Could not invoke the terms decision.' }
+    $script:ui = $null
+    if ($Decision -eq 'Decline and exit') {
+        if (!$script:app.WaitForExit($StepSeconds * 1000) -or $script:app.ExitCode -ne 0) { throw 'Decline did not exit cleanly.' }
+        if (Test-Path -LiteralPath $storage) { throw 'Decline wrote a receipt or opened the mail store.' }
+        return
+    }
+    Connect-SpokeWindow $review
+    if (!(Test-Path -LiteralPath (Join-Path $storage 'microsoft-terms.sha256') -PathType Leaf)) { throw 'Missing terms receipt.' }
 }
 
 function Stop-Spoke {
@@ -1643,7 +1668,10 @@ try {
     if (Test-Path -LiteralPath $storage) { throw 'The packaged app wrote to its storage when started with --sample.' }
     Write-Output 'Passed: the packaged app refuses --sample and opens nothing.'
 
+    if ($Direct) { Start-Spoke -Shortcut $startLink } else { Start-Spoke }
+    Test-FirstUse 'Decline and exit'
     Start-Spoke
+    Test-FirstUse 'Accept'
     Wait-Until 'the sign-in page' $StartSeconds {
         $script:ui.Shows($text, 'Spoke') -and $script:ui.FocusedEdit('Email address', '') -and
             $script:ui.Absent($button, 'Try sample inbox') -and
@@ -1674,6 +1702,11 @@ try {
         return
     }
 
+    Start-Spoke
+    Wait-Until 'sign-in without a second terms review' $StartSeconds {
+        $script:ui.FocusedEdit('Email address', '') -and $script:ui.Absent($button, 'Accept')
+    }
+    Stop-Spoke
     Start-Spoke -Sample
     Assert-SampleInbox $StartSeconds
     $script:ui.Maximize()

@@ -14,7 +14,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>SpokeMail</AssemblyName>
-    <Version>1.0.1</Version>
+    <Version>1.0.2</Version>
     <!-- As in the binding, so the package does not tell where it was built. -->
     <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
     <ApplicationManifest>app.manifest</ApplicationManifest>
@@ -54,6 +54,16 @@
     <Content Include="../../../notices/windows/ThirdPartyNotices.txt" Link="ThirdPartyNotices.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="$(SpokeLibrary)" Condition="Exists('$(SpokeLibrary)')" Link="spoke.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
+
+  <!-- Reject missing or incomplete notices even if their section headings survived. -->
+  <Target Name="IdentifyBundledNotices" BeforeTargets="GetAssemblyAttributes">
+    <GetFileHash Files="../../../notices/windows/ThirdPartyNotices.txt" Algorithm="SHA256">
+      <Output TaskParameter="Hash" PropertyName="BundledNoticesHash" />
+    </GetFileHash>
+    <ItemGroup>
+      <AssemblyMetadata Include="BundledNoticesHash" Value="$(BundledNoticesHash)" />
+    </ItemGroup>
+  </Target>
 
   <!-- A benchmark must not leave its files where the ordinary build looks for its own. -->
   <Target Name="KeepBenchmarkApart" BeforeTargets="PrepareForBuild;CoreCompile" Condition="'$(SpokeBenchmark)' == 'true' and '$(UseArtifactsOutput)' != 'true'">

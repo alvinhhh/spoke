@@ -7,7 +7,8 @@ param(
     [Parameter(Mandatory)] [string] $MicrosoftClientId,
     [Parameter(Mandatory)] [string] $Version,
     [Parameter(Mandatory)] [string] $Output,
-    [string] $MakeNSIS = 'makensis'
+    [string] $MakeNSIS = 'makensis',
+    [string] $SevenZip = $(if ($IsWindows) { '7z' } else { '7zz' })
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -50,6 +51,8 @@ try {
             if ($pe.PEHeaders.PEHeader.Subsystem -ne 'WindowsGui') { throw 'Invalid setup executable.' }
         } finally { $pe.Dispose() }
     } finally { $stream.Dispose() }
+    # Compare both private outputs with the original, audited archive.
+    & (Join-Path $PSScriptRoot 'verify.ps1') -Archive $Archive -Output $pair -SevenZip $SevenZip
     [IO.Directory]::Move($pair, $destination)
     Get-ChildItem -LiteralPath $destination -File | Get-FileHash -Algorithm SHA256
 } finally {

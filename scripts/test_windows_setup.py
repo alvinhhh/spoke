@@ -213,11 +213,15 @@ class WindowsSetupTests(unittest.TestCase):
         self.assertGreaterEqual(script.count("Absent($button, 'Try sample inbox')"), 2)
         run = script.split("# ---- Run", 1)[1]
         first, later = run.split("Test-ServerReview", 1)
-        self.assertIn("    Start-Spoke\n", first)
+        self.assertIn("if ($Direct) { Start-Spoke -Shortcut $startLink } else { Start-Spoke }", first)
+        self.assertIn("Test-FirstUse 'Decline and exit'\n    Start-Spoke\n    Test-FirstUse 'Accept'", first)
         self.assertNotIn("-Sample", first)
-        self.assertLess(later.index("Stop-Spoke"), later.index("Start-Spoke -Sample"))
-        # Every other start continues in the fictional store.
-        self.assertEqual(script.count("Start-Spoke\n"), 1)
+        # Reopen the empty profile once to verify the terms receipt before any sample mail.
+        reopen = later.index("Start-Spoke\n    Wait-Until 'sign-in without a second terms review'")
+        sample_start = later.index("Start-Spoke -Sample")
+        self.assertLess(reopen, sample_start)
+        self.assertIn("Stop-Spoke", later[reopen:sample_start])
+        self.assertNotIn("Start-Spoke\n", later[sample_start:])
         self.assertEqual(script.count("Start-Spoke -Sample\n"), 4)
 
     def test_work_can_be_seen_and_ends_after_an_error(self):
@@ -228,6 +232,28 @@ class WindowsSetupTests(unittest.TestCase):
         self.assertLess(option.index("finally"), option.index("Busy(false);"))
         self.assertIn("if (Current() && button.IsLoaded && !HasFocus(stage)) Enter(button);", option)
         self.assertIn("if (sibling != button) sibling.IsEnabled = !busy;", option)
+
+    def test_browser_and_server_sign_in_use_setup_errors(self):
+        browser = between(self.workspace, "private async Task SignIn(", "private async Task Connected(")
+        servers = (DESKTOP / "Servers.cs").read_text(encoding="utf-8")
+        submit = between(servers, "async Task Submit(string secret,", "try { await ShowServerDialog(")
+        for handler in (browser, submit):
+            # Initial setup has no cached mailbox and does not retry sign-in automatically.
+            self.assertIn(".SignInMessage, InfoBarSeverity.Error)", handler)
+        self.assertIn('if (!dismissed) Say(note, problem.SignInMessage, InfoBarSeverity.Error)', submit)
+        self.assertLess(submit.index("catch (MailException problem)"), submit.index("catch (Exception problem)"))
+        self.assertIn("password.IsEnabled = separatePassword.IsEnabled = true;", submit)
+        self.assertIn("password.Focus(FocusState.Programmatic);", submit)
+
+    def test_direct_pair_is_verified_before_publication(self):
+        direct = DESKTOP.parent / "installer/direct"
+        pack = (direct / "pack.ps1").read_text(encoding="utf-8")
+        verify = "& (Join-Path $PSScriptRoot 'verify.ps1') -Archive $Archive -Output $pair -SevenZip $SevenZip"
+        self.assertIn(verify, pack)
+        self.assertLess(pack.index(verify), pack.index("[IO.Directory]::Move($pair, $destination)"))
+        self.assertIn("$work.Delete($true)", pack.split("finally", 1)[1])
+        test = (direct / "test.ps1").read_text(encoding="utf-8")
+        self.assertIn("SevenZip = $SevenZip", between(test, "$argsForBuild = @{", "Assert-Rejected"))
 
     def test_access_is_explained_when_signing_in(self):
         self.assertEqual(self.setup.count(ACCESS), 1)

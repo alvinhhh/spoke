@@ -78,7 +78,7 @@ Run the offline regression tests from the project root with `python3 -B -m unitt
 
 `open` in `notices/reviewed.json` holds what still needs an answer. Remove an entry once it is settled.
 
-- **Windows, terms for users.** The [Windows App SDK](https://www.nuget.org/packages/Microsoft.WindowsAppSDK/2.7.2/License), the [Windows SDK](https://learn.microsoft.com/en-us/legal/windows-sdk/license) and [.NET's `coreclr.dll`](https://github.com/dotnet/core/blob/main/license-information-windows.md) may be passed on only if distributors and users accept terms that protect them at least as much as Microsoft's own. All three licenses also ask the distributor to indemnify Microsoft. The project has no such terms.
+- **Windows distribution.** Both direct downloads present the [Windows App SDK](https://www.nuget.org/packages/Microsoft.WindowsAppSDK/2.7.2/License), [Windows SDK](https://learn.microsoft.com/en-us/legal/windows-sdk/license) and [.NET Library](https://dotnet.microsoft.com/en-us/dotnet_library_license.htm) terms offline before opening a mailbox. The distributor still needs to confirm the downstream terms and indemnification conditions before release. The notices check keeps this item open until that review is complete.
 
 The Windows installer and portable ZIP use the MSVC build of the engine. The inventory does not cover startup code added by the linker. A build using GNU would also need a review of mingw-w64 and GCC components.
 

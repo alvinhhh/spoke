@@ -64,6 +64,7 @@ try {
         MicrosoftClientId = '11111111-1111-4111-8111-111111111111'
         Output = $dir
         MakeNSIS = $MakeNSIS
+        SevenZip = $SevenZip
     }
     Assert-Rejected { & $pack @argsForBuild } 'Refusing to replace'
     $argsForBuild.Output = Join-Path $dir 'test output'

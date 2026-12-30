@@ -444,6 +444,7 @@ internal sealed partial class Workspace
                 window.Hide();
             }
             catch (OperationCanceledException) { if (!dismissed) Say(note, "Sign-in canceled."); }
+            catch (MailException problem) { if (!dismissed) Say(note, problem.SignInMessage, InfoBarSeverity.Error); }
             catch (Exception problem) { if (!dismissed) Say(note, Explain(problem), InfoBarSeverity.Error); }
             finally
             {

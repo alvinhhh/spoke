@@ -1,6 +1,11 @@
 {
   "upstream": {
     "chromium.txt": ["https://github.com/chromium/chromium/blob/140.0.7339.80/LICENSE"],
+    "dotnet-library.txt": ["https://dotnet.microsoft.com/en-us/dotnet_library_license.htm"],
+    "windows-sdk.txt": [
+      "https://www.nuget.org/packages/Microsoft.Windows.SDK.BuildTools.MSIX/1.7.251221100",
+      "https://learn.microsoft.com/en-us/legal/windows-sdk/license"
+    ],
     "dwritecore-crates.txt": [
       "https://docs.rs/crate/bitvec/1.0.1/source/LICENSE.txt",
       "https://docs.rs/crate/funty/2.0.0/source/LICENSE.txt",
@@ -212,8 +217,10 @@
     "nuget:Microsoft.IdentityModel.Abstractions": {"texts": ["microsoft-mit.txt"]},
     "nuget:Microsoft.NETCore.App.Runtime.win-x64": {
       "contains": ["LicenseRef-DotNet-Library"],
+      "texts": ["dotnet-library.txt"],
       "note": "coreclr.dll and Microsoft.DiaSymReader.Native.amd64.dll are under the .NET Library License, the rest under MIT."
     },
+    "nuget:Microsoft.Windows.SDK.NET.Ref": {"texts": ["windows-sdk.txt"]},
     "nuget:Microsoft.WindowsAppSDK.DWrite": {
       "why": "Microsoft's notice files leave out the crates in DWriteCore.dll. bitvec also needs funty, radium, tap and wyz.",
       "crates": [
@@ -235,7 +242,7 @@
     {
       "id": "microsoft-end-user-terms",
       "apps": ["windows"],
-      "what": "The licenses of the Windows App SDK, the Windows SDK projection and coreclr.dll allow redistribution only if distributors and end users accept terms that protect this software at least as much as those licenses do. They also ask the distributor to indemnify Microsoft. This repository has no such terms.",
+      "what": "The Windows app presents the Microsoft component licenses on first use. The distributor still needs to review the redistribution conditions, including downstream terms and indemnification, and confirm they are met before release.",
       "links": [
         "https://www.nuget.org/packages/Microsoft.WindowsAppSDK/2.7.2/License",
         "https://learn.microsoft.com/en-us/legal/windows-sdk/license",

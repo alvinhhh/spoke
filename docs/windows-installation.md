@@ -10,6 +10,8 @@ Run a newer setup file to update, or rerun the same version to repair. Setup sta
 
 For the portable build, extract the entire `Spoke-win-x64.zip` to a new folder and open `SpokeMail.exe`. Keep the runtime, engine, handoff executable and resources together. The portable build uses the same local profile as the installed app. Moving or deleting the extracted files leaves that profile on the PC. The separate development archive is `Spoke-win-x64-development.zip`.
 
+On first launch, review the [Microsoft component terms](../notices/windows/ThirdPartyNotices.txt). **Decline and exit** closes Spoke before it opens mail. **Accept** saves a digest of the terms under `%LOCALAPPDATA%\SpokeMail`. Both builds use that decision until the terms change. If the terms are missing or incomplete, reinstall Spoke or extract the entire ZIP again.
+
 ### Build and verify the direct downloads
 
 Use PowerShell 7.4+, the NSIS 3.13 bundle linked below and 7-Zip with NSIS support. Start with the ZIP produced by `native/windows/build.ps1 -Distribution`. The packager repeats the [dependency and notice checks](../native/windows/README.md#build-the-package) on its private copy before compiling. It needs the x64 MSVC Rust target and cached Cargo sources. Use the matching release engine with `spoke-handoff.exe` next to it. The two client IDs are public registration values. The stable version must match the app assembly and dependency manifest.
@@ -17,9 +19,9 @@ Use PowerShell 7.4+, the NSIS 3.13 bundle linked below and 7-Zip with NSIS suppo
 ```powershell
 $direct = './native/windows/installer/direct'
 $archive = './native/windows/Desktop/bin/package/Spoke-win-x64.zip'
-$output = './dist/windows-1.0.1'
+$output = './dist/windows-1.0.2'
 & "$direct/test.ps1"
-& "$direct/pack.ps1" -Archive $archive -Output $output -Version 1.0.1 `
+& "$direct/pack.ps1" -Archive $archive -Output $output -Version 1.0.2 `
     -Library ./target/x86_64-pc-windows-msvc/release/spoke.dll `
     -GoogleClientId $env:GOOGLE_CLIENT_ID -MicrosoftClientId $env:MICROSOFT_CLIENT_ID
 & "$direct/verify.ps1" -Archive $archive -Output $output
@@ -27,7 +29,7 @@ $output = './dist/windows-1.0.1'
 
 Choose a new output directory. The packager writes an **unsigned** `Spoke-Setup.exe` and a byte-for-byte copy of `Spoke-win-x64.zip`. Verification extracts the installer without running it, checks the NSIS System plugin, setup and uninstall manifests and versions, then compares the removal inventory and every payload hash with the original ZIP. These checks do not establish publisher trust.
 
-Pass `-MakeNSIS` to the packager or `-SevenZip` to the verifier if the tools are outside PATH. The [NSIS 3.13 bundle](https://github.com/electron-userland/electron-builder-binaries/releases/download/nsis%402.0.4/nsis-bundle-3.13.tar.gz) contains `nsis-bundle/windows/makensis.exe` for Windows and the `nsis-bundle/makensis` wrapper for macOS and Linux. Verify archive SHA-256 `c18e9ad9684cf4c5bbd7b768cbf1b056d40771d7bd9ae1b513346452decf89d2` before extracting. For an isolated compile and extraction test, run `test.ps1 -Archive <registered-zip>` with both tool paths. This test derives its references from the input and discards its outputs.
+Pass `-MakeNSIS` and `-SevenZip` to the packager if the tools are outside PATH. The standalone verifier also accepts `-SevenZip`. The [NSIS 3.13 bundle](https://github.com/electron-userland/electron-builder-binaries/releases/download/nsis%402.0.4/nsis-bundle-3.13.tar.gz) contains `nsis-bundle/windows/makensis.exe` for Windows and the `nsis-bundle/makensis` wrapper for macOS and Linux. Verify archive SHA-256 `c18e9ad9684cf4c5bbd7b768cbf1b056d40771d7bd9ae1b513346452decf89d2` before extracting. For an isolated compile and extraction test, run `test.ps1 -Archive <registered-zip>` with both tool paths. This test derives its references from the input and discards its outputs.
 
 The hosted Windows test launches the portable app and both shortcuts with test registrations. It reviews incoming and outgoing mail settings without connecting, attempts an update with each copy running, then checks that repair and uninstall preserve the profile.
 
@@ -105,7 +107,7 @@ After a development build, omit `-Distribution` to use the development ZIP and a
 
 ```powershell
 pwsh -NoProfile -File native/windows/installer/pack.ps1 -Library ./target/x86_64-pc-windows-msvc/release/spoke.dll `
-    -IdentityName Example.Spoke -Publisher 'CN=Example' -PublisherDisplayName Example -Version 1.0.1.0
+    -IdentityName Example.Spoke -Publisher 'CN=Example' -PublisherDisplayName Example -Version 1.0.2.0
 ```
 
 The manifest requests full trust for the desktop app and access to the Windows AI models for [optional local writing](device-model.md). Check that the supported Windows SDK accepts the capability and that the app still starts when Windows AI is unavailable. On an eligible PC, test installation, consent, cancellation, editing and refusal with sample mail.

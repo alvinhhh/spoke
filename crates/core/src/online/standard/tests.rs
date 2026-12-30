@@ -326,6 +326,117 @@ fn refusal_creates_no_account_and_suspends_refresh_until_explicit_sign_in() {
 }
 
 #[test]
+fn a_pop_page_needs_time_to_reconnect_before_its_header_request() {
+    for (provider, millis) in [(Provider::Pop3, 5000), (Provider::Imap, 500)] {
+        assert!(can_start_page(provider, Duration::from_millis(millis)));
+        assert!(!can_start_page(provider, Duration::from_millis(millis - 1)));
+        assert!(!can_start_page(provider, Duration::ZERO));
+    }
+}
+
+#[test]
+fn a_delayed_pop_body_upgrades_the_saved_header_without_losing_done() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = [54; 32];
+    let app = Engine::open(dir.path(), &key).unwrap();
+    let server = fake(Provider::Pop3);
+    let id = server.register(&app);
+    let mut mail = Message {
+        account_id: id.clone(),
+        id: "pop:AAAAAAAAAAAAAAAA".into(),
+        internet_id: "invoice@example.test".into(),
+        in_reply_to: "order@example.test".into(),
+        from: "lee@example.test".into(),
+        subject: "Invoice".into(),
+        at: 12111,
+        folder: "inbox".into(),
+        unread: true,
+        revision: "0".into(),
+        labels: vec!["spoke:body-unavailable".into()],
+        ..Default::default()
+    };
+    let apply = |app: &Engine, mail: &Message, limited| {
+        let page = Page {
+            messages: vec![mail.clone()],
+            cursor: Some("pop1..".into()),
+            ..Page::default()
+        };
+        let mut s = app.lock().unwrap();
+        commit_page(&mut s, &id, &page, "{}", limited).unwrap();
+    };
+    apply(&app, &mail, true);
+    let thread = {
+        let mut s = app.lock().unwrap();
+        let m = s.store.mailbox_mut(&id).unwrap();
+        let thread = m.message(&mail.id).unwrap().thread_id;
+        assert!(m.status().unwrap().0);
+        for (action, receipt) in [
+            (Mutation::Read { value: true }, "read"),
+            (Mutation::Star { value: true }, "star"),
+            (Mutation::Archive, "done"),
+        ] {
+            assert_eq!(
+                m.mutate(std::slice::from_ref(&thread), &action, receipt)
+                    .unwrap(),
+                1
+            );
+        }
+        thread
+    };
+    drop(app);
+    let app = Engine::open(dir.path(), &key).unwrap();
+    // The older parent arrives during backfill. With no References header,
+    // recomputing the conversation on body recovery would move the open reply.
+    let parent = Message {
+        account_id: id.clone(),
+        id: "pop:BBBBBBBBBBBBBBBB".into(),
+        internet_id: mail.in_reply_to.clone(),
+        subject: "Order".into(),
+        body: "Please send the invoice.".into(),
+        at: mail.at - 60,
+        folder: "inbox".into(),
+        revision: "1".into(),
+        ..Default::default()
+    };
+    apply(&app, &parent, true);
+    let before = app.version.load(Ordering::Acquire);
+    mail.labels.clear();
+    mail.revision = "1".into();
+    mail.body = "Confirmed total USD 650.".into();
+    apply(&app, &mail, false);
+    let mut state = app.lock().unwrap();
+    assert_eq!(
+        state.changes(before)["keys"],
+        json!([{"accountId":id,"threadId":thread}])
+    );
+    let m = state.store.mailbox_mut(&id).unwrap();
+    let stored = m.message(&mail.id).unwrap();
+    assert_eq!(m.count().unwrap(), 2);
+    assert_eq!(stored.body, mail.body);
+    assert_eq!(stored.thread_id, thread);
+    assert_eq!(m.reader_thread(&thread).unwrap()[0].message.body, mail.body);
+    let hits = m
+        .list(
+            spoke_store::View::All,
+            "Confirmed",
+            now(),
+            5,
+            Arc::default(),
+        )
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].thread_id, thread);
+    assert_eq!(stored.folder, "archive");
+    assert!(stored.starred && !stored.unread);
+    assert!(!m.status().unwrap().0);
+    assert_eq!(m.undo("done").unwrap(), vec![thread]);
+    assert_eq!(m.message(&mail.id).unwrap().folder, "inbox");
+    assert_eq!(m.message(&mail.id).unwrap().body, mail.body);
+    assert_eq!(m.pending_counts().unwrap(), (0, 0));
+    assert_eq!(server.changed.load(Ordering::Relaxed), 0);
+}
+
+#[test]
 fn pop_flags_survive_a_replayed_uid_and_undo_never_changes_the_server() {
     let dir = tempfile::tempdir().unwrap();
     let app = Engine::open(dir.path(), &[48; 32]).unwrap();

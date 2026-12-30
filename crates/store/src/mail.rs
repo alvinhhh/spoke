@@ -169,11 +169,11 @@ pub(crate) fn insert(
         return Err(Error::Invalid);
     }
     let mut mail = m.clone();
-    // IMAP has no provider thread ID. Keep an existing conversation stable
+    // Neither IMAP nor POP3 supplies thread IDs. Keep a conversation stable
     // when an older parent arrives midway through a backfill.
     mail.thread_id = match old {
         Some(prior)
-            if account.provider == spoke_model::Provider::Imap
+            if account.provider.is_standard()
                 && m.thread_id.is_empty()
                 && prior.internet_id == m.internet_id =>
         {

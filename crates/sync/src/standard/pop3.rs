@@ -34,6 +34,8 @@ const MAX_RETRY: usize = 16;
 const CURSOR: &str = "pop1.";
 /// A stalled scan adds the next key and optionally the UIDL order digest.
 const SCAN_CURSOR: &str = "pop2.";
+/// Deferred UIDLs that already had their header request, followed by a regular cursor.
+const TOP_CURSOR: &str = "pop3.";
 
 #[derive(Clone, Copy)]
 struct Limits {
@@ -174,10 +176,32 @@ fn load<S: Read + Write>(
         return Err(Error::Protocol);
     }
     let (mut tried, mut bytes, mut moved, mut failure) = (0, 0, false, None);
+    let mut previews = 0;
     // A refusal that won't fit in the cursor would head every refresh. On a
     // stalled page, look past it for a message we can save. Bound the search
     // even for a large maildrop, and give the saved retries a turn as well.
     let (new, retries) = queue.split_at(queue.len() - state.retry.len());
+    let can_preview = |entry: &Entry| {
+        let size = sizes[&entry.number];
+        size > limits.header && size <= limits.message
+    };
+    // A further disconnect evicts the oldest retry. Take its one chance
+    // to load the header first without disturbing the saved scan position.
+    if !new.is_empty()
+        && retries.len() == MAX_RETRY
+        && can_preview(&retries[0])
+        && state.tried_top.insert(retries[0].key)
+    {
+        let entry = &retries[0];
+        match session.preview(entry.number) {
+            Ok(Some(raw)) => {
+                page.messages.push(message(&raw, false, account_id, entry));
+                return Ok(true);
+            }
+            Ok(None) => {}
+            Err(_) => return Ok(true),
+        }
+    }
     state.scan = None;
     let window = limit.max(MAX_RETRY);
     for entry in new.iter().take(window).chain(retries) {
@@ -191,9 +215,42 @@ fn load<S: Read + Write>(
             break;
         }
         tried += 1;
+        // Reaching a saved retry past the window means the entire window
+        // refused. Preserve the next UIDL even if TOP ends this session.
+        if tried == window + 1 {
+            state.scan = new.get(window).map(|entry| entry.key);
+        }
         let waiting = state.retry.len();
         state.retry.retain(|key| *key != entry.key);
         let known = state.retry.len() < waiting;
+        // A body that repeatedly outlasts the sync window should still
+        // appear in the inbox. Never use bytes from an interrupted RETR.
+        let preview = known && can_preview(entry) && state.tried_top.insert(entry.key);
+        if preview {
+            match session.preview(entry.number) {
+                Ok(Some(raw)) => {
+                    previews += 1;
+                    bytes += raw.len();
+                    page.messages.push(message(&raw, false, account_id, entry));
+                    state.defer(entry.key);
+                    continue;
+                }
+                Ok(None) => {} // TOP is optional. Try RETR on this connection.
+                Err(Error::Offline) if !page.messages.is_empty() => {
+                    // Earlier mail may have consumed this page's time. Let the
+                    // header have a turn on a fresh connection.
+                    state.tried_top.remove(&entry.key);
+                    state.defer(entry.key);
+                    return Ok(true);
+                }
+                Err(_) => {
+                    // The connection may be desynchronized. Save consumption
+                    // of the probe so broken TOP cannot prevent a future RETR.
+                    state.defer(entry.key);
+                    return Ok(tried < queue.len());
+                }
+            }
+        }
         let error = match session.retrieve(entry.number, size) {
             Ok((raw, whole)) => {
                 bytes += raw.len();
@@ -211,6 +268,11 @@ fn load<S: Read + Write>(
         if known || room {
             state.defer(entry.key);
             moved |= !known;
+            if preview && page.messages.is_empty() && !moved {
+                // TOP was refused and RETR failed. Keep the rotation without
+                // rescheduling the same probe on every refresh.
+                return Ok(tried < queue.len());
+            }
         } else if refused {
             // Leave this message new. Even if every retry recovers, we need
             // another page to account for it before reporting full coverage.
@@ -230,23 +292,26 @@ fn load<S: Read + Write>(
             // refresh with this same broken message. Save a limited cursor so
             // the other retries get a turn, without paging forever on errors.
             if known && tried < queue.len() && !moved && page.messages.is_empty() {
-                // The retry may already be last. Record the first untried
-                // message independently of how the retries rotated.
-                state.scan = new.get(window).map(|entry| entry.key);
                 return Ok(false);
             }
             failure = Some(error);
             break;
         }
     }
+    // A header does not complete its UIDL. Once the last preview is in
+    // hand, wait for the next refresh instead of looping on the same bodies.
+    if !moved
+        && previews != 0
+        && previews == page.messages.len()
+        && retries
+            .iter()
+            .all(|entry| !can_preview(entry) || state.tried_top.contains(&entry.key))
+    {
+        return Ok(false);
+    }
     let progress = moved || !page.messages.is_empty();
     match failure {
-        Some(Error::Server) if !progress && new.len() > window => {
-            // Every request was refused. Resume beyond this window so that
-            // even mail on the other side of the wrap gets a turn.
-            state.scan = Some(new[window].key);
-            Ok(false)
-        }
+        Some(Error::Server) if !progress && state.scan.is_some() => Ok(false),
         Some(error) if !progress => Err(error),
         _ => Ok(progress && (failure.is_some() || tried < queue.len())),
     }
@@ -284,6 +349,8 @@ struct State {
     done: HashSet<Key>,
     /// Failed messages, which are tried again after all others.
     retry: Vec<Key>,
+    /// Old cursors hold no attempts, so already stalled messages qualify too.
+    tried_top: HashSet<Key>,
     /// First untried key after a stalled window, independent of message numbers.
     scan: Option<Key>,
     /// Keep newest-first scan order only while the listing stays in that order.
@@ -294,7 +361,7 @@ impl State {
     /// When full, return the oldest retry to the scan. It remains absent from done.
     fn defer(&mut self, key: Key) {
         if self.retry.len() == MAX_RETRY {
-            self.retry.remove(0);
+            self.tried_top.remove(&self.retry.remove(0));
         }
         self.retry.push(key);
     }
@@ -304,6 +371,15 @@ impl State {
             let bytes = BASE64.decode(text).ok()?;
             let (keys, rest) = bytes.as_chunks();
             rest.is_empty().then(|| keys.to_vec())
+        };
+        let (tried_top, cursor) = if let Some(rest) = cursor.strip_prefix(TOP_CURSOR) {
+            let (encoded, cursor) = rest.split_once('.')?;
+            if encoded.is_empty() || encoded.len() > MAX_RETRY * 16 {
+                return None;
+            }
+            (keys(encoded)?.into_iter().collect(), cursor)
+        } else {
+            (HashSet::new(), cursor)
         };
         let (scan, order, fields) = if let Some(rest) = cursor.strip_prefix(SCAN_CURSOR) {
             let (text, fields) = rest.split_once('.')?;
@@ -319,9 +395,14 @@ impl State {
             (None, None, cursor.strip_prefix(CURSOR)?)
         };
         let (done, retry) = fields.split_once('.')?;
+        let retry = keys(retry)?;
+        if !tried_top.iter().all(|k| retry.contains(k)) {
+            return None;
+        }
         Some(Self {
             done: keys(done)?.into_iter().collect(),
-            retry: keys(retry)?,
+            retry,
+            tried_top,
             scan,
             order,
         })
@@ -331,7 +412,7 @@ impl State {
         let keys = listed.iter().map(|entry| entry.key);
         let done: Vec<Key> = keys.filter(|key| self.done.contains(key)).collect();
         let [done, retry] = [&done, &self.retry].map(|keys| BASE64.encode(keys.as_flattened()));
-        match self.scan {
+        let cursor = match self.scan {
             Some(key) => {
                 let resume = match self.order {
                     Some(order) => BASE64.encode([key, order].as_flattened()),
@@ -340,6 +421,20 @@ impl State {
                 format!("{SCAN_CURSOR}{resume}.{done}.{retry}")
             }
             None => format!("{CURSOR}{done}.{retry}"),
+        };
+        let tried_top: Vec<Key> = self
+            .retry
+            .iter()
+            .filter(|k| self.tried_top.contains(*k))
+            .copied()
+            .collect();
+        if tried_top.is_empty() {
+            cursor
+        } else {
+            format!(
+                "{TOP_CURSOR}{}.{cursor}",
+                BASE64.encode(tried_top.as_flattened())
+            )
         }
     }
 
@@ -351,6 +446,7 @@ impl State {
         let find = |key: &Key| listed.iter().find(|entry| entry.key == *key);
         let failed: Vec<Entry> = self.retry.iter().filter_map(find).copied().collect();
         self.retry = failed.iter().map(|entry| entry.key).collect();
+        self.tried_top.retain(|key| self.retry.contains(key));
         let new =
             |entry: &&Entry| !self.done.contains(&entry.key) && !self.retry.contains(&entry.key);
         let mut queue: Vec<_> = listed.iter().filter(new).copied().collect();
@@ -584,6 +680,26 @@ impl<S: Read + Write> Session<S> {
         self.ask(command, "", refused)?;
         self.content(&mut text, self.limits.listing)?;
         Ok(text)
+    }
+
+    /// Ask for a complete header independently of the interrupted body.
+    fn preview(&mut self, number: u32) -> Result<Option<Vec<u8>>> {
+        if !self.accepts("TOP", &format!("{number} 0"))? {
+            return Ok(None);
+        }
+        let mut raw = Vec::new();
+        match self.content(&mut raw, self.limits.header) {
+            // Some servers send body lines even for TOP 0. Leave them unread.
+            Err(Error::TooLarge) => self.over = true,
+            result => result?,
+        }
+        if !raw[..raw.len().min(self.limits.header)]
+            .windows(4)
+            .any(|w| w == b"\r\n\r\n")
+        {
+            return Err(Error::Protocol);
+        }
+        Ok(Some(raw))
     }
 
     /// Loads a message and tells whether it is whole. `NotFound` means that the

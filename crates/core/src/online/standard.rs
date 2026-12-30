@@ -32,6 +32,17 @@ struct Checkpoint {
     failures: u8,
 }
 
+fn can_start_page(provider: Provider, remaining: Duration) -> bool {
+    // Each POP3 page reconnects and lists the maildrop. Don't spend a
+    // deferred message's only TOP attempt in the last seconds of a refresh.
+    let reserve = if provider == Provider::Pop3 {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_millis(500)
+    };
+    remaining >= reserve
+}
+
 pub(super) fn change_started(m: &Mailbox) -> Result<Option<i64>> {
     Ok(m.get::<Checkpoint>("sync")?
         .filter(|s| s.failures == 0)
@@ -344,7 +355,8 @@ impl Engine {
             let deadline = Instant::now() + Duration::from_secs(if background { 20 } else { 90 });
             let subject = settings.subject()?;
             let server = connect(settings, deadline)?;
-            let imap = account.provider == Provider::Imap;
+            let provider = account.provider;
+            let imap = provider == Provider::Imap;
             let mut client = Client::direct(account, server, &subject)?;
             // SMTP cannot look up ambiguous sends. Incoming Sent copies
             // reconcile them when they arrive. An SMTP failure cannot veto
@@ -358,7 +370,7 @@ impl Engine {
             let mut incomplete = true;
             for _ in 0..if background { 8 } else { 1 } {
                 check(cancel)?;
-                if deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(500) {
+                if !can_start_page(provider, deadline.saturating_duration_since(Instant::now())) {
                     break;
                 }
                 let mut saved: Checkpoint = self

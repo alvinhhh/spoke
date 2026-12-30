@@ -330,6 +330,11 @@ fn start(
             .rev()
             .find(|x| x.folder != "drafts")
             .ok_or(Error::Invalid)?;
+        // A header can address a reply, but it has neither the original
+        // text nor the files a forward would copy.
+        if mode == Mode::Forward && spoke_sync::body_unavailable(mail) {
+            return Err(Error::LoadBeforeForward);
+        }
         let sent = gmail && m.sent_copy(mail)?;
         sender = if gmail {
             gmail_sender(m, mail, sent, explicit)?

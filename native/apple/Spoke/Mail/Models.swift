@@ -802,6 +802,7 @@ struct MailFailure: LocalizedError, Equatable, Sendable {
         switch code {
         case "invalid": return "Check the address, dates and attachment size."
         case "emptyReply": return "Write a reply or attach a file."
+        case "loadBeforeForward": return "Load the full message before forwarding it."
         case "draftMissing": return "This draft was removed on another device and may have been sent there. Check Sent first."
         case "native": return "This version of Spoke needs a matching mail engine. Reinstall the app."
         case "storage": return "Couldn’t unlock the mail cache. Unlock this device and try again."

@@ -348,6 +348,7 @@ public sealed class MailException(string code) : Exception(code switch
     "changed" => "The draft changed. Review it again.",
     "attaching" => "Files are still being added. Wait or cancel them first.",
     "emptyReply" => "Write a reply or attach a file before sending.",
+    "loadBeforeForward" => "Load the full message before forwarding it.",
     "originalGone" => "The original message for this reply couldn’t be identified on this device.",
     "originalChanged" => "The original message changed after this reply was started. Check the conversation.",
     "conversationGone" => "No messages from this conversation are available on this device.",

@@ -130,7 +130,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
         snapshotFlow { list.layoutInfo.visibleItemsInfo.mapNotNull { item ->
             (item.key as? String)?.takeIf { it.startsWith("message:") }?.removePrefix("message:")
         }.toSet() }.collect { visible ->
-            if (vm.visit === visit) visit?.acknowledgeMessages(visible)
+            if (vm.visit === visit && vm.messages === thread) visit?.acknowledgeMessages(visible)
         }
     }
     val images = remember(vm, visit, account) { visit?.takeIf { it.key == key }?.let { vm.imagePreferences(account, it) } }

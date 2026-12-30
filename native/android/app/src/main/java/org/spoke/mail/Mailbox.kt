@@ -129,14 +129,18 @@ internal class ThreadVisit(val key: ThreadKey, val fromSearch: Boolean, match: S
     var hit by mutableStateOf(match?.takeIf { fromSearch && it.folder != "drafts" }); private set
     val matchId get() = hit?.messageId
     private var openingPictures: Map<String, String>? = null
-    private var knownMessages: Set<String>? = null
+    private var knownBodies: Map<String, Boolean>? = null
     private var unseenMessages by mutableStateOf(emptySet<String>())
     val hasNewMessage get() = unseenMessages.isNotEmpty()
     var loadedMessageCount by mutableStateOf(0); private set
 
-    /** The initial load is already being opened; later delivered IDs wait for the reader viewport. */
+    /** New messages and text that replaces a header must enter the viewport before triage. */
     fun checkNewMessages(messages: List<Message>) {
-        val delivered = messages.filterNot { it.folder == "drafts" }.mapTo(mutableSetOf()) { it.id }
+        val delivered = buildMap {
+            for (message in messages) {
+                if (message.folder != "drafts") put(message.id, "spoke:body-unavailable" !in message.labels)
+            }
+        }
         if (openingPictures == null) {
             openingPictures = buildMap {
                 for (message in messages) {
@@ -146,8 +150,13 @@ internal class ThreadVisit(val key: ThreadKey, val fromSearch: Boolean, match: S
                 }
             }
         }
-        knownMessages?.let { unseenMessages = (unseenMessages + (delivered - it)).intersect(delivered) }
-        knownMessages = delivered
+        knownBodies?.let { previous ->
+            val arrivals = delivered.filter { (id, complete) ->
+                id !in previous || (complete && previous[id] == false)
+            }
+            unseenMessages = (unseenMessages + arrivals.keys).intersect(delivered.keys)
+        }
+        knownBodies = delivered
         loadedMessageCount = messages.size
     }
 

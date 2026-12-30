@@ -71,6 +71,36 @@ class DoneNavigationTest {
         assertTrue(host.fake.thread(other).all { it.folder == "inbox" })
     }
 
+    @Test fun recoveredBodyWaitsForTheViewportEvenWhenTheMessageIdAndDateAreUnchanged() = runTest {
+        val host = testHost()
+        host.fake.install()
+        val key = ThreadKey("work", "quote")
+        val complete = host.fake.thread(key).last().copy(unread = true)
+        val header = complete.copy(body = "", labels = listOf("spoke:body-unavailable"))
+        host.fake.deliver(header)
+        val vm = open(host)
+        val visible = launch { vm.foreground() }
+        vm.open(vm.page!!.rows.single { it.key == key }); runCurrent()
+        val visit = vm.visit!!
+        visit.acknowledgeMessages(setOf(header.id))
+        assertTrue(vm.canDone(Target.One(key)))
+        host.fake.deliver(complete)
+        advanceTimeBy(3000); runCurrent()
+        assertEquals(complete.body, vm.messages.last().body)
+        assertTrue(visit.hasNewMessage)
+        assertFalse(vm.readerFlags()!!.seen)
+        assertFalse(vm.canDone(Target.One(key)))
+        vm.act(Target.One(key), Mutation.archive); runCurrent()
+        assertTrue(host.fake.operations("mutate").isEmpty())
+        visit.acknowledgeMessages(setOf(complete.id))
+        assertTrue(vm.readerFlags()!!.seen)
+        assertTrue(vm.canDone(Target.One(key)))
+        // Normal flag writes also change revisions on some providers.
+        visit.checkNewMessages(listOf(complete.copy(starred = true, revision = "later")))
+        assertFalse(visit.hasNewMessage)
+        visible.cancelAndJoin()
+    }
+
     @Test fun newDeliveredMessagesBlockEveryDoneEntryUntilVisibleAndDraftsDoNot() = runTest {
         val host = testHost()
         host.fake.install()

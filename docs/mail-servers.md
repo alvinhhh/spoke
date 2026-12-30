@@ -19,6 +19,8 @@ If the connection drops during an IMAP move and the server renumbers the archive
 
 If a large POP3 download stalls, Spoke can show the sender and subject first on servers that support `TOP`. When the body arrives, the message keeps its place in the conversation, its read status, star and folder.
 
+You can reply from the header. To forward the original text and attachments, load the full message first.
+
 Spoke stores the shared password or both separate passwords in a single protected native credential record for each mailbox. Passwords are not stored in the mail database.
 
 ### Encryption

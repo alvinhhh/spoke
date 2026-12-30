@@ -50,6 +50,35 @@ final class ContactTests: XCTestCase {
         }
     }
 
+    func testDownloadingTextDoesNotMarkAnOpenHeaderRead() async throws {
+        let (mail, engine) = try await unreadQuote()
+        let full: [MailMessage] = try await engine.call(.init(op: "thread", accountId: quote.accountId,
+                                                              threadId: quote.threadId))
+        let headers = full.map { message in
+            MailMessage(id: message.id, accountId: message.accountId, threadId: message.threadId,
+                        internetId: message.internetId, inReplyTo: message.inReplyTo, references: message.references,
+                        from: message.from, senderName: message.senderName, subject: message.subject,
+                        body: "", revision: "header", to: message.to, cc: message.cc, at: message.at,
+                        attachments: [], labels: ["spoke:body-unavailable"], unread: true,
+                        starred: message.starred, folder: message.folder)
+        }
+        let opening = try XCTUnwrap(mail.beginThreadRead(quote, showMobile: false))
+        mail.readSelection()
+        mail.finishThreadRead(.success(headers), for: quote, generation: opening)
+        XCTAssertEqual(mail.selectedRow?.unread, true)
+        XCTAssertNil(MailMessage.textForSharing(in: mail.messages, key: quote))
+
+        let refresh = try XCTUnwrap(mail.beginThreadRead(quote, showMobile: false))
+        mail.finishThreadRead(.success(full), for: quote, generation: refresh)
+        XCTAssertEqual(mail.messages, full)
+        XCTAssertEqual(MailMessage.textForSharing(in: mail.messages, key: quote), full.last?.body)
+        XCTAssertEqual(mail.selectedRow?.unread, true)
+        mail.readerPresented = false
+        mail.mobileThread = false
+        mail.readSelection()
+        try await awaitRead { mail.selectedRow?.unread == false }
+    }
+
     func testOnlyAnExplicitOpenMarksReadAndManualUnreadSurvivesRefresh() async throws {
         let (mail, engine) = try await unreadQuote()
         mail.open(quote)

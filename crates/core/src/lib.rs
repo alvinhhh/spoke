@@ -59,6 +59,8 @@ pub enum Error {
     SenderUnavailable,
     #[error("emptyReply")]
     EmptyReply,
+    #[error("loadBeforeForward")]
+    LoadBeforeForward,
     #[error("conflict")]
     Conflict,
     #[error("uncertain")]

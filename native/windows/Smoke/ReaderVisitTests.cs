@@ -95,14 +95,16 @@ internal static class ReaderVisitTests
         That(visit.Take(Key) is [{ Id: "sent", Revision: "r1" }, { Id: "a", Revision: "" }],
             "Read mail, drafts, missing text and other conversations are left out, and each version goes along as it was loaded");
 
-        visit.Loaded(Key, [Item("a", unread: false), Item("new")]);
-        That(visit.Take(Key) is [], "Mail that arrives while reading stays unread");
+        Message[] refreshed = [Item("a", unread: false), Item("new"), Item("partial", revision: "r2")];
+        visit.Loaded(Key, refreshed);
+        That(visit.Take(Key) is [], "New mail and a body downloaded during the visit stay unread");
         visit.Open(Key);
         That(visit.Take(Key) is [], "Even after another click on the open conversation");
         visit.Open(Key);
         visit.Start(Key);
-        visit.Loaded(Key, [Item("a", unread: false), Item("new")]);
-        That(visit.Take(Key) is [{ Id: "new" }], "The next visit marks it");
+        visit.Loaded(Key, refreshed);
+        That(visit.Take(Key) is [{ Id: "new" }, { Id: "partial", Revision: "r2" }],
+            "The next visit marks the downloaded version");
         return Task.CompletedTask;
     }
 

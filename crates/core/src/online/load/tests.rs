@@ -163,6 +163,76 @@ impl Case {
 }
 
 #[test]
+fn forwarding_waits_for_the_full_message_and_includes_its_attachments() {
+    for provider in [
+        Provider::Gmail,
+        Provider::Graph,
+        Provider::Imap,
+        Provider::Pop3,
+    ] {
+        let mut case = Case::new(provider);
+        let compose = |mode, sender: Option<&str>| {
+            case.engine.execute(Request::Compose {
+                account_id: case.target.account_id.clone(),
+                thread_id: Some(case.target.thread_id.clone()),
+                mode,
+                sender: sender.map(String::from),
+            })
+        };
+        let sender = Some("worker@fastmail.com");
+        for choice in [None, sender] {
+            let error = compose(crate::Mode::Forward, choice).unwrap_err();
+            assert_eq!(error.to_string(), "loadBeforeForward", "{provider:?}");
+        }
+        assert!(
+            case.engine
+                .lock()
+                .unwrap()
+                .store
+                .mailbox(&case.target.account_id)
+                .unwrap()
+                .drafts()
+                .unwrap()
+                .is_empty()
+        );
+        // A reply only needs the envelope. Never quote a missing body.
+        let reply = compose(crate::Mode::Reply, sender).unwrap();
+        assert_eq!(reply["to"], "notice@example.org");
+        assert_eq!(reply["body"], "");
+
+        case.full.attachments.push(spoke_model::Attachment {
+            name: "renewal.txt".into(),
+            mime: "text/plain".into(),
+            data: "VGVzdA==".into(),
+        });
+        case.read(&Arc::default(), || Ok(case.full.clone()))
+            .unwrap();
+        let forward = compose(crate::Mode::Forward, sender).unwrap();
+        assert!(forward["body"].as_str().unwrap().ends_with(&case.full.body));
+        assert_eq!(forward["attachments"], json!(case.full.attachments));
+        assert_eq!(forward["to"], "");
+    }
+}
+
+#[test]
+fn forwarding_a_complete_message_with_no_text_is_allowed() {
+    let mut case = Case::new(Provider::Pop3);
+    case.full.body.clear();
+    case.read(&Arc::default(), || Ok(case.full.clone()))
+        .unwrap();
+    let forward = case
+        .engine
+        .execute(Request::Compose {
+            account_id: case.target.account_id,
+            thread_id: Some(case.target.thread_id),
+            mode: crate::Mode::Forward,
+            sender: None,
+        })
+        .unwrap();
+    assert_eq!(forward["subject"], "Fwd: Filing reminder");
+}
+
+#[test]
 fn a_manual_download_uses_the_selected_mailbox_without_advancing_sync() {
     for provider in [
         Provider::Gmail,

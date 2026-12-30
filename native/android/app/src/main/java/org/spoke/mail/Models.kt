@@ -269,6 +269,7 @@ class MailError(val code: String) : Exception() {
     val description get() = when (code) {
         "invalid" -> "Check the addresses, dates and attachments."
         "emptyReply" -> EMPTY_REPLY
+        "loadBeforeForward" -> "Load the full message before forwarding it."
         "search" -> "Search not understood. Write dates as 2026-12-31."
         "conflict" -> "Mail changed. Reopen the thread or draft."
         "draftConflict" -> "This draft was also changed on another device. Decide which version to keep, then send it."

@@ -243,14 +243,39 @@ class ConversationActionsScreenTest {
     }
 
     @Test fun capturedReaderDoneCannotArchiveAfterANewerMessageIsLoadedUntilItIsVisible() {
-        open { deliver(thread(key).last().copy(body = (1..70).joinToString("\n") { "Existing message line $it" })) }
+        checkDoneAfterArrival(headerFirst = false)
+    }
+
+    @Test fun capturedReaderDoneWaitsForRecoveredTextOffScreenWithTheSameId() {
+        checkDoneAfterArrival(headerFirst = true)
+    }
+
+    private fun checkDoneAfterArrival(headerFirst: Boolean) {
+        open {
+            val latest = thread(key).last()
+            deliver(latest.copy(body = (1..70).joinToString("\n") { "Existing message line $it" }))
+            if (headerFirst) deliver(latest.copy(
+                id = "unseen-arrival", at = NOW + 1, body = "", labels = listOf("spoke:body-unavailable")
+            ))
+        }
+        if (headerFirst) {
+            // The latest message starts expanded. Read the previous one while the download finishes.
+            rule.onAllNodes(hasStateDescription("Collapsed")).onLast().performClick()
+            rule.waitForIdle()
+        }
         val stale = done().fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
         rule.runOnIdle {
-            fake.deliver(fake.thread(key).last().copy(id = "unseen-arrival", at = NOW + 1, body = "New arrival body"))
+            if (headerFirst) {
+                assertTrue("spoke:body-unavailable" in vm.messages.last().labels)
+            }
+            fake.deliver(fake.thread(key).last().copy(
+                id = "unseen-arrival", at = NOW + 1, body = "New arrival body", labels = emptyList()
+            ))
         }
         ShadowLooper.idleMainLooper(3000, TimeUnit.MILLISECONDS)
         rule.waitForIdle()
         rule.runOnIdle {
+            assertEquals("New arrival body", vm.messages.last().body)
             assertTrue(vm.visit!!.hasNewMessage)
             stale()
         }

@@ -17,7 +17,7 @@ try {
   let checks = 0;
   let releaseList = [];
   const build = {tag_name: 'v1.0.0', draft: false, prerelease: false, published_at: '2026-12-01T00:00:00Z',
-    body: '[App Store](https://apps.apple.com/us/app/spoke-mail/id6853884849)',
+    body: '- **Windows 1.0.2** — Choose Setup or the portable ZIP.\n[App Store](https://apps.apple.com/us/app/spoke-mail/id6853884849)',
     assets: ['Spoke-mac-arm64.dmg', 'Spoke-mac-arm64.zip', 'Spoke-Setup.exe', 'Spoke-win-x64.zip',
       'Spoke-1.0.2-android-arm64.apk'].map(name => ({ name, size: 25234932, state: 'uploaded',
         browser_download_url: 'https://github.com/alvinhhh/spoke/releases/download/v1.0.0/' + name })) };
@@ -148,13 +148,13 @@ try {
   const guide = 'https://github.com/alvinhhh/spoke/blob/main/docs/build.md#windows';
   const sourceZip = 'https://github.com/alvinhhh/spoke/archive/refs/heads/main.zip';
   const heroHref = () => $('#get-spoke').getAttribute('href');
-  const reviewWindows = async (trigger, tag, target) => {
+  const reviewWindows = async (trigger, tag, target, version = 'v1.0.2') => {
     assert.equal(await trigger.getAttribute('aria-haspopup'), 'dialog');
     assert.equal(await trigger.getAttribute('href'), null);
     await trigger.click();
     assert.ok(await $('#windows-download').isVisible());
     assert.equal(await $('#windows-download button').evaluate(b => b === document.activeElement), true);
-    assert.ok((await $('#windows-file').textContent()).includes(tag));
+    assert.ok((await $('#windows-file').textContent()).includes(version));
     assert.equal(await $('#windows-terms a').getAttribute('href'),
       'https://raw.githubusercontent.com/alvinhhh/spoke/refs/tags/' + tag + '/notices/windows/ThirdPartyNotices.txt');
     assert.equal(await $('#windows-download .primary').getAttribute('href'), target);
@@ -172,7 +172,7 @@ try {
     assert.ok(releaseResponse.ok(), 'GitHub release list unavailable');
     const published = selectDownloads(await releaseResponse.json());
     if (published.windows) {
-      await reviewWindows($('#get-spoke'), published.windows.tag, published.windows.links[0].href);
+      await reviewWindows($('#get-spoke'), published.windows.tag, published.windows.links[0].href, published.windows.version);
       await key('Escape');
     } else if (Object.keys(published).length) assert.equal(await heroHref(), guide);
     else await checkSource();
@@ -214,7 +214,10 @@ try {
     await $('.package').first().waitFor();
     assert.equal(await $('.package').count(), 6);
     assert.match(await $('#get-spoke').textContent(), /Download for Windows.*x64 · Installer · Unsigned/);
-    assert.match(await $('[data-os="windows"] small').textContent(), /Unsigned/);
+    assert.match(await $('[data-os="windows"] small').textContent(), /v1\.0\.2 · Unsigned/);
+    assert.match(await $('[data-os="android"] small').textContent(), /v1\.0\.2/);
+    assert.match(await $('[data-os="macos"] small').textContent(), /v1\.0\.0/);
+    assert.match(await $('[data-os="ios"] small').textContent(), /v1\.0\.0/);
     assert.equal(await $('.package[aria-label*="Unsigned"]').count(), 2);
     assert.equal(await $('#other-builds').getAttribute('href'), '#downloads');
     await reviewWindows($('#get-spoke'), build.tag_name, build.assets[2].browser_download_url);
@@ -385,6 +388,7 @@ try {
         : expected === 'all' ? '#downloads' : build.assets[expected].browser_download_url;
       if (platform === 'Windows') {
         await tab.locator('button#get-spoke').click();
+        assert.match(await tab.locator('#windows-file').textContent(), /v1\.0\.2/);
         assert.equal(await tab.locator('#windows-download .primary').getAttribute('href'), href.replace('v1.0.0','v1.2.3'));
         assert.match(await tab.locator('#windows-terms a').getAttribute('href'), /\/v1\.2\.3\//);
         assert.ok(await tab.locator('#windows-download').evaluate(d => d.scrollWidth <= d.clientWidth));

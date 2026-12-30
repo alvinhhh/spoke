@@ -48,6 +48,31 @@ test('Android uses the versioned APK and iOS uses the App Store link from releas
   assert.deepEqual(builds.android.links, [{label: 'APK', href: mobile.assets[0].browser_download_url, size: 23456789}]);
 });
 
+test('a single tag can ship different app versions without changing download URLs', () => {
+  const releaseSet = release('v1.0.0', 2, [
+    'Spoke-Setup.exe', 'Spoke-win-x64.zip', 'Spoke.dmg', 'Spoke-1.0.2-android-arm64.apk',
+  ]);
+  releaseSet.body = [
+    '- **Mac 1.0.1** — Open the disk image.',
+    '- **Windows 1.0.2** — Choose Setup or the portable ZIP.',
+    '- **Android 8.0.0** — The APK filename takes priority.',
+    '- **iPhone and iPad 1.0.3** — Requires iOS 17.',
+    '[App Store](https://apps.apple.com/app/id6853884849)',
+  ].join('\r\n');
+  const builds = selectDownloads([releaseSet]);
+  assert.equal(builds.macos.version, 'v1.0.1');
+  assert.equal(builds.android.version, 'v1.0.2');
+  assert.equal(builds.ios.version, 'v1.0.3');
+  assert.equal(builds.windows.version, 'v1.0.2');
+  assert.equal(builds.windows.tag, 'v1.0.0');
+  assert.deepEqual(builds.windows.links.map(link => link.href),
+    releaseSet.assets.slice(0, 2).map(asset => asset.browser_download_url));
+  releaseSet.body = '- **Windows 1.0.2-rc.1**\n- **Windows 2.3.4/other**';
+  assert.equal(selectDownloads([releaseSet]).windows.version, 'v1.0.0');
+  delete releaseSet.body;
+  assert.equal(selectDownloads([releaseSet]).macos.version, 'v1.0.0');
+});
+
 test('only the Spoke Mail listing can be offered on iOS', () => {
   const build = release('v1.0.0', 4, ['Spoke.ipa']);
   for (const link of ['https://apps.apple.com/app/id6853884849',

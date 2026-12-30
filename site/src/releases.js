@@ -22,11 +22,14 @@ const files = [
   ['macos', 'ZIP', /^Spoke-mac-arm64\.zip$/],
   ['windows', 'Installer', /^Spoke-Setup\.exe$/],
   ['windows', 'Portable ZIP', /^Spoke-win-x64\.zip$/],
-  ['android', 'APK', /^Spoke-\d+\.\d+\.\d+-android-arm64\.apk$/],
+  ['android', 'APK', /^Spoke-(\d+\.\d+\.\d+)-android-arm64\.apk$/],
 ];
 
 // The App Store distribution IPA is for App Store Connect, not direct installation.
 const appStore = /^\[App Store\]\((https:\/\/apps\.apple\.com\/(?:[a-z]{2}\/)?app\/(?:[a-z0-9-]+\/)?id6853884849)\)[ \t]*$/m;
+
+// A release can include app versions that differ from its source tag.
+const platformVersion = /^- \*\*(Mac|Windows|iPhone and iPad) (\d+\.\d+\.\d+)\*\*(?=[ \t]|$)/gm;
 
 export function selectDownloads(releases) {
   if (!Array.isArray(releases)) throw new TypeError('Invalid release list');
@@ -39,16 +42,23 @@ export function selectDownloads(releases) {
   const result = {};
   for (const {tag_name: tag, assets, body} of stable) {
     const prefix = 'https://github.com/alvinhhh/spoke/releases/download/' + tag + '/';
+    const notes = typeof body === 'string' ? body : '';
+    const versions = {macos: tag, windows: tag, ios: tag};
+    for (const [, name, version] of notes.matchAll(platformVersion)) {
+      const platform = {'Mac': 'macos', 'Windows': 'windows', 'iPhone and iPad': 'ios'}[name];
+      versions[platform] = 'v' + version;
+    }
     for (const [platform, label, pattern] of files) {
       if (result[platform] && result[platform].tag !== tag) continue;
       const file = assets.find(a => a?.state === 'uploaded' && Number.isSafeInteger(a.size) &&
         a.size > 0 && typeof a.name === 'string' && pattern.test(a.name) && a.browser_download_url === prefix + a.name);
       if (!file) continue;
-      const entry = result[platform] ??= { tag, links: [] };
+      const version = platform === 'android' ? 'v' + file.name.match(pattern)[1] : versions[platform];
+      const entry = result[platform] ??= { tag, version, links: [] };
       entry.links.push({ label, href: file.browser_download_url, size: file.size });
     }
-    const store = typeof body === 'string' && body.match(appStore)?.[1];
-    if (!result.ios && store) result.ios = { tag, links: [{ label: 'App Store', href: store }] };
+    const store = notes.match(appStore)?.[1];
+    if (!result.ios && store) result.ios = { tag, version: versions.ios, links: [{ label: 'App Store', href: store }] };
   }
   return result;
 }

@@ -329,7 +329,7 @@ function downloadControl(platform, build, file) {
   const button = document.createElement('button');
   button.setAttribute('aria-haspopup', 'dialog');
   button.onclick = () => {
-    $('#windows-file').textContent = [file.label, build.tag, platform.arch, platform.warning].filter(Boolean).join(' · ');
+    $('#windows-file').textContent = [file.label, build.version, platform.arch, platform.warning].filter(Boolean).join(' · ');
     terms.href = 'https://raw.githubusercontent.com/alvinhhh/spoke/refs/tags/' + build.tag + '/notices/windows/ThirdPartyNotices.txt';
     accept.href = file.href;
     windowsDialog.showModal();
@@ -383,7 +383,7 @@ function renderDownloads(builds) {
     const {id, name, arch, detail, actions, guide, warning} = platform;
     if (!changed(id)) continue;
     const build = builds[id];
-    detail.textContent = [arch, build?.tag, build && warning].filter(Boolean).join(' · ');
+    detail.textContent = [arch, build?.version, build && warning].filter(Boolean).join(' · ');
     if (!build) {
       actions.replaceChildren(guide);
       continue;

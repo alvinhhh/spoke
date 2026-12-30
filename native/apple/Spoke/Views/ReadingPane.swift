@@ -223,6 +223,11 @@ struct ReadingPane: View {
     }
     @State private var measured: ThreadSize?
     @AppStorage("readerBesideList") private var split = false
+    #else
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    // A stacked reply bar can otherwise consume the entire reading area.
+    private var scrollReplyTools: Bool { typeSize.isAccessibilitySize }
     #endif
 
     var body: some View {
@@ -305,7 +310,7 @@ struct ReadingPane: View {
                     }
                     if split || model.readerEditor != nil { Spacer(minLength: 0) }
                     #else
-                    if !model.hasNewMessage {
+                    if !model.hasNewMessage && !scrollReplyTools {
                         ReplyTools(row: row).padding(.horizontal, 14).padding(.vertical, 8)
                             .frame(maxWidth: 640)
                             .frame(maxWidth: .infinity)
@@ -475,6 +480,10 @@ struct ReadingPane: View {
                     }
                     #if os(macOS)
                     if !split && !model.hasNewMessage && model.readerEditor == nil {
+                        ReplyTools(row: row).padding(.top, 24)
+                    }
+                    #else
+                    if !model.hasNewMessage && scrollReplyTools {
                         ReplyTools(row: row).padding(.top, 24)
                     }
                     #endif
@@ -964,8 +973,65 @@ struct ReaderActionContext {
     }
 }
 
+#if os(iOS)
+/// Keep the same buttons and menus as the reader changes width. When a line
+/// breaks, put Reply first and keep Reply all and Forward together if they fit.
+struct ReplyActionLayout: Layout {
+    func makeCache(subviews: Subviews) -> [CGSize] {
+        subviews.map { $0.sizeThatFits(.unspecified) }
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]) -> CGSize {
+        let frames = frames(width: proposal.width, subviews: subviews, ideal: cache)
+        return CGSize(width: frames.map(\.maxX).max() ?? 0, height: frames.map(\.maxY).max() ?? 0)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout [CGSize]) {
+        for (view, frame) in zip(subviews, frames(width: bounds.width, subviews: subviews, ideal: cache)) {
+            view.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                       proposal: ProposedViewSize(frame.size))
+        }
+    }
+
+    private func frames(width: CGFloat?, subviews: Subviews, ideal: [CGSize]) -> [CGRect] {
+        Self.frames(width: width, ideal: ideal) { index, limit in
+            subviews[index].sizeThatFits(ProposedViewSize(width: limit, height: nil)).height
+        }
+    }
+
+    static func frames(width: CGFloat?, ideal: [CGSize], wrappedHeight: (Int, CGFloat) -> CGFloat) -> [CGRect] {
+        guard let last = ideal.last else { return [] }
+        let limit = width ?? .infinity
+        let spacing: CGFloat = 6
+        var frames: [CGRect] = []
+        var y: CGFloat = 0
+        for index in ideal.indices {
+            let tail = ideal[index...]
+            // Use exactly the same advances as placement, including fractional points.
+            let run = tail.dropLast().reduce(CGFloat.zero) { $0 + ($1.width + spacing) } + last.width
+            if run <= limit && (index == 0 || tail.count > 1) {
+                let height = tail.map(\.height).max() ?? 0
+                var x: CGFloat = 0
+                for size in tail {
+                    frames.append(CGRect(x: x, y: y + (height - size.height) / 2, width: size.width, height: size.height))
+                    x += size.width + spacing
+                }
+                break
+            }
+            let height = wrappedHeight(index, limit)
+            frames.append(CGRect(x: 0, y: y, width: limit, height: height))
+            y += height + 4
+        }
+        return frames
+    }
+}
+#endif
+
 struct ReplyTools: View {
     @Environment(Workspace.self) private var model
+    #if os(iOS)
+    @Environment(\.dynamicTypeSize) private var typeSize
+    #endif
     let row: MailRow
     var besideList = false
 
@@ -980,31 +1046,26 @@ struct ReplyTools: View {
             #if os(macOS)
             // Keep one set of actions, menus and shortcut hints as the column narrows.
             WrappingLayout(spacing: besideList ? 4 : 6) {
-                actions(account: account, showAll: showAll, horizontal: true)
+                actions(account: account, showAll: showAll)
             }
             .disabled(disabled)
             #else
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: besideList ? 4 : 6) {
-                    actions(account: account, showAll: showAll, horizontal: true)
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    reply(account: account, horizontal: false)
-                    HStack(spacing: 6) {
-                        secondaryActions(account: account, showAll: showAll, horizontal: true)
-                    }
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    actions(account: account, showAll: showAll, horizontal: false)
-                }
+            ReplyActionLayout {
+                actions(account: account, showAll: showAll)
             }
             .disabled(disabled)
-            HStack(spacing: 8) {
+            let filing = typeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+                : AnyLayout(HStackLayout(spacing: 8))
+            filing {
                 ReaderFiling(row: row)
-                Spacer(minLength: 0)
+                if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
                 if let account {
                     Text(verbatim: account.shortName).mailAddressLayout()
                         .font(.caption).foregroundStyle(MailColor.secondary)
+                        // The header shows the full address. Bound only the pinned copy.
+                        .lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                        .truncationMode(.middle)
                         .fixedSize(horizontal: false, vertical: true)
                         .accessibilityLabel(account.inboxAccessibilityName)
                 }
@@ -1021,44 +1082,29 @@ struct ReplyTools: View {
     }
 
     @ViewBuilder
-    private func actions(account: MailAccount?, showAll: Bool, horizontal: Bool) -> some View {
-        reply(account: account, horizontal: horizontal)
-        secondaryActions(account: account, showAll: showAll, horizontal: horizontal)
-    }
-
-    private func reply(account: MailAccount?, horizontal: Bool) -> some View {
-        action(.reply, title: row.replyLabel, account: account, horizontal: horizontal)
+    private func actions(account: MailAccount?, showAll: Bool) -> some View {
+        action(.reply, title: row.replyLabel, account: account)
+        if showAll {
+            action(.replyAll, title: row.replyAllLabel, account: account)
+        }
+        action(.forward, title: row.forwardLabel, account: account)
     }
 
     @ViewBuilder
-    private func secondaryActions(account: MailAccount?, showAll: Bool, horizontal: Bool) -> some View {
-        if showAll {
-            action(.replyAll, title: row.replyAllLabel, account: account, horizontal: horizontal)
-        }
-        action(.forward, title: row.forwardLabel, account: account, horizontal: horizontal)
-    }
-
-    private func action(_ command: MailCommand, title: String, account: MailAccount?, horizontal: Bool) -> some View {
+    private func action(_ command: MailCommand, title: String, account: MailAccount?) -> some View {
         let actions = ReaderActions(row, in: model)
-        return Button { actions.compose(command) } label: {
+        let button = Button { actions.compose(command) } label: {
             HStack(spacing: 7) {
                 Label(title, systemImage: command.spec.1)
                     .labelStyle(.titleAndIcon)
-                    #if os(macOS)
                     .fixedSize(horizontal: false, vertical: true)
-                    #else
-                    .fixedSize(horizontal: horizontal, vertical: true)
-                    #endif
                 #if os(macOS)
-                if horizontal {
-                    Text(command == .reply && model.readerVisible ? "↩" : command.spec.2)
-                        .font(.system(size: 11, weight: .regular))
-                        .foregroundStyle(MailColor.secondary)
-                        .accessibilityHidden(true)
-                }
+                Text(command == .reply && model.readerVisible ? "↩" : command.spec.2)
+                    .font(.system(size: 11, weight: .regular))
+                    .foregroundStyle(MailColor.secondary)
+                    .accessibilityHidden(true)
                 #endif
             }
-            .frame(maxWidth: horizontal ? nil : .infinity, alignment: .leading)
             #if os(macOS)
             .font(.system(size: 13, weight: command == .reply ? .semibold : .medium))
             .frame(minHeight: 33)
@@ -1070,6 +1116,7 @@ struct ReplyTools: View {
                     .allowsHitTesting(false)
             }
             #else
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 9).padding(.vertical, 5).frame(minHeight: 44)
             .background(command == .reply ? MailColor.field : .clear,
                         in: RoundedRectangle(cornerRadius: 10))
@@ -1077,8 +1124,15 @@ struct ReplyTools: View {
             .foregroundStyle(command == .reply ? MailColor.ink : MailColor.read)
             .contentShape(Rectangle())
         }
-        .contextMenu {
-            if let account, account.provider == .gmail && !account.sample {
+        .accessibilityIdentifier(command.rawValue).accessibilityLabel(title)
+        .accessibilityHint(row.hasDraft == true && command != .forward ? "A matching draft will reopen." : "")
+        .accessibilityValue(account?.inboxAccessibilityName ?? "")
+        #if os(macOS)
+        .help(command.shortcutHelp(title + (account.map { " · " + $0.email } ?? ""), in: model))
+        #endif
+
+        if let account, account.provider == .gmail && !account.sample {
+            button.contextMenu {
                 switch command {
                 case .reply:
                     Button("Reply from another address…") { model.chooseAddress(.reply) }
@@ -1088,13 +1142,9 @@ struct ReplyTools: View {
                     Button("Forward from another address…") { model.chooseAddress(.forward) }
                 }
             }
+        } else {
+            button
         }
-        .accessibilityIdentifier(command.rawValue).accessibilityLabel(title)
-        .accessibilityHint(row.hasDraft == true && command != .forward ? "A matching draft will reopen." : "")
-        .accessibilityValue(account?.inboxAccessibilityName ?? "")
-        #if os(macOS)
-        .help(command.shortcutHelp(title + (account.map { " · " + $0.email } ?? ""), in: model))
-        #endif
     }
 }
 

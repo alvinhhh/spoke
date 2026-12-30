@@ -182,6 +182,14 @@ internal sealed partial class Workspace
             e.Handled = first.Focus(FocusState.Keyboard);
         };
         reading.Content = reader;
+        reading.SizeChanged += (_, _) =>
+        {
+            // Reflow can move a button onto a new line without changing focus.
+            if (!reading.IsLoaded || readerPane.Visibility != Visibility.Visible || ActiveReplies is not { } bar) return;
+            foreach (var action in bar.Panel.Children.OfType<Button>())
+                if (action.IsLoaded && action.FocusState is FocusState.Keyboard or FocusState.Programmatic)
+                    action.StartBringIntoView(new() { AnimationDesired = false });
+        };
         reading.RegisterPropertyChangedCallback(Control.PaddingProperty, (_, _) => FitPage());
         FitPage();
         readerPane.RowDefinitions.Add(new() { Height = GridLength.Auto });

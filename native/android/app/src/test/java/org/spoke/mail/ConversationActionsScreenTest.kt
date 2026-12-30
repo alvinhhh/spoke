@@ -401,16 +401,15 @@ class ConversationActionsScreenTest {
         for (label in labels) assertLabelFits(label)
     }
 
-    @Config(qualifiers = "w320dp-h640dp-mdpi")
-    @Test fun earlierSearchMatchKeepsAllActionsTargetedAtLatest() {
-        RuntimeEnvironment.setFontScale(2f)
+    private fun openEarlierMatch(prepare: FakeEngine.() -> Unit = {}) {
         start {
+            prepare()
             val earlier = thread(key).first()
             val latest = thread(key).last().copy(cc = listOf("copy@example.org"), canReplyAll = true)
             deliver(latest)
             val hit = SearchMatch(earlier.id, earlier.at, earlier.folder, true, "body", "USD 800")
             val result = Row(key.accountId, key.threadId, latest.sender, latest.subject, latest.body,
-                latest.at, false, false, 2, true, "other", "", latest.folder, searchMatch = hit)
+                latest.at, false, false, 2, true, "other", "", latest.folder, hasDraft = drafts.isNotEmpty(), searchMatch = hit)
             answers["list"] = Json.encodeToJsonElement(Page(listOf(result), false, false, false, 1))
         }
         rule.onNodeWithContentDescription("Search").performClick()
@@ -419,6 +418,12 @@ class ConversationActionsScreenTest {
         rule.waitForIdle()
         row().performClick()
         rule.waitForIdle()
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    @Test fun earlierSearchMatchKeepsAllActionsTargetedAtLatest() {
+        RuntimeEnvironment.setFontScale(2f)
+        openEarlierMatch()
         button("Reply to latest").assertIsDisplayed()
         button("Reply all to latest").assertIsDisplayed()
         val root = rule.onRoot().getBoundsInRoot()
@@ -432,6 +437,57 @@ class ConversationActionsScreenTest {
         rule.waitForIdle()
         assertRequest("compose", "forward")
         rule.runOnIdle { assertTrue(vm.editor!!.draft.body.contains("USD 650")) }
+    }
+
+    @Config(qualifiers = "w320dp-h480dp-mdpi")
+    @Test fun tallReplyBarLeavesTheMatchVisibleAndEveryActionReachable() {
+        RuntimeEnvironment.setFontScale(2f)
+        val address = "a.very.long.receiving.mailbox.for.client.projects@shared.example"
+        val held = Draft("held", key.accountId, key.threadId, to = "saved@example.org", body = "Unsent draft", revision = 3)
+        openEarlierMatch {
+            accounts.replaceAll { it.copy(email = if (it.id == key.accountId) address else "me@shared.example") }
+            drafts[held.id] = held
+        }
+        val match = rule.onNodeWithText("Earlier match", useUnmergedTree = true)
+        match.assertIsDisplayed()
+        val body = rule.onNode(hasScrollToIndexAction() and hasAnyDescendant(hasText("Earlier match")))
+        body.assertHeightIsAtLeast(220.dp)
+        rule.onNodeWithText("maya@paper.example", useUnmergedTree = true).assertIsDisplayed()
+        val text = rule.onNodeWithText("USD 800", substring = true, useUnmergedTree = true)
+        text.assertIsDisplayed()
+        val route = rule.onNodeWithText("maya@paper.example to alex@northwind.example", useUnmergedTree = true)
+        route.assertDoesNotExist()
+        rule.onNodeWithContentDescription("Show recipients").performTouchInput { click() }
+        route.assertIsDisplayed()
+        rule.onNodeWithContentDescription("Hide recipients").performTouchInput { click() }
+        route.assertDoesNotExist()
+        text.assertIsDisplayed()
+        button("Reply to latest").assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+        assertLabelFits("Reply to latest")
+        for (label in listOf("Reply all to latest", "Forward latest", "Open draft")) {
+            rule.onNodeWithContentDescription(label).assertIsDisplayed().assertHasClickAction()
+                .assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
+        }
+        body.performScrollToIndex(0)
+        rule.onNodeWithText("Account: $address").performScrollTo().assertIsDisplayed()
+        rule.onNodeWithContentDescription("Forward latest").performTouchInput { click() }
+        rule.waitForIdle()
+        assertRequest("compose", "forward")
+        rule.runOnIdle { assertTrue(vm.editor!!.draft.body.contains("USD 650")) }
+        assertEquals(held, fake.drafts[held.id])
+    }
+
+    @Config(qualifiers = "w320dp-h480dp-mdpi")
+    @Test fun largeTextKeepsRecipientsVisibleWhenReadingMailFromAnAlias() {
+        RuntimeEnvironment.setFontScale(2f)
+        val alias = "studio@northwind.example"
+        open {
+            accounts.replaceAll { if (it.id == key.accountId) it.copy(aliases = listOf(alias)) else it }
+            deliver(thread(key).last().copy(from = alias, senderName = "Alex", to = listOf("maya@paper.example")))
+        }
+        rule.onNodeWithText("$alias to maya@paper.example", substring = true, useUnmergedTree = true)
+            .performScrollTo().assertIsDisplayed()
+        rule.onNodeWithContentDescription("Show recipients").assertDoesNotExist()
     }
 
     @Test fun anExistingDraftKeepsItsOwnActionAndContents() {

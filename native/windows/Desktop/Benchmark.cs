@@ -372,6 +372,7 @@ internal sealed partial class Workspace
             await app.OpenEntry(row);
             CheckTarget("The reader commands used stale list flags.");
             CheckInlineReplies();
+            if (app.ActiveReplies?.ReplyAll is { } originalAll) await CheckReplyResize(originalAll);
             // Exercise a recipient change on the same open letter, outside the timed trials.
             var original = app.replyAllThread;
             try
@@ -382,6 +383,7 @@ internal sealed partial class Workspace
                 var button = app.ActiveReplies?.ReplyAll;
                 app.UpdateCommands();
                 if (button != app.ActiveReplies?.ReplyAll) throw new BenchmarkStop("Reply all was replaced during a refresh.");
+                if (button != null) await CheckReplyResize(button);
             }
             finally
             {
@@ -389,6 +391,7 @@ internal sealed partial class Workspace
                 app.UpdateCommands();
             }
             CheckInlineReplies();
+            await CheckReplyResize(app.ActiveReplies!.Forward);
             app.Return();
             // Esc and then U, before the list refreshes.
             CheckTarget("Returning to the list brought back its stale flags.");
@@ -401,6 +404,38 @@ internal sealed partial class Workspace
                     target.Unread == row.Unread || app.star.Label != StarLabel([target]) || app.unread.Label != ReadLabel([target]))
                     throw new BenchmarkStop(problem);
             }
+        }
+
+        private async Task CheckReplyResize(Button button)
+        {
+            var view = app.reading;
+            bool Visible()
+            {
+                if (button.FocusState != FocusState.Keyboard || !button.IsLoaded || button.ActualHeight <= 0) return false;
+                double top = button.TransformToVisual(view).TransformPoint(default).Y;
+                return top >= -1 && top + button.ActualHeight <= view.ActualHeight + 1;
+            }
+
+            string name = AutomationProperties.GetAutomationId(button);
+            await Settle(() => button.IsLoaded && button.ActualHeight > 0, "showing " + name);
+            if (!button.Focus(FocusState.Keyboard)) throw new BenchmarkStop("Could not focus " + name);
+            await Settle(Visible, "focusing " + name);
+            var (width, height) = (view.Width, view.Height);
+            var originalSize = view.ActualSize;
+            try
+            {
+                // Reflow only this viewport. Focus must survive without another Tab.
+                view.Width = 232;
+                view.Height = 156;
+                await Settle(() => view.ActualWidth <= 233 && view.ActualHeight <= 157 && Visible(),
+                    "keeping " + name + " in view after reflow");
+            }
+            finally
+            {
+                view.Width = width;
+                view.Height = height;
+            }
+            await Settle(() => view.ActualSize == originalSize && Visible(), "restoring " + name);
         }
 
         private void CheckInlineReplies()

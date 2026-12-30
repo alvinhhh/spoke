@@ -23,6 +23,7 @@ import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.outlined.KeyboardArrowDown
 import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material3.*
@@ -39,6 +40,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.PointerIcon
 import androidx.compose.ui.input.pointer.pointerHoverIcon
 import android.text.format.Formatter
@@ -112,6 +114,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
     val match = if (matchId == null) -1 else thread.indexOfFirst { it.id == matchId }
     val earlier = delivered != null && match in 0 until latest
     val replyLabels = if (earlier) ReplyLabels.Latest else ReplyLabels.Standard
+    val mailbox = vm.listAccountName(account.id)
     // Chosen once per visit, so new mail never folds away what someone is reading.
     val start = rememberSaveable(visit, thread.isEmpty()) { thread.getOrNull(foldSize(thread))?.id.orEmpty() }
     val fold = thread.indexOfFirst { it.id == start }.coerceAtLeast(0)
@@ -144,8 +147,9 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
             // The mailbox stays named while a long thread scrolls.
             TopAppBar(title = {
                 Column(Modifier.padding(start = if (back == null) Edge - 16.dp else 0.dp)) {
-                    Text(vm.listAccountName(account.id), color = LocalPalette.current.accountInk(account.provider),
-                        style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(mailbox, color = LocalPalette.current.accountInk(account.provider),
+                        style = MaterialTheme.typography.titleSmall, maxLines = 1,
+                        overflow = if ('@' in mailbox) TextOverflow.MiddleEllipsis else TextOverflow.Ellipsis)
                     val pastSubject by remember(list) { derivedStateOf { list.firstVisibleItemIndex > 0 } }
                     if (earlier && pastSubject && LocalDensity.current.fontScale < 1.4f) {
                         Text(delivered?.subject.orEmpty().ifBlank { "No subject" }, style = MaterialTheme.typography.bodySmall,
@@ -199,8 +203,16 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
             })
         }
     }, bottomBar = {
-        if (draftOnly == null) ReplyBar(vm, account, delivered, replyLabels, actions,
-            visit?.takeIf { row?.hasDraft == true && it.key == key })
+        if (draftOnly == null) key(visit) {
+            BoxWithConstraints {
+                // Leave room to read even when every action wraps to its own row.
+                ReplyBar(vm, account, delivered, replyLabels, actions,
+                    draftVisit = visit?.takeIf { row?.hasDraft == true && it.key == key },
+                    name = if (vm.accounts.size > 1 && '@' !in mailbox) mailbox else "",
+                    compact = maxHeight < 540.dp,
+                    modifier = Modifier.heightIn(max = maxHeight / 2).verticalScroll(rememberScrollState()))
+            }
+        }
     }, snackbarHost = { messages?.let { SnackbarHost(it) } }) { padding ->
         LazyColumn(Modifier.fillMaxSize().padding(padding), list, PaddingValues(bottom = 24.dp)) {
             item("subject") {
@@ -212,6 +224,9 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                         if (starred) Icon(Icons.Default.Star, "Starred", Modifier.padding(start = 12.dp, top = 4.dp).size(20.dp),
                             tint = LocalPalette.current.star)
                     }
+                    // The title can truncate a shared-domain address. Let the full one scroll with the subject.
+                    if (vm.accounts.size > 1 && '@' in mailbox) Text("Account: $mailbox", Modifier.padding(top = 4.dp),
+                        MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
                     val local = vm.localLabels.byLabel().filter { it.on.isNotEmpty() }.map { it.name }
                     for ((kind, labels) in listOf("Labels" to visibleLabels(thread.flatMap { it.labels }), "Auto-labels" to local)) {
                         if (labels.isNotEmpty()) {
@@ -246,7 +261,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
                     MessageView(vm, visit?.takeIf { it.key == key }, message, clock, open = matched || hidden + index >= latest, label = label,
                         hit = if (matched) visit?.hit?.bodyHit(key, message) else null,
                         reveal = revealId == message.id, onRevealed = { revealId = null },
-                        images = images, inView = { inView.value })
+                        account = account, images = images, inView = { inView.value })
                 }
             }
             if (draftOnly == null) preparedReply(vm, vm.writing, key, clock)
@@ -523,25 +538,25 @@ private class QueuedReplyLines(val recipient: String?, val sender: String?, val 
 }
 
 /** A plain bar at thumb height. Its content stays in the page's column, and wraps when the text is large. */
-@Composable internal fun ActionBar(arrangement: Arrangement.Horizontal, content: @Composable FlowRowScope.() -> Unit) = Surface {
+@Composable internal fun ActionBar(arrangement: Arrangement.Horizontal, modifier: Modifier = Modifier,
+                                   content: @Composable FlowRowScope.() -> Unit) = Surface {
     Column {
         HorizontalDivider(Modifier.padding(horizontal = Edge))
-        FlowRow(Modifier.navigationBarsPadding().fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), arrangement,
+        FlowRow(Modifier.navigationBarsPadding().fillMaxWidth().then(modifier).padding(horizontal = 12.dp, vertical = 8.dp), arrangement,
             itemVerticalAlignment = Alignment.CenterVertically, content = content)
     }
 }
 
 @Composable private fun ReplyBar(vm: Mailbox, account: Account, latest: Message?, labels: ReplyLabels,
-                                  actions: ReaderActions, draftVisit: ThreadVisit?) {
-    val quiet = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)
-    val name = if (vm.accounts.size > 1) vm.listAccountName(account.id) else ""
-    // An address or large text would crowd the button or be cut off, so the name gets a line of its own.
-    val inside = name.isNotEmpty() && '@' !in name && labels.reply.length + name.length <= 21 && LocalDensity.current.fontScale < 1.5f
-    ActionBar(Arrangement.spacedBy(8.dp)) {
-        if (name.isNotEmpty() && !inside) Text("Account: $name", Modifier.fillMaxWidth().padding(horizontal = Edge - 12.dp),
+                                  actions: ReaderActions, draftVisit: ThreadVisit?, name: String, compact: Boolean,
+                                  modifier: Modifier) {
+    val inside = name.isNotEmpty() && labels.reply.length + name.length <= 21 && LocalDensity.current.fontScale < 1.5f
+    val layout = Arrangement.spacedBy(8.dp, if (compact) Alignment.CenterHorizontally else Alignment.Start)
+    ActionBar(layout, modifier) {
+        if (name.isNotEmpty() && !inside && !compact) Text("Account: $name", Modifier.fillMaxWidth().padding(horizontal = Edge - 12.dp),
             MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
         FilledTonalButton(enabled = latest != null, onClick = { if (actions.current()) vm.compose(account.id, Mode.reply) },
-            modifier = Modifier.padding(start = Edge - 12.dp).heightIn(min = 48.dp),
+            modifier = Modifier.padding(start = if (compact) 0.dp else Edge - 12.dp).heightIn(min = 48.dp),
             contentPadding = PaddingValues(horizontal = 12.dp)) {
             Icon(Symbols.Reply, null, Modifier.size(18.dp)); Text(labels.reply, Modifier.padding(start = 8.dp))
             if (inside) {
@@ -549,20 +564,32 @@ private class QueuedReplyLines(val recipient: String?, val sender: String?, val 
                 Text(name)
             }
         }
-        if (latest?.hasAdditionalReplyRecipients(account) == true) TextButton(colors = quiet,
-            modifier = Modifier.heightIn(min = 48.dp), onClick = { if (actions.current()) vm.compose(account.id, Mode.replyAll) }) {
-            Icon(ReplyAllIcon, null, Modifier.size(18.dp))
-            Text(labels.replyAll, Modifier.padding(start = 8.dp))
+        val others: @Composable () -> Unit = {
+            if (latest?.hasAdditionalReplyRecipients(account) == true) ReplyAction(ReplyAllIcon, labels.replyAll, compact) {
+                if (actions.current()) vm.compose(account.id, Mode.replyAll)
+            }
+            ReplyAction(Icons.AutoMirrored.Outlined.ArrowForward, labels.forward, compact, latest != null) {
+                if (actions.current()) vm.compose(account.id, Mode.forward)
+            }
+            if (draftVisit != null) ReplyAction(Icons.Outlined.Edit, "Open draft", compact, latest != null && !vm.openingThreadDraft) {
+                vm.openThreadDraft(draftVisit)
+            }
         }
-        TextButton(colors = quiet, enabled = latest != null, modifier = Modifier.heightIn(min = 48.dp),
-            onClick = { if (actions.current()) vm.compose(account.id, Mode.forward) }) {
-            Icon(Icons.AutoMirrored.Outlined.ArrowForward, null, Modifier.size(18.dp))
-            Text(labels.forward, Modifier.padding(start = 8.dp))
+        if (compact) FlowRow(horizontalArrangement = layout) { others() } else others()
+    }
+}
+
+@Composable private fun ReplyAction(icon: ImageVector, title: String, compact: Boolean, enabled: Boolean = true,
+                                     onClick: () -> Unit) {
+    if (compact) {
+        Hint(title) {
+            IconButton(onClick, Modifier.size(48.dp), enabled = enabled) { Icon(icon, title, Modifier.size(22.dp)) }
         }
-        if (draftVisit != null) TextButton(enabled = latest != null && !vm.openingThreadDraft,
-            modifier = Modifier.heightIn(min = 48.dp), onClick = { vm.openThreadDraft(draftVisit) }) {
-            Icon(Icons.Outlined.Edit, null, Modifier.size(18.dp))
-            Text("Open draft", Modifier.padding(start = 8.dp))
+    } else {
+        TextButton(enabled = enabled, modifier = Modifier.heightIn(min = 48.dp), onClick = onClick,
+            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)) {
+            Icon(icon, null, Modifier.size(18.dp))
+            Text(title, Modifier.padding(start = 8.dp))
         }
     }
 }
@@ -630,10 +657,10 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
     }.toAnnotatedString()
 }
 
-@Composable private fun SenderLine(message: Message, label: String?, time: String, expanded: Boolean) {
+@Composable private fun SenderLine(message: Message, label: String?, time: String, expanded: Boolean, modifier: Modifier = Modifier) {
     val type = MaterialTheme.typography
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
-    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+    FlowRow(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
         Text(message.sender, Modifier.padding(end = 12.dp).alignByBaseline(), style = type.titleMedium,
             fontWeight = if (message.unread) FontWeight.SemiBold else FontWeight.Medium)
         FlowRow(Modifier.alignByBaseline(), horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -649,7 +676,7 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
 }
 
 @Composable private fun MessageView(vm: Mailbox, visit: ThreadVisit?, message: Message, clock: Clock, open: Boolean, label: String?, hit: SearchHighlight?,
-                                    reveal: Boolean, onRevealed: () -> Unit, images: ImagePreferences? = null,
+                                    reveal: Boolean, onRevealed: () -> Unit, account: Account? = null, images: ImagePreferences? = null,
                                     inView: () -> Boolean = { false }) {
     var showBody by rememberSaveable(message.id) { mutableStateOf(open) }
     val partial = "spoke:body-unavailable" in message.labels
@@ -676,15 +703,34 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
             .heightIn(min = 48.dp).padding(horizontal = Edge, vertical = 14.dp)) {
             val scale = LocalDensity.current.fontScale
             // Keep the full text width for addresses on narrow panes and at larger sizes.
-            val showInitial = scale < 1.3f && maxWidth >= 312.dp * scale
+            val narrow = maxWidth < 312.dp * scale
+            val showInitial = scale < 1.3f && !narrow
             HStack(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 if (showInitial) SenderInitial(message.sender, Modifier.padding(top = 2.dp).size(40.dp))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    SenderLine(message, label, clock.sent(message.at, vm.minute), expanded)
-                    if (expanded) {
-                        val style = if (showInitial) type.bodyMedium.copy(fontSize = 13.sp, lineHeight = 18.sp) else type.bodyMedium
-                        Text(message.route(), color = quiet, style = style)
-                    } else HStack(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    val time = clock.sent(message.at, vm.minute)
+                    // Keep the sender's full address in view even when the recipient list is folded.
+                    val foldRecipients = expanded && scale >= 1.5f && narrow &&
+                        account != null && !message.isUnsent && message.folder != "sent" &&
+                        message.from.isNotBlank() && account.addresses.none { it.equals(message.from, true) }
+                    if (foldRecipients) {
+                        var showRecipients by rememberSaveable(message.id) { mutableStateOf(false) }
+                        HStack {
+                            SenderLine(message, label, time, expanded, Modifier.weight(1f))
+                            Action(Icons.Outlined.Info, if (showRecipients) "Hide recipients" else "Show recipients") {
+                                showRecipients = !showRecipients
+                            }
+                        }
+                        if (showRecipients) Text(message.route(), color = quiet, style = type.bodyMedium)
+                        else if (message.senderName.isNotBlank()) Text(message.from, color = quiet, style = type.bodyMedium)
+                    } else {
+                        SenderLine(message, label, time, expanded)
+                        if (expanded) {
+                            val style = if (showInitial) type.bodyMedium.copy(fontSize = 13.sp, lineHeight = 18.sp) else type.bodyMedium
+                            Text(message.route(), color = quiet, style = style)
+                        }
+                    }
+                    if (!expanded) HStack(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         val preview = remember(text) { text.take(400).replace(Regex("\\s+"), " ").trim() }
                         Rest(if (partial) "This message could not be read completely." else preview, type.bodyMedium, color = quiet,
                             lines = if (scale >= 1.5f) 2 else 1)

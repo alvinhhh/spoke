@@ -63,6 +63,89 @@ final class InboxFlowTests: XCTestCase {
         session.draft.revision += 1
     }
 
+    func testReplyButtonFramesUseTheSameRowsForMeasurementAndPlacement() {
+        let ideal = [CGSize(width: 120, height: 44), CGSize(width: 386.0 / 3, height: 48),
+                     CGSize(width: 259.0 / 3, height: 44)]
+        for width: CGFloat in [210, 240, 320, 346.5, 347, 390, 640] {
+            let measured = ReplyActionLayout.frames(width: width, ideal: ideal) { _, _ in 60 }
+            let placed = ReplyActionLayout.frames(width: measured.map(\.maxX).max(), ideal: ideal) { _, _ in 60 }
+            XCTAssertEqual(placed, measured)
+            XCTAssertEqual(placed.count, 3)
+            for (index, frame) in placed.enumerated() {
+                XCTAssertGreaterThanOrEqual(frame.height, 44)
+                XCTAssertLessThanOrEqual(frame.maxX, width)
+                XCTAssertFalse(placed.prefix(index).contains { $0.intersects(frame) })
+            }
+            if width >= 347 {
+                XCTAssertEqual(placed.map(\.midY), [24, 24, 24])
+            } else if width >= 240 {
+                XCTAssertEqual(placed.map(\.midY), [30, 88, 88])
+            } else {
+                XCTAssertEqual(placed.map(\.minY), [0, 64, 128])
+            }
+        }
+    }
+
+    func testReaderActionsFitNarrowScreensAndReflowWithReplyAllAndLargerText() async throws {
+        try await withInbox { mail, _ in
+            mail.open(quote, showMobile: true)
+            try await settle(mail)
+            var row = try XCTUnwrap(mail.selectedRow)
+            row.hasDraft = false
+            let index = try XCTUnwrap(mail.messages.lastIndex { $0.folder != "drafts" })
+            mail.messages[index].canReplyAll = false
+
+            func controls(_ row: MailRow, _ size: DynamicTypeSize) -> some View {
+                ReplyTools(row: row)
+                    .padding(.horizontal, 14)
+                    .environment(mail)
+                    .environment(\.dynamicTypeSize, size)
+            }
+            let host = UIHostingController(rootView: controls(row, .large))
+            @MainActor func height(_ width: CGFloat) -> CGFloat {
+                let fit = host.sizeThatFits(in: CGSize(width: width, height: 4000))
+                XCTAssertLessThanOrEqual(fit.width, width + 1)
+                XCTAssertGreaterThanOrEqual(fit.height, 44 + 4 + 44)
+                return fit.height
+            }
+            let pair = height(320)
+            XCTAssertEqual(pair, height(640), accuracy: 1)
+            mail.messages[index].canReplyAll = true
+            host.rootView = controls(row, .large)
+            let wide = height(640)
+            XCTAssertEqual(wide, pair, accuracy: 1)
+            XCTAssertGreaterThanOrEqual(height(320), height(390))
+            row.hasDraft = true
+            host.rootView = controls(row, .large)
+            XCTAssertGreaterThan(height(320), wide)
+            row.searchMatch = SearchMatch(messageId: "prior", at: row.at, folder: "inbox", earlier: true,
+                                          field: .body, text: "quote", highlights: [])
+            host.rootView = controls(row, .large)
+            let folded = height(320)
+            XCTAssertGreaterThanOrEqual(folded, wide + 44)
+            XCTAssertLessThan(height(640), folded)
+            host.rootView = controls(row, .accessibility5)
+            XCTAssertGreaterThan(height(320), folded)
+            XCTAssertGreaterThanOrEqual(height(320), height(390))
+            XCTAssertGreaterThan(height(390), height(640))
+            host.rootView = controls(row, .large)
+            XCTAssertEqual(height(320), folded, accuracy: 1)
+
+            // A long receiving address is also shown in full above the message.
+            // It must not push the message offscreen from the fixed footer.
+            let account = try XCTUnwrap(mail.accounts.firstIndex { $0.id == row.accountId })
+            let domain = Array(repeating: String(repeating: "w", count: 50), count: 3).joined(separator: ".")
+            let address = String(repeating: "m", count: 60) + "@" + domain + ".example"
+            mail.accounts[account] = MailAccount(id: row.accountId, provider: .gmail, email: address, name: "",
+                                                 aliases: [], signature: "", sample: false)
+            let longAddress = UIHostingController(rootView: controls(row, .large))
+            let narrow = CGSize(width: 320, height: 4000)
+            XCTAssertEqual(longAddress.sizeThatFits(in: narrow).height, folded, accuracy: 1)
+            longAddress.rootView = controls(row, .accessibility5)
+            XCTAssertGreaterThan(longAddress.sizeThatFits(in: narrow).height, folded)
+        }
+    }
+
     func testPlainMessageSupportsSelectionAndDynamicTypeWithoutActivatingLinks() throws {
         let lines = "USD 650 👩‍💻\n" + String(repeating: "abc 123 https://example.invalid/\n", count: 24)
         var body = lines + "Last line"

@@ -105,6 +105,7 @@ The hosted Mac runs used a 1024 × 674 window. Times are p95 in milliseconds dur
 
 | Build | Four-message thread | 120-message thread | Done | Undo |
 |---|---:|---:|---:|---:|
+| [f4913890](https://github.com/alvinhhh/spoke/actions/runs/52638352827/job/162893601955) | 187.1 | 181.9 | 149.9 | 102.9 |
 | [a45f4060](https://github.com/alvinhhh/spoke/actions/runs/52584953652/job/162711302148) | 223.1 | 257.9 | 174.1 | 116.2 |
 | [2c22af19](https://github.com/alvinhhh/spoke/actions/runs/52573503289/job/162671480741) | 162.5 | 169.5 | 118.1 | 87.4 |
 | [7a66157e](https://github.com/alvinhhh/spoke/actions/runs/52566547827/job/162647246112) | 173.5 | 172.4 | 110.6 | 92.3 |
@@ -136,6 +137,8 @@ On a45f4060, all five thread sizes exceeded 100 ms during sync. The slowest sear
 | [1795a57b](https://github.com/alvinhhh/spoke/actions/runs/52317114253/job/161802123634) | 170.2 | 177.4 | — | — |
 | [e2a1a501](https://github.com/alvinhhh/spoke/actions/runs/52310855147) | 261.0 | 238.5 | 136.1 | 86.6 |
 
+On f4913890, all five thread sizes exceeded 100 ms. During sync, Done took 149.9 ms on the first page and 75.9 ms after loading more rows. The slowest search took 180.1 ms. App entry took 1,462 ms at idle and 1,150 ms during sync. Peak RSS was 156 and 168 MiB respectively.
+
 On 91c9804f, all five thread sizes missed the 100 ms target during sync. The slowest group took 205.2 ms at p95. Search stayed within 250 ms, with a maximum group p95 of 163.0 ms for submitted searches and 107.6 ms for typed updates. The virtual Mac reported high or missing host load. The display estimate includes the wait for a frame after drawing.
 
 On 309cd74e, the p95 across all cached opens was 175.0 ms during sync. For the open at that percentile, the first draw took 76.2 ms and the estimated display target came 98.8 ms later. Local search took 142.6 ms at p95. With 200 rows loaded, Done took 79.9 ms and Undo took 82.8 ms. The table shows first-page results for Done and Undo. Across both page sizes, Done took 117.5 ms and Undo took 89.9 ms. The runner flagged high or missing load averages.
@@ -159,6 +162,15 @@ The iPhone simulator used an iPhone 17 Pro on iOS 26.3.1, 402 × 874 points at 3
 
 Build `8d8adffb`, fixture `842f6e55`, two preview lines. The reader opens immediately and Back retains its interactive gesture. The slowest open was the 120-message group. With sync its p95 was 2.1 ms in Rust, 3.6 ms in the binding and 43.7 ms between the reply and drawing. The simulator delivered 885 of 2,082 callbacks at or after the predicted target, so the [presentation estimate](benchmark.md#apple-receipt-fields) uses the later timestamp. All groups met the targets on this simulator. Check input, display, memory and background suspension on a physical iPhone.
 
+A later run on the iPhone 16e simulator (iOS 26.3.1, 390 × 844 points at 3×, M2, fixture `29de3825`) missed the open and archive targets. The two builds used the same mailbox. Measuring the reply buttons once reduced layout work in isolation. The full run showed mixed results.
+
+| Build and workload | Cached thread | Archive | Undo | Local search | Typed search | App entry | Peak RSS |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `7f654e07` idle | 140.6 | 109.3 | 89.7 | 207.3 | 158.1 | 2,912 | 320.6 MiB |
+| `7f654e07` sync, 1,766 pages | 190.1 | 101.8 | 85.5 | 193.5 | 158.0 | 1,950 | 333.7 MiB |
+| `8265245e` idle | 146.1 | 113.1 | 88.5 | 234.9 | 174.7 | 2,381 | 316.5 MiB |
+| `8265245e` sync, 1,791 pages | 168.7 | 101.4 | 80.8 | 226.1 | 157.1 | 2,213 | 331.5 MiB |
+
 ### Android emulator
 
 The [Android release run](android-benchmark.md) on 26 December used Android 16, API 36, arm64, 411 × 914 dp at 60 Hz on the M2 host. The APK had SHA-256 prefix `fe5071e754f995f3` and the speed-profile compilation filter. Two accounts started with 25,000 messages each. Backfill committed 3,105 pages of 12 messages. Seed 21987670329734 produced 1,011 measured attempts. All passed their content and timing checks. The receipt flags the emulator and an active accessibility service. Physical-device qualification remains open.
@@ -178,6 +190,7 @@ The [Windows benchmark](windows-benchmark.md#windows-desktop-runs) used 50,000 m
 
 | Build | Four-message thread | Done | Undo | Submitted search | Typed search |
 |---|---:|---:|---:|---:|---:|
+| [f4913890](https://github.com/alvinhhh/spoke/actions/runs/52638352697/job/162893601682) | 28.4–94.5 | 92.8 | 84.2 | 143.9 | 188.2 |
 | [0d059e72](https://github.com/alvinhhh/spoke/actions/runs/52627791968/job/162858257863) | 26.5–96.3 | 95.1 | 92.1 | 134.9 | 168.7 |
 | [4c5702fb](https://github.com/alvinhhh/spoke/actions/runs/52618107066/job/162825323360) | 30.2–82.9 | 91.5 | 87.7 | 137.3 | 162.9 |
 | [fb50e278](https://github.com/alvinhhh/spoke/actions/runs/52606785464/job/162786438435) | 26.7–92.9 | 92.2 | 89.1 | 158.0 | 166.0 |
@@ -187,6 +200,8 @@ The [Windows benchmark](windows-benchmark.md#windows-desktop-runs) used 50,000 m
 | [5f9a5a41](https://github.com/alvinhhh/spoke/actions/runs/52578702378/job/162693907675) | 26.2–120.6 | 108.6 | 97.1 | 178.9 | 161.1 |
 | [2c22af19](https://github.com/alvinhhh/spoke/actions/runs/52573503150/job/162672793938) | 49.5–98.2 | 94.0 | 85.6 | 126.6 | 164.4 |
 | [7a66157e](https://github.com/alvinhhh/spoke/actions/runs/52566547825/job/162651138857) | 28.7–94.9 | 95.1 | 82.8 | 128.4 | 167.6 |
+
+On f4913890, the 12-message thread during sync was the only inconclusive result (24.2–102.5 ms). At idle the highest upper bound across all thread sizes was 96.3 ms.
 
 On 0d059e72, Done, Undo and search met their targets at idle and during sync. Three measurements were too close to call at the capture rate. The 120-message thread took 60.1–103.5 ms at idle and 33.2–117.6 ms during sync. The 12-message thread took 45.5–102.4 ms at idle.
 

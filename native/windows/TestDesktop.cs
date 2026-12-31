@@ -48,6 +48,13 @@ public sealed class SpokeTestWindow
         return Try(delegate { return Find(type, n => n == name, true) != null; });
     }
 
+    public bool ShowsToolbarReply(string name)
+    {
+        return Try(delegate {
+            return Find(automation.ElementFromHandle(window), Button, n => n == name, true, "ReaderToolbarReply") != null;
+        });
+    }
+
     // On screen, with a name that contains every part.
     public bool ShowsParts(int type, params string[] parts)
     {

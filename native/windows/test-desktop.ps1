@@ -410,6 +410,7 @@ function Test-InboxSidebars {
         $script:ui.PressHistory('Press proof timing')
     }
     Wait-Until 'the earlier work message, with its body' $StepSeconds {
+        $script:ui.Shows($text, 'Mailbox Work') -and
         $script:ui.AreaHolds('Conversation, newest message first', [string[]] ('both proofs together on Tuesday')) -and
             $script:ui.Shows($button, 'Close conversation') -and $script:ui.Shows($button, 'Open conversation')
     }
@@ -657,6 +658,7 @@ function Test-EarlierSearchResult {
     Wait-Until 'the search result to open' $StepSeconds { $script:ui.OpenRow($result) }
     Wait-Until 'the estimate expanded without a second click' $StepSeconds {
         $script:ui.Absent($list, 'Conversations') -and
+            $script:ui.ShowsToolbarReply(('Reply to latest ' + [char]0xB7 + ' Work')) -and
             $script:ui.ShowsParts($text, [string[]] ('Hi Alex,', 'The first estimate for 400 copies of Field Notes is USD 800.'))
     }
     Assert-VisibleContact 'maya@paper.example'
@@ -665,6 +667,7 @@ function Test-EarlierSearchResult {
         $script:ui.Shows($text, 'Earlier match') -and $script:ui.Press('Go to latest')
     }
     Wait-Until 'Back to match beside the corrected price' $StepSeconds {
+        $script:ui.ShowsToolbarReply(('Reply to latest ' + [char]0xB7 + ' Work')) -and
         $script:ui.Shows($text, 'Latest') -and $script:ui.ShowsParts($text, [string[]] ('Hi Alex,', 'The new quote is USD 650')) -and
             $script:ui.Press('Back to match')
     }

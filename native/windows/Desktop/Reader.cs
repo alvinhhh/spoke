@@ -124,6 +124,7 @@ internal sealed partial class Workspace
         AutomationProperties.SetName(readerPane, "Message");
         AutomationProperties.SetLandmarkType(readerPane, AutomationLandmarkType.Main);
         replyButton = ReaderCommand("Reply", "\uE97A", "Enter or R", () => Compose(ComposeMode.Reply), compose: true);
+        AutomationProperties.SetAutomationId(replyButton, "ReaderToolbarReply");
         replyAll = ReaderCommand("Reply all", "\uE8C2", "A", () => Compose(ComposeMode.ReplyAll), compose: true);
         openDraft = Command("Open draft", "\uE70F", "", OpenConversationDraft);
         AutomationProperties.SetName(openDraft, "Open draft");
@@ -152,7 +153,11 @@ internal sealed partial class Workspace
         AutomationProperties.SetHelpText(inbox, "Move this conversation to Inbox. Undo restores it.");
         var summarize = ReaderCommand("Summarize", "\uE8D2", "", Summarize);
         undo = Command("Undo", "\uE7A7", "Z", Undo);
-        // Keep the applicable mailbox action in the same primary position.
+        // Reply stays in reach when search opens a long thread at an earlier match.
+        // On a narrow pane it moves back into More before the mailbox action.
+        commands.IsDynamicOverflowEnabled = true;
+        replyButton.DynamicOverflowOrder = 1;
+        commands.PrimaryCommands.Add(replyButton);
         ToolTipService.SetToolTip(archive, "Done");
         commands.PrimaryCommands.Add(archive);
         commands.PrimaryCommands.Add(inbox);
@@ -169,7 +174,7 @@ internal sealed partial class Workspace
         AutomationProperties.SetAutomationId(showNewMessage, "ShowNewConversationMessage");
         ToolTipService.SetToolTip(showNewMessage, "Show new message");
         commands.PrimaryCommands.Add(showNewMessage);
-        Fill(commands, [openDraft], [replyButton, replyAll, forward, replyFrom, doneFollowUp, laterFollowUp,
+        Fill(commands, [openDraft], [replyAll, forward, replyFrom, doneFollowUp, laterFollowUp,
             readerReminders, snooze, star, unread, category, label, cleanup, summarize, trash, undo]);
         conversation = [replyButton, replyFrom, forward, archive, trash, star, unread, snooze, category, label, cleanup, inbox, summarize];
         single = [replyButton, replyAll, replyFrom, forward, cleanup, summarize];

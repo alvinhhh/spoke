@@ -7,6 +7,8 @@ internal static class SendUndoTests
     public static readonly (string Name, Func<Task> Run)[] All =
     [
         ("send undo withdraws one exact ticket once", ExactTicket),
+        ("send undo identifies the queued To address and counts other recipients privately", RecipientNotice),
+        ("send undo respects missing previews and mailbox scope", PrivateNotice),
         ("sign-in changes update the visible send without extending or redirecting Undo", SignInChanged),
         ("send undo is short, also for a scheduled message", Window),
         ("a message sent now keeps the undo delay it was sent with", ChosenDelay),
@@ -46,6 +48,52 @@ internal static class SendUndoTests
         engine.Calls.Where(c => c.Op == "cancelSend").Select(c => c.Request.GetRawText()).SequenceEqual(Enumerable.Repeat(Request("cancelSend"), times)) &&
         engine.Calls.Where(c => c.Op == "sendState").All(c => c.Request.GetRawText() == Request("sendState")) &&
         engine.Calls.All(c => c.Op is "cancelSend" or "sendState" or "openDraft");
+
+    private static async Task RecipientNotice()
+    {
+        var engine = new Recorder(new Script());
+        await using var mail = new Mail(engine);
+        var single = Letter with { Cc = "", Bcc = "" };
+        var item = Queued with { ToPreview = single.To, FromPreview = "sales@work.example" };
+        var undo = new SendUndo(mail, item, single, () => Start);
+        That(undo.Notice(_ => "soon") == "Sending… To kim@client.example · Quote · From sales@work.example" &&
+            undo.ActionLabel == "Undo send", "One recipient needs no count or repeated button text");
+
+        var draft = Letter with
+        {
+            To = "\"Kim, A; B\" <kim@client.example>; lee@client.example, ana@client.example",
+            Cc = "team@work.example", Bcc = "\"Audit, West\" <audit@work.example>; copy@work.example"
+        };
+        var done = item with { DoneAfterSend = true, ToPreview = draft.To, Subject = "Quote\r\nupdate" };
+        undo = new SendUndo(mail, done, draft, () => Start);
+        const string detail = " To kim@client.example +5 more · Quote update · From sales@work.example";
+        That(undo.Notice(_ => "soon") == "Sending, then Done." + detail, "Only the first To address is named");
+        That(undo.UpdateSignIn([done with { NeedsSignIn = true, ToPreview = "other@client.example", FromPreview = null }]) &&
+            undo.Notice(_ => "soon") == "Queued. Sign in again to send · Done after sending." + detail &&
+            undo.Until == done.Due, "Refresh keeps the original recipient, sender and deadline");
+
+        var longList = draft with { To = draft.To + ", " + new string('a', 500) + " <last@client.example>" };
+        var later = done with { Due = Start + 3600, ToPreview = longList.To[..500] + "…", FromPreview = null, Subject = "" };
+        undo = new SendUndo(mail, later, longList with { SendAt = later.Due }, () => Start);
+        That(undo.Notice(_ => "soon") == "Sends soon · Done after sending. Edit in Outbox. To kim@client.example +6 more" &&
+            undo.ActionLabel == "Cancel and edit" && engine.Calls.Length == 0, "A clipped preview still counts the full queued list locally");
+    }
+
+    private static async Task PrivateNotice()
+    {
+        await using var mail = new Mail(new Script());
+        string Notice(Outgoing item, Draft draft) => new SendUndo(mail, item, draft, () => Start).Notice(_ => "soon");
+        var queued = Queued with { FromPreview = "sales@work.example", ToPreview = Letter.To };
+        foreach (var item in new[] { queued with { AccountId = "home" }, queued with { DraftId = "d2" },
+            queued with { Ticket = "" }, queued with { ToPreview = null }, queued with { ToPreview = " " },
+            queued with { ToPreview = "kim@clie…" }, queued with { ToPreview = "kim@client.example.org" } })
+            That(Notice(item, Letter) == "Sending…", "Hidden or mismatched details stay out of Undo");
+        var copies = Letter with { To = "" };
+        That(Notice(Queued, copies) == "Sending… 2 recipients" &&
+            Notice(Queued, copies with { Cc = "" }) == "Sending… 1 recipient" &&
+            Notice(Queued, copies with { Cc = "", Bcc = "" }) == "Sending…",
+            "Neither Cc nor Bcc supplies a missing To address");
+    }
 
     private static async Task SignInChanged()
     {

@@ -230,6 +230,9 @@ internal sealed partial class Workspace
         return Column(2, label);
     }
 
+    private string ContactMailbox(ContactVisit visit) =>
+        compactLabels.GetValueOrDefault(visit.Row.AccountId, Owner(visit.Row.AccountId).Email);
+
     private void DrawContact(ContactVisit visit)
     {
         var content = Column(16);
@@ -240,7 +243,6 @@ internal sealed partial class Workspace
                 content.Children.Add(new Rectangle { Style = Theme.Get<Style>("LineStyle"), Margin = new(8, 0, 8, 0) });
             content.Children.Add(section);
         }
-        var mailbox = compactLabels.GetValueOrDefault(visit.Row.AccountId, Owner(visit.Row.AccountId).Email);
         if (visit.Profile is { } profile)
         {
             content.Children.Add(ContactIdentity(visit, profile));
@@ -270,7 +272,7 @@ internal sealed partial class Workspace
         }
         if (visit.Profile is { Recent.Length: > 0 } sender)
         {
-            var history = ContactSection("Recent in " + mailbox);
+            var history = ContactSection("Recent in " + ContactMailbox(visit));
             foreach (var item in sender.Recent) history.Children.Add(ContactHistoryRow(visit, item));
             AddSection(history);
         }
@@ -320,7 +322,8 @@ internal sealed partial class Workspace
         compose.Resources = Theme.Raised();
         StyleContactButton(compose);
         compose.Padding = new(11, 4, 13, 4);
-        var write = Theme.Text("New message");
+        var write = Theme.Text(accounts.Length > 1 && AccountId == null
+            ? "New message · " + ContactMailbox(visit) : "New message");
         write.FontSize = 13;
         write.TextWrapping = TextWrapping.Wrap;
         write.MaxLines = 2;
@@ -460,7 +463,7 @@ internal sealed partial class Workspace
         if (preview.Viewer is { } viewer && dialog == viewer) viewer.Hide();
     }
 
-    private ContentDialog ContactConversation(string subject, Message[] messages, bool canOpen, Func<bool> current)
+    private ContentDialog ContactConversation(string subject, string mailbox, Message[] messages, bool canOpen, Func<bool> current)
     {
         var viewer = new ContentDialog();
         if (canOpen) viewer.PrimaryButtonText = "Open conversation";
@@ -474,6 +477,12 @@ internal sealed partial class Workspace
         title.MaxLines = 2;
         title.TextTrimming = TextTrimming.CharacterEllipsis;
         ToolTipService.SetToolTip(title, subject);
+        var account = Theme.Text("Mailbox · " + mailbox, Theme.Secondary);
+        AutomationProperties.SetName(account, "Mailbox " + mailbox);
+        account.TextWrapping = TextWrapping.Wrap;
+        account.MaxLines = 2;
+        account.TextTrimming = TextTrimming.CharacterEllipsis;
+        ToolTipService.SetToolTip(account, mailbox);
 
         var layout = new Grid { ColumnSpacing = 12, RowSpacing = 12 };
         layout.ColumnDefinitions.Add(new());
@@ -481,7 +490,7 @@ internal sealed partial class Workspace
         layout.RowDefinitions.Add(new() { Height = GridLength.Auto });
         layout.RowDefinitions.Add(new());
         Place(layout, close, 0, 1);
-        Place(layout, title, 0);
+        Place(layout, Column(2, title, account), 0);
         var content = Column(8);
         if (messages.Length == 0) content.Children.Add(Theme.Text("No messages to show on this device.", Theme.Secondary));
         for (int i = 0; i < messages.Length; i++)
@@ -559,7 +568,7 @@ internal sealed partial class Workspace
             var messages = await visit.Store.RelatedMessages(visit.Row.Key, profile, item, read.Token);
             if (!Current() || dialog != null) return;
             var latest = messages.FirstOrDefault(message => message.Folder is not ("drafts" or "outbox"));
-            var viewer = ContactConversation(Named(item.Subject), messages, latest != null, Current);
+            var viewer = ContactConversation(Named(item.Subject), ContactMailbox(visit), messages, latest != null, Current);
             viewer.Opened += (_, _) => { if (!Current()) viewer.Hide(); };
             viewer.Closing += (_, _) =>
             {

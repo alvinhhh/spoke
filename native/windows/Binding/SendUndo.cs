@@ -28,9 +28,56 @@ public sealed class SendUndo(Mail mail, Outgoing queued, Draft sent, Func<long> 
     // change. Withdrawal and expiry always refer to the original ticket.
     private bool held = queued.AwaitsSignIn;
 
+    // Only the in-window Undo bar gets these details. Keep them with the original ticket
+    // even when Send & Done advances the reader or a sign-in change refreshes the bar.
+    private readonly string detail = Describe(queued, sent);
+
     public string Notice(Func<long, string> when) =>
         (queued with { NeedsSignIn = held }).QueuedNotice(sent.SendAt != null, queued.DoneAfterSend, when) +
-        (sent.SendAt != null ? " Edit in Outbox." : "");
+        (sent.SendAt != null ? " Edit in Outbox." : "") + detail;
+
+    private static string Describe(Outgoing item, Draft draft)
+    {
+        if (item.AccountId != draft.AccountId || item.DraftId != draft.Id || string.IsNullOrWhiteSpace(item.Ticket)) return "";
+        var (to, end) = Recipients(draft.To);
+        int count = to + Recipients(draft.Cc).Count + Recipients(draft.Bcc).Count;
+        if (to == 0) return count switch { 0 => "", 1 => " 1 recipient", _ => $" {count} recipients" };
+
+        // The receipt can omit or truncate To. Never restore a hidden address from the draft.
+        if (string.IsNullOrWhiteSpace(item.ToPreview)) return "";
+        var first = item.ToPreview[..Recipients(item.ToPreview).FirstEnd].Trim();
+        if (first != draft.To[..end].Trim()) return "";
+        int open = first.IndexOf('<');
+        var address = WritingExample.Address(open < 0 ? first : first[open..]);
+        if (address == null) return "";
+        var recipient = "To " + address + (count > 1 ? $" +{count - 1} more" : "");
+        var subject = item.Subject.ReplaceLineEndings(" ").Trim();
+        if (subject.Length > 80)
+        {
+            var text = new System.Globalization.StringInfo(subject);
+            if (text.LengthInTextElements > 80) subject = text.SubstringByTextElements(0, 80) + "…";
+        }
+        return " " + string.Join(" · ", new[] { recipient, subject, item.FromLine }.Where(part => part.Length > 0));
+    }
+
+    // The queue already validated these headers. Commas and semicolons inside a quoted name
+    // are part of that name. Count the full lists even when the display preview is shorter.
+    private static (int Count, int FirstEnd) Recipients(string header)
+    {
+        if (string.IsNullOrWhiteSpace(header)) return (0, 0);
+        bool quoted = false;
+        int count = 1, end = header.Length;
+        for (int i = 0; i < header.Length; i++)
+        {
+            if (header[i] == '"') quoted = !quoted;
+            else if (!quoted && header[i] is ',' or ';')
+            {
+                if (count == 1) end = i;
+                count++;
+            }
+        }
+        return (count, end);
+    }
 
     public bool UpdateSignIn(IEnumerable<Outgoing> outbox)
     {

@@ -1,4 +1,5 @@
 import SwiftUI
+import Network
 #if os(iOS)
 import BackgroundTasks
 #endif
@@ -59,7 +60,11 @@ struct SpokeApp: App {
 
     var body: some Scene {
         #if os(macOS)
-        Window("Spoke", id: "main") { content.frame(minWidth: 916, minHeight: 570) }
+        // Closing a single Window also quits the app. A group keeps delivery
+        // running. Use the same value when bringing the inbox back to the front.
+        WindowGroup("Spoke", id: "main", for: String.self) { _ in
+            content.frame(minWidth: 916, minHeight: 570)
+        } defaultValue: { "inbox" }
             .defaultSize(width: 1280, height: 805)
             .windowStyle(.hiddenTitleBar)
             .commands {
@@ -94,7 +99,7 @@ struct SpokeApp: App {
         #else
         WindowGroup { content }
             #if !SPOKE_BENCHMARK
-            .backgroundTask(.appRefresh("org.spoke.mail.refresh")) {
+            .backgroundTask(.appRefresh(MailRefreshSchedule.identifier)) {
                 await model.backgroundRefresh()
             }
             #endif
@@ -113,6 +118,14 @@ struct SpokeApp: App {
                 await model.openReminderTap(tap, store: store, alerts: alerts)
             }
             .onOpenURL { if MailRun.usesCredentials { _ = NativeIdentity.handle(url: $0) } }
+            #if os(macOS)
+            .onDisappear {
+                guard !MailRun.testHost else { return }
+                model.syncsForAlerts = true
+                model.draftListVisibility(active: false)
+                Task { await model.finishEditing() }
+            }
+            #endif
             .onChange(of: phase) {
                 guard !MailRun.testHost else { return }
                 model.draftListVisibility(active: phase != .background)
@@ -122,7 +135,7 @@ struct SpokeApp: App {
                 if phase == .active {
                     Task {
                         if let engine = model.engine {
-                            model.refresh()
+                            model.checkForMail(background: false, returning: true)
                             if MailRun.usesCredentials { try? await model.access.reconcile(engine: engine) }
                         } else {
                             await model.start()
@@ -134,7 +147,6 @@ struct SpokeApp: App {
                     Task { await model.finishEditing() }
                     #else
                     model.finishEditingInBackground()
-                    model.scheduleRefresh()
                     #endif
                 }
             }
@@ -148,30 +160,69 @@ struct SpokeApp: App {
                 #if os(macOS)
                 let showMainWindow = { [openWindow] in
                     NSApp.activate()
-                    openWindow(id: "main")
+                    openWindow(id: "main", value: "inbox")
                 }
                 quit.attach(model, showWindow: showMainWindow)
                 model.showReminderWindow = showMainWindow
                 model.syncsForAlerts = phase != .active
-                #endif
+                model.draftListVisibility(active: phase != .background)
+                quit.keepMailUpdated()
+                await quit.openMailbox(background: phase == .background)
+                #else
                 await model.start(background: phase == .background)
+                let monitor = MailConnection { [model] in
+                    if phase == .active { model.checkForMail(background: false, returning: true) }
+                }
+                defer { monitor.stop() }
                 do {
                     while !Task.isCancelled {
-                        let immediate = !model.outbox.isEmpty || model.editor?.inOutbox == true
-                        try await Task.sleep(for: .seconds(immediate ? 1 : 5))
+                        try await Task.sleep(for: model.nextMailTick)
                         if phase == .active { await model.tick() }
-                        #if os(macOS)
-                        if phase != .active {
-                            await model.deliverQueuedMail()
-                            model.recoverSync()
-                            model.checkAlerts()
-                        }
-                        #endif
                     }
                 } catch { }
                 #endif
+                #endif
             }
     }
+}
+
+/// Startup already requests mail. Changing routes can interrupt a request
+/// even if the device never reports an offline interval.
+@MainActor
+final class MailConnection {
+    enum Route: Sendable {
+        case offline, wifi, ethernet, cellular, other
+
+        init(_ path: NWPath) {
+            if path.status != .satisfied { self = .offline }
+            else if path.usesInterfaceType(.wiredEthernet) { self = .ethernet }
+            else if path.usesInterfaceType(.wifi) { self = .wifi }
+            else if path.usesInterfaceType(.cellular) { self = .cellular }
+            else { self = .other }
+        }
+
+        func shouldRefresh(after previous: Route?) -> Bool {
+            previous != nil && self != .offline && self != previous
+        }
+    }
+
+    private let monitor = NWPathMonitor()
+    private var route: Route?
+
+    init(restored: @escaping @MainActor () -> Void) {
+        monitor.pathUpdateHandler = { [weak self] path in
+            let current = Route(path)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                let refresh = current.shouldRefresh(after: self.route)
+                self.route = current
+                if refresh { restored() }
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "org.spoke.mail.connection"))
+    }
+
+    func stop() { monitor.cancel() }
 }
 
 #if os(macOS)
@@ -194,27 +245,90 @@ enum MailLaunch {
 #endif
 
 #if os(iOS)
+/// Submitting a second request with the same identifier replaces the first.
+/// Read the system queue even after a relaunch and serialize overlapping requests.
+@MainActor @Observable
+final class MailRefreshSchedule {
+    nonisolated static let identifier = "org.spoke.mail.refresh"
+
+    private let pending: () async -> Date?
+    private let submit: (Date) async throws -> Void
+    @ObservationIgnored private var submission: Task<Void, Never>?
+    private(set) var failedDeadline: Date?
+
+    init(pending: @escaping () async -> Date?, submit: @escaping (Date) async throws -> Void) {
+        self.pending = pending
+        self.submit = submit
+    }
+
+    convenience init() {
+        self.init(pending: Self.pendingDate, submit: Self.submitRequest)
+    }
+
+    private nonisolated static func pendingDate() async -> Date? {
+        await withCheckedContinuation { result in
+            BGTaskScheduler.shared.getPendingTaskRequests { requests in
+                let refresh = requests.first { $0.identifier == identifier }
+                result.resume(returning: refresh.map { $0.earliestBeginDate ?? .distantPast })
+            }
+        }
+    }
+
+    private nonisolated static func submitRequest(_ date: Date) async throws {
+        let request = BGAppRefreshTaskRequest(identifier: identifier)
+        request.earliestBeginDate = date
+        try BGTaskScheduler.shared.submit(request)
+    }
+
+    func request(at now: Date = .now, sendAt: Date?) async {
+        let previous = submission
+        let task = Task {
+            await previous?.value
+            let next = Workspace.nextRefresh(at: now, sendAt: sendAt)
+            let deadline = min(failedDeadline ?? next, next)
+            if let existing = await pending(), existing <= deadline {
+                failedDeadline = nil
+                return
+            }
+            do {
+                try await submit(deadline)
+                failedDeadline = nil
+            } catch {
+                failedDeadline = deadline
+            }
+        }
+        submission = task
+        await task.value
+    }
+}
+
 extension Workspace {
-    func scheduleRefresh(afterFailedStart: Bool = false) {
-        guard MailRun.usesCredentials else { return }
+    static func nextRefresh(at now: Date, sendAt: Date?) -> Date {
+        let regular = now.addingTimeInterval(15 * 60)
+        guard let sendAt else { return regular }
+        if sendAt <= now { return now.addingTimeInterval(60) }
+        return min(sendAt, regular)
+    }
+
+    func scheduleRefresh(afterFailedStart: Bool = false, sendAt: Date? = nil) async {
+        guard MailRun.usesCredentials, !isDemo else { return }
         guard afterFailedStart || alerts?.isWithdrawing == true || accounts.contains(where: { !$0.sample }) else { return }
-        let request = BGAppRefreshTaskRequest(identifier: "org.spoke.mail.refresh")
-        request.earliestBeginDate = Date(timeIntervalSinceNow: 15 * 60)
-        try? BGTaskScheduler.shared.submit(request)
+        await refreshSchedule.request(sendAt: sendAt)
     }
 
     func backgroundRefresh() async {
-        guard MailRun.usesCredentials else { return }
-        // A device may be locked. Keep the next refresh even if Keychain
-        // refuses this one, without changing the accessibility of its keys.
-        defer { scheduleRefresh(afterFailedStart: engine == nil) }
+        guard MailRun.usesCredentials, !isDemo else { return }
         await start(background: true)
+        // Keep a future check even if the device is locked or iOS
+        // suspends this check during a network request.
+        await scheduleRefresh(afterFailedStart: engine == nil, sendAt: await nextQueuedSend())
         guard engine != nil, !Task.isCancelled else { return }
         await tick(allowRefresh: false)
         await AlertSync.afterBackgroundTick(alerts: alerts) {
             refresh(background: true)
             await waitForRefresh()
         }
+        if let due = await nextQueuedSend() { await scheduleRefresh(sendAt: due) }
     }
 }
 #endif

@@ -313,6 +313,44 @@ final class FinishEditingTests: XCTestCase {
         }
     }
 
+    func testClosingTheFirstWindowWhileOpeningDoesNotCancelTheMailbox() async throws {
+        try await withMail { mail, engine in
+            let delegate = QuitDelegate()
+            delegate.attach(mail, showWindow: { XCTFail("An inbox refresh should not reopen the window") })
+            mail.accounts = []
+            mail.connected = false
+            var unlocked: CheckedContinuation<Void, Never>?
+            let window = Task {
+                await delegate.openMailbox(background: false) { workspace, background in
+                    XCTAssertFalse(background)
+                    await withCheckedContinuation { unlocked = $0 }
+                    do {
+                        try await workspace.loadAccounts()
+                    } catch {
+                        XCTFail("Closing the window interrupted startup: \(error)")
+                    }
+                }
+            }
+            await wait { unlocked != nil }
+            mail.syncsForAlerts = true
+            window.cancel()
+            var reopened = false
+            let secondWindow = Task {
+                reopened = true
+                await delegate.openMailbox(background: false) { _, _ in
+                    XCTFail("Reopening while unlocking should share the first open")
+                }
+            }
+            await wait { reopened }
+            unlocked?.resume()
+            await window.value
+            await secondWindow.value
+            XCTAssertTrue(mail.engine === engine)
+            XCTAssertEqual(Set(mail.accounts.map(\.id)), ["work", "personal"])
+            XCTAssertTrue(mail.connected)
+        }
+    }
+
     func testQuittingIsImmediateWithoutAMailbox() {
         let quit = QuitDelegate()
         XCTAssertEqual(quit.requestQuit { _ in XCTFail("Already answered") }, .terminateNow)

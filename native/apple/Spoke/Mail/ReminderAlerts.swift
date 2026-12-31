@@ -303,7 +303,7 @@ final class ReminderAlerts {
 
     // MARK: Reconciling
 
-    // The workspace serializes syncs. A refresh can start or finish while
+    // Each account has one active check. A refresh can start or finish while
     // the OS is answering a permission check for an earlier snapshot.
     func beginChecking(_ account: String) {
         checking.insert(account)

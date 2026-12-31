@@ -1380,20 +1380,21 @@ private struct ComposerContent: View {
     }
 
     private func plannedSendTime(_ sendAt: Int64) -> some View {
-        HStack(spacing: 0) {
-            let date = Date(unixSeconds: sendAt)
-            TimelineView(.everyMinute) { clock in
-                plannedTime(
-                    date.deliveryTime(relativeTo: clock.date, locale: locale), symbol: "clock", picker: .sendLater,
-                    help: "Change send time · \(date.composerText)"
-                ) { time in
-                    canEdit ? Text("\(time) · Not scheduled yet") : time
-                }
-                .accessibilityLabel("Change send time")
-                .accessibilityValue(canEdit ? "\(date.composerText), not scheduled yet" : date.composerText)
-                .accessibilityHint("Opens the time picker. Choose Schedule to confirm.")
+        let date = Date(unixSeconds: sendAt)
+        // Removing the time changes Schedule to Send. Keep that choice in the picker.
+        return TimelineView(.everyMinute) { clock in
+            plannedTime(
+                date.deliveryTime(relativeTo: clock.date, locale: locale), symbol: "clock", picker: .sendLater,
+                help: "Change send time · \(date.composerText)"
+            ) { time in
+                canEdit ? Text("\(time) · Not scheduled yet") : time
             }
-            iconButton("Remove send time", "xmark") { edit { $0.sendAt = nil } }
+            .accessibilityLabel("Change send time")
+            .accessibilityValue(canEdit ? "\(date.composerText), not scheduled yet" : date.composerText)
+            .accessibilityHint("Opens the time picker. Choose Schedule to confirm.")
+            #if os(macOS)
+            .desktopIdentifier("compose.changeSendTime")
+            #endif
         }
         .font(.callout)
     }
@@ -1459,7 +1460,7 @@ private struct ComposerContent: View {
         case .scheduled(let date):
             ComposerNotice(
                 symbol: "clock",
-                text: "Scheduled for \(date.composerText). Keep Spoke open and online."
+                text: "Scheduled for \(date.composerText). \(MailQueue.schedulingNote)"
             ) {
                 cancelButton("Cancel and edit")
             }
@@ -1960,7 +1961,7 @@ private struct ComposerContent: View {
     private var sendExplanation: String {
         if emptyReply { return "Write a reply or attach a file." }
         if let time = draft.sendAt {
-            return "Schedule for \(Date(unixSeconds: time).composerText). Keep Spoke open and online."
+            return "Schedule for \(Date(unixSeconds: time).composerText). \(MailQueue.schedulingNote)"
         }
         return "Undo is available for \(host.undoSendSeconds) seconds."
     }
@@ -2119,7 +2120,7 @@ private struct ComposerContent: View {
         case .sendLater:
             TimeSheet(
                 title: "Send later",
-                explanation: "Keep Spoke open and online to send on time. You can cancel in Outbox.",
+                explanation: "Confirm with Schedule in the draft. \(MailQueue.schedulingNote)",
                 options: TimeOption.sending(now: now),
                 earliest: now.addingTimeInterval(60),
                 current: sendDate,

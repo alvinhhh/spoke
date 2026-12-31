@@ -3908,6 +3908,21 @@ final class InboxWindowTests: XCTestCase {
             let rect = try XCTUnwrap(controls[id])
             try window.clickContent(rect.midX, rect.midY)
         }
+        if scheduled && path == .notice && !andDone {
+            try await click("compose.changeSendTime")
+            try await ready(waitingFor: "Change send time") { window.attachedSheet?.isVisible == true }
+            let picker = try XCTUnwrap(window.attachedSheet)
+            try await record(picker, "reply-time-picker")
+            let escape = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: picker.windowNumber, context: nil, characters: "\u{1B}", charactersIgnoringModifiers: "\u{1B}",
+                isARepeat: false, keyCode: 53))
+            XCTAssertTrue(picker.performKeyEquivalent(with: escape))
+            try await ready(waitingFor: "Return to scheduled reply") { window.attachedSheet == nil }
+            XCTAssertEqual(editor.draft.sendAt, snapshot.sendAt)
+            let pending: [MailQueue] = try await engine.call(.init(op: "outbox"))
+            XCTAssertTrue(pending.isEmpty)
+        }
         if path == .buttons {
             try await record(window, "reply-actions")
             try await click("compose.sendAndDone")
@@ -3933,7 +3948,9 @@ final class InboxWindowTests: XCTestCase {
             XCTAssertEqual(mail.selection, origin)
         }
         if scheduled {
-            XCTAssertEqual(notice.message, andDone ? "Scheduled · Done after sending" : "Scheduled")
+            let scheduledDate = Date(timeIntervalSince1970: Double(try XCTUnwrap(snapshot.sendAt)))
+            let title = "Scheduled · \(scheduledDate.deliveryTime(relativeTo: .now))"
+            XCTAssertEqual(notice.message, andDone ? "\(title) · Done after sending" : title)
             let outbox: [MailQueue] = try await engine.call(.init(op: "outbox"))
             XCTAssertEqual(outbox.map(\.due), [try XCTUnwrap(snapshot.sendAt)])
             XCTAssertTrue(notice.scheduled)
@@ -3959,7 +3976,7 @@ final class InboxWindowTests: XCTestCase {
             }
         } else {
             XCTAssertFalse(notice.scheduled)
-            XCTAssertEqual(notice.message, andDone ? "Sending, then Done" : "Sending…")
+            XCTAssertEqual(notice.message, andDone ? "Queued · Done after sending" : "Queued")
             XCTAssertTrue(mail.queuedReplyKeys.contains(origin))
             if andDone {
                 try await ready(waitingFor: "Outbox clock on the original row") { controls["reply.queued"]?.isEmpty == false }

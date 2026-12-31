@@ -217,11 +217,25 @@ struct MailSheet: View {
                     #endif
                     if model.visibleOutbox.contains(where: { $0.state == "queued" }) {
                         ComposerRule()
-                        Text("Scheduled mail waits until Spoke is open and online.")
-                            .font(.callout).foregroundStyle(MailColor.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 19).padding(.vertical, 12)
+                        VStack(alignment: .leading, spacing: 6) {
+                            #if os(iOS)
+                            if model.refreshSchedule.failedDeadline != nil, !model.isSample,
+                               model.visibleOutbox.contains(where: { $0.state == "queued" && !$0.waitingForSignIn }) {
+                                Text("iOS didn’t schedule a background check. Keep Spoke open and online to send.")
+                                Button("Retry scheduling") {
+                                    Task { await model.scheduleRefresh(sendAt: await model.nextQueuedSend()) }
+                                }
+                            } else {
+                                Text(MailQueue.schedulingNote).foregroundStyle(MailColor.secondary)
+                            }
+                            #else
+                            Text(MailQueue.schedulingNote).foregroundStyle(MailColor.secondary)
+                            #endif
+                        }
+                        .font(.callout)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 19).padding(.vertical, 12)
                     }
                 }
             }

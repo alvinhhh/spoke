@@ -8,7 +8,7 @@ final class SendUndoNavigationTests: XCTestCase {
     func testUndoCountdownFollowsTheOriginalSendDeadlineAndNeverCountsDownASchedule() {
         let now = ContinuousClock.now
         let deadline = now.advanced(by: .seconds(30))
-        var notice = Notice(message: "Sending…", sendDeadline: deadline, sendDuration: .seconds(30))
+        var notice = Notice(message: "Queued", sendDeadline: deadline, sendDuration: .seconds(30))
         XCTAssertEqual(notice.undoSeconds(at: now), 30)
         XCTAssertEqual(notice.undoSeconds(at: deadline.advanced(by: .milliseconds(-9001))), 10)
         XCTAssertEqual(notice.undoSeconds(at: deadline.advanced(by: .seconds(-9))), 9)
@@ -299,6 +299,43 @@ final class SendUndoNavigationTests: XCTestCase {
         let _: ComposeDraft = try await engine.call(sent.item.cancellation, lane: .write)
         let due = try await mail.dueForDelivery(at: sent.item.date)
         XCTAssertTrue(due.isEmpty)
+    }
+
+    func testQuitChecksTheOtherMailboxAndKeepingSpokeOpenPreservesTheTicket() async throws {
+        let (mail, engine) = try await inbox()
+        let sent = try await send("Next week", from: mail, at: Date.now.unixSeconds + 7 * 86_400)
+        let sampleDeadline = await mail.nextQueuedSend()
+        XCTAssertNil(sampleDeadline)
+        // Keep the local test store. Only the window sees these accounts as live.
+        mail.accountId = "personal"
+        mail.outbox = []
+        mail.accounts = mail.accounts.map {
+            MailAccount(id: $0.id, provider: $0.provider, email: $0.email, name: $0.name, aliases: [],
+                        signature: "", sample: false)
+        }
+        let next = await mail.nextQueuedSend()
+        XCTAssertEqual(next, sent.item.date)
+        var answers = [Bool]()
+        var prompts = 0
+        let delegate = QuitDelegate()
+        delegate.attach(mail) { XCTFail("Should not reopen the inbox") }
+        XCTAssertEqual(delegate.confirmPendingMail({ due in
+            XCTAssertEqual(due, sent.item.date)
+            prompts += 1
+            return false
+        }, reply: { answers.append($0) }), .terminateLater)
+        try await ready { !answers.isEmpty }
+        XCTAssertEqual(answers, [false])
+        XCTAssertEqual(prompts, 1)
+        let _: ComposeDraft = try await engine.call(sent.item.cancellation, lane: .write)
+        let afterUndo = await mail.nextQueuedSend()
+        XCTAssertNil(afterUndo)
+        XCTAssertEqual(delegate.confirmPendingMail({ _ in
+            XCTFail("Already canceled")
+            return false
+        }, reply: { answers.append($0) }), .terminateLater)
+        try await ready { answers.count == 2 }
+        XCTAssertEqual(answers, [false, true])
     }
 
     func testInactiveDeliveryRechecksAfterSleepWithoutReleasingFutureMail() async throws {
@@ -650,7 +687,176 @@ final class SendUndoNavigationTests: XCTestCase {
         XCTAssertNil(mail.takeTimeChange())
     }
 
-    func testSignInChangesReachTheOutboxBeforeTheNextMailboxStarts() async throws {
+    func testReturningOnlineOrChangingNetworksRequestsFreshMailOnlyOnce() {
+        typealias Route = MailConnection.Route
+        XCTAssertFalse(Route.wifi.shouldRefresh(after: nil))
+        XCTAssertFalse(Route.wifi.shouldRefresh(after: .wifi))
+        XCTAssertFalse(Route.offline.shouldRefresh(after: .ethernet))
+        XCTAssertTrue(Route.ethernet.shouldRefresh(after: .offline))
+        XCTAssertTrue(Route.wifi.shouldRefresh(after: .ethernet))
+        XCTAssertTrue(Route.cellular.shouldRefresh(after: .wifi))
+    }
+
+    func testReconnectAndRefreshWhileAnotherMailCheckIsStarting() async throws {
+        for explicit in [false, true] {
+            let (mail, _) = try await inbox()
+            mail.accounts = mail.accounts.map {
+                MailAccount(id: $0.id, provider: .graph, email: $0.email, name: $0.name,
+                            aliases: [], signature: "", sample: false)
+            }
+            let outlook = try XCTUnwrap(mail.accounts.first { $0.id == "personal" })
+            mail.syncFailed(outlook, MailFailure(code: "offline"))
+            var attempts: [String] = []
+            mail.refresh(only: ["work"]) { _, account, _, _ in
+                attempts.append(account.id)
+                return ProviderResult(more: false, changed: 0, incomplete: false)
+            }
+            // No suspension here. The task exists, but the first page has not started.
+            if explicit { mail.refresh() }
+            else { mail.checkForMail(background: false, returning: true) }
+            try await ready { !mail.syncing }
+            XCTAssertEqual(attempts.sorted(), ["personal", "work"])
+            XCTAssertNil(mail.syncIssues[outlook.id])
+        }
+    }
+
+    func testDeadlineDuringAnUnsuccessfulPullRemainsDue() async throws {
+        let (mail, _) = try await inbox()
+        let sent = try await send("Flight", from: mail, at: Date.now.unixSeconds + 120)
+        mail.accounts = mail.accounts.map {
+            MailAccount(id: $0.id, provider: .graph, email: $0.email, name: $0.name,
+                        aliases: [], signature: "", sample: false)
+        }
+        var started: [String] = []
+        var release = false
+        defer { release = true }
+        mail.refresh(only: ["work"]) { _, account, _, _ in
+            started.append(account.id)
+            if account.id == "work" {
+                while !release { try await Task.sleep(for: .milliseconds(10)) }
+                throw MailFailure(code: "offline")
+            }
+            return ProviderResult(more: false, changed: 0, incomplete: false)
+        }
+        try await ready { started == ["work"] }
+        mail.checkForMail(background: true, now: sent.item.date)
+        // The second mailbox only starts after the tick has read the delivery schedule.
+        try await ready { started.contains("personal") }
+        release = true
+        try await ready { !mail.syncing }
+        XCTAssertEqual(started, ["work", "personal"])
+        let due = try await mail.dueForDelivery(at: sent.item.date.addingTimeInterval(1))
+        XCTAssertEqual(due, ["work"])
+    }
+
+    func testReconnectingDuringAStalledCheckRetriesOnlyAnOfflineFailure() async throws {
+        for failure in ["offline", "unauthorized", "rateLimited", "uncertain", "success"] {
+            let (mail, _) = try await inbox()
+            let original = try XCTUnwrap(mail.accounts.first)
+            let outlook = MailAccount(id: original.id, provider: .graph, email: original.email,
+                                      name: original.name, aliases: [], signature: "", sample: false)
+            mail.accounts = [outlook]
+            var attempts = 0
+            var release = false
+            defer { release = true }
+            mail.refresh(background: true) { _, account, _, _ in
+                XCTAssertEqual(account.id, outlook.id)
+                attempts += 1
+                if attempts == 1 {
+                    while !release { try await Task.sleep(for: .milliseconds(10)) }
+                    if failure != "success" { throw MailFailure(code: failure) }
+                }
+                return ProviderResult(more: false, changed: 0, incomplete: false)
+            }
+            try await ready { attempts == 1 }
+            mail.checkForMail(background: true, returning: true)
+            mail.checkForMail(background: false, returning: true)
+            release = true
+            try await ready { !mail.syncing }
+            XCTAssertEqual(attempts, failure == "offline" ? 2 : 1, failure)
+            if failure == "offline" { XCTAssertNil(mail.syncIssues[outlook.id]) }
+        }
+    }
+
+    func testOutlookShowsFreshMailWhileAnotherAccountWaitsToSignIn() async throws {
+        for inactive in [false, true] {
+            let (mail, _) = try await inbox()
+            mail.accounts = mail.accounts.sorted { $0.id > $1.id }.map {
+                MailAccount(id: $0.id, provider: $0.id == "work" ? .gmail : .graph,
+                            email: $0.email, name: $0.name, aliases: [], signature: "", sample: false)
+            }
+            let outlook = try XCTUnwrap(mail.accounts.first { $0.id == "personal" })
+            let message = try XCTUnwrap(mail.rows.first { $0.accountId == outlook.id })
+            // The store has this row but the visible page still predates it.
+            mail.rows.removeAll { $0.id == message.id }
+            mail.syncFailed(outlook, MailFailure(code: "offline"))
+            var attempts: [String] = []
+            var release = false
+            defer { release = true }
+            mail.refresh(background: inactive) { _, account, background, _ in
+                XCTAssertEqual(background, inactive)
+                attempts.append(account.id)
+                if account.id == "work" {
+                    while !release { try await Task.sleep(for: .milliseconds(10)) }
+                }
+                return ProviderResult(more: false, changed: 1, incomplete: false)
+            }
+            try await ready {
+                attempts.count == 2 && mail.syncIssues[outlook.id] == nil &&
+                !mail.fetching && mail.rows.contains { $0.id == message.id }
+            }
+            XCTAssertTrue(mail.syncing)
+            mail.checkForMail(background: inactive, now: .now.addingTimeInterval(inactive ? 31 : 16))
+            try await ready { attempts.count == 3 }
+            XCTAssertTrue(mail.syncing)
+            release = true
+            try await ready { !mail.syncing }
+            XCTAssertEqual(attempts.sorted(), ["personal", "personal", "work"])
+        }
+    }
+
+    func testThirdAccountShowsOutlookMailWhileTwoSignInsArePending() async throws {
+        let (mail, _) = try await inbox()
+        let personal = try XCTUnwrap(mail.accounts.first { $0.id == "personal" })
+        let outlook = MailAccount(id: personal.id, provider: .graph, email: personal.email,
+                                  name: personal.name, aliases: [], signature: "", sample: false)
+        let stalled = ["work", "studio"].map {
+            MailAccount(id: $0, provider: .gmail, email: "\($0)@northwind.example",
+                        name: $0, aliases: [], signature: "", sample: false)
+        }
+        mail.accountId = nil
+        mail.accounts = stalled + [outlook]
+        let message = try XCTUnwrap(mail.rows.first { $0.accountId == outlook.id })
+        mail.rows.removeAll { $0.id == message.id }
+        mail.syncFailed(outlook, MailFailure(code: "offline"))
+
+        var waiting = Set<String>()
+        var release = false
+        defer { release = true }
+        mail.refresh(background: true) { _, account, _, _ in
+            if account.id == outlook.id {
+                return ProviderResult(more: false, changed: 1, incomplete: false)
+            }
+            waiting.insert(account.id)
+            defer { waiting.remove(account.id) }
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while !release && ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            throw MailFailure(code: "unauthorized")
+        }
+        try await ready {
+            !mail.syncing || (waiting.count == 2 && mail.syncIssues[outlook.id] == nil &&
+                !mail.fetching && mail.rows.contains { $0.id == message.id })
+        }
+        XCTAssertEqual(waiting, Set(stalled.map(\.id)), "Outlook should show new mail before either sign-in finishes")
+        release = true
+        try await ready { !mail.syncing && !mail.fetching }
+        for account in stalled { XCTAssertNotNil(mail.syncIssues[account.id]) }
+        XCTAssertNil(mail.syncIssues[outlook.id])
+    }
+
+    func testSignInChangesReachTheOutboxWhileTheOtherMailboxWaits() async throws {
         let (mail, engine) = try await inbox()
         let sent = try await send("Printer", from: mail, at: Date.now.addingTimeInterval(3600).unixSeconds)
         try await settle(mail)
@@ -679,11 +885,12 @@ final class SendUndoNavigationTests: XCTestCase {
                     return ProviderResult(more: false, changed: 0, incomplete: false,
                                           outgoingError: attempt == "smtpLogin" ? attempt : nil)
                 }
+                try await self.ready { mail.outbox == [sent.item] }
                 XCTAssertEqual(mail.outbox, [sent.item], attempt)
                 return ProviderResult(more: false, changed: 0, incomplete: false)
             }
             try await ready { !mail.syncing }
-            XCTAssertEqual(order, ["work", "personal"])
+            XCTAssertEqual(order.sorted(), ["personal", "work"])
         }
     }
 
@@ -692,7 +899,7 @@ final class SendUndoNavigationTests: XCTestCase {
         let sent = try await send("Proof", from: mail)
         try await settle(mail)
         let notice = try XCTUnwrap(mail.notice)
-        XCTAssertEqual(notice.message, "Sending…")
+        XCTAssertEqual(notice.message, "Queued")
         var held = sent.item
         held.needsSignIn = true
         mail.outbox = [held]
@@ -716,13 +923,13 @@ final class SendUndoNavigationTests: XCTestCase {
         let last = try await send("Next", from: mail, at: Date.now.addingTimeInterval(3600).unixSeconds)
         try await settle(mail)
         let notice = try XCTUnwrap(mail.notice)
-        XCTAssertEqual(notice.message, "Scheduled #2")
+        XCTAssertEqual(notice.message, "Scheduled · \(last.item.date.deliveryTime(relativeTo: .now)) #2")
         var held = last.item
         held.needsSignIn = true
         mail.outbox = [held, first.item]
         XCTAssertEqual(mail.notice?.message, "Sign in again to send #2")
         mail.showOtherSend(for: last.receipt)
-        XCTAssertEqual(mail.notice?.message, "Sending…")
+        XCTAssertEqual(mail.notice?.message, "Queued")
         mail.showOtherSend(for: first.receipt)
         XCTAssertEqual(mail.notice?.message, "Sign in again to send #2")
         XCTAssertEqual(mail.notice?.sendDeadline, notice.sendDeadline)

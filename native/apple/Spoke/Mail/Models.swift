@@ -333,6 +333,12 @@ extension Date {
 }
 
 struct MailQueue: Decodable, Equatable, Identifiable, Sendable {
+    #if os(macOS)
+    static let schedulingNote = "Keep this Mac awake and online with Spoke running. You can close the window."
+    #else
+    static let schedulingNote = "iOS may delay background sends. For time-sensitive mail, keep Spoke open and online."
+    #endif
+
     let draftId, accountId, subject, state, ticket: String
     let due: Int64
     var threadId: String?
@@ -474,6 +480,29 @@ struct MailStatus: Decodable, Sendable {
     let conflicts: [String]
     let retryAfter: Int64?
     var nextSendAt: Int64?
+    var lastSyncedAt: Int64?
+    var inboxCheckedAt: Int64?
+
+    struct Check: Equatable, Sendable {
+        let date: Date
+        let inbox: Bool
+
+        func note(at now: Date) -> String? {
+            guard date <= now else { return nil }
+            let today = Calendar.current.isDate(date, inSameDayAs: now)
+            let time = date.formatted(date: today ? .omitted : .abbreviated, time: .shortened)
+            return inbox ? "Inbox checked \(time)" : "Last synced \(time)"
+        }
+    }
+
+    func lastSync(for account: MailAccount, at now: Date = .now) -> Check? {
+        guard !account.sample else { return nil }
+        func check(_ seconds: Int64?, inbox: Bool) -> Check? {
+            guard let seconds, seconds > 0, TimeInterval(seconds) <= now.timeIntervalSince1970 else { return nil }
+            return Check(date: Date(timeIntervalSince1970: TimeInterval(seconds)), inbox: inbox)
+        }
+        return check(inboxCheckedAt, inbox: true) ?? check(lastSyncedAt, inbox: false)
+    }
 }
 struct WritingWarning: Decodable, Hashable, Sendable {
     let kind, text: String
@@ -531,16 +560,42 @@ struct SyncRecovery {
     private struct Wait {
         let email: String
         var at: Date
-        /// The provider refuses everything until then. A local budget never sets this.
-        var paused: Bool
+        enum Reason { case provider, budget, retry }
+        var reason: Reason
     }
     private var waits = [String: Wait]()
+    private struct Check {
+        let email: String
+        let completed: Date
+        enum Outcome { case success, offline, failed }
+        let outcome: Outcome
+    }
+    private var checks = [String: Check]()
+
+    /// A successful catch-up in one account shouldn't postpone the others.
+    /// A send deadline and an explicit refresh have their own paths.
+    func due(_ accounts: [MailAccount], at now: Date, background: Bool, returning: Bool) -> Set<String> {
+        Set(accounts.compactMap { account -> String? in
+            let id = account.id
+            guard !account.sample else { return nil }
+            let resumed = returning && checks[id]?.outcome == .offline
+            if let wait = waits[id], wait.email == account.email, wait.at > now,
+               !(resumed && wait.reason == .retry) { return nil }
+            guard !resumed, let check = checks[id], check.email == account.email else { return id }
+            let elapsed = now.timeIntervalSince(check.completed)
+            if elapsed < 0 { return id }
+            if returning && elapsed >= 3 { return id }
+            let interval: TimeInterval = account.provider == .graph ? 15 : 30
+            let delay = check.outcome == .success ? (background ? interval * 2 : interval) : Self.fallback
+            return elapsed >= delay ? id : nil
+        })
+    }
 
     func isWaiting(_ account: String) -> Bool { waits[account] != nil }
 
     /// The usual refresh leaves these alone. A refresh the user asks for doesn't.
     func paused(at now: Date) -> Set<String> {
-        Set(waits.filter { $0.value.paused && $0.value.at > now }.keys)
+        Set(waits.filter { $0.value.reason == .provider && $0.value.at > now }.keys)
     }
 
     /// Each deadline is returned once. An attempt that gets interrupted has another one later.
@@ -551,26 +606,28 @@ struct SyncRecovery {
     }
 
     mutating func succeeded(_ account: MailAccount, more: Bool, resumeAt: Int64?, at now: Date) {
-        if let resumeAt { wait(account, until: resumeAt, paused: false, at: now) }
+        checks[account.id] = Check(email: account.email, completed: now, outcome: .success)
+        if let resumeAt { wait(account, until: resumeAt, reason: .budget, at: now) }
         else if more {
             // The app can become inactive just as a foreground pass runs out of pages.
-            waits[account.id] = Wait(email: account.email, at: now.addingTimeInterval(5), paused: false)
+            waits[account.id] = Wait(email: account.email, at: now.addingTimeInterval(5), reason: .budget)
         }
         else { waits[account.id] = nil }
     }
 
     /// Replies are only part of the mailbox, so older mail keeps its place after a budget pause.
     mutating func repliesChecked(_ account: MailAccount, resumeAt: Int64?, at now: Date) {
-        if let resumeAt { wait(account, until: resumeAt, paused: false, at: now) }
-        else if waits[account.id]?.paused == true {
+        if let resumeAt { wait(account, until: resumeAt, reason: .budget, at: now) }
+        else if waits[account.id]?.reason == .provider {
             // The receive-only check couldn't push outstanding edits.
-            waits[account.id] = Wait(email: account.email, at: now, paused: false)
+            waits[account.id] = Wait(email: account.email, at: now, reason: .retry)
         }
     }
 
     mutating func failed(_ account: MailAccount, code: String?, retryAfter: Int64?, at now: Date) {
+        checks[account.id] = Check(email: account.email, completed: now, outcome: code == "offline" ? .offline : .failed)
         switch code {
-        case "rateLimited": wait(account, until: retryAfter, paused: true, at: now)
+        case "rateLimited": wait(account, until: retryAfter, reason: .provider, at: now)
         // Only the user can resolve these.
         case "unauthorized", "addressChanged", "wrongAccount", "denied", "registration": waits[account.id] = nil
         // Being offline doesn't use up the attempt.
@@ -580,18 +637,19 @@ struct SyncRecovery {
 
     /// Drops removed mailboxes and those that now have another address.
     mutating func keep(_ accounts: [MailAccount]) {
+        checks = checks.filter { id, check in accounts.contains { $0.id == id && $0.email == check.email } }
         waits = waits.filter { id, wait in accounts.contains { $0.id == id && $0.email == wait.email } }
     }
 
-    private mutating func wait(_ account: MailAccount, until: Int64?, paused: Bool, at now: Date) {
+    private mutating func wait(_ account: MailAccount, until: Int64?, reason: Wait.Reason, at now: Date) {
         let date = until.map { Date(timeIntervalSince1970: TimeInterval($0)) }
         waits[account.id] = Wait(email: account.email, at: date.flatMap { $0 > now ? $0 : nil }
-            ?? now.addingTimeInterval(Self.fallback), paused: paused)
+            ?? now.addingTimeInterval(Self.fallback), reason: reason)
     }
 
     private mutating func postpone(_ id: String, at now: Date) {
         waits[id]?.at = now.addingTimeInterval(Self.fallback)
-        waits[id]?.paused = false
+        waits[id]?.reason = .retry
     }
 }
 struct MailFilters: Decodable, Sendable {

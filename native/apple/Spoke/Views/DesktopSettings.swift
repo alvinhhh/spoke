@@ -764,6 +764,17 @@ private struct AccountDetails: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 24) {
             SettingsGroup(account.settingsName) {
+                if !account.sample {
+                    HStack {
+                        if let note = model.lastSyncNote(account) {
+                            Text(verbatim: note).font(.callout).foregroundStyle(MailColor.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        Button("Refresh") { model.refresh(only: [account.id]) }
+                            .names(account)
+                            .disabled(model.syncing || model.pausedByProvider().contains(account.id))
+                    }
+                }
                 attention
                 Button(action: openMail) {
                     HStack {

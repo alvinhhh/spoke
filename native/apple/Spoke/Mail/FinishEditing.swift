@@ -135,6 +135,10 @@ struct ComposerQuitPolicy: NSViewRepresentable {
 final class QuitDelegate: NSObject, NSApplicationDelegate {
     private weak var workspace: Workspace?
     private var showWindow: () -> Void = {}
+    private var opening: Task<Void, Never>?
+    private var mailUpdates: Task<Void, Never>?
+    private var connection: MailConnection?
+    private var checkingQuit = false
     private let attempt: LeaveAttempt
     private let stopDelivery: @MainActor (MailEngine) -> Bool
 
@@ -151,8 +155,84 @@ final class QuitDelegate: NSObject, NSApplicationDelegate {
         self.showWindow = showWindow
     }
 
+    func openMailbox(background: Bool,
+                     start: @escaping @MainActor (Workspace, Bool) async -> Void = { await $0.start(background: $1) }) async {
+        guard let workspace else { return }
+        if let opening {
+            await opening.value
+            return
+        }
+        // Closing a window cancels its view task. Opening the shared mail
+        // store must survive that cancellation, just like the refresh loop.
+        let launch = Task { @MainActor in await start(workspace, background) }
+        opening = launch
+        await launch.value
+        opening = nil
+        resumeMail()
+    }
+
+    /// The inbox can be closed and reopened many times during one app launch.
+    func keepMailUpdated() {
+        guard mailUpdates == nil else { return }
+        connection = MailConnection { [weak self] in self?.resumeMail() }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(didWake(_:)), name: NSWorkspace.didWakeNotification, object: nil)
+        mailUpdates = Task { [weak self] in
+            while !Task.isCancelled, let mail = self?.workspace {
+                do { try await Task.sleep(for: mail.nextMailTick) } catch { break }
+                if mail.syncsForAlerts || !NSApp.isActive {
+                    await mail.backgroundMailTick()
+                } else {
+                    await mail.tick()
+                }
+            }
+        }
+    }
+
+    @objc private func didWake(_ notification: Notification) { resumeMail() }
+
+    private func resumeMail() {
+        guard let workspace else { return }
+        workspace.checkForMail(background: workspace.syncsForAlerts || !NSApp.isActive, returning: true)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        mailUpdates?.cancel()
+        connection?.stop()
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        requestQuit { sender.reply(toApplicationShouldTerminate: $0) }
+        confirmPendingMail({ due in
+            let alert = NSAlert()
+            alert.messageText = "Quit with mail waiting to send?"
+            let now = Date.now
+            let deadline = due > now ? "Next send: \(due.deliveryTime(relativeTo: now)). " : ""
+            alert.informativeText = deadline + "If you quit, Spoke will wait until you reopen it to send. You can close the window and leave Spoke running."
+            alert.addButton(withTitle: "Keep Running")
+            alert.addButton(withTitle: "Quit Anyway")
+            return alert.runModal() == .alertSecondButtonReturn
+        }, reply: { sender.reply(toApplicationShouldTerminate: $0) })
+    }
+
+    func confirmPendingMail(_ quitAnyway: @escaping @MainActor (Date) -> Bool,
+                            reply: @escaping @MainActor (Bool) -> Void) -> NSApplication.TerminateReply {
+        guard let workspace, workspace.engine != nil, !workspace.isSample else { return requestQuit(reply: reply) }
+        guard !checkingQuit else { return .terminateCancel }
+        checkingQuit = true
+        Task {
+            let complete: @MainActor (Bool) -> Void = { [self] allow in
+                checkingQuit = false
+                reply(allow)
+            }
+            if let due = await workspace.nextQueuedSend(), !quitAnyway(due) {
+                complete(false)
+                return
+            }
+            let result = requestQuit(reply: complete)
+            if result != .terminateLater { complete(result == .terminateNow) }
+        }
+        return .terminateLater
     }
 
     func requestQuit(reply: @escaping @MainActor (Bool) -> Void) -> NSApplication.TerminateReply {
@@ -207,7 +287,11 @@ private extension Workspace {
 extension Workspace {
     /// Asks iOS for a little time so the last edits are stored before the app is suspended.
     func finishEditingInBackground() {
-        let save = Task { await finishEditing() }
+        let save = Task {
+            async let finish = finishEditing()
+            await scheduleRefresh(sendAt: await nextQueuedSend())
+            _ = await finish
+        }
         let time = BackgroundTime(expired: { save.cancel() })
         Task {
             _ = await save.value

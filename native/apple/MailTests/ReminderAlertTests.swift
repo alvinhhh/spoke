@@ -959,6 +959,102 @@ final class SyncRecoveryTests: XCTestCase {
 
     private func text(_ code: String) -> String? { MailFailure(code: code).errorDescription }
 
+    func testOnlyCompletedRefreshTimesForConnectedAccountsAreVisible() {
+        let work = account("work")
+        var state = status(123, outgoing: "offline")
+        XCTAssertNil(state.lastSync(for: work, at: start))
+        for invalid in [Int64.min, -1, 0, epoch(1), .max] {
+            state.lastSyncedAt = invalid
+            XCTAssertNil(state.lastSync(for: work, at: start))
+        }
+        state.lastSyncedAt = epoch(-60)
+        let mailbox = MailStatus.Check(date: at(-60), inbox: false)
+        XCTAssertEqual(state.lastSync(for: work, at: start), mailbox)
+        XCTAssertTrue(mailbox.note(at: start)?.hasPrefix("Last synced ") == true)
+        for invalid in [Int64.min, -1, 0, epoch(1), .max] {
+            state.inboxCheckedAt = invalid
+            XCTAssertEqual(state.lastSync(for: work, at: start), mailbox)
+        }
+        // Archive finished after Inbox. Show when the Inbox was checked.
+        state.inboxCheckedAt = epoch(-90)
+        let inbox = MailStatus.Check(date: at(-90), inbox: true)
+        XCTAssertEqual(state.lastSync(for: work, at: start), inbox)
+        XCTAssertTrue(inbox.note(at: start)?.hasPrefix("Inbox checked ") == true)
+        XCTAssertNil(inbox.note(at: at(-100)))
+        state.lastSyncedAt = nil
+        XCTAssertEqual(state.lastSync(for: work, at: start), inbox)
+        let sample = MailAccount(id: "work", provider: .gmail, email: work.email,
+                                 name: "Sample", aliases: [], signature: "", sample: true)
+        XCTAssertNil(state.lastSync(for: sample, at: start))
+    }
+
+    func testLaunchAndRefreshUseEachMailboxsLastCheck() {
+        let outlook = MailAccount(id: "ms", provider: .graph, email: "me@example.test", name: "Me",
+                                  aliases: [], signature: "", sample: false)
+        let gmail = account("home")
+        let sample = MailAccount(id: "sample", provider: .graph, email: "sample@example.test", name: "Sample",
+                                 aliases: [], signature: "", sample: true)
+        let accounts = [gmail, outlook, sample]
+        var recovery = SyncRecovery()
+        func due(_ second: Double, background: Bool = false, returning: Bool = false) -> Set<String> {
+            recovery.due(accounts, at: at(second), background: background, returning: returning)
+        }
+        XCTAssertEqual(due(0), ["home", "ms"])
+        recovery.succeeded(outlook, more: false, resumeAt: nil, at: start)
+        recovery.succeeded(gmail, more: false, resumeAt: nil, at: at(1))
+        XCTAssertEqual(due(2, returning: true), [])
+        XCTAssertEqual(due(4, returning: true), ["home", "ms"])
+        XCTAssertEqual(due(14), [])
+        XCTAssertEqual(due(15), ["ms"])
+        XCTAssertEqual(due(29, background: true), [])
+        XCTAssertEqual(due(30, background: true), ["ms"])
+        XCTAssertEqual(due(31), ["ms", "home"])
+        recovery.succeeded(outlook, more: false, resumeAt: nil, at: at(60))
+        XCTAssertEqual(due(61, background: true), ["home"])
+        XCTAssertEqual(due(-10), ["home", "ms"])
+    }
+
+    func testReturningOrWakingRespectsBothRetryAndQuotaDeadlines() {
+        let work = account("work"), home = account("home")
+        var recovery = SyncRecovery()
+        recovery.failed(work, code: "rateLimited", retryAfter: epoch(120), at: start)
+        recovery.succeeded(home, more: true, resumeAt: epoch(60), at: start)
+        let live = [work, home]
+        XCTAssertEqual(recovery.due(live, at: at(59), background: false, returning: true), [])
+        XCTAssertEqual(recovery.due(live, at: at(61), background: true, returning: true), ["home"])
+        recovery.failed(home, code: "offline", retryAfter: nil, at: at(62))
+        XCTAssertEqual(recovery.due(live, at: at(119), background: true, returning: false), [])
+        XCTAssertEqual(recovery.takeDue(at: at(120)), ["work"])
+    }
+
+    func testReconnectingSkipsTheLocalRetryDelayOnlyAfterAnOfflineAttempt() {
+        let work = account("work")
+        var recovery = SyncRecovery()
+        func due(_ second: Double) -> Set<String> {
+            recovery.due([work], at: at(second), background: true, returning: true)
+        }
+        recovery.failed(work, code: "rateLimited", retryAfter: epoch(60), at: start)
+        XCTAssertEqual(due(59), [])
+        XCTAssertEqual(recovery.takeDue(at: at(60)), ["work"])
+        recovery.failed(work, code: "offline", retryAfter: nil, at: at(61))
+        XCTAssertTrue(recovery.due([work], at: at(62), background: false, returning: false).isEmpty)
+        XCTAssertEqual(due(62), ["work"])
+        recovery.succeeded(work, more: true, resumeAt: epoch(180), at: at(63))
+        recovery.failed(work, code: "offline", retryAfter: nil, at: at(64))
+        XCTAssertEqual(due(65), [])
+        XCTAssertEqual(due(180), ["work"])
+    }
+
+    func testReconnectAndChangedMailboxDoNotWaitForARegularCheck() {
+        let old = account("work"), new = account("work", email: "other@example.test")
+        var recovery = SyncRecovery()
+        recovery.failed(old, code: "offline", retryAfter: nil, at: start)
+        XCTAssertEqual(recovery.due([old], at: at(4), background: true, returning: false), [])
+        XCTAssertEqual(recovery.due([old], at: at(4), background: true, returning: true), ["work"])
+        recovery.keep([new])
+        XCTAssertEqual(recovery.due([new], at: at(4), background: true, returning: false), ["work"])
+    }
+
     func testProviderDeadlineIsTakenOnceAndLeavesTheOtherMailboxAlone() {
         mail.syncFailed(account("work"), limited, status: status(epoch(20)), now: start)
         XCTAssertEqual(mail.syncIssues["work"], text("rateLimited"))

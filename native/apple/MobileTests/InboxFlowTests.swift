@@ -6,6 +6,75 @@ import XCTest
 
 @MainActor
 final class InboxFlowTests: XCTestCase {
+    func testAnUpcomingSendCanRequestAnEarlierBackgroundRefresh() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let soon = now.addingTimeInterval(90)
+        XCTAssertEqual(Workspace.nextRefresh(at: now, sendAt: soon), soon)
+        let regular = now.addingTimeInterval(900)
+        XCTAssertEqual(Workspace.nextRefresh(at: now, sendAt: nil), regular)
+        XCTAssertEqual(Workspace.nextRefresh(at: now, sendAt: now.addingTimeInterval(-10)), now.addingTimeInterval(60))
+        XCTAssertEqual(Workspace.nextRefresh(at: now, sendAt: now.addingTimeInterval(3600)), regular)
+    }
+
+    func testRoutineBackgroundingCannotPostponeAnEarlierSend() async {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let soon = now.addingTimeInterval(120)
+        var pending: Date?
+        var requests = [Date]()
+        let scheduler = MailRefreshSchedule(pending: { pending }) { deadline in
+            await Task.yield()
+            requests.append(deadline)
+            pending = deadline
+        }
+        let first = Task { await scheduler.request(at: now, sendAt: soon) }
+        await Task.yield()
+        // A second save was cancelled and could not read the queue.
+        await scheduler.request(at: now, sendAt: nil)
+        await first.value
+        await scheduler.request(at: now, sendAt: soon.addingTimeInterval(600))
+        XCTAssertEqual(requests, [soon])
+
+        // The system retains the request across an app restart.
+        let next = MailRefreshSchedule(pending: { pending }) { deadline in
+            requests.append(deadline)
+            pending = deadline
+        }
+        await next.request(at: now, sendAt: nil)
+        XCTAssertEqual(requests, [soon])
+        let earlier = now.addingTimeInterval(45)
+        await next.request(at: now, sendAt: earlier)
+        XCTAssertEqual(requests, [soon, earlier])
+        pending = nil
+        await next.request(at: earlier, sendAt: earlier)
+        XCTAssertEqual(requests.last, earlier.addingTimeInterval(60))
+    }
+
+    func testRejectedRefreshCanRetryWithoutAddingAnotherQueuedReply() async throws {
+        try await withInbox { mail, _ in
+            let engine = try XCTUnwrap(mail.engine)
+            let editor = try await reply(to: quote, in: mail)
+            write("Please save a copy for Friday.", in: editor)
+            let now = Date.now
+            editor.draft.sendAt = now.unixSeconds + 120
+            try await editor.queue(editor.draft)
+            let item = try XCTUnwrap(editor.queuedItem)
+            mail.didQueue(editor)
+            var attempts = [Date]()
+            let scheduler = MailRefreshSchedule(pending: { now.addingTimeInterval(900) }) { date in
+                attempts.append(date)
+                if attempts.count == 1 { throw MailFailure(code: "denied") }
+            }
+            await scheduler.request(at: now, sendAt: item.date)
+            XCTAssertEqual(scheduler.failedDeadline, item.date)
+            await scheduler.request(at: now, sendAt: nil)
+            XCTAssertNil(scheduler.failedDeadline)
+            XCTAssertEqual(attempts, [item.date, item.date])
+            let queued: [MailQueue] = try await engine.call(.init(op: "outbox"))
+            XCTAssertEqual(queued.map(\.ticket), [item.ticket])
+            XCTAssertEqual(queued.first?.due, item.due)
+        }
+    }
+
     private let quote = MailKey(accountId: "work", threadId: "quote")
     private let weekend = MailKey(accountId: "personal", threadId: "weekend")
     private let renewal = MailKey(accountId: "personal", threadId: "renewal")

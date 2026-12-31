@@ -163,6 +163,9 @@ struct AccountSettings: View {
                     .accessibilityAddTraits(.isHeader)
                 Text(account.sample ? "Sample account" : account.provider.title)
                     .font(.callout).foregroundStyle(MailColor.secondary)
+                if let note = model.lastSyncNote(account) {
+                    Text(verbatim: note).font(.footnote).foregroundStyle(MailColor.secondary)
+                }
             }.fixedSize(horizontal: false, vertical: true)
             if let offer = model.addressChanges[account.id], offer.matches(account) {
                 AttentionText("This account’s address changed.")
@@ -181,6 +184,8 @@ struct AccountSettings: View {
                 }
             }
             if !account.sample {
+                action("Refresh") { model.refresh(only: [account.id]) }
+                    .disabled(model.syncing || model.pausedByProvider().contains(account.id))
                 action("Sign in again") { model.signIn(account.provider, existing: account) }
             }
         }

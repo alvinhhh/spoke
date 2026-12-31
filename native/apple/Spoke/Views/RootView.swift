@@ -55,25 +55,8 @@ struct MailNotice: View {
                 .buttonStyle(.plain).accessibilityLabel("Show another send").help("Show another send")
             }
             VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(notice.message)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if notice.sendDeadline != nil && !notice.scheduled {
-                        // Keep the Undo button still when the countdown goes from 10 to 9.
-                        TimelineView(.periodic(from: .now, by: 0.25)) { _ in
-                            let seconds = notice.undoSeconds(at: .now)
-                            ZStack(alignment: .trailing) {
-                                Text("00s").hidden().accessibilityHidden(true)
-                                if let seconds {
-                                    Text(verbatim: "\(seconds)s")
-                                        .accessibilityLabel("\(seconds) seconds left to undo")
-                                }
-                            }
-                            .fixedSize().font(.callout.monospacedDigit())
-                            .foregroundStyle(MailColor.paper.opacity(0.8))
-                        }
-                    }
-                }
+                Text(notice.message)
+                    .fixedSize(horizontal: false, vertical: true)
                 if notice.sendDeadline != nil, let receipt = notice.receipt,
                    let details = model.sendDetails(for: receipt, previews: !compact && previewLines > 0) {
                     Group {
@@ -139,6 +122,21 @@ struct MailNotice: View {
             } label: {
                 HStack(spacing: 6) {
                     Text(action).fontWeight(.semibold)
+                    if notice.sendDeadline != nil && !notice.scheduled {
+                        // Keep the Undo button still when the countdown goes from 10 to 9.
+                        TimelineView(.periodic(from: .now, by: 0.25)) { _ in
+                            let seconds = notice.undoSeconds(at: .now)
+                            ZStack(alignment: .trailing) {
+                                Text("00s").hidden().accessibilityHidden(true)
+                                if let seconds {
+                                    Text(verbatim: "\(seconds)s")
+                                        .accessibilityLabel("\(seconds) seconds left to undo")
+                                }
+                            }
+                            .fixedSize().font(.callout.monospacedDigit())
+                            .foregroundStyle(MailColor.paper.opacity(0.8))
+                        }
+                    }
                     #if os(macOS)
                     if model.undoShortcutTargets(receipt) && InboxShortcuts.context(model) != nil && MailCommand.undo.available(in: model) {
                         Text("Z").font(.system(size: 10, weight: .medium))

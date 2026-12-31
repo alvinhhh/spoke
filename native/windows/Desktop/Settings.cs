@@ -1,3 +1,4 @@
+using System.Globalization;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
@@ -277,6 +278,7 @@ internal sealed partial class Workspace
         if (!account.Sample)
         {
             notes.Add(change != null ? "New address to review" : problem != null ? new MailException(problem).Message : state.Offline ? "Offline" : "Connected");
+            if (state.LastSyncNote(account, Now, CultureInfo.CurrentCulture) is string synced) notes.Add(synced);
             if (state.Incomplete) notes.Add("older mail is still loading");
             if (account.Standard) notes.Add(account.Kind == Provider.Pop3 ? "drafts and changes stay on this device" : "drafts stay on this device");
         }
@@ -360,6 +362,7 @@ internal sealed partial class Workspace
         var address = Theme.Text(account.Email);
         address.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
         var summary = Theme.Text(string.Join(", ", notes), Theme.Secondary);
+        summary.TextWrapping = TextWrapping.Wrap;
         if (attention) summary.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
         var header = Column(2, address, summary);
         header.Margin = new(0, 12, 0, 12);

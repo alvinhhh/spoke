@@ -10,6 +10,7 @@ internal static class SyncScheduleTests
         Account gmail = new("home", "gmail", "me@example.net", "", [], "", false);
         await SuspendedMailbox(outlook, gmail, duringSync: false);
         await SuspendedMailbox(outlook, gmail, duringSync: true);
+        await SelectedRefresh(gmail, outlook);
         await RefreshWhileBlocked(gmail, outlook);
         await PasswordQueue(outlook);
         await CancelBoth(outlook, gmail);
@@ -149,6 +150,61 @@ internal static class SyncScheduleTests
         That(calls.Length == 2 && calls.All(r => r.GetProperty("token").GetString() == "token " + r.GetProperty("accountId").GetString())
             && changes == 2 && onDispatcher && pump.Revision == 2 && !pump.Running && !pump.Syncing,
             "Both mailboxes use their own credentials and publish their changes on the dispatcher");
+    }
+
+    private static async Task SelectedRefresh(Account first, Account outlook)
+    {
+        var second = first with { Id = "other", Email = "other@example.net" };
+        Account[] accounts = [first, second, outlook];
+        var clock = new Clock(1_800_000_000);
+        long? retryAfter = clock.Now + 45;
+        var release = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var both = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var engine = new Recorder(new Script()
+            .On("sync", _ => new SyncPage(false, 1))
+            .On("status", request => new MailStatus(0, false, false, false, 0,
+                request.GetProperty("accountId").GetString() == outlook.Id ? retryAfter : null)));
+        await using var mail = new Mail(engine);
+        List<string> reads = [];
+        var pump = new SyncPump(mail, (account, ct) =>
+        {
+            reads.Add(account.Id);
+            if (account.Id == outlook.Id) return Task.FromResult("outlook token");
+            if (reads.Contains(first.Id) && reads.Contains(second.Id)) both.TrySetResult();
+            return release.Task.WaitAsync(ct);
+        }, clock);
+        Task Run() => pump.Run(accounts, () => Task.CompletedTask, default);
+
+        pump.Request(outlook.Id);
+        var run = Run();
+        try
+        {
+            // Once both workers are waiting for credentials, no other pull can finish.
+            await both.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            That(reads.SequenceEqual([outlook.Id, first.Id, second.Id]) && pump.Revision == 1 &&
+                engine.Count("sync") == 1 && !run.IsCompleted,
+                "Manual refresh finishes the selected Inbox before two slow sign-ins can occupy both workers");
+        }
+        finally
+        {
+            release.TrySetResult("fictional");
+            await run.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        That(pump.Revision == 3 && engine.Count("sync") == 3, "Manual refresh also checks both other accounts");
+
+        reads.Clear();
+        retryAfter = null;
+        pump.Request(outlook.Id);
+        await Run();
+        That(reads.SequenceEqual([first.Id, second.Id]), "Selecting Outlook respects its provider pause");
+        reads.Clear();
+        clock.Now += 60;
+        await Run();
+        That(reads.SequenceEqual([first.Id, second.Id, outlook.Id]), "The next interval uses ordinary account order");
+        reads.Clear();
+        pump.Request(null);
+        await Run();
+        That(reads.SequenceEqual([first.Id, second.Id, outlook.Id]), "Unified refresh checks all mailboxes in order");
     }
 
     // Advance only when the idle worker has finished its previous turn and

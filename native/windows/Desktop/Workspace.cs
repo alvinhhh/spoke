@@ -540,7 +540,7 @@ internal sealed partial class Workspace : Window
 
     private async Task Refresh()
     {
-        pump.Request();
+        pump.Request(chosen);
         if (!sample) mailboxNote.Text = "Updating…";
         await Sync();
         await Load(reread: true);

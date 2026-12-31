@@ -28,6 +28,7 @@ internal static class ContractTests
         ("queued mail that needs a sign-in makes no promise", OutboxSignIn),
         ("grouped result pages", GroupedPages), ("list updates in place", InPlace), ("row place after Done and Undo", RowPlace),
         ("mailbox labels", Labels),
+        ("last completed mailbox sync", LastCompletedSync),
         ("sync progress without focus", SyncProgress), ("sync back-off", SyncBackOff), ("provider rate limit", RateLimit),
         ("Gmail read budget", SyncReadBudget), ("one delivery schedule per tick", SyncDeliverySchedule),
         ("due mail during a long import", SyncDueDuringImport),
@@ -501,6 +502,36 @@ internal static class ContractTests
             {"ok":true,"data":{"conflicts":[{"draftId":"d3"}],"failed":1,"incomplete":false,"localAI":true,"offline":false,"pending":2,"retryAfter":null}}
             """);
         That(status is { Failed: 1, Pending: 2, LocalAI: true, RetryAfter: null }, "Counts");
+    }
+
+    private static Task LastCompletedSync()
+    {
+        var yesterday = new DateTime(2026, 12, 23, 17, 0, 0, DateTimeKind.Local);
+        long completed = new DateTimeOffset(yesterday).ToUnixTimeSeconds();
+        long now = new DateTimeOffset(yesterday.AddDays(1)).ToUnixTimeSeconds();
+        var status = Wire.Decode<MailStatus>(Wire.Encode(new
+        {
+            ok = true, data = new { offline = true, failed = 1, pending = 2, retryAfter = now + 60, lastSyncedAt = completed }
+        }));
+        That(status is { Offline: true, Failed: 1, Pending: 2 } && status.RetryAfter == now + 60 && status.LastSyncedAt == completed,
+            "A later failure keeps the last successful sync alongside the retry and counts");
+        foreach (var culture in new[] { CultureInfo.GetCultureInfo("en-US"), CultureInfo.GetCultureInfo("de-DE") })
+        {
+            var expected = "Last synced " + yesterday.ToString("g", culture);
+            That(status.LastSyncNote(Work, now, culture) == expected && status.LastSyncNote(Work, completed, culture) == expected,
+                "Local date and time distinguish yesterday at 17:00 from today");
+        }
+        var region = CultureInfo.InvariantCulture;
+        That(status.LastSyncNote(Aliased, now, region) == null, "No sync time for sample mail");
+        foreach (long invalid in new[] { long.MinValue, -1L, 0L, now + 1, long.MaxValue })
+            That((status with { LastSyncedAt = invalid }).LastSyncNote(Work, now, region) == null, "Ignore invalid sync times");
+        That((status with { LastSyncedAt = long.MaxValue }).LastSyncNote(Work, long.MaxValue, region) == null, "Outside the calendar");
+        foreach (var json in new[] { """{"ok":true,"data":{}}""", """{"ok":true,"data":{"lastSyncedAt":null}}""" })
+        {
+            var missing = Wire.Decode<MailStatus>(json);
+            That(missing.LastSyncedAt == null && missing.LastSyncNote(Work, now, region) == null, "Older or never synced");
+        }
+        return Task.CompletedTask;
     }
 
     private static Task DateHeadings()

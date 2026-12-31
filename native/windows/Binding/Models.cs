@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -235,7 +236,14 @@ public sealed class GoogleTokens
     public required long ExpiresAt { get; init; }
 }
 public sealed record MailStatus(int Failed, bool Incomplete, bool LocalAI, bool Offline, int Pending, long? RetryAfter, int LostEdits = 0, string? OutgoingError = null,
-    AddressChange? AddressChange = null);
+    AddressChange? AddressChange = null, long? LastSyncedAt = null)
+{
+    public string? LastSyncNote(Account account, long now, CultureInfo culture)
+    {
+        if (account.Sample || LastSyncedAt is not long at || at <= 0 || at > now) return null;
+        return Timeline.Local(at, culture) is DateTime local ? "Last synced " + local.ToString("g", culture) : null;
+    }
+}
 // A verified sign-in found another primary address for the same account. It waits here until the user confirms it or it expires.
 // Everything goes back as it came. The challenge is never shown.
 public sealed record AddressChange(string AccountId, string PreviousAddress, string NewAddress, string Challenge, long ExpiresAt)

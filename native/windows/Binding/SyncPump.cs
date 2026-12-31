@@ -17,7 +17,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     }
 
     private const int Pages = 3;
-    // Let quick imports finish in account order before starting a second mailbox.
+    // Let quick background imports finish in account order before starting a second mailbox.
     private static readonly TimeSpan HeadStart = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan Soon = TimeSpan.FromSeconds(5), Longest = TimeSpan.FromMinutes(15);
     // How old an attempt may be for a new alert, how near a sync makes a check pointless, and how long a check may take.
@@ -27,6 +27,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
 
     private long revision;
     private HashSet<string> awaited = [];
+    private string? requestedFirst;
     private CancellationTokenSource? checking;
     private TaskCompletionSource<bool>? wake;
 
@@ -78,8 +79,11 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     }
 
     // Refresh, a returning network or a reconnect. A pause the provider asked for still holds.
-    public void Request()
+    public void Request() => Request(null);
+
+    public void Request(string? firstAccountId)
     {
+        requestedFirst = firstAccountId;
         foreach (var lane in lanes.Values)
         {
             lane.Requested = true;
@@ -167,6 +171,11 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                 (pending.Contains(account.Id) || (assigned.Count > 0 &&
                     lanes.TryGetValue(account.Id, out var lane) && lane.Requested && lane.Blocked <= clock.GetUtcNow()));
 
+            // F5 can arrive during a run. Give the selected mailbox one turn
+            // at the next free slot without changing the order on later ticks.
+            Account? Selected() => requestedFirst is { } id
+                ? connected.FirstOrDefault(account => account.Id == id && Ready(account)) : null;
+
             async Task<(Account, Lane, bool CheckOnly)?> Next()
             {
                 bool tick = false;
@@ -185,9 +194,10 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                                 pending.Add(other.Id);
                             }
                         }
-                        while ((priority.FirstOrDefault(Available) ?? connected.FirstOrDefault(Ready)) is { } account)
+                        while ((priority.FirstOrDefault(Available) ?? Selected() ?? connected.FirstOrDefault(Ready)) is { } account)
                         {
                             ct.ThrowIfCancellationRequested();
+                            if (account.Id == requestedFirst) requestedFirst = null;
                             priority.Remove(account);
                             pending.Remove(account.Id);
                             if (!lanes.TryGetValue(account.Id, out var lane)) lanes[account.Id] = lane = new();
@@ -263,13 +273,19 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                 }
             }
 
+            // A selected refresh should not make the other accounts wait for its sign-in.
+            bool startBoth = requestedFirst != null;
             var first = Drain();
             if (connected.Length > 1 && !first.IsCompleted &&
-                await Task.WhenAny(first, Task.Delay(HeadStart, ct)) != first && !ct.IsCancellationRequested)
+                (startBoth || await Task.WhenAny(first, Task.Delay(HeadStart, ct)) != first) && !ct.IsCancellationRequested)
                 await Task.WhenAll(first, Drain());
             else await first;
         }
-        finally { Running = false; }
+        finally
+        {
+            requestedFirst = null;
+            Running = false;
+        }
     }
 
     // Receives only, on account of a waiting alert. The next sync keeps its time and its backoff, because this neither

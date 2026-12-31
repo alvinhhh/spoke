@@ -1062,6 +1062,549 @@ fn a_background_retry_checks_the_requested_inbox_before_resuming_history() {
 }
 
 #[test]
+fn refresh_during_a_live_delta_finds_arrivals_without_losing_the_saved_page() {
+    for mode in [
+        SyncMode::InboxFirst,
+        SyncMode::BackgroundInboxFirst,
+        SyncMode::Foreground,
+    ] {
+        let known = mail("known", DESK, "Earlier note", "Yesterday.");
+        let new = mail("arrived", DESK, "New arrival", "After the first page.");
+        let mut f = Fixture::new(&[INBOX], &[&known, &new]);
+        let next = skip(INBOX, "saved");
+        f.expect([holds(INBOX, &[&known])]);
+        f.settle();
+        f.expect([get(delta(INBOX, "1"), partial(&[], next.clone()))]);
+        assert_eq!(f.sync().unwrap()["more"], true);
+        let before = now() - if mode == SyncMode::Foreground { 30 } else { 5 };
+        let mut started = None;
+        f.tune(|state| {
+            state.last_inbox_check = before;
+            state.inbox_checked_at = Some(before);
+            started = state.streams[0].change_started;
+        });
+        assert!(started.is_some());
+        f.restart();
+        let start = f.server().calls.len();
+        f.expect([
+            get(
+                listing(INBOX),
+                complete(&[new.state(), known.state()], delta(INBOX, "peek")),
+            ),
+            get(next.clone(), complete(&[], delta(INBOX, "2"))),
+        ]);
+        if mode == SyncMode::BackgroundInboxFirst {
+            f.background(
+                mode,
+                &Arc::default(),
+                Instant::now() + Duration::from_secs(20),
+            )
+            .unwrap();
+        } else {
+            let page = if mode == SyncMode::InboxFirst {
+                explicit_refresh(&f)
+            } else {
+                f.sync()
+            };
+            assert_eq!(page.unwrap()["more"], true);
+            assert_eq!(f.places("New arrival"), ["inbox"]);
+            assert!(f.status()["inboxCheckedAt"].as_i64().unwrap() > before);
+            f.tune(|state| {
+                assert_eq!(state.streams[0].cursor, Some(delta(INBOX, "1")));
+                assert_eq!(state.streams[0].next.as_ref(), Some(&next));
+                assert_eq!(state.streams[0].change_started, started);
+            });
+            f.settle();
+        }
+        f.done();
+        assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "2")));
+        assert_eq!(f.places("New arrival"), ["inbox"]);
+        assert_eq!(f.mailbox(|m| m.count()).unwrap(), 2);
+        assert_eq!(
+            f.server().calls[start..]
+                .iter()
+                .map(Call::path)
+                .filter(|path| path.ends_with("/$value"))
+                .collect::<Vec<_>>(),
+            [format!("{}/$value", new.path())]
+        );
+    }
+}
+
+#[test]
+fn continuing_a_live_delta_does_not_delay_the_next_inbox_check() {
+    let f = Fixture::new(&[INBOX], &[]);
+    f.expect([holds(INBOX, &[])]);
+    f.settle();
+    f.expect([
+        get(delta(INBOX, "1"), partial(&[], skip(INBOX, "one"))),
+        get(skip(INBOX, "one"), partial(&[], skip(INBOX, "two"))),
+    ]);
+    f.sync().unwrap();
+    let before = now() - 5;
+    f.tune(|state| state.last_inbox_check = before);
+    assert_eq!(f.sync().unwrap()["more"], true);
+    f.done();
+    f.tune(|state| {
+        assert_eq!(state.last_inbox_check, before);
+        assert!(state.check_head(Poll::Foreground(before + 15)));
+    });
+}
+
+#[test]
+fn an_older_live_delta_cannot_complete_an_unfinished_refresh_after_restart() {
+    #[derive(Clone, Copy, Debug)]
+    enum Front {
+        Interrupted,
+        MorePages,
+        MoreBodies,
+    }
+    for front in [Front::Interrupted, Front::MorePages, Front::MoreBodies] {
+        let mut f = Fixture::new(&[INBOX], &[]);
+        f.expect([holds(INBOX, &[])]);
+        f.settle();
+        let saved = skip(INBOX, "saved");
+        f.expect([get(delta(INBOX, "1"), partial(&[], saved.clone()))]);
+        f.sync().unwrap();
+        let earlier = now() - 40;
+        f.tune(|s| s.inbox_checked_at = Some(earlier));
+
+        let mut arrivals = Vec::new();
+        for i in 0..13 {
+            let name = format!("mail{i:02}");
+            let mail = mail(&name, DESK, &name, "Just arrived.");
+            f.know(&mail);
+            arrivals.push(mail.state());
+        }
+        let start = f.server().calls.len();
+        let request = match front {
+            Front::Interrupted => step(Method::GET, listing(INBOX), Err(Remote::WindowClosed)),
+            Front::MorePages => get(
+                listing(INBOX),
+                partial(&arrivals[..12], skip(INBOX, "newer")),
+            ),
+            Front::MoreBodies => get(listing(INBOX), complete(&arrivals, delta(INBOX, "peek"))),
+        };
+        f.expect([request]);
+        let result = explicit_refresh(&f);
+        if matches!(front, Front::Interrupted) {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(result.unwrap()["more"], true);
+            assert_eq!(f.mailbox(|m| m.count()).unwrap(), 12);
+        }
+        f.done();
+        f.restart();
+        f.expect([get(saved, complete(&[], delta(INBOX, "2")))]);
+        let page = f.sync().unwrap();
+        f.done();
+        assert_eq!(f.status()["inboxCheckedAt"], earlier, "{front:?}");
+        assert_eq!(page["more"], true);
+        assert_eq!(page["incomplete"], true);
+        f.restart();
+        f.expect([news(INBOX, "2", &arrivals, "3")]);
+        f.settle();
+        f.done();
+        assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "3")));
+        assert_eq!(f.mailbox(|m| m.count()).unwrap(), 13);
+        let downloads = f.server().calls[start..]
+            .iter()
+            .filter(|c| c.path().ends_with("/$value"))
+            .count();
+        assert_eq!(downloads, 13, "{front:?}");
+        assert!(f.status()["inboxCheckedAt"].as_i64().unwrap() > earlier);
+    }
+}
+
+#[test]
+fn live_delta_reuses_only_unchanged_complete_inbox_messages() {
+    let fixed = mail("same", DESK, "Unchanged", "Leave this alone.");
+    let mut edited = mail("edit", DESK, "Before", "First copy.");
+    let mut marked = mail("read", DESK, "Read status", "Still here.");
+    let labels = mail("label", DESK, "Moved category", "File this.");
+    let mail = [&fixed, &edited, &marked, &labels];
+    let mut f = Fixture::new(&[INBOX], &mail);
+    f.expect([holds(INBOX, &mail)]);
+    f.settle();
+    f.restart();
+    edited.version += 1;
+    edited.mime = edited.mime.replace("First copy.", "New copy.");
+    marked.read = true;
+    let mut tagged = labels.state();
+    tagged["categories"] = json!(["work"]);
+    f.know(&edited);
+    f.know(&marked);
+    let start = f.server().calls.len();
+    f.expect([news(
+        INBOX,
+        "1",
+        &[fixed.state(), edited.state(), marked.state(), tagged],
+        "2",
+    )]);
+    f.settle();
+    f.done();
+    assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "2")));
+    assert_eq!(
+        f.mailbox(|m| m.message(&edited.id)).unwrap().body.trim(),
+        "New copy."
+    );
+    assert!(!f.mailbox(|m| m.message(&marked.id)).unwrap().unread);
+    assert_eq!(
+        f.mailbox(|m| m.message(&labels.id)).unwrap().labels,
+        ["work"]
+    );
+    assert!(
+        !f.server().calls[start..]
+            .iter()
+            .any(|c| c.path() == format!("{}/$value", fixed.path()))
+    );
+    // A deferred verification still needs to be resolved even if the change key matches.
+    f.mailbox(|m| {
+        m.mark_gap(Some("inbox")).unwrap();
+        for mail in [&fixed, &edited, &marked, &labels] {
+            m.defer_recheck(&mail.id, now() + 3600).unwrap();
+        }
+    });
+    let start = f.server().calls.len();
+    f.expect([news(INBOX, "2", &[fixed.state()], "3")]);
+    f.sync().unwrap();
+    f.done();
+    assert!(
+        f.server().calls[start..]
+            .iter()
+            .any(|c| c.path() == format!("{}/$value", fixed.path()))
+    );
+}
+
+#[test]
+fn refresh_during_a_live_delta_does_not_walk_cached_history() {
+    let old: Vec<_> = (0..32)
+        .map(|i| mail(&format!("old{i}"), DESK, "Earlier", "Already here."))
+        .collect();
+    let known: Vec<_> = old.iter().collect();
+    let tied = mail("late", DESK, "Same time", "Just arrived.");
+    let mut f = Fixture::new(&[INBOX], &known);
+    f.know(&tied);
+    f.expect([holds(INBOX, &known)]);
+    f.settle();
+    let saved = skip(INBOX, "saved");
+    let later = skip(INBOX, "later");
+    f.expect([get(delta(INBOX, "1"), partial(&[], saved.clone()))]);
+    f.sync().unwrap();
+    let at = now() - 45;
+    f.tune(|s| s.inbox_checked_at = Some(at));
+    let start = f.server().calls.len();
+    let rows: Vec<_> = old.iter().map(Mail::state).collect();
+    f.expect([get(listing(INBOX), partial(&rows, skip(INBOX, "history")))]);
+    explicit_refresh(&f).unwrap();
+    f.done();
+    f.restart();
+    f.expect([
+        get(saved, partial(&[], later.clone())),
+        get(later, complete(&[], delta(INBOX, "2"))),
+        news(INBOX, "2", &[tied.state()], "3"),
+    ]);
+    for _ in 0..2 {
+        assert_eq!(f.sync().unwrap()["more"], true);
+        assert_eq!(f.status()["inboxCheckedAt"], at);
+    }
+    f.settle();
+    f.done();
+    assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "3")));
+    assert_eq!(f.places("Same time"), ["inbox"]);
+    assert_eq!(
+        f.server().calls[start..]
+            .iter()
+            .filter(|c| c.path().ends_with("/$value"))
+            .count(),
+        1
+    );
+}
+
+fn paused_burst() -> (Fixture, Vec<Mail>) {
+    let mut f = Fixture::new(&[INBOX], &[]);
+    f.expect([holds(INBOX, &[])]);
+    f.settle();
+    f.expect([get(delta(INBOX, "1"), partial(&[], skip(INBOX, "past0")))]);
+    f.sync().unwrap();
+    let arrivals: Vec<_> = (0..33)
+        .map(|i| {
+            let m = mail(&format!("new{i}"), DESK, "Arrival", "This morning.");
+            f.know(&m);
+            m
+        })
+        .collect();
+    let first: Vec<_> = arrivals[..32].iter().map(Mail::state).collect();
+    for (i, count) in [12, 24, 32].into_iter().enumerate() {
+        f.expect([get(listing(INBOX), partial(&first, skip(INBOX, "recent")))]);
+        if i == 0 {
+            explicit_refresh(&f).unwrap();
+        } else {
+            f.sync().unwrap();
+        }
+        assert_eq!(f.mailbox(|m| m.count()).unwrap(), count);
+        f.expect([get(
+            skip(INBOX, &format!("past{i}")),
+            partial(&[], skip(INBOX, &format!("past{}", i + 1))),
+        )]);
+        f.sync().unwrap();
+        f.done();
+    }
+    f.restart();
+    (f, arrivals)
+}
+
+fn finish_burst(f: &Fixture, last: &Mail, past: &str) {
+    f.expect([
+        get(
+            skip(INBOX, "recent"),
+            complete(&[last.state()], delta(INBOX, "peek")),
+        ),
+        get(last.path(), last.state()),
+    ]);
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(f.mailbox(|m| m.count()).unwrap(), 33);
+    f.tune(|s| assert_eq!(s.streams[0].next, Some(skip(INBOX, past))));
+}
+
+#[test]
+fn a_live_delta_keeps_reading_a_burst_beyond_the_first_32_arrivals() {
+    let (f, arrivals) = paused_burst();
+    finish_burst(&f, &arrivals[32], "past3");
+}
+
+#[test]
+fn a_live_delta_keeps_the_burst_when_the_front_is_checked_again() {
+    for manual in [true, false] {
+        let (mut f, arrivals) = paused_burst();
+        let first: Vec<_> = arrivals[..32].iter().map(Mail::state).collect();
+        f.expect([get(listing(INBOX), partial(&first, skip(INBOX, "again")))]);
+        if manual {
+            explicit_refresh(&f).unwrap();
+        } else {
+            f.tune(|s| s.last_inbox_check = now() - 20);
+            f.sync().unwrap();
+        }
+        f.restart();
+        f.expect([get(
+            skip(INBOX, "past3"),
+            partial(&[], skip(INBOX, "past4")),
+        )]);
+        f.sync().unwrap();
+        finish_burst(&f, &arrivals[32], "past4");
+    }
+}
+
+#[test]
+fn a_live_delta_resumes_the_burst_after_an_expired_page() {
+    let (mut f, arrivals) = paused_burst();
+    let first: Vec<_> = arrivals[..32].iter().map(Mail::state).collect();
+    f.expect([step(
+        Method::GET,
+        skip(INBOX, "recent"),
+        error(410, "SyncStateNotFound"),
+    )]);
+    assert_eq!(f.sync().unwrap()["recovering"], true);
+    f.restart();
+    f.expect([
+        get(skip(INBOX, "past3"), partial(&[], skip(INBOX, "past4"))),
+        get(listing(INBOX), partial(&first, skip(INBOX, "recent"))),
+        get(skip(INBOX, "past4"), partial(&[], skip(INBOX, "past5"))),
+    ]);
+    for _ in 0..3 {
+        f.sync().unwrap();
+    }
+    finish_burst(&f, &arrivals[32], "past5");
+}
+
+#[test]
+fn a_live_delta_replays_only_the_pages_it_reached_before_a_lost_link() {
+    let (mut f, mut arrivals) = paused_burst();
+    for i in 33..65 {
+        let m = mail(&format!("new{i}"), DESK, "Arrival", "This morning.");
+        f.know(&m);
+        arrivals.push(m);
+    }
+    f.server().lookups = true;
+    let at = now() - 45;
+    f.tune(|s| s.inbox_checked_at = Some(at));
+    let first: Vec<_> = arrivals[..32].iter().map(Mail::state).collect();
+    let second: Vec<_> = arrivals[32..64].iter().map(Mail::state).collect();
+    let mut past = 3;
+    let mut advance = |f: &Fixture, request: Step| {
+        let from = skip(INBOX, &format!("past{past}"));
+        past += 1;
+        f.expect([
+            request,
+            get(from, partial(&[], skip(INBOX, &format!("past{past}")))),
+        ]);
+        f.sync().unwrap();
+        f.sync().unwrap();
+        f.done();
+        assert_eq!(f.status()["inboxCheckedAt"], at);
+    };
+    for _ in 0..3 {
+        advance(
+            &f,
+            get(
+                skip(INBOX, "recent"),
+                partial(&second, skip(INBOX, "third")),
+            ),
+        );
+    }
+    assert_eq!(f.mailbox(|m| m.count()).unwrap(), 64);
+    let start = f.server().calls.len();
+    for _ in 0..2 {
+        advance(
+            &f,
+            step(
+                Method::GET,
+                skip(INBOX, "third"),
+                error(410, "SyncStateNotFound"),
+            ),
+        );
+        f.restart();
+        advance(
+            &f,
+            get(listing(INBOX), partial(&first, skip(INBOX, "recent"))),
+        );
+        advance(
+            &f,
+            get(
+                skip(INBOX, "recent"),
+                partial(&second, skip(INBOX, "third")),
+            ),
+        );
+    }
+    advance(
+        &f,
+        get(
+            skip(INBOX, "third"),
+            partial(&[arrivals[64].state()], skip(INBOX, "cached")),
+        ),
+    );
+    assert_eq!(f.mailbox(|m| m.count()).unwrap(), 65);
+    advance(
+        &f,
+        get(
+            skip(INBOX, "cached"),
+            partial(&first, skip(INBOX, "history")),
+        ),
+    );
+    f.tune(|s| {
+        assert!(s.inbox_scan.is_none());
+        assert!(s.front_pending);
+        assert_eq!(s.streams[0].next, Some(skip(INBOX, &format!("past{past}"))));
+    });
+    assert_eq!(
+        f.server().calls[start..]
+            .iter()
+            .filter(|c| c.path().ends_with("/$value"))
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_front_check_without_an_import_boundary_leaves_history_with_the_import() {
+    let arrival = mail("fresh", DESK, "New", "New message.");
+    let f = Fixture::new(&[INBOX], &[&arrival]);
+    f.expect([get(listing(INBOX), partial(&[], skip(INBOX, "import1")))]);
+    f.sync().unwrap();
+    f.expect([get(
+        listing(INBOX),
+        partial(&[arrival.state()], skip(INBOX, "duplicate")),
+    )]);
+    explicit_refresh(&f).unwrap();
+    assert_eq!(f.mailbox(|m| m.count()).unwrap(), 1);
+    f.tune(|s| {
+        assert!(s.inbox_scan.is_none());
+        assert_eq!(s.streams[0].next, Some(skip(INBOX, "import1")));
+    });
+    f.done();
+}
+
+#[test]
+fn a_live_delta_verifies_continuations_before_reusing_bodies() {
+    for paired in [false, true] {
+        let mut mail: Vec<_> = (0..32)
+            .map(|i| mail(&format!("item{i}"), DESK, "Note", "Original."))
+            .collect();
+        let known: Vec<_> = mail.iter().collect();
+        let mut f = Fixture::new(&[INBOX], &known);
+        f.server().paired_reads = paired;
+        f.server().lookups = true;
+        f.expect([holds(INBOX, &known)]);
+        f.settle();
+        let rows: Vec<_> = mail.iter().map(Mail::state).collect();
+        let next = skip(INBOX, "continuation");
+        let start = f.server().calls.len();
+        f.expect([get(delta(INBOX, "1"), partial(&rows[..16], next.clone()))]);
+        f.sync().unwrap();
+        f.restart();
+        // All listing entries still describe the older versions. Only
+        // the by-ID read reveals the two edits in the second half.
+        let edited = [20, 27]; // Cache hits between the two downloads.
+        for i in edited {
+            mail[i].version += 1;
+            mail[i].mime = mail[i].mime.replace("Original.", "Revised.");
+            f.know(&mail[i]);
+        }
+        f.expect([get(next, complete(&rows[16..], delta(INBOX, "2")))]);
+        f.settle();
+        f.done();
+        assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "2")));
+        for i in edited {
+            assert_eq!(
+                f.mailbox(|m| m.message(&mail[i].id)).unwrap().body.trim(),
+                "Revised."
+            );
+        }
+        let server = f.server();
+        let calls = &server.calls[start..];
+        for m in &mail[16..] {
+            assert!(calls.iter().any(|c| c.path() == m.path()));
+        }
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|c| c.path().ends_with("/$value"))
+                .count(),
+            2,
+            "paired {paired}"
+        );
+    }
+}
+
+#[test]
+fn a_slow_front_check_during_a_live_delta_leaves_a_turn_for_archive() {
+    let f = Fixture::new(&[INBOX, ARCHIVE], &[]);
+    f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[])]);
+    f.settle();
+    let saved = skip(INBOX, "saved");
+    f.expect([get(delta(INBOX, "1"), partial(&[], saved.clone()))]);
+    f.sync().unwrap();
+    f.tune(|state| {
+        assert_eq!(state.turn, 1);
+        state.last_inbox_check -= 20;
+    });
+    f.expect([
+        get(listing(INBOX), complete(&[], delta(INBOX, "peek"))),
+        news(ARCHIVE, "1", &[], "2"),
+    ]);
+    f.sync().unwrap();
+    // The head read outlasted the interval. Even a broken continuation
+    // cannot keep Archive waiting behind repeated overdue Inbox requests.
+    f.tune(|state| state.last_inbox_check -= 20);
+    f.server().broken = Some((INBOX, 500, "ErrorInternalServerError"));
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(f.cursor("archive"), Some(delta(ARCHIVE, "2")));
+    assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "1")));
+}
+
+#[test]
 fn explicit_inbox_refresh_borrows_a_live_turn_without_skipping_the_next_folder() {
     let new = mail("fresh", DESK, "Arrived today", "Five seconds later.");
     let f = Fixture::new(&[INBOX, ARCHIVE, FILINGS], &[&new]);

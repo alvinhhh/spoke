@@ -78,7 +78,7 @@ impl<T: Transport> Client<T> {
     ) -> Result<()> {
         self.load_page_ids(page, ids, |id, allow_request| {
             if allow_request {
-                load(id)
+                load(id).map(Some)
             } else {
                 Err(Error::WindowClosed)
             }
@@ -91,7 +91,7 @@ impl<T: Transport> Client<T> {
         &self,
         page: &mut Page,
         ids: &[&str],
-        mut load: impl FnMut(&str, bool) -> Result<Message>,
+        mut load: impl FnMut(&str, bool) -> Result<Option<Message>>,
     ) -> Result<()> {
         let mut budget = Budget::default();
         let mut pending = Pending::default();
@@ -109,7 +109,10 @@ impl<T: Transport> Client<T> {
             let window = self.window.as_ref().filter(|_| index != 0);
             let allow_request =
                 pending.deferred.is_empty() && window.is_none_or(|w| Instant::now() < w.until);
-            let loaded = load(id, allow_request);
+            let Some(loaded) = load(id, allow_request).transpose() else {
+                // An unchanged Inbox item has already been verified.
+                continue;
+            };
             // Even the first lookup can fail repeatedly. Keep the remaining
             // window available to siblings and leave normal sync untouched.
             if self.window.is_some() && matches!(loaded, Err(Error::Server)) {

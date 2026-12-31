@@ -271,7 +271,7 @@ impl<T: Transport> Client<T> {
             return self.download_page(
                 page,
                 &ids,
-                |id| Ok((self.raw_request(id)?, ())),
+                |id| Ok(Some((self.raw_request(id)?, ()))),
                 |id, (), body| self.gmail_body(id, body),
             );
         }

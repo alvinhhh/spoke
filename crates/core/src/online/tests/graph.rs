@@ -320,6 +320,7 @@ struct Server {
     mail: BTreeMap<String, Mail>,
     /// Whether messages can be read by ID or Message-ID at any time.
     lookups: bool,
+    paired_reads: bool,
     /// Requests that fail every time, by a part of their path.
     broken: Option<(&'static str, u16, &'static str)>,
     online: bool,
@@ -424,6 +425,10 @@ fn select(body: &mut Value, fields: &str) {
 
 struct Wire(Arc<Mutex<Server>>);
 impl Transport for Wire {
+    fn concurrent_reads(&self) -> bool {
+        self.0.lock().unwrap().paired_reads
+    }
+
     fn execute(&self, request: WireRequest) -> Reply {
         self.0.lock().unwrap().answer(request)
     }
@@ -450,6 +455,7 @@ impl Fixture {
                 .collect(),
             mail: BTreeMap::new(),
             lookups: false,
+            paired_reads: false,
             broken: None,
             online: true,
             script: VecDeque::new(),

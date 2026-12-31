@@ -46,7 +46,7 @@ impl<T: Transport> Client<T> {
         &self,
         page: &mut Page,
         ids: &[&'a str],
-        mut prepare: impl FnMut(&'a str) -> Result<(Request, C)>,
+        mut prepare: impl FnMut(&'a str) -> Result<Option<(Request, C)>>,
         mut finish: impl FnMut(&'a str, C, Result<Option<Vec<u8>>>) -> Result<Message>,
     ) -> Result<()> {
         let transport = &self.transport;
@@ -61,17 +61,26 @@ impl<T: Transport> Client<T> {
                 }
             });
             let mut budget = Budget::default();
-            let mut ids = ids.iter().copied();
-            while let Some(id) = ids.next() {
-                let (request, context) = match prepare(id) {
+            // A verified cache hit needs neither a body nor an attachment
+            // budget slot. Keep pairing the remaining requests in page order.
+            let mut requests_needed = ids
+                .iter()
+                .copied()
+                .filter_map(|id| prepare(id).transpose().map(|result| (id, result)));
+            while let Some((id, prepared)) = requests_needed.next() {
+                let (request, context) = match prepared {
                     Ok(prepared) => prepared,
                     Err(e) => {
                         budget.add(page, id, Err(e))?;
                         continue;
                     }
                 };
-                let next = if helper.is_ok() { ids.next() } else { None };
-                let Some(other) = next else {
+                let next = if helper.is_ok() {
+                    requests_needed.next()
+                } else {
+                    None
+                };
+                let Some((other, prepared)) = next else {
                     budget.add(
                         page,
                         id,
@@ -79,7 +88,7 @@ impl<T: Transport> Client<T> {
                     )?;
                     continue;
                 };
-                let (ahead, other_context) = match prepare(other) {
+                let (ahead, other_context) = match prepared {
                     Ok(prepared) => prepared,
                     Err(Error::NotFound) => {
                         budget.add(

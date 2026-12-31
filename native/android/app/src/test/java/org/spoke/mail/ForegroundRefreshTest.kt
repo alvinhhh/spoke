@@ -1041,6 +1041,78 @@ class ForegroundRefreshScreenTest {
         }
     }
 
+    @Test fun oneRefreshShowsBothOutlookArrivalsAcrossAnUnchangedPageInTheSelectedInbox() {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        val fake = host.withOutlookSecond()
+        val first = fake.longInbox(NOW - 3600).copy(at = NOW - 60)
+        val last = first.copy(id = "receipt", threadId = "receipt", subject = "Print receipt", at = NOW)
+        val other = first.copy(accountId = "personal", id = "trip", threadId = "trip", subject = "Trip plans")
+        fake.messages += other
+        fake.sync = { id -> SyncResult(false, 0, incomplete = id == "work") }
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            lateinit var vm: Mailbox
+            activity.onActivity {
+                vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!
+                vm.narrow("work")
+            }
+            fun row(mail: Message) = rule.onNode(hasText(mail.subject, substring = true) and hasClickAction())
+            fun checkInbox(head: String) {
+                rule.waitForIdle()
+                assertEquals(Place.Mail, vm.place)
+                assertEquals(Folder.inbox, vm.folder)
+                assertEquals("work", vm.filter)
+                val rows = vm.page!!.rows
+                assertEquals(ThreadKey("work", head), rows.first().key)
+                assertTrue(rows.all { it.accountId == "work" })
+                row(other).assertDoesNotExist()
+            }
+            checkInbox("cached-1")
+            row(first).assertDoesNotExist()
+            val before = fake.operations("sync").size
+            val start = CompletableDeferred<Unit>()
+            val finish = CompletableDeferred<Unit>()
+            var pages = 0
+            var waiting = false
+            host.microsoft.beforeSilent = {
+                when (pages) {
+                    0 -> start.await() // Let the second account take its turn before the first page returns.
+                    2 -> { waiting = true; finish.await() }
+                }
+            }
+            fake.sync = { id ->
+                if (id != "work") SyncResult(false, 0) else when (++pages) {
+                    1 -> { fake.deliver(first); SyncResult(more = true, changed = 1, incomplete = true) }
+                    2 -> SyncResult(more = true, changed = 0, incomplete = true)
+                    3 -> { fake.deliver(last); SyncResult(more = false, changed = 1) }
+                    else -> error("Unexpected fourth Outlook page")
+                }
+            }
+            rule.onNodeWithContentDescription("More").performClick()
+            rule.onNodeWithText("Refresh").performClick()
+            activity.onActivity { start.complete(Unit) }
+            ShadowLooper.idleMainLooper(500, TimeUnit.MILLISECONDS)
+            checkInbox(first.threadId)
+            assertTrue(waiting && vm.sync.refreshing && vm.page!!.incomplete)
+            assertEquals(2, pages)
+            row(first).assertIsDisplayed()
+            row(last).assertDoesNotExist()
+
+            activity.onActivity { finish.complete(Unit) }
+            ShadowLooper.idleMainLooper(500, TimeUnit.MILLISECONDS)
+            checkInbox(last.threadId)
+            row(last).assertIsDisplayed()
+            row(first).assertIsDisplayed()
+            assertFalse(vm.sync.refreshing)
+            assertFalse(vm.page!!.incomplete)
+            assertNull(vm.sync.health.getValue("work").problem)
+            val requests = fake.operations("sync").drop(before)
+            assertEquals(1, requests.count { it["accountId"] == JsonPrimitive("personal") })
+            assertEquals(listOf(JsonPrimitive(true), null, null),
+                requests.filter { it["accountId"] == JsonPrimitive("work") }.map { it["inboxFirst"] })
+        }
+    }
+
     @Test fun aClearedInboxWaitsForOutlookAndCanRecoverWithoutChangingMailboxes() {
         val host = (RuntimeEnvironment.getApplication() as TestApp).host
         val fake = host.withOutlookSecond()

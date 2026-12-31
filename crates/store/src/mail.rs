@@ -927,6 +927,41 @@ impl Mailbox {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The front of an Inbox and its change feed can cover the same arrivals.
+    /// Never let a local edit, a missing body or an unresolved gap count as a hit.
+    pub fn inbox_revisions(
+        &self,
+        ids: &[&str],
+    ) -> Result<std::collections::HashMap<String, spoke_model::InboxRevision>> {
+        let mut stmt = self.db.prepare_cached(
+            "SELECT m.uid,m.tid,m.sent_at,m.unread,m.starred,m.labels,json_extract(m.payload,'$.revision')
+             FROM json_each(?1) AS ids CROSS JOIN messages AS m
+             WHERE m.uid=ids.value AND m.folder='inbox'
+               AND NOT EXISTS(SELECT 1 FROM recheck WHERE uid=m.uid)
+               AND NOT EXISTS(SELECT 1 FROM missing_content WHERE uid=m.uid)
+               AND NOT EXISTS(SELECT 1 FROM changes WHERE uid=m.uid AND status IN ('pending','applying','checking','failed'))",
+        )?;
+        let mut rows = stmt.query([serde_json::to_string(ids)?])?;
+        let mut cached = std::collections::HashMap::new();
+        while let Some(row) = rows.next()? {
+            let revision: String = row.get(6)?;
+            if !revision.is_empty() {
+                cached.insert(
+                    row.get(0)?,
+                    spoke_model::InboxRevision {
+                        thread: row.get(1)?,
+                        at: row.get(2)?,
+                        unread: row.get(3)?,
+                        starred: row.get(4)?,
+                        labels: parse(&row.get::<_, String>(5)?)?,
+                        revision,
+                    },
+                );
+            }
+        }
+        Ok(cached)
+    }
+
     pub fn contains(&self, tid: &str) -> Result<bool> {
         Ok(self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM threads WHERE tid=?1)",

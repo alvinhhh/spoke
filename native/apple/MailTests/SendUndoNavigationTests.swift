@@ -1,4 +1,5 @@
 #if os(macOS)
+import SwiftUI
 import XCTest
 @testable import Spoke
 
@@ -711,6 +712,99 @@ final class SendUndoNavigationTests: XCTestCase {
                         aliases: [], signature: "", sample: false)
         }
         return mail
+    }
+
+    func testManualOutlookRefreshShowsArrivalsAcrossAnUnchangedPage() async throws {
+        let mail = try await outlookInbox()
+        let engine = try XCTUnwrap(mail.engine)
+        let original = mail.rows.map(\.id)
+        let first = try XCTUnwrap(original.first)
+        let second = try XCTUnwrap(original.dropFirst().first { $0.accountId == first.accountId })
+
+        // Keep both arrivals out of the cached inbox until their respective pulls commit.
+        let later: MailReceipt = try await engine.call(
+            .init(op: "mutate", keys: [second], action: .archive), lane: .write)
+        let earlier: MailReceipt = try await engine.call(
+            .init(op: "mutate", keys: [first], action: .archive), lane: .write)
+        try await mail.applyChanges()
+        try await ready { !mail.fetching }
+        XCTAssertEqual(mail.rows.map(\.id), original.filter { $0 != first && $0 != second })
+        XCTAssertEqual(Set(mail.rows.map(\.accountId)), ["work", "personal"])
+
+        // The table offers New mail only when the reader is away from the top.
+        mail.selection = try XCTUnwrap(mail.rows.last?.id)
+        let content = NSHostingView(rootView: ConversationTable(compact: true).environment(mail))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 840, height: 360),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.isRestorable = false
+        window.contentView = content
+        window.orderForLayout()
+        defer { window.close() }
+        func table(in view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            for child in view.subviews {
+                if let scroll = table(in: child) { return scroll }
+            }
+            return nil
+        }
+        try await ready {
+            content.layoutSubtreeIfNeeded()
+            return (table(in: content)?.documentVisibleRect.minY ?? 0) > 0
+        }
+        let scroll = try XCTUnwrap(table(in: content))
+        let document = try XCTUnwrap(scroll.documentView)
+        func showsNewMail() -> Bool {
+            content.layoutSubtreeIfNeeded()
+            return document.subviews.contains {
+                $0 is NSHostingView<NewMailButton> && !$0.isHidden && $0.frame.intersects(scroll.documentVisibleRect)
+            }
+        }
+        XCTAssertFalse(showsNewMail())
+
+        let (unchanged, releaseSecond) = AsyncStream<Void>.makeStream()
+        let (arrival, releaseThird) = AsyncStream<Void>.makeStream()
+        defer {
+            releaseSecond.finish()
+            releaseThird.finish()
+        }
+        var page = 0
+        mail.refresh { _, account, _, store in
+            guard account.id == first.accountId else {
+                return ProviderResult(more: false, changed: 0, incomplete: false)
+            }
+            page += 1
+            switch page {
+            case 1:
+                try await store.perform(.init(op: "undo", receipt: earlier.receipt))
+                return ProviderResult(more: true, changed: 1, incomplete: true)
+            case 2:
+                for await _ in unchanged {}
+                return ProviderResult(more: true, changed: 0, incomplete: true)
+            case 3:
+                for await _ in arrival {}
+                try await store.perform(.init(op: "undo", receipt: later.receipt))
+                return ProviderResult(more: false, changed: 1, incomplete: false)
+            default:
+                XCTFail("Unexpected fourth Outlook page")
+                return ProviderResult(more: false, changed: 0, incomplete: false)
+            }
+        }
+        // The unchanged page can itself trigger a reload. Don't let it mask a late first page.
+        try await ready { !mail.syncing || (page == 2 && mail.rows.first?.id == first && showsNewMail()) }
+        XCTAssertEqual(page, 2)
+        XCTAssertTrue(showsNewMail())
+        releaseSecond.finish()
+
+        try await ready { !mail.syncing || (page == 3 && !mail.fetching) }
+        XCTAssertEqual(page, 3)
+        XCTAssertTrue(mail.syncing)
+        XCTAssertEqual(mail.rows.map(\.id), original.filter { $0 != second })
+        XCTAssertTrue(showsNewMail())
+
+        releaseThird.finish()
+        try await ready { !mail.syncing && !mail.fetching }
+        XCTAssertEqual(mail.rows.map(\.id), original)
     }
 
     func testInboxFirstIsConsumedOncePerMailboxDuringImport() async throws {

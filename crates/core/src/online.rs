@@ -37,7 +37,10 @@ struct Stream {
 }
 impl Stream {
     fn incomplete(&self) -> bool {
-        self.cursor.is_none() || self.next.is_some() || self.failures != 0
+        self.cursor.is_none()
+            || self.next.is_some()
+            || self.failures != 0
+            || (self.folder == "inbox" && self.pending_since.is_some())
     }
 
     /// New mail is still arriving page by page. A first listing also has a
@@ -102,6 +105,9 @@ struct SyncState {
     /// Start time of the most recent front page and work left from that check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     inbox_scan: Option<(i64, spoke_sync::InboxScan)>,
+    /// The OS can stop a wake before the front request returns a page.
+    #[serde(default)]
+    front_pending: bool,
     #[serde(default)]
     head_failures: u8,
     /// A successful continuation says nothing about a failing body in the
@@ -202,8 +208,8 @@ impl SyncState {
     fn check_head(&self, poll: Poll) -> bool {
         let clock = match poll {
             // Check the newest mail even if the last automatic poll was recent.
-            // The next ordinary page still owes the import its saved continuation.
-            Poll::InboxFirst { .. } => return self.importing_inbox(),
+            // The next ordinary page still owes the Inbox its saved continuation.
+            Poll::InboxFirst { .. } => return self.paging_inbox(),
             Poll::Foreground(clock) => clock,
             Poll::Wake
             | Poll::ReceiveOnly(Slot::Inbox | Slot::Live | Slot::AfterRotation)
@@ -218,13 +224,15 @@ impl SyncState {
         !self.resume_import
             && (self.inbox_due(clock)
                 || (self.inbox_scan.is_some() && self.inbox_failures(poll) == 0))
-            && self.importing_inbox()
+            && self.paging_inbox()
     }
 
-    fn importing_inbox(&self) -> bool {
-        self.streams.iter().any(|stream| {
-            stream.folder == "inbox" && stream.cursor.is_none() && stream.next.is_some()
-        })
+    fn paging_inbox(&self) -> bool {
+        // A saved nextLink can belong to the first import or to a later
+        // batch of changes. Neither can see arrivals after the batch began.
+        self.streams
+            .iter()
+            .any(|stream| stream.folder == "inbox" && stream.next.is_some())
     }
 
     fn discovery_due(&self, clock: i64) -> bool {
@@ -262,7 +270,9 @@ impl SyncState {
         let slot = match poll {
             Poll::InboxFirst { .. } | Poll::Wake => Slot::Inbox,
             Poll::Continue(slot) | Poll::ReceiveOnly(slot) => slot,
-            Poll::Foreground(time) if self.inbox_due(time) => Slot::Inbox,
+            // A slow front read may already have consumed the full interval.
+            // Give the saved rotation a page even if Inbox is due again.
+            Poll::Foreground(time) if !self.resume_import && self.inbox_due(time) => Slot::Inbox,
             Poll::Foreground(_) => Slot::Rotation,
         };
         match slot {
@@ -970,7 +980,7 @@ impl Engine {
                 ..Default::default()
             });
         } else if graph && cursor.check_head(poll) {
-            // A nextLink walks into the past. Check the front of the Inbox
+            // A nextLink continues an earlier request. Check the newest mail
             // separately, without replacing the continuation or rotating folders.
             let clock = now();
             let fresh = cursor.front_due(poll);
@@ -986,7 +996,8 @@ impl Engine {
             if at_front && !retrying_gap {
                 cursor.last_inbox_check = clock;
             }
-            // Preserve the turn even if the OS suspends the app during the read.
+            // A saved continuation cannot satisfy a refresh interrupted here.
+            cursor.front_pending |= at_front;
             self.lock()?.store.mailbox(id)?.set("sync", &cursor)?;
             let checked = match &cursor.inbox_scan {
                 Some((when, scan)) if !scan.at_front() => *when,
@@ -1072,8 +1083,23 @@ impl Engine {
             }
             if at_front {
                 cursor.front_failures = 0;
+                cursor.front_pending = false;
             }
-            if scan.pending() {
+            if cursor.inbox_head.is_empty()
+                && cursor.inbox_oldest.is_none()
+                && scan.advanced_past_replay()
+                && (page.messages.is_empty()
+                    || cursor
+                        .streams
+                        .iter()
+                        .any(|s| s.folder == "inbox" && s.cursor.is_none()))
+            {
+                // Leave history to the initial import. For an established
+                // Inbox, follow new arrivals until a whole page is cached.
+                // Neither case proves the next delta has no more arrivals.
+                cursor.front_pending = true;
+                cursor.inbox_scan = None;
+            } else if scan.pending() {
                 cursor.inbox_scan = Some((checked, scan));
             } else {
                 cursor.inbox_checked_at = Some(checked);
@@ -1148,14 +1174,12 @@ impl Engine {
         // A continuation may have only a fraction of a second left. It can
         // finish a history page but mustn't use up the next full attempt.
         if cursor.resume_import
-            && cursor.streams[i].folder == "inbox"
-            && matches!(
-                poll,
-                Poll::Foreground(_)
-                    | Poll::InboxFirst { .. }
-                    | Poll::Wake
-                    | Poll::ReceiveOnly(Slot::Inbox)
-            )
+            && (matches!(poll, Poll::Foreground(_))
+                || (cursor.streams[i].folder == "inbox"
+                    && matches!(
+                        poll,
+                        Poll::InboxFirst { .. } | Poll::Wake | Poll::ReceiveOnly(Slot::Inbox)
+                    )))
         {
             cursor.resume_import = false;
             self.lock()?.store.mailbox(id)?.set("sync", &cursor)?;
@@ -1208,7 +1232,15 @@ impl Engine {
         };
         let first_listing = graph && stream.cursor.is_none() && stream.next.is_none();
         let fetched = if let Some(anchor) = stream.cursor.as_deref() {
-            client.changes(&stream.folder, Some(anchor), stream.next.as_deref(), limit)
+            if graph && stream.folder == "inbox" {
+                client.graph_inbox_changes_cached(anchor, stream.next.as_deref(), limit, &|ids| {
+                    self.lock()
+                        .and_then(|state| Ok(state.store.mailbox(id)?.inbox_revisions(ids)?))
+                        .unwrap_or_default()
+                })
+            } else {
+                client.changes(&stream.folder, Some(anchor), stream.next.as_deref(), limit)
+            }
         } else {
             client.backfill(&stream.folder, stream.next.as_deref(), limit)
         };
@@ -1226,7 +1258,9 @@ impl Engine {
                 .set("retryAfter", &delivery::retry_at(*err))?;
         }
         check(cancel)?;
-        if stream.folder == "inbox" && (stream.next.is_none() || stream.cursor.is_some()) {
+        // Only a new request can restart the polling interval. Following
+        // a saved page every few seconds must not postpone new arrivals.
+        if stream.folder == "inbox" && stream.next.is_none() {
             cursor.last_inbox_check = now();
         }
         // Only successful pages and handled errors save this new state.
@@ -1305,8 +1339,17 @@ impl Engine {
         }
         // Listing starts with the newest messages. Later pages only fetch
         // older mail. A change feed catches up on its final page instead.
+        // A completed older feed supersedes the scan's links but not its
+        // unseen messages. Ask from the new anchor before reporting success.
+        if stream.folder == "inbox"
+            && stream.next.is_some()
+            && page.next.is_none()
+            && (cursor.inbox_scan.is_some() || cursor.front_pending)
+        {
+            stream.pending_since = Some(now());
+        }
         let checked = if stream.cursor.is_some() {
-            page.next.is_none()
+            page.next.is_none() && stream.pending_since.is_none()
         } else {
             stream.next.is_none()
         };
@@ -1315,6 +1358,9 @@ impl Engine {
         }
         if stream.folder == "inbox" {
             cursor.resume_import = false;
+        }
+        if stream.folder == "inbox" && (stream.next.is_none() || page.next.is_none()) {
+            cursor.front_pending = false;
         }
         if first_listing && stream.folder == "inbox" {
             cursor.inbox_ties_checked = None;

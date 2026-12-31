@@ -14,6 +14,7 @@ internal static class SyncScheduleTests
         await SuspendedMailbox(outlook, gmail, duringSync: true);
         await SelectedRefresh(gmail, outlook);
         await InboxPages(outlook);
+        await OutlookRefreshAcrossEmptyPage(gmail, outlook);
         await InboxAfterReconnect(outlook);
         await RefreshOneMailbox(gmail, outlook);
         await ReplacedLogin(outlook);
@@ -195,6 +196,70 @@ internal static class SyncScheduleTests
         await Run();
         await Run();
         CheckInboxFirst(engine, other, false, false, false, true, false, false);
+    }
+
+    private static async Task OutlookRefreshAcrossEmptyPage(Account gmail, Account outlook)
+    {
+        Account[] accounts = [gmail, outlook];
+        var dispatcher = SynchronizationContext.Current;
+        var clock = new Clock(1_800_000_000);
+        Row cached = new(outlook.Id, "cached", "Lee", "Agenda", "", clock.Now - 3, false, false, 1, false, "", "", "inbox");
+        var other = cached with { AccountId = gmail.Id, At = clock.Now - 2 };
+        var first = cached with { ThreadId = "first", At = clock.Now - 1 };
+        var last = cached with { ThreadId = "last", At = clock.Now };
+        MailPage inbox = new([other, cached], false, false, false, 1);
+        int page = 0;
+        var third = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var engine = new Recorder(new Script()
+            .On("list", _ => inbox)
+            .On("sync", request =>
+            {
+                if (request.GetProperty("accountId").GetString() != outlook.Id) return new SyncPage(false, 0);
+                if (++page == 2) return new SyncPage(true, 0);
+                if (page == 3)
+                {
+                    third.TrySetResult();
+                    if (!release.Wait(TimeSpan.FromSeconds(15))) throw new TimeoutException();
+                }
+                inbox = inbox with { Rows = [page == 1 ? first : last, .. inbox.Rows], Version = inbox.Version + 1 };
+                return new SyncPage(page == 1, 1);
+            })
+            .On("deliverySchedule", _ => new Dictionary<string, long>())
+            .On("status", _ => new MailStatus(0, false, false, false, 0, null)));
+        await using var mail = new Mail(engine);
+        var pump = new SyncPump(mail, (account, _) => Task.FromResult("token " + account.Id), clock);
+        List<Row> shown = [.. (await mail.List()).Rows];
+        That(shown.SequenceEqual([other, cached]), "The unified Inbox starts with both cached conversations");
+        List<int> updates = [];
+        bool onDispatcher = true;
+        pump.RequestRefresh(accounts);
+        var run = pump.Run(accounts, async () =>
+        {
+            var next = await mail.List();
+            onDispatcher &= SynchronizationContext.Current == dispatcher;
+            Listing.Update(shown, next.Rows, row => row.Key, (a, b) => a == b);
+            updates.Add(page);
+        }, default);
+        try
+        {
+            await third.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            That(!run.IsCompleted && pump.CheckingMailbox(outlook) && updates.SequenceEqual([1]) &&
+                shown.SequenceEqual([first, other, cached]),
+                "Page one reaches the Inbox before page three returns and the empty second page adds no update");
+        }
+        finally
+        {
+            release.Set();
+            await run.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        That(onDispatcher && updates.SequenceEqual([1, 3]) && shown.SequenceEqual([last, first, other, cached]),
+            "One refresh displays both Outlook arrivals on the dispatcher and preserves both accounts' cached rows");
+        CheckInboxFirst(engine, outlook, true, false, false);
+        CheckInboxFirst(engine, gmail, false);
+        That(engine.Calls.Where(c => c.Op == "sync").All(c =>
+            c.Request.GetProperty("token").GetString() == "token " + c.Request.GetProperty("accountId").GetString()),
+            "Each page uses the credentials of its own mailbox");
     }
 
     private static async Task SuspendedMailbox(Account slow, Account ready, bool duringSync)

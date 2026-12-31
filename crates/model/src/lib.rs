@@ -117,6 +117,16 @@ pub struct Message {
     pub revision: String,
 }
 
+/// Complete cached Inbox state used to avoid downloading an unchanged body.
+pub struct InboxRevision {
+    pub thread: String,
+    pub revision: String,
+    pub at: i64,
+    pub unread: bool,
+    pub starred: bool,
+    pub labels: Vec<String>,
+}
+
 impl Message {
     pub fn is_unsent(&self) -> bool {
         self.folder.eq_ignore_ascii_case("drafts") || self.folder.eq_ignore_ascii_case("outbox")

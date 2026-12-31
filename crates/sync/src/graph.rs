@@ -142,6 +142,16 @@ impl InboxScan {
         self.current.pending()
     }
 
+    /// The next link leads beyond a page we finished for the first time.
+    /// A parallel front check or replay can yield no new messages while the
+    /// gap that prompted the walk is still ahead.
+    pub fn advanced_past_replay(&self) -> bool {
+        !self.rechecked
+            && self.current.next.is_some()
+            && self.current.read.is_empty()
+            && self.current.pages > self.current.replay_through
+    }
+
     pub fn take_arrivals(&mut self) -> Option<Self> {
         self.arrivals.take().map(|current| {
             let mut scan = Self {
@@ -178,6 +188,13 @@ impl InboxScan {
         }
         read.append(&mut self.prefetched);
         self.current.read = read;
+        // Scans saved before we counted pages still have their first link.
+        let covered = self
+            .current
+            .pages
+            .max(u32::from(self.current.next.is_some()));
+        self.current.replay_through = self.current.replay_through.max(covered);
+        self.current.pages = 0;
         self.current.next = None;
         self.rechecked = false;
     }
@@ -197,6 +214,11 @@ struct InboxWindow {
     tie_at: Option<i64>,
     #[serde(skip)]
     check_unchanged: bool,
+    // Track only the depth reached, never a growing list of bodies or links.
+    #[serde(default)]
+    pages: u32,
+    #[serde(default)]
+    replay_through: u32,
     read: Vec<String>,
     next: Option<String>,
 }
@@ -204,6 +226,13 @@ struct InboxWindow {
 /// Cached bodies are an optimization, not a boundary for the listing.
 /// Only IDs in the previous window can tell us where to stop.
 type InboxCache<'a> = &'a dyn Fn(&[&str]) -> HashSet<String>;
+
+type RevisionCache<'a> = &'a dyn Fn(&[&str]) -> HashMap<String, spoke_model::InboxRevision>;
+
+enum InboxRead<'a> {
+    Head(InboxPage<'a>),
+    Changes(RevisionCache<'a>),
+}
 
 struct InboxPage<'a> {
     known: &'a [String],
@@ -329,7 +358,9 @@ impl InboxWindow {
         }
         let read: HashSet<_> = self.read.iter().map(String::as_str).collect();
         ids.retain(|id| !previous.contains(id) && !read.contains(id));
-        if self.tie_at.is_some() && !ids.is_empty() {
+        // An established feed drops its listing boundary between rounds.
+        // Do not download the entire first page again to find one arrival.
+        if (self.tie_at.is_some() || previous.is_empty()) && !ids.is_empty() {
             let stored = cached(ids);
             ids.retain(|id| !stored.contains(*id));
         }
@@ -339,11 +370,16 @@ impl InboxWindow {
             self.read.extend(ids.iter().map(|id| id.to_string()));
         } else {
             self.read.clear();
-            self.next = if overlap || (previous.is_empty() && self.oldest.is_none()) {
+            // A fresh scan without a prior boundary can still have unseen
+            // arrivals on the next page. Only an actual overlap ends the walk.
+            self.next = if overlap {
                 None
             } else {
                 next.map(str::to_owned)
             };
+            if self.next.is_some() {
+                self.pages = self.pages.saturating_add(1);
+            }
             // A fast check can stop at a known row on a later page. Until
             // then, a concurrent arrival check must use the actual front,
             // leaving the intervening messages for this walk to read.
@@ -357,6 +393,19 @@ impl InboxWindow {
             }
         }
     }
+}
+
+fn same_revision(item: &Value, cached: &spoke_model::InboxRevision) -> bool {
+    item["changeKey"] == cached.revision
+        && item["conversationId"] == cached.thread
+        && received_at(item) == Some(cached.at)
+        && item["isRead"].as_bool() == Some(!cached.unread)
+        && item["flag"]["flagStatus"]
+            .as_str()
+            .is_some_and(|flag| (flag == "flagged") == cached.starred)
+        && item["bccRecipients"].as_array().is_some_and(Vec::is_empty)
+        && !cached.labels.iter().any(|label| label == BODY_UNAVAILABLE)
+        && categories(item).is_ok_and(|labels| labels == cached.labels)
 }
 
 fn received_at(item: &Value) -> Option<i64> {
@@ -959,8 +1008,13 @@ impl<T: Transport> Client<T> {
         next: Option<&str>,
         listing: Listing,
         limit: u16,
-        head_cache: Option<InboxPage<'_>>,
+        read: Option<InboxRead<'_>>,
     ) -> Result<(Page, usize)> {
+        let (head_cache, revisions) = match read {
+            Some(InboxRead::Head(cache)) => (Some(cache), None),
+            Some(InboxRead::Changes(cache)) => (None, Some(cache)),
+            None => (None, None),
+        };
         let delta = matches!(listing, Listing::Delta(_) | Listing::DeltaContinuation);
         let head_rows = head_cache.as_ref().map(|_| INBOX_HEAD_ROWS);
         // Later pages can repeat an ID with state from before a move or deletion.
@@ -1076,50 +1130,68 @@ impl<T: Transport> Client<T> {
                     && STATE.iter().all(|field| item.get(field).is_some())
             })
         };
-        if delta && self.can_pair_reads(ids.len()) {
+        // Read the local state once per page. A move, conflicting duplicate
+        // or continuation must still be resolved by immutable ID *before*
+        // comparing versions. The earlier listing might be out of date.
+        let cached = revisions
+            .filter(|_| !ids.is_empty())
+            .map(|read| read(&ids))
+            .unwrap_or_default();
+        let resolve = |id: &str| {
             use std::borrow::Cow;
+            let item = match current_item(id) {
+                Some(item) => Cow::Borrowed(item),
+                None => Cow::Owned(self.graph_meta(id, FIELDS)?),
+            };
+            let folder = self.visible_folder(required(&item, "parentFolderId")?)?;
+            if folder == "inbox" && cached.get(id).is_some_and(|old| same_revision(&item, old)) {
+                return Ok(None);
+            }
+            Ok(Some((item, folder)))
+        };
+        if delta && self.can_pair_reads(ids.len()) {
             self.download_page(
                 &mut page,
                 &ids,
                 |id| {
-                    let item = match current_item(id) {
-                        Some(item) => Cow::Borrowed(item),
-                        None => Cow::Owned(self.graph_meta(id, FIELDS)?),
+                    let Some(context) = resolve(id)? else {
+                        return Ok(None);
                     };
-                    let folder = self.visible_folder(required(&item, "parentFolderId")?)?;
                     let request = self.request(Method::GET, &["messages", id, "$value"])?;
-                    Ok((request, (item, folder)))
+                    Ok(Some((request, context)))
                 },
                 |_, (item, folder), body| self.hydrate_body(&item, folder, false, body),
             )?;
         } else {
             let mut resolved = HashMap::<&str, String>::new();
             self.load_page_ids(&mut page, &ids, |id, allow_request| {
+                if delta {
+                    if !allow_request {
+                        return Err(Error::WindowClosed);
+                    }
+                    return resolve(id)?
+                        .map(|(item, folder)| self.hydrate(&item, folder, false))
+                        .transpose();
+                }
                 if let Some(item) = current_item(id) {
                     let parent = required(item, "parentFolderId")?;
                     if !allow_request {
                         // The response already holds the envelope. Only reuse a
                         // folder we've checked for visibility on this very page.
-                        if !delta
-                            && ENVELOPE.split(',').any(|key| item.get(key).is_some())
+                        if ENVELOPE.split(',').any(|key| item.get(key).is_some())
                             && let Some(folder) = resolved.get(parent)
                         {
-                            return self.assemble_message(
-                                item,
-                                folder.clone(),
-                                Self::envelope(item),
-                                false,
-                            );
+                            return self
+                                .assemble_message(item, folder.clone(), Self::envelope(item), false)
+                                .map(Some);
                         }
                         return Err(Error::WindowClosed);
                     }
                     let folder = self.visible_folder(parent)?;
-                    if !delta {
-                        resolved.insert(parent, folder.clone());
-                    }
-                    self.hydrate(item, folder, !delta)
+                    resolved.insert(parent, folder.clone());
+                    self.hydrate(item, folder, true).map(Some)
                 } else if allow_request {
-                    self.message_by_id(id, !delta)
+                    self.message_by_id(id, true).map(Some)
                 } else {
                     Err(Error::WindowClosed)
                 }
@@ -1240,15 +1312,35 @@ impl<T: Transport> Client<T> {
             None,
             next.as_deref(),
             limit.clamp(1, 100),
-            Some(InboxPage {
+            Some(InboxRead::Head(InboxPage {
                 known,
                 window,
                 cached,
-            }),
+            })),
         )?;
         page.next = None;
         page.cursor = None;
         Ok(page)
+    }
+
+    /// A new change round can replay recent arrivals already saved by a front check.
+    pub fn graph_inbox_changes_cached(
+        &self,
+        anchor: &str,
+        next: Option<&str>,
+        limit: u16,
+        cached: RevisionCache<'_>,
+    ) -> Result<Page> {
+        if self.account.provider != Provider::Graph {
+            return Err(Error::Unsupported);
+        }
+        self.graph_delta_page(
+            "inbox",
+            Some(anchor),
+            next,
+            limit.clamp(1, 100),
+            Some(InboxRead::Changes(cached)),
+        )
     }
 
     fn graph_delta_page(
@@ -1257,7 +1349,7 @@ impl<T: Transport> Client<T> {
         cursor: Option<&str>,
         next: Option<&str>,
         limit: u16,
-        head_cache: Option<InboxPage<'_>>,
+        read: Option<InboxRead<'_>>,
     ) -> Result<Page> {
         let id = self.resolve_folder(folder)?;
         self.cache_folder(&id, &id)?;
@@ -1270,7 +1362,7 @@ impl<T: Transport> Client<T> {
         } else {
             Listing::Delta(id)
         };
-        let (page, _) = self.graph_page(req, next.or(cursor), listing, limit, head_cache)?;
+        let (page, _) = self.graph_page(req, next.or(cursor), listing, limit, read)?;
         Ok(page)
     }
 

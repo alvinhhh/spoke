@@ -336,7 +336,7 @@ final class Workspace {
 
     var addressChanges = [String: AddressChange]()
 
-    struct SyncIssue {
+    struct SyncIssue: Equatable {
         let account: MailAccount
         let message: String
     }
@@ -361,6 +361,42 @@ final class Workspace {
     }
 
     var visibleSyncIssue: SyncIssue? { visibleSyncIssues.first }
+
+    enum InboxRecovery: String {
+        case retry = "Retry"
+        case checking = "Checking…"
+        case signIn = "Sign in"
+        case settings = "Accounts"
+
+        func label(for account: MailAccount) -> String {
+            switch self {
+            case .retry: "Retry checking \(account.email)"
+            case .checking: "Checking \(account.email)"
+            case .signIn: account.reconnectLabel
+            case .settings: "Account settings for \(account.shortName)"
+            }
+        }
+    }
+
+    func inboxRecovery(for issue: SyncIssue) -> InboxRecovery {
+        let account = issue.account
+        guard connected, !isDemo, sheet == nil, !account.sample, isCurrent(account) else { return .settings }
+        if canRenewInbox(account) { return .signIn }
+        guard issue.message == MailFailure(code: "offline").errorDescription else { return .settings }
+        if checkingInbox(account) { return .checking }
+        return canRefresh(account) && !signingIn ? .retry : .settings
+    }
+
+    func recoverInbox(_ issue: SyncIssue, with action: InboxRecovery, pull: MailPull? = nil) {
+        // A sync or account switch can change the warning while the button is pressed.
+        guard sheet == nil, visibleSyncIssues == [issue], inboxRecovery(for: issue) == action else { return }
+        switch action {
+        case .retry: refresh(only: [issue.account.id], pull: pull)
+        case .signIn: renewInbox(issue.account)
+        case .settings: openSyncSettings(issue)
+        case .checking: break
+        }
+    }
 
     private(set) var syncSettingsAccount: String?
 
@@ -1140,7 +1176,7 @@ final class Workspace {
                     // Reauthorizing another inbox must leave the current view and search alone.
                     guard existing.id == account.id, existing.provider == account.provider,
                           isCurrent(account), !account.sample else { throw MailFailure(code: "wrongAccount") }
-                    refresh(only: [account.id], intent: .automatic)
+                    refresh(only: [account.id])
                 } else {
                     sheet = nil
                     navigate(.inbox, account: account.id)

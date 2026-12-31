@@ -50,6 +50,7 @@ internal sealed partial class Workspace
     };
     private readonly StackPanel notes = new() { Spacing = 4 }, strip = new() { Orientation = Orientation.Horizontal };
     private readonly TextBlock coverage = Theme.Text("", Theme.Secondary), syncNote = Theme.Text("", Theme.Secondary);
+    private Flow syncRow = null!;
     private readonly TextBlock providerNote = Theme.Text("", Theme.Secondary);
     private (Location Place, MailPage? Page)? coverageResult;
     private Button inboxLink = null!, newMail = null!;
@@ -140,11 +141,14 @@ internal sealed partial class Workspace
             if (change.NewSize.Width != change.PreviousSize.Width) ArrangeList();
         };
         AutomationProperties.SetName(listPane, "Conversations");
+        syncRow = Line(syncNote);
+        syncRow.Visibility = Visibility.Collapsed;
+        syncNote.VerticalAlignment = VerticalAlignment.Center;
         foreach (var note in new[] { coverage, providerNote, syncNote })
         {
             SetNote(note, "");
             AutomationProperties.SetLiveSetting(note, AutomationLiveSetting.Polite);
-            notes.Children.Add(note);
+            notes.Children.Add(note == syncNote ? syncRow : note);
         }
         inboxLink = Action("", FollowEmptyLink, quiet: true);
         inboxLink.AllowFocusWhenDisabled = true;

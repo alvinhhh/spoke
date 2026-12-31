@@ -17,6 +17,7 @@ internal static class SyncScheduleTests
         await OutlookRefreshAcrossEmptyPage(gmail, outlook);
         await InboxAfterReconnect(outlook);
         await RefreshOneMailbox(gmail, outlook);
+        await InboxNotice(gmail, outlook);
         await ReplacedLogin(outlook);
         await ConfirmedAddress(outlook, gmail);
         await RefreshDuringFollowUp(gmail, outlook, refresh: outlook);
@@ -453,6 +454,109 @@ internal static class SyncScheduleTests
         await Run();
         That(pump.PausedUntil(outlook.Id) == null && reads.Count(id => id == outlook.Id) == 1,
             "The queued refresh runs once when the pause ends");
+    }
+
+    private static async Task InboxNotice(Account gmail, Account outlook)
+    {
+        var clock = new Clock(1_800_000_000);
+        var status = new MailStatus(0, false, false, false, 0, null);
+        Account[] accounts = [gmail, outlook];
+        string? problem = "offline", other = null;
+        var engine = new Recorder(new Script()
+            .On("sync", r => (r.GetProperty("accountId").GetString() == outlook.Id ? problem : other) is string code
+                ? throw new MailException(code) : new SyncPage(false, 0))
+            .On("deliverySchedule", _ => new Dictionary<string, long>())
+            .On("status", _ => status));
+        await using var mail = new Mail(engine);
+        TaskCompletionSource<string>? slow = null;
+        var pump = new SyncPump(mail, (account, ct) => account == gmail && slow != null
+            ? slow.Task.WaitAsync(ct) : Task.FromResult("fixture"), clock);
+        bool configured = true;
+        var signIns = new List<Account>();
+        Task Tick() => pump.Run(accounts, () => Task.CompletedTask, default);
+        Task Reconnect(Account account) { signIns.Add(account); return Task.CompletedTask; }
+        (string Text, SyncPump.InboxAction? Action) Notice() => pump.InboxNotice(accounts, _ => configured);
+        Task Click(SyncPump.InboxAction action) => action.Run(pump, accounts, Tick, Reconnect);
+
+        await Tick();
+        engine.Clear();
+        var retry = Notice().Action ?? throw new Exception("Missing Retry");
+        That(retry.Label == "Retry" && retry.Name.Contains(outlook.Email) &&
+            Notice().Text == $"{outlook.Email}: {new MailException("offline").Message}",
+            "All accounts shows one warning for offline Outlook alongside healthy Gmail");
+        await retry.Run(new SyncPump(mail, (_, _) => Task.FromResult("fixture")), accounts, Tick, Reconnect);
+        await retry.Run(pump, [gmail], Tick, Reconnect);
+        await retry.Run(pump, [gmail, outlook with { }], Tick, Reconnect);
+        configured = false;
+        await Click(retry);
+        That(Notice().Action == null && engine.Calls.Length == 0 && !pump.CheckingMailbox(outlook),
+            "An old store, removed or replaced mailbox and unavailable provider cannot request a retry");
+
+        configured = true;
+        problem = "unauthorized";
+        await Click(retry);
+        await Click(retry);
+        CheckInboxFirst(engine, outlook, true);
+        That(engine.Count("sync") == 1 && signIns.Count == 0, "Retry targets only Outlook and cannot become a sign-in");
+        var signIn = Notice().Action ?? throw new Exception("Missing sign-in");
+        await Click(signIn);
+        That(signIn.Label == "Sign in" && signIn.Name.Contains(outlook.Email) &&
+            signIns.Count == 1 && ReferenceEquals(signIns.Single(), outlook), "Sign in reconnects the original account");
+        configured = false;
+        await Click(signIn);
+        That(Notice().Action == null && signIns.Count == 1, "Sign in needs a configured provider at click time");
+        configured = true;
+        pump.RequestMailbox(outlook);
+        await Click(signIn);
+        That(Notice().Action == null && signIns.Count == 1, "A pending check takes priority over the previous error");
+
+        other = "offline";
+        pump.Request();
+        await Tick();
+        await Click(signIn);
+        That(Notice().Text.Split('\n').Length == 2 && Notice().Action == null && signIns.Count == 1,
+            "A second warning leaves both messages without a shared action");
+        other = null;
+        status = status with { AddressChange = new(outlook.Id, outlook.Email, "new@example.org", "review", clock.Now + 60) };
+        pump.Request();
+        await Tick();
+        await Click(signIn);
+        That(Notice().Action == null && signIns.Count == 1, "A pending address review stays in Settings");
+        status = status with { AddressChange = null, RetryAfter = clock.Now + 45 };
+        pump.RequestMailbox(outlook);
+        await Tick();
+        await Click(signIn);
+        That(Notice().Text.Contains("wait until") && Notice().Action == null && signIns.Count == 1,
+            "The provider pause replaces the action");
+        clock.Now += 45;
+        problem = null;
+        status = status with { RetryAfter = null };
+        await Tick();
+        await Click(signIn);
+        That(Notice() == ("", null) && signIns.Count == 1, "Recovery retires the warning and its action");
+
+        problem = "offline";
+        pump.RequestMailbox(outlook);
+        await Tick();
+        var updated = new TaskCompletionSource<string?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        pump.MailboxChecked += id =>
+        {
+            if (id == outlook.Id) updated.TrySetResult(Notice().Action?.Label);
+        };
+        slow = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        problem = "unauthorized";
+        pump.Request();
+        var running = Tick();
+        try
+        {
+            var label = await updated.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            That(!running.IsCompleted && label == "Sign in", "Show Sign in as soon as Outlook finishes, while Gmail is still pending");
+        }
+        finally
+        {
+            slow.TrySetResult("fixture");
+            await running;
+        }
     }
 
     private static async Task ConfirmedAddress(Account work, Account home)

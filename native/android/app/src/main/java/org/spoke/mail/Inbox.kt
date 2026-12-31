@@ -169,7 +169,7 @@ internal class HeldPlace(private val list: LazyListState) {
         }
     }, bottomBar = {
         if (selecting) SelectionActions(vm)
-        else if (recovery != null) InboxRecovery(vm, recovery, clock)
+        else if (recovery != null && !vm.searching) InboxRecovery(vm, recovery, clock)
         // A long warning must leave the Outbox's retry and cancel controls reachable.
         else if (inOutbox && messages.currentSnackbarData != null) SnackbarHost(messages, Modifier.navigationBarsPadding())
     }, floatingActionButton = {
@@ -260,7 +260,11 @@ internal class HeldPlace(private val list: LazyListState) {
     }
     LazyColumn(placed.fillMaxSize(), list, contentPadding = listPadding) {
         if (notes.isNotEmpty()) item("notes") { Notes(notes) }
-        if (vm.terms.isNotEmpty()) item("search") { SearchTools(vm) }
+        if (vm.terms.isNotEmpty()) item("search") {
+            // Share the filters' scroll position so a late failure stays visible above the keyboard.
+            if (vm.searching && recovery != null) InboxRecovery(vm, recovery, clock)
+            SearchTools(vm)
+        }
         // Keep keyed rows stable. Sliding neighbors would obscure a message restored by Undo.
         sections.entries.forEachIndexed { index, (title, group) ->
             item(sectionKey(title), "section") {
@@ -663,15 +667,19 @@ private fun Account.switcherProvider(name: String): String? {
 
 // Keep one recovery action in reach without moving the first visible message.
 private fun Mailbox.inboxRecovery(): Account? {
-    if (place != Place.Mail || folder != Folder.inbox || selected != null || searching) return null
-    val empty = page?.rows?.isEmpty() ?: return null
-    if (empty && (unreadOnly || terms.isNotEmpty() || listProblem != null)) return null
+    if (place != Place.Mail || folder != Folder.inbox || selected != null) return null
+    if (searching) {
+        if (terms.isEmpty()) return null
+    } else {
+        val empty = page?.rows?.isEmpty() ?: return null
+        if (empty && (unreadOnly || terms.isNotEmpty() || listProblem != null)) return null
+    }
     var retry: Account? = null
     for (account in accounts) {
         if (account.sample || filter != null && filter != account.id) continue
-        when (val problem = sync.health[account.id]?.refreshProblem) {
+        when (sync.health[account.id]?.refreshProblem) {
             "unauthorized" -> if (!account.provider.standard && available(account.provider)) return account
-            "offline", "unavailable" -> if (retry == null && (empty || problem == "offline")) retry = account
+            "offline", "unavailable" -> if (retry == null) retry = account
         }
     }
     return retry
@@ -681,13 +689,14 @@ private fun Mailbox.inboxRecovery(): Account? {
     val health = vm.sync.health[account.id] ?: return
     val status = health.status
     val previous = remember(clock, status, vm.minute) { clock.lastSync(status?.lastSyncedAt, vm.now(), status?.inboxCheckedAt) }
-    val name = vm.listAccountName(account.id)
+    val name = if (vm.searching) account.email else vm.listAccountName(account.id)
     val activity = LocalActivity.current
     val refreshing = account.id in vm.sync.refreshingAccounts
     val expired = health.refreshProblem == "unauthorized"
     val action = if (refreshing) "Refreshing…" else if (expired) "Sign in again" else "Refresh"
+    fun ready() = vm.signingIn == null && vm.sync.canRefresh(account) && (!expired || activity != null)
     Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
-        Box(Modifier.navigationBarsPadding()) {
+        Box(if (vm.searching) Modifier else Modifier.navigationBarsPadding()) {
             val pending = vm.signingIn
             if (pending != null) SignInProgress(vm, pending)
             else Line(when {
@@ -696,8 +705,10 @@ private fun Mailbox.inboxRecovery(): Account? {
                 else -> "$name: Couldn’t refresh Inbox."
             }, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, detail = previous, inset = ListEdge, trailing = {
                 TextButton(onClick = {
+                    if (!ready() || vm.inboxRecovery() !== account ||
+                        vm.sync.health[account.id]?.refreshProblem != health.refreshProblem) return@TextButton
                     if (expired) activity?.let { vm.signIn(it, account.provider, account) } else vm.sync.refreshAccount(account)
-                }, enabled = !refreshing && if (expired) activity != null else vm.sync.canRefresh(account),
+                }, enabled = ready(),
                     modifier = Modifier.maxShare(0.42f).semantics {
                         contentDescription = if (expired && !refreshing) "Sign in again to $name" else "$action $name"
                     }) { Text(action) }

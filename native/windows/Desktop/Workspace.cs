@@ -528,17 +528,30 @@ internal sealed partial class Workspace : Window
         if (mail == null || sample || accounts.Length == 0 || pump.Running) return;
         var current = pump;
         var before = current.Revision;
+        void Checking()
+        {
+            if (current == pump && !closing && syncRow.Visibility == Visibility.Visible) ShowSync();
+        }
         void Checked(string accountId)
         {
-            if (current == pump && !closing && !MailShown) refreshMailboxSettings?.Invoke(accountId);
+            if (current != pump || closing) return;
+            // A slow second mailbox must not leave the previous Retry on screen.
+            ShowSync();
+            if (!MailShown) refreshMailboxSettings?.Invoke(accountId);
         }
+        current.Started += Checking;
         current.MailboxChecked += Checked;
         try { await current.Run(accounts, () => Run(async () => { CheckAlerts(); await ReloadAfterSync(); }), work.Token); }
-        finally { current.MailboxChecked -= Checked; }
-        // Most ticks only check the delivery schedule. Leave even an empty Inbox alone then.
-        if (current == pump && !current.Running && current.Revision != before)
+        finally
         {
-            ShowSync();
+            current.Started -= Checking;
+            current.MailboxChecked -= Checked;
+        }
+        if (current == pump && !current.Running)
+        {
+            // Even an idle tick can rebind a displayed warning after a signature edit.
+            if (current.Revision != before || syncRow.Visibility == Visibility.Visible) ShowSync();
+            if (current.Revision == before) return;
             if (!closing && !MailShown) refreshMailboxSettings?.Invoke(null);
             // The last change callback runs before the pump settles its status.
             // Even a page with no changed rows can finish initial Inbox coverage.
@@ -554,10 +567,25 @@ internal sealed partial class Workspace : Window
         await Load(reread: true);
     }
 
-    private void ShowSync() => SetNote(syncNote, string.Join("\n", accounts.Select(account =>
-        pump.PausedUntil(account.Id) is DateTimeOffset until
-            ? $"{account.Email}: the provider asked Spoke to wait until {until.ToLocalTime():t}."
-            : pump.Problem(account.Id) is string code ? $"{account.Email}: {new MailException(code).Message}" : null).OfType<string>()));
+    private void ShowSync()
+    {
+        var (text, action) = pump.InboxNotice(accounts, Accounts.Configured);
+        if (syncNote.Text != text) SetNote(syncNote, text);
+        if (syncRow.Children.Count > 1 && syncRow.Children[1] is Button previous)
+        {
+            if (action?.Matches(previous.Tag as SyncPump.InboxAction) == true) return;
+            if (HasFocus(previous)) Enter(searching ? search : menu);
+            syncRow.Children.Remove(previous);
+        }
+        syncRow.Visibility = Shown(text.Length > 0);
+        if (action == null) return;
+        var button = Action(action.Label, action.Name, () =>
+            MailShown && listPane.Visibility == Visibility.Visible && dialog == null && CanConnect(mail)
+                ? action.Run(pump, accounts, Sync, target => FindAddress(() => SignInAgain(target)))
+                : Task.CompletedTask);
+        button.Tag = action;
+        syncRow.Children.Add(button);
+    }
 
     private static void SetNote(TextBlock note, string text)
     {

@@ -74,10 +74,7 @@ final class SettingsPaneTests: XCTestCase {
         XCTAssertEqual(mail.sheet, .options)
     }
 
-    func testInboxWarningOpensAccountsFromTheCombinedInbox() async throws {
-        let mail = Workspace()
-        mail.accounts = [account("one"), account("two")]
-        mail.syncFailed(mail.accounts[1], MailFailure(code: "unauthorized"))
+    private func clickInboxNotice(_ mail: Workspace) async throws {
         var action: CGRect?
         let host = NSHostingView(rootView: CoverageNotice().environment(mail)
             .coordinateSpace(name: "contentWindow")
@@ -101,6 +98,46 @@ final class SettingsPaneTests: XCTestCase {
         let frame = try XCTUnwrap(action)
         XCTAssertTrue(host.bounds.contains(frame))
         try window.clickContent(frame.midX, frame.midY)
+    }
+
+    func testInboxWarningOffersSignInWithoutLeavingTheCombinedSearch() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = Workspace()
+        mail.engine = try await MailEngine.open(directory: directory, key: Data(repeating: 36, count: 32).base64EncodedString())
+        var presentations = 0
+        mail.useTestAccountHost(AccountHost(vault: .unavailable, client: { provider in
+            XCTAssertEqual(provider, .graph)
+            return "local-test"
+        }, presenter: {
+            presentations += 1
+            throw MailFailure(code: "signInWindow")
+        }))
+        let outlook = MailAccount(id: "work", provider: .graph, email: "work@example.test",
+                                  name: "Work", aliases: [], signature: "", sample: false)
+        mail.accounts = [account("home"), outlook]
+        mail.connected = true
+        mail.loading = false
+        mail.query = "quote"
+        mail.syncFailed(outlook, MailFailure(code: "unauthorized"))
+        try await clickInboxNotice(mail)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while (presentations == 0 || mail.signingIn) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(presentations, 1)
+        XCTAssertNil(mail.sheet)
+        XCTAssertNil(mail.accountId)
+        XCTAssertEqual(mail.query, "quote")
+        XCTAssertNotNil(mail.syncIssues[outlook.id])
+        await mail.engine?.shutdown()
+    }
+
+    func testInboxWarningOpensAccountsFromTheCombinedInbox() async throws {
+        let mail = Workspace()
+        mail.accounts = [account("one"), account("two")]
+        mail.syncFailed(mail.accounts[1], MailFailure(code: "unauthorized"))
+        try await clickInboxNotice(mail)
         let opened = ContinuousClock.now.advanced(by: .seconds(1))
         while mail.sheet == nil && ContinuousClock.now < opened {
             try await Task.sleep(for: .milliseconds(10))

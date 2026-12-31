@@ -109,7 +109,7 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
-    func testOnlyAnIdleExpiredInboxCanOfferSignIn() {
+    func testOnlyAnIdleExpiredInboxCanOfferSignIn() throws {
         let mail = Workspace()
         let outlook = MailAccount(id: "work", provider: .graph, email: "work@example.test",
                                   name: "Work", aliases: [], signature: "", sample: false)
@@ -121,7 +121,11 @@ final class InboxFlowTests: XCTestCase {
         XCTAssertFalse(mail.canRenewInbox(outlook))
         mail.syncFailed(outlook, MailFailure(code: "unauthorized"))
         XCTAssertTrue(mail.canRenewInbox(outlook))
+        let warning = try XCTUnwrap(mail.visibleSyncIssue)
+        XCTAssertEqual(mail.inboxRecovery(for: warning), .signIn)
+        XCTAssertEqual(Workspace.InboxRecovery.signIn.label(for: outlook), outlook.reconnectLabel)
         mail.signingIn = true
+        XCTAssertEqual(mail.inboxRecovery(for: warning), .settings)
         XCTAssertFalse(mail.canRenewInbox(outlook))
         mail.signingIn = false
         mail.sheet = .outbox

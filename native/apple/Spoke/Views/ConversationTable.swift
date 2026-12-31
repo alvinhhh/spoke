@@ -98,9 +98,13 @@ struct CoverageNotice: View {
                     .fixedSize()
                     .accessibilityLabel("Accounts needing attention, \(issues.count)")
                 } else if let warning {
-                    Button { model.openSyncSettings(warning) } label: {
-                        Text("Accounts").padding(.horizontal, 6).padding(.vertical, 4)
+                    let action = model.inboxRecovery(for: warning)
+                    Button { model.recoverInbox(warning, with: action) } label: {
+                        Text(verbatim: action.rawValue).padding(.horizontal, 6).padding(.vertical, 4)
                     }
+                    .disabled(action == .checking)
+                    .id(action)
+                    .id(warning.account)
                     #if os(macOS)
                     .buttonStyle(QuietButton())
                     #else
@@ -108,7 +112,7 @@ struct CoverageNotice: View {
                     #endif
                     .foregroundStyle(MailColor.accent)
                     .fixedSize()
-                    .accessibilityLabel("Account settings for \(warning.account.shortName)")
+                    .accessibilityLabel(Text(verbatim: action.label(for: warning.account)))
                     #if os(macOS)
                     .desktopIdentifier("mail.syncAccount")
                     #endif

@@ -119,6 +119,48 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             ? signIn(account) : Task.CompletedTask;
     }
 
+    // A single button belongs to the whole notice. Never pick one of several warnings.
+    public (string Text, InboxAction? Action) InboxNotice(Account[] accounts, Func<Provider, bool> configured)
+    {
+        var lines = new List<string>();
+        InboxAction? action = null;
+        foreach (var account in accounts.Where(a => !a.Sample))
+        {
+            if (PausedUntil(account.Id) is DateTimeOffset until)
+            {
+                lines.Add($"{account.Email}: the provider asked Spoke to wait until {until.ToLocalTime():t}.");
+                continue;
+            }
+            if (CurrentLane(account) is not { Problem: string code } lane) continue;
+            lines.Add($"{account.Email}: {new MailException(code).Message}");
+            if (lines.Count != 1 || CheckingMailbox(account) || code == "addressChanged" ||
+                account.Kind is not Provider provider || (!account.Standard && !configured(provider)) ||
+                lane.LastStatus?.AddressChange?.Fits(account, clock.GetUtcNow().ToUnixTimeSeconds()) == true) continue;
+            bool signIn = NeedsSignIn(account, code);
+            if (code == "offline" || signIn) action = new(this, account, signIn, configured);
+        }
+        return (string.Join("\n", lines), lines.Count == 1 ? action : null);
+    }
+
+    public sealed class InboxAction(SyncPump owner, Account target, bool signIn, Func<Provider, bool> configured)
+    {
+        private SyncPump Owner => owner;
+        private Account Target => target;
+        private bool SignIn => signIn;
+        public string Label => signIn ? "Sign in" : "Retry";
+        public string Name => signIn ? $"Sign in to {target.Email}" : $"Retry sync for {target.Email}";
+
+        public bool Matches(InboxAction? other) => other != null && other.Owner == owner &&
+            ReferenceEquals(other.Target, target) && other.SignIn == signIn;
+
+        public Task Run(SyncPump current, Account[] accounts, Func<Task> sync, Func<Account, Task> reconnect)
+        {
+            if (current != owner || !Matches(current.InboxNotice(accounts, configured).Action)) return Task.CompletedTask;
+            if (signIn) return reconnect(target);
+            return owner.RequestMailbox(target) ? sync() : Task.CompletedTask;
+        }
+    }
+
     // Keep the original mailbox and pump with an open Settings row. A different
     // store or a replacement account can reuse the same ID.
     public sealed class MailboxConnection(SyncPump owner, Account account, MailStatus initial, bool reviewingAddress)

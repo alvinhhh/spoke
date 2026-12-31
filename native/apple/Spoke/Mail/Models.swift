@@ -334,7 +334,7 @@ extension Date {
 
 struct MailQueue: Decodable, Equatable, Identifiable, Sendable {
     #if os(macOS)
-    static let schedulingNote = "If this Mac is asleep or offline, sending waits. Leave Spoke running to retry."
+    static let schedulingNote = "You can close the window. Sending waits if you quit Spoke or this Mac is asleep or offline."
     static let outboxNote = "Spoke retries queued mail automatically when this Mac is awake and online. You can close the window. Quitting pauses delivery."
     #else
     static let schedulingNote = "iOS can delay background sends. Reopen Spoke while online to retry overdue mail."

@@ -714,6 +714,56 @@ final class SendUndoNavigationTests: XCTestCase {
         return mail
     }
 
+    func testRetryInCombinedInboxChecksOnlyTheOfflineMailboxAndKeepsSearch() async throws {
+        let mail = try await outlookInbox()
+        let work = try XCTUnwrap(mail.accounts.first { $0.id == "work" })
+        mail.query = "quote"
+        mail.syncFailed(work, MailFailure(code: "offline"))
+        let issue = try XCTUnwrap(mail.visibleSyncIssue)
+        XCTAssertEqual(mail.inboxRecovery(for: issue), .retry)
+        XCTAssertEqual(Workspace.InboxRecovery.retry.label(for: work), "Retry checking \(work.email)")
+        var requested = [String]()
+        let pull: Workspace.MailPull = { _, account, mode, _ in
+            requested.append(account.id)
+            XCTAssertEqual(mode, .inboxFirst)
+            XCTAssertEqual(mail.inboxRecovery(for: issue), .checking)
+            return ProviderResult(more: false, changed: 0, incomplete: false)
+        }
+        mail.recoverInbox(issue, with: .retry, pull: pull)
+        mail.recoverInbox(issue, with: .retry, pull: pull)
+        try await ready { !mail.syncing }
+        XCTAssertEqual(requested, [work.id])
+        XCTAssertNil(mail.visibleSyncIssue)
+        XCTAssertNil(mail.accountId)
+        XCTAssertNil(mail.sheet)
+        XCTAssertEqual(mail.query, "quote")
+    }
+
+    func testRetryDoesNotFollowAChangedWarningOrAnotherMailbox() async throws {
+        let mail = try await outlookInbox()
+        let work = try XCTUnwrap(mail.accounts.first { $0.id == "work" })
+        let home = try XCTUnwrap(mail.accounts.first { $0.id == "personal" })
+        mail.syncFailed(work, MailFailure(code: "offline"))
+        let issue = try XCTUnwrap(mail.visibleSyncIssue)
+        let pull: Workspace.MailPull = { _, _, _, _ in
+            XCTFail("An old Retry button must not refresh another inbox")
+            throw MailFailure(code: "offline")
+        }
+        mail.accountId = home.id
+        mail.recoverInbox(issue, with: .retry, pull: pull)
+        XCTAssertFalse(mail.syncing)
+        mail.accountId = nil
+        mail.syncFailed(home, MailFailure(code: "offline"))
+        mail.recoverInbox(issue, with: .retry, pull: pull)
+        XCTAssertFalse(mail.syncing)
+        mail.accountId = work.id
+        mail.syncFailed(work, MailFailure(code: "rateLimited"))
+        XCTAssertEqual(mail.inboxRecovery(for: try XCTUnwrap(mail.visibleSyncIssue)), .settings)
+        mail.recoverInbox(issue, with: .retry, pull: pull)
+        XCTAssertNil(mail.sheet)
+        XCTAssertFalse(mail.syncing)
+    }
+
     func testManualOutlookRefreshShowsArrivalsAcrossAnUnchangedPage() async throws {
         let mail = try await outlookInbox()
         let engine = try XCTUnwrap(mail.engine)

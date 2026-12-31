@@ -366,6 +366,30 @@ final class ChatGPTSettingsTests: XCTestCase {
         XCTAssertEqual(page.choice?.verified, true)
     }
 
+    func testPreviewCanExpireBeforeTheTimerStarts() async throws {
+        desk.signIn()
+        var host = desk.host()
+        host.now = { [desk] in
+            let time = desk.clock
+            // The Mac sleeps after the preview is displayed, before the timer gets CPU time.
+            if let expires = desk.preview?["expiresAt"] as? Int, expires > desk.unix {
+                desk.clock = Date(timeIntervalSince1970: Double(expires))
+            }
+            return time
+        }
+        let page = ChatGPTPage(account: account(), host: host)
+        page.open()
+        defer { page.close() }
+        await idle(page)
+        let preview = try await review(page)
+        await wait { page.now >= preview.expiry || !self.desk.waits.isEmpty }
+        XCTAssertGreaterThanOrEqual(page.now, preview.expiry)
+        XCTAssertTrue(desk.waits.isEmpty)
+        page.approve(preview)
+        await assertQuiet()
+        XCTAssertFalse(desk.actions.contains(.approve))
+    }
+
     func testOnlyTheTextOnScreenCanBeSent() async throws {
         desk.signIn()
         let page = await open()

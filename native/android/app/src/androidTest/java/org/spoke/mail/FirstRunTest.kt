@@ -4,6 +4,8 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.text.AnnotatedString
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.test.core.app.ActivityScenario
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assume.assumeTrue
@@ -67,7 +69,18 @@ class FirstRunTest {
             screen.onNode(send).assert(masked)
             button("Connect").assertIsEnabled()
 
-            button("Edit servers").performScrollTo().performClick()
+            // Finish typing before scrolling back up. Otherwise the keyboard
+            // can resize the form between locating Edit servers and tapping it.
+            screen.onNode(send).performImeAction()
+            screen.waitUntil("outgoing keyboard dismissed", 5_000) {
+                var hidden = false
+                activity.onActivity {
+                    val insets = ViewCompat.getRootWindowInsets(it.window.decorView)
+                    hidden = insets?.isVisible(WindowInsetsCompat.Type.ime()) == false
+                }
+                hidden
+            }
+            button("Edit servers").performScrollTo().assertIsDisplayed().assertIsEnabled().performClick()
             awaitNode("edit servers with split passwords", incoming).assertTextContains("imap.studio.example")
             button("Continue").performClick()
             val empty = SemanticsMatcher.expectValue(SemanticsProperties.EditableText, AnnotatedString(""))

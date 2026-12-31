@@ -662,7 +662,10 @@ final class ChatGPTPage {
         if case .waiting(let end) = block { ends.append(end) }
         guard isOpen, let next = ends.filter({ $0 > now }).min() else { return }
         timer = Task {
-            try? await host.sleep(.seconds(next.timeIntervalSince(now)))
+            guard !Task.isCancelled else { return }
+            // The deadline can pass before this task starts, for example after sleep.
+            let remaining = next.timeIntervalSince(host.now())
+            if remaining > 0 { try? await host.sleep(.seconds(remaining)) }
             if !Task.isCancelled { tick() }
         }
     }

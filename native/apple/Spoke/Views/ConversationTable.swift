@@ -865,11 +865,15 @@ private struct TableEntry {
     let filingCommand: SwipeCommand?
     let filingEnabled: Bool
 
-    func matches(_ other: Self) -> Bool {
+    func sameText(as other: Self) -> Bool {
+        account == other.account && due == other.due && queuedReply == other.queuedReply
+            && columns.clock == other.columns.clock && row == other.row
+    }
+
+    func sameControls(as other: Self) -> Bool {
         model === other.model && selected == other.selected && focused == other.focused && marked == other.marked
             && selecting == other.selecting && enabled == other.enabled && accountMark == other.accountMark
-            && columns == other.columns && account == other.account && row == other.row && due == other.due
-            && queuedReply == other.queuedReply && filingCommand == other.filingCommand && filingEnabled == other.filingEnabled
+            && columns == other.columns && filingCommand == other.filingCommand && filingEnabled == other.filingEnabled
     }
 
     private var rowTitle: String {
@@ -892,12 +896,21 @@ private struct TableEntry {
         return flags.joined(separator: ", ")
     }
 
-    func line(tools: Bool, checkbox: Bool, filing: Bool) -> ConversationLine {
-        ConversationLine(content: .init(row: row, columns: columns, time: row.listDate.formatted(columns.clock.format),
+    struct Labels {
+        let time, title, status, help: String
+    }
+
+    var labels: Labels {
+        Labels(time: row.listDate.formatted(columns.clock.format), title: rowTitle,
+               status: rowStatus, help: account?.inboxAccessibilityName ?? row.sender)
+    }
+
+    func line(_ labels: Labels, tools: Bool, checkbox: Bool, filing: Bool) -> ConversationLine {
+        ConversationLine(content: .init(row: row, columns: columns, time: labels.time,
                                         account: accountMark, showTools: tools, showCheckbox: checkbox,
                                         showFiling: filing, graphAccount: account?.provider == .graph, due: due,
                                         queuedReply: queuedReply),
-                         title: rowTitle, status: rowStatus, help: account?.inboxAccessibilityName ?? row.sender,
+                         title: labels.title, status: labels.status, help: labels.help,
                          selected: selected, marked: marked, open: open, mark: mark,
                          run: { $0.run(row, in: model) },
                          offersMoveToInbox: filingCommand == .moveToInbox, filingEnabled: filingEnabled)
@@ -1027,6 +1040,7 @@ private final class InboxRow: NSView {
     private let button = ConversationLine.RowButton(frame: .zero)
     private var controls = [InboxActionButton]()
     private var entry: TableEntry?
+    private var labels: TableEntry.Labels?
     private var hover = false
 
     override init(frame: NSRect) {
@@ -1066,14 +1080,21 @@ private final class InboxRow: NSView {
         controls.removeAll()
         hover = false
         entry = nil
+        labels = nil
     }
 
     func show(_ next: TableEntry) {
         let columns = next.columns
         let frame = NSRect(x: columns.leading, y: 0, width: max(0, bounds.width - columns.leading - columns.trailing),
                            height: bounds.height)
-        if button.frame == frame, entry?.matches(next) == true { return }
-        if let entry, entry.row.id != next.row.id { detach() }
+        // Selection and hover change controls without changing the clock or
+        // VoiceOver text. Always bind actions to the current entry.
+        if let entry, entry.sameText(as: next) {
+            if button.frame == frame, entry.sameControls(as: next) { return }
+        } else {
+            if let entry, entry.row.id != next.row.id { detach() }
+            labels = next.labels
+        }
         entry = next
         if button.frame != frame { button.frame = frame }
         button.isEnabled = next.enabled
@@ -1088,8 +1109,8 @@ private final class InboxRow: NSView {
         let tools = hover && fits
         let filing = entry.selected && fits && entry.filingCommand != nil
         let checkbox = (hover || entry.marked || entry.selecting) && button.frame.width >= InboxListColumns.checkboxWidth
-        if rebind {
-            button.show(entry.line(tools: tools, checkbox: checkbox, filing: filing))
+        if rebind, let labels {
+            button.show(entry.line(labels, tools: tools, checkbox: checkbox, filing: filing))
         } else {
             button.line.showControls(tools: tools, checkbox: checkbox)
         }

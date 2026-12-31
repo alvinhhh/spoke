@@ -2,9 +2,12 @@ package org.spoke.mail
 
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
 import java.util.concurrent.TimeUnit
@@ -414,6 +417,165 @@ class ForegroundRefreshScreenTest {
             rule.onNodeWithContentDescription("Refresh Work").assertDoesNotExist()
             rule.onNodeWithContentDescription("Refresh Personal").assertDoesNotExist()
             assertTrue(host.fake.operations("sync").isEmpty())
+        }
+    }
+
+    private val jump get() = rule.onNode(hasText("New mail") and hasClickAction())
+
+    private fun FakeEngine.longInbox(): Message {
+        val sample = thread(ThreadKey("work", "quote")).last().copy(folder = "inbox", unread = true)
+        messages.clear()
+        messages += (1..32).map { n ->
+            sample.copy(id = "cached-$n", threadId = "cached-$n", subject = "Order $n", at = NOW - n)
+        }
+        return sample.copy(id = "proof", threadId = "proof", subject = "Updated print proof",
+            body = "The new paper sample arrived.", at = NOW)
+    }
+
+    @Test fun newOutlookMailIsReachableWithoutLosingMyPlaceDuringAnOlderImport() {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        val fake = host.withOutlookSecond()
+        val news = fake.longInbox()
+        val firstPage = CompletableDeferred<Unit>()
+        val history = CompletableDeferred<Unit>()
+        val outlook = CompletableDeferred<Unit>()
+        var imported = false
+        var importing = false
+        host.google.beforeSilent = {
+            if (!imported) firstPage.await() else {
+                importing = true
+                try { history.await() } finally { importing = false }
+            }
+        }
+        host.microsoft.beforeSilent = { outlook.await() }
+        fake.sync = { id ->
+            if (id == "personal") {
+                imported = true
+                fake.deliver(news.copy(id = "older", threadId = "older", accountId = id, subject = "Old order", at = NOW - 600))
+                SyncResult(more = true, changed = 1, incomplete = true)
+            } else {
+                fake.deliver(news)
+                SyncResult(false, 1)
+            }
+        }
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            val list = rule.onNode(hasScrollToIndexAction())
+            list.performScrollToIndex(12)
+            list.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 30f) }
+            val row = rule.onNode(hasText("Order 12", substring = true) and hasClickAction())
+            val top = row.assertIsDisplayed().getUnclippedBoundsInRoot().top
+            assertTrue(top < list.getBoundsInRoot().top)
+            activity.onActivity { firstPage.complete(Unit) }
+            ShadowLooper.idleMainLooper(500, TimeUnit.MILLISECONDS)
+            rule.waitForIdle()
+            assertTrue(importing)
+            jump.assertDoesNotExist()
+            activity.onActivity {
+                val vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!
+                assertEquals(ThreadKey("personal", "older"), vm.page!!.rows.last().key)
+                outlook.complete(Unit)
+            }
+            ShadowLooper.idleMainLooper(500, TimeUnit.MILLISECONDS)
+            rule.waitForIdle()
+            activity.onActivity {
+                val vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!
+                assertEquals(ThreadKey(news.accountId, news.threadId), vm.page!!.rows.first().key)
+            }
+            assertEquals(top, row.getUnclippedBoundsInRoot().top)
+            val arrival = rule.onNode(hasText(news.subject, substring = true) and hasClickAction())
+            arrival.assertDoesNotExist()
+            val button = jump.assertIsDisplayed().getBoundsInRoot()
+            assertTrue(rule.onNodeWithContentDescription("Search").getBoundsInRoot().right <= button.left)
+            assertTrue(button.right <= rule.onNodeWithContentDescription("Switch account").getBoundsInRoot().left)
+            jump.performClick()
+            jump.assertDoesNotExist()
+            arrival.assertIsDisplayed().performClick()
+            rule.onNodeWithText(news.body, substring = true).assertIsDisplayed()
+            assertTrue(importing)
+        }
+        assertFalse(importing)
+    }
+
+    @Test fun newMailOnResumeClearsOnScrollAndDoesNotFollowFolderChanges() {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        val fake = host.withOutlookSecond()
+        val reply = fake.longInbox().copy(threadId = "cached-1")
+        fake.sync = { SyncResult(false, 0) }
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            val list = rule.onNode(hasScrollToIndexAction())
+            val arrival = rule.onNode(hasText(reply.subject, substring = true) and hasClickAction())
+            list.performScrollToIndex(12)
+            jump.assertDoesNotExist()
+            activity.moveToState(Lifecycle.State.CREATED)
+            fake.deliver(reply)
+            activity.moveToState(Lifecycle.State.RESUMED)
+            jump.assertIsDisplayed()
+            arrival.assertDoesNotExist()
+            list.performScrollToIndex(0)
+            arrival.assertIsDisplayed()
+            list.performScrollToIndex(12)
+            jump.assertDoesNotExist()
+
+            activity.onActivity { fake.deliver(reply.copy(id = "later", threadId = "later", at = NOW + 1)) }
+            ShadowLooper.idleMainLooper(3000, TimeUnit.MILLISECONDS)
+            jump.assertIsDisplayed()
+            rule.onNodeWithContentDescription("Mailboxes").performClick()
+            rule.onNodeWithText("Sent").performClick()
+            rule.onNode(hasText("Sent") and isHeading()).assertIsDisplayed()
+            val inInbox = reply.copy(id = "next", threadId = "next", subject = "Shipping update", at = NOW + 2)
+            activity.onActivity { fake.deliver(inInbox) }
+            ShadowLooper.idleMainLooper(3000, TimeUnit.MILLISECONDS)
+            jump.assertDoesNotExist()
+            rule.onNodeWithText(inInbox.subject).assertDoesNotExist()
+            rule.onNodeWithContentDescription("Mailboxes").performClick()
+            rule.onNodeWithText("Inbox").performClick()
+            rule.onNodeWithText(inInbox.subject).assertIsDisplayed()
+            list.performScrollToIndex(12)
+            jump.assertDoesNotExist()
+        }
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-420dpi")
+    @Test fun newMailIsReachableJustPastTheHeadingWithLargeText() {
+        RuntimeEnvironment.setFontScale(2f)
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        val fake = host.withOutlookSecond()
+        val news = fake.longInbox()
+        fake.sync = { SyncResult(false, 0) }
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            val list = rule.onNode(hasScrollToIndexAction())
+            list.performScrollToIndex(1)
+            list.performSemanticsAction(SemanticsActions.ScrollBy) { it(0f, 30f) }
+            val first = rule.onNode(hasText("Order 1") and hasClickAction())
+            val top = first.assertIsDisplayed().getUnclippedBoundsInRoot().top
+            activity.onActivity { fake.deliver(news) }
+            ShadowLooper.idleMainLooper(3000, TimeUnit.MILLISECONDS)
+            assertEquals(top, first.getUnclippedBoundsInRoot().top)
+            val arrival = rule.onNode(hasText(news.subject, substring = true) and hasClickAction())
+            arrival.assertIsNotDisplayed()
+            fun checkLabel() {
+                val layouts = mutableListOf<TextLayoutResult>()
+                rule.onNodeWithText("New mail", useUnmergedTree = true)
+                    .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+                val label = layouts.single()
+                assertEquals("New mail".length, label.getLineEnd(0, visibleEnd = true))
+                assertFalse(label.isLineEllipsized(0))
+                assertTrue(label.getLineLeft(0) >= -0.5f)
+                assertTrue(label.getLineRight(0) <= label.size.width + 0.5f)
+                assertTrue(label.getLineBottom(0) <= label.size.height + 0.5f)
+            }
+            checkLabel()
+            jump.assertIsDisplayed().performClick()
+            arrival.assertIsDisplayed()
+            jump.assertDoesNotExist()
+            rule.onNode(hasText("Unread") and hasClickAction()).performClick().assertIsSelected()
+            list.performScrollToIndex(12)
+            activity.onActivity { fake.deliver(news.copy(id = "next", threadId = "next", at = NOW + 1)) }
+            ShadowLooper.idleMainLooper(3000, TimeUnit.MILLISECONDS)
+            checkLabel()
         }
     }
 

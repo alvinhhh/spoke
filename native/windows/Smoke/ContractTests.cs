@@ -16,6 +16,7 @@ internal static class ContractTests
         ("wire format", WireFormat), ("stale responses", StaleResponses), ("error messages", ErrorMessages),
         ("store keys are wiped after open", StoreKey), ("SQLCipher page lock allowance", PageLocks),
         ("draft recovery", DraftRecovery), ("search filters", Filters), ("search scope changes", SearchScopes),
+        ("inbox arrivals", Arrivals),
         ("shorter local search", ShorterLocalSearch), ("local search while typing", SearchTyping), ("attachment total", AttachmentTotal),
         ("date headings", DateHeadings), ("draft rows told apart", DraftLines), ("draft previews on request", DraftPreviews),
         ("show Cc for one listed draft", DraftCc), ("return to a saved draft after reordering", SavedDraftReturn),
@@ -119,6 +120,47 @@ internal static class ContractTests
         slot.Finish(old);
         That(slot.Active(next), "Cleaning up the older search keeps the current one");
         slot.Finish(next);
+        return Task.CompletedTask;
+    }
+
+    private static Task Arrivals()
+    {
+        var arrivals = new InboxArrivals();
+        void Page(string? account, long? newest, bool pending, string reason, bool atTop = false)
+        {
+            arrivals.Update(account, newest, atTop);
+            That(arrivals.Pending == pending, reason);
+        }
+
+        Page(null, 10, false, "The first unified inbox page sets the baseline");
+        Page(null, 10, false, "F5 on the same page shows no arrival");
+        Page(null, 20, true, "New mail while scrolled down is pending");
+        Page(null, 20, true, "F5 keeps an unseen arrival");
+        Page(null, 30, true, "Another arrival keeps the original baseline");
+        Page(null, 20, true, "Removing the newest arrival leaves the first pending");
+        Page(null, 10, false, "Removing all arrivals clears the notice");
+        Page(null, 30, false, "Undo does not announce restored mail");
+        Page(null, 40, true, "Mail newer than the restored page is pending");
+        arrivals.Acknowledge();
+        That(!arrivals.Pending, "Acknowledging clears the notice immediately");
+        Page(null, 50, true, "Later mail can be announced again");
+        arrivals.Acknowledge();
+        Page(null, 50, false, "Refreshing does not repeat acknowledged mail");
+        Page(null, 55, true, "The next arrival is pending until seen");
+        Page(null, 55, false, "Returning to the top clears pending mail", atTop: true);
+        Page(null, 60, false, "Mail visible at the top needs no notice", atTop: true);
+        Page(null, 60, false, "Scrolling down does not announce visible mail");
+
+        Page(Work.Id, 70, false, "Switching from unified to one account starts fresh");
+        Page(Work.Id, 80, true, "An individual inbox tracks arrivals");
+        Page(Home.Id, 90, false, "Switching accounts clears pending mail");
+        Page(Home.Id, 100, true, "The new account has its own baseline");
+        Page(Home.Id, null, false, "An empty or non-inbox page clears pending mail");
+        Page(Home.Id, 110, false, "Repopulating the inbox starts fresh");
+        Page(Home.Id, 120, true, "New mail after repopulating is pending");
+        arrivals.Reset();
+        That(!arrivals.Pending, "Reset clears pending mail immediately");
+        Page(Home.Id, 130, false, "Reset forgets the previous page");
         return Task.CompletedTask;
     }
 

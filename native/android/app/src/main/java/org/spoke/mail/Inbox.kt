@@ -64,7 +64,7 @@ internal fun Clock.inboxSections(rows: List<Row>, now: Long) = rows.groupBy { ro
     if (row.related) "Related · $date" else date
 }
 
-/** Keep the first visible thread in view when Undo puts it back above its replacement. */
+/** Keep the reader's place across arrivals, opening a thread and Undo. */
 internal class HeldPlace(private val list: LazyListState) {
     private data class Spot(val key: Any, val offset: Int)
 
@@ -81,6 +81,9 @@ internal class HeldPlace(private val list: LazyListState) {
     }
     private var listing: Any? = null
     private var items = emptyList<Any>()
+    private var seenThrough: Long? = null
+    private var newMailIndex by mutableStateOf<Int?>(null)
+    val jumpToNewMail: (() -> Unit)? get() = newMailIndex?.let { index -> { list.requestScrollToItem(index) } }
     /** Oldest first. Each one settled where the next one was removed. */
     private val gaps = mutableListOf<Gap>()
 
@@ -88,11 +91,19 @@ internal class HeldPlace(private val list: LazyListState) {
         ?.let { Spot(it.key, list.firstVisibleItemScrollOffset) }
 
     /** Call before the list lays out [next], which follows [lead] other items. Returns whether it went back to a row. */
-    fun update(listing: Any, next: List<Any>, lead: Int): Boolean {
+    fun update(listing: Any, next: List<Any>, lead: Int, inboxHead: Row?, pastHeading: Boolean): Boolean {
         val before = items
         val sameList = this.listing == listing
         this.listing = listing
         items = next
+        // A history page or Undo can change the first key without bringing newer mail.
+        val seen = seenThrough.takeIf { sameList }
+        if (pastHeading && seen != null && inboxHead?.folder == "inbox" && inboxHead.at > seen) {
+            newMailIndex = lead // Jump past any sync notices to the first section.
+        } else {
+            newMailIndex = null
+            seenThrough = inboxHead?.at?.let { maxOf(it, seen ?: it) }
+        }
         if (!sameList || next.isEmpty()) { gaps.clear(); return false }
         if (before == next) return false
         val spot = spot() ?: return false
@@ -148,7 +159,7 @@ internal class HeldPlace(private val list: LazyListState) {
         Bar(list.canScrollBackward && !starting, 0.dp) {
             if (selecting) SelectionTitle(vm)
             else Column(Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)).padding(top = 8.dp)) {
-                if (vm.searching) SearchField(vm, filters) else ListTitle(vm, choose, commands) {
+                if (vm.searching) SearchField(vm, filters) else ListTitle(vm, choose, commands, held.jumpToNewMail) {
                     if (split) ComposeButton(vm, choosingSender, floating = false) { choosingSender = it }
                 }
             }
@@ -192,10 +203,15 @@ internal class HeldPlace(private val list: LazyListState) {
     // One pass over the queue serves every row. A row redraws only when its own answer changes.
     val queuedReplies by remember(vm) { derivedStateOf { vm.shownOutbox.queuedReplyKeys() } }
     // Someone at the top sees new mail arrive. Someone further down keeps their place.
-    val first = rows.firstOrNull()?.key
+    val head = rows.firstOrNull()
+    val inboxHead = head.takeIf { vm.folder == Folder.inbox && !vm.searching }
+    // Even the old first row can anchor the list with a new arrival hidden above it.
+    val pastHeading = remember(list, lead) { derivedStateOf { list.firstVisibleItemIndex > lead } }.value
+    val first = head?.key
     val previous = remember { arrayOf(first) }
     SideEffect {
-        if (!held.update(listing, items, lead) && previous[0] != first && !list.canScrollBackward) list.requestScrollToItem(0)
+        val restored = held.update(listing, items, lead, inboxHead, pastHeading)
+        if (!restored && previous[0] != first && !list.canScrollBackward) list.requestScrollToItem(0)
         previous[0] = first
     }
     val focus = LocalFocusManager.current
@@ -383,7 +399,8 @@ private fun LazyListScope.end(vm: Mailbox) {
     HStack(Modifier.fillMaxWidth().padding(horizontal = inset).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
         .heightIn(min = 52.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically, content = content)
 
-@Composable private fun ListTitle(vm: Mailbox, choose: (() -> Unit)?, commands: MailCommandMenu, compose: @Composable () -> Unit) {
+@Composable private fun ListTitle(vm: Mailbox, choose: (() -> Unit)?, commands: MailCommandMenu,
+                                  newMail: (() -> Unit)?, compose: @Composable () -> Unit) {
     val mail = vm.place == Place.Mail
     val colors = MaterialTheme.colorScheme
     val current = vm.accounts.singleOrNull()?.id ?: vm.filter
@@ -405,6 +422,7 @@ private fun LazyListScope.end(vm: Mailbox) {
                         style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
+            if (filterable && !largeText && newMail != null) NewMail(newMail)
             AccountSwitch(vm, current, name)
         }
     }
@@ -439,7 +457,22 @@ private fun LazyListScope.end(vm: Mailbox) {
             Item("Settings") { vm.show(Place.Settings) }))
     }
     // Large text needs the whole line for the mailbox and account.
-    if (filterable && largeText) UnreadFilter(vm, Modifier.padding(start = ListEdge))
+    if (filterable && largeText) HStack(Modifier.fillMaxWidth().padding(horizontal = ListEdge),
+        horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+        UnreadFilter(vm)
+        if (newMail != null) NewMail(newMail, compact = true)
+    }
+}
+
+@Composable private fun NewMail(jump: () -> Unit, compact: Boolean = false) {
+    FilledTonalButton(jump, Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        contentPadding = PaddingValues(horizontal = if (compact) 8.dp else 12.dp)) {
+        if (!compact) {
+            Icon(Symbols.Earlier, null, Modifier.size(18.dp))
+            Spacer(Modifier.width(4.dp))
+        }
+        Text("New mail", maxLines = 1)
+    }
 }
 
 @Composable private fun UnreadFilter(vm: Mailbox, modifier: Modifier = Modifier) {

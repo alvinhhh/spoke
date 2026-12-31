@@ -52,7 +52,9 @@ internal sealed partial class Workspace
     private readonly TextBlock coverage = Theme.Text("", Theme.Secondary), syncNote = Theme.Text("", Theme.Secondary);
     private readonly TextBlock providerNote = Theme.Text("", Theme.Secondary);
     private (Location Place, MailPage? Page)? coverageResult;
-    private Button inboxLink = null!;
+    private Button inboxLink = null!, newMail = null!;
+    private readonly InboxArrivals arrivals = new();
+    private ScrollViewer? listScroller;
     private InboxEmptyAction inboxAction;
     private ShorterSearch? shorterSearch;
     private readonly SearchSession results = new();
@@ -163,17 +165,21 @@ internal sealed partial class Workspace
         list.PreviewKeyDown += (_, _) => listInput++;
         root.AddHandler(UIElement.PreviewKeyDownEvent, new KeyEventHandler((_, _) => Reveal(null)), true);
         // Scrollbar drags and ScrollIntoView can move a row without a pointer exit.
-        ScrollViewer? scroller = null;
-        void Scrolled(object? sender, ScrollViewerViewChangedEventArgs args) => Reveal(null);
+        void Scrolled(object? sender, ScrollViewerViewChangedEventArgs args)
+        {
+            Reveal(null);
+            if (!args.IsIntermediate && arrivals.Pending && listScroller is { VerticalOffset: < 1 })
+                DismissArrivals();
+        }
         list.Loaded += (_, _) =>
         {
-            scroller = ListScroller(list);
-            if (scroller != null) scroller.ViewChanged += Scrolled;
+            listScroller = ListScroller(list);
+            if (listScroller != null) listScroller.ViewChanged += Scrolled;
         };
         list.Unloaded += (_, _) =>
         {
-            if (scroller != null) scroller.ViewChanged -= Scrolled;
-            scroller = null;
+            if (listScroller != null) listScroller.ViewChanged -= Scrolled;
+            listScroller = null;
             Reveal(null);
         };
         list.Resources = Theme.Rows();
@@ -248,8 +254,50 @@ internal sealed partial class Workspace
         Place(listPane, toolbar, 0);
         Place(listPane, notes, 1);
         Place(listPane, list, 2);
+        // The overlay never displaces the row someone is reading.
+        newMail = Action("New mail", ShowArrivals);
+        newMail.Style = Theme.Get<Style>("AccentButtonStyle");
+        newMail.Content = new StackPanel
+        {
+            Orientation = Orientation.Horizontal, Spacing = 6,
+            Children = { Theme.Icon("\uE74A"), new TextBlock { Text = "New mail" } }
+        };
+        newMail.HorizontalAlignment = HorizontalAlignment.Center;
+        newMail.VerticalAlignment = VerticalAlignment.Top;
+        newMail.Margin = new(0, 8, 0, 0);
+        newMail.Padding = new(14, 6, 14, 6);
+        newMail.CornerRadius = new(20);
+        newMail.Visibility = Visibility.Collapsed;
+        AutomationProperties.SetAutomationId(newMail, "InboxNewMail");
+        AutomationProperties.SetName(newMail, "Show new mail");
+        AutomationProperties.SetLiveSetting(newMail, AutomationLiveSetting.Polite);
+        Place(listPane, newMail, 2);
         Place(listPane, BuildShortcutGuide(), 3);
         WatchShortcuts();
+    }
+
+    private void DismissArrivals()
+    {
+        arrivals.Acknowledge();
+        newMail.Visibility = Visibility.Collapsed;
+    }
+
+    private Task ShowArrivals()
+    {
+        if (arrivals.Pending && ShowingInboxCoverage && Rows.FirstOrDefault() is Entry first)
+        {
+            // Focus the first row without opening it or clearing a multi-selection.
+            FocusList(first);
+            StartResults();
+            // WinUI may need a layout pass to realize and focus the first row.
+            if (HasFocus(newMail) && DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (HasFocus(newMail)) menu.Focus(FocusState.Keyboard);
+                    if (listScroller is { VerticalOffset: < 1 }) DismissArrivals();
+                })) return Task.CompletedTask;
+        }
+        DismissArrivals();
+        return Task.CompletedTask;
     }
 
     private void UseLayout(InboxLayout next)
@@ -478,6 +526,8 @@ internal sealed partial class Workspace
     {
         bool mailboxChanged = !results.InMailbox(mail, accounts, AccountId);
         if (!results.Select(mail, accounts, AccountId, Query, reset)) return false;
+        arrivals.Reset();
+        newMail.Visibility = Visibility.Collapsed;
         sidebarThread = null;
         draftReads.Cancel();
         endPositioning?.Invoke();
@@ -576,6 +626,10 @@ internal sealed partial class Workspace
                 () => Fetch(current, query, count, offset, source.Token, follow, selectionWindow), source.Token);
             if (!Current()) return false;
             int fetched = entries.Count;
+            // Fetch returns the last page. The beginning of the contiguous list
+            // is still first in entries, before we add a sidebar-only row.
+            long? newestInbox = current == Inbox && query.Length == 0 && entries.FirstOrDefault()?.Source is Row top
+                ? top.At : null;
             // Only the contiguous pages count towards the next offset.
             int known = 0;
             if (append)
@@ -615,6 +669,14 @@ internal sealed partial class Workspace
             // A refresh can replace a draft without a SelectionChanged event.
             if (current.Kind == Kind.Drafts && readingCc is { } cc && draftReads.Active(cc.Request) &&
                 !entries.Any(e => e.Source is DraftRow row && row == cc.Draft)) draftReads.Cancel();
+            if (!append)
+            {
+                bool announce = !arrivals.Pending;
+                arrivals.Update(AccountId, newestInbox, listScroller is not { VerticalOffset: >= 1 });
+                newMail.Visibility = Shown(arrivals.Pending);
+                if (announce && arrivals.Pending && listPane.Visibility == Visibility.Visible)
+                    FrameworkElementAutomationPeer.FromElement(newMail)?.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+            }
             bool inboxRefresh = !replaced && !append && !panes && !detail && current == Inbox && query.Length == 0;
 #if SPOKE_BENCHMARK
             benchmark.MergingPage();

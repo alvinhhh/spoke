@@ -297,6 +297,8 @@ internal sealed partial class Workspace
         if (listPane.Visibility == Visibility.Visible)
         {
             stops.Add((toolbar, () => menu.Focus(FocusState.Keyboard)));
+            if (newMail.Visibility == Visibility.Visible)
+                stops.Add((newMail, () => newMail.Focus(FocusState.Keyboard)));
             stops.Add((list, () => FocusList()));
         }
         if (composer is Editing open) stops.Add((open.Pane, () => open.Body.Focus(FocusState.Keyboard)));

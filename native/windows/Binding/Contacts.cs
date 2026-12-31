@@ -90,6 +90,15 @@ public sealed class ContactView(Row row, ContactSpeaker? speaker, long generatio
 
 public sealed partial class Mail
 {
+    public Task<Row?> OpenContactConversation(ThreadKey source, ContactProfile profile, ContactThread item,
+        Message preview, CancellationToken ct = default)
+    {
+        if (!profile.Owns(item) || item.ThreadId == source.ThreadId || preview.AccountId != source.AccountId ||
+            preview.ThreadId != item.ThreadId || string.IsNullOrWhiteSpace(preview.Id) || preview.IsUnsent())
+            throw new MailException("wrongAccount");
+        return CachedConversation(new(source.AccountId, item.ThreadId), ct, preview);
+    }
+
     public async Task<Message[]> RelatedMessages(ThreadKey source, ContactProfile profile, ContactThread item,
         CancellationToken ct = default)
     {

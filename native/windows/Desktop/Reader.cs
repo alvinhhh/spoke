@@ -411,7 +411,7 @@ internal sealed partial class Workspace
     }
 
     // The row becomes the selection, its message opens, and the focus moves there.
-    private async Task OpenEntry(Entry row)
+    private async Task OpenEntry(Entry row, Func<bool>? current = null)
     {
         LeaveConfirmation();
         viewed.Open(row.Thread);
@@ -425,7 +425,7 @@ internal sealed partial class Workspace
                 results.SelectionChanged();
                 Quietly(() => Choose(row));
             }
-            if (!await Read(row, deferStart: true)) return;
+            if (!await Read(row, deferStart: true) || current?.Invoke() == false) return;
         }
         bool fromList = !panes && !detail;
         ShowDetail(true);

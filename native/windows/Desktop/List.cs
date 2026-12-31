@@ -23,7 +23,7 @@ internal sealed partial class Workspace
         // Read aloud in place of the heading and time, where those say too little.
         string Spoken = "",
         // Only for a search, with the label that goes before the passage.
-        SearchMatch? Match = null, string Context = "")
+        SearchMatch? Match = null, string Context = "", bool OutsidePage = false)
     {
         public string CountSuffix => Source switch
         {
@@ -98,6 +98,7 @@ internal sealed partial class Workspace
     private bool lines => layout == InboxLayout.SingleLine;
     // Keep the cursor outside Entry so unrelated changes do not redraw every list item.
     private Dictionary<Row, long> rowVersions = [];
+    private ThreadKey? sidebarThread;
     private int nextOffset;
     private long listInput, windowInput;
     private FocusState listFocus = FocusState.Programmatic;
@@ -156,6 +157,7 @@ internal sealed partial class Workspace
         list.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler((_, _) =>
         {
             listInput++;
+            navigationInput++;
             Reveal(null);
         }), true);
         list.PreviewKeyDown += (_, _) => listInput++;
@@ -483,6 +485,7 @@ internal sealed partial class Workspace
     {
         bool mailboxChanged = !results.InMailbox(mail, accounts, AccountId);
         if (!results.Select(mail, accounts, AccountId, Query, reset)) return false;
+        sidebarThread = null;
         draftReads.Cancel();
         endPositioning?.Invoke();
         archived = null;
@@ -523,12 +526,18 @@ internal sealed partial class Workspace
             () => Load(append: true));
     }
 
-    private async Task<bool> Load(bool reset = false, bool append = false, bool reread = false, ThreadKey[]? restore = null, bool focus = false, int added = 0)
+    private async Task<bool> Load(bool reset = false, bool append = false, bool reread = false, ThreadKey[]? restore = null,
+        bool focus = false, int added = 0, ThreadKey? jump = null)
     {
         if (closing || mail == null) return false;
         bool replaced = PrepareResults(reset);
         if (replaced) restore = null;
+        // A sidebar jump will select its own target, even if it is beyond this page.
+        if (replaced && jump != null) results.SelectionChanged(cleared: true);
         long selection = results.SelectionVersion;
+        var input = navigationInput;
+        ThreadKey[]? PendingRestore() => sidebarThread != null && input != navigationInput
+            ? null : results.RestoreSelection(selection, restore);
         if (focus) results.RequestFocus(searching, windowInput);
         if (reset) _ = Run(LoadSearches);
         var source = pages.Start();
@@ -566,27 +575,55 @@ internal sealed partial class Workspace
                 current == Inbox ? restore : null);
             var follow = current.Kind == Kind.Reminders && restore is [var target] ? target : null;
             var selectionWindow = !append && restore == null && list.SelectedItems.Count > 1
-                ? new SelectionWindow(list.SelectedItems.OfType<Entry>().Select(entry => entry.Source).OfType<Row>(),
+                ? new SelectionWindow(list.SelectedItems.OfType<Entry>().Where(entry => entry.Thread != sidebarThread)
+                    .Select(entry => entry.Source).OfType<Row>(),
                     current.Kind == Kind.Reminders)
                 : null;
             var (entries, older, page, versions) = await ReaderVisit.Fresh(() => viewedWrite,
                 () => Fetch(current, query, count, offset, source.Token, follow, selectionWindow), source.Token);
             if (!Current()) return false;
-            if (!append) rowVersions = versions;
-            else foreach (var (row, cursor) in versions) rowVersions.TryAdd(row, cursor);
+            int fetched = entries.Count;
+            // Only the contiguous pages count towards the next offset.
+            int known = 0;
+            if (append)
+            {
+                entries.InsertRange(0, Rows.Where(entry => !entry.OutsidePage));
+                known = entries.Count - fetched;
+            }
+            var followThread = jump ?? sidebarThread;
+            bool Wanted(ThreadKey key) => jump != null ? selection == results.SelectionVersion && input == navigationInput :
+                SelectionWindow.WantsSidebarRow(key, list.SelectedItems.OfType<Entry>().Select(entry => entry.Thread), PendingRestore());
+            if (followThread != null && page != null && query == "" && current.Kind == Kind.Mail &&
+                Scope.Any(account => account.Id == followThread.AccountId) && Wanted(followThread) &&
+                !entries.Any(entry => entry.Thread == followThread))
+            {
+                var extra = await mail.SidebarRow(followThread, current.View, page,
+                    hasPreviousPage: offset > 0 || fetched > page.Rows.Length, ct: source.Token);
+                if (!Current()) return false;
+                if (extra != null && Wanted(followThread))
+                {
+                    int index = SelectionWindow.SidebarIndex(entries.Select(entry => ((Row)entry.Source).At), extra.At);
+                    entries.Insert(index, MailEntry(extra, CultureInfo.CurrentCulture) with { OutsidePage = true });
+                    if (append && index <= known) known++;
+                    versions[extra] = page.Version;
+                }
+            }
             if (page != null) RefreshInboxCounts(page.Version);
-            nextOffset = offset + entries.Count;
+            nextOffset = offset + fetched;
             // Only Poll advances the change cursor. A new list page does not
             // refresh an open conversation or invalidate a prepared reply.
-            int known = append ? Rows.Count() : 0;
-            restore = results.RestoreSelection(selection, restore);
+            restore = PendingRestore();
+            if (sidebarThread != null && restore != null)
+                restore = SelectionWindow.VisibleRestore(restore, entries.Select(entry => entry.Thread));
             if (!append && restore == null) KeepViewedRow(entries);
+            if (!append) rowVersions = versions;
+            else foreach (var (row, cursor) in versions) rowVersions.TryAdd(row, cursor);
             if (append || restore != null) endPositioning?.Invoke();
             bool inboxRefresh = !replaced && !append && !panes && !detail && current == Inbox && query.Length == 0;
 #if SPOKE_BENCHMARK
             benchmark.MergingPage();
 #endif
-            Merge(append ? [.. Rows, .. entries] : entries, restore, tryRealized: inboxRefresh,
+            Merge(entries, restore, tryRealized: inboxRefresh,
                 checkPage: inboxRefresh, refreshing: !append && ConversationList && (restore == null || current == Inbox));
 #if SPOKE_BENCHMARK
             benchmark.Filled(query, page);
@@ -729,21 +766,26 @@ internal sealed partial class Workspace
                         Named(row.Subject), Flat(row.Preview), ReminderTime(item.Due), row.Unread, row.Starred, row.HasAttachments));
                     continue;
                 }
-                var at = Timeline.Local(row.At, culture);
-                var heading = Timeline.MailHeading(at, today, culture, row.Related);
-                var time = at is DateTime sent ? Timeline.Time(sent, today, culture) : "";
-                var match = row.SearchMatch is { Informative: true } found ? found : null;
-                // A passage from the latest message takes the place of its preview. An older one goes below it.
-                var preview = match == null || match.ShowsLatest(row) ? Flat(row.Preview) : "";
-                entries.Add(new(row, (row.AccountId, row.ThreadId), row.Key, heading, Flat(row.Sender),
-                    (row.HasDraft ? "Draft · " : "") + Named(row.Subject), preview, time,
-                    row.Unread, row.Starred, row.HasAttachments, Match: match, Context: match?.Context(today, culture) ?? ""));
+                entries.Add(MailEntry(row, culture));
             }
             // Rescheduling can move the selected conversation past the last loaded page.
             bool missing = selectionWindow?.NeedsMore(page.Rows) == true;
             if ((follow != null || missing) && entries.Count >= count) count += 200;
         } while (page.More && page.Rows.Length > 0 && entries.Count < count);
         return (entries, page.More, page, versions);
+    }
+
+    private Entry MailEntry(Row row, CultureInfo culture)
+    {
+        var at = Timeline.Local(row.At, culture);
+        var heading = Timeline.MailHeading(at, today, culture, row.Related);
+        var time = at is DateTime sent ? Timeline.Time(sent, today, culture) : "";
+        var match = row.SearchMatch is { Informative: true } found ? found : null;
+        // A passage from the latest message takes the place of its preview. An older one goes below it.
+        var preview = match == null || match.ShowsLatest(row) ? Flat(row.Preview) : "";
+        return new(row, (row.AccountId, row.ThreadId), row.Key, heading, Flat(row.Sender),
+            (row.HasDraft ? "Draft · " : "") + Named(row.Subject), preview, time,
+            row.Unread, row.Starred, row.HasAttachments, Match: match, Context: match?.Context(today, culture) ?? "");
     }
 
     // A line break inside a row would break its single line.

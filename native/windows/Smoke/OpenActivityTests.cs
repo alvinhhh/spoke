@@ -14,7 +14,8 @@ internal static class OpenActivityTests
         ("open activity scope and lifetime races", ScopeChanges),
         ("open activity stale status after settings change", StatusRace),
         ("open activity setting changes and refresh failure", SettingsAndFailure),
-        ("open activity cached conversation targets", Conversations)
+        ("open activity cached conversation targets", Conversations),
+        ("sidebar conversation outside loaded pages", OutsidePage)
     ];
 
     private static readonly Account Work = new("w", "graph", "sam@work.example", "Sam", [], "", false);
@@ -310,5 +311,67 @@ internal static class OpenActivityTests
         await Fails("wrongAccount", () => mail.OpenActivityConversation(Loaded));
         messages = [message with { ThreadId = "other" }];
         await Fails("wrongAccount", () => mail.OpenActivityConversation(Loaded));
+    }
+
+    private static async Task OutsidePage()
+    {
+        var key = Loaded.Conversation!;
+        var incoming = new Message("w", "in", "thread", "", "", [], "kim@client.example", "Kim",
+            [Work.Email], [], "", "Quote", "Hello", 100, false, false, "inbox", [], [], "1");
+        var sent = incoming with { Id = "out", Folder = "sent", From = Work.Email, At = 101 };
+        Message[] messages = [incoming, sent];
+        var script = new Script().On("thread", _ => messages);
+        var engine = new Recorder(script);
+        await using var mail = new Mail(engine);
+        Row Other(int n) => new("w", $"other-{n}", "Kim", "Quote", "", 201 - n, false, false, 1, false, "", "", "archive");
+        MailPage Page(int offset) => new(Enumerable.Range(offset, 50).Select(Other).ToArray(), true, false, false, 10);
+        var first = Page(0);
+        var second = Page(50);
+        var row = await mail.SidebarRow(key, View.All, first);
+        That(row is { Unread: false, Starred: false, Folder: "sent", InInbox: true, Count: 2 } && row.Key == key,
+            "A read thread keeps Done when a sent reply follows an inbox message");
+        That(engine.Calls.Single().Request.GetRawText() == """{"op":"thread","accountId":"w","threadId":"thread"}""",
+            "Only the requested mailbox and thread are read beyond the loaded page");
+        messages = [incoming with { Unread = true, Starred = true }, sent];
+        That(await mail.SidebarRow(key, View.All, second) is { Unread: true, Starred: true, InInbox: true },
+            "Paging or refreshing after Back preserves a manual unread choice and current star");
+        messages = [incoming with { Folder = "archive" }, sent];
+        That(await mail.SidebarRow(key, View.All, first) is { Unread: false, Starred: false, InInbox: false },
+            "Archiving updates inbox membership without dropping the conversation from All mail");
+        engine.Clear();
+        That(await mail.SidebarRow(key, View.All, second with { Rows = [.. second.Rows, row!] }) == null &&
+            await mail.SidebarRow(key, View.All, first with { More = false }) == null &&
+            await mail.SidebarRow(key, View.Inbox, first) == null && engine.Calls.Length == 0,
+            "The real row wins without a duplicate, and complete pages and unrelated folders stay authoritative");
+        var tied = Page(51);
+        That(await mail.SidebarRow(key, View.All, tied) is { } last &&
+            SelectionWindow.SidebarIndex(tied.Rows.Select(item => item.At), last.At) == 50,
+            "A tied timestamp may cross the page boundary without reordering listed conversations");
+        messages = [incoming, sent with { At = 190 }];
+        var delivered = await mail.SidebarRow(key, View.All, first);
+        That(delivered?.Key == key && SelectionWindow.SidebarIndex(first.Rows.Select(item => item.At), delivered.At) == 12,
+            "A new reply between page and thread reads keeps the same conversation in date order");
+        messages = [incoming, sent with { At = 202 }];
+        var tail = second with { More = false };
+        That(await mail.SidebarRow(key, View.All, tail, hasPreviousPage: true) is { At: 202 } &&
+            await mail.SidebarRow(key, View.All, tail with { Rows = [] }, hasPreviousPage: true) is { At: 202 },
+            "Older keeps the selected conversation if it moved ahead of the last page");
+        That(await mail.SidebarRow(key, View.All, first) is { } newest &&
+            SelectionWindow.SidebarIndex(first.Rows.Select(item => item.At), newest.At) == 0,
+            "A thread that became newest stays selectable until the page catches up");
+        messages = [incoming with { Folder = "trash" }];
+        That(await mail.SidebarRow(key, View.All, first) is { Folder: "trash", InInbox: false } &&
+            await mail.SidebarRow(key, View.Trash, first) is { InInbox: false }, "All mail includes messages in Trash");
+        messages = [incoming with { Folder = "trash" }, incoming with { Id = "delivery", At = 202 }];
+        That(await mail.SidebarRow(key, View.Trash, first) is { Folder: "inbox", InInbox: true },
+            "A reply does not remove the earlier trashed message from Trash");
+        messages = [incoming];
+        That(await mail.SidebarRow(key, View.Trash, first) == null, "Restoring to the inbox leaves Trash");
+        messages = [];
+        That(await mail.SidebarRow(key, View.All, first) == null, "An empty thread is not retained");
+        messages = [incoming with { AccountId = "h" }];
+        await Fails("wrongAccount", () => mail.SidebarRow(key, View.All, first));
+        script.On("thread", _ => throw new MailException("unavailable"));
+        That(await mail.SidebarRow(key, View.All, first) == null, "A deleted thread is not restored from a stale row");
     }
 }

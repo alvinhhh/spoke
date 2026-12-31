@@ -11,6 +11,7 @@ internal static class ChangeTests
         ("undo before the change is stored", EarlyUndo), ("undo of a change that came to nothing", EmptyUndo),
         ("preview a stored archive", Preview), ("failed undo removes only its preview", Rollback),
         ("undo selection stays in the original list", UndoSelection),
+        ("undo with a sidebar conversation beyond the page", SidebarUndo),
         ("older mail follows the confirmed undo", OlderMail),
         ("changes stored in the order of the keys", Order), ("undo between two changes", Between),
         ("successive archives keep their undo history", SerialHistory), ("overlapping archives keep their undo history", OverlappingHistory),
@@ -203,6 +204,32 @@ internal static class ChangeTests
             "All mailboxes can contain the same row without inheriting selection");
         That(await Pending(() => search.Select(desk.Mail, [accounts[0]], null, "")) == null,
             "A mailbox removal can change scope while the selected account ID stays null");
+    }
+
+    private static async Task SidebarUndo()
+    {
+        await using var desk = new Desk();
+        var a = Thread("a");
+        var b = Thread("b");
+        var c = Thread("c");
+        await desk.Archive("a");
+        ThreadKey[] selected = [b];
+        await desk.Undo();
+        var restore = desk.Refreshes.Last().Restore;
+        That(restore is [var restored] && restored == a && SelectionWindow.WantsSidebarRow(b, selected, restore),
+            "Undoing A still fetches selected B outside the first page");
+        var loaded = Enumerable.Range(0, 49).Select(i => Thread(i.ToString())).Append(c).Append(b).ToArray();
+        var wanted = SelectionWindow.VisibleRestore(restore, loaded) ?? selected;
+        That(wanted.SequenceEqual([b]), "An off-page receipt keeps B selected instead of taking its neighbor C");
+        That(SelectionWindow.VisibleRestore(restore, [.. loaded, new ThreadKey("h", "a")]) == null &&
+            SelectionWindow.VisibleRestore(restore, [.. loaded, a]) == restore,
+            "Only the restored row from the right mailbox takes selection");
+        That(SelectionWindow.WantsSidebarRow(a, selected, restore), "Undo can also restore the sidebar conversation itself");
+        var search = new SearchSession();
+        long origin = search.SelectionVersion;
+        search.SelectionChanged();
+        That(!SelectionWindow.WantsSidebarRow(a, [c], search.RestoreSelection(origin, restore)) &&
+            !SelectionWindow.WantsSidebarRow(b, [c], restore), "A later selection supersedes both pending targets");
     }
 
     private static async Task Rollback()

@@ -28,6 +28,7 @@ internal sealed partial class Workspace
     private bool Writing => composer is Editing open && (!panes || HasFocus(open.Pane) || HasFocus(open.Sources));
 
     private readonly MailShortcuts mailKeys = new();
+    private long navigationInput;
     private readonly QuerySlot replyChecks = new();
     private bool composingText;
 
@@ -74,6 +75,7 @@ internal sealed partial class Workspace
         // Capture the gesture before it can request focus. Escape can start
         // reloading the inbox in this very handler, before its first await.
         windowInput++;
+        if (mailKeys.ChangesNavigation((ConsoleKey)e.Key, e.KeyStatus.WasKeyDown)) navigationInput++;
         listFocus = FocusState.Keyboard;
         replyChecks.Cancel();
         // VK_PROCESSKEY and VK_PACKET can carry an IME or Unicode input instead of a shortcut.
@@ -134,6 +136,7 @@ internal sealed partial class Workspace
     private async void MouseBack(object sender, PointerRoutedEventArgs e)
     {
         windowInput++;
+        navigationInput++;
         listFocus = FocusState.Pointer;
         CancelShortcuts();
         if (dialog != null || closing || !stage.Children.Contains(desk)) return;

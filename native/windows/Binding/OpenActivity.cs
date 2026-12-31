@@ -60,22 +60,41 @@ public sealed partial class Mail
             }).ConfigureAwait(false);
     }
 
-    // The target is only usable while its messages remain cached. Prepare its
-    // list metadata on the worker that reads the conversation.
-    public async Task<Row?> OpenActivityConversation(OpenActivityRow activity, CancellationToken ct = default)
+    public Task<Row?> OpenActivityConversation(OpenActivityRow activity, CancellationToken ct = default) =>
+        activity.Conversation is { } key ? CachedConversation(key, ct) : Task.FromResult<Row?>(null);
+
+    // Only a single read from the start can establish that a conversation is
+    // absent. It may have moved ahead of the last page as new mail arrived.
+    public async Task<Row?> SidebarRow(ThreadKey key, View view, MailPage page, bool hasPreviousPage = false,
+        CancellationToken ct = default)
     {
-        if (activity.Conversation is not { } key) return null;
+        if (view is not (View.All or View.Trash) || (!hasPreviousPage && !page.More) ||
+            page.Rows.Any(row => row.Key == key)) return null;
+        Row? row;
+        try { row = await CachedConversation(key, ct, requireTrash: view == View.Trash).ConfigureAwait(false); }
+        catch (MailException e) when (e.Code == "unavailable") { return null; }
+        return row is { Count: > 0 } ? row : null;
+    }
+
+    // Both sidebar tabs can open mail outside the current page. Prepare its
+    // list metadata on the worker that reads the conversation.
+    private async Task<Row?> CachedConversation(ThreadKey key, CancellationToken ct, Message? preview = null,
+        bool requireTrash = false)
+    {
         Row? row = null;
         await Thread(key, ct, messages =>
         {
             if (messages.Any(message => message.AccountId != key.AccountId || message.ThreadId != key.ThreadId))
                 throw new MailException("wrongAccount");
-            if (messages.Length == 0) return;
+            if (messages.Length == 0 || requireTrash && !messages.Any(message => message.Folder == "trash")) return;
             var latest = messages.LastOrDefault(message => message.Folder != "drafts") ?? messages[^1];
+            if (preview != null && (latest.IsUnsent() || latest.Id != preview.Id || latest.Revision != preview.Revision))
+                return;
             row = new(key.AccountId, key.ThreadId, string.IsNullOrWhiteSpace(latest.SenderName) ? latest.From : latest.SenderName,
                 latest.Subject, "", latest.At, messages.Any(message => message.Unread), messages.Any(message => message.Starred),
                 messages.Count(message => message.Folder != "drafts"), messages.Any(message => message.Attachments.Length > 0),
-                "", "", latest.Folder, messages.Any(message => message.Folder == "drafts"));
+                "", "", latest.Folder, messages.Any(message => message.Folder == "drafts"),
+                InboxMembership: messages.Any(message => message.Folder == "inbox"));
         }).ConfigureAwait(false);
         return row;
     }

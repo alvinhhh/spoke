@@ -410,7 +410,7 @@ function Test-InboxSidebars {
     }
     Wait-Until 'the earlier work message, with its body' $StepSeconds {
         $script:ui.AreaHolds('Conversation, newest message first', [string[]] ('both proofs together on Tuesday')) -and
-            $script:ui.Shows($button, 'Close conversation')
+            $script:ui.Shows($button, 'Close conversation') -and $script:ui.Shows($button, 'Open conversation')
     }
     Save-Screenshot 'contact-history'
     # The window caption also exposes a Close button through UI Automation.
@@ -688,6 +688,37 @@ function Test-EarlierSearchResult {
         throw 'Reply used the earlier price from the search result.'
     }
     Close-Reply
+}
+
+function Test-OpenContactConversation {
+    # The price search contains only the quote. The earlier Work message must open outside that result.
+    if ($script:ui.Shows($button, 'Show context sidebar')) {
+        Wait-Until 'the context sidebar from the quote' $StepSeconds { $script:ui.Press('Show context sidebar') }
+    }
+    $title = 'Press proof timing'
+    $body = [string[]] ('both proofs together on Tuesday')
+    Wait-Until 'the earlier conversation from Work' $StepSeconds {
+        $script:ui.Shows($text, 'Recent in Work') -and $script:ui.PressHistory($title)
+    }
+    Wait-Until 'Open conversation in the preview' $StepSeconds {
+        $script:ui.AreaHolds('Conversation, newest message first', $body) -and $script:ui.Press('Open conversation')
+    }
+    Wait-Until 'the same message and Work reply action in the reader' $StepSeconds {
+        $script:ui.Absent($button, 'Close conversation') -and $script:ui.AreaHolds($title, $body) -and
+            $script:ui.ReaderAction(('Reply ' + [char]0xB7 + ' Work'), 'ConversationReply')
+    }
+    Wait-Until 'a Work reply to the previewed message' $StepSeconds {
+        $script:ui.Writes('alex@northwind.example', 'maya@paper.example', "Re: $title") -and
+            $script:ui.AreaHolds('Message being answered', $body)
+    }
+    Wait-Until 'Close on the untouched reply' $StepSeconds { $script:ui.Press('Close', 'CloseComposer') }
+    Wait-Until 'Back from the same conversation' $StepSeconds {
+        $script:ui.Absent($edit, 'Message') -and $script:ui.AreaHolds($title, $body) -and $script:ui.Press('Back to the list')
+    }
+    $target = [string[]] ($title, 'Mailbox alex@northwind.example')
+    Wait-Until 'the opened Work conversation selected and focused' $StepSeconds {
+        $script:ui.RowSelected($target) -and $script:ui.FocusedQuote($false, $target)
+    }
 }
 
 function Open-Quote {
@@ -1771,6 +1802,8 @@ try {
     Write-Output 'Passed: both layout addresses can be reviewed and cancelled without leaving the message.'
     Test-EarlierSearchResult
     Write-Output 'Passed: searching 800 opens the first estimate and Reply answers the corrected USD 650 quote.'
+    Test-OpenContactConversation
+    Write-Output 'Passed: Open conversation left the search for the exact Work message, Reply answered it and Back selected it.'
 
     Stop-Spoke
     Write-Output 'Passed: Spoke closes by itself with exit code 0.'

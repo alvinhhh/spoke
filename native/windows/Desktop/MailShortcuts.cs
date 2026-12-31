@@ -19,6 +19,12 @@ internal sealed class MailShortcuts
     // released. A fresh press in the field may repeat normally.
     internal void ClaimActivation(ConsoleKey key) => activation = key;
 
+    // Windows sends separate key-downs for Shift, Ctrl, Alt and the Windows keys.
+    // The following letter, arrow or fresh Enter owns the next navigation.
+    internal bool ChangesNavigation(ConsoleKey key, bool repeat) =>
+        (int)key is not (0x10 or 0x11 or 0x12 or 0x5B or 0x5C or >= 0xA0 and <= 0xA5) &&
+        !(repeat && key == ConsoleKey.Enter && activation == key);
+
     private static readonly Dictionary<ConsoleKey, MailShortcut> destinations = new()
     {
         [ConsoleKey.I] = MailShortcut.Inbox, [ConsoleKey.E] = MailShortcut.DoneFolder,
@@ -221,4 +227,15 @@ internal sealed class SelectionWindow
     }
 
     public static bool LostSelection(int selected, int retained) => selected > 1 && retained != selected;
+
+    // Undo can name another conversation beyond the page. Keep the current
+    // selection available until we know whether the receipt has a visible row.
+    internal static bool WantsSidebarRow(ThreadKey key, IEnumerable<ThreadKey?> selected, ThreadKey[]? restore) =>
+        selected.Contains(key) || restore?.Contains(key) == true;
+
+    internal static ThreadKey[]? VisibleRestore(ThreadKey[]? restore, IEnumerable<ThreadKey?> loaded) =>
+        restore != null && loaded.Any(key => key != null && restore.Contains(key)) ? restore : null;
+
+    // A delivery can move a cached conversation ahead of the page just read.
+    internal static int SidebarIndex(IEnumerable<long> dates, long at) => dates.TakeWhile(date => date >= at).Count();
 }

@@ -102,6 +102,18 @@ internal static class MailShortcutTests
 
     public static Task Context()
     {
+        var jump = new MailShortcuts();
+        foreach (int modifier in new[] { 16, 17, 18, 91, 92, 160, 161, 162, 163, 164, 165 })
+            That(!jump.ChangesNavigation((ConsoleKey)modifier, false) && !jump.ChangesNavigation((ConsoleKey)modifier, true),
+                "A modifier alone does not cancel a sidebar jump");
+        jump.ClaimActivation(ConsoleKey.Enter);
+        That(!jump.ChangesNavigation(ConsoleKey.Enter, true) && jump.Route(ConsoleKey.Enter, 0, repeat: true) == MailShortcut.Consume,
+            "A held Open key neither interrupts the jump nor activates another control");
+        That(jump.ChangesNavigation(ConsoleKey.Enter, false) && jump.Route(ConsoleKey.Enter, 1, blocked: true) == MailShortcut.None &&
+            jump.ChangesNavigation(ConsoleKey.Enter, true), "A fresh Enter and its repeats still belong to the editor");
+        foreach (var key in new[] { ConsoleKey.J, ConsoleKey.DownArrow, ConsoleKey.Tab, ConsoleKey.Escape, ConsoleKey.Z, (ConsoleKey)229 })
+            That(jump.ChangesNavigation(key, false) && jump.ChangesNavigation(key, true),
+                "Navigation, shortcuts and typing supersede a pending jump");
         That(MailShortcuts.Enter(true, false, false, false) == MailShortcut.Open, "open the focused list row");
         That(MailShortcuts.Enter(false, true, true, false) == MailShortcut.Reply, "reply in the reader");
         That(MailShortcuts.Enter(true, false, true, true) == MailShortcut.Reply, "reply beside the same selected row");

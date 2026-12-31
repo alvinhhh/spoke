@@ -19,7 +19,7 @@ internal sealed partial class Workspace
     private readonly QuerySlot contactReads = new(), contactOpens = new();
     private readonly SelectorBar contextTabs = new();
     private readonly SelectorBarItem contactTab = new() { Text = "Contact" }, opensTab = new() { Text = "Opens", Visibility = Visibility.Collapsed };
-    private (ThreadKey Key, ContentDialog? Viewer)? contactPreview;
+    private (ThreadKey Key, ContactThread Item, ContentDialog? Viewer)? contactPreview;
     private bool contactVisible;
     private ContactVisit? contactVisit;
     private (long Generation, long Selection, ThreadKey Key)? contactFocus;
@@ -139,7 +139,9 @@ internal sealed partial class Workspace
         if (row != null && contactVisit is { } current && current.Store == mail && !current.Lifetime.IsCancellationRequested &&
             current.Generation == results.Generation && current.Row.Key == row.Key && current.Speaker == speaker)
         {
-            view = current.View = current.View.Continue(row, speaker, results.Generation, results.SelectionVersion, ReadingContact(row));
+            view = current.View.Continue(row, speaker, results.Generation, results.SelectionVersion, ReadingContact(row));
+            if (view != current.View) CloseContactPreview();
+            current.View = view;
             if (ReferenceEquals(current.Row, row))
             {
                 if (current.Reminders != null && current.Editable != (Conversation == row.Key)) DrawContact(current);
@@ -188,7 +190,8 @@ internal sealed partial class Workspace
             if (visit.Reminders != null && visit.Reminders.SequenceEqual(reminders) &&
                 visit.Profile?.Email == profile?.Email && visit.Profile?.Name == profile?.Name &&
                 (visit.Profile == null || visit.Profile.Recent.SequenceEqual(profile!.Recent))) return;
-            if (visit.Profile?.Email != profile?.Email) CloseContactPreview();
+            if (visit.Profile?.Email != profile?.Email ||
+                contactPreview is { } preview && profile?.Recent.Contains(preview.Item) != true) CloseContactPreview();
             (visit.Profile, visit.Reminders) = (profile, reminders);
             DrawContact(visit);
         }
@@ -457,9 +460,10 @@ internal sealed partial class Workspace
         if (preview.Viewer is { } viewer && dialog == viewer) viewer.Hide();
     }
 
-    private ContentDialog ContactConversation(string subject, Message[] messages, Func<bool> current)
+    private ContentDialog ContactConversation(string subject, Message[] messages, bool canOpen, Func<bool> current)
     {
         var viewer = new ContentDialog();
+        if (canOpen) viewer.PrimaryButtonText = "Open conversation";
         AutomationProperties.SetName(viewer, subject);
         var close = IconButton("\uE711", "Close conversation", "Esc");
         close.Click += (_, _) => viewer.Hide();
@@ -543,31 +547,44 @@ internal sealed partial class Workspace
         var owner = Owner(visit.Row.AccountId);
         if (owner.Email.Equals(profile.Email, StringComparison.OrdinalIgnoreCase) ||
             owner.Aliases.Contains(profile.Email, StringComparer.OrdinalIgnoreCase)) return;
-        // Even a listed conversation is a preview. Keep the reader and selection in place.
+        // Only the explicit Open action should move the selection or mark mail read.
         var source = contactOpens.Start();
         var target = new ThreadKey(visit.Row.AccountId, item.ThreadId);
-        contactPreview = (target, null);
+        contactPreview = (target, item, null);
         using var read = CancellationTokenSource.CreateLinkedTokenSource(source.Token, visit.Lifetime);
         bool Current() => contactOpens.Active(source) && OnContact(visit) && visit.Profile?.Email == profile.Email;
+        bool opening = false;
         try
         {
             var messages = await visit.Store.RelatedMessages(visit.Row.Key, profile, item, read.Token);
             if (!Current() || dialog != null) return;
-            var viewer = ContactConversation(Named(item.Subject), messages, Current);
+            var latest = messages.FirstOrDefault(message => message.Folder is not ("drafts" or "outbox"));
+            var viewer = ContactConversation(Named(item.Subject), messages, latest != null, Current);
             viewer.Opened += (_, _) => { if (!Current()) viewer.Hide(); };
             viewer.Closing += (_, _) =>
             {
-                if (contactPreview?.Viewer == viewer) contactPreview = null;
+                // Keep listening for invalidation until the reader takes over.
+                if (contactPreview?.Viewer == viewer) contactPreview = (target, item, null);
             };
-            contactPreview = (target, viewer);
-            await Show(viewer);
+            contactPreview = (target, item, viewer);
+            if (await Show(viewer) == ContentDialogResult.Primary && latest != null)
+            {
+                mailKeys.ClaimActivation(ConsoleKey.Enter);
+                var input = navigationInput;
+                bool OwnsPreview() => Current() && !preparing && input == navigationInput && dialog == null;
+                if (!await contactReads.WaitForIdle(OwnsPreview)) return;
+                opening = true;
+                await OpenSidebarConversation(target, OwnsPreview,
+                    ct => visit.Store.OpenContactConversation(visit.Row.Key, profile, item, latest, ct), fromPreview: true);
+                return;
+            }
             // WinUI restores focus to the history button. Give keyboard triage
             // back to the original row only while it is still the active inbox.
             if (Current() && !detail && !panes && dialog == null && composer == null &&
                 Selected?.Thread == visit.Row.Key && listPane.Visibility == Visibility.Visible)
                 FocusList(tryRealized: true);
         }
-        catch (Exception) when (!Current()) { }
+        catch (Exception) when (!opening && !Current()) { }
         finally
         {
             if (contactOpens.Active(source)) contactPreview = null;

@@ -8,7 +8,7 @@ namespace Spoke.Desktop;
 internal sealed partial class Workspace
 {
     private readonly OpenActivitySession recentOpens = new();
-    private readonly QuerySlot activityJumps = new();
+    private readonly QuerySlot sidebarJumps = new();
     private readonly ScrollViewer opensScroll = new()
     {
         HorizontalScrollMode = ScrollMode.Disabled, HorizontalContentAlignment = HorizontalAlignment.Stretch,
@@ -24,7 +24,7 @@ internal sealed partial class Workspace
 
     private void ResetOpenActivity()
     {
-        activityJumps.Cancel();
+        sidebarJumps.Cancel();
         openActivityDetails?.Hide();
         openActivityDetails = null;
         recentOpens.Reset();
@@ -183,62 +183,72 @@ internal sealed partial class Workspace
         return line;
     }
 
-    private async Task OpenActivityConversation(OpenActivityRow row)
+    private Task OpenActivityConversation(OpenActivityRow row)
     {
-        if (!recentOpens.Owns(row) || row.Conversation is not { } key || dialog != null || closing) return;
+        if (row.Conversation is not { } key) return Task.CompletedTask;
+        mailKeys.ClaimActivation(ConsoleKey.Enter);
+        var generation = recentOpens.Generation;
+        return OpenSidebarConversation(key, () => OpensSelected && recentOpens.Generation == generation && recentOpens.Owns(row),
+            ct => mail.OpenActivityConversation(row, ct));
+    }
+
+    private async Task OpenSidebarConversation(ThreadKey key, Func<bool> owns, Func<CancellationToken, Task<Row?>> lookup,
+        bool fromPreview = false)
+    {
+        if (dialog != null || closing || !owns()) return;
         var store = mail;
         var owner = accounts.FirstOrDefault(account => account.Id == key.AccountId);
         if (owner == null) return;
         var editor = composer;
-        var origin = (recentOpens.Generation, results.Generation, results.SelectionVersion, AccountId, place, Query);
-        var source = activityJumps.Start();
+        var origin = (results.Generation, results.SelectionVersion, AccountId, place, Query);
+        var input = navigationInput;
+        var source = sidebarJumps.Start();
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(source.Token, work.Token);
-        bool Before() => activityJumps.Active(source) && !linked.IsCancellationRequested && !closing && store == mail && dialog == null &&
-            (composer == null || composer == editor) &&
-            accounts.Contains(owner) && OpensSelected && contactVisible && recentOpens.Owns(row) &&
-            origin == (recentOpens.Generation, results.Generation, results.SelectionVersion, AccountId, place, Query);
+        bool Active() => sidebarJumps.Active(source) && !linked.IsCancellationRequested && !closing && store == mail &&
+            accounts.Contains(owner) && dialog == null && input == navigationInput;
+        bool Before() => Active() && (composer == null || composer == editor) && contactVisible && owns() &&
+            origin == (results.Generation, results.SelectionVersion, AccountId, place, Query);
         Func<bool> current = Before;
         try
         {
             if (!Before() || !await Leave(Before) || !Before() || composer != null) return;
-            var cached = await store.OpenActivityConversation(row, linked.Token);
-            if (!Before() || composer != null || dialog != null) return;
-            if (cached == null) { Notify("This conversation is no longer cached."); return; }
+            var cached = await lookup(linked.Token);
+            if (!Before() || composer != null) return;
+            if (cached == null)
+            {
+                Notify(fromPreview ? "This conversation changed or is no longer available." : "This conversation is no longer cached.");
+                return;
+            }
+            if (cached.Key != key) throw new MailException("wrongAccount");
 
-            chosen = key.AccountId;
-            ForgetOtherAccountUndo(chosen);
-            var destination = Places.First(item => item.Kind == Kind.Mail && item.View == (cached.Folder == "trash" ? View.Trash : View.All));
-            Select(destination);
-            var loading = Load(reset: true);
-            long navigation = results.Generation;
-            var input = (windowInput, results.SelectionVersion);
-            bool Current() => activityJumps.Active(source) && !linked.IsCancellationRequested && !closing && store == mail &&
-                accounts.Contains(owner) && (AccountId == key.AccountId || accounts.Length == 1 && AccountId == null) &&
-                place == destination && Query == "" && results.Generation == navigation && composer == null && dialog == null &&
-                input == (windowInput, results.SelectionVersion);
-            current = Current;
-            if (!await loading || !Current()) return;
-            var target = Rows.FirstOrDefault(entry => entry.Thread == key);
+            // Keep Back in the same list or search if it already contains this conversation.
+            var target = fromPreview ? Rows.FirstOrDefault(entry => entry.Thread == key && entry.Source is Row) : null;
             if (target == null)
             {
-                var culture = System.Globalization.CultureInfo.CurrentCulture;
-                var at = Timeline.Local(cached.At, culture);
-                var entry = new Entry(cached, (key.AccountId, key.ThreadId), key,
-                    at is DateTime date ? Timeline.Heading(date, today, culture) : "Unknown date", Flat(cached.Sender),
-                    (cached.HasDraft ? "Draft · " : "") + Named(cached.Subject), "",
-                    at is DateTime sent ? Timeline.Time(sent, today, culture) : "", cached.Unread, cached.Starred, cached.HasAttachments);
-                Merge(Rows.Append(entry).OrderByDescending(item => ((Row)item.Source).At).ToArray(), restore: [key], keepFocus: false);
-                target = Rows.FirstOrDefault(item => item.Thread == key);
+                chosen = key.AccountId;
+                ForgetOtherAccountUndo(chosen);
+                var destination = Places.First(item => item.Kind == Kind.Mail && item.View == (cached.Folder == "trash" ? View.Trash : View.All));
+                Select(destination);
+                var loading = Load(reset: true, jump: key);
+                var position = (results.Generation, results.SelectionVersion);
+                current = () => Active() && (AccountId == key.AccountId || accounts.Length == 1 && AccountId == null) &&
+                    place == destination && Query == "" && composer == null &&
+                    position == (results.Generation, results.SelectionVersion);
+                if (!await loading || !current()) return;
+                target = Rows.FirstOrDefault(entry => entry.Thread == key);
+                if (target == null) { Notify("This conversation is no longer available."); return; }
             }
-            if (target == null || !Current()) return;
+            if (Query == "" && place.Kind == Kind.Mail && place.View is View.All or View.Trash) sidebarThread = key;
+            contactFocus = null;
             CloseSidebarOverlays();
-            var readingTarget = OpenEntry(target);
-            input = (windowInput, results.SelectionVersion);
-            await readingTarget;
+            var navigation = results.Generation;
+            current = () => Active() && composer == null && results.Generation == navigation &&
+                list.SelectedItems.Count == 1 && Selected?.Thread == key;
+            await OpenEntry(target, current);
         }
         catch (Exception) when (!current()) { }
         catch (MailException e) when (e.Code == "unavailable") { Notify("This conversation is no longer cached."); }
-        finally { activityJumps.Finish(source); }
+        finally { sidebarJumps.Finish(source); }
     }
 
     // Settings closes before opening the same sidebar used by the inbox.

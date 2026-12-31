@@ -83,6 +83,31 @@ internal static class ContactTests
             engine.Calls.Single().Request.GetRawText() ==
                 """{"op":"contactMessages","accountId":"work","sourceThreadId":"current","threadId":"previous","email":"sam@example.org"}""",
             "Only the displayed contact's history is requested, newest first in the viewer, without read-state changes");
+
+        var draft = newer with { Id = "draft", Folder = "drafts", At = 12 };
+        Message[] cached = [older, newer, draft];
+        script.On("thread", _ => cached);
+        engine.Clear();
+        await Fails("wrongAccount", () => mail.OpenContactConversation(key, changed, other, newer));
+        await Fails("wrongAccount", () => mail.OpenContactConversation(key, profile, other, open));
+        await Fails("wrongAccount", () => mail.OpenContactConversation(key, profile, other, newer with { AccountId = "home" }));
+        await Fails("wrongAccount", () => mail.OpenContactConversation(key, profile, other, draft));
+        That(engine.Calls.Length == 0, "A stale history button, different mailbox, original conversation or draft cannot redirect Open");
+        Task<Row?> OpenPreview() => mail.OpenContactConversation(key, profile, other, newer);
+        That(await OpenPreview() is { AccountId: "work", ThreadId: "previous", Folder: "inbox", At: 11, HasDraft: true, Count: 2 }
+            && engine.Calls.Single().Request.GetRawText() == """{"op":"thread","accountId":"work","threadId":"previous"}""",
+            "Open reads the exact cached conversation, preserving its draft without opening or changing it");
+        foreach (var missing in new Message[][] { [], [draft], [older], [newer with { Revision = "changed" }] })
+        {
+            cached = missing;
+            That(await OpenPreview() == null, "Missing or replaced mail cannot redirect a preview to another reply target");
+        }
+        cached = [newer with { AccountId = "home" }];
+        await Fails("wrongAccount", OpenPreview);
+        cached = [newer with { ThreadId = key.ThreadId }];
+        await Fails("wrongAccount", OpenPreview);
+        await Canceled(mail.OpenContactConversation(key, profile, other, newer, new CancellationToken(true)));
+
         script.On("contactMessages", _ => Array.Empty<Message>());
         That(await mail.RelatedMessages(key, profile, other) is [], "Stale contact history leaves the viewer empty");
         foreach (var invalid in new[]

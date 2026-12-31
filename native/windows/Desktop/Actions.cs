@@ -219,6 +219,7 @@ internal sealed partial class Workspace
     private async Task InTurn(QueuedWrite write, Func<Task> work)
     {
         var origin = results.SelectionVersion;
+        var input = navigationInput;
         try
         {
             try { await work(); }
@@ -234,7 +235,8 @@ internal sealed partial class Workspace
                 if (refresh is not ListRefresh next) UpdateCommands();
                 else if (write.Store == mail)
                 {
-                    var restore = previewed ? null : results.RestoreSelection(origin, next.Restore);
+                    var restore = previewed || sidebarThread != null && input != navigationInput
+                        ? null : results.RestoreSelection(origin, next.Restore);
                     if (write is ConversationUndo undo)
                         await changes.RefreshAfterUndo(undo, () => Load(reread: next.Reread, restore: restore));
                     else await Load(reread: next.Reread, restore: restore);

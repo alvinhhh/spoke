@@ -357,6 +357,24 @@ class SendUndoTest {
         assertTrue(host.fake.operations("cancelSend").isEmpty())
     }
 
+    @Test fun undoWithoutAQueuedToNeverReadsTheDraftOrItsCopies() = runTest {
+        val host = testHost()
+        val vm = open(host)
+        prepare(vm, "Proofs")
+        vm.editor!!.edit { copy(cc = "copy@example.org", bcc = "private@example.org") }
+        vm.send(); runCurrent()
+        assertNull(vm.outbox.single().toPreview)
+        val shown = requireNotNull(vm.sendUndo)
+        val visuals = NoticeVisuals(shown, androidx.compose.material3.SnackbarDuration.Indefinite, sendText = vm::sendNoticeText)
+        assertEquals("Sending · Work", visuals.message)
+        vm.narrow("personal"); runCurrent()
+        assertNull(vm.sendNoticeText(shown))
+        vm.narrow("work"); runCurrent()
+        assertSame(shown, vm.sendUndo)
+        assertEquals("Sending · Work", visuals.message)
+        assertTrue(host.fake.operations("cancelSend").isEmpty())
+    }
+
     @Test fun signInChangesTheNoticeWithoutLosingUndo() = runTest {
         val host = testHost()
         val vm = open(host)

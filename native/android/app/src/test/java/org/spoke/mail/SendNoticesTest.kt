@@ -41,6 +41,33 @@ class SendNoticesTest {
         }
     }
 
+    @Test fun undoNamesOnlyTheFirstQueuedToAndCountsCompleteDistinctAddresses() {
+        val item = Outbox("work", "one", "Private subject", NOW + 10, "queued", "ticket",
+            toPreview = "\"Patel, Maya\" <maya@paper.example>, alex@example.org; orders@example.org",
+            fromPreview = "sender@example.org")
+        fun summary(preview: String?) = item.copy(toPreview = preview).sendNoticeText("Sending", true).message
+        assertEquals("Sending, To maya@paper.example and 2 more", summary(item.toPreview))
+        assertEquals("Sending, To maya@paper.example", summary("maya@paper.example, Maya <MAYA@paper.example>"))
+        assertEquals("Sending, To maya@paper.example", summary("maya@paper.example, alex@example.org, ord…"))
+        assertEquals("Sending, To maya@paper.example", summary("maya@paper.example, incomplete@"))
+        assertEquals("Sending", item.sendNoticeText("Sending", false).message)
+        for (value in listOf(null, "   ", "not an address", "long@exam…", "unfinished@, other@example.org")) {
+            assertEquals("Sending", summary(value))
+        }
+    }
+
+    @Test fun aReplacedOrExpiredNoticeCannotShowAnotherTicketsRecipient() = runTest {
+        val sends = Sends(this)
+        val old = sends.send(NOW + 10, "old")
+        val next = sends.send(NOW + 10, "next")
+        assertNull(sends.offers.itemFor(old))
+        assertEquals("next", sends.offers.itemFor(next)?.ticket)
+        assertSame(next, sends.offers.current)
+        advanceTimeBy(5_000)
+        assertNull(sends.offers.itemFor(next))
+        assertTrue(sends.taken.isEmpty())
+    }
+
     @Test fun composeObservesExpiryAtTheFractionalDueTime() = runTest {
         val sends = Sends(this)
         val shown = sends.send(NOW + 1)

@@ -1,5 +1,6 @@
 package org.spoke.mail
 
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.ButtonDefaults
@@ -18,6 +19,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 
 /** Submission numbers identify receipts without exposing connected-mail content. */
@@ -131,8 +133,11 @@ internal class MailActionNotices(
 /** The wording and action belong to the same immutable notice as its undo receipt. */
 internal class NoticeVisuals(
     val notice: Notice, override val duration: SnackbarDuration, val actions: MailActionNotices? = null,
+    private val sendText: ((Notice) -> SendNoticeText?)? = null,
 ) : SnackbarVisuals {
-    override val message get() = notice.text
+    // Read the visibility setting again without replacing the notice or restarting Undo.
+    val send get() = sendText?.invoke(notice)
+    override val message get() = send?.message ?: notice.text
     override val actionLabel = notice.action
     override val withDismissAction = false
 }
@@ -144,6 +149,7 @@ internal class NoticeVisuals(
         val notice = visuals?.notice
         val action = notice?.action
         val actions = visuals?.actions
+        val send = visuals?.send
         val position = if (notice != null) actions?.position(notice) else null
         if (notice == null || action == null) Snackbar(data)
         else Snackbar(
@@ -158,11 +164,22 @@ internal class NoticeVisuals(
                         modifier = Modifier.semantics { contentDescription = "Next action, $position" },
                     ) { Text("$position ›") }
                     TextButton(onClick = data::performAction, colors = colors,
-                        modifier = Modifier.semantics { contentDescription = "$action: ${notice.text}" }) {
+                        modifier = Modifier.semantics { contentDescription = "$action: ${send?.message ?: notice.text}" }) {
                         Text(action)
                     }
                 }
             }
-        ) { Text(notice.text) }
+        ) {
+            if (send?.to == null) Text(send?.status ?: notice.text)
+            else Column {
+                Text(send.status)
+                Row {
+                    val style = MaterialTheme.typography.bodySmall
+                    Text("To ${send.to}", Modifier.weight(1f, fill = false), style = style,
+                        maxLines = if (LocalDensity.current.fontScale >= 1.5f) 2 else 1, overflow = TextOverflow.Ellipsis)
+                    if (send.more > 0) Text("+${send.more}", Modifier.padding(start = 4.dp), style = style)
+                }
+            }
+        }
     }
 }

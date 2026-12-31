@@ -14,6 +14,25 @@ internal fun Outbox.sameSend(other: Outbox) =
 
 private val Outbox.dueMillis get() = TimeUnit.SECONDS.toMillis(due)
 
+internal class SendNoticeText(val status: String, val to: String? = null, val more: Int = 0) {
+    val message get() = when {
+        to == null -> status
+        more == 0 -> "$status, To $to"
+        else -> "$status, To $to and $more more"
+    }
+}
+
+/** Only To is captured here. A clipped preview can identify the first address but not the total. */
+internal fun Outbox.sendNoticeText(status: String, showTo: Boolean): SendNoticeText {
+    if (!showTo || toPreview.isNullOrBlank()) return SendNoticeText(status)
+    val entries = recipients(toPreview)
+    val first = entries.firstOrNull()?.takeIf(::validRecipient) ?: return SendNoticeText(status)
+    fun address(entry: String) = entry.substringAfter('<').removeSuffix(">").trim()
+    val complete = !toPreview.trimEnd().endsWith('…') && entries.all(::validRecipient)
+    val more = if (complete) entries.distinctBy { address(it).lowercase() }.size - 1 else 0
+    return SendNoticeText(status, address(first), more)
+}
+
 /** Undo belongs to a particular enqueue, even when a draft is taken back and sent again. */
 internal class SendNotices(
     private val scope: CoroutineScope,
@@ -38,6 +57,7 @@ internal class SendNotices(
         scope.isActive && eligible(it.owner, it.item) && it.remainingMillis(host) > 0
     }
     val current get() = active?.notice
+    fun itemFor(shown: Notice): Outbox? = active?.takeIf { it.notice === shown }?.item
     fun submit() = ++sequence
 
     fun complete(number: Long, owner: Account, item: Outbox, label: String, undoSend: UndoSend = UndoSend.Ten,

@@ -259,6 +259,13 @@ internal class Mailbox(
         !removing && canChangeSend(item) && account(owner.id) == owner && (filter == null || filter == owner.id)
     }) { finishSendNotice(it, performed = true) }
     val sendUndo: Notice? get() = sendNotices.current
+    fun sendNoticeText(shown: Notice): SendNoticeText? {
+        if (notice !== shown) return null
+        val item = sendNotices.itemFor(shown) ?: return null
+        val preview = settings.preview != InboxPreview.None
+        val mailbox = listAccountName(item.accountId).takeIf { it.isNotBlank() && (preview || '@' !in it) }
+        return item.sendNoticeText(if (mailbox == null) shown.text else "${shown.text} · $mailbox", preview)
+    }
     var notice: Notice?
         get() = otherNotice ?: sendUndo ?: mailActions.current ?: backgroundNotice
         set(value) {

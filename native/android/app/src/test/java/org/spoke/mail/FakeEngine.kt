@@ -32,6 +32,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     val gmailAlternates = mutableMapOf<String, List<String>>()
     val draftSenders = mutableMapOf<String, String>()
     val outbox = linkedMapOf<String, Outbox>()
+    var includeToPreview = false
     val issues = mutableMapOf<String, DeliveryIssues>()
     val followUps = mutableMapOf<ThreadKey, List<FollowUp>>()
     private val followUpReceipts = mutableMapOf<String, Triple<ThreadKey, List<FollowUp>, List<FollowUp>>>()
@@ -303,7 +304,9 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             tracking.capture(draft)
             val due = draft.sendAt?.let { maxOf(it, now() + 10) }
                 ?: (now() + (request["undoSeconds"]?.jsonPrimitive?.int ?: 10))
-            json(Outbox(draft.accountId, draft.id, draft.subject, due, "queued", "send-" + ++tickets).also { outbox[draft.id] = it })
+            json(Outbox(draft.accountId, draft.id, draft.subject, due, "queued", "send-" + ++tickets,
+                toPreview = draft.to.takeIf { includeToPreview })
+                .also { outbox[draft.id] = it })
         }
         "deliverySchedule" -> json(outbox.values.filter { it.state == "queued" }
             .groupBy { it.accountId }.mapValues { (_, items) -> maxOf(items.minOf { it.due }, retryAfter ?: 0L) })

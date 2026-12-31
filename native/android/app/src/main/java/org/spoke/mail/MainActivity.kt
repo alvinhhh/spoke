@@ -151,11 +151,12 @@ class MainActivity : ComponentActivity() {
     val notice = vm.notice
     LaunchedEffect(notice) {
         if (notice == null) return@LaunchedEffect
+        val sending = notice === vm.sendUndo
         val result = messages.showSnackbar(NoticeVisuals(notice, when {
-            notice === vm.followUpUndo || notice === vm.sendUndo -> SnackbarDuration.Indefinite
+            notice === vm.followUpUndo || sending -> SnackbarDuration.Indefinite
             notice.action == null -> SnackbarDuration.Short
             else -> SnackbarDuration.Long
-        }, vm.mailActions))
+        }, vm.mailActions, if (sending) vm::sendNoticeText else null))
         if (vm.notice !== notice) return@LaunchedEffect
         if (vm.finishSendNotice(notice, result == SnackbarResult.ActionPerformed)) return@LaunchedEffect
         if (vm.mailActions.finish(notice, result == SnackbarResult.ActionPerformed)) return@LaunchedEffect

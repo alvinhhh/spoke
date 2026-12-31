@@ -39,6 +39,51 @@ class ComposerSendAndDoneScreenTest {
         message().performTextReplacement(body)
     }
 
+    @Test fun undoSendKeepsTheQueuedRecipientAfterOpeningAnotherThreadAndHonorsPreviewChanges() {
+        fake.includeToPreview = true
+        reply("Please confirm the price.")
+        lateinit var vm: Mailbox
+        activity.onActivity {
+            vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!
+            vm.editor!!.edit { copy(to = "proof@example.org, print@example.org") }
+        }
+        rule.waitForIdle()
+        val draft = rule.runOnIdle { vm.editor!!.draft }
+        tap("Send & Done")
+        rule.waitForIdle()
+        val queued = fake.outbox.getValue(draft.id)
+        val other = fake.thread(draft.key!!).last().copy(id = "other", threadId = "other",
+            from = "elsewhere@example.org", senderName = "Other recipient", subject = draft.subject)
+        fake.deliver(other)
+        val otherKey = ThreadKey(other.accountId, other.threadId)
+        val shown = rule.runOnIdle { requireNotNull(vm.sendUndo).also { vm.open(otherKey) } }
+        rule.waitForIdle()
+        val status = "Sending, then Done · Work"
+        val undo = rule.onNode(hasText("Undo send") and hasClickAction())
+        val description = "Undo send: $status, To proof@example.org and 1 more"
+        rule.onNodeWithText(status).assertIsDisplayed()
+        rule.onNodeWithText("To proof@example.org").assertIsDisplayed()
+        rule.onNodeWithText("+1").assertIsDisplayed()
+        undo.assertContentDescriptionEquals(description).assertIsDisplayed()
+        rule.runOnIdle {
+            assertEquals(otherKey, vm.opened)
+            vm.change(vm.settings.copy(preview = InboxPreview.None))
+        }
+        undo.assertContentDescriptionEquals("Undo send: $status")
+        rule.onNode(hasText("proof@example.org", substring = true) or hasContentDescription("proof@example.org", substring = true),
+            useUnmergedTree = true).assertDoesNotExist()
+        rule.onNodeWithText("+1").assertDoesNotExist()
+        rule.runOnIdle {
+            assertSame(shown, vm.sendUndo)
+            vm.change(vm.settings.copy(preview = InboxPreview.One))
+        }
+        undo.assertContentDescriptionEquals(description).performClick()
+        rule.waitForIdle()
+        assertEquals(1, fake.operations("queueAndDone").size)
+        assertEquals(JsonPrimitive(queued.ticket), fake.operations("cancelSend").single()["ticket"])
+        assertTrue(fake.outbox.isEmpty())
+    }
+
     @Test fun toolbarActionKeepsItsIntentThroughReviewMissingRetryAndRotation() {
         reply("See attached.")
         rule.onNodeWithText("Send & Done").assertIsDisplayed().assertHasClickAction().performClick()

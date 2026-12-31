@@ -221,13 +221,10 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             scope.launch { scroll.animateScrollTo(0) }
             return
         }
-        // Normalize before asking so the confirmation covers the revision sent to the engine.
-        val tidy = draft.tidied()
-        if (tidy != draft) editor.edit { tidy }
-        val ready = editor.draft
-        val found = vm.sendCautions(ready, clock, confirmed, andDone = andDone)
+        // Keep the typed addresses intact if the user backs out of review.
+        val found = vm.sendCautions(draft, clock, confirmed, andDone = andDone)
         if (found != null) editor.pendingSendReview = found
-        else vm.send(editor, ready.revision, confirmed, andDone = andDone) { rejected ->
+        else vm.send(editor, draft.revision, confirmed, andDone = andDone) { rejected ->
             // The queue rejection is authoritative even if the overview refresh failed.
             editor.pendingSendReview = vm.sendCautions(rejected, clock, missingAtQueue = true, andDone = andDone)
         }

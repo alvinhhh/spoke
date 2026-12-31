@@ -217,7 +217,7 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
             BoxWithConstraints {
                 // Leave room to read even when every action wraps to its own row.
                 ReplyBar(vm, account, delivered, replyLabels, actions,
-                    draftVisit = visit?.takeIf { row?.hasDraft == true && it.key == key },
+                    draftVisit = visit?.takeIf { it.key == key && (row?.hasDraft == true || it.savedDraftId != null) },
                     name = if (vm.accounts.size > 1 && '@' !in mailbox) mailbox else "",
                     compact = maxHeight < 540.dp,
                     modifier = Modifier.heightIn(max = maxHeight / 2).verticalScroll(rememberScrollState()))

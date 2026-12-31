@@ -126,6 +126,8 @@ internal class Removal(val account: Account, val unsent: Boolean)
 
 /** Only a tap chooses a message. A list refresh must never retarget an open conversation. */
 internal class ThreadVisit(val key: ThreadKey, val fromSearch: Boolean, match: SearchMatch?) {
+    // The inbox row can lag a local save or disappear from a filtered list.
+    var savedDraftId by mutableStateOf<String?>(null)
     var hit by mutableStateOf(match?.takeIf { fromSearch && it.folder != "drafts" }); private set
     val matchId get() = hit?.messageId
     private var openingPictures: Map<String, String>? = null
@@ -1509,6 +1511,12 @@ internal class Mailbox(
                     // A filtered read leaves the counts for other mailboxes intact.
                     drafts = if (id == null) overview.drafts else
                         (overview.drafts + drafts.filter { it.accountId != id }).sortedByDescending { it.updated }
+                    val source = visit
+                    val saved = source?.savedDraftId
+                    if (source != null && saved != null && (id == null || id == source.key.accountId) &&
+                        overview.drafts.none { it.accountId == source.key.accountId && it.id == saved }) {
+                        source.savedDraftId = null
+                    }
                     returnedDraft?.takeIf { view != null && !it.listed }?.let { returned ->
                         returnedDraft = if (drafts.any(returned::matches)) returned.copy(listed = true) else null
                     }
@@ -1845,8 +1853,15 @@ internal class Mailbox(
 
     fun closeEditor(save: Boolean = true) {
         val current = editor ?: return
-        if (save) current.close { if (editor === current) closed() }
-        else if (!current.busy) { current.finish(); closed() }
+        val source = visit
+        if (save) current.close {
+            if (editor !== current) return@close
+            if (source != null && source === visit && place == Place.Mail && source.key == current.draft.key &&
+                account(source.key.accountId) == current.account && !current.untouched) {
+                source.savedDraftId = current.draft.id
+            }
+            closed()
+        } else if (!current.busy) { current.finish(); closed() }
     }
     fun discardDraft(current: Editor? = editor, revision: Long? = current?.draft?.revision) {
         if (current == null || editor !== current || current.draft.revision != revision) return

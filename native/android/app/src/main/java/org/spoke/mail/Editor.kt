@@ -436,14 +436,16 @@ internal class Editor(
         writing.withLock {
             if (finished || recoveryPending || draft !== requested || reconcile()) return@work
         }
-        val tidy = draft.tidied()
-        if (tidy != draft) draft = tidy.copy(revision = draft.revision + 1)
+        // Only normalize the exact draft approved for sending. A later edit cannot inherit consent.
+        val tidy = requested.tidied()
+        val prepared = if (tidy == requested) requested else tidy.copy(revision = requested.revision + 1)
+        draft = prepared
         if (!store()) return@work
         if (!tracking.store()) { notify(Notice("Not sent. ${tracking.trouble}")); return@work }
         val submitted = draft
         val item = try {
             engine.queue(submitted, from, expectedRevision = stored,
-                acknowledgeMissing = acknowledgeMissing && submitted === requested, andDone = andDone, undoSend = undoSend)
+                acknowledgeMissing = acknowledgeMissing && submitted === prepared, andDone = andDone, undoSend = undoSend)
         } catch (e: Exception) {
             if (e is MailError) when (e.code) {
                 "draftMissing" -> { onMissing(); return@work }

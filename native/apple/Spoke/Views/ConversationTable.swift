@@ -6,22 +6,6 @@ import QuartzCore
 extension MailRow {
     var day: Date { Calendar.current.startOfDay(for: date) }
 
-    /// Emphasize the mailbox on names shared by multiple accounts. The sending
-    /// address remains explicit in the reader, accessibility label and editor.
-    static func sharedNames(_ rows: [MailRow]) -> Set<String> {
-        var owners = [String: String]()
-        var repeated = Set<String>()
-        for row in rows {
-            let name = row.listName
-            if let owner = owners[name] {
-                if owner != row.accountId { repeated.insert(name) }
-            } else {
-                owners[name] = row.accountId
-            }
-        }
-        return repeated
-    }
-
     func dayName(at now: Date, calendar c: Calendar = .current, locale: Locale = .autoupdatingCurrent) -> String {
         let prefix = related == true ? "Related · " : ""
         if c.isDate(date, inSameDayAs: now) { return prefix + "Today" }
@@ -229,6 +213,12 @@ extension MailAccount {
         return marks
     }
     #endif
+
+    /// Keep the receiving account visible even when only one sender is on the loaded page.
+    static func rowLabels(_ accounts: [MailAccount], selectedAccount: String?) -> [String: String] {
+        guard selectedAccount == nil, accounts.count > 1 else { return [:] }
+        return inboxLabels(accounts)
+    }
 
     static func inboxLabels(_ accounts: [MailAccount]) -> [String: String] {
         let parsed = accounts.compactMap { account -> (id: String, local: String, domain: String)? in
@@ -618,8 +608,7 @@ private final class InboxScroll: NSScrollView {
         let previous = displayed
         let accountsChanged = previous?.accounts != page.accounts || previous?.accountId != page.accountId
         if accountsChanged {
-            let unified = page.accountId == nil && page.accounts.count > 1
-            marks = unified ? MailAccount.inboxLabels(page.accounts) : [:]
+            marks = MailAccount.rowLabels(page.accounts, selectedAccount: page.accountId)
         }
         if accountsChanged || document.frame.width != width || previous?.locale != page.locale {
             columns = InboxListColumns(width: width, locale: page.locale, accountCount: marks.count)

@@ -243,10 +243,13 @@ final class InboxFlowTests: XCTestCase {
             }
             let pair = height(320)
             XCTAssertEqual(pair, height(640), accuracy: 1)
+            let narrowPair = height(276)
             mail.messages[index].canReplyAll = true
             host.rootView = controls(row, .large)
             let wide = height(640)
             XCTAssertEqual(wide, pair, accuracy: 1)
+            // At this width Reply and Forward fit together, but a group needs a second row.
+            XCTAssertGreaterThanOrEqual(height(276), narrowPair + 44)
             XCTAssertGreaterThanOrEqual(height(320), height(390))
             row.hasDraft = true
             host.rootView = controls(row, .large)
@@ -354,7 +357,7 @@ final class InboxFlowTests: XCTestCase {
         for width in [CGFloat(228), 360] {
             var sizes: [CGSize] = []
             for size in [DynamicTypeSize.large, .xxLarge, .accessibility3] {
-                let label = ConversationLabel(row: row, account: account, previewLines: 1)
+                let label = ConversationLabel(row: row, account: account, previewLines: 1, accountLabel: account.email)
                     .environment(\.dynamicTypeSize, size)
                 let host = UIHostingController(rootView: label)
                 let fit = host.sizeThatFits(in: CGSize(width: width, height: 2400))
@@ -427,6 +430,27 @@ final class InboxFlowTests: XCTestCase {
         XCTAssertEqual(display.utf16.count, source.utf16.count)
         XCTAssertEqual((display as NSString).range(of: "800"), (source as NSString).range(of: "800"))
         XCTAssertTrue(source.contains("USD 650"))
+    }
+
+    func testRelatedSearchOpensTheQuoteInTheReceivingMailbox() async throws {
+        try await withInbox { mail, _ in
+            mail.search("revised price")
+            try await settle(mail)
+            XCTAssertTrue(mail.rows.isEmpty)
+            XCTAssertTrue(mail.canTryRelated)
+            let wider = try XCTUnwrap(MailSearchFlags(mail.query).toggling(.related))
+            mail.search(wider)
+            try await settle(mail)
+            let row = try XCTUnwrap(mail.rows.first)
+            XCTAssertEqual(row.id, quote)
+            XCTAssertEqual(row.related, true)
+            let labels = MailAccount.rowLabels(mail.accounts, selectedAccount: mail.accountId)
+            XCTAssertEqual(labels[row.accountId], "Work")
+            let editor = try await reply(to: row.id, in: mail)
+            XCTAssertEqual(editor.draft.accountId, row.accountId)
+            let original = try await editor.original()
+            XCTAssertTrue(original.message.body.contains("USD 650"))
+        }
     }
 
     func testEarlierSearchHitSurvivesDynamicTypeAndRepliesToTheLatestMessage() async throws {

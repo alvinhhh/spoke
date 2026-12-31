@@ -146,6 +146,9 @@ final class Workspace {
                 discardGeneration &+= 1
             }
             if accounts != oldValue {
+                #if os(macOS)
+                queryBeforeRelated = nil
+                #endif
                 forgetSends { !accounts.contains($0.account) }
                 sendOutcomes.removeAll { !accounts.contains($0.account) }
             }
@@ -585,6 +588,20 @@ final class Workspace {
     var searchFocus = false
     var editingSearch = false
     #if os(macOS)
+    private var queryBeforeRelated: String?
+    var searchEscapeTitle: String { queryBeforeRelated == nil ? "Close search" : "Back to previous search" }
+
+    func tryRelatedResults(_ wider: String) {
+        let original = query
+        search(wider)
+        queryBeforeRelated = original
+    }
+
+    func escapeSearch() {
+        let original = queryBeforeRelated
+        search(original ?? "")
+        searchFocus = original != nil
+    }
 
     /// Leave one layer at a time. In split view the reader is always visible.
     func escapeInbox() -> Bool {
@@ -597,7 +614,7 @@ final class Workspace {
         } else if readerPresented && !showsSplitReader {
             readerPresented = false
         } else if !query.isEmpty {
-            search("")
+            escapeSearch()
         } else if folder == .unreadInbox {
             navigate(.inbox, account: accountId)
         } else {
@@ -2915,6 +2932,9 @@ extension Workspace {
     }
 
     private func resetOnlineSearch() {
+        #if os(macOS)
+        queryBeforeRelated = nil
+        #endif
         pendingProviderSearch = false
         canTryRelated = false
         remoteTask?.cancel()

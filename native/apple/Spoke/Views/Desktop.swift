@@ -172,7 +172,7 @@ private struct InboxViewMenu: View {
                     ViewThatFits(in: .horizontal) {
                         HStack(spacing: 5) {
                             if !filtered { Image(systemName: "line.3.horizontal.decrease") }
-                            Text("Unread")
+                            Text(filtered ? "Unread" : "Show unread")
                             if filtered { Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)) }
                         }.fixedSize()
                         Image(systemName: filtered ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
@@ -693,7 +693,7 @@ struct DesktopMail: View {
             if let session = searchSession {
                 DesktopSearchInput(
                     search: Binding(get: { model.query }, set: { model.search($0) }),
-                    submit: leaveSearch, close: { model.search(""); leaveSearch() },
+                    submit: leaveSearch, close: { model.escapeSearch(); leaveSearch() },
                     onBlur: { _ in
                         if session == searchSession && !editingSender { leaveSearch() }
                     },
@@ -751,10 +751,10 @@ struct DesktopMail: View {
             Spacer(minLength: 0)
             if searching {
                 hint("↩", "Results") { leaveSearch() }
-                hint("Esc", "Close search") { model.search(""); leaveSearch() }
+                hint("Esc", model.searchEscapeTitle) { model.escapeSearch(); leaveSearch() }
             } else if model.rows.isEmpty && !model.query.isEmpty {
                 hint("/", "Edit search") { activateSearch() }
-                hint("Esc", "Close search") { model.search("") }
+                hint("Esc", model.searchEscapeTitle) { model.escapeSearch() }
             } else {
                 if reading {
                     hint("Esc", "Back to list") { model.readerPresented = false }
@@ -791,7 +791,7 @@ struct DesktopMail: View {
                 hint("Z", "Undo") { MailCommand.undo.run(in: model) }
                     .disabled(!model.canUndo)
                 if !reading && !model.query.isEmpty {
-                    hint("Esc", "Close search") { model.search("") }
+                    hint("Esc", model.searchEscapeTitle) { model.escapeSearch() }
                 }
             }
             HStack(spacing: 16) {

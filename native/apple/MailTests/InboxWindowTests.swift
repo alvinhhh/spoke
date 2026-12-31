@@ -2973,16 +2973,16 @@ final class InboxWindowTests: XCTestCase {
         }
     }
 
-    func testDistinguishSameNameAcrossAccountsOnly() {
-        func row(_ name: String, _ account: String, _ id: String) -> MailRow {
-            MailRow(accountId: account, threadId: id, sender: name, subject: "Estimate",
-                    preview: "Notes", at: 1, unread: false, starred: false, count: 1,
-                    hasAttachments: false, category: "", reason: "", folder: "inbox")
-        }
-        let work = [row("Maya Patel", "work", "1"), row("Theo Grant", "work", "2"),
-                    row("Maya Patel", "work", "3")]
-        XCTAssertTrue(MailRow.sharedNames(work).isEmpty)
-        XCTAssertEqual(MailRow.sharedNames(work + [row("Maya Patel", "personal", "4")]), ["Maya Patel"])
+    func testUnifiedInboxLabelsStayVisibleBeforeSelectionAndAcrossPages() {
+        let work = MailAccount(id: "work", provider: .imap, email: "alex@northwind.example",
+                               name: "Alex", aliases: [], signature: "", sample: true)
+        let home = MailAccount(id: "personal", provider: .imap, email: "alex@harbor.example",
+                               name: "Alex", aliases: [], signature: "", sample: true)
+        let accounts = [work, home]
+        XCTAssertEqual(MailAccount.rowLabels(accounts, selectedAccount: nil),
+                       ["work": "Work", "personal": "Personal"])
+        XCTAssertTrue(MailAccount.rowLabels(accounts, selectedAccount: work.id).isEmpty)
+        XCTAssertTrue(MailAccount.rowLabels([home], selectedAccount: nil).isEmpty)
     }
 
     func testInboxAndReaderColumnsLeaveRoomForSubjectAndMailbox() {

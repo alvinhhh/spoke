@@ -506,10 +506,12 @@ private struct DraftLine: View {
 
     var body: some View {
         let title = draft.subject.isEmpty ? "No subject" : draft.subject
-        let recipient = draft.to.isEmpty ? (draft.copies ?? "No recipients") : draft.to
+        let hasTo = !draft.to.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let recipient = hasTo ? "To \(draft.to)" : draft.copies.map { "\($0) only" } ?? "No recipients"
+        let copies = hasTo ? draft.copies.map { "Includes \($0)" } : nil
         let time = draft.editDate?.formatted(date: .abbreviated, time: .shortened)
-        let mailbox = account.map { $0.sample ? "\($0.shortName) · \($0.email)" : $0.email }
-        let description = [draft.to.isEmpty ? recipient : "To \(recipient)", draft.to.isEmpty ? nil : draft.copies,
+        let mailbox = account.map { $0.sample ? "From \($0.shortName) · \($0.email)" : "From \($0.email)" }
+        let description = [recipient, copies,
                            mailbox, title, draft.hasAttachments ? "Has attachments" : nil,
                            draft.preview, time.map { "Edited \($0)" }].compactMap { $0 }.joined(separator: ", ")
         let detail = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
@@ -522,8 +524,9 @@ private struct DraftLine: View {
                             .mailAddressLayout()
                             .lineLimit(typeSize.isAccessibilitySize ? 3 : 1).truncationMode(.middle)
                             .fixedSize(horizontal: false, vertical: true)
-                        if !draft.to.isEmpty, let copies = draft.copies {
-                            Text(copies).font(.caption).foregroundStyle(MailColor.secondary)
+                        if let copies {
+                            Text(verbatim: copies).font(.caption).foregroundStyle(MailColor.secondary)
+                                .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
                         }
                         if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
                         if let date = draft.editDate {
@@ -531,16 +534,28 @@ private struct DraftLine: View {
                                 .font(.caption.monospacedDigit()).foregroundStyle(MailColor.secondary).layoutPriority(1)
                         }
                     }
-                    detail {
+                    let subject = HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(verbatim: title).lineLimit(typeSize.isAccessibilitySize ? 3 : 1)
                         if draft.hasAttachments { Image(systemName: "paperclip").font(.caption).foregroundStyle(MailColor.secondary) }
-                        if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
-                        if let mailbox {
-                            Text(verbatim: mailbox).font(.caption)
-                                .mailAddressLayout()
-                                .foregroundStyle(MailColor.secondary)
-                                .lineLimit(typeSize.isAccessibilitySize ? 3 : 1).truncationMode(.middle)
+                    }
+                    if let mailbox {
+                        let sender = Text(verbatim: mailbox).font(.caption)
+                            .mailAddressLayout().foregroundStyle(MailColor.secondary)
+                        ViewThatFits(in: .horizontal) {
+                            if !typeSize.isAccessibilitySize {
+                                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                    subject
+                                    Spacer(minLength: 0)
+                                    sender.fixedSize()
+                                }
+                            }
+                            VStack(alignment: .leading, spacing: 3) {
+                                subject
+                                sender.lineLimit(3).truncationMode(.middle).fixedSize(horizontal: false, vertical: true)
+                            }
                         }
+                    } else {
+                        subject
                     }
                     if let preview = draft.preview, !preview.isEmpty {
                         Text(verbatim: preview).font(.callout).foregroundStyle(MailColor.muted)

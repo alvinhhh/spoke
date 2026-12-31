@@ -18,7 +18,11 @@ struct EmptyMailbox: View {
                     if model.canTryRelated, !flags.contains(.related), let wider = flags.toggling(.related) {
                         PlaceholderAction("Try related results", id: "mail.search.tryRelated") {
                             guard model.query == flags.text, model.canTryRelated else { return }
+                            #if os(macOS)
+                            model.tryRelatedResults(wider)
+                            #else
                             model.search(wider)
+                            #endif
                         }
                     }
                     if let original = flags.removingFlags {

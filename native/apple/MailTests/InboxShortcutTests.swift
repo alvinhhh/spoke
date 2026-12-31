@@ -283,6 +283,58 @@ final class InboxShortcutTests: XCTestCase {
         XCTAssertTrue(MailCommand.open.available(in: mail))
     }
 
+    func testEscapeRestoresSearchOnceAfterTryingRelatedResults() throws {
+        let mail = inbox()
+        let monitor = KeyMonitor.Events()
+        monitor.model = mail
+        let original = "is:unread  \"project estimate\"  "
+        mail.search(original)
+        mail.tryRelatedResults(try XCTUnwrap(MailSearchFlags(original).toggling(.related)))
+        XCTAssertEqual(mail.query, "is:related " + original)
+
+        XCTAssertNil(monitor.handle(try key("\u{1b}", code: 53), firstResponder: nil))
+        XCTAssertEqual(mail.query, original)
+        XCTAssertTrue(mail.searchFocus)
+
+        // The restored query receives the next Escape in the search field.
+        mail.searchFocus = false
+        mail.escapeSearch()
+        XCTAssertEqual(mail.query, "")
+        XCTAssertFalse(mail.searchFocus)
+    }
+
+    func testEscapeClearsManuallyEnteredOrEditedRelatedSearch() {
+        let mail = inbox()
+        let wider = "is:related estimate"
+        mail.search(wider)
+        XCTAssertTrue(mail.escapeInbox())
+        XCTAssertEqual(mail.query, "")
+
+        mail.search("estimate")
+        mail.tryRelatedResults(wider)
+        mail.search(wider + " 2")
+        mail.search(wider)
+        mail.escapeSearch()
+        XCTAssertEqual(mail.query, "")
+        XCTAssertFalse(mail.searchFocus)
+    }
+
+    func testRelatedSearchReturnExpiresOnNavigationOrAccountChange() {
+        let mail = inbox()
+        let wider = "is:related estimate"
+        mail.search("estimate")
+        mail.tryRelatedResults(wider)
+        mail.navigate(.inbox, account: "work", search: wider)
+        XCTAssertTrue(mail.escapeInbox())
+        XCTAssertEqual(mail.query, "")
+
+        mail.search("estimate")
+        mail.tryRelatedResults(wider)
+        mail.accountId = nil
+        XCTAssertTrue(mail.escapeInbox())
+        XCTAssertEqual(mail.query, "")
+    }
+
     func testEmptySelectionDoesNotActOnTheHighlightedConversation() throws {
         let mail = inbox()
         let key = try XCTUnwrap(mail.selection)

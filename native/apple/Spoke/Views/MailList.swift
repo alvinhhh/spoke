@@ -66,7 +66,11 @@ enum SwipeCommand: String, CaseIterable, Identifiable {
 }
 
 private enum InboxRowInsets {
+    #if os(iOS)
+    static let defaultPreviewLines = 2
+    #else
     static let defaultPreviewLines = 1
+    #endif
     static let leading: CGFloat = 16
     static let trailing: CGFloat = 20
     static let selectionWidth: CGFloat = 44
@@ -251,15 +255,14 @@ struct MailList: View {
                 // List can still draw a retiring cell while a newer query is
                 // pending. Its contents belong to this page, not that query.
                 let pageQuery = model.query
-                let sharedNames = model.accountId == nil && model.accounts.count > 1
-                    ? MailRow.sharedNames(page) : []
+                let labels = MailAccount.rowLabels(model.accounts, selectedAccount: model.accountId)
                 #if os(iOS)
                 // Rows show the time. Keep their day in view when scrolling or returning to a hit.
                 ForEach(InboxDateGroup.group(page, now: now)) { group in
                     Section {
                         ForEach(group.rows.indices.map { InboxEntry(id: .conversation(page[$0].id), index: $0) }) { entry in
                             let row = page[entry.index]
-                            entryView(entry, row: row, query: pageQuery, sharedNames: sharedNames)
+                            entryView(entry, row: row, query: pageQuery, accountLabels: labels)
                                 .onGeometryChange(for: Bool.self) { proxy in
                                     let rect = proxy.frame(in: .named("mailList"))
                                     return (rect.minY <= 0 && rect.maxY > 0) || (entry.index == 0 && rect.minY >= 0)
@@ -283,7 +286,7 @@ struct MailList: View {
                 }
                 #else
                 ForEach(InboxEntry.items(page, now: now)) { entry in
-                    entryView(entry, row: page[entry.index], query: pageQuery, sharedNames: sharedNames)
+                    entryView(entry, row: page[entry.index], query: pageQuery, accountLabels: labels)
                 }
                 #endif
                 if model.more {
@@ -296,8 +299,6 @@ struct MailList: View {
             .onGeometryChange(for: SplitActionLayout.self) { proxy in
                 SplitActionLayout(listWidth: proxy.size.width)
             } action: { quickActions = $0 }
-            .environment(\.splitInboxLabels, model.accountId == nil && model.accounts.count > 1
-                         ? MailAccount.inboxLabels(model.accounts) : [:])
             .onChange(of: model.rows.first?.id) { _, first in
                 // Let new mail enter at the top without pulling someone back
                 // to the first page when they have scrolled into older mail.
@@ -337,7 +338,7 @@ struct MailList: View {
     }
 
     @ViewBuilder
-    private func entryView(_ entry: InboxEntry, row: MailRow, query: String, sharedNames: Set<String>) -> some View {
+    private func entryView(_ entry: InboxEntry, row: MailRow, query: String, accountLabels: [String: String]) -> some View {
         switch entry.id {
         case .heading:
             InboxDay(row: row, first: entry.index == 0, now: now)
@@ -348,8 +349,7 @@ struct MailList: View {
                 .padding(.horizontal, InboxRowInsets.splitMargin + InboxRowInsets.splitHorizontal)
                 #endif
         case .conversation:
-            messageRow(row, showAccount: !query.isEmpty || sharedNames.contains(row.listName),
-                       dateInHeading: entry.dateInHeading)
+            messageRow(row, accountLabel: accountLabels[row.accountId], dateInHeading: entry.dateInHeading)
                 #if SPOKE_BENCHMARK
                 .background {
                     let first = entry.index == 0
@@ -360,7 +360,7 @@ struct MailList: View {
         }
     }
 
-    private func messageRow(_ row: MailRow, showAccount: Bool, dateInHeading: Bool) -> some View {
+    private func messageRow(_ row: MailRow, accountLabel: String?, dateInHeading: Bool) -> some View {
         let checked = model.marked.contains(row.id)
         let account = model.accounts.first { $0.id == row.accountId }
         #if os(macOS)
@@ -414,7 +414,7 @@ struct MailList: View {
             } label: {
                 ConversationLabel(row: row, account: account, previewLines: compact ? 0 : previewLines,
                                   due: row.followUp?.isDue(at: now) == true,
-                                  showAccount: model.accountId == nil && model.accounts.count > 1 && (selected || showAccount),
+                                  accountLabel: accountLabel,
                                   dateInHeading: dateInHeading, queuedReply: model.queuedReplyKeys.contains(row.id))
                     .equatable()
                     #if os(iOS)
@@ -637,19 +637,10 @@ private struct SplitActionStyle: ButtonStyle {
     }
 }
 
-private struct SplitInboxLabelsKey: EnvironmentKey {
-    static let defaultValue = [String: String]()
-}
-
 private extension EnvironmentValues {
     var splitActionSlot: SplitActionSlot {
         get { self[SplitActionSlot.self] }
         set { self[SplitActionSlot.self] = newValue }
-    }
-
-    var splitInboxLabels: [String: String] {
-        get { self[SplitInboxLabelsKey.self] }
-        set { self[SplitInboxLabelsKey.self] = newValue }
     }
 }
 #endif
@@ -706,7 +697,7 @@ struct ConversationLabel: View, Equatable {
     // content when a sync page updates a different conversation.
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.row == rhs.row && lhs.account == rhs.account && lhs.previewLines == rhs.previewLines && lhs.due == rhs.due
-            && lhs.showAccount == rhs.showAccount && lhs.dateInHeading == rhs.dateInHeading
+            && lhs.accountLabel == rhs.accountLabel && lhs.dateInHeading == rhs.dateInHeading
             && lhs.queuedReply == rhs.queuedReply
     }
 
@@ -714,21 +705,18 @@ struct ConversationLabel: View, Equatable {
     let account: MailAccount?
     let previewLines: Int
     let due: Bool
-    let showAccount: Bool
+    let accountLabel: String?
     let dateInHeading: Bool
     let queuedReply: Bool
-    #if os(macOS)
-    @Environment(\.splitInboxLabels) private var labels
-    #endif
     @Environment(\.dynamicTypeSize) private var textSize
 
-    init(row: MailRow, account: MailAccount?, previewLines: Int, due: Bool = false, showAccount: Bool = true,
+    init(row: MailRow, account: MailAccount?, previewLines: Int, due: Bool = false, accountLabel: String? = nil,
          dateInHeading: Bool = false, queuedReply: Bool = false) {
         self.row = row
         self.account = account
         self.previewLines = previewLines
         self.due = due
-        self.showAccount = showAccount
+        self.accountLabel = accountLabel
         self.dateInHeading = dateInHeading
         self.queuedReply = queuedReply
     }
@@ -957,8 +945,8 @@ struct ConversationLabel: View, Equatable {
     }
 
     @ViewBuilder private var accountName: some View {
-        if showAccount, let account {
-            Text(verbatim: account.shortName)
+        if let accountLabel, let account {
+            Text(verbatim: accountLabel)
                 .font(.caption).foregroundStyle(MailColor.secondary)
                 .lineLimit(large ? nil : 1).truncationMode(.middle)
                 .fixedSize(horizontal: false, vertical: true)
@@ -987,8 +975,8 @@ struct ConversationLabel: View, Equatable {
     }
 
     @ViewBuilder private var identity: some View {
-        if showAccount, let account, let label = labels[account.id] {
-            Text(verbatim: label).font(.system(size: 11, weight: .medium))
+        if let accountLabel, let account {
+            Text(verbatim: accountLabel).font(.system(size: 11, weight: .medium))
                 .foregroundStyle(MailColor.secondary)
                 .lineLimit(1).truncationMode(.middle).frame(maxWidth: 85, alignment: .trailing)
                 .fixedSize(horizontal: false, vertical: true)

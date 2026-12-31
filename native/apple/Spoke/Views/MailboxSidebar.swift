@@ -137,17 +137,22 @@ struct MailboxSidebar: View {
             Button("Manage accounts…") { MailCommand.accounts.run(in: model) }
         } label: {
             line(label, active: true) {
-                if let account, let mark = MailAccount.inboxMarks(model.accounts)[account.id] {
-                    Text(verbatim: mark).font(.system(size: 11, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(account.color).frame(width: 22, height: 22)
-                        .background(account.color.opacity(0.13), in: Circle())
-                } else {
-                    if account == nil {
-                        Emblem().frame(width: 22, height: 22).accessibilityHidden(true)
-                    } else {
+                HStack(spacing: 2) {
+                    if let account, let mark = MailAccount.inboxMarks(model.accounts)[account.id] {
+                        Text(verbatim: mark).font(.system(size: 11, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(account.color).frame(width: 22, height: 22)
+                            .background(account.color.opacity(0.13), in: Circle())
+                    } else if rail || account != nil {
                         symbol("person.crop.circle")
+                    } else {
+                        Emblem().frame(width: 22, height: 22).accessibilityHidden(true)
+                    }
+                    if rail {
+                        Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(MailColor.muted)
                     }
                 }
+                .fixedSize()
             } trailing: {
                 Image(systemName: "chevron.up.chevron.down")
                     .font(.system(size: 10, weight: .medium)).foregroundStyle(MailColor.muted)

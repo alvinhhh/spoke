@@ -56,6 +56,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
     var standardSyncLogins = 0
         private set
     var retryAfter: Long? = null
+    val lastSyncedAt = mutableMapOf<String, Long>()
     var incomplete = false
     val tracking = FakeTracking(this)
     val openActivity = FakeOpenActivity(this)
@@ -422,7 +423,8 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
         "status" -> {
             val id = request.text("accountId")
             val next = outbox.values.filter { it.accountId == id && it.state == "queued" }.minOfOrNull { it.due }
-            json(Status(0, id in assisted, retryAfter, nextSendAt = next?.let { maxOf(it, retryAfter ?: 0L) }))
+            json(Status(0, id in assisted, retryAfter, nextSendAt = next?.let { maxOf(it, retryAfter ?: 0L) },
+                lastSyncedAt = lastSyncedAt[id]))
         }
         "retry" -> JsonNull
         "classify" -> {

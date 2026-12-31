@@ -2,6 +2,7 @@ package org.spoke.mail
 
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.lifecycle.ViewModelProvider
@@ -15,6 +16,7 @@ import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.Json
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -47,6 +49,93 @@ class ForegroundRefreshTest {
         host.fake.install()
         return Mailbox(host, host.engine, host.scope, Settings(sample = true), host.fake.accounts.toList()) {}
             .also { runCurrent() }
+    }
+
+    @Test fun settingsReadsTheSavedServerMailboxTimeWithoutRequiringASuccessfulPull() = runTest {
+        val host = testHost()
+        val owner = host.atServers()
+        val vm = Mailbox(host, host.engine, host.scope, Settings(), listOf(owner)) {}
+        runCurrent()
+        val saved = NOW - 7200
+        host.fake.answers["status"] = Json.parseToJsonElement("""{"failed":0,"localAI":false,"lastSyncedAt":$saved}""")
+        vm.show(Place.Settings); runCurrent()
+        assertEquals(saved, vm.sync.health.getValue(owner.id).status?.lastSyncedAt)
+        for (reply in listOf("""{"failed":0,"localAI":false}""", """{"failed":0,"localAI":false,"lastSyncedAt":null}""")) {
+            host.fake.answers["status"] = Json.parseToJsonElement(reply)
+            vm.sync.reread(owner.id)
+            assertNull(vm.sync.health.getValue(owner.id).status?.lastSyncedAt)
+        }
+        assertTrue(host.fake.operations("sync").isEmpty())
+    }
+
+    @Test fun providerSearchCannotAdvanceTheLastSyncAndClosingSettingsCannotLeaveRefreshBusy() = runTest {
+        val host = testHost()
+        val fake = host.withOutlookSecond()
+        val office = fake.accounts.single { it.id == "work" }
+        val previous = NOW - 900
+        fake.lastSyncedAt[office.id] = previous
+        val vm = Mailbox(host, host.engine, host.scope, host.settings, fake.accounts.toList()) {}
+        vm.choose(office.id)
+        vm.openSearch()
+        vm.search("proof", 0); runCurrent()
+        vm.searchProvider(); runCurrent()
+        assertEquals(1, fake.operations("remoteSearch").size)
+        vm.show(Place.Settings); runCurrent()
+        assertEquals(previous, vm.sync.health.getValue(office.id).status?.lastSyncedAt)
+        val gate = CompletableDeferred<Unit>()
+        host.microsoft.beforeSilent = { gate.await() }
+        val visible = backgroundScope.launch { vm.foreground() }
+        runCurrent()
+        vm.sync.refreshAccount(office)
+        assertEquals(setOf("work"), vm.sync.refreshingAccounts)
+        visible.cancelAndJoin()
+        assertTrue(vm.sync.refreshingAccounts.isEmpty())
+        assertEquals(previous, vm.sync.health.getValue(office.id).status?.lastSyncedAt)
+    }
+
+    @Test fun refreshingOneAccountJoinsAnActivePullAndRespectsProviderAndImportPauses() = runTest {
+        val host = testHost()
+        val fake = host.withOutlookSecond()
+        val office = fake.accounts.single { it.id == "work" }
+        val old = NOW - 600
+        fake.lastSyncedAt[office.id] = old
+        val gate = CompletableDeferred<Unit>()
+        host.microsoft.beforeSilent = { gate.await() }
+        val pulls = mutableListOf<String>()
+        fake.sync = { id ->
+            pulls += id
+            when {
+                id != office.id -> SyncResult(false, 0)
+                pulls.count { it == office.id } == 1 -> {
+                    fake.retryAfter = NOW + 25
+                    throw MailError("rateLimited")
+                }
+                else -> {
+                    fake.retryAfter = null
+                    SyncResult(more = true, changed = 1, incomplete = true, resumeAt = NOW + 75)
+                }
+            }
+        }
+        val sync = Sync(host, host.engine, { fake.accounts }) {}
+        val visible = backgroundScope.launch { sync.run() }
+        runCurrent()
+        sync.refreshAccount(office)
+        sync.refreshAccount(office)
+        assertEquals(setOf(office.id), sync.refreshingAccounts)
+        assertFalse(sync.refreshing)
+        gate.complete(Unit); runCurrent()
+        assertEquals("rateLimited", sync.health.getValue(office.id).problem)
+        assertTrue(sync.refreshingAccounts.isEmpty())
+        assertFalse(sync.canRefresh(office))
+        sync.refreshAccount(office); runCurrent()
+        assertEquals(listOf("personal", "work"), pulls)
+        advanceTimeBy(25_000); runCurrent()
+        assertTrue(sync.health.getValue(office.id).incomplete)
+        assertEquals(old, sync.health.getValue(office.id).status?.lastSyncedAt)
+        assertFalse(sync.canRefresh(office))
+        sync.refreshAccount(office); runCurrent()
+        assertEquals(listOf("personal", "work", "work"), pulls)
+        visible.cancelAndJoin()
     }
 
     @Test fun outlookAppearsWhileTheFirstMailboxWaitsForSignIn() = runTest {
@@ -172,6 +261,62 @@ class ForegroundRefreshTest {
 @Config(application = TestApp::class, qualifiers = "w411dp-h891dp-420dpi")
 class ForegroundRefreshScreenTest {
     @get:Rule val rule = createEmptyComposeRule()
+
+    @Test fun accountsKeepThePreviousSyncBesideItsWarningAndRefreshOnlyThatMailbox() {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        val fake = host.withOutlookSecond()
+        fake.lastSyncedAt["work"] = NOW - 86400
+        fake.lastSyncedAt["personal"] = NOW + 60
+        val pulls = mutableListOf<String>()
+        var offline = true
+        fake.sync = { id ->
+            pulls += id
+            if (id == "work") {
+                if (offline) throw MailError("offline")
+                fake.lastSyncedAt[id] = NOW
+            }
+            SyncResult(false, 0)
+        }
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            activity.onActivity { ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!.show(Place.Settings) }
+            val row = rule.onNode(hasText("alex@northwind.example") and hasText("Last synced ", substring = true))
+            fun time() = row.fetchSemanticsNode().config[SemanticsProperties.Text].single { it.text.startsWith("Last synced ") }.text
+            val previous = time()
+            rule.onAllNodesWithText("Last synced ", substring = true).assertCountEquals(1)
+            val warning = rule.onNodeWithText(MailError("offline").description)
+            warning.performScrollTo().assertIsDisplayed()
+            val gate = CompletableDeferred<Unit>()
+            host.microsoft.beforeSilent = { gate.await() }
+            offline = false
+            pulls.clear()
+            val refresh = rule.onNodeWithContentDescription("Refresh Northwind")
+            refresh.performScrollTo().assertIsEnabled().performClick()
+            rule.onNodeWithText("Refreshing…").assertIsNotEnabled()
+            assertEquals(previous, time())
+            warning.assertExists()
+            activity.onActivity { gate.complete(Unit) }
+            refresh.assertIsEnabled()
+            assertNotEquals(previous, time())
+            warning.assertDoesNotExist()
+            assertEquals(listOf("work"), pulls)
+        }
+    }
+
+    @Test fun sampleAccountsHaveNoSyncHistoryOrRefreshAction() {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        host.fake.install()
+        host.fake.lastSyncedAt["work"] = NOW
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            activity.onActivity { ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!.show(Place.Settings) }
+            rule.onNodeWithText("Accounts").assertExists()
+            rule.onNodeWithText("Last synced ", substring = true).assertDoesNotExist()
+            rule.onNodeWithContentDescription("Refresh Work").assertDoesNotExist()
+            rule.onNodeWithContentDescription("Refresh Personal").assertDoesNotExist()
+            assertTrue(host.fake.operations("sync").isEmpty())
+        }
+    }
 
     @Test fun theNewOutlookRowOpensWhileTheFirstSignInIsStillPending() {
         val host = (RuntimeEnvironment.getApplication() as TestApp).host

@@ -454,7 +454,8 @@ private val Account.access get() = when {
 
 /** One mailbox: who it is and how it is reached, then what is wrong, then what can be done about it. */
 @Composable private fun AccountSettings(vm: Mailbox, account: Account, activity: Activity?) {
-    val problem = vm.sync.health[account.id]?.problem
+    val health = vm.sync.health[account.id]
+    val problem = health?.problem
     val label = vm.labels.getValue(account.id)
     val type = MaterialTheme.typography
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
@@ -467,6 +468,13 @@ private val Account.access get() = when {
             Text(label, style = type.titleMedium)
             if (account.email != label) Text(account.email, color = quiet, style = type.bodyMedium)
             if (access != null && below) Text(access, color = quiet, style = type.bodyMedium)
+            if (!account.sample) {
+                val clock = rememberClock()
+                val synced = health?.status?.lastSyncedAt
+                remember(clock, synced, vm.minute) { clock.lastSync(synced, vm.now()) }?.let {
+                    Text(it, color = quiet, style = type.bodyMedium)
+                }
+            }
         }
         if (access != null && !below) Text(access, color = quiet, style = type.bodyMedium)
     }
@@ -479,6 +487,12 @@ private val Account.access get() = when {
     if (account.canChangeAddress) AddressChangeSettings(vm, account)
     if (!account.sample) FlowRow(CellInset) {
         val ready = vm.signingIn == null
+        val refreshing = account.id in vm.sync.refreshingAccounts
+        TextButton(
+            onClick = { vm.sync.refreshAccount(account) },
+            enabled = ready && !vm.removing && !vm.changingAddress && vm.sync.canRefresh(account),
+            modifier = Modifier.semantics { contentDescription = if (refreshing) "Refreshing $label" else "Refresh $label" },
+        ) { Text(if (refreshing) "Refreshing…" else "Refresh") }
         if (vm.available(account.provider)) TextButton(enabled = ready && activity != null, onClick = {
             if (account.provider.standard) vm.connectServers(account) else vm.signIn(activity!!, account.provider, account)
         }) { Text("Sign in again") }

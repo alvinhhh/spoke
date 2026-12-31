@@ -60,6 +60,16 @@ internal class Clock(
     }
     fun full(at: Long): String = mailDate(at)?.let { "${long.format(it)}, ${time.format(it)}" } ?: "Unknown date"
 
+    /** Only a sync completed today can be identified by its time alone. */
+    fun lastSync(seconds: Long?, now: Long): String? {
+        if (seconds == null || seconds !in 1L..now) return null
+        val synced = mailDate(seconds) ?: return null
+        val today = mailDate(now)?.toLocalDate() ?: return null
+        val whenSynced = if (synced.toLocalDate() == today) time.format(synced)
+            else "${synced.date(today)}, ${time.format(synced)}"
+        return "Last synced $whenSynced"
+    }
+
     /** The heading a message belongs under, and what its own line still has to add. */
     fun place(at: Long, now: Long): Pair<String, String> {
         val value = mailDate(at) ?: return "Unknown date" to ""

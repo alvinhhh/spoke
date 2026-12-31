@@ -86,6 +86,7 @@ internal class Sync(
 
     /** Only true for a refresh that a person asked for. Routine syncs stay quiet. */
     var refreshing by mutableStateOf(false); private set
+    var refreshingAccounts by mutableStateOf(emptySet<String>()); private set
     var health by mutableStateOf(emptyMap<String, Health>()); private set
 
     suspend fun reread(id: String) {
@@ -97,6 +98,20 @@ internal class Sync(
     fun refresh() {
         if (connected.isEmpty()) return
         refreshing = true; hurry()
+    }
+    fun canRefresh(account: Account): Boolean {
+        if (account.sample || account !in accounts() || account.id in refreshingAccounts) return false
+        val turn = turns[account.id] ?: return true
+        return maxOf(turn.blockedUntil, turn.readAfter) <= host.elapsed()
+    }
+    /** An account tap joins its current pass or moves just that mailbox ahead of local backoff. */
+    fun refreshAccount(account: Account) {
+        if (!canRefresh(account)) return
+        refreshingAccounts += account.id
+        val turn = turn(account.id)
+        turn.due = 0
+        turn.failures = 0
+        wake.trySend(Unit)
     }
     /** A paused Activity can resume without ever leaving STARTED. Avoid two pulls at launch. */
     fun resume() {
@@ -148,7 +163,10 @@ internal class Sync(
         suspend fun refresh(account: Account) {
             running += account.id
             try { alerts.syncPass(account.id) { pass(account, this) } }
-            finally { running -= account.id }
+            finally {
+                running -= account.id
+                if (account.id in refreshingAccounts) refreshingAccounts -= account.id
+            }
         }
     }
 
@@ -195,7 +213,10 @@ internal class Sync(
                 val next = waiting.minOfOrNull { turn(it.id).next - now } ?: IDLE
                 withTimeoutOrNull(next.coerceIn(1, LONGEST) * 1000) { wake.receive() }
             }
-        } finally { refreshing = false }
+        } finally {
+            refreshing = false
+            refreshingAccounts = emptySet()
+        }
     }
 
     private suspend fun pass(account: Account, window: Window) {

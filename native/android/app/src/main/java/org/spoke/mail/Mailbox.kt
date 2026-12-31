@@ -674,7 +674,7 @@ internal class Mailbox(
             recentOpens.select(filter, accounts, force = true)
             clearCompose()
             if (place != next) beneath = place
-            accounts.filter { it.canChangeAddress }.forEach { work { sync.reread(it.id) } }
+            accounts.filterNot { it.sample }.forEach { work { sync.reread(it.id) } }
         } else { closeSearch(); closeThread() }
         place = next
         updateDraftView(refresh = next == Place.Drafts || next == Place.Outbox)

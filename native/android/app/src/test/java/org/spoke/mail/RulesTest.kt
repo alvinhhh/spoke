@@ -180,6 +180,16 @@ class RulesTest {
         assertEquals("Tue, 15 Dec 2026, 09:05", clock.full(at(15)))
     }
 
+    @Test fun lastSyncUsesTheLocalDayAndOmitsMissingAndFutureValues() {
+        val clock = clock(Locale.UK)
+        val now = at(15)
+        assertEquals("Last synced 09:05", clock.lastSync(now, now))
+        val midnight = ZonedDateTime.of(2026, 12, 15, 0, 0, 0, 0, zone).toEpochSecond()
+        assertEquals("Last synced 14 Dec, 23:59", clock.lastSync(midnight - 1, midnight))
+        assertEquals("Last synced 15/12/2025, 09:05", clock.lastSync(at(15, year = 2025), now))
+        for (value in listOf(null, 0L, -1L, now + 1, Long.MAX_VALUE)) assertNull(clock.lastSync(value, now))
+    }
+
     @Test fun invalidMailDatesKeepTheMessageVisibleWithoutInventingATime() {
         val clock = clock(Locale.UK)
         for (value in listOf(Long.MIN_VALUE, -62_135_596_801L, 253_402_300_800L, Long.MAX_VALUE)) {

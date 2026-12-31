@@ -213,6 +213,8 @@ enum class Group(val title: String) {
 @Serializable data class Status(
     val failed: Int, val localAI: Boolean, val retryAfter: Long? = null, val outgoingError: String? = null,
     val lostEdits: Int = 0, val addressChange: AddressChange? = null, val nextSendAt: Long? = null,
+    /** Epoch seconds of the last completed mailbox sync, if recorded by the store. */
+    val lastSyncedAt: Long? = null,
 )
 @Serializable data class FollowUp(
     val draftId: String, val revision: String, val due: Long, val recipient: String? = null, val count: Int = 1,

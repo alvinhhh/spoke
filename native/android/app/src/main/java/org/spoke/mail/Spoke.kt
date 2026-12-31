@@ -9,6 +9,7 @@ import android.net.NetworkCapabilities
 import android.os.SystemClock
 import androidx.core.content.edit
 import androidx.work.*
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.awaitClose
@@ -280,8 +281,7 @@ private suspend fun Host.catchUpMail(engine: Engine, alerts: ReminderAlerts?, wa
         try { engine.deliverySchedule().filterValues { it <= now() } }
         catch (_: MailError) { emptyMap() }
     } else emptyMap()
-    for (account in accounts.sortedBy { due[it.id] ?: Long.MAX_VALUE }) {
-        if (engine.windows.subscriptionCount.value > 0) return wakeWindow(engine, wakeAt) || again
+    suspend fun refresh(account: Account): Boolean {
         try {
             alerts.syncPass(account.id) {
                 // Each call sends one message at most, and only a plain sync leaves enough time for large files.
@@ -290,12 +290,36 @@ private suspend fun Host.catchUpMail(engine: Engine, alerts: ReminderAlerts?, wa
                 }
                 auth.refresh(engine, account, background = true)
             }
+            return false
         }
         catch (e: CancellationException) {
             currentCoroutineContext().ensureActive()
-            again = true
+            return true
         }
-        catch (e: MailError) { if (e.code !in NEEDS_PERSON) again = true }
+        catch (e: MailError) { return e.code !in NEEDS_PERSON }
+    }
+
+    val (overdue, ordinary) = accounts.partition { it.id in due }
+    val pending = ConcurrentLinkedQueue(overdue.sortedBy { due.getValue(it.id) })
+    if (overdue.size > 1) {
+        // Each free slot takes the oldest remaining mailbox without waiting for a slow peer.
+        val retries = coroutineScope {
+            List(RefreshGate.LIMIT) {
+                async(start = CoroutineStart.UNDISPATCHED) {
+                    var retry = false
+                    while (engine.windows.subscriptionCount.value == 0) {
+                        val account = pending.poll() ?: break
+                        if (refresh(account)) retry = true
+                    }
+                    retry
+                }
+            }.awaitAll()
+        }
+        if (retries.any { it }) again = true
+    }
+    for (account in pending + ordinary) {
+        if (engine.windows.subscriptionCount.value > 0) return wakeWindow(engine, wakeAt) || again
+        if (refresh(account)) again = true
     }
     if (!again && engine.accounts().isEmpty()) unschedule(false)
     // A deadline can pass while checking a later mailbox, after its owner's turn has ended.

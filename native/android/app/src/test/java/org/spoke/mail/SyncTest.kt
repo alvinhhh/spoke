@@ -2,9 +2,11 @@ package org.spoke.mail
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
@@ -22,6 +24,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.*
 import org.junit.Test
+import kotlin.coroutines.CoroutineContext
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SyncTest {
@@ -939,6 +942,111 @@ class SyncTest {
         assertEquals(office.id, calls.first())
         assertEquals(setOf("b"), host.fake.outbox.keys)
         assertEquals(1, host.fake.operations("sync").size)
+    }
+
+    @Test fun aStalledSignInCannotHoldAnotherBackgroundSendAtTheSameDeadline() = runTest {
+        checkSimultaneousSends(download = false)
+    }
+
+    @Test fun aStalledDownloadCannotHoldAnotherBackgroundSendAtTheSameDeadline() = runTest {
+        checkSimultaneousSends(download = true)
+    }
+
+    private suspend fun TestScope.checkSimultaneousSends(download: Boolean) {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val io = object : CoroutineDispatcher() {
+            var holdNext = false
+            var resume: (() -> Unit)? = null
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                if (holdNext) {
+                    holdNext = false
+                    resume = { dispatcher.dispatch(context, block) }
+                } else dispatcher.dispatch(context, block)
+            }
+        }
+        val host = TestHost(backgroundScope, io) { currentTime / 1000 }
+        host.fake.accounts += account
+        val office = host.addOutlook()
+        val homeMail = Outbox(account.id, "a", "Proof", NOW, "queued", "one")
+        val workMail = homeMail.copy(accountId = office.id, draftId = "b", ticket = "two")
+        for (item in listOf(homeMail, workMail)) host.fake.outbox[item.draftId] = item
+        val signIn = CompletableDeferred<Unit>()
+        var homeSignIns = 0
+        host.google.beforeSilent = {
+            // Hold the first sign-in or the engine call immediately after it, inside the refresh slot.
+            if (++homeSignIns == 1) {
+                if (download) io.holdNext = true else signIn.await()
+            }
+        }
+        val sent = mutableListOf<String>()
+        host.fake.sync = { id ->
+            host.fake.outbox.values.singleOrNull { it.accountId == id }?.let {
+                sent += it.ticket
+                host.fake.outbox.remove(it.draftId)
+            }
+            SyncResult(false, 0)
+        }
+        advance(30)
+        val worker = backgroundScope.async { host.catchUp(false, homeMail.due) }
+        runCurrent()
+        try {
+            assertTrue(worker.isActive)
+            assertEquals(1, homeSignIns)
+            assertEquals(download, io.resume != null)
+            assertEquals(listOf(workMail.ticket), sent)
+            assertEquals(listOf(homeMail), host.fake.outbox.values.toList())
+        } finally {
+            signIn.complete(Unit)
+            io.resume?.invoke()
+            runCurrent()
+        }
+        assertTrue(worker.isCompleted)
+        assertFalse(worker.await())
+        assertEquals(listOf(workMail.ticket, homeMail.ticket), sent)
+        assertEquals(2, host.fake.operations("sync").size)
+        assertEquals(2, host.fake.operations("backgroundSync").size)
+        assertTrue(host.fake.outbox.isEmpty())
+    }
+
+    @Test fun aFreeWorkerSlotTakesTheNextOverdueMailboxAndKeepsTheProviderRetry() = runTest {
+        val host = testHost()
+        // Reverse the deadline order in the account list.
+        val third = host.atServers()
+        val office = host.addOutlook()
+        host.fake.accounts += account
+        val first = Outbox(account.id, "a", "Proof", NOW - 60, "queued", "one")
+        val second = Outbox(office.id, "b", "Follow-up", NOW - 40, "queued", "two")
+        val last = Outbox(third.id, "c", "Plans", NOW - 10, "queued", "three")
+        for (item in listOf(first, second, last)) host.fake.outbox[item.draftId] = item
+        val slow = CompletableDeferred<Unit>()
+        val next = CompletableDeferred<Unit>()
+        host.google.beforeSilent = { slow.await() }
+        host.microsoft.beforeSilent = { next.await() }
+        val sent = mutableListOf<String>()
+        host.fake.sync = { id ->
+            if (id == account.id) {
+                host.fake.retryAfter = NOW + 600
+                throw MailError("rateLimited")
+            }
+            host.fake.outbox.values.singleOrNull { it.accountId == id }?.let {
+                sent += it.ticket
+                host.fake.outbox.remove(it.draftId)
+            }
+            SyncResult(false, 0)
+        }
+        fun started() = host.fake.operations("outbox").map { it.getValue("accountId").jsonPrimitive.content }
+        val worker = backgroundScope.async { host.catchUp(false, first.due) }
+        runCurrent()
+        assertEquals(listOf(account.id, office.id), started())
+        assertTrue(sent.isEmpty())
+        next.complete(Unit); runCurrent()
+        assertTrue(worker.isActive)
+        assertEquals(listOf(account.id, office.id, third.id), started())
+        assertEquals(listOf(second.ticket, last.ticket), sent)
+        slow.complete(Unit); runCurrent()
+        assertTrue(worker.await())
+        assertEquals(listOf(first), host.fake.outbox.values.toList())
+        assertEquals(listOf(NOW + 600), host.scheduled)
     }
 
     @Test fun aLaterDueMailboxCannotDelayAnEarlierSendOnReconnect() = runTest {

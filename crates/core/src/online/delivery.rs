@@ -5,6 +5,8 @@ use spoke_model::{Draft, Message, SentProgress};
 use spoke_store::{Delivery, DraftOutcome, DraftSync, SendOutcome};
 use spoke_sync::{SentLookup, SentSearch, Submission};
 
+const RECONCILE_PAUSE: i64 = 300;
+
 pub(super) fn retry_at(e: Remote) -> i64 {
     now()
         + match e {
@@ -213,28 +215,48 @@ impl Engine {
         err.into()
     }
 
+    pub(super) fn finish_reconcile_yield(&self, id: &str) -> Result<()> {
+        let state = self.lock()?;
+        let m = state.store.mailbox(id)?;
+        if m.get::<bool>("reconcileYield")? == Some(true) {
+            m.clear("reconcileYield")?;
+        }
+        Ok(())
+    }
+
     fn reconcile_outbox<T: Transport>(
         &self,
         id: &str,
         client: &Client<T>,
         cancel: &Cancel,
     ) -> Result<()> {
-        let mut uncertain = self.lock()?.store.mailbox(id)?.uncertain_sends()?;
-        // The others were stopped before they left this device.
-        uncertain.retain(|pending| pending.submitted);
-        // Rotate the first item to avoid starving newer messages, and leave
-        // time for the foreground sync even when a provider is slow.
-        if uncertain.is_empty() {
-            return Ok(());
-        }
-        let start = self
-            .lock()?
-            .store
-            .mailbox(id)?
-            .get::<usize>("reconcileStart")?
-            .unwrap_or(0)
-            % uncertain.len();
-        let mut visited = 0;
+        let (uncertain, start) = {
+            let state = self.lock()?;
+            let m = state.store.mailbox(id)?;
+            // Only an incoming read can spend this turn. An outbox-only
+            // push can still send independent messages while it is pending.
+            if m.get::<bool>("reconcileYield")? == Some(true) {
+                return Ok(());
+            }
+            if let Some(at) = m.get::<i64>("reconcileRetryAfter")? {
+                // A clock change must not hold up Sent lookups indefinitely.
+                if (1..=RECONCILE_PAUSE).contains(&at.saturating_sub(now())) {
+                    return Ok(());
+                }
+                m.clear("reconcileRetryAfter")?;
+            }
+            let mut uncertain = m.uncertain_sends()?;
+            // The others were stopped before they left this device.
+            uncertain.retain(|pending| pending.submitted);
+            if uncertain.is_empty() {
+                return Ok(());
+            }
+            let start = m.get::<usize>("reconcileStart")?.unwrap_or(0) % uncertain.len();
+            (uncertain, start)
+        };
+        let mut next = start;
+        let mut remaining = uncertain.len();
+        let mut interrupted = None;
         for pending in uncertain
             .iter()
             .cycle()
@@ -242,7 +264,8 @@ impl Engine {
             .take(uncertain.len().min(4))
         {
             check(cancel)?;
-            visited += 1;
+            let current = next;
+            next = (next + 1) % remaining;
             let proof = match &pending.expected_sender {
                 Some(sender) => {
                     let checked = self.lock()?.store.mailbox(id)?.checked_uncertain(pending)?;
@@ -273,21 +296,33 @@ impl Engine {
                         .store
                         .mailbox_mut(id)?
                         .confirm_sent_item(&pending.internet_id, Some(&uid))?;
+                    // The next item takes the confirmed item's position.
+                    remaining -= 1;
+                    next = if current < remaining { current } else { 0 };
                 }
-                // A single damaged provider item can keep returning 5xx.
+                Err(e @ (Remote::WindowClosed | Remote::Offline)) => {
+                    interrupted = Some(e);
+                    break;
+                }
+                // One Sent item can be inaccessible or keep returning 5xx.
                 // End this batch and rotate it behind other pending reads.
                 // Independent queued messages and incoming sync may proceed.
-                Err(Remote::Server) => break,
-                Err(e) if temporary(e) => return Err(self.network_error(id, e)),
+                Err(Remote::Forbidden | Remote::Server) => break,
+                Err(
+                    e @ (Remote::RateLimited { .. }
+                    | Remote::Unauthorized
+                    | Remote::AccountMismatch
+                    | Remote::AddressChanged
+                    | Remote::Certificate),
+                ) => return Err(self.network_error(id, e)),
                 // A negative lookup cannot prove a send failed.
                 _ => {}
             }
         }
-        self.lock()?
-            .store
-            .mailbox(id)?
-            .set("reconcileStart", &((start + visited) % uncertain.len()))?;
-        Ok(())
+        let state = self.lock()?;
+        let m = state.store.mailbox(id)?;
+        m.set("reconcileStart", &next)?;
+        interrupted.map_or(Ok(()), |error| Err(error.into()))
     }
 
     pub(super) fn send_next<T: Transport>(
@@ -469,6 +504,11 @@ impl Engine {
                         SendOutcome::Submitted
                     }
                 }),
+            // A failed Sent lookup happens before submission. Hold this
+            // ticket for another check, but keep reading the same account.
+            Err(Remote::Server) if !account.provider.is_standard() => Ok(SendOutcome::Retry {
+                at: retry_at(Remote::Server),
+            }),
             Err(e) => Err(e),
         };
         let outcome = match result {
@@ -527,8 +567,44 @@ impl Engine {
         id: &str,
         client: &Client<T>,
         cancel: &Cancel,
+        incoming: Option<&mut SyncState>,
     ) -> Result<()> {
-        self.reconcile_outbox(id, client, cancel)?;
+        let lookup = self.reconcile_outbox(id, client, cancel);
+        let sent_interrupted = lookup.is_err();
+        let result = lookup.and_then(|_| self.flush_writes(id, client, cancel));
+        // Reserve a read only when an incoming check actually lost its turn.
+        // An outbox-only caller can retry independently when connectivity returns.
+        if let Some(cursor) = incoming
+            && matches!(
+                result,
+                Err(Error::Offline | Error::Cancelled | Error::Uncertain)
+            )
+            && !cancel.load(Ordering::Acquire)
+        {
+            let state = self.lock()?;
+            let m = state.store.mailbox(id)?;
+            if sent_interrupted {
+                // Leave unrelated queued messages eligible. A sparse wake can
+                // arrive well after the short pause for a failing Sent lookup.
+                m.set("reconcileYield", &true)?;
+                m.set(
+                    "reconcileRetryAfter",
+                    &now().saturating_add(RECONCILE_PAUSE),
+                )?;
+            } else {
+                cursor.read_first = true;
+                m.set("sync", cursor)?;
+            }
+        }
+        result
+    }
+
+    fn flush_writes<T: Transport>(
+        &self,
+        id: &str,
+        client: &Client<T>,
+        cancel: &Cancel,
+    ) -> Result<()> {
         self.send_next(id, client, cancel)?;
         self.push_changes(id, client, cancel)?;
         check(cancel)?;

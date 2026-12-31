@@ -78,6 +78,8 @@ const RECOVERABLE: &str = "recoverableitemsdeletions";
 /// Message searches end here without telling that there are more matches.
 /// https://learn.microsoft.com/en-us/graph/search-query-parameter
 const SEARCH_LIMIT: usize = 1000;
+/// Keep the entire probe within the ID window retained by the import cursor.
+const INBOX_HEAD_ROWS: u16 = 32;
 const MAX_GRAPH: usize = 4 * 1024 * 1024;
 
 fn collection_fields() -> String {
@@ -677,8 +679,10 @@ impl<T: Transport> Client<T> {
         next: Option<&str>,
         listing: Listing,
         limit: u16,
+        head_cache: Option<&[String]>,
     ) -> Result<(Page, usize)> {
         let delta = matches!(listing, Listing::Delta(_) | Listing::DeltaContinuation);
+        let head_rows = head_cache.map(|_| INBOX_HEAD_ROWS);
         // Later pages can repeat an ID with state from before a move or deletion.
         // A move can also appear on the first page, including after a reset.
         // Check the immutable ID if the row belongs to another folder.
@@ -692,7 +696,7 @@ impl<T: Transport> Client<T> {
             None => base,
             Some(link) => Request::from_url(Method::GET, checked_link(link, &expected, delta)?),
         }
-        .page_size(limit);
+        .page_size(head_rows.unwrap_or(limit));
         let current = req.url.clone();
         let v = if next.is_none() && matches!(listing, Listing::FolderCollection) {
             // Some mailboxes have no Archive. Only a 404 from the initial
@@ -724,10 +728,17 @@ impl<T: Transport> Client<T> {
         let items = values(&v)?;
         let mut listed = HashMap::new();
         let mut ids = Vec::new();
-        // Spend the search body budget on the first results. Delta keeps its
-        // existing reverse traversal, including the order of repeated IDs.
-        let mut rows = items.iter();
-        while let Some(item) = if delta { rows.next_back() } else { rows.next() } {
+        // Head probes spend their budget newest first, even with an empty cache.
+        // Bound the scan locally in case Graph ignores the page size preference.
+        let mut rows = items
+            .iter()
+            .take(head_rows.map_or(items.len(), usize::from));
+        let reverse = delta && head_cache.is_none();
+        while let Some(item) = if reverse {
+            rows.next_back()
+        } else {
+            rows.next()
+        } {
             let id = required(item, "id")?;
             // Page order cannot settle conflicting revisions or removals.
             listed
@@ -741,6 +752,11 @@ impl<T: Transport> Client<T> {
                     ids.push(id);
                     Some(item)
                 });
+        }
+        if let Some(known) = head_cache {
+            let known: HashSet<_> = known.iter().map(String::as_str).collect();
+            ids.retain(|id| !known.contains(*id));
+            ids.truncate(usize::from(limit));
         }
         let current_item = |id: &str| {
             // A delta removal is scoped to a folder. A move may already have
@@ -813,6 +829,30 @@ impl<T: Transport> Client<T> {
         next: Option<&str>,
         limit: u16,
     ) -> Result<Page> {
+        self.graph_delta_page(folder, cursor, next, limit, None)
+    }
+
+    /// Check the newest Inbox page during import without advancing its delta stream.
+    /// Ordinary sync handles changes and removals for IDs already in `known`.
+    pub fn graph_inbox_head(&self, known: &[String], limit: u16) -> Result<Page> {
+        if self.account.provider != Provider::Graph {
+            return Err(Error::Unsupported);
+        }
+        let mut page =
+            self.graph_delta_page("inbox", None, None, limit.clamp(1, 100), Some(known))?;
+        page.next = None;
+        page.cursor = None;
+        Ok(page)
+    }
+
+    fn graph_delta_page(
+        &self,
+        folder: &str,
+        cursor: Option<&str>,
+        next: Option<&str>,
+        limit: u16,
+        head_cache: Option<&[String]>,
+    ) -> Result<Page> {
         let id = self.resolve_folder(folder)?;
         self.cache_folder(&id, &id)?;
         let req = self
@@ -824,7 +864,8 @@ impl<T: Transport> Client<T> {
         } else {
             Listing::Delta(id)
         };
-        Ok(self.graph_page(req, next.or(cursor), listing, limit)?.0)
+        let (page, _) = self.graph_page(req, next.or(cursor), listing, limit, head_cache)?;
+        Ok(page)
     }
 
     fn message_collection(&self, folder: Option<&str>) -> Result<(Request, Listing)> {
@@ -864,7 +905,7 @@ impl<T: Transport> Client<T> {
         let req = req
             .query("$select", &collection_fields())
             .query("$top", &limit.to_string());
-        let (page, _) = self.graph_page(req, next, listing, limit)?;
+        let (page, _) = self.graph_page(req, next, listing, limit, None)?;
         let coverage = Coverage::of(&page);
         Ok((page, coverage))
     }
@@ -889,7 +930,7 @@ impl<T: Transport> Client<T> {
             // A bare link has no count. Assume the limit was reached.
             Some((link, Err(_))) => (SEARCH_LIMIT, Some(link.to_owned())),
         };
-        let (mut page, count) = self.graph_page(req, link.as_deref(), listing, limit)?;
+        let (mut page, count) = self.graph_page(req, link.as_deref(), listing, limit, None)?;
         let seen = seen.saturating_add(count);
         page.next = page.next.map(|link| json!([seen, link]).to_string());
         let limited = page.next.is_none() && seen >= SEARCH_LIMIT;

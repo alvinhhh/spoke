@@ -1478,6 +1478,37 @@ fn a_draft_thrown_away_elsewhere_is_not_edited_in_the_trash() {
 }
 
 #[test]
+fn a_lost_send_response_cannot_cost_the_next_inbox_check() {
+    let arrived = mail("new", DESK, "Fresh arrival", "Overnight.");
+    let mut f = Fixture::new(&[INBOX], &[&arrived]);
+    f.expect([get(listing(INBOX), partial(&[], skip(INBOX, "older")))]);
+    f.sync().unwrap();
+    f.mailbox(|m| {
+        let mut state = m.get::<SyncState>("sync").unwrap().unwrap();
+        state.last_inbox_check -= 60;
+        m.set("sync", &state).unwrap();
+    });
+    f.queue(&f.draft("First note."));
+    f.queue(&f.draft("Second note."));
+    f.expect([step(Method::POST, "sendMail", error(504, "UnknownError"))]);
+    assert_eq!(f.sync(), Err(Error::Uncertain));
+    f.restart();
+    f.expect([get(
+        listing(INBOX),
+        partial(&[arrived.state()], skip(INBOX, "unused")),
+    )]);
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(f.places("overnight"), ["inbox"]);
+    assert_eq!(names(&f.writes()), ["POST sendMail"]);
+    let outbox = f.ask(json!({"op":"outbox"})).unwrap();
+    let rows = outbox.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().any(|row| row["state"] == "uncertain"));
+    assert!(rows.iter().any(|row| row["state"] == "queued"));
+}
+
+#[test]
 fn an_unanswered_send_is_never_repeated_and_the_sent_copy_settles_it() {
     let mut f = Fixture::new(&[INBOX, SENT], &[]);
     let draft = f.draft("Please keep our slot.");
@@ -1499,10 +1530,14 @@ fn an_unanswered_send_is_never_repeated_and_the_sent_copy_settles_it() {
         draft: true,
         ..copy.clone()
     };
+    // Losing the submission response reserves one incoming read before reconciliation.
+    f.expect([holds(INBOX, &[])]);
+    f.sync().unwrap();
+    f.done();
     f.expect([
         nothing(SENT_LOOKUP),
         get("messages", json!({"value":[waiting.resource()]})),
-        holds(INBOX, &[]),
+        news(INBOX, "1", &[], "2"),
     ]);
     f.sync().unwrap();
     let issue = f.issues()["uncertain"][0].clone();
@@ -1513,10 +1548,8 @@ fn an_unanswered_send_is_never_repeated_and_the_sent_copy_settles_it() {
     let cancel = json!({"op":"cancelSend","draftId":draft.id});
     let uncertain = Error::Store(spoke_store::Error::Uncertain);
     assert_eq!(f.ask(cancel), Err(uncertain));
-    // Two more rounds find nothing, then the Sent folder is listed.
+    // The next lookup finds nothing, then the Sent folder is listed.
     f.expect([
-        nothing(SENT_LOOKUP),
-        nothing("messages"),
         nothing(SENT_LOOKUP),
         nothing("messages"),
         holds(SENT, &[&copy]),
@@ -2069,6 +2102,244 @@ fn a_closed_window_or_cancellation_never_starts_another_page() {
     );
     // The synthetic profile is bound before the window starts.
     assert!(f.server().calls.iter().all(|call| call.path().is_empty()));
+}
+
+#[test]
+fn incoming_mail_during_import_does_not_replace_the_saved_history_page() {
+    let old = mail("old", DESK, "Earlier note", "January.");
+    let known = mail("known", DESK, "A recent note", "February.");
+    let new = mail("arrived", DESK, "Arrived during import", "Today.");
+    let mut f = Fixture::new(&[INBOX], &[&old, &known, &new]);
+    f.expect([get(
+        listing(INBOX),
+        partial(&[known.state()], skip(INBOX, "history")),
+    )]);
+    assert_eq!(f.sync().unwrap()["more"], true);
+    f.mailbox(|m| {
+        let mut state = m.get::<SyncState>("sync").unwrap().unwrap();
+        state.last_inbox_check -= 60;
+        m.set("sync", &state).unwrap();
+    });
+    f.restart();
+    f.expect([get(
+        listing(INBOX),
+        partial(&[new.state(), known.state()], skip(INBOX, "unrelated")),
+    )]);
+    let page = f.sync().unwrap();
+    assert_eq!(page["more"], true);
+    assert_eq!(page["incomplete"], true);
+    assert_eq!(f.places("arrived"), ["inbox"]);
+    assert_eq!(f.mailbox(|m| m.count()).unwrap(), 2);
+    assert_eq!(
+        f.server()
+            .calls
+            .iter()
+            .filter(|c| c.path() == format!("{}/$value", known.path()))
+            .count(),
+        1
+    );
+    f.restart();
+    f.expect([
+        get(
+            skip(INBOX, "history"),
+            complete(&[old.state()], delta(INBOX, "1")),
+        ),
+        get(old.path(), old.state()),
+    ]);
+    f.settle();
+    f.done();
+    assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "1")));
+    assert_eq!(f.mailbox(|m| m.count()).unwrap(), 3);
+    assert_eq!(f.places("arrived"), ["inbox"]);
+}
+
+#[test]
+fn sparse_wakes_and_timeouts_cannot_pin_a_mailbox_to_the_front_page() {
+    for failure in [None, Some(Remote::WindowClosed), Some(Remote::Offline)] {
+        let recent = mail("recent", DESK, "Current", "Today.");
+        let older = mail("history", DESK, "Previous", "Earlier.");
+        let mut f = Fixture::new(&[INBOX], &[&recent, &older]);
+        f.expect([get(
+            listing(INBOX),
+            partial(&[recent.state()], skip(INBOX, "older")),
+        )]);
+        f.sync().unwrap();
+        let elapse = |f: &Fixture| {
+            f.mailbox(|m| {
+                let mut s = m.get::<SyncState>("sync").unwrap().unwrap();
+                s.last_inbox_check -= 180;
+                m.set("sync", &s).unwrap()
+            });
+        };
+        elapse(&f);
+        if let Some(error) = failure {
+            f.expect([step(Method::GET, listing(INBOX), Err(error))]);
+            assert!(f.sync().is_err());
+        } else {
+            f.expect([get(
+                listing(INBOX),
+                partial(&[recent.state()], skip(INBOX, "newer")),
+            )]);
+            assert_eq!(f.sync().unwrap()["more"], true);
+        }
+        f.done();
+        elapse(&f);
+        f.restart();
+        f.expect([
+            get(
+                skip(INBOX, "older"),
+                complete(&[older.state()], delta(INBOX, "1")),
+            ),
+            get(older.path(), older.state()),
+        ]);
+        f.settle();
+        f.done();
+        assert_eq!(f.mailbox(|m| m.count()).unwrap(), 2);
+        assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "1")));
+    }
+}
+
+#[test]
+fn a_short_continuation_cannot_spend_the_next_full_import_window() {
+    let today = mail("today", DESK, "Today", "Current.");
+    let old = mail("past", DESK, "Past", "Older.");
+    let later = mail("later", DESK, "Later", "Arrived while asleep.");
+    let mut f = Fixture::new(&[INBOX], &[&today, &old, &later]);
+    f.expect([get(
+        listing(INBOX),
+        partial(&[today.state()], skip(INBOX, "older")),
+    )]);
+    f.sync().unwrap();
+    let age = |f: &Fixture| {
+        f.mailbox(|m| {
+            let mut cursor = m.get::<SyncState>("sync").unwrap().unwrap();
+            cursor.last_inbox_check -= 1800;
+            m.set("sync", &cursor).unwrap();
+        });
+    };
+    age(&f);
+    // The recent check leaves too little time for a slower history page.
+    f.expect([
+        get(
+            listing(INBOX),
+            partial(&[today.state()], skip(INBOX, "head")),
+        ),
+        step(Method::GET, skip(INBOX, "older"), Err(Remote::WindowClosed)),
+    ]);
+    f.check(SyncMode::Background).unwrap();
+    f.done();
+    age(&f);
+    f.restart();
+    // A fresh window should start with the saved continuation. Once that
+    // succeeds, check recent arrivals without waiting for another wake.
+    f.expect([
+        get(
+            skip(INBOX, "older"),
+            partial(&[old.state()], skip(INBOX, "oldest")),
+        ),
+        get(old.path(), old.state()),
+        get(
+            listing(INBOX),
+            partial(&[later.state(), today.state()], skip(INBOX, "ignored")),
+        ),
+        step(
+            Method::GET,
+            skip(INBOX, "oldest"),
+            Err(Remote::WindowClosed),
+        ),
+    ]);
+    f.check(SyncMode::Background).unwrap();
+    f.done();
+    assert_eq!(f.places("past"), ["inbox"]);
+    assert_eq!(f.places("later"), ["inbox"]);
+}
+
+#[test]
+fn an_interrupted_folder_walk_leaves_the_next_refresh_for_new_mail() {
+    let fresh = mail("fresh", DESK, "Fresh message", "Just now.");
+    let mut f = Fixture::new(&[INBOX], &[&fresh]);
+    f.expect([holds(INBOX, &[])]);
+    f.settle();
+    f.mailbox(|m| {
+        let mut s = m.get::<SyncState>("sync").unwrap().unwrap();
+        s.discovered -= 4000;
+        m.set("sync", &s).unwrap();
+    });
+    f.expect([step(Method::GET, "mailFolders", Err(Remote::WindowClosed))]);
+    assert!(f.sync().is_err());
+    f.done();
+    // The next background run may be much later than the five-minute retry.
+    f.mailbox(|m| {
+        let mut s = m.get::<SyncState>("sync").unwrap().unwrap();
+        assert!(s.retry_discovery > now());
+        s.retry_discovery -= 1800;
+        s.last_inbox_check -= 1800;
+        m.set("sync", &s).unwrap();
+    });
+    f.restart();
+    f.expect([news(INBOX, "1", &[fresh.state()], "2")]);
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(f.places("fresh"), ["inbox"]);
+    assert_eq!(
+        f.server()
+            .calls
+            .iter()
+            .filter(|c| c.path() == "mailFolders")
+            .count(),
+        2
+    );
+    f.expect([step(Method::GET, "mailFolders", Err(Remote::WindowClosed))]);
+    assert!(f.sync().is_err());
+    f.done();
+}
+
+#[test]
+fn unreadable_recent_body_does_not_hold_back_other_mail_during_import() {
+    let bad = mail("damaged", DESK, "Broken item", "Bad download.");
+    let new = mail("new", DESK, "This morning", "Fresh message.");
+    let mut f = Fixture::new(&[INBOX], &[&bad, &new]);
+    f.expect([get(listing(INBOX), partial(&[], skip(INBOX, "old0")))]);
+    f.sync().unwrap();
+    f.server().lookups = true;
+    for attempt in 0..3 {
+        f.mailbox(|m| {
+            let mut s = m.get::<SyncState>("sync").unwrap().unwrap();
+            s.last_inbox_check -= 1800;
+            m.set("sync", &s).unwrap()
+        });
+        f.restart();
+        f.expect([
+            get(
+                listing(INBOX),
+                partial(&[new.state(), bad.state()], skip(INBOX, "side")),
+            ),
+            step(
+                Method::GET,
+                format!("{}/$value", bad.path()),
+                error(500, "ErrorInternalServerError"),
+            ),
+        ]);
+        let page = f.sync().unwrap();
+        f.done();
+        if attempt < 2 {
+            assert_eq!(page["partial"], true);
+            f.expect([get(
+                skip(INBOX, &format!("old{attempt}")),
+                partial(&[], skip(INBOX, &format!("old{}", attempt + 1))),
+            )]);
+            f.sync().unwrap();
+            f.done();
+        }
+    }
+    assert_eq!(f.places("morning"), ["inbox"]);
+    assert_eq!(f.places("broken"), ["inbox"]);
+    assert_eq!(
+        f.mailbox(|m| m.get::<SyncState>("sync").unwrap().unwrap().streams[0]
+            .next
+            .clone()),
+        Some(skip(INBOX, "old2"))
+    );
 }
 
 #[test]

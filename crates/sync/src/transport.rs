@@ -21,6 +21,8 @@ pub(crate) const GMAIL: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 pub(crate) const GOOGLE_USERINFO: &str = "https://openidconnect.googleapis.com/v1/userinfo";
 pub(crate) const GRAPH: &str = "https://graph.microsoft.com/v1.0/me";
 const MAX_RESPONSE: usize = 56 * 1024 * 1024;
+const MIN_WINDOW: Duration = Duration::from_millis(150);
+const HEADER_RESERVE: Duration = Duration::from_secs(2);
 
 pub(crate) fn origin(p: Provider) -> Result<&'static str> {
     match p {
@@ -330,27 +332,55 @@ impl Http {
     fn timed_request(&self, req: Request) -> Result<blocking::Request> {
         let content_deadline = req.content_deadline;
         let mut request = self.prepare(req)?;
-        if let Some(deadline) = self.deadline {
-            // No bytes have been sent yet. The distinction matters for POSTs.
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining < Duration::from_millis(150) {
-                return Err(Error::WindowClosed);
-            }
-            *request.timeout_mut() = Some(remaining.min(Duration::from_secs(90)));
-        }
-        if let Some(deadline) = content_deadline {
-            // Leave at least half of a short remaining window for metadata.
-            let mut remaining = deadline.saturating_duration_since(Instant::now());
-            if let Some(window) = request.timeout() {
-                remaining = remaining.min(*window / 2);
-            }
-            if remaining.is_zero() {
-                return Err(Error::Offline);
-            }
-            *request.timeout_mut() = Some(remaining);
-        }
+        let now = Instant::now();
+        *request.timeout_mut() = request_timeout(
+            self.provider,
+            &request,
+            self.deadline.map(|end| end.saturating_duration_since(now)),
+            content_deadline.map(|end| end.saturating_duration_since(now)),
+        )?;
         Ok(request)
     }
+}
+
+fn request_timeout(
+    provider: Provider,
+    request: &blocking::Request,
+    window: Option<Duration>,
+    search_body: Option<Duration>,
+) -> Result<Option<Duration>> {
+    // No bytes have been sent yet. The distinction matters for POSTs.
+    if window.is_some_and(|left| left < MIN_WINDOW) {
+        return Err(Error::WindowClosed);
+    }
+    let cap = Duration::from_secs(90);
+    if let Some(body) = search_body {
+        // Search has its own shared allowance and leaves half for metadata.
+        if body.is_zero() {
+            return Err(Error::Offline);
+        }
+        return Ok(Some(
+            window.map_or(body, |left| body.min(left.min(cap) / 2)),
+        ));
+    }
+    let Some(mut left) = window else {
+        return Ok(None);
+    };
+    // Both ordinary and prefetched MIME reads may need a second GET for
+    // headers. Attachments also end in /$value, but have no such fallback.
+    if provider == Provider::Graph
+        && request.method() == Method::GET
+        && let Some(message) = request.url().path().strip_suffix("/$value")
+        && let Some((collection, _)) = message.rsplit_once('/')
+        && collection.ends_with("/messages")
+    {
+        left -= HEADER_RESERVE.min(left / 2);
+        if left < MIN_WINDOW {
+            // Only the body allowance is exhausted. A header GET can still run.
+            return Err(Error::Offline);
+        }
+    }
+    Ok(Some(left.min(cap)))
 }
 
 impl Http {
@@ -548,6 +578,8 @@ pub(crate) fn gone(e: Error) -> Error {
 
 #[cfg(test)]
 mod search_tests;
+#[cfg(test)]
+mod timeout_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

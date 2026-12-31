@@ -491,7 +491,7 @@ impl Fixture {
     }
     fn push_until(&self, cancel: &Cancel) -> Result<()> {
         let engine = self.engine.as_ref().unwrap();
-        engine.push(&self.account.id, &self.client(), cancel)
+        engine.push(&self.account.id, &self.client(), cancel, None)
     }
     /// The feed reports what the first item is now, with or without its hidden recipients.
     fn hear(&self, complete: bool) {

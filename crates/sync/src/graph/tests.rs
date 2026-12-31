@@ -11,6 +11,7 @@ const SEARCH_NEXT: &str = "https://graph.microsoft.com/v1.0/me/messages?$skip=1"
 struct Mailbox {
     entries: Value,
     more: bool,
+    expected_delta_size: Option<u16>,
     lookup: Mutex<Option<Result<Value>>>,
     failure: Option<(&'static str, Result<u16>)>,
     requests: Mutex<Vec<Url>>,
@@ -44,6 +45,13 @@ impl Transport for Mailbox {
                 json!({"id":"Hidden"}).to_string().into_bytes()
             }
             "/v1.0/me/mailFolders/In/messages/delta" => {
+                if let Some(size) = self.expected_delta_size {
+                    assert!(
+                        req.prefer()
+                            .unwrap()
+                            .ends_with(&format!("odata.maxpagesize={size}"))
+                    );
+                }
                 assert!(
                     matches!(req.url().as_str(), OLD | NEXT)
                         || req.url().query_pairs().any(|(key, _)| key == "$select")
@@ -66,6 +74,9 @@ impl Transport for Mailbox {
                 .into_bytes(),
             "/v1.0/me/messages/m/$value" | "/v1.0/me/messages/n/$value" => {
                 b"Subject: Receipt\r\n\r\nPaid".to_vec()
+            }
+            path if path.starts_with("/v1.0/me/messages/probe-") && path.ends_with("/$value") => {
+                b"Subject: Arrival\r\n\r\nHello".to_vec()
             }
             other => panic!("unexpected path {other}"),
         };
@@ -111,6 +122,7 @@ fn mailbox(entries: Value, lookup: Option<Result<Value>>, more: bool) -> Client<
         transport: Mailbox {
             entries,
             more,
+            expected_delta_size: None,
             lookup: Mutex::new(lookup),
             failure: None,
             requests: Mutex::default(),
@@ -328,6 +340,106 @@ fn delta_still_loads_last_listed_ids_first_and_restores_page_order() {
     assert_eq!(requests[2].path(), "/v1.0/me/messages/m/$value");
     assert_eq!(page.messages[0].id, "m");
     assert_eq!(page.messages[1].id, "n");
+}
+
+#[test]
+fn inbox_head_skips_cached_bodies_and_metadata_and_discards_links() {
+    for more in [false, true] {
+        let entries = json!([
+            search_item("n", "New"),
+            item("In", "cached"),
+            {"id":"moved", "@removed":{}}
+        ]);
+        let client = mailbox(entries, None, more);
+        let page = client
+            .graph_inbox_head(&["m".into(), "moved".into()], 10)
+            .unwrap();
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].id, "n");
+        assert!(page.removed.is_empty());
+        assert!(page.next.is_none() && page.cursor.is_none());
+        let requests = client.transport.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].path(), "/v1.0/me/mailFolders/In/messages/delta");
+        assert!(
+            requests[0]
+                .query_pairs()
+                .any(|(key, value)| key == "$orderby" && value == "receivedDateTime desc")
+        );
+        assert_eq!(requests[1].path(), "/v1.0/me/messages/n/$value");
+    }
+}
+
+#[test]
+fn inbox_head_drains_twenty_arrivals_in_two_probes() {
+    let mut known: Vec<_> = (1..=32).rev().map(|i| format!("probe-{i}")).collect();
+    let mut rows: Vec<_> = (22..=52)
+        .rev()
+        .map(|i| search_item(&format!("probe-{i}"), "Arrival"))
+        .collect();
+    rows.insert(1, rows[0].clone());
+    let mut client = mailbox(Value::Array(rows), None, true);
+    client.transport.expected_delta_size = Some(32);
+
+    for range in [41..=52, 33..=40] {
+        let page = client.graph_inbox_head(&known, 12).unwrap();
+        assert!(page.next.is_none() && page.cursor.is_none());
+        assert!(page.removed.is_empty());
+        let expected: Vec<_> = range.map(|i| format!("probe-{i}")).collect();
+        let ids: Vec<_> = page.messages.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(ids, expected);
+
+        let mut requests = client.transport.requests.lock().unwrap();
+        assert_eq!(requests.len(), 1 + expected.len());
+        assert_eq!(requests[0].path(), "/v1.0/me/mailFolders/In/messages/delta");
+        for (request, id) in requests[1..].iter().zip(expected.iter().rev()) {
+            assert_eq!(request.path(), format!("/v1.0/me/messages/{id}/$value"));
+        }
+        requests.clear();
+        known = ids.into_iter().rev().chain(known).take(32).collect();
+    }
+}
+
+#[test]
+fn inbox_head_never_reads_past_a_full_cached_window() {
+    let known: Vec<_> = (1..=32).rev().map(|i| format!("probe-{i}")).collect();
+    let mut rows: Vec<_> = known.iter().map(|id| search_item(id, "Cached")).collect();
+    // A server may return more than the preferred number of rows.
+    rows.push(search_item("probe-0", "Older"));
+    let mut client = mailbox(Value::Array(rows), None, false);
+    client.transport.expected_delta_size = Some(32);
+    for _ in 0..2 {
+        let page = client.graph_inbox_head(&known, 12).unwrap();
+        assert_eq!(page, Page::default());
+    }
+    let requests = client.transport.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|req| req.path() == "/v1.0/me/mailFolders/In/messages/delta")
+    );
+}
+
+#[test]
+fn inbox_head_limits_bodies_even_before_the_first_id_is_cached() {
+    let client = mailbox(
+        json!([search_item("m", "Newer"), search_item("n", "Older")]),
+        None,
+        false,
+    );
+    let page = client.graph_inbox_head(&[], 1).unwrap();
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.messages[0].id, "m");
+    assert_eq!(client.transport.requests.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn inbox_head_rejects_other_providers_before_requesting_mail() {
+    let mut client = mailbox(json!([]), None, false);
+    client.account.provider = Provider::Gmail;
+    assert_eq!(client.graph_inbox_head(&[], 10), Err(Error::Unsupported));
+    assert!(client.transport.requests.lock().unwrap().is_empty());
 }
 
 const ARCHIVE: &str = "/v1.0/me/mailFolders/archive/messages";

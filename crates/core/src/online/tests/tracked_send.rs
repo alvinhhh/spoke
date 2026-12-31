@@ -130,7 +130,7 @@ fn lost_response_keeps_the_image_active_and_reconciles_without_resending() {
     f.wire
         .expect([get("messages", json!({})), get("messages", json!({}))]);
     f.engine
-        .push(&f.account.id, &f.client, &Arc::default())
+        .push(&f.account.id, &f.client, &Arc::default(), None)
         .unwrap();
     assert_state(&f, &["uncertain"], "active");
 
@@ -145,7 +145,7 @@ fn lost_response_keeps_the_image_active_and_reconciles_without_resending() {
         ),
     ]);
     f.engine
-        .push(&f.account.id, &f.client, &Arc::default())
+        .push(&f.account.id, &f.client, &Arc::default(), None)
         .unwrap();
     f.wire.done();
     assert_state(&f, &[], "active");

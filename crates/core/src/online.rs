@@ -81,8 +81,20 @@ struct SyncState {
     discovered: i64,
     #[serde(default)]
     retry_discovery: i64,
+    /// A write or folder walk took the entire last wake. The next wake
+    /// can arrive long after the retry time, so reserve a read across restarts.
+    #[serde(default)]
+    read_first: bool,
     #[serde(default)]
     last_inbox_check: i64,
+    /// First-page IDs already hydrated while Graph is still listing older mail.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    inbox_head: Vec<String>,
+    #[serde(default)]
+    head_failures: u8,
+    /// A one-page wake might always be longer than the Inbox polling interval.
+    #[serde(default)]
+    resume_import: bool,
 }
 
 /// Alerts can fetch new mail, but must never flush the outbox or write remote edits.
@@ -124,17 +136,31 @@ enum Poll {
 }
 
 impl SyncState {
+    fn inbox_due(&self, clock: i64) -> bool {
+        !(0..15).contains(&clock.saturating_sub(self.last_inbox_check))
+    }
+
+    fn check_head(&self, poll: Poll) -> bool {
+        let clock = match poll {
+            Poll::Foreground(clock) => clock,
+            Poll::Wake
+            | Poll::ReceiveOnly(Slot::Inbox | Slot::Live)
+            | Poll::Continue(Slot::Live) => now(),
+            _ => return false,
+        };
+        !self.resume_import
+            && self.inbox_due(clock)
+            && self.streams.iter().any(|stream| {
+                stream.folder == "inbox" && stream.cursor.is_none() && stream.next.is_some()
+            })
+    }
+
     fn index(&self, poll: Poll) -> usize {
         let turn = self.turn % self.streams.len().max(1);
         let slot = match poll {
             Poll::Wake => Slot::Inbox,
             Poll::Continue(slot) | Poll::ReceiveOnly(slot) => slot,
-            Poll::Foreground(time)
-                if time.saturating_sub(self.last_inbox_check) >= 30
-                    || self.last_inbox_check > time =>
-            {
-                Slot::Inbox
-            }
+            Poll::Foreground(time) if self.inbox_due(time) => Slot::Inbox,
             Poll::Foreground(_) => Slot::Rotation,
         };
         match slot {
@@ -275,6 +301,9 @@ fn identity(p: Provider, subject: &str) -> String {
 // lower-fidelity import from a different folder.
 fn content_failures(m: &Mailbox, poll: Poll) -> Result<u8> {
     let cursor = m.get::<SyncState>("sync")?.unwrap_or_default();
+    if cursor.check_head(poll) {
+        return Ok(cursor.head_failures);
+    }
     if let Some(history) = cursor.gmail_history.as_ref().filter(|h| h.due(poll)) {
         return Ok(history.feed.failures);
     }
@@ -776,29 +805,89 @@ impl Engine {
         if let Some(q) = query {
             return search::pull(self, a, client, q, cancel);
         }
-        if matches!(poll, Poll::Foreground(_) | Poll::Wake) {
-            self.push(id, client, cancel)?;
+        check(cancel)?;
+        let (mut cursor, sent_yielded) = {
+            let state = self.lock()?;
+            let m = state.store.mailbox(id)?;
+            (
+                m.get::<SyncState>("sync")?.unwrap_or_default(),
+                m.get::<bool>("reconcileYield")? == Some(true),
+            )
+        };
+        if matches!(poll, Poll::Foreground(_) | Poll::Wake) && !cursor.read_first {
+            self.push(id, client, cancel, Some(&mut cursor))?;
         }
         check(cancel)?;
-        let mut cursor = self
-            .lock()?
-            .store
-            .mailbox(id)?
-            .get::<SyncState>("sync")?
-            .unwrap_or_default();
         if cursor.streams.is_empty() {
             cursor.streams.push(Stream {
                 folder: if graph { "inbox" } else { "all" }.into(),
                 ..Default::default()
             });
+        } else if graph && cursor.check_head(poll) {
+            // A nextLink walks into the past. Check the front of the Inbox
+            // separately, without replacing the continuation or rotating folders.
+            cursor.last_inbox_check = now();
+            cursor.resume_import = true;
+            // Preserve the turn even if the OS suspends the app during the read.
+            self.lock()?.store.mailbox(id)?.set("sync", &cursor)?;
+            let page = match client.graph_inbox_head(&cursor.inbox_head, 12) {
+                Ok(page) => page,
+                Err(e) => {
+                    let damaged =
+                        matches!(e, Remote::Server | Remote::Forbidden | Remote::Protocol);
+                    if damaged || matches!(e, Remote::Offline | Remote::Invalid) {
+                        cursor.head_failures = cursor.head_failures.saturating_add(1);
+                        self.lock()?.store.mailbox(id)?.set("sync", &cursor)?;
+                    }
+                    if damaged {
+                        check(cancel)?;
+                        return Ok(
+                            json!({"changed":0, "more":true, "incomplete":true, "partial":true}),
+                        );
+                    }
+                    return Err(self.network_error(id, e));
+                }
+            };
+            check(cancel)?;
+            self.finish_reconcile_yield(id)?;
+            cursor.read_first = false;
+            cursor.head_failures = 0;
+            cursor.inbox_head = page
+                .messages
+                .iter()
+                .rev()
+                .map(|m| &m.id)
+                .chain(&cursor.inbox_head)
+                .take(32)
+                .cloned()
+                .collect();
+            let mut state = self.lock()?;
+            check(cancel)?;
+            let (changed, _) = commit_page(
+                &mut state,
+                id,
+                &page,
+                &serde_json::to_string(&cursor)?,
+                true,
+            )?;
+            return Ok(json!({"more":true,"changed":changed,"incomplete":true}));
         } else if graph
+            && !cursor.read_first
+            && !sent_yielded
+            && !cursor.resume_import
             && cursor.discovered.saturating_add(3600) < now()
             && cursor.retry_discovery <= now()
         {
+            // If the wake expires partway through a folder walk, spend
+            // the next one on existing mailboxes instead of starting over.
+            cursor.retry_discovery = now() + 300;
+            cursor.read_first = true;
+            self.lock()?.store.mailbox(id)?.set("sync", &cursor)?;
             let folders = match client.folders() {
                 Ok(folders) => {
                     cursor.discovered = now();
                     cursor.retry_discovery = 0;
+                    cursor.read_first = false;
                     folders
                 }
                 Err(
@@ -831,6 +920,18 @@ impl Engine {
         check(cancel)?;
         let previous = cursor.turn % cursor.streams.len();
         let i = cursor.index(poll);
+        // A continuation may have only a fraction of a second left. It can
+        // finish a history page but mustn't use up the next full attempt.
+        if cursor.resume_import
+            && cursor.streams[i].folder == "inbox"
+            && matches!(
+                poll,
+                Poll::Foreground(_) | Poll::Wake | Poll::ReceiveOnly(Slot::Inbox)
+            )
+        {
+            cursor.resume_import = false;
+            self.lock()?.store.mailbox(id)?.set("sync", &cursor)?;
+        }
         // A priority poll borrows a slot. Resume the interrupted rotation.
         let next_turn = if i == previous && cursor.unchecked_after_wrap().is_none() {
             (i + 1) % cursor.streams.len()
@@ -872,6 +973,11 @@ impl Engine {
         } else {
             None
         };
+        if cursor.read_first {
+            check(cancel)?;
+            cursor.read_first = false;
+            self.lock()?.store.mailbox(id)?.set("sync", &cursor)?;
+        }
         let stream = match &mut cursor.gmail_history {
             Some(history) if reading_history => &mut history.feed,
             _ => &mut cursor.streams[i],
@@ -896,7 +1002,8 @@ impl Engine {
                 .set("retryAfter", &delivery::retry_at(*err))?;
         }
         check(cancel)?;
-        if stream.folder == "inbox" {
+        self.finish_reconcile_yield(id)?;
+        if stream.folder == "inbox" && (stream.next.is_none() || stream.cursor.is_some()) {
             cursor.last_inbox_check = now();
         }
         // Only successful pages and handled errors save this new state.
@@ -973,6 +1080,19 @@ impl Engine {
         if page.next.is_some() && stream.next == page.next {
             return Err(Error::Unavailable);
         }
+        if stream.folder == "inbox" {
+            cursor.resume_import = false;
+        }
+        if first_listing && stream.folder == "inbox" {
+            cursor.head_failures = 0;
+            cursor.inbox_head = page
+                .messages
+                .iter()
+                .rev()
+                .take(32)
+                .map(|m| m.id.clone())
+                .collect();
+        }
         if first_listing {
             // A search may have populated the cache before the first delta.
             // Verify any IDs the complete first listing does not cover.
@@ -995,6 +1115,10 @@ impl Engine {
         stream.next = page.next.clone();
         if stream.next.is_none() {
             stream.cursor = Some(page.cursor.clone().ok_or(Error::Unavailable)?);
+            if stream.folder == "inbox" {
+                cursor.inbox_head.clear();
+                cursor.head_failures = 0;
+            }
             stream.rounds = stream.rounds.saturating_add(1);
             if graph {
                 stream.checked_at = Some(now());

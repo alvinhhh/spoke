@@ -2,6 +2,8 @@
 //! Unlisted requests fail the test. The transport has no network fallback.
 mod address;
 mod graph;
+mod reconcile;
+mod scheduled_graph;
 mod throttle;
 mod tracked_send;
 use super::*;
@@ -621,13 +623,19 @@ fn dropped_send_response_survives_restart_and_no_negative_lookup_resends() {
             suffix: "messages/send",
             reply: Err(Remote::Offline),
         },
-        get("messages", json!({})),
-        get("messages", json!({})),
-        get("profile", json!({"historyId":"22"})),
+        get("profile", json!({"historyId":"21"})),
         get("messages", json!({})),
     ]);
     assert_eq!(f.sync(None), Err(Error::Uncertain));
     f.restart();
+    // The first sync after a lost response is reserved for incoming mail.
+    f.sync(None).unwrap();
+    f.wire.done();
+    f.wire.expect([
+        get("messages", json!({})),
+        get("messages", json!({})),
+        get("history", json!({"historyId":"22"})),
+    ]);
     f.sync(None).unwrap();
     let sent = f
         .engine

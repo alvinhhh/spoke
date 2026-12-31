@@ -5,8 +5,10 @@ namespace Spoke;
 // The conversation list carries the earliest active follow-up. Count includes this one.
 public sealed record FollowUp(string DraftId, string Revision, [property: JsonRequired] long Due, uint Count, string? Recipient = null)
 {
+    public const string StopLabel = "Stop reminder";
     public override string ToString() => "FollowUp(<redacted>)";
     public string Heading(long now) => Due <= now ? "Due" : "Upcoming";
+    public string Timing(long now, string time) => Due > now ? $"{time} if no reply" : time;
     [JsonIgnore] public string Extra => Count > 1 ? $" +{Count - 1} more" : "";
     [JsonIgnore] public string To => string.IsNullOrWhiteSpace(Recipient) ? "Recipient unknown" : Recipient.ReplaceLineEndings(" ").Trim();
 }

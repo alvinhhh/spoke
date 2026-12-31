@@ -29,8 +29,11 @@ public static class PaletteSearch
     {
         query = query.Trim();
         if (hasTarget && IsDone(query)) return name is "Done" or "Go to Done";
-        if (hasTarget && name is ("Go to Done" or "Done with reminder" or "Send & Done" or "Schedule & Done") &&
+        if (hasTarget && name is ("Go to Done" or FollowUp.StopLabel or "Send & Done" or "Schedule & Done") &&
             NamesDoneAction(query)) return false;
+        // Match the old phrase literally. Splitting it would match "to done" via "stop".
+        if (name == FollowUp.StopLabel && "Done with reminder".Contains(query, StringComparison.CurrentCultureIgnoreCase))
+            return true;
         if (name == "Clear selection" && ("deselect all".StartsWith(query, StringComparison.OrdinalIgnoreCase) ||
             query.Equals("select none", StringComparison.OrdinalIgnoreCase))) return true;
         // Leave a bare "undo" or "send" for the mail action.

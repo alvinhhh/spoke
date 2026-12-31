@@ -37,7 +37,7 @@ internal sealed partial class Workspace
 
     private ReplyControls? ActiveReplies => reader.Children.Count > 0 && reader.Children[^1] is Letter last ? last.Actions : null;
     private AppBarButton replyButton = null!, replyAll = null!, openDraft = null!, star = null!, unread = null!, undo = null!;
-    private AppBarButton doneFollowUp = null!, laterFollowUp = null!, readerReminders = null!;
+    private AppBarButton stopFollowUp = null!, laterFollowUp = null!, readerReminders = null!;
     private AppBarButton doneConversation = null!, moveToInbox = null!, showNewMessage = null!;
     private Row? readerRow;
     private ComposeTarget? renderedTarget;
@@ -137,7 +137,8 @@ internal sealed partial class Workspace
         AutomationProperties.SetAutomationId(archive, "DoneConversation");
         AutomationProperties.SetHelpText(archive, "Archive this conversation. Undo restores it.");
         var trash = ReaderCommand("Move to trash", "\uE74D", "Delete", Trash);
-        doneFollowUp = Command("Done with reminder", "\uE73E", "", FinishFollowUp);
+        stopFollowUp = Command(FollowUp.StopLabel, "\uE711", "", StopFollowUp);
+        AutomationProperties.SetName(stopFollowUp, FollowUp.StopLabel);
         laterFollowUp = Choices("Later", "\uEA8F", LaterChoices);
         readerReminders = ReminderMenu();
         star = ReaderCommand("Star", "\uE734", "S", ToggleStar);
@@ -174,7 +175,7 @@ internal sealed partial class Workspace
         AutomationProperties.SetAutomationId(showNewMessage, "ShowNewConversationMessage");
         ToolTipService.SetToolTip(showNewMessage, "Show new message");
         commands.PrimaryCommands.Add(showNewMessage);
-        Fill(commands, [openDraft], [replyAll, forward, replyFrom, doneFollowUp, laterFollowUp,
+        Fill(commands, [openDraft], [replyAll, forward, replyFrom, stopFollowUp, laterFollowUp,
             readerReminders, snooze, star, unread, category, label, cleanup, summarize, trash, undo]);
         conversation = [replyButton, replyFrom, forward, archive, trash, star, unread, snooze, category, label, cleanup, inbox, summarize];
         single = [replyButton, replyAll, replyFrom, forward, cleanup, summarize];
@@ -406,7 +407,7 @@ internal sealed partial class Workspace
             bar.Reply.IsEnabled = bar.Forward.IsEnabled = enabled;
             SetReplyAll(bar, enabled && group);
         }
-        if (commandState?.Reminder != reminder) doneFollowUp.Visibility = laterFollowUp.Visibility = Shown(reminder);
+        if (commandState?.Reminder != reminder) stopFollowUp.Visibility = laterFollowUp.Visibility = Shown(reminder);
         UpdateReminderMenu(targets);
         if (commandState?.Undo != canUndo) undo.IsEnabled = canUndo;
         commandState = (any, one, group, reminder, canUndo);
@@ -644,7 +645,7 @@ internal sealed partial class Workspace
 
     private string Note(Entry entry) => entry.Source switch
     {
-        Row { FollowUp: { } item } => $"{item.To} · {entry.Heading} {When(item.Due)}{item.Extra}",
+        Row { FollowUp: { } item } => $"{item.To} · {entry.Heading} {item.Timing(Now, When(item.Due))}{item.Extra}",
         Row row when Categories.Contains(place) && Query == "" => row.Reason,
         _ => ""
     };

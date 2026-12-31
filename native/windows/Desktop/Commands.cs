@@ -457,7 +457,7 @@ internal sealed partial class Workspace
             commands.Insert(1, ("Open draft", "", open));
         if (composer == null && rows is [{ Source: Row { FollowUp: not null } }])
             commands.InsertRange(0, new (string Name, string Keys, Func<Task> Run)[] {
-                ("Done with reminder", "", FinishFollowUp),
+                (FollowUp.StopLabel, "", StopFollowUp),
                 ("Later – in one hour", "", FollowUpInOneHour),
                 ("Later – tomorrow at 9 AM", "", FollowUpTomorrow),
                 ("Later – choose a time…", "", ChooseFollowUpTime)

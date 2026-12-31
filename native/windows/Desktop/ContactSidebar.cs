@@ -603,7 +603,22 @@ internal sealed partial class Workspace
 
     private FrameworkElement ContactReminder(ContactVisit visit, FollowUp reminder)
     {
-        var due = Theme.Text(ReminderTime(reminder.Due));
+        string time = ReminderTime(reminder.Due);
+        var due = Theme.Text(reminder.Timing(Now, time));
+        due.TextWrapping = TextWrapping.Wrap;
+        // A reminder can become due while this contact stays open without a mail change.
+        void UpdateTime(object? sender, object args)
+        {
+            if (reminder.Due > Now) return;
+            due.Text = time;
+            timer.Tick -= UpdateTime;
+        }
+        due.Loaded += (_, _) =>
+        {
+            if (reminder.Due > Now) timer.Tick += UpdateTime;
+            else due.Text = time;
+        };
+        due.Unloaded += (_, _) => timer.Tick -= UpdateTime;
         due.FontWeight = FontWeights.SemiBold;
         ToolTipService.SetToolTip(due, When(reminder.Due));
         bool oneRecipient = visit.Reminders?.Length == 1 && visit.Profile != null;
@@ -621,13 +636,13 @@ internal sealed partial class Workspace
             await EditFollowUp(visit.Row with { FollowUp = reminder }, at);
             if (OnContact(visit)) InvalidateContactContext();
         }
-        var done = Action("Done", () => Change(null));
+        var stop = Action(FollowUp.StopLabel, () => Change(null));
         var menu = new MenuFlyout();
         foreach (var option in LaterChoices(Choice, Change)) menu.Items.Add(option);
         var later = new Button { Content = "Later", Flyout = menu };
-        Name(done, "Complete reminder · " + reminder.To + " · " + due.Text, "");
-        Name(later, "Reschedule reminder · " + reminder.To + " · " + due.Text, "");
-        row.Children.Add(Line(done, later));
+        Name(stop, FollowUp.StopLabel + " · " + reminder.To + " · " + time, "");
+        Name(later, "Reschedule reminder · " + reminder.To + " · " + time, "");
+        row.Children.Add(Line(stop, later));
         return row;
     }
 }

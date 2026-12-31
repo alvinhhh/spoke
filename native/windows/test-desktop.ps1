@@ -1503,18 +1503,26 @@ function Test-FollowUps {
     }
     # A folder can focus its first row without selecting it. K selects that first row.
     Send-SpokeKeys 'k'
-    Wait-Until 'the Work reminder selected for Done' $StepSeconds {
+    Wait-Until 'the Work reminder selected' $StepSeconds {
         $script:ui.RowSelected($proofs) -and $script:ui.FocusedQuote($false, $proofs)
     }
     Assert-VisibleContact 'courier@port.example'
+    Wait-Until 'the upcoming reminder condition and Stop reminder button or a collapsed sidebar' $StepSeconds {
+        $script:ui.Shows($button, 'Show context sidebar') -or
+            ($script:ui.ShowsParts($text, 'if no reply') -and $script:ui.ShowsParts($button, 'Stop reminder '))
+    }
     Save-Screenshot 'follow-ups'
     Send-SpokeKeys '^k'
-    Wait-Until 'Done with reminder selected in the palette' $StepSeconds {
-        $script:ui.RowSelected([string[]] @('Done with reminder'))
+    Wait-Until 'Stop reminder selected in the palette' $StepSeconds {
+        $script:ui.RowSelected([string[]] @('Stop reminder'))
+    }
+    Send-SpokeKeys 'done with reminder' -InPalette
+    Wait-Until 'the old reminder name to find Stop reminder' $StepSeconds {
+        $script:ui.RowSelected([string[]] @('Stop reminder'))
     }
     Send-SpokeKeys '{ENTER}' -InPalette
-    Wait-Until 'completion of only the Work reminder and an Undo action' $StepSeconds {
-        $script:ui.Shows($text, 'Reminder completed.') -and $script:ui.Shows($button, 'Undo') -and
+    Wait-Until 'only the Work reminder to stop and Undo to appear' $StepSeconds {
+        $script:ui.Shows($text, 'Reminder stopped.') -and $script:ui.Shows($button, 'Undo') -and
             $script:ui.RowAbsent('Delivery window for proofs') -and $script:ui.RowSelected($cake)
     }
     Assert-VisibleContact 'maya@paper.example'
@@ -1843,7 +1851,7 @@ try {
     Test-OpenConversationDraft
     Write-Output 'Passed: Open draft restores the edited subject, body and Work identity before and after restart.'
     Test-FollowUps
-    Write-Output 'Passed: Ctrl+K finds Follow-ups by the reminders alias, Done removes only the Work reminder and Z restores it.'
+    Write-Output 'Passed: Ctrl+K finds Follow-ups by the reminders alias, Stop reminder removes only the Work reminder and Z restores it.'
     Stop-Spoke
 } catch {
     if ($script:app -and -not $script:app.HasExited) { Save-Screenshot 'failure' }

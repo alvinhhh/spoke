@@ -1614,7 +1614,7 @@ internal sealed partial class Workspace
             else Add(open);
         }
         if (rows.All(r => r.Source is DraftRow)) Add(item(rows.Length == 1 ? "Discard draft" : "Discard drafts", Trash, "Delete"));
-        if (rows is [{ Source: Row { FollowUp: not null } }]) Add(item("Done with reminder", FinishFollowUp), Submenu("Later", LaterChoices(item)));
+        if (rows is [{ Source: Row { FollowUp: not null } }]) Add(item(FollowUp.StopLabel, StopFollowUp), Submenu("Later", LaterChoices(item)));
         if (rows.All(r => r.Thread == null)) return flyout;
         if (rows.Length == 1)
         {

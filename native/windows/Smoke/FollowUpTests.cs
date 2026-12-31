@@ -31,6 +31,8 @@ internal static class FollowUpTests
             "Deadline is inclusive and the extra count excludes the first follow-up");
         That(second.Heading(1000) == "Upcoming" && second.To == "Recipient unknown" && second.Extra == "",
             "An old sent date does not make a future follow-up due");
+        That(first.Timing(999, "9 AM") == "9 AM if no reply" && first.Timing(1000, "9 AM") == "9 AM" &&
+            first.Timing(1001, "9 AM") == "9 AM", "Only upcoming reminders describe the reply condition");
     }
 
     public static async Task Edits()

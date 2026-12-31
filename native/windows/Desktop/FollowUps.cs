@@ -107,14 +107,14 @@ internal sealed partial class Workspace
                     }
                     return EditFollowUp(row with { FollowUp = reminder }, due);
                 }
-                string title = $"{reminder.To} · {When(reminder.Due)}";
+                string title = $"{reminder.To} · {reminder.Timing(Now, When(reminder.Due))}";
                 if (flyout.Items.Count > 0) flyout.Items.Add(new MenuFlyoutSeparator());
                 flyout.Items.Add(new MenuFlyoutItem { Text = title, IsEnabled = false });
-                var done = Choice("Done", () => Edit(null));
+                var stop = Choice(FollowUp.StopLabel, () => Edit(null));
                 var later = Submenu("Later", LaterChoices(Choice, Edit));
-                AutomationProperties.SetName(done, $"Done · {title}");
+                AutomationProperties.SetName(stop, $"{FollowUp.StopLabel} · {title}");
                 AutomationProperties.SetName(later, $"Later · {title}");
-                flyout.Items.Add(done);
+                flyout.Items.Add(stop);
                 flyout.Items.Add(later);
             }
         };
@@ -122,7 +122,7 @@ internal sealed partial class Workspace
         return new() { Label = "Reminders", Icon = Theme.Icon("\uE7ED"), Flyout = flyout, Visibility = Visibility.Collapsed };
     }
 
-    private Task FinishFollowUp() => EditFollowUp(null);
+    private Task StopFollowUp() => EditFollowUp(null);
     private Task FollowUpInOneHour() => EditFollowUp(Now + 3600);
     private Task FollowUpTomorrow() => EditFollowUp(TomorrowMorning());
     private static long TomorrowMorning() => new DateTimeOffset(DateTime.Today.AddDays(1).AddHours(9)).ToUnixTimeSeconds();
@@ -169,7 +169,7 @@ internal sealed partial class Workspace
             string message = result.State switch
             {
                 "answered" => FollowUpAnswered,
-                "dismissed" => "Reminder completed.",
+                "dismissed" => "Reminder stopped.",
                 _ => due is long at ? $"Reminder set for {When(at)}." : "Reminder updated."
             };
             bool remains = result.State == "active" || row.FollowUp is { Count: > 1 } ||

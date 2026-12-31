@@ -365,6 +365,165 @@ class ForegroundRefreshTest {
 class ForegroundRefreshScreenTest {
     @get:Rule val rule = createEmptyComposeRule()
 
+    @Test fun accountChoosersShowTheLastInboxCheckAndRefreshFailureBeforeSwitching() {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        val fake = host.withOutlookSecond()
+        val previous = NOW - 86400
+        fake.inboxCheckedAt["work"] = previous
+        fake.lastSyncedAt["work"] = NOW - 60 // Finishing a history page is not a new Inbox check.
+        fake.inboxCheckedAt["personal"] = NOW - 600
+        var expired = true
+        fake.sync = { id ->
+            if (id == "work") {
+                if (expired) throw MailError("unauthorized")
+                fake.inboxCheckedAt[id] = NOW
+            }
+            SyncResult(false, 0)
+        }
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            lateinit var vm: Mailbox
+            lateinit var clock: Clock
+            activity.onActivity {
+                vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!
+                vm.narrow("personal")
+                val locale = it.resources.configuration.locales[0]
+                clock = Clock(ZoneId.systemDefault(), locale, DateFormat.is24HourFormat(it)) { pattern ->
+                    DateFormat.getBestDateTimePattern(locale, pattern)
+                }
+            }
+            fun stamp(at: Long) = requireNotNull(clock.lastSync(null, NOW, at))
+            fun calls() = listOf("sync", "backgroundSync", "status").map { fake.operations(it).size }
+            rule.waitForIdle()
+            val before = calls()
+            rule.onNodeWithContentDescription("Switch account").performClick()
+            val office = rule.onNode(hasText("Northwind") and hasText("alex@northwind.example") and hasClickAction())
+            val home = rule.onNode(hasText("Harbor") and hasText("alex@harbor.example") and hasClickAction())
+            office.assertIsDisplayed().assertIsNotSelected().assert(hasText(stamp(previous), substring = true))
+                .assert(hasText("Sign-in expired", substring = true))
+            home.assertIsSelected().assertTextEquals("Harbor", "alex@harbor.example", stamp(NOW - 600))
+            assertEquals(before, calls())
+            office.performClick()
+            rule.waitForIdle()
+            assertEquals("work", vm.filter)
+            val afterSwitch = calls()
+            rule.onNode(hasText("Inbox") and isHeading() and hasClickAction()).performClick()
+            office.assertIsSelected().assert(hasText(stamp(previous), substring = true))
+            assertEquals(afterSwitch, calls())
+            expired = false
+            activity.onActivity { vm.sync.refreshAccount(requireNotNull(vm.account("work"))) }
+            office.assertTextEquals("Northwind", "alex@northwind.example", stamp(NOW))
+            home.assertIsNotSelected().assertTextEquals("Harbor", "alex@harbor.example", stamp(NOW - 600))
+        }
+    }
+
+    @Test fun aStalledSignInStillShowsTheSavedCheckWithoutAnotherProviderRequest() {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        val fake = host.withOutlookSecond()
+        fake.inboxCheckedAt["work"] = NOW - 86400
+        val opening = CompletableDeferred<Unit>()
+        var attempts = 0
+        host.microsoft.beforeSilent = { attempts++; opening.await() }
+        fake.sync = { id ->
+            if (id == "work") throw MailError("offline")
+            SyncResult(false, 0)
+        }
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            val reads = fake.operations("status").size
+            val pulls = fake.operations("sync").size
+            rule.onNodeWithContentDescription("Switch account").performClick()
+            val office = rule.onNode(hasText("alex@northwind.example") and hasClickAction())
+            office.assert(hasText("Inbox checked ", substring = true)).assert(hasText("Offline").not())
+            val stamp = office.fetchSemanticsNode().config[SemanticsProperties.Text]
+                .single { it.text.startsWith("Inbox checked ") }.text
+            assertEquals(reads + 1, fake.operations("status").size)
+            assertEquals(pulls, fake.operations("sync").size)
+            assertEquals(1, attempts)
+            activity.onActivity { opening.complete(Unit) }
+            office.assert(hasText("Offline")).assert(hasText(stamp))
+            assertEquals(1, attempts)
+        }
+    }
+
+    @Test fun aMissingLocalCheckLeavesTheAccountSelectableWithoutAPhantomWarning() {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        val fake = host.withOutlookSecond()
+        fake.accounts.removeAll { it.id != "work" }
+        val opening = CompletableDeferred<Unit>()
+        host.microsoft.beforeSilent = { opening.await() }
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            fake.loseReply += "status"
+            val reads = fake.operations("status").size
+            rule.onNodeWithContentDescription("Accounts").performClick()
+            val office = rule.onNode(hasText("alex@northwind.example") and hasClickAction())
+            office.assertIsSelected().assertTextEquals("Northwind", "alex@northwind.example")
+            assertEquals(reads + 1, fake.operations("status").size)
+            assertTrue(fake.operations("sync").isEmpty())
+            fake.inboxCheckedAt["work"] = NOW
+            activity.onActivity { opening.complete(Unit) }
+            office.assert(hasText("Inbox checked ", substring = true)).performClick()
+            office.assertDoesNotExist()
+        }
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-420dpi")
+    @Test fun pickerKeepsSharedAddressesAndWarningsReadableWithoutInventingATime() {
+        RuntimeEnvironment.setFontScale(2f)
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        val fake = host.withOutlookSecond()
+        val other = "personal@northwind.example"
+        fake.accounts.replaceAll { if (it.id == "personal") it.copy(email = other) else it }
+        fake.answers["status"] = Json.parseToJsonElement(
+            """{"failed":0,"localAI":false,"lastSyncedAt":$NOW,"inboxCheckedAt":${NOW + 60},"outgoingError":"offline"}""")
+        fake.sync = { if (it == "work") throw MailError("offline") else SyncResult(false, 0) }
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.onNodeWithContentDescription("Switch account").performClick()
+            val office = "alex@northwind.example"
+            val inSheet = hasAnyAncestor(isDialog())
+            rule.onNode(inSheet and hasText(other) and hasClickAction()).assertTextEquals(other)
+            val row = rule.onNode(inSheet and hasText(office) and hasClickAction())
+            row.assertTextEquals(office, "Offline")
+            fake.answers.remove("status")
+            fake.inboxCheckedAt["work"] = NOW - 86400
+            activity.onActivity {
+                val vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!
+                vm.sync.refreshAccount(requireNotNull(vm.account("work")))
+            }
+            val stamp = row.fetchSemanticsNode().config[SemanticsProperties.Text]
+                .single { it.text.startsWith("Inbox checked ") }.text
+            for (text in listOf(other, office, "Offline", stamp)) {
+                val layouts = mutableListOf<TextLayoutResult>()
+                rule.onNode(inSheet and hasText(text), useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+                    .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+                val layout = layouts.single()
+                val last = layout.lineCount - 1
+                assertEquals(text.length, layout.getLineEnd(last, visibleEnd = true))
+                assertTrue(layout.getLineBottom(last) <= layout.size.height + 0.5f)
+                for (line in 0..last) {
+                    assertFalse(layout.isLineEllipsized(line))
+                    assertTrue(layout.getLineLeft(line) >= -0.5f)
+                    assertTrue(layout.getLineRight(line) <= layout.size.width + 0.5f)
+                }
+            }
+        }
+    }
+
+    @Test fun demoSwitcherKeepsJustTheSampleNamesAndAddresses() {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        val fake = host.fake.install()
+        fake.inboxCheckedAt["work"] = NOW
+        ActivityScenario.launch(MainActivity::class.java).use {
+            rule.onNodeWithContentDescription("Switch account").performClick()
+            rule.onNode(hasText("alex@northwind.example") and hasClickAction())
+                .assertTextEquals("Work", "alex@northwind.example")
+            rule.onNode(hasText("alex@harbor.example") and hasClickAction())
+                .assertTextEquals("Personal", "alex@harbor.example")
+            assertTrue(fake.operations("sync").isEmpty())
+        }
+    }
+
     @Test fun accountsKeepThePreviousSyncBesideItsWarningAndRefreshOnlyThatMailbox() {
         val host = (RuntimeEnvironment.getApplication() as TestApp).host
         val fake = host.withOutlookSecond()

@@ -494,14 +494,43 @@ private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean) {
 }
 
 @Composable private fun AccountChoices(vm: Mailbox, leave: (() -> Unit) -> Unit) {
+    val clock = rememberClock()
     Column(CellInset) {
         if (vm.accounts.size > 1) Cell("All accounts", vm.filter == null, account = true) { leave { vm.narrow(null) } }
         vm.accounts.forEach { account ->
             val name = vm.listAccountName(account.id)
-            Cell(name, vm.accounts.size == 1 || vm.filter == account.id, detail = account.email.takeUnless { it == name }, account = true) {
+            Cell(name, vm.accounts.size == 1 || vm.filter == account.id,
+                detail = account.email.takeUnless { it == name }, account = true,
+                status = { AccountInboxStatus(vm, account, clock) }) {
                 leave { if (vm.accounts.size > 1 && vm.account(account.id) != null) vm.narrow(account.id) }
             }
         }
+    }
+}
+
+@Composable private fun AccountInboxStatus(vm: Mailbox, account: Account, clock: Clock) {
+    if (account.sample) return
+    val health = vm.sync.health[account.id]
+    // A slow first sign-in can still be waiting when the sheet opens. Read only the local store.
+    if (health?.status == null && !account.provider.standard) LaunchedEffect(vm, account.id) {
+        try { vm.sync.reread(account.id) } catch (_: MailError) { /* No saved check to show. */ }
+    }
+    val checked = health?.status?.inboxCheckedAt
+    val stamp = remember(clock, checked, vm.minute) {
+        clock.lastSync(lastSyncedAt = null, now = vm.now(), inboxCheckedAt = checked)
+    }
+    val warning = when (health?.refreshProblem) {
+        null -> null
+        "unauthorized" -> "Sign-in expired"
+        "offline" -> "Offline"
+        "rateLimited" -> "Provider limit reached"
+        else -> "Couldn’t refresh Inbox"
+    }
+    if (stamp == null && warning == null) return
+    val style = MaterialTheme.typography.bodySmall
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (warning != null) Text(warning, color = MaterialTheme.colorScheme.error, style = style)
+        if (stamp != null) Text(stamp, color = MaterialTheme.colorScheme.onSurfaceVariant, style = style)
     }
 }
 

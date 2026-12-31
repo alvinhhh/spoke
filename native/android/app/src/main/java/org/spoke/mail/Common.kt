@@ -320,7 +320,8 @@ internal val CellInset = Modifier.fillMaxWidth().padding(horizontal = Edge - 12.
 }
 /** One place to go to. */
 @Composable internal fun Cell(title: String, current: Boolean = false, count: Int = 0, detail: String? = null,
-                              unread: InboxCount? = null, account: Boolean = false, onClick: () -> Unit) {
+                              unread: InboxCount? = null, account: Boolean = false,
+                              status: @Composable () -> Unit = {}, onClick: () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val interactions = remember { MutableInteractionSource() }
     HStack(Modifier.fillMaxWidth().clip(MaterialTheme.shapes.small).background(if (current) colors.secondaryContainer else Color.Transparent)
@@ -332,6 +333,7 @@ internal val CellInset = Modifier.fillMaxWidth().padding(horizontal = Edge - 12.
                 fontWeight = if (current) FontWeight.SemiBold else null,
                 color = if (current) colors.onSecondaryContainer else colors.onSurface)
             if (detail != null) Text(detail, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
+            status()
         }
         if (unread != null) UnreadCount(unread)
         if (count > 0) Text("$count", color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)

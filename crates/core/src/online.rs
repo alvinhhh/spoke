@@ -96,6 +96,9 @@ struct SyncState {
     inbox_head: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     inbox_oldest: Option<i64>,
+    /// Completion time of the last check past an Inbox page boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inbox_ties_checked: Option<i64>,
     /// Start time of the most recent front page and work left from that check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     inbox_scan: Option<(i64, spoke_sync::InboxScan)>,
@@ -939,10 +942,32 @@ impl Engine {
                 Some((when, scan)) if !scan.at_front() => *when,
                 _ => cursor.last_inbox_check,
             };
+            // Consult only the IDs on this page. A failed cache lookup costs a
+            // repeat download but cannot cause us to skip a message.
+            let cached = |ids: &[&str]| {
+                self.lock()
+                    .and_then(|state| Ok(state.store.mailbox(id)?.cached_inbox_ids(ids)?))
+                    .unwrap_or_default()
+            };
             let fetched = match peek {
-                Some(saved) => client.graph_inbox_arrivals(saved, fresh, 12),
+                Some(saved) => client.graph_inbox_arrivals_cached(saved, fresh, 12, &cached),
                 None => {
-                    client.graph_inbox_batch(&cursor.inbox_head, cursor.inbox_oldest, resume, 12)
+                    // Equal timestamps have no stable secondary order. Periodically
+                    // check past an unchanged page without restarting a saved walk.
+                    // A short wake has to leave room for the import.
+                    let probe = (matches!(poll, Poll::Foreground(_))
+                        && resume.is_none()
+                        && cursor.inbox_ties_checked.is_none_or(|finished| {
+                            !(0..60).contains(&clock.saturating_sub(finished))
+                        }))
+                    .then(|| spoke_sync::InboxScan::check_ties(cursor.inbox_oldest));
+                    client.graph_inbox_batch_cached(
+                        &cursor.inbox_head,
+                        cursor.inbox_oldest,
+                        resume.or(probe.as_ref()),
+                        12,
+                        &cached,
+                    )
                 }
             };
             let (page, mut scan) = match fetched {
@@ -998,6 +1023,9 @@ impl Engine {
                 cursor.inbox_scan = Some((checked, scan));
             } else {
                 cursor.inbox_checked_at = Some(checked);
+                if scan.checked_ties() {
+                    cursor.inbox_ties_checked = Some(clock);
+                }
                 cursor.inbox_scan = scan.take_arrivals().map(|newer| (checked, newer));
                 (cursor.inbox_head, cursor.inbox_oldest) = scan.boundary();
             }
@@ -1232,6 +1260,7 @@ impl Engine {
             cursor.resume_import = false;
         }
         if first_listing && stream.folder == "inbox" {
+            cursor.inbox_ties_checked = None;
             cursor.inbox_scan = None;
             cursor.head_failures = 0;
             cursor.front_failures = 0;
@@ -1273,6 +1302,7 @@ impl Engine {
             stream.cursor = Some(page.cursor.clone().ok_or(Error::Unavailable)?);
             if stream.folder == "inbox" {
                 cursor.inbox_head.clear();
+                cursor.inbox_ties_checked = None;
                 cursor.inbox_oldest = None;
                 cursor.inbox_scan = None;
                 cursor.head_failures = 0;

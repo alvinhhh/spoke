@@ -221,6 +221,244 @@ fn a_cached_message_at_the_page_break_does_not_hide_a_tied_arrival() {
 }
 
 #[test]
+fn one_page_wakes_alternate_the_inbox_and_history_without_extra_probes() {
+    let known = mail("only", DESK, "Seen", "Already here.");
+    let f = Fixture::new(&[INBOX], &[&known]);
+    let first = [known.state()];
+    f.expect([get(listing(INBOX), partial(&first, skip(INBOX, "older")))]);
+    f.sync().unwrap();
+    let client =
+        Client::with_transport_bound(f.account.clone(), Wire(f.server.clone()), SUBJECT).unwrap();
+    for (i, url) in [listing(INBOX), skip(INBOX, "older"), listing(INBOX)]
+        .into_iter()
+        .enumerate()
+    {
+        let before = now() - 900;
+        f.tune(|s| {
+            s.last_inbox_check = before;
+            s.inbox_checked_at = Some(before);
+        });
+        let rows = if i == 1 { &[][..] } else { &first[..] };
+        f.expect([get(url, partial(rows, skip(INBOX, &format!("next-{i}"))))]);
+        f.engine()
+            .pull_page(&f.account, &client, None, &Arc::default(), Poll::Wake)
+            .unwrap();
+        f.done();
+        f.tune(|s| {
+            assert!(s.inbox_scan.is_none());
+            assert_eq!(s.inbox_checked_at.unwrap() > before, i != 1);
+        });
+    }
+}
+
+#[test]
+fn an_arrival_pushing_the_old_edge_onto_the_next_page_keeps_the_tied_row_reachable() {
+    for cooldown in [false, true] {
+        let late = mail("below-edge", DESK, "Itinerary", "Airport pickup.");
+        let edge = mail("edge", DESK, "Arrivals", "At the same time.");
+        let mut first = mail("newest", DESK, "Today", "One more incoming.");
+        first.at = "2026-12-01T08:00:03Z";
+        let mut f = Fixture::new(&[INBOX], &[&late, &edge, &first]);
+        let mut top: Vec<_> = (0..31)
+            .map(|i| {
+                let mut row = mail(&format!("seen-{i}"), DESK, "Seen", "Already saved.");
+                row.at = if i == 0 {
+                    "2026-12-01T08:00:02Z"
+                } else {
+                    "2026-12-01T08:00:01Z"
+                };
+                f.know(&row);
+                row.state()
+            })
+            .collect();
+        top.push(edge.state());
+        f.expect([get(listing(INBOX), partial(&top, skip(INBOX, "history")))]);
+        f.sync().unwrap();
+        f.done();
+        top.pop();
+        top.insert(0, first.state());
+        f.tune(|s| {
+            s.last_inbox_check = now() - 20;
+            s.inbox_ties_checked = cooldown.then(now);
+        });
+        f.expect([get(listing(INBOX), partial(&top, skip(INBOX, "edge")))]);
+        f.sync().unwrap();
+        f.done();
+        assert_eq!(f.places("today"), ["inbox"]);
+        if cooldown {
+            // A check inside the cooldown can show the newest mail right away.
+            // It must not forget the group we still have to visit.
+            f.tune(|s| {
+                assert!(s.inbox_scan.is_none());
+                s.last_inbox_check = now() - 65;
+                s.inbox_ties_checked = Some(now() - 65);
+                s.resume_import = false;
+            });
+            f.restart();
+            f.expect([get(listing(INBOX), partial(&top, skip(INBOX, "edge")))]);
+            f.sync().unwrap();
+            f.done();
+        }
+        f.expect([get(
+            skip(INBOX, "history"),
+            partial(&[], skip(INBOX, "history2")),
+        )]);
+        f.sync().unwrap();
+        f.restart();
+        f.expect([
+            get(
+                skip(INBOX, "edge"),
+                partial(
+                    &[edge.state(), late.state(), history_row()],
+                    skip(INBOX, "old"),
+                ),
+            ),
+            get(late.path(), late.state()),
+        ]);
+        f.sync().unwrap();
+        f.done();
+        assert_eq!(f.places("itinerary"), ["inbox"]);
+        assert_eq!(f.mailbox(|m| m.count()).unwrap(), 34);
+    }
+}
+
+#[test]
+fn an_unchanged_front_can_hide_an_arrival_with_the_same_receive_time() {
+    stationary_front(0, 0);
+}
+
+#[test]
+fn a_burst_straddling_two_seconds_still_checks_the_group_at_the_page_break() {
+    stationary_front(5, 0);
+}
+
+#[test]
+fn a_large_tied_group_does_not_repeat_bodies_for_cached_ids() {
+    stationary_front(0, 160);
+}
+
+fn stationary_front(newer: usize, extra: usize) {
+    let late = mail("same-second", DESK, "Handover", "At the same time.");
+    let mut f = Fixture::new(&[INBOX], &[&late]);
+    let top: Vec<_> = (0..32)
+        .map(|i| {
+            let mut row = mail(&format!("already-{i}"), DESK, "Known", "Already saved.");
+            if i < newer {
+                row.at = "2026-12-01T08:00:01Z";
+            }
+            f.know(&row);
+            row.state()
+        })
+        .collect();
+    f.expect([get(listing(INBOX), partial(&top, skip(INBOX, "history")))]);
+    f.sync().unwrap();
+    f.done();
+    let before = now() - 120;
+    f.tune(|sync| {
+        assert_eq!(sync.inbox_head.len(), 32);
+        sync.last_inbox_check = before;
+        sync.inbox_checked_at = Some(before);
+    });
+    f.expect([get(listing(INBOX), partial(&top, skip(INBOX, "same-time")))]);
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(f.status()["inboxCheckedAt"], before);
+    f.expect([get(
+        skip(INBOX, "history"),
+        partial(&[], skip(INBOX, "older")),
+    )]);
+    f.sync().unwrap();
+    f.restart();
+    f.expect([
+        get(
+            skip(INBOX, "same-time"),
+            partial(&[late.state(), history_row()], skip(INBOX, "past")),
+        ),
+        get(late.path(), late.state()),
+    ]);
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(f.places("handover"), ["inbox"]);
+    assert_eq!(f.mailbox(|m| m.count()).unwrap(), 33);
+    assert!(f.status()["inboxCheckedAt"].as_i64().unwrap() > before);
+    f.tune(|sync| {
+        assert!(sync.inbox_scan.is_none());
+        assert_eq!(sync.streams[0].next, Some(skip(INBOX, "older")));
+        sync.last_inbox_check = now() - 16;
+        sync.resume_import = false;
+    });
+    // The very next tick checks the front without walking the group all over again.
+    f.expect([get(listing(INBOX), partial(&top, skip(INBOX, "repeat")))]);
+    f.sync().unwrap();
+    f.done();
+    f.tune(|sync| {
+        assert!(sync.inbox_scan.is_none());
+        sync.last_inbox_check = now() - 65;
+        assert!(sync.inbox_ties_checked.is_some());
+        sync.inbox_ties_checked = Some(now() - 65);
+    });
+    let latest = mail(
+        "next-late",
+        DESK,
+        "Agenda",
+        "Another message with the same timestamp.",
+    );
+    f.know(&latest);
+    if extra > 0 {
+        // Most of the burst is now in the local Inbox, outside the next page.
+        f.mailbox(|m| {
+            let original = m.message(&late.id).unwrap();
+            let messages = (0..extra)
+                .map(|i| {
+                    let mut copy = original.clone();
+                    copy.id = format!("zz-{i}");
+                    copy.thread_id = copy.id.clone();
+                    copy.subject = "Already saved".to_owned();
+                    copy
+                })
+                .collect();
+            m.apply(
+                &spoke_model::Page {
+                    messages,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        });
+    }
+    // After a minute, an identical first page can still have a new entry below it.
+    // Skip the body of the message we already fetched before the restart.
+    for (i, link) in ["older", "history2"].into_iter().enumerate() {
+        f.expect([get(
+            skip(INBOX, link),
+            partial(&[], skip(INBOX, &format!("history{}", i + 2))),
+        )]);
+        f.sync().unwrap();
+        if i == 0 {
+            f.expect([get(listing(INBOX), partial(&top, skip(INBOX, "later")))]);
+            f.sync().unwrap();
+            f.restart();
+        }
+    }
+    f.expect([
+        get(
+            skip(INBOX, "later"),
+            partial(
+                &[late.state(), latest.state(), history_row()],
+                skip(INBOX, "past"),
+            ),
+        ),
+        get(latest.path(), latest.state()),
+    ]);
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(f.places("agenda"), ["inbox"]);
+    assert_eq!(f.mailbox(|m| m.count()).unwrap() as usize, 34 + extra);
+    f.tune(|sync| assert_eq!(sync.streams[0].next, Some(skip(INBOX, "history3"))));
+}
+
+#[test]
 fn expired_link_keeps_the_import_and_last_check() {
     let known = mail("before", DESK, "Yesterday", "Yesterday.");
     let new = mail("arrival", DESK, "New arrival", "Today.");

@@ -4,6 +4,8 @@ const OLD: &str =
     "https://graph.microsoft.com/v1.0/me/mailFolders/In/messages/delta?$deltatoken=old";
 const NEXT: &str =
     "https://graph.microsoft.com/v1.0/me/mailFolders/In/messages/delta?$skiptoken=continue";
+const THIRD: &str =
+    "https://graph.microsoft.com/v1.0/me/mailFolders/In/messages/delta?$skiptoken=third";
 const NEW: &str =
     "https://graph.microsoft.com/v1.0/me/mailFolders/In/messages/delta?$deltatoken=new";
 const SEARCH_NEXT: &str = "https://graph.microsoft.com/v1.0/me/messages?$skip=1";
@@ -53,11 +55,16 @@ impl Transport for Mailbox {
                     );
                 }
                 assert!(
-                    matches!(req.url().as_str(), OLD | NEXT)
+                    matches!(req.url().as_str(), OLD | NEXT | THIRD)
                         || req.url().query_pairs().any(|(key, _)| key == "$select")
                 );
                 if self.more {
-                    json!({"value":self.entries, "@odata.nextLink":NEXT})
+                    let next = if req.url().as_str() == NEXT {
+                        THIRD
+                    } else {
+                        NEXT
+                    };
+                    json!({"value":self.entries, "@odata.nextLink":next})
                 } else {
                     json!({"value":self.entries, "@odata.deltaLink":NEW})
                 }
@@ -575,6 +582,148 @@ fn inbox_tie_survives_expiry_and_a_known_only_continuation() {
         assert!(!end.pending());
         assert_eq!(end.boundary().1, Some(1));
     }
+}
+
+#[test]
+fn a_short_unchanged_page_can_split_a_group_after_the_first_row() {
+    let at = "2025-05-01T12:00:00Z";
+    let known = ["probe-seen".into()];
+    let first = mailbox(json!([timed_row("probe-seen", at)]), None, true);
+    let (page, scan) = first
+        .graph_inbox_batch(&known, Some(1), Some(&InboxScan::check_ties(Some(1))), 12)
+        .unwrap();
+    assert!(page.messages.is_empty());
+    assert!(scan.pending());
+    let last = mailbox(json!([timed_row("probe-tie", at)]), None, false);
+    let (page, done) = last
+        .graph_inbox_batch(&known, Some(1), Some(&scan), 12)
+        .unwrap();
+    assert_eq!(page.messages[0].id, "probe-tie");
+    assert!(!done.pending());
+}
+
+#[test]
+fn an_oversized_unchanged_page_stops_at_the_end_of_the_tie_even_with_duplicates() {
+    let at = "2025-05-01T12:00:00Z";
+    let known: Vec<_> = (1..=32).map(|i| format!("probe-{i}")).collect();
+    for include_tie in [false, true] {
+        let mut rows: Vec<_> = known.iter().map(|id| timed_row(id, at)).collect();
+        rows.insert(1, rows[0].clone());
+        if include_tie {
+            rows.push(timed_row("probe-extra", at));
+        }
+        rows.push(json!({"receivedDateTime": "2025-05-01T11:59:00Z"}));
+        let edge = Some(
+            OffsetDateTime::parse(at, &Rfc3339)
+                .unwrap()
+                .unix_timestamp(),
+        );
+        let client = mailbox(Value::Array(rows), None, false);
+        let (page, complete) = client
+            .graph_inbox_batch(&known, edge, Some(&InboxScan::check_ties(edge)), 12)
+            .unwrap();
+        assert!(!complete.pending());
+        assert_eq!(page.messages.len(), usize::from(include_tie));
+        if include_tie {
+            assert_eq!(page.messages[0].id, "probe-extra");
+        }
+    }
+}
+
+#[test]
+fn a_full_page_of_arrivals_cannot_hide_an_older_tie() {
+    // The first match on the second page is newer than the displaced edge.
+    // A late message with that edge's time is on the third page.
+    let edge = "2025-05-01T12:00:00Z";
+    let cutoff = Some(
+        OffsetDateTime::parse(edge, &Rfc3339)
+            .unwrap()
+            .unix_timestamp(),
+    );
+    let known: Vec<_> = (0..32).map(|i| format!("probe-old-{i}")).collect();
+    let resume =
+        |scan: &InboxScan| serde_json::from_str(&serde_json::to_string(scan).unwrap()).unwrap();
+    for count in [32usize, 40] {
+        let mut items: Vec<_> = (0..count)
+            .map(|i| timed_row(&format!("probe-new-{i}"), "2025-05-01T12:02:00Z"))
+            .collect();
+        items.extend(
+            known
+                .iter()
+                .enumerate()
+                .map(|(i, id)| timed_row(id, if i < 20 { "2025-05-01T12:01:00Z" } else { edge })),
+        );
+        let first = mailbox(json!(&items[..32]), None, true);
+        let second = mailbox(json!(&items[32..64]), None, true);
+        let mut scan = InboxScan::check_ties(cutoff);
+        for n in [12, 12, 8] {
+            let (batch, saved) = first
+                .graph_inbox_batch(&known, cutoff, Some(&scan), 12)
+                .unwrap();
+            assert_eq!(batch.messages.len(), n);
+            scan = resume(&saved);
+        }
+        assert!(!scan.at_front());
+        let (batch, saved) = second
+            .graph_inbox_batch(&known, cutoff, Some(&scan), 12)
+            .unwrap();
+        assert_eq!(batch.messages.len(), count - 32);
+        assert!(!saved.pending());
+        let (front, oldest) = saved.boundary();
+        assert_eq!(oldest, cutoff, "lost the edge after {count} arrivals");
+
+        // The next full check must pass both cached pages without reading
+        // their bodies again, even after a restart.
+        let cached = |ids: &[&str]| {
+            ids.iter()
+                .filter(|id| **id != "probe-late")
+                .map(|id| id.to_string())
+                .collect()
+        };
+        let mut scan = InboxScan::check_ties(oldest);
+        for listing in [&first, &second] {
+            let (batch, saved) = listing
+                .graph_inbox_batch_cached(&front, oldest, Some(&scan), 12, &cached)
+                .unwrap();
+            assert!(batch.messages.is_empty());
+            assert!(saved.pending());
+            scan = resume(&saved);
+        }
+        let mut tail = items[64..].to_vec();
+        tail.push(timed_row("probe-late", edge));
+        let last = mailbox(json!(tail), None, false);
+        let (batch, saved) = last
+            .graph_inbox_batch_cached(&front, oldest, Some(&scan), 12, &cached)
+            .unwrap();
+        assert_eq!(batch.messages.len(), 1);
+        assert_eq!(batch.messages[0].id, "probe-late");
+        assert!(!saved.pending());
+        assert!(saved.boundary().1 > cutoff);
+    }
+}
+
+#[test]
+fn an_oversized_page_covers_the_displaced_edge_before_ignoring_history() {
+    let at = "2025-05-01T11:59:00Z";
+    let previous = Some(
+        OffsetDateTime::parse(at, &Rfc3339)
+            .unwrap()
+            .unix_timestamp(),
+    );
+    let known: Vec<_> = (1..=32).map(|i| format!("probe-{i}")).collect();
+    let mut rows: Vec<_> = known
+        .iter()
+        .map(|id| timed_row(id, "2025-05-01T12:00:00Z"))
+        .collect();
+    rows.push(timed_row("probe-late", at));
+    rows.push(json!({"receivedDateTime": "2025-05-01T11:58:59Z"}));
+    let client = mailbox(Value::Array(rows), None, false);
+    let (page, complete) = client
+        .graph_inbox_batch(&known, previous, Some(&InboxScan::check_ties(previous)), 12)
+        .unwrap();
+    assert!(!complete.pending());
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.messages[0].id, "probe-late");
 }
 
 #[test]

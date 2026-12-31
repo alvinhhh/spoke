@@ -916,6 +916,17 @@ impl Mailbox {
     }
 }
 impl Mailbox {
+    /// Look up a single page by message ID without reading any bodies.
+    pub fn cached_inbox_ids(&self, ids: &[&str]) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self.db.prepare_cached(
+            "SELECT m.uid FROM json_each(?1) AS ids CROSS JOIN messages AS m
+             WHERE m.uid=ids.value AND m.folder='inbox'",
+        )?;
+        Ok(stmt
+            .query_map([serde_json::to_string(ids)?], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn contains(&self, tid: &str) -> Result<bool> {
         Ok(self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM threads WHERE tid=?1)",

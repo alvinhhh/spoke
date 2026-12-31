@@ -100,6 +100,23 @@ pub struct InboxScan {
 }
 
 impl InboxScan {
+    /// A fresh poll can look past an unchanged group of equally dated rows.
+    /// A saved continuation already carries its own cutoff.
+    pub fn check_ties(oldest: Option<i64>) -> Self {
+        Self {
+            current: InboxWindow {
+                oldest,
+                check_unchanged: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    pub fn checked_ties(&self) -> bool {
+        self.current.tie_at.is_some()
+    }
+
     pub fn at_front(&self) -> bool {
         self.current.at_front()
     }
@@ -178,8 +195,20 @@ struct InboxWindow {
     // check must still accept older messages restored to a short Inbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tie_at: Option<i64>,
+    #[serde(skip)]
+    check_unchanged: bool,
     read: Vec<String>,
     next: Option<String>,
+}
+
+/// Cached bodies are an optimization, not a boundary for the listing.
+/// Only IDs in the previous window can tell us where to stop.
+type InboxCache<'a> = &'a dyn Fn(&[&str]) -> HashSet<String>;
+
+struct InboxPage<'a> {
+    known: &'a [String],
+    window: &'a mut InboxWindow,
+    cached: InboxCache<'a>,
 }
 
 impl InboxWindow {
@@ -213,6 +242,16 @@ impl InboxWindow {
         }
     }
 
+    // New arrivals can push the previous page edge past the first page.
+    // During a periodic check, cover that earlier boundary as well.
+    fn probe_floor(&self, edge: i64) -> i64 {
+        if self.check_unchanged {
+            self.oldest.map_or(edge, |at| at.min(edge))
+        } else {
+            edge
+        }
+    }
+
     fn select(
         &mut self,
         ids: &mut Vec<&str>,
@@ -220,6 +259,7 @@ impl InboxWindow {
         known: &[String],
         next: Option<&str>,
         limit: usize,
+        cached: InboxCache<'_>,
     ) {
         let previous: HashSet<_> = known.iter().map(String::as_str).collect();
         let date = |id: &str| listed[id].and_then(received_at);
@@ -235,12 +275,14 @@ impl InboxWindow {
             // time. Graph can return fewer or more rows than requested.
             let edge = ids.len().min(width.max(index + 1));
             if (next.is_some() || ids.len() > edge)
-                && let Some(at) = date(ids[index])
-                && date(ids[edge - 1]) == Some(at)
-                && (!self.at_front() || ids[..edge].iter().any(|id| !previous.contains(id)))
+                && let Some(at) = date(ids[edge - 1])
+                && (self.check_unchanged
+                    || (date(ids[index]) == Some(at)
+                        && (!self.at_front()
+                            || ids[..edge].iter().any(|id| !previous.contains(id)))))
                 && at <= OffsetDateTime::now_utc().unix_timestamp()
             {
-                self.tie_at = Some(at);
+                self.tie_at = Some(self.probe_floor(at));
             } else {
                 overlap = true;
                 // Don't download history on every unchanged front check.
@@ -287,6 +329,10 @@ impl InboxWindow {
         }
         let read: HashSet<_> = self.read.iter().map(String::as_str).collect();
         ids.retain(|id| !previous.contains(id) && !read.contains(id));
+        if self.tie_at.is_some() && !ids.is_empty() {
+            let stored = cached(ids);
+            ids.retain(|id| !stored.contains(*id));
+        }
         if ids.len() > limit {
             // Read the same listing again, skipping committed bodies.
             ids.truncate(limit);
@@ -298,6 +344,17 @@ impl InboxWindow {
             } else {
                 next.map(str::to_owned)
             };
+            // A fast check can stop at a known row on a later page. Until
+            // then, a concurrent arrival check must use the actual front,
+            // leaving the intervening messages for this walk to read.
+            if self.next.is_none()
+                && let (Some(previous), Some(front)) = (self.oldest, self.front_oldest)
+                && self
+                    .tie_at
+                    .map_or(next.is_some() && overlap, |at| at > previous)
+            {
+                self.front_oldest = Some(previous.min(front));
+            }
         }
     }
 }
@@ -902,7 +959,7 @@ impl<T: Transport> Client<T> {
         next: Option<&str>,
         listing: Listing,
         limit: u16,
-        head_cache: Option<(&[String], &mut InboxWindow)>,
+        head_cache: Option<InboxPage<'_>>,
     ) -> Result<(Page, usize)> {
         let delta = matches!(listing, Listing::Delta(_) | Listing::DeltaContinuation);
         let head_rows = head_cache.as_ref().map(|_| INBOX_HEAD_ROWS);
@@ -953,12 +1010,19 @@ impl<T: Transport> Client<T> {
         let mut ids = Vec::new();
         // Resolve duplicate revisions before looking for a boundary.
         let mut rows = items.iter();
+        let mut stable_at = head_cache.as_ref().and_then(|cache| cache.window.tie_at);
         let reverse = delta && head_cache.is_none();
         while let Some(item) = if reverse {
             rows.next_back()
         } else {
             rows.next()
         } {
+            if let Some(at) = stable_at
+                && received_at(item).is_some_and(|time| time < at)
+            {
+                page.next = None;
+                break;
+            }
             let id = required(item, "id")?;
             // Page order cannot settle conflicting revisions or removals.
             listed
@@ -972,25 +1036,35 @@ impl<T: Transport> Client<T> {
                     ids.push(id);
                     Some(item)
                 });
-            // An unchanged window cannot use any extra rows. Ignore malformed
-            // history outside it, just as if Graph honored the page size.
-            if items.len() > usize::from(INBOX_HEAD_ROWS)
-                && ids.len() == usize::from(INBOX_HEAD_ROWS)
-                && let Some((known, window)) = &head_cache
-                && window.at_front()
-                && window.tie_at.is_none()
-                && ids.iter().all(|id| known.iter().any(|old| id == old))
+            // Count distinct IDs, since repeated revisions can move the page
+            // edge. Ignore unrelated history beyond an unchanged window.
+            if ids.len() == usize::from(INBOX_HEAD_ROWS)
+                && !rows.as_slice().is_empty()
+                && let Some(cache) = &head_cache
+                && cache.window.at_front()
+                && cache.window.tie_at.is_none()
+                && ids.iter().all(|id| cache.known.iter().any(|old| id == old))
             {
-                break;
+                if !cache.window.check_unchanged {
+                    break;
+                }
+                stable_at = ids
+                    .last()
+                    .and_then(|id| listed[id].and_then(received_at))
+                    .map(|at| cache.window.probe_floor(at));
+                if stable_at.is_none() {
+                    break;
+                }
             }
         }
-        if let Some((known, scan)) = head_cache {
-            scan.select(
+        if let Some(cache) = head_cache {
+            cache.window.select(
                 &mut ids,
                 &listed,
-                known,
+                cache.known,
                 page.next.as_deref(),
                 usize::from(limit),
+                cache.cached,
             );
         }
         let current_item = |id: &str| {
@@ -1082,6 +1156,17 @@ impl<T: Transport> Client<T> {
         resume: Option<&InboxScan>,
         limit: u16,
     ) -> Result<(Page, InboxScan)> {
+        self.graph_inbox_batch_cached(known, oldest, resume, limit, &|_| HashSet::new())
+    }
+
+    pub fn graph_inbox_batch_cached(
+        &self,
+        known: &[String],
+        oldest: Option<i64>,
+        resume: Option<&InboxScan>,
+        limit: u16,
+        cached: InboxCache<'_>,
+    ) -> Result<(Page, InboxScan)> {
         if self.account.provider != Provider::Graph {
             return Err(Error::Unsupported);
         }
@@ -1092,7 +1177,7 @@ impl<T: Transport> Client<T> {
             },
             ..Default::default()
         });
-        let page = self.inbox_window(known, &mut scan.current, limit)?;
+        let page = self.inbox_window(known, &mut scan.current, limit, cached)?;
         scan.rechecked = false;
         Ok((page, scan))
     }
@@ -1104,6 +1189,16 @@ impl<T: Transport> Client<T> {
         due: bool,
         limit: u16,
     ) -> Result<(Page, InboxScan)> {
+        self.graph_inbox_arrivals_cached(saved, due, limit, &|_| HashSet::new())
+    }
+
+    pub fn graph_inbox_arrivals_cached(
+        &self,
+        saved: &InboxScan,
+        due: bool,
+        limit: u16,
+        cached: InboxCache<'_>,
+    ) -> Result<(Page, InboxScan)> {
         let mut scan = saved.clone();
         let mut front = scan.arrivals.take().unwrap_or_else(|| scan.current.above());
         // A second burst can itself span pages. A due check must still see
@@ -1111,7 +1206,7 @@ impl<T: Transport> Client<T> {
         let page = if due && !front.at_front() {
             let mut latest = front.above();
             latest.read = std::mem::take(&mut scan.prefetched);
-            let page = self.inbox_window(&front.newest, &mut latest, limit)?;
+            let page = self.inbox_window(&front.newest, &mut latest, limit, cached)?;
             if latest.pending() {
                 scan.prefetched = latest.committed_front();
             } else {
@@ -1119,7 +1214,7 @@ impl<T: Transport> Client<T> {
             }
             page
         } else {
-            self.inbox_window(&scan.current.newest, &mut front, limit)?
+            self.inbox_window(&scan.current.newest, &mut front, limit, cached)?
         };
         if front.pending() {
             scan.arrivals = Some(front);
@@ -1132,14 +1227,24 @@ impl<T: Transport> Client<T> {
         Ok((page, scan))
     }
 
-    fn inbox_window(&self, known: &[String], window: &mut InboxWindow, limit: u16) -> Result<Page> {
+    fn inbox_window(
+        &self,
+        known: &[String],
+        window: &mut InboxWindow,
+        limit: u16,
+        cached: InboxCache<'_>,
+    ) -> Result<Page> {
         let next = window.next.clone();
         let mut page = self.graph_delta_page(
             "inbox",
             None,
             next.as_deref(),
             limit.clamp(1, 100),
-            Some((known, window)),
+            Some(InboxPage {
+                known,
+                window,
+                cached,
+            }),
         )?;
         page.next = None;
         page.cursor = None;
@@ -1152,7 +1257,7 @@ impl<T: Transport> Client<T> {
         cursor: Option<&str>,
         next: Option<&str>,
         limit: u16,
-        head_cache: Option<(&[String], &mut InboxWindow)>,
+        head_cache: Option<InboxPage<'_>>,
     ) -> Result<Page> {
         let id = self.resolve_folder(folder)?;
         self.cache_folder(&id, &id)?;

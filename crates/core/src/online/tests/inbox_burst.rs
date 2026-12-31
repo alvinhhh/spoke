@@ -1322,8 +1322,12 @@ fn refresh_during_a_live_delta_does_not_walk_cached_history() {
 }
 
 fn paused_burst() -> (Fixture, Vec<Mail>) {
-    let mut f = Fixture::new(&[INBOX], &[]);
-    f.expect([holds(INBOX, &[])]);
+    paused_burst_above(&[])
+}
+
+fn paused_burst_above(known: &[&Mail]) -> (Fixture, Vec<Mail>) {
+    let mut f = Fixture::new(&[INBOX], known);
+    f.expect([holds(INBOX, known)]);
     f.settle();
     f.expect([get(delta(INBOX, "1"), partial(&[], skip(INBOX, "past0")))]);
     f.sync().unwrap();
@@ -1342,7 +1346,10 @@ fn paused_burst() -> (Fixture, Vec<Mail>) {
         } else {
             f.sync().unwrap();
         }
-        assert_eq!(f.mailbox(|m| m.count()).unwrap(), count);
+        assert_eq!(
+            f.mailbox(|m| m.count()).unwrap(),
+            known.len() as i64 + count
+        );
         f.expect([get(
             skip(INBOX, &format!("past{i}")),
             partial(&[], skip(INBOX, &format!("past{}", i + 1))),
@@ -1420,7 +1427,9 @@ fn a_live_delta_resumes_the_burst_after_an_expired_page() {
 
 #[test]
 fn a_live_delta_replays_only_the_pages_it_reached_before_a_lost_link() {
-    let (mut f, mut arrivals) = paused_burst();
+    let mut old = mail("old", DESK, "Earlier note", "Yesterday.");
+    old.at = "2026-11-01T08:00:00Z";
+    let (mut f, mut arrivals) = paused_burst_above(&[&old]);
     for i in 33..65 {
         let m = mail(&format!("new{i}"), DESK, "Arrival", "This morning.");
         f.know(&m);
@@ -1453,7 +1462,7 @@ fn a_live_delta_replays_only_the_pages_it_reached_before_a_lost_link() {
             ),
         );
     }
-    assert_eq!(f.mailbox(|m| m.count()).unwrap(), 64);
+    assert_eq!(f.mailbox(|m| m.count()).unwrap(), 1 + 64);
     let start = f.server().calls.len();
     for _ in 0..2 {
         advance(
@@ -1484,7 +1493,7 @@ fn a_live_delta_replays_only_the_pages_it_reached_before_a_lost_link() {
             partial(&[arrivals[64].state()], skip(INBOX, "cached")),
         ),
     );
-    assert_eq!(f.mailbox(|m| m.count()).unwrap(), 65);
+    assert_eq!(f.mailbox(|m| m.count()).unwrap(), 1 + 65);
     advance(
         &f,
         get(
@@ -1492,9 +1501,19 @@ fn a_live_delta_replays_only_the_pages_it_reached_before_a_lost_link() {
             partial(&first, skip(INBOX, "history")),
         ),
     );
+    // Every row so far has the same received time. Even a cached page
+    // can hide a tie. Stop on the first older cached row.
+    f.tune(|s| assert!(s.inbox_scan.is_some()));
+    advance(
+        &f,
+        get(
+            skip(INBOX, "history"),
+            partial(&[old.state()], skip(INBOX, "deeper")),
+        ),
+    );
     f.tune(|s| {
         assert!(s.inbox_scan.is_none());
-        assert!(s.front_pending);
+        assert!(s.inbox_gap);
         assert_eq!(s.streams[0].next, Some(skip(INBOX, &format!("past{past}"))));
     });
     assert_eq!(
@@ -1504,6 +1523,154 @@ fn a_live_delta_replays_only_the_pages_it_reached_before_a_lost_link() {
             .count(),
         1
     );
+}
+
+fn later_burst(f: &Fixture, n: usize) -> Vec<Value> {
+    (0..n)
+        .map(|i| {
+            let mut m = mail(&format!("later{i}"), DESK, "Later", "Just now.");
+            m.at = "2026-12-03T10:00:00Z";
+            f.know(&m);
+            m.state()
+        })
+        .collect()
+}
+
+// Every check still owes the saved delta a turn.
+fn check_and_advance(f: &Fixture, past: usize, step: Step, manual: bool) {
+    f.expect([
+        step,
+        get(
+            skip(INBOX, &format!("past{past}")),
+            partial(&[], skip(INBOX, &format!("past{}", past + 1))),
+        ),
+    ]);
+    if manual {
+        explicit_refresh(f).unwrap();
+    } else {
+        f.sync().unwrap();
+    }
+    f.sync().unwrap();
+    f.done();
+}
+
+#[test]
+fn a_cached_history_page_does_not_cancel_a_second_burst() {
+    for resumed_later in [false, true] {
+        let mut old = mail("old", DESK, "Older", "Cached.");
+        old.at = "2026-11-01T08:00:00Z";
+        let (mut f, mut first) = paused_burst_above(&[&old]);
+        let checked = now() - 60;
+        f.tune(|s| s.inbox_checked_at = Some(checked));
+        for i in 33..45 {
+            let m = mail(&format!("new{i}"), DESK, "Arrival", "This morning.");
+            f.know(&m);
+            first.push(m);
+        }
+        let tail: Vec<_> = first[32..].iter().map(Mail::state).collect();
+        let later = later_burst(&f, 33);
+        f.server().lookups = true;
+        for i in 0..3 {
+            check_and_advance(
+                &f,
+                3 + i * 2,
+                get(listing(INBOX), partial(&later[..32], skip(INBOX, "later"))),
+                i == 0,
+            );
+            let saved = if i < 2 {
+                get(skip(INBOX, "recent"), partial(&tail, skip(INBOX, "older")))
+            } else {
+                get(
+                    skip(INBOX, "older"),
+                    partial(&[old.state()], skip(INBOX, "history")),
+                )
+            };
+            check_and_advance(&f, 4 + i * 2, saved, false);
+        }
+        f.restart();
+        f.server().lookups = true;
+        assert_eq!(f.mailbox(|m| m.count()).unwrap(), 78);
+        if resumed_later {
+            f.tune(|s| s.last_inbox_check = now() - 60);
+            check_and_advance(
+                &f,
+                9,
+                get(listing(INBOX), partial(&later[..32], skip(INBOX, "later"))),
+                false,
+            );
+            f.restart();
+            f.server().lookups = true;
+        }
+        let past = if resumed_later { 10 } else { 9 };
+        check_and_advance(
+            &f,
+            past,
+            get(
+                skip(INBOX, "later"),
+                complete(&later[32..], delta(INBOX, "peek")),
+            ),
+            false,
+        );
+        assert_eq!(f.mailbox(|m| m.count()).unwrap(), 79);
+        f.tune(|s| {
+            assert_eq!(
+                s.streams[0].next,
+                Some(skip(INBOX, &format!("past{}", past + 1)))
+            );
+            assert_eq!(s.inbox_checked_at, Some(checked));
+            assert!(s.inbox_gap);
+            assert!(s.inbox_scan.is_none());
+        });
+    }
+}
+
+#[test]
+fn a_lost_link_still_reaches_the_gap_when_new_arrivals_shift_a_cached_page() {
+    let (mut f, first) = paused_burst();
+    check_and_advance(
+        &f,
+        3,
+        step(
+            Method::GET,
+            skip(INBOX, "recent"),
+            error(410, "SyncStateNotFound"),
+        ),
+        false,
+    );
+    f.restart();
+    let later = later_burst(&f, 32);
+    for i in 4..7 {
+        check_and_advance(
+            &f,
+            i,
+            get(listing(INBOX), partial(&later, skip(INBOX, "second"))),
+            false,
+        );
+    }
+    let cached: Vec<_> = first[..32].iter().map(Mail::state).collect();
+    check_and_advance(
+        &f,
+        7,
+        get(
+            skip(INBOX, "second"),
+            partial(&cached, skip(INBOX, "third")),
+        ),
+        false,
+    );
+    f.restart();
+    f.server().lookups = true;
+    assert_eq!(f.mailbox(|m| m.count()).unwrap(), 64);
+    check_and_advance(
+        &f,
+        8,
+        get(
+            skip(INBOX, "third"),
+            complete(&[first[32].state()], delta(INBOX, "peek")),
+        ),
+        false,
+    );
+    assert_eq!(f.mailbox(|m| m.count()).unwrap(), 65);
+    f.tune(|s| assert_eq!(s.streams[0].next, Some(skip(INBOX, "past9"))));
 }
 
 #[test]
@@ -1710,4 +1877,66 @@ fn explicit_inbox_refresh_preserves_gap_retries_across_restarts() {
         assert!(s.inbox_scan.as_ref().unwrap().1.at_front());
         assert_eq!(s.streams[0].next, Some(skip(INBOX, "old3")));
     });
+}
+
+#[test]
+fn relisting_an_expired_inbox_cannot_certify_a_gap_from_an_earlier_refresh() {
+    let newest = mail("newest", DESK, "Latest", "Already here.");
+    let mut missed = mail("missing", DESK, "Earlier", "New to this device.");
+    missed.at = "2026-11-01T08:00:00Z";
+    let mut f = Fixture::new(&[INBOX], &[&newest]);
+    f.know(&missed);
+    f.expect([holds(INBOX, &[&newest])]);
+    f.settle();
+    f.expect([get(delta(INBOX, "1"), partial(&[], skip(INBOX, "more")))]);
+    f.sync().unwrap();
+    let earlier = now() - 60;
+    f.tune(|s| s.inbox_checked_at = Some(earlier));
+    let top = || {
+        get(
+            listing(INBOX),
+            partial(&[newest.state()], skip(INBOX, "old")),
+        )
+    };
+    f.expect([top()]);
+    explicit_refresh(&f).unwrap();
+    f.tune(|s| assert!(s.inbox_gap));
+
+    f.expect([step(
+        Method::GET,
+        skip(INBOX, "more"),
+        error(410, "SyncStateNotFound"),
+    )]);
+    assert_eq!(f.sync().unwrap()["recovering"], true);
+    f.restart();
+    f.expect([top()]);
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(f.status()["inboxCheckedAt"], earlier);
+    // The new listing only saw the cached first row. A tap can show
+    // fresher messages, but cannot yet confirm the rest of the gap.
+    f.restart();
+    f.expect([top()]);
+    explicit_refresh(&f).unwrap();
+    assert_eq!(f.status()["inboxCheckedAt"], earlier);
+    f.expect([
+        get(
+            skip(INBOX, "old"),
+            complete(&[missed.state()], delta(INBOX, "2")),
+        ),
+        get(missed.path(), missed.state()),
+    ]);
+    f.sync().unwrap();
+    assert_eq!(f.mailbox(|m| m.count()).unwrap(), 2);
+    // The follow-up can itself be paged. It must not make the next
+    // check wait for a single-page response on a busy mailbox.
+    f.expect([
+        get(delta(INBOX, "2"), partial(&[], skip(INBOX, "last"))),
+        get(skip(INBOX, "last"), complete(&[], delta(INBOX, "3"))),
+    ]);
+    f.sync().unwrap();
+    assert_eq!(f.status()["inboxCheckedAt"], earlier);
+    f.sync().unwrap();
+    f.done();
+    assert!(f.status()["inboxCheckedAt"].as_i64().unwrap() > earlier);
 }

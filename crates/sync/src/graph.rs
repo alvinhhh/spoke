@@ -142,14 +142,19 @@ impl InboxScan {
         self.current.pending()
     }
 
-    /// The next link leads beyond a page we finished for the first time.
-    /// A parallel front check or replay can yield no new messages while the
-    /// gap that prompted the walk is still ahead.
+    /// A page of cached mail can end an unanchored check, but only after
+    /// we have passed the gap that prompted a replay. Rows with the same
+    /// receive time can appear on either side of a page break.
     pub fn advanced_past_replay(&self) -> bool {
+        let walk = &self.current;
         !self.rechecked
-            && self.current.next.is_some()
-            && self.current.read.is_empty()
-            && self.current.pages > self.current.replay_through
+            && walk.oldest.is_none()
+            && walk.next.is_some()
+            && walk.read.is_empty()
+            && match (walk.replay_before, walk.reached) {
+                (Some(edge), Some(at)) => at < edge,
+                _ => walk.pages > walk.replay_through,
+            }
     }
 
     pub fn take_arrivals(&mut self) -> Option<Self> {
@@ -188,6 +193,9 @@ impl InboxScan {
         }
         read.append(&mut self.prefetched);
         self.current.read = read;
+        // New mail can push the same gap several pages deeper during a
+        // replay. Keep the oldest point reached even across repeated resets.
+        self.current.replay_before = self.current.reached;
         // Scans saved before we counted pages still have their first link.
         let covered = self
             .current
@@ -214,7 +222,11 @@ struct InboxWindow {
     tie_at: Option<i64>,
     #[serde(skip)]
     check_unchanged: bool,
-    // Track only the depth reached, never a growing list of bodies or links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reached: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    replay_before: Option<i64>,
+    // Fall back to page depth for undated rows and older saved walks.
     #[serde(default)]
     pages: u32,
     #[serde(default)]
@@ -350,6 +362,15 @@ impl InboxWindow {
             if self.newest.len() < usize::from(INBOX_HEAD_ROWS) && self.front_oldest.is_some() {
                 self.front_oldest = self.oldest;
             }
+        }
+        // Record the listing edge before filtering committed bodies.
+        // Only an unanchored walk needs this extra stop condition.
+        if self.oldest.is_none()
+            && let Some(at) = ids.last().and_then(|id| date(id))
+            && at > 0
+            && at <= OffsetDateTime::now_utc().unix_timestamp()
+        {
+            self.reached = Some(self.reached.map_or(at, |previous| previous.min(at)));
         }
         // Bound the skip list even when the front keeps changing.
         if !self.read.is_empty() {

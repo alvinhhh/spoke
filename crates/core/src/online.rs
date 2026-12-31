@@ -108,6 +108,10 @@ struct SyncState {
     /// The OS can stop a wake before the front request returns a page.
     #[serde(default)]
     front_pending: bool,
+    /// A cached page ended the front check without closing a gap. Keep
+    /// this with the mailbox, since the next scan or delta may expire.
+    #[serde(default)]
+    inbox_gap: bool,
     #[serde(default)]
     head_failures: u8,
     /// A successful continuation says nothing about a failing body in the
@@ -1097,17 +1101,20 @@ impl Engine {
                 // Leave history to the initial import. For an established
                 // Inbox, follow new arrivals until a whole page is cached.
                 // Neither case proves the next delta has no more arrivals.
-                cursor.front_pending = true;
-                cursor.inbox_scan = None;
+                cursor.inbox_gap = true;
+                cursor.inbox_scan = scan.take_arrivals().map(|newer| (checked, newer));
             } else if scan.pending() {
                 cursor.inbox_scan = Some((checked, scan));
             } else {
-                cursor.inbox_checked_at = Some(checked);
-                if scan.checked_ties() {
-                    cursor.inbox_ties_checked = Some(clock);
-                }
                 cursor.inbox_scan = scan.take_arrivals().map(|newer| (checked, newer));
-                (cursor.inbox_head, cursor.inbox_oldest) = scan.boundary();
+                // Finishing newer arrivals does not fill an older unverified gap.
+                if !cursor.inbox_gap {
+                    cursor.inbox_checked_at = Some(checked);
+                    if scan.checked_ties() {
+                        cursor.inbox_ties_checked = Some(clock);
+                    }
+                    (cursor.inbox_head, cursor.inbox_oldest) = scan.boundary();
+                }
             }
             let mut state = self.lock()?;
             check(cancel)?;
@@ -1264,7 +1271,7 @@ impl Engine {
             cursor.last_inbox_check = now();
         }
         // Only successful pages and handled errors save this new state.
-        stream.pending_since = None;
+        let confirming = stream.pending_since.take().is_some();
         let page = match fetched {
             Ok(p) => p,
             Err(Remote::Expired) if reading_history && stream.next.is_some() => {
@@ -1283,6 +1290,12 @@ impl Engine {
                 cursor.gmail_history = None;
                 let stream = &mut cursor.streams[i];
                 let scope = graph.then(|| stream.folder.clone());
+                if graph && stream.folder == "inbox" {
+                    // The relist replaces any saved scan. Its first page
+                    // alone cannot vouch for mail just beyond that scan.
+                    cursor.inbox_gap |=
+                        confirming || cursor.inbox_scan.is_some() || cursor.front_pending;
+                }
                 stream.change_started =
                     relist_start(stream.change_started, stream.cursor.is_some(), now());
                 stream.cursor = None;
@@ -1344,17 +1357,21 @@ impl Engine {
         if stream.folder == "inbox"
             && stream.next.is_some()
             && page.next.is_none()
-            && (cursor.inbox_scan.is_some() || cursor.front_pending)
+            && (cursor.inbox_scan.is_some() || cursor.front_pending || cursor.inbox_gap)
         {
             stream.pending_since = Some(now());
+            // This anchor covers the old gap. The next change feed only
+            // owes one fresh check, even if it also takes several pages.
+            cursor.inbox_gap = false;
         }
         let checked = if stream.cursor.is_some() {
             page.next.is_none() && stream.pending_since.is_none()
         } else {
-            stream.next.is_none()
+            stream.next.is_none() && (!cursor.inbox_gap || page.next.is_none())
         };
         if checked && (stream.folder == "inbox" || a.provider == Provider::Gmail) {
             cursor.inbox_checked_at = Some(now());
+            cursor.inbox_gap = false;
         }
         if stream.folder == "inbox" {
             cursor.resume_import = false;

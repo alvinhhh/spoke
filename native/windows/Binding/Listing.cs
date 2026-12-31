@@ -58,6 +58,13 @@ public static class Timeline
         return at > after ? at : null;
     }
 
+    // Grouping solely by date would put a recent related result above an older literal hit.
+    public static string MailHeading(DateTime? at, DateTime today, CultureInfo culture, bool related)
+    {
+        var heading = at is DateTime date ? Heading(date, today, culture) : "Unknown date";
+        return related ? "Related · " + heading : heading;
+    }
+
     public static string Heading(DateTime at, DateTime today, CultureInfo culture)
     {
         int days = Age(at, today);

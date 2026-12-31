@@ -185,14 +185,12 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
                         maxLines = lines + 1, overflow = TextOverflow.Ellipsis)
                 }
             }
-            if (related && stack) Text("Related", style = type.labelMedium, color = MaterialTheme.colorScheme.primary)
             if (stack) {
                 Text(detail, style = subjectStyle, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 snippet()
             }
             HStack(Modifier.fillMaxWidth(), gap, Alignment.CenterVertically) {
                 // A send time must stay whole beside the account, even in a narrow window.
-                if (related && !stack) Text("Related", style = type.labelMedium, color = MaterialTheme.colorScheme.primary)
                 if (!stack) Rest(detail, subjectStyle, lines = if (vm.place == Place.Outbox) Int.MAX_VALUE else lines)
                 if (queuedReply && !stack) queued()
                 if (files) Icon(Symbols.Attach, null, Modifier.size(15.dp), tint = quiet)

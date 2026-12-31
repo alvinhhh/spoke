@@ -144,6 +144,12 @@ internal static class PaletteTests
             "check equal timestamps and stop after the missing thread");
         var repeats = new SelectionWindow([Item(1, 100), Item(2, 99)], false);
         That(repeats.NeedsMore([Item(3, 150)]) && !repeats.NeedsMore([Item(3, 150)]), "stop on a repeated page");
+        var related = Item(3, 150) with { Related = true };
+        var mixed = new SelectionWindow([Item(1, 100), related], false);
+        That(mixed.NeedsMore([Item(1, 100), Item(2, 99)]) && !mixed.NeedsMore([related]),
+            "a newer related selection can follow an older literal result");
+        That(!new SelectionWindow([Item(1, 100)], false).NeedsMore([related]),
+            "stop looking for a missing literal result once related results begin");
         var reminders = new SelectionWindow([Item(1, 100, 10), Item(2, 101, 20)], true);
         That(reminders.NeedsMore([Item(1, 100, 10)]) && !reminders.NeedsMore([Item(3, 101, 30)]),
             "follow-ups are ordered by due time");

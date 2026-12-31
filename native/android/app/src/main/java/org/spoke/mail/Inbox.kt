@@ -56,6 +56,13 @@ internal val Row.listSender: String get() = followUp?.recipient?.takeIf { it.isN
 private val Row.itemKey: Any get() = arrayListOf(accountId, threadId)
 private fun sectionKey(title: String): Any = "section $title"
 
+// The timeline starts again after the last literal hit. Combining both
+// "Today" groups would move some related results ahead of exact matches.
+internal fun Clock.inboxSections(rows: List<Row>, now: Long) = rows.groupBy { row ->
+    val date = row.followUp?.section(now) ?: place(row.at, now).first
+    if (row.related) "Related · $date" else date
+}
+
 /** Keep the first visible thread in view when Undo puts it back above its replacement. */
 internal class HeldPlace(private val list: LazyListState) {
     private data class Spot(val key: Any, val offset: Int)
@@ -176,7 +183,7 @@ internal class HeldPlace(private val list: LazyListState) {
                              choosingSender: Boolean, chooseSender: () -> Unit) {
     val rows = vm.page?.rows.orEmpty()
     val now = vm.minute
-    val sections = remember(rows, clock, now) { rows.groupBy { it.followUp?.section(now) ?: clock.place(it.at, now).first } }
+    val sections = remember(rows, clock, now) { clock.inboxSections(rows, now) }
     val items = remember(sections) { sections.flatMap { (title, group) -> listOf(sectionKey(title)) + group.map { it.itemKey } } }
     val notes = vm.notes()
     val lead = (if (notes.isNotEmpty()) 1 else 0) + if (vm.terms.isNotEmpty()) 1 else 0
@@ -209,7 +216,7 @@ internal class HeldPlace(private val list: LazyListState) {
         }) { direction ->
             val visible = visibleKeys()
             val current = vm.opened ?: cursor?.takeIf { it in visible }
-            val next = adjacentMail(sections.values, notes.isNotEmpty(), current, visible.firstOrNull(), direction)
+            val next = adjacentMail(sections.values, lead, current, visible.firstOrNull(), direction)
                 ?: return@MailKeys false
             focus.clearFocus()
             if (vm.opened == null) {

@@ -145,7 +145,7 @@ extension InboxDateGroup {
             let id = section(rows[start])
             var end = start + 1
             while end < rows.endIndex && section(rows[end]) <= id { end += 1 }
-            groups.append(Self(id: id, rows: rows[start..<end]))
+            groups.append(Self(day: id, rows: rows[start..<end]))
             start = end
         }
         return groups

@@ -2,6 +2,26 @@ import XCTest
 @testable import Spoke
 
 final class SearchFilterTests: XCTestCase {
+    func testRelatedResultsRestartTheTimelineWithDistinctHeadings() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let now: Int64 = 1_800_000_000
+        func row(_ id: String, _ at: Int64, related: Bool = false) -> MailRow {
+            MailRow(accountId: "work", threadId: id, sender: "Theo", subject: id,
+                    preview: "", at: at, unread: true, starred: false, count: 1,
+                    hasAttachments: false, category: "", reason: "", folder: "inbox", related: related)
+        }
+        let rows = [row("a", now - 15), row("b", now - 86_400), row("c", now, related: true),
+                    row("d", now - 60, related: true), row("e", now - 86_400, related: true)]
+        let groups = InboxDateGroup.group(rows, calendar: calendar)
+        XCTAssertEqual(groups.map { $0.rows.count }, [1, 1, 2, 1])
+        XCTAssertEqual(Set(groups.map(\.id)).count, groups.count)
+        XCTAssertEqual(groups.flatMap(\.rows), rows)
+        let date = Date(timeIntervalSince1970: Double(now))
+        XCTAssertEqual(groups.compactMap { $0.rows.first?.dayName(at: date, calendar: calendar) },
+                       ["Today", "Yesterday", "Related · Today", "Related · Yesterday"])
+    }
+
     @MainActor
     func testRefreshKeepsANewerRelatedResultBehindOlderLiteralMatches() async throws {
         let ordinary = (1...60).map { index in

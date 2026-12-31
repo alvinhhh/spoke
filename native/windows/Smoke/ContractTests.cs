@@ -466,6 +466,10 @@ internal static class ContractTests
         That(Timeline.Local(-86400, english)?.Year == 1969, "A valid date can predate the Unix epoch");
         var today = new DateTime(2026, 12, 24, 15, 0, 0);
         string Heading(DateTime at, CultureInfo? culture = null) => Timeline.Heading(at, today, culture ?? english);
+        That(Timeline.MailHeading(today, today, english, false) == "Today" &&
+            Timeline.MailHeading(today, today, english, true) == "Related · Today" &&
+            Timeline.MailHeading(null, today, english, true) == "Related · Unknown date",
+            "related results have distinct date headings");
         That(Heading(today) == "Today" && Heading(today.Date) == "Today" && Heading(today.AddHours(9.5)) == "Today", "Today, also for a clock that runs ahead");
         That(Heading(today.Date.AddMinutes(-1)) == "Yesterday", "The heading follows the calendar day and not 24 hours");
         That(Heading(today.AddDays(-2)) == "Tuesday" && Heading(today.AddDays(-6)) == "Friday", "The past week by name");

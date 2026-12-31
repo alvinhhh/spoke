@@ -191,14 +191,14 @@ internal sealed record LoadedSelection(int Loaded, ThreadKey[] Keys)
 internal sealed class SelectionWindow
 {
     private readonly bool followUps;
-    private readonly Dictionary<ThreadKey, long> pending = [];
+    private readonly Dictionary<ThreadKey, (long At, bool Related)> pending = [];
     private readonly HashSet<ThreadKey> boundaries = [];
 
     public SelectionWindow(IEnumerable<Row> selected, bool followUps)
     {
         this.followUps = followUps;
         foreach (var row in selected)
-            pending[row.Key] = followUps ? row.FollowUp?.Due ?? 0 : row.At;
+            pending[row.Key] = (followUps ? row.FollowUp?.Due ?? 0 : row.At, row.Related);
     }
 
     public bool NeedsMore(Row[] rows)
@@ -207,9 +207,8 @@ internal sealed class SelectionWindow
         foreach (var row in rows) pending.Remove(row.Key);
         var last = rows[^1];
         if (pending.Count == 0 || !boundaries.Add(last.Key)) return false;
-        return followUps
-            ? last.FollowUp is { } next && pending.Values.Any(due => due >= next.Due)
-            : pending.Values.Any(at => at <= last.At);
+        if (followUps) return last.FollowUp is { } next && pending.Values.Any(item => item.At >= next.Due);
+        return pending.Values.Any(item => item.Related != last.Related ? item.Related : item.At <= last.At);
     }
 
     // Done can shrink the last page, even to an empty inbox. Make room for

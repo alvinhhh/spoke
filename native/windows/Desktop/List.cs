@@ -730,13 +730,13 @@ internal sealed partial class Workspace
                     continue;
                 }
                 var at = Timeline.Local(row.At, culture);
-                var heading = at is DateTime date ? Timeline.Heading(date, today, culture) : "Unknown date";
+                var heading = Timeline.MailHeading(at, today, culture, row.Related);
                 var time = at is DateTime sent ? Timeline.Time(sent, today, culture) : "";
                 var match = row.SearchMatch is { Informative: true } found ? found : null;
                 // A passage from the latest message takes the place of its preview. An older one goes below it.
                 var preview = match == null || match.ShowsLatest(row) ? Flat(row.Preview) : "";
                 entries.Add(new(row, (row.AccountId, row.ThreadId), row.Key, heading, Flat(row.Sender),
-                    (row.Related ? "Related · " : "") + (row.HasDraft ? "Draft · " : "") + Named(row.Subject), preview, time,
+                    (row.HasDraft ? "Draft · " : "") + Named(row.Subject), preview, time,
                     row.Unread, row.Starred, row.HasAttachments, Match: match, Context: match?.Context(today, culture) ?? ""));
             }
             // Rescheduling can move the selected conversation past the last loaded page.

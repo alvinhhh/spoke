@@ -445,13 +445,12 @@ struct ConversationLine {
                     context.clip(to: CGRect(x: 0, y: bounds.minY, width: max(0, visibleEnd), height: bounds.height))
                 }
             }
-            func badge(_ label: String) {
+            if row.hasDraft == true {
+                let label = "Draft"
                 let width = ceil((label as NSString).size(withAttributes: [.font: Self.draft]).width)
                 text(label, start, min(width, right - start), Self.draft, NSColor(MailColor.accent))
                 start += width + 7
             }
-            if row.related == true { badge("Related") }
-            if row.hasDraft == true { badge("Draft") }
             let available = max(0, right - start)
             let subject = row.subject.isEmpty ? "(No subject)" : row.subject
             let subjectFont = row.unread ? Self.strong : Self.subject

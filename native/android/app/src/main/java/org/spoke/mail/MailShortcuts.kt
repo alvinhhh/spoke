@@ -286,10 +286,10 @@ internal fun Mailbox.mailShortcut(code: Int, host: SnackbarHostState, chooseSend
     }
 }
 
-/** Include the notes and section headers in the scroll position, never in the conversation order. */
-internal fun adjacentMail(sections: Collection<List<Row>>, notes: Boolean, current: ThreadKey?,
+/** Count the search tools, notes and section headings when scrolling to a conversation. */
+internal fun adjacentMail(sections: Collection<List<Row>>, lead: Int, current: ThreadKey?,
                           firstVisible: ThreadKey?, direction: Int): IndexedValue<Row>? {
-    var index = if (notes) 1 else 0
+    var index = lead
     var previous: IndexedValue<Row>? = null
     for (section in sections) {
         index++

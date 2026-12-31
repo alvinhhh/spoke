@@ -52,7 +52,7 @@ Open **Settings → Shortcuts** on Mac. Search by action or key. In the inbox, *
 
 Press **⌘ K** on Mac or iPad, or **Ctrl K** on Windows or Android, to find a command. On Android, you can also tap **More → Commands**. Press **/** to search mail.
 
-In source builds, search for `pictures` and choose **Related** to find messages that say “photos” or “images.” If there are no matches, choose **Try related results** when offered. On Windows, open **Search filters → Include related results**. You can also type `is:related from:theo pictures`. Ordinary matches come first. Each additional conversation has a **Related** label and shows the words that matched when a preview is available.
+In source builds, search for `pictures` and choose **Related** to find messages that say “photos” or “images.” If there are no matches, choose **Try related results** when offered. On Windows, open **Search filters → Include related results**. You can also type `is:related from:theo pictures`. Ordinary matches come first. Other matches appear under headings such as **Related · Today**, with the matching words highlighted when a preview is available.
 
 The English vocabulary works offline. Quoted phrases, sender names in `from:`, dates and other filters keep their usual meaning. For example, `is:related "flight" receipts` can find a flight invoice while keeping “flight” literal.
 

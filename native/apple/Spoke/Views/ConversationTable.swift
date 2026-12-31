@@ -23,22 +23,29 @@ extension MailRow {
     }
 
     func dayName(at now: Date, calendar c: Calendar = .current, locale: Locale = .autoupdatingCurrent) -> String {
-        if c.isDate(date, inSameDayAs: now) { return "Today" }
+        let prefix = related == true ? "Related · " : ""
+        if c.isDate(date, inSameDayAs: now) { return prefix + "Today" }
         if let yesterday = c.date(byAdding: .day, value: -1, to: now), c.isDate(date, inSameDayAs: yesterday) {
-            return "Yesterday"
+            return prefix + "Yesterday"
         }
         if c.isDate(date, equalTo: now, toGranularity: .year) {
-            return date.formatted(.dateTime.locale(locale).weekday(.wide).month(.abbreviated).day())
+            return prefix + date.formatted(.dateTime.locale(locale).weekday(.wide).month(.abbreviated).day())
         }
-        return date.formatted(.dateTime.locale(locale).year().month(.abbreviated).day())
+        return prefix + date.formatted(.dateTime.locale(locale).year().month(.abbreviated).day())
     }
 }
 
 /// Groups are slices of the page in its original order. Use local day boundaries,
 /// including daylight saving changes, without copying or sorting the mail.
 struct InboxDateGroup: Identifiable {
-    let id: Date
+    // A search can visit the same date twice, once for each kind of match.
+    struct ID: Hashable {
+        let day: Date
+        let related: Bool
+    }
+    let day: Date
     let rows: ArraySlice<MailRow>
+    var id: ID { ID(day: day, related: rows.first?.related == true) }
 
     static func group(_ rows: [MailRow], calendar: Calendar = .current, now: Date = Date()) -> [Self] {
         if rows.first?.followUp != nil { return followUps(rows, calendar: calendar, now: now) }
@@ -46,9 +53,10 @@ struct InboxDateGroup: Identifiable {
         var start = rows.startIndex
         while start < rows.endIndex {
             let day = calendar.startOfDay(for: rows[start].date)
+            let related = rows[start].related == true
             var end = start + 1
-            while end < rows.endIndex && rows[end].date >= day { end += 1 }
-            groups.append(Self(id: day, rows: rows[start..<end]))
+            while end < rows.endIndex && (rows[end].related == true) == related && rows[end].date >= day { end += 1 }
+            groups.append(Self(day: day, rows: rows[start..<end]))
             start = end
         }
         return groups
@@ -481,7 +489,7 @@ private final class InboxScroll: NSScrollView {
     private var displayedLayout: InboxLayout?
     private var rows = [MailKey: InboxRow]()
     private var waitingRows = [InboxRow]()
-    private var headings = [Date: NSHostingView<DayHeading>]()
+    private var headings = [InboxDateGroup.ID: NSHostingView<DayHeading>]()
     private var footer: NSHostingView<InboxFooter>?
     private var lastVisible: MailKey?
     private var renderedBounds: NSRect?

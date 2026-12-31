@@ -608,12 +608,28 @@ class MailShortcutsTest {
         val a = rows.first()
         val b = rows[1]
         val sections = listOf(listOf(a), listOf(b))
-        assertEquals(IndexedValue(2, a), adjacentMail(sections, true, null, a.key, 1))
-        assertEquals(IndexedValue(4, b), adjacentMail(sections, true, a.key, a.key, 1))
-        assertEquals(IndexedValue(1, a), adjacentMail(sections, false, b.key, b.key, -1))
-        assertNull(adjacentMail(sections, true, a.key, a.key, -1))
-        assertNull(adjacentMail(sections, true, b.key, b.key, 1))
-        assertNull(adjacentMail(sections, true, ThreadKey("other", a.threadId), a.key, 1))
+        assertEquals(IndexedValue(2, a), adjacentMail(sections, 1, null, a.key, 1))
+        assertEquals(IndexedValue(4, b), adjacentMail(sections, 1, a.key, a.key, 1))
+        assertEquals(IndexedValue(1, a), adjacentMail(sections, 0, b.key, b.key, -1))
+        assertNull(adjacentMail(sections, 1, a.key, a.key, -1))
+        assertNull(adjacentMail(sections, 1, b.key, b.key, 1))
+        assertNull(adjacentMail(sections, 1, ThreadKey("other", a.threadId), a.key, 1))
+    }
+
+    @Test fun relatedResultsKeepTheirPlaceAcrossDaysAndKeyboardNavigation() = runTest {
+        val host = testHost()
+        host.fake.install()
+        val first = mail(host).page!!.rows.first()
+        val clock = Clock(java.time.ZoneOffset.UTC, java.util.Locale.US, true) { it }
+        val now = 1_800_000_000L
+        val today = first.copy(at = now - 15)
+        val yesterday = first.copy(at = now - 86400, threadId = "older")
+        val related = first.copy(at = now, threadId = "newer", related = true)
+        val rows = listOf(today, yesterday, related)
+        val groups = clock.inboxSections(rows, now)
+        assertEquals(listOf("Today", "Yesterday", "Related · Today"), groups.keys.toList())
+        assertEquals(rows, groups.values.flatten())
+        assertEquals(IndexedValue(7, related), adjacentMail(groups.values, 2, yesterday.key, today.key, 1))
     }
 }
 

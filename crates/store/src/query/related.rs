@@ -176,12 +176,73 @@ fn mail_terms(word: &str, with: impl Fn(&[&str]) -> bool) -> &'static [&'static 
                 "parcel",
             ]
         }
+        "pickup" | "collection" if with(&["order", "orders", "parcel", "repair", "repairs"]) => &[
+            "ready to pick up",
+            "pick up your order",
+            "ready for pickup",
+            "ready to collect",
+            "ready for collection",
+            "available for pickup",
+            "available for collection",
+        ],
+        // A repair notice often describes the work without calling it a
+        // repair. A replacement part on its own is also common in ads.
+        "repair" | "repairs" if with(&["pickup", "collection"]) => &[
+            "fixed",
+            "serviced",
+            "replaced the",
+            "has been replaced",
+            "service complete",
+        ],
+        "rescheduled" | "reschedule" if with(&["meeting", "call", "appointment", "interview"]) => {
+            &[
+                "postponed",
+                "new time",
+                "time change",
+                "meeting has been moved",
+                "appointment has been moved",
+                "we ve moved the",
+                "now scheduled",
+                "moved the meeting",
+            ]
+        }
         "rescheduled" | "reschedule" => &["postponed", "new time", "time change"],
         "deadline" | "deadlines" => &["due date", "due by", "submit by", "last day"],
         "interview" | "interviews" => &["phone screen", "screening call", "hiring manager"],
         "salary" | "paycheck" => &["compensation", "payroll", "pay stub", "direct deposit"],
         "meeting" | "meetings" => &["conference call", "calendar invite", "video call"],
+        "appointment" | "appointments"
+            if with(&[
+                "repair",
+                "repairs",
+                "technician",
+                "installation",
+                "dentist",
+                "doctor",
+            ]) =>
+        {
+            &["scheduled visit", "checkup", "booked for", "scheduled for"]
+        }
         "appointment" | "appointments" => &["scheduled visit", "checkup"],
+        "swap" | "swaps" => &["exchange", "exchanges", "exchanging", "exchanged"],
+        "dinner" | "dinners" => &["supper"],
+        "supper" => &["dinner"],
+        // A question about a venue needs both a location and directions.
+        // Matching the place alone would also return notices about fees.
+        "which" | "what" if with(&["entrance", "door", "exit", "gate", "platform"]) => &[
+            "use the",
+            "enter through",
+            "enter via",
+            "go through",
+            "depart from",
+            "leaves from",
+            "board at",
+            "opens at",
+        ],
+        "preview" | "previews" if with(&["link", "links"]) => &["for review", "proof", "mockup"],
+        // Most commercial mail includes a footer URL. Only pair a URL
+        // with an explicit request for a preview.
+        "link" | "links" if with(&["preview", "previews"]) => &["https", "http"],
         "car" | "cars" => &["automobile", "automobiles", "vehicle", "vehicles"],
         "job" | "jobs" => &["employment", "hiring", "open position"],
         "resume" => &["curriculum vitae", "cv"],

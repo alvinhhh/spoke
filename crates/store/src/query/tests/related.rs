@@ -112,6 +112,156 @@ fn mail_context_only_broadens_unquoted_words_in_the_same_message() {
 }
 
 #[test]
+fn pickups_and_appointments_require_evidence_for_each_search_word() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = live_boxes(&dir);
+    store
+        .mailbox_mut("work")
+        .unwrap()
+        .apply(
+            &missing_page(vec![
+                mail(
+                    "work",
+                    "counter",
+                    "Your order is ready to collect at the counter.",
+                    11,
+                ),
+                mail("work", "dispatch", "We shipped your order today.", 10),
+                mail(
+                    "work",
+                    "cart",
+                    "Pick up where you left off and complete your order.",
+                    15,
+                ),
+                mail("work", "curbside", "Your order is ready to pick up.", 14),
+                mail(
+                    "work",
+                    "chat",
+                    "Our team has moved to Slack. Meeting notes attached.",
+                    13,
+                ),
+                mail(
+                    "work",
+                    "relocated",
+                    "We've moved offices. Team meeting Friday.",
+                    12,
+                ),
+                mail("work", "delivery", "Your bag is ready to collect.", 9),
+                mail(
+                    "work",
+                    "service",
+                    "Watch ready for collection. We replaced the battery.",
+                    8,
+                ),
+                mail("work", "sale", "Your new watch is ready for pickup.", 7),
+                mail(
+                    "work",
+                    "parts",
+                    "The watch has a replacement battery for sale.",
+                    6,
+                ),
+                mail(
+                    "work",
+                    "boiler",
+                    "The boiler repair is booked for Friday morning.",
+                    5,
+                ),
+                mail(
+                    "work",
+                    "boiler-ad",
+                    "Our service department offers boiler repair.",
+                    4,
+                ),
+                mail(
+                    "work",
+                    "calendar",
+                    "We've moved the team meeting from two to three.",
+                    3,
+                ),
+                mail(
+                    "work",
+                    "office",
+                    "Our team moved desks. The meeting is still at two.",
+                    2,
+                ),
+                mail("work", "split", "We replaced the battery in the watch.", 1),
+                mail("work", "split", "Your watch is ready for pickup.", 2),
+            ]),
+            None,
+        )
+        .unwrap();
+    let mailbox = store.mailbox("work").unwrap();
+    let find = |words| related_ids(mailbox, words);
+    assert_eq!(find("order pickup"), ["curbside", "counter"]);
+    assert_eq!(find("watch repair pickup"), ["service"]);
+    assert_eq!(find("boiler repair appointment"), ["boiler"]);
+    assert_eq!(find("rescheduled team meeting"), ["calendar"]);
+    for words in [
+        "watch repair pickup London",
+        "watch repair pickup 214",
+        r#"watch "repair" pickup"#,
+        r#"watch repair "pickup""#,
+        "subject:watch repair pickup",
+        "from:pickup watch repair",
+        "watch repair",
+    ] {
+        assert!(find(words).is_empty(), "{words}");
+    }
+}
+
+#[test]
+fn related_results_keep_the_topic_when_looking_for_directions_and_links() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = live_boxes(&dir);
+    store
+        .mailbox_mut("work")
+        .unwrap()
+        .apply(
+            &missing_page(vec![
+                mail("work", "access", "Please use the west entrance.", 7),
+                mail("work", "fee", "The entrance fee has changed.", 6),
+                mail("work", "parking", "Please use the parking garage.", 5),
+                mail(
+                    "work",
+                    "design",
+                    "Brochure for review https://print.example/proof",
+                    4,
+                ),
+                mail(
+                    "work",
+                    "unrelated",
+                    "Buy a brochure https://shop.example/sale",
+                    3,
+                ),
+                mail("work", "preview", "Brochure preview attached.", 2),
+                mail(
+                    "work",
+                    "minutes",
+                    "Budget meeting minutes attached. Unsubscribe: https://news.example",
+                    8,
+                ),
+                mail(
+                    "work",
+                    "event",
+                    "Saturday clothing exchange at the town hall.",
+                    1,
+                ),
+            ]),
+            None,
+        )
+        .unwrap();
+    let mailbox = store.mailbox("work").unwrap();
+    let find = |words| related_ids(mailbox, words);
+    assert_eq!(find("which entrance"), ["access"]);
+    assert_eq!(find("brochure preview links"), ["design"]);
+    assert_eq!(find("clothing swap"), ["event"]);
+    assert!(find("budget meeting link").is_empty());
+    assert!(find(r#""which" entrance"#).is_empty());
+    assert!(find("which from:entrance").is_empty());
+    assert!(find("links").is_empty());
+}
+
+#[test]
 fn related_search_finds_boarding_passes_and_amended_invoices() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = live_boxes(&dir);

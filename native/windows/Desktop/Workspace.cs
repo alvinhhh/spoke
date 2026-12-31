@@ -428,6 +428,7 @@ internal sealed partial class Workspace : Window
         auth = new(mail, vault);
         pump = new(mail, auth.Secret);
         pump.SetActive(windowActive);
+        if (previous == null && !sample) pump.RequestRefresh(accounts);
         pump.Started += RefreshInboxCoverage;
         StartAlerts();
         (last, version) = (null, 0);
@@ -547,7 +548,7 @@ internal sealed partial class Workspace : Window
 
     private async Task Refresh()
     {
-        pump.Request(chosen);
+        pump.RequestRefresh(accounts, chosen);
         if (!sample) mailboxNote.Text = "Updating…";
         await Sync();
         await Load(reread: true);

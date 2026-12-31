@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Threading.Channels;
 using static Spoke.Smoke.Expect;
 
@@ -12,6 +13,8 @@ internal static class SyncScheduleTests
         await SuspendedMailbox(outlook, gmail, duringSync: false);
         await SuspendedMailbox(outlook, gmail, duringSync: true);
         await SelectedRefresh(gmail, outlook);
+        await InboxPages(outlook);
+        await InboxAfterReconnect(outlook);
         await RefreshOneMailbox(gmail, outlook);
         await ReplacedLogin(outlook);
         await ConfirmedAddress(outlook, gmail);
@@ -42,6 +45,7 @@ internal static class SyncScheduleTests
         }
 
         pump.SetActive(true);
+        pump.RequestRefresh([outlook]);
         var launch = Tick(0);
         That(!launch.IsCompleted && pump.Syncing, "Launch starts a pull without waiting for credentials");
         pump.SetActive(false);
@@ -69,6 +73,7 @@ internal static class SyncScheduleTests
         pump.SetActive(true);
         await Tick(5);
         That(engine.Count("sync") == 5 && changes == 1, "A stale mailbox refreshes on return, a recent one does not");
+        CheckInboxFirst(engine, outlook, true, false, false, false, false);
 
         foreach (var hold in new[] { "offline", "rateLimited", "budget" })
         {
@@ -86,6 +91,110 @@ internal static class SyncScheduleTests
             await Tick(1);
             That(engine.Count("sync") == attempts + 1, $"Refresh resumes at the {hold} deadline");
         }
+        That(engine.Calls.Where(c => c.Op == "sync").Skip(1).All(c => !c.Request.TryGetProperty("inboxFirst", out _)),
+            "Activation, retries and network recovery keep normal folder rotation");
+    }
+
+    // The engine accepts true or an absent field. Even false or null would change the request.
+    private static async Task InboxAfterReconnect(Account outlook)
+    {
+        foreach (bool beforeSync in new[] { true, false })
+        {
+            var clock = new Clock(1_800_000_000);
+            bool offline = true;
+            var engine = new Recorder(new Script()
+                .On("sync", _ => offline ? throw new MailException("offline") : new SyncPage(true, 0))
+                .On("deliverySchedule", _ => new Dictionary<string, long>())
+                .On("status", _ => new MailStatus(0, false, false, false, 0, null)));
+            await using var mail = new Mail(engine);
+            var pump = new SyncPump(mail, (_, _) => offline && beforeSync
+                ? Task.FromException<string>(new MailException("offline")) : Task.FromResult("fictional"), clock);
+            Task Run() => pump.Run([outlook], () => Task.CompletedTask, default);
+            pump.RequestRefresh([outlook]);
+            await Run();
+            offline = false;
+            clock.Now += 29;
+            await Run();
+            That(engine.Count("sync") == (beforeSync ? 0 : 1), "An offline Inbox check keeps its retry delay");
+            engine.Clear();
+            clock.Now++;
+            await Run();
+            CheckInboxFirst(engine, outlook, true, false, false);
+            engine.Clear();
+            clock.Now += 5;
+            await Run();
+            CheckInboxFirst(engine, outlook, false, false, false);
+        }
+    }
+
+    private static void CheckInboxFirst(Recorder engine, Account account, params bool[] expected)
+    {
+        var flags = engine.Calls.Where(c => c.Op == "sync" && c.Request.GetProperty("accountId").GetString() == account.Id)
+            .Select(c => c.Request.TryGetProperty("inboxFirst", out var flag) ? flag.ValueKind : JsonValueKind.Undefined);
+        That(flags.SequenceEqual(expected.Select(first => first ? JsonValueKind.True : JsonValueKind.Undefined)),
+            $"Unexpected Inbox priority on sync pages for {account.Id}");
+    }
+
+    private static async Task InboxPages(Account outlook)
+    {
+        var other = outlook with { Id = "other", Email = "other@example.net" };
+        Account[] accounts = [outlook, other];
+        var clock = new Clock(1_800_000_000);
+        bool more = true;
+        var engine = new Recorder(new Script()
+            .On("sync", _ => new SyncPage(more, 0))
+            .On("deliverySchedule", _ => new Dictionary<string, long>())
+            .On("status", _ => new MailStatus(0, false, false, false, 0, null)));
+        await using var mail = new Mail(engine);
+        var pump = new SyncPump(mail, (_, _) => Task.FromResult("fictional"), clock);
+        Task Run() => pump.Run(accounts, () => Task.CompletedTask, default);
+
+        pump.RequestRefresh(accounts);
+        await Run();
+        CheckInboxFirst(engine, outlook, true, false, false);
+        CheckInboxFirst(engine, other, true, false, false);
+
+        // Both imports resume five seconds later. Only one was refreshed by the user.
+        engine.Clear();
+        clock.Now += 5;
+        That(pump.RequestMailbox(outlook) && pump.RequestMailbox(outlook), "Repeated requests coalesce before the pull");
+        await Run();
+        CheckInboxFirst(engine, outlook, true, false, false);
+        CheckInboxFirst(engine, other, false, false, false);
+
+        engine.Clear();
+        more = false;
+        pump.RequestRefresh(accounts, other.Id);
+        pump.Request(outlook.Id);
+        await Run();
+        CheckInboxFirst(engine, outlook, true);
+        CheckInboxFirst(engine, other, true);
+        engine.Clear();
+        pump.Request(outlook.Id);
+        await Run();
+        CheckInboxFirst(engine, outlook, false);
+        CheckInboxFirst(engine, other, false);
+
+        engine.Clear();
+        That(pump.RequestMailbox(outlook), "The original mailbox has a pending refresh");
+        accounts[0] = outlook with { Email = "replacement@example.org" };
+        await Run();
+        CheckInboxFirst(engine, accounts[0], false);
+
+        // F5 during an automatic pull must survive its remaining pages.
+        engine.Clear();
+        accounts = [other];
+        more = true;
+        clock.Now += 60;
+        void RefreshDuringPull()
+        {
+            pump.Started -= RefreshDuringPull;
+            pump.RequestRefresh(accounts);
+        }
+        pump.Started += RefreshDuringPull;
+        await Run();
+        await Run();
+        CheckInboxFirst(engine, other, false, false, false, true, false, false);
     }
 
     private static async Task SuspendedMailbox(Account slow, Account ready, bool duringSync)
@@ -184,7 +293,7 @@ internal static class SyncScheduleTests
         }, clock);
         Task Run() => pump.Run(accounts, () => Task.CompletedTask, default);
 
-        pump.Request(outlook.Id);
+        pump.RequestRefresh(accounts, outlook.Id);
         var run = Run();
         try
         {
@@ -200,10 +309,13 @@ internal static class SyncScheduleTests
             await run.WaitAsync(TimeSpan.FromSeconds(5));
         }
         That(pump.Revision == 3 && engine.Count("sync") == 3, "Manual refresh also checks both other accounts");
+        CheckInboxFirst(engine, outlook, true);
+        CheckInboxFirst(engine, first, false);
+        CheckInboxFirst(engine, second, false);
 
         reads.Clear();
         retryAfter = null;
-        pump.Request(outlook.Id);
+        pump.RequestRefresh(accounts, outlook.Id);
         await Run();
         That(reads.SequenceEqual([first.Id, second.Id]), "Selecting Outlook respects its provider pause");
         reads.Clear();
@@ -211,7 +323,7 @@ internal static class SyncScheduleTests
         await Run();
         That(reads.SequenceEqual([first.Id, second.Id, outlook.Id]), "The next interval uses ordinary account order");
         reads.Clear();
-        pump.Request(null);
+        pump.RequestRefresh(accounts);
         await Run();
         That(reads.SequenceEqual([first.Id, second.Id, outlook.Id]), "Unified refresh checks all mailboxes in order");
     }
@@ -262,6 +374,7 @@ internal static class SyncScheduleTests
         clock.Now += 15;
         await Run();
         That(reads.SequenceEqual([gmail.Id, outlook.Id]), "Outlook resumes at the provider deadline");
+        CheckInboxFirst(engine, outlook, false, true, false);
         retryAfter = clock.Now + 70;
         pump.RequestMailbox(outlook);
         await Run();
@@ -443,6 +556,9 @@ internal static class SyncScheduleTests
         }
         That(engine.Count("checkReplies") == (refresh == null ? 2 : 1) && engine.Count("sync") == (refresh == null ? 2 : 3),
             "Each mailbox receives one reply check or one full refresh");
+        That(engine.Calls.Where(c => c.Op == "checkReplies").All(c => !c.Request.TryGetProperty("inboxFirst", out _)),
+            "Receive-only checks never request Inbox priority");
+        if (refresh == outlook) CheckInboxFirst(engine, outlook, false, true);
         if (refresh != null)
             That(engine.Calls.Last(c => c.Op == "sync").Request.GetProperty("accountId").GetString() == refresh.Id,
                 "Only the requested mailbox gets another pull");
@@ -485,8 +601,9 @@ internal static class SyncScheduleTests
             await clock.Idle();
             That(changes == 4 && blocked == 1 && !run.IsCompleted,
                 "A single Outlook request wakes the idle worker while Gmail is still signing in");
-            pump.Request();
+            pump.RequestRefresh([slow, outlook]);
             await clock.Idle();
+            CheckInboxFirst(engine, outlook, false, false, false, true, true);
             That(changes == 5 && pump.Revision == 5 && blocked == 1 && !run.IsCompleted &&
                 engine.Calls.Where(c => c.Op == "sync").All(c => c.Request.GetProperty("accountId").GetString() == outlook.Id),
                 "Manual refresh reaches Outlook immediately and never duplicates the blocked sign-in");
@@ -517,6 +634,7 @@ internal static class SyncScheduleTests
             reads.Add(account.Id);
             return account == first ? release.Task.WaitAsync(ct) : Task.FromResult("secret " + account.Id);
         });
+        pump.RequestRefresh([first, second, outlook]);
         var run = pump.Run([first, second, outlook], () => { shown.TrySetResult(); return Task.CompletedTask; }, default);
         try
         {
@@ -531,6 +649,7 @@ internal static class SyncScheduleTests
             await run.WaitAsync(TimeSpan.FromSeconds(5));
         }
         That(reads.SequenceEqual([first.Id, outlook.Id, second.Id]) && mail.accountChanges.CurrentCount == 1 &&
+            engine.Calls.Where(c => c.Op == "syncStandard").All(c => !c.Request.TryGetProperty("inboxFirst", out _)) &&
             engine.Calls.Where(c => c.Op == "syncStandard").Select(c => c.Request.GetProperty("appPassword").GetString())
                 .SequenceEqual(["secret a", "secret b"]) && pump.Revision == 3,
             "Both password accounts complete in order with their own passwords");

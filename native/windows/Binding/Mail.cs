@@ -543,8 +543,9 @@ public sealed partial class Mail : IAsyncDisposable
     }
     public Task<Account> Connect(Provider provider, string token, string? expectedId, CancellationToken ct = default) =>
         Call<Account>(new { op = "connect", provider, token, expectedId }, ct, refresh, stored: true);
-    public Task<SyncPage> Sync(string accountId, string token, CancellationToken ct = default) =>
-        Call<SyncPage>(new { op = "sync", accountId, token }, ct, refresh, pullAccount: accountId);
+    public Task<SyncPage> Sync(string accountId, string token, CancellationToken ct = default, bool inboxFirst = false) =>
+        Call<SyncPage>(new { op = "sync", accountId, token, inboxFirst = inboxFirst ? true : (bool?)null },
+            ct, refresh, pullAccount: accountId);
     // What the engine knows about the provider of an address. Nothing connects yet.
     public Task<MailSettings> MailSettings(string email, CancellationToken ct = default) =>
         Call<MailSettings>(new { op = "mailSettings", email }, ct);

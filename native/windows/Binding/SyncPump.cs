@@ -12,7 +12,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     {
         public DateTimeOffset Next, Retry, Blocked, LastAttempt;
         public DateTimeOffset? RegularFrom;
-        public bool Pulling, Checked, Requested, Incomplete;
+        public bool Pulling, Checked, Requested, InboxFirst, Incomplete;
         public Account Mailbox { get; private set; } = account;
         private Account? statusOwner;
         public MailStatus? LastStatus;
@@ -30,6 +30,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             if (!Matches(value))
             {
                 statusOwner = null;
+                InboxFirst = false;
                 if (Mailbox.Provider == value.Provider && value.Kind is Provider.Gmail or Provider.Graph)
                     RequestPull(this);
             }
@@ -167,13 +168,30 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             (lane.Failures > 0 || now - lane.LastAttempt < Recent));
     }
 
-    // Refresh, a returning network or a reconnect. A pause the provider asked for still holds.
+    // A returning network or a reconnect keeps the ordinary folder rotation.
     public void Request() => Request(null);
 
     public void Request(string? firstAccountId)
     {
-        requestedFirst = firstAccountId;
         foreach (var lane in lanes.Values) RequestPull(lane);
+        Wake(firstAccountId);
+    }
+
+    // Launch and F5 can precede the first turn of any mailbox.
+    public void RequestRefresh(Account[] accounts, string? firstAccountId = null)
+    {
+        foreach (var account in accounts.Where(a => !a.Sample).DistinctBy(a => a.Id))
+        {
+            if (!lanes.TryGetValue(account.Id, out var lane)) lanes[account.Id] = lane = new(account);
+            lane.Bind(account);
+            RequestPull(lane, inboxFirst: true);
+        }
+        Wake(firstAccountId);
+    }
+
+    private void Wake(string? firstAccountId)
+    {
+        requestedFirst = firstAccountId;
         // Whoever asked for mail does not wait for an alert.
         checking?.Limit.Cancel();
         wake?.TrySetResult(false);
@@ -197,15 +215,16 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         if (lane.Pulling && checking?.Lane != lane) return false;
         lane.Bind(account);
         requestedFirst = account.Id;
-        RequestPull(lane);
+        RequestPull(lane, inboxFirst: true);
         if (checking is { } check && check.Lane == lane) check.Limit.Cancel();
         wake?.TrySetResult(false);
         return true;
     }
 
-    private static void RequestPull(Lane lane)
+    private static void RequestPull(Lane lane, bool inboxFirst = false)
     {
         lane.Requested = true;
+        lane.InboxFirst |= inboxFirst && lane.Mailbox.Kind == Provider.Graph;
         lane.RegularFrom = null;
         (lane.Next, lane.Retry, lane.Failures) = (default, default, 0);
     }
@@ -387,11 +406,14 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                             account = lane.Mailbox;
                             lane.BeginAttempt(account);
                             lane.Checked = false;
+                            // A refresh during this pull belongs to the next turn.
+                            bool inboxFirst = lane.InboxFirst;
+                            lane.InboxFirst = false;
                             lane.Requested = false;
                             lane.Pulling = true;
                             lane.Completed = 0;
                             Started?.Invoke();
-                            await Pull(account, lane, Changed, () => Waiting(account), ct);
+                            await Pull(account, lane, Changed, () => Waiting(account), inboxFirst, ct);
                             lane.LastAttempt = clock.GetUtcNow();
                             lane.Completed = ++revision;
                             MailboxChecked?.Invoke(account.Id);
@@ -515,7 +537,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
 
     // A pull that yields to another delivery resumes on the next tick.
     private async Task Pull(Account account, Lane lane, Func<Task> changed, Func<Task<bool>> waiting,
-        CancellationToken ct)
+        bool inboxFirst, CancellationToken ct)
     {
         string? problem = null;
         string? outgoing = null;
@@ -530,7 +552,8 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             {
                 var result = account.Standard
                     ? await StandardPage(account, ct)
-                    : await mail.Sync(account.Id, token ??= await secret(account, ct), ct);
+                    : await mail.Sync(account.Id, token ??= await secret(account, ct), ct, inboxFirst: inboxFirst);
+                inboxFirst = false;
                 more = result.More;
                 outgoing = result.OutgoingError;
                 resumeAt = result.ResumeAt;
@@ -543,6 +566,11 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             catch (Exception e) when (e is not ObjectDisposedException && !(e is OperationCanceledException && ct.IsCancellationRequested))
             {
                 problem = (e as MailException)?.Code ?? "unavailable";
+                // The first pull can lose the network before the token or Inbox arrives.
+                // Preserve the requested page for the existing retry, without waking it early.
+                if (inboxFirst && lane.Matches(account) &&
+                    (problem == "offline" || (token == null && problem == "unavailable")))
+                    lane.InboxFirst = true;
             }
         }
         var now = clock.GetUtcNow();

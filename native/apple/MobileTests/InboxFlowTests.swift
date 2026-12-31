@@ -75,6 +75,28 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testOnlyAnIdleExpiredInboxCanOfferSignIn() {
+        let mail = Workspace()
+        let outlook = MailAccount(id: "work", provider: .graph, email: "work@example.test",
+                                  name: "Work", aliases: [], signature: "", sample: false)
+        mail.accounts = [outlook]
+        mail.loading = false
+        mail.connected = true
+        mail.useTestAccountHost(AccountHost(vault: .unavailable, client: { _ in "local-test" },
+                                            presenter: { throw MailFailure(code: "signInWindow") }))
+        XCTAssertFalse(mail.canRenewInbox(outlook))
+        mail.syncFailed(outlook, MailFailure(code: "unauthorized"))
+        XCTAssertTrue(mail.canRenewInbox(outlook))
+        mail.signingIn = true
+        XCTAssertFalse(mail.canRenewInbox(outlook))
+        mail.signingIn = false
+        mail.sheet = .outbox
+        XCTAssertFalse(mail.canRenewInbox(outlook))
+        mail.sheet = nil
+        mail.accounts = []
+        XCTAssertFalse(mail.canRenewInbox(outlook))
+    }
+
     private let quote = MailKey(accountId: "work", threadId: "quote")
     private let weekend = MailKey(accountId: "personal", threadId: "weekend")
     private let renewal = MailKey(accountId: "personal", threadId: "renewal")

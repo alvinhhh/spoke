@@ -848,6 +848,7 @@ struct MailRequest: Encodable, Sendable {
     var settings: MailServerSettings?
     var appPassword: MailPassword?
     var background: Bool?
+    var inboxFirst: Bool?
     var email: String?
     var previousAddress, newAddress, challenge: String?
     var expectedRevision: Int64?

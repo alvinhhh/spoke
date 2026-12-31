@@ -18,12 +18,11 @@
 
 ## Missing mail
 
-Gmail imports recent mail first. If the import pauses, leave the account connected. Spoke resumes when the wait ends and the app can run. You can still search downloaded mail or open a different mailbox.
+1. Open **Settings → Accounts** and check **Inbox checked** for the address that should have received the message. The date on the newest message only tells you when it arrived.
+2. If the check is overdue, [refresh that mailbox](notifications.md#background-sync). If Spoke asks you to sign in again, use the same address. If the provider asks you to wait, Spoke retries when the wait ends and the app can run.
+3. If the check succeeded, open **All Mail**, include all accounts and clear any filters. Search by sender or a word in the subject. During an import, local search can only find messages that have reached this device.
 
-1. Select All Mail, include all accounts and remove any saved search or label filters.
-2. Search by sender or by a distinct word in the subject. A category never limits All Mail.
-3. Check the account’s sync status. Older messages can still be downloading. Offline results include only what has reached the device. Refresh when connected. If authorization has expired, reconnect the **same** mailbox.
-4. Do not remove an account as a first troubleshooting step. That can destroy a draft or edit that never reached the provider.
+Keep the account connected. Removing it can erase a draft or change that hasn't reached the provider.
 
 ## Drafts, sends and reminders
 

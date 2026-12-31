@@ -52,7 +52,9 @@ To check one mailbox without switching inboxes, open the account switcher.
 - On Windows, choose **Refresh account** and the address. **F5** checks all accounts, starting with the selected mailbox.
 - On Android, choose **Refresh** in **Accounts**.
 
-Spoke checks connected accounts on launch. These are typical intervals after a successful check. A slow network, a provider's rate limit or a sign-in error can delay the next check.
+Spoke checks connected accounts on launch. For Outlook, opening Spoke or choosing **Refresh** checks the newest Inbox mail first, even during an import. The next automatic check can continue downloading older mail.
+
+These intervals start after a successful check. A slow network, a provider's rate limit or a sign-in error can delay the next check.
 
 | App | Sync schedule | Requirements |
 |---|---|---|

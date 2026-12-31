@@ -704,17 +704,89 @@ final class SendUndoNavigationTests: XCTestCase {
         XCTAssertTrue(Route.cellular.shouldRefresh(after: .wifi))
     }
 
+    private func outlookInbox() async throws -> Workspace {
+        let (mail, _) = try await inbox()
+        mail.accounts = mail.accounts.map {
+            MailAccount(id: $0.id, provider: .graph, email: $0.email, name: $0.name,
+                        aliases: [], signature: "", sample: false)
+        }
+        return mail
+    }
+
+    func testInboxFirstIsConsumedOncePerMailboxDuringImport() async throws {
+        let mail = try await outlookInbox()
+        var pages = [String: [Workspace.PageMode]]()
+        let pull: Workspace.MailPull = { _, account, mode, _ in
+            pages[account.id, default: []].append(mode)
+            return ProviderResult(more: pages[account.id]?.count == 1, changed: 0, incomplete: false)
+        }
+        mail.refresh(pull: pull)
+        try await ready { !mail.syncing }
+        mail.refresh(intent: .automatic, pull: pull)
+        try await ready { !mail.syncing }
+        mail.refresh(intent: .inboxes(["personal"]), pull: pull)
+        try await ready { !mail.syncing }
+        XCTAssertEqual(pages["work"], [.inboxFirst, .foreground, .foreground, .foreground])
+        XCTAssertEqual(pages["personal"], [.inboxFirst, .foreground, .foreground, .inboxFirst])
+    }
+
+    func testManualInboxCheckDuringBackgroundPageSurvivesATickAndRunsOnce() async throws {
+        let mail = try await outlookInbox()
+        var pages = [String: [Workspace.PageMode]]()
+        var release = false
+        defer { release = true }
+        mail.refresh(background: true) { _, account, mode, _ in
+            pages[account.id, default: []].append(mode)
+            while !release { try await Task.sleep(for: .milliseconds(10)) }
+            return ProviderResult(more: true, changed: 0, incomplete: false)
+        }
+        try await ready { pages.count == 2 }
+        mail.refresh(only: ["work"])
+        mail.checkForMail(background: true)
+        mail.refresh(only: ["work"])
+        release = true
+        try await ready { !mail.syncing }
+        XCTAssertEqual(pages["work"], [.background, .inboxFirst])
+        XCTAssertEqual(pages["personal"], [.background])
+    }
+
+    func testQueuedInboxCheckDoesNotCrossAProviderHoldOrReplacementLogin() async throws {
+        let mail = try await outlookInbox()
+        let original = try XCTUnwrap(mail.accounts.first { $0.id == "personal" })
+        let work = try XCTUnwrap(mail.accounts.first { $0.id == "work" })
+        var pages = [String: [Workspace.PageMode]]()
+        var release = false
+        defer { release = true }
+        let pull: Workspace.MailPull = { _, account, mode, _ in
+            pages[account.id, default: []].append(mode)
+            while !release { try await Task.sleep(for: .milliseconds(10)) }
+            if account == work { throw MailFailure(code: "rateLimited") }
+            return ProviderResult(more: false, changed: 0, incomplete: false)
+        }
+        mail.refresh(background: true, pull: pull)
+        try await ready { pages.count == 2 }
+        mail.refresh()
+        let replacement = MailAccount(id: original.id, provider: .graph, email: "other@example.test",
+                                      name: "", aliases: [], signature: "", sample: false)
+        mail.accounts = [work, replacement]
+        release = true
+        try await ready { !mail.syncing }
+        XCTAssertEqual(mail.pausedByProvider(), [work.id])
+        mail.refresh(only: [work.id], pull: pull)
+        mail.refresh(intent: .automatic, pull: pull)
+        try await ready { !mail.syncing }
+        XCTAssertEqual(pages[work.id], [.background])
+        XCTAssertEqual(pages[replacement.id], [.background, .foreground])
+    }
+
     func testReconnectAndRefreshWhileAnotherMailCheckIsStarting() async throws {
         for explicit in [false, true] {
-            let (mail, _) = try await inbox()
-            mail.accounts = mail.accounts.map {
-                MailAccount(id: $0.id, provider: .graph, email: $0.email, name: $0.name,
-                            aliases: [], signature: "", sample: false)
-            }
+            let mail = try await outlookInbox()
             let outlook = try XCTUnwrap(mail.accounts.first { $0.id == "personal" })
             mail.syncFailed(outlook, MailFailure(code: "offline"))
             var attempts: [String] = []
-            mail.refresh(only: ["work"]) { _, account, _, _ in
+            mail.refresh(only: ["work"], intent: .automatic) { _, account, mode, _ in
+                XCTAssertEqual(mode, explicit ? .inboxFirst : .foreground)
                 attempts.append(account.id)
                 return ProviderResult(more: false, changed: 0, incomplete: false)
             }
@@ -737,7 +809,8 @@ final class SendUndoNavigationTests: XCTestCase {
         var started: [String] = []
         var release = false
         defer { release = true }
-        mail.refresh(only: ["work"]) { _, account, _, _ in
+        mail.refresh(only: ["work"]) { _, account, mode, _ in
+            XCTAssertEqual(mode, account.id == "work" ? .inboxFirst : .foreground)
             started.append(account.id)
             if account.id == "work" {
                 while !release { try await Task.sleep(for: .milliseconds(10)) }
@@ -754,6 +827,35 @@ final class SendUndoNavigationTests: XCTestCase {
         XCTAssertEqual(started, ["work", "personal"])
         let due = try await mail.dueForDelivery(at: sent.item.date.addingTimeInterval(1))
         XCTAssertEqual(due, ["work"])
+    }
+
+    func testManualOutlookRefreshChecksInboxAgainAfterNetworkChanges() async throws {
+        let mail = try await outlookInbox()
+        let account = try XCTUnwrap(mail.accounts.first { $0.id == "personal" })
+        var modes: [Workspace.PageMode] = []
+        var release = false
+        defer { release = true }
+        mail.refresh(only: [account.id]) { _, mailbox, mode, _ in
+            guard mailbox.id == account.id else { return ProviderResult(more: false, changed: 0, incomplete: false) }
+            modes.append(mode)
+            if modes.count == 1 {
+                while !release { try await Task.sleep(for: .milliseconds(10)) }
+                throw MailFailure(code: "offline")
+            }
+            return ProviderResult(more: false, changed: 0, incomplete: false)
+        }
+        try await ready { modes.count == 1 }
+        mail.checkForMail(background: false, returning: true)
+        release = true
+        try await ready { !mail.syncing }
+        XCTAssertEqual(modes, [.inboxFirst, .inboxFirst])
+        XCTAssertNil(mail.syncIssues[account.id])
+        mail.refresh(only: [account.id], intent: .automatic) { _, _, mode, _ in
+            modes.append(mode)
+            return ProviderResult(more: false, changed: 0, incomplete: false)
+        }
+        try await ready { !mail.syncing }
+        XCTAssertEqual(modes, [.inboxFirst, .inboxFirst, .foreground])
     }
 
     func testReconnectingDuringAStalledCheckRetriesOnlyAnOfflineFailure() async throws {
@@ -899,8 +1001,9 @@ final class SendUndoNavigationTests: XCTestCase {
             var attempts: [String] = []
             var release = false
             defer { release = true }
-            mail.refresh(background: inactive) { _, account, background, _ in
-                XCTAssertEqual(background, inactive)
+            mail.refresh(background: inactive) { _, account, mode, _ in
+                let first = account == outlook && !attempts.contains(account.id)
+                XCTAssertEqual(mode, inactive ? .background : (first ? .inboxFirst : .foreground))
                 attempts.append(account.id)
                 if account.id == "work" {
                     while !release { try await Task.sleep(for: .milliseconds(10)) }

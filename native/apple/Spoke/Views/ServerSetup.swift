@@ -717,7 +717,7 @@ struct ServerSetup: View {
         model.syncIssues.removeValue(forKey: account.id)
         model.sheet = nil
         model.navigate(.inbox, account: account.id)
-        model.refresh()
+        model.refresh(intent: .automatic)
     }
 }
 

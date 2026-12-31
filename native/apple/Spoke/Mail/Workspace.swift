@@ -156,6 +156,7 @@ final class Workspace {
                 }) {
                     lastChecks.removeValue(forKey: previous.id)
                     syncIssues.removeValue(forKey: previous.id)
+                    pendingInboxChecks.removeValue(forKey: previous.id)
                 }
                 #if os(macOS)
                 queryBeforeSuggestion = nil
@@ -380,6 +381,16 @@ final class Workspace {
         }
     }
     private var requestedMailboxes = [String: RefreshTarget]()
+    // A page already in flight can't include a new request. Keep it until
+    // this login starts its next page, even if a timer also queues that page.
+    @ObservationIgnored private var pendingInboxChecks = [String: RefreshTarget]()
+
+    private func takeInboxChecks() -> RefreshIntent {
+        defer { pendingInboxChecks.removeAll() }
+        return .inboxes(Set(accounts.compactMap { account in
+            pendingInboxChecks[account.id] == RefreshTarget(account) ? account.id : nil
+        }))
+    }
 
     func checkingInbox(_ account: MailAccount) -> Bool {
         !account.sample && isCurrent(account) &&
@@ -1091,8 +1102,13 @@ final class Workspace {
     }
     #endif
 
+    private var canChangeAccount: Bool {
+        connected && !working && editor == nil && failure == nil
+            && !removingAccount && !changingAddress && !signingIn && !loading
+    }
+
     func canRenewInbox(_ account: MailAccount) -> Bool {
-        guard !isDemo, sheet == nil, canChooseAccount, !account.provider.isStandard,
+        guard !isDemo, sheet == nil, canChangeAccount, !account.provider.isStandard,
               canRefresh(account), accountChoiceStatus(account).needsSignIn else { return false }
         return access.offersSignIn(account.provider)
     }
@@ -1123,11 +1139,11 @@ final class Workspace {
                     // Reauthorizing another inbox must leave the current view and search alone.
                     guard existing.id == account.id, existing.provider == account.provider,
                           isCurrent(account), !account.sample else { throw MailFailure(code: "wrongAccount") }
-                    refresh(only: [account.id])
+                    refresh(only: [account.id], intent: .automatic)
                 } else {
                     sheet = nil
                     navigate(.inbox, account: account.id)
-                    refresh()
+                    refresh(intent: .automatic)
                 }
             } catch let error as MailFailure where error.code == "addressChanged" {
                 do {
@@ -1224,10 +1240,7 @@ final class Workspace {
     var inDrafts: Bool { sheet == .drafts || activeDraftOrigin != nil }
     var sidebarAccountId: String? { activeDraftOrigin?.account ?? (sheet == .drafts ? listAccount : accountId) }
 
-    var canChooseAccount: Bool {
-        connected && !working && editor == nil && browsingMailboxes && failure == nil
-            && !removingAccount && !changingAddress && !signingIn && !loading
-    }
+    var canChooseAccount: Bool { canChangeAccount && browsingMailboxes }
 
     func chooseAccount(_ id: String?) {
         guard canChooseAccount, id != sidebarAccountId,
@@ -2948,13 +2961,14 @@ extension Workspace {
             syncTask = nil
             pullingForAlerts = false
             let requested = takeMailboxRequests()
+            let intent = takeInboxChecks()
             let all = refreshNext
             refreshNext = false
             guard self.engine === engine else { return }
             if all {
-                refresh(except: pausedByProvider())
+                refresh(except: pausedByProvider(), intent: intent)
             } else if !requested.isEmpty {
-                refresh(only: requested)
+                refresh(only: requested, intent: intent)
             } else { checkAlerts() }
         }
     }
@@ -3010,7 +3024,7 @@ extension Workspace {
     func checkForMail(background: Bool, returning: Bool = false, now: Date = .now) {
         guard connected, !initializing, !removingAccount, !changingAddress else { return }
         if returning && pullingForAlerts {
-            refresh(except: pausedByProvider(at: now))
+            refresh(except: pausedByProvider(at: now), intent: .automatic)
             return
         }
         if syncTask != nil {
@@ -3020,7 +3034,7 @@ extension Workspace {
         var due = syncRecovery.due(accounts, at: now, background: background, returning: returning)
         due.formUnion(dueForRecovery(at: now))
         guard !due.isEmpty else { return }
-        refresh(background: background, only: due)
+        refresh(background: background, only: due, intent: .automatic)
     }
 
     func updateAfterSync(_ account: MailAccount, now: Date = .now) async throws {
@@ -3049,7 +3063,9 @@ extension Workspace {
         guard let engine else { return }
         try await engine.perform(.init(op: dismissMissing ? "dismissLostEdits" : "retry", accountId: account.id))
         try await updateAfterSync(account)
-        if !dismissMissing { refresh() }
+        if !dismissMissing, self.engine === engine, isCurrent(account) {
+            refresh(intent: .inboxes([account.id]))
+        }
     }
 
     /// Used before quitting or suspending. A refresh can already own the timer
@@ -3098,7 +3114,7 @@ extension Workspace {
 
     func deliverQueuedMail(background: Bool = true) async {
         guard connected, !isSample, let due = try? await dueForDelivery(at: .now), !due.isEmpty else { return }
-        refresh(background: background, only: due)
+        refresh(background: background, only: due, intent: .automatic)
     }
 
     // A mailbox can finish reading or pause for quota before its send is due.
@@ -3119,19 +3135,39 @@ extension Workspace {
         try? await loadSideLists()
     }
 
+    enum RefreshIntent {
+        case manual, automatic
+        case inboxes(Set<String>)
+    }
+
+    enum PageMode: Equatable, Sendable { case background, foreground, inboxFirst }
+    typealias MailPull = @MainActor (AccountAccess, MailAccount, PageMode, MailEngine) async throws -> ProviderResult
+
     func refresh(
-        background: Bool = false, only requested: Set<String>? = nil, except paused: Set<String> = [],
-        pull: @escaping @MainActor (AccountAccess, MailAccount, Bool, MailEngine) async throws -> ProviderResult = {
-            try await $0.sync($1, background: $2, engine: $3)
-        }
+        background: Bool = false, only requested: Set<String>? = nil, except excluded: Set<String> = [],
+        intent: RefreshIntent = .manual, pull: MailPull? = nil
     ) {
         guard let engine, !removingAccount, !changingAddress else { return }
+        if syncTask != nil && background { return }
+        let paused = excluded.union(pausedByProvider())
+        // Keep held accounts in the delivery schedule in case the hold expires mid-import.
+        let active = accounts.filter { !$0.sample && (requested?.contains($0.id) ?? true) }
+        var initial = active.filter { !paused.contains($0.id) }
+        guard !initial.isEmpty else { return }
+        if !background {
+            for account in initial where account.provider == .graph {
+                switch intent {
+                case .automatic: continue
+                case .inboxes(let ids) where !ids.contains(account.id): continue
+                default: pendingInboxChecks[account.id] = RefreshTarget(account)
+                }
+            }
+        }
         if syncTask != nil {
-            guard !background else { return }
-            if let requested {
+            if requested != nil {
                 // Interrupt an alert check without turning a single-account
                 // refresh into a send and receive pass for every mailbox.
-                let idle = accounts.filter { requested.contains($0.id) && canRefresh($0) }
+                let idle = initial.filter { canRefresh($0) }
                 guard !idle.isEmpty else { return }
                 let wake = requestedMailboxes.isEmpty && pendingRefresh == nil
                 for account in idle { requestedMailboxes[account.id] = RefreshTarget(account) }
@@ -3145,14 +3181,15 @@ extension Workspace {
             }
             return
         }
-        // A provider hold can expire mid-import. The store includes that hold in
-        // the send deadline, so exclude paused accounts only from the first pass.
-        let active = accounts.filter { !$0.sample && (requested?.contains($0.id) ?? true) }
-        var initial = active.filter { !paused.contains($0.id) }
         if let selected = initial.firstIndex(where: { $0.id == accountId }), selected > 0 {
             initial.insert(initial.remove(at: selected), at: 0)
         }
-        guard !initial.isEmpty else { return }
+        let pull: MailPull = pull ?? { [self] access, account, mode, engine in
+            try await access.sync(account, background: mode == .background, inboxFirst: mode == .inboxFirst,
+                                  engine: engine) {
+                self.engine === engine && self.isCurrent(account) && !Task.isCancelled
+            }
+        }
         syncing = true
         refreshingMailboxes = Set(initial.map(\.id))
         syncTask = Task {
@@ -3161,6 +3198,7 @@ extension Workspace {
                 syncing = false
                 refreshingMailboxes.removeAll()
                 let requested = takeMailboxRequests()
+                let intent = takeInboxChecks()
                 let last = pendingRefresh
                 pendingRefresh = nil
                 // A reconnect or explicit refresh may arrive while the final
@@ -3168,14 +3206,14 @@ extension Workspace {
                 if !Task.isCancelled, self.engine === engine {
                     switch last {
                     case .request(let paused):
-                        refresh(except: paused.subtracting(requested), pull: pull)
+                        refresh(except: paused.subtracting(requested), intent: intent, pull: pull)
                     case .tick(let now, let inactive, true):
                         var due = syncRecovery.due(accounts, at: now, background: inactive, returning: true)
                         due.formUnion(dueForRecovery(at: now))
                         due.formUnion(requested)
-                        if !due.isEmpty { refresh(background: inactive && requested.isEmpty, only: due, pull: pull) }
+                        if !due.isEmpty { refresh(background: inactive && requested.isEmpty, only: due, intent: intent, pull: pull) }
                     case .tick, nil:
-                        if !requested.isEmpty { refresh(only: requested, pull: pull) }
+                        if !requested.isEmpty { refresh(only: requested, intent: intent, pull: pull) }
                     }
                 }
             }
@@ -3217,14 +3255,14 @@ extension Workspace {
 
     private enum RefreshEvent: Sendable {
         case check
-        case page(MailAccount, Date, Result<ProviderResult, Error>)
+        case page(MailAccount, PageMode, Date, Result<ProviderResult, Error>)
     }
 
     // Network waits can overlap. Apply completed pages one at a time so the inbox,
     // delivery queue and reminder checks see the same order of changes.
     private func refreshPages(
         _ batch: [MailAccount], engine: MailEngine, background: Bool, singlePass: Bool,
-        pull: @escaping @MainActor (AccountAccess, MailAccount, Bool, MailEngine) async throws -> ProviderResult
+        pull: @escaping MailPull
     ) async -> [MailAccount] {
         let (events, sink) = AsyncStream<RefreshEvent>.makeStream()
         refreshEvents = sink
@@ -3242,22 +3280,29 @@ extension Workspace {
             while !Task.isCancelled, self.engine === engine {
                 while running.count < 4, !waiting.isEmpty {
                     let account = waiting.removeFirst()
-                    guard isCurrent(account), running.insert(account.id).inserted else { continue }
+                    guard isCurrent(account), !running.contains(account.id) else { continue }
+                    let inboxFirst = pendingInboxChecks.removeValue(forKey: account.id) == RefreshTarget(account)
+                    guard !pausedByProvider().contains(account.id) else {
+                        refreshingMailboxes.remove(account.id)
+                        continue
+                    }
+                    let mode: PageMode = inboxFirst ? .inboxFirst : (background ? .background : .foreground)
+                    running.insert(account.id)
                     alerts?.beginChecking(account.id)
                     group.addTask { [access] in
                         let started = Date.now
                         do {
                             try Task.checkCancellation()
-                            let data = try await pull(access, account, background, engine)
-                            sink.yield(.page(account, started, .success(data)))
-                        } catch { sink.yield(.page(account, started, .failure(error))) }
+                            let data = try await pull(access, account, mode, engine)
+                            sink.yield(.page(account, mode, started, .success(data)))
+                        } catch { sink.yield(.page(account, mode, started, .failure(error))) }
                     }
                 }
                 guard !running.isEmpty || pendingRefresh != nil || !requestedMailboxes.isEmpty,
                       let event = await next.next() else { break }
                 // A slow page or password prompt mustn't mask the next check of
                 // an account that already finished, including a newly due send.
-                guard case .page(let account, let started, let result) = event else {
+                guard case .page(let account, let mode, let started, let result) = event else {
                     let trigger = pendingRefresh
                     pendingRefresh = nil
                     let requested = takeMailboxRequests()
@@ -3290,6 +3335,10 @@ extension Workspace {
                 let retryOffline = reconnected.remove(account.id) != nil
                 let sendCameDue = dueWhileRunning.remove(account.id) != nil
                 defer {
+                    if pendingInboxChecks[account.id] == RefreshTarget(account), isCurrent(account),
+                       !waiting.contains(where: { $0.id == account.id }) {
+                        waiting.append(account)
+                    }
                     if !waiting.contains(where: { $0.id == account.id }) { refreshingMailboxes.remove(account.id) }
                     alerts?.endChecking(account.id)
                 }
@@ -3311,6 +3360,9 @@ extension Workspace {
                     // Wake can start on the old route just before Wi-Fi returns. Give
                     // that mailbox one fresh attempt without repeating a submission.
                     if retryOffline, code == "offline", !pausedByProvider().contains(account.id) {
+                        if mode == .inboxFirst {
+                            pendingInboxChecks[account.id] = RefreshTarget(account)
+                        }
                         waiting.append(account)
                         continue
                     }

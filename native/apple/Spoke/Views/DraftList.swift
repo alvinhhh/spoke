@@ -754,7 +754,7 @@ private struct DraftProblem: View {
                     let _: ComposeDraft = try await engine.call(request, lane: .write)
                 } else { try await engine.perform(request) }
                 try await model.loadSideLists()
-                model.refresh()
+                model.refresh(intent: .automatic)
             } catch { model.show(error) }
         }
     }

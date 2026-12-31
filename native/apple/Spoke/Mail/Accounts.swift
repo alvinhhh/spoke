@@ -227,11 +227,13 @@ final class AccountAccess {
         refused.insert(id)
     }
 
-    func sync(_ account: MailAccount, background: Bool = false, engine: any AccountEngine) async throws -> ProviderResult {
+    func sync(_ account: MailAccount, background: Bool = false, inboxFirst: Bool = false,
+              engine: any AccountEngine, isCurrent: @MainActor () -> Bool = { true }) async throws -> ProviderResult {
         let request = account.provider.isStandard
             ? MailRequest(op: "syncStandard", accountId: account.id, background: background)
-            : MailRequest(op: background ? "backgroundSync" : "sync", accountId: account.id)
-        return try await update(account, request, engine)
+            : MailRequest(op: background ? "backgroundSync" : "sync", accountId: account.id,
+                          inboxFirst: account.provider == .graph && !background && inboxFirst ? true : nil)
+        return try await update(account, request, engine, isCurrent: isCurrent)
     }
 
     /// An alert may refresh incoming mail. It cannot release an outgoing message.

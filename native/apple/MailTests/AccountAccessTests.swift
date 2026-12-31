@@ -1735,6 +1735,29 @@ final class AccountAccessTests: XCTestCase {
         XCTAssertEqual(token, "ana.4")
     }
 
+    func testInboxFirstIsEncodedOnlyForAnExplicitForegroundGraphPage() async throws {
+        let access = try launch()
+        let outlook = try await signIn(access, "ana")
+        let gmail = try await signIn(access, "gus")
+        let imap = try await connect(access)
+        _ = try await access.sync(outlook, inboxFirst: true, engine: desk)
+        _ = try await access.sync(outlook, engine: desk)
+        _ = try await access.sync(outlook, background: true, inboxFirst: true, engine: desk)
+        _ = try await access.sync(gmail, inboxFirst: true, engine: desk)
+        _ = try await access.sync(imap, inboxFirst: true, engine: desk)
+        XCTAssertEqual(desk.requests("sync"), [
+            ["op": "sync", "accountId": outlook.id, "token": "ana.1", "inboxFirst": true],
+            ["op": "sync", "accountId": outlook.id, "token": "ana.1"],
+            ["op": "sync", "accountId": gmail.id, "token": "gus.2"]
+        ])
+        XCTAssertEqual(desk.requests("backgroundSync"), [
+            ["op": "backgroundSync", "accountId": outlook.id, "token": "ana.1"]
+        ])
+        XCTAssertEqual(desk.requests("syncStandard"), [
+            ["op": "syncStandard", "accountId": imap.id, "appPassword": "app-password", "background": false]
+        ])
+    }
+
     func testSyncSendsTheRightRequestAndRefreshesARefusedToken() async throws {
         let access = try launch()
         let ana = try await signIn(access, "ana")

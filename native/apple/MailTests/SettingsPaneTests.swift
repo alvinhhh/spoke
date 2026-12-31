@@ -100,6 +100,52 @@ final class SettingsPaneTests: XCTestCase {
         try window.clickContent(frame.midX, frame.midY)
     }
 
+    func testSplitSearchKeepsTheInboxActivityIndicator() async throws {
+        let settingsName = "inbox-activity-" + UUID().uuidString
+        let settings = try XCTUnwrap(UserDefaults(suiteName: settingsName))
+        defer { settings.removePersistentDomain(forName: settingsName) }
+        settings.set(true, forKey: "readerBesideList")
+        settings.set(false, forKey: "showContactSidebar")
+        let mail = Workspace()
+        mail.accounts = [account("home"), account("work")]
+        mail.connected = true
+        mail.loading = false
+        mail.syncing = true
+        let host = NSHostingView(rootView: DesktopMail().environment(mail).defaultAppStorage(settings))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1340, height: 680),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
+        window.contentView = host
+        window.orderBack(nil)
+        defer { window.close() }
+
+        func hasProgress(_ view: NSView) -> Bool {
+            if view.isHidden || view.visibleRect.isEmpty { return false }
+            if view is NSProgressIndicator { return true }
+            return view.subviews.contains { hasProgress($0) }
+        }
+        func expectProgress(_ visible: Bool, line: UInt = #line) async throws {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            repeat {
+                try await Task.sleep(for: .milliseconds(20))
+                host.layoutSubtreeIfNeeded()
+                if hasProgress(host) == visible { return }
+            } while ContinuousClock.now < deadline
+            XCTFail("Expected Inbox progress visible = \(visible)", line: line)
+        }
+        try await expectProgress(true)
+        mail.query = "is:unread"
+        try await expectProgress(true)
+        mail.syncing = false
+        try await expectProgress(false)
+        mail.fetching = true
+        try await expectProgress(true)
+        XCTAssertEqual(mail.query, "is:unread")
+    }
+
     func testInboxWarningOffersSignInWithoutLeavingTheCombinedSearch() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

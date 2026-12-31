@@ -581,7 +581,9 @@ struct DesktopMail: View {
                 } else {
                     mailboxPicker(includesAccounts: !mailboxes)
                 }
-                InboxActivity()
+            }
+            InboxActivity()
+            if !hasSearch {
                 Spacer(minLength: 0)
                 if !mailboxes {
                     icon("Compose  C", "square.and.pencil") { model.compose() }

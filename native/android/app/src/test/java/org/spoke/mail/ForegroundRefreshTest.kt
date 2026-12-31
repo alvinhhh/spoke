@@ -15,7 +15,10 @@ import java.time.Instant
 import java.time.LocalTime
 import java.time.ZoneId
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
@@ -118,6 +121,101 @@ class ForegroundRefreshTest {
             assertNull(vm.sync.health.getValue(owner.id).status?.lastSyncedAt)
         }
         assertTrue(host.fake.operations("sync").isEmpty())
+    }
+
+    /** Hold just the return to the chooser, after the local store has answered. */
+    private fun TestScope.holdChooserRead(sync: Sync, account: Account): () -> Unit {
+        val pending = mutableListOf<Runnable>()
+        val chooser = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) { pending += block }
+        }
+        val read = backgroundScope.launch(chooser, start = CoroutineStart.UNDISPATCHED) {
+            sync.readMissingStatus(account)
+        }
+        runCurrent()
+        assertFalse(read.isCompleted)
+        return {
+            pending.single().run()
+            assertTrue(read.isCompleted && !read.isCancelled)
+        }
+    }
+
+    @Test fun aLateChooserReadCannotOverwriteANewerInboxCheckOrDeliveryDeadline() = runTest {
+        val host = testHost()
+        val fake = host.withOutlookSecond()
+        val office = fake.accounts.single { it.id == "work" }
+        val sync = Sync(host, host.engine, { listOf(office) }) {}
+        fake.inboxCheckedAt[office.id] = NOW - 3600
+        val release = holdChooserRead(sync, office)
+        assertEquals(1, fake.operations("status").size)
+        assertNull(sync.health[office.id])
+        val queued = Outbox(office.id, "proof", "Proof", NOW + 8, "queued", "one")
+        fake.outbox[queued.draftId] = queued
+        fake.sync = {
+            fake.inboxCheckedAt[it] = NOW
+            SyncResult(false, 0, incomplete = true)
+        }
+        val visible = backgroundScope.launch { sync.run() }
+        runCurrent()
+        val latest = sync.health.getValue(office.id)
+        assertEquals(NOW, latest.status?.inboxCheckedAt)
+        assertEquals(queued.due, latest.status?.nextSendAt)
+        assertTrue(latest.incomplete)
+        release()
+        assertEquals(latest, sync.health[office.id])
+        assertEquals(2, fake.operations("status").size)
+        visible.cancelAndJoin()
+    }
+
+    @Test fun aLateChooserReadCannotFollowARemovedOrReplacedAccount() = runTest {
+        val host = testHost()
+        val fake = host.withOutlookSecond()
+        val office = fake.accounts.single { it.id == "work" }
+        val sync = Sync(host, host.engine, { fake.accounts }) {}
+        fake.inboxCheckedAt[office.id] = NOW - 3600
+        val removed = holdChooserRead(sync, office)
+        fake.accounts.remove(office)
+        removed()
+        assertNull(sync.health[office.id])
+        fake.accounts += office
+        val replaced = holdChooserRead(sync, office)
+        fake.accounts.remove(office)
+        fake.accounts += office.copy(email = "new@northwind.example")
+        replaced()
+        assertNull(sync.health[office.id])
+        // Reconnecting the same address can recreate the account with identical visible fields.
+        fake.accounts.removeAll { it.id == office.id }
+        fake.accounts += office
+        val reconnected = holdChooserRead(sync, office)
+        fake.accounts.replaceAll { if (it === office) office.copy() else it }
+        reconnected()
+        assertNull(sync.health[office.id])
+        sync.readMissingStatus(office)
+        assertEquals(3, fake.operations("status").size)
+        assertTrue(fake.operations("sync").isEmpty())
+    }
+
+    @Test fun theChooserOnlyFillsMissingStatusAndExplicitRereadsStillUpdateIt() = runTest {
+        val host = testHost()
+        val fake = host.withOutlookSecond()
+        val office = fake.accounts.single { it.id == "work" }
+        val sync = Sync(host, host.engine, { listOf(office) }) {}
+        fake.sync = { throw MailError("offline") }
+        fake.loseReply += "status"
+        val visible = backgroundScope.launch { sync.run() }
+        runCurrent()
+        assertNull(sync.health.getValue(office.id).status)
+        fake.inboxCheckedAt[office.id] = NOW - 60
+        sync.readMissingStatus(office)
+        assertEquals("offline", sync.health.getValue(office.id).refreshProblem)
+        fake.inboxCheckedAt[office.id] = NOW
+        sync.readMissingStatus(office)
+        assertEquals(NOW - 60, sync.health.getValue(office.id).status?.inboxCheckedAt)
+        assertEquals(2, fake.operations("status").size)
+        sync.reread(office.id)
+        assertEquals(NOW, sync.health.getValue(office.id).status?.inboxCheckedAt)
+        assertEquals(3, fake.operations("status").size)
+        visible.cancelAndJoin()
     }
 
     @Test fun incompletePassesPickUpChangesToOnlyTheInboxCheck() = runTest {

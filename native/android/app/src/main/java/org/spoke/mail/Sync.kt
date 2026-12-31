@@ -100,6 +100,18 @@ internal class Sync(
     suspend fun reread(id: String) {
         val latest = engine.status(id)
         if (connected.none { it.id == id }) return
+        applyStatus(id, latest)
+    }
+
+    /** The chooser can open before the first refresh finishes. A late read must not replace its result. */
+    suspend fun readMissingStatus(account: Account) {
+        fun needed() = health[account.id]?.status == null && connected.any { it === account }
+        if (!needed()) return
+        val latest = engine.status(account.id)
+        if (needed()) applyStatus(account.id, latest)
+    }
+
+    private fun applyStatus(id: String, latest: Status) {
         health = health + (id to (health[id] ?: Health()).copy(status = latest))
     }
 

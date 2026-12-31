@@ -512,8 +512,8 @@ private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean) {
     if (account.sample) return
     val health = vm.sync.health[account.id]
     // A slow first sign-in can still be waiting when the sheet opens. Read only the local store.
-    if (health?.status == null && !account.provider.standard) LaunchedEffect(vm, account.id) {
-        try { vm.sync.reread(account.id) } catch (_: MailError) { /* No saved check to show. */ }
+    if (health?.status == null && !account.provider.standard) LaunchedEffect(vm, account) {
+        try { vm.sync.readMissingStatus(account) } catch (_: MailError) { /* No saved check to show. */ }
     }
     val checked = health?.status?.inboxCheckedAt
     val stamp = remember(clock, checked, vm.minute) {

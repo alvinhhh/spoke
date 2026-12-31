@@ -10,9 +10,9 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
 {
     private sealed class Lane(Account account)
     {
-        public DateTimeOffset Next, Retry, Blocked, LastAttempt;
-        public DateTimeOffset? RegularFrom;
-        public bool Pulling, Checked, Requested, InboxFirst, Incomplete;
+        public DateTimeOffset Next, Retry, ReadAfter, Blocked, LastAttempt;
+        public DateTimeOffset? RegularFrom, ProbeAt;
+        public bool Pulling, Checked, Requested, InboxFirst, Incomplete, OfflineFailure;
         public Account Mailbox { get; private set; } = account;
         private Account? statusOwner;
         public MailStatus? LastStatus;
@@ -22,6 +22,15 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
 
         public bool HasCurrentResult => statusOwner is { } owner && Matches(owner);
         public bool Matches(Account other) => Mailbox.Provider == other.Provider && Mailbox.Email == other.Email;
+        public bool ProbeDue(DateTimeOffset now) => ProbeAt <= now && now < Next;
+        public bool ReadDue(DateTimeOffset now) => now >= Next || (now >= ReadAfter && ProbeDue(now));
+        public bool CanDeliver(DateTimeOffset now) => now >= Retry || ProbeDue(now);
+
+        public void ScheduleProbe(DateTimeOffset now)
+        {
+            ProbeAt ??= now + OfflineRetry;
+            InboxFirst |= Mailbox.Kind == Provider.Graph;
+        }
 
         public void Bind(Account value)
         {
@@ -31,6 +40,9 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             {
                 statusOwner = null;
                 InboxFirst = false;
+                OfflineFailure = false;
+                ProbeAt = null;
+                ReadAfter = default;
                 if (Mailbox.Provider == value.Provider && value.Kind is Provider.Gmail or Provider.Graph)
                     RequestPull(this);
             }
@@ -51,12 +63,15 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     // Let quick background imports finish in account order before starting a second mailbox.
     private static readonly TimeSpan HeadStart = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan Soon = TimeSpan.FromSeconds(5), Longest = TimeSpan.FromMinutes(15);
+    private static readonly TimeSpan SleepGap = TimeSpan.FromMinutes(1), OfflineRetry = TimeSpan.FromSeconds(10);
     // How old an attempt may be for a new alert, how near a sync makes a check pointless, and how long a check may take.
     private static readonly TimeSpan Recent = TimeSpan.FromMinutes(1), Near = TimeSpan.FromSeconds(30), CheckLimit = TimeSpan.FromMinutes(1);
     private readonly TimeProvider clock = time ?? TimeProvider.System;
     private readonly Dictionary<string, Lane> lanes = [];
 
     private long revision;
+    private DateTimeOffset? lastRunEnded;
+    private bool windowTimer;
     private HashSet<string> awaited = [];
     private string? requestedFirst;
     private (Lane Lane, CancellationTokenSource Limit)? checking;
@@ -206,7 +221,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         if (!lanes.TryGetValue(accountId, out var lane) || !lane.HasCurrentResult || lane.Pulling ||
             lane.Completed == 0 || lane.Completed > before) return false;
         var now = clock.GetUtcNow();
-        return now < lane.Blocked || (now < lane.Next &&
+        return now < lane.Blocked || (!lane.ReadDue(now) &&
             (lane.Failures > 0 || now - lane.LastAttempt < Recent));
     }
 
@@ -222,6 +237,9 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     // Launch and F5 can precede the first turn of any mailbox.
     public void RequestRefresh(Account[] accounts, string? firstAccountId = null)
     {
+        // The desktop requests a launch refresh before starting its timer.
+        // Standalone callers may run only when a mailbox is due.
+        if (!Running && lastRunEnded == null) windowTimer = true;
         foreach (var account in accounts.Where(a => !a.Sample).DistinctBy(a => a.Id))
         {
             if (!lanes.TryGetValue(account.Id, out var lane)) lanes[account.Id] = lane = new(account);
@@ -267,6 +285,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     {
         lane.Requested = true;
         lane.InboxFirst |= inboxFirst && lane.Mailbox.Kind == Provider.Graph;
+        lane.ProbeAt = null;
         lane.RegularFrom = null;
         (lane.Next, lane.Retry, lane.Failures) = (default, default, 0);
     }
@@ -278,10 +297,24 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         try
         {
             var connected = accounts.Where(a => !a.Sample).DistinctBy(a => a.Id).ToArray();
+            // The window ticks every five seconds even during backoff. Count only
+            // idle time between runs, never time spent waiting for a slow pull.
+            var started = clock.GetUtcNow();
+            var afterWake = windowTimer && (lastRunEnded == null || started - lastRunEnded.Value >= SleepGap)
+                ? connected.Where(a => lastRunEnded != null || (lanes.TryGetValue(a.Id, out var lane) && lane.Matches(a)))
+                    .ToDictionary(a => a.Id) : null;
             // A login can change while the provider is paused. Keep its deadline,
             // but stop displaying the old result before considering any work.
             foreach (var account in connected)
-                if (lanes.TryGetValue(account.Id, out var existing)) existing.Bind(account);
+            {
+                if (!lanes.TryGetValue(account.Id, out var existing)) continue;
+                existing.Bind(account);
+                // A mailbox in a long offline backoff may have no work on the
+                // wake tick. Leave one opportunity for Wi-Fi to come back.
+                if (afterWake != null && existing.HasCurrentResult && existing.OfflineFailure &&
+                    started >= existing.Blocked && started < existing.Next)
+                    existing.ScheduleProbe(started);
+            }
             using var run = CancellationTokenSource.CreateLinkedTokenSource(ct);
             ct = run.Token;
             using var updates = new SemaphoreSlim(1, 1);
@@ -343,7 +376,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                         if (!CanTakeTurn(other) || advanced.Contains(other.Id)) continue;
                         // A provider pause and the wait after a failure hold here as on the mailbox's own turn.
                         if (lanes.TryGetValue(other.Id, out var theirs) &&
-                            (now < theirs.Blocked || (now < theirs.Next && now < theirs.Retry))) continue;
+                            (now < theirs.Blocked || (!theirs.ReadDue(now) && !theirs.CanDeliver(now)))) continue;
                         if (await MailDue(other.Id, now) && advanced.Add(other.Id)) priority.Add(other);
                     }
                     return priority.Any(CanTakeTurn);
@@ -389,8 +422,14 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                             if (!lanes.TryGetValue(account.Id, out var lane)) lanes[account.Id] = lane = new(account);
                             var now = clock.GetUtcNow();
                             if (now < lane.Blocked) continue;
-                            var checkOnly = now < lane.Next && (now < lane.Retry || !await MailDue(account.Id, now)) && !lane.Requested;
+                            // A worker can reach a probe after the delivery wait expires.
+                            // Charge a genuinely due send its normal backoff if it fails.
+                            bool readDue = lane.ReadDue(now);
+                            bool delivery = now < lane.Next && (now >= lane.Retry || (!readDue && lane.ProbeDue(now))) &&
+                                await MailDue(account.Id, now);
+                            var checkOnly = !readDue && !delivery && !lane.Requested;
                             if (!lane.Matches(account) || (checkOnly && !awaited.Contains(account.Id))) continue;
+                            if (delivery && now >= lane.Retry) lane.ProbeAt = null;
                             if (checkOnly && checkingReplies)
                             {
                                 deferredChecks.Add(account.Id);
@@ -455,7 +494,8 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                             lane.Pulling = true;
                             lane.Completed = 0;
                             Started?.Invoke();
-                            await Pull(account, lane, Changed, () => Waiting(account), inboxFirst, ct);
+                            bool firstPull = afterWake != null && afterWake.Remove(account.Id, out var original) && lane.Matches(original);
+                            await Pull(account, lane, Changed, () => Waiting(account), inboxFirst, firstPull, ct);
                             lane.LastAttempt = clock.GetUtcNow();
                             lane.Completed = ++revision;
                             MailboxChecked?.Invoke(account.Id);
@@ -486,6 +526,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         }
         finally
         {
+            lastRunEnded = clock.GetUtcNow();
             requestedFirst = null;
             Running = false;
         }
@@ -563,14 +604,14 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         catch (MailException) { return null; }
     }
 
-    private async Task<SyncPage> StandardPage(Account account, CancellationToken ct)
+    private async Task<SyncPage> StandardPage(Account account, Func<Task<string>> readPassword, CancellationToken ct)
     {
         // Take the locks in sign-in order: account changes, then the refresh lane.
         // A reconnect can replace the password between pages, but not between reading and using it.
         await mail.accountChanges.WaitAsync(ct);
         try
         {
-            var password = await secret(account, ct);
+            var password = await readPassword();
             ct.ThrowIfCancellationRequested();
             return await mail.SyncStandard(account.Id, password, ct: ct);
         }
@@ -579,12 +620,22 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
 
     // A pull that yields to another delivery resumes on the next tick.
     private async Task Pull(Account account, Lane lane, Func<Task> changed, Func<Task<bool>> waiting,
-        bool inboxFirst, CancellationToken ct)
+        bool inboxFirst, bool afterWake, CancellationToken ct)
     {
         string? problem = null;
         string? outgoing = null;
         long? resumeAt = null;
         bool more = true;
+        bool probe = lane.ProbeDue(clock.GetUtcNow());
+        lane.ProbeAt = null;
+        bool readingCredential = false, offline = false;
+        async Task<string> Credential()
+        {
+            readingCredential = true;
+            var value = await secret(account, ct);
+            readingCredential = false;
+            return value;
+        }
         string? token = null;
         for (int page = 0; more && problem == null && page < Pages; page++)
         {
@@ -593,8 +644,8 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             try
             {
                 var result = account.Standard
-                    ? await StandardPage(account, ct)
-                    : await mail.Sync(account.Id, token ??= await secret(account, ct), ct, inboxFirst: inboxFirst);
+                    ? await StandardPage(account, Credential, ct)
+                    : await mail.Sync(account.Id, token ??= await Credential(), ct, inboxFirst: inboxFirst);
                 inboxFirst = false;
                 more = result.More;
                 outgoing = result.OutgoingError;
@@ -610,32 +661,47 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                 problem = (e as MailException)?.Code ?? "unavailable";
                 // The first pull can lose the network before the token or Inbox arrives.
                 // Preserve the requested page for the existing retry, without waking it early.
-                if (inboxFirst && lane.Matches(account) &&
-                    (problem == "offline" || (token == null && problem == "unavailable")))
-                    lane.InboxFirst = true;
+                offline = problem == "offline" || (readingCredential && problem == "unavailable");
+                if (inboxFirst && lane.Matches(account) && offline) lane.InboxFirst = true;
             }
         }
         var now = clock.GetUtcNow();
         lane.Problem = problem ?? outgoing;
+        lane.OfflineFailure = offline;
         // A reconnect during this pull already requested the next tick. Don't replace
         // it with the old connection's backoff. Provider pauses apply in either case.
-        if (!lane.Requested)
+        // A failed probe spends only the extra opportunity. The original read
+        // and delivery deadlines and the failure count stay in effect.
+        bool failedProbe = probe && offline;
+        if (!lane.Requested && !failedProbe)
         {
             lane.Failures = problem == null ? 0 : Math.Min(lane.Failures + 1, 6);
             var wait = TimeSpan.FromSeconds(15 << lane.Failures);
             // A local read budget only schedules the next pull. Requests and due mail can still run.
             lane.RegularFrom = problem == null && resumeAt == null && !more ? now : null;
+            if (resumeAt is long at) lane.ReadAfter = Deadline(at, now.ToUnixTimeSeconds());
+            else if (problem == null) lane.ReadAfter = default;
             lane.Next = problem != null ? now + Shorter(wait, Longest)
-                : resumeAt is long at ? Deadline(at, now.ToUnixTimeSeconds())
+                : resumeAt != null ? lane.ReadAfter
                 : now + (more ? Soon : Interval);
             lane.Retry = now + (problem != null ? Shorter(wait, TimeSpan.FromMinutes(1)) : Soon);
+            if (lane.Next < lane.ReadAfter) lane.Next = lane.ReadAfter;
         }
         await Pause(account.Id, lane, problem == "rateLimited", now);
+        // Selection checks Blocked separately, even if the probe's provider
+        // pause ends before the original retry.
+        if (failedProbe) return;
         // A short provider pause can end before the ordinary failure backoff.
         if (lane.Blocked > now)
         {
             lane.RegularFrom = null;
-            lane.Next = lane.Blocked;
+            lane.Next = lane.ReadAfter > lane.Blocked ? lane.ReadAfter : lane.Blocked;
+            lane.Retry = lane.Blocked;
+        }
+        else if (afterWake && offline && !lane.Requested && lane.Matches(account))
+        {
+            // Wi-Fi can return without a notification.
+            lane.ScheduleProbe(now);
         }
     }
 

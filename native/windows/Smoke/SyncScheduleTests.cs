@@ -16,6 +16,11 @@ internal static class SyncScheduleTests
         await InboxPages(outlook);
         await OutlookRefreshAcrossEmptyPage(gmail, outlook);
         await InboxAfterReconnect(outlook);
+        await OfflineAfterSleep(outlook);
+        await WakeDuringBackoff(outlook);
+        await DelayedProbe(outlook, gmail);
+        await OfflineBackoff(gmail);
+        await OfflineReadBudget(gmail);
         await RefreshOneMailbox(gmail, outlook);
         await InboxNotice(gmail, outlook);
         await ReplacedLogin(outlook);
@@ -100,7 +105,8 @@ internal static class SyncScheduleTests
     // The engine accepts true or an absent field. Even false or null would change the request.
     private static async Task InboxAfterReconnect(Account outlook)
     {
-        foreach (bool beforeSync in new[] { true, false })
+        foreach (Exception? credentialError in new Exception?[] { new MailException("offline"), new TimeoutException(),
+            new MailException("unauthorized"), null })
         {
             var clock = new Clock(1_800_000_000);
             bool offline = true;
@@ -109,23 +115,293 @@ internal static class SyncScheduleTests
                 .On("deliverySchedule", _ => new Dictionary<string, long>())
                 .On("status", _ => new MailStatus(0, false, false, false, 0, null)));
             await using var mail = new Mail(engine);
-            var pump = new SyncPump(mail, (_, _) => offline && beforeSync
-                ? Task.FromException<string>(new MailException("offline")) : Task.FromResult("fictional"), clock);
+            var pump = new SyncPump(mail, (_, _) => offline && credentialError != null
+                ? Task.FromException<string>(credentialError) : Task.FromResult("fictional"), clock);
             Task Run() => pump.Run([outlook], () => Task.CompletedTask, default);
             pump.RequestRefresh([outlook]);
             await Run();
-            offline = false;
-            clock.Now += 29;
+            offline = credentialError is TimeoutException;
+            clock.Now += 9;
             await Run();
-            That(engine.Count("sync") == (beforeSync ? 0 : 1), "An offline Inbox check keeps its retry delay");
+            That(pump.Revision == 1, "An offline launch waits ten seconds before checking again");
             engine.Clear();
             clock.Now++;
             await Run();
+            if (credentialError is MailException { Code: "unauthorized" })
+            {
+                That(pump.Revision == 1, "A revoked login gets no extra credential check");
+                offline = true;
+                foreach (int seconds in new[] { 20, 30, 30, 70, 10 })
+                {
+                    clock.Now += seconds;
+                    await Run();
+                }
+                That(pump.Revision == 3, "Sleep during sign-in backoff cannot trigger a credential check");
+                continue;
+            }
+            if (offline)
+            {
+                That(pump.Revision == 2, "Credential timeout gets one extra attempt");
+                clock.Now += 10;
+                offline = false; // Wi-Fi comes back silently at +20.
+                await Run();
+                clock.Now += 9;
+                await Run();
+                That(pump.Revision == 2, "Another timeout waits for the ordinary retry");
+                clock.Now++;
+                await Run();
+            }
             CheckInboxFirst(engine, outlook, true, false, false);
             engine.Clear();
             clock.Now += 5;
             await Run();
             CheckInboxFirst(engine, outlook, false, false, false);
+        }
+    }
+
+    private static async Task OfflineAfterSleep(Account outlook)
+    {
+        var clock = new Clock(1_800_000_000);
+        long due = clock.Now + 60;
+        bool offline = false;
+        var engine = new Recorder(new Script()
+            .On("sync", _ => offline ? throw new MailException("offline") : new SyncPage(true, 0))
+            .On("deliverySchedule", _ => new Dictionary<string, long> { [outlook.Id] = due })
+            .On("status", _ => new MailStatus(0, false, false, false, 0, null)));
+        await using var mail = new Mail(engine);
+        var pump = new SyncPump(mail, (_, _) => Task.FromResult("fictional"), clock);
+        Task Tick(int seconds)
+        {
+            clock.Now += seconds;
+            return pump.Run([outlook], () => Task.CompletedTask, default);
+        }
+
+        pump.RequestRefresh([outlook]);
+        await Tick(0); // History still has another page.
+        offline = true;
+        await Tick(5);
+        await Tick(120); // The message came due during sleep. Wi-Fi is still down.
+        That(pump.Revision == 3 && pump.Problem(outlook.Id) == "offline", "The wake pull also failed offline");
+        offline = false;
+        engine.Clear();
+        await Tick(5);
+        await Tick(4);
+        That(pump.Revision == 3, "Due delivery cannot bypass the ten-second wait");
+        await Tick(1);
+        CheckInboxFirst(engine, outlook, true, false, false);
+        That(pump.Problem(outlook.Id) == null, "A full sync can deliver and refresh Inbox without a network event");
+        engine.Clear();
+        await Tick(5);
+        CheckInboxFirst(engine, outlook, false, false, false);
+    }
+
+    private static async Task WakeDuringBackoff(Account outlook)
+    {
+        foreach (string scenario in new[] { "inbox", "delivery", "earlier read", "replacement" })
+        {
+            const int start = 1_800_000_000;
+            var clock = new Clock(start);
+            bool offline = true;
+            bool queued = scenario == "delivery";
+            var engine = new Recorder(new Script()
+                .On("sync", _ =>
+                {
+                    if (offline) throw new MailException("offline");
+                    if (clock.Now >= start + 1065) queued = false;
+                    return new SyncPage(false, 0);
+                })
+                .On("deliverySchedule", _ => queued
+                    ? new Dictionary<string, long> { [outlook.Id] = start + 1065 } : new Dictionary<string, long>())
+                .On("status", _ => new MailStatus(0, false, false, false, 0, null)));
+            await using var mail = new Mail(engine);
+            var pump = new SyncPump(mail, (_, _) => Task.FromResult("fictional"), clock);
+            List<long> attempts = [];
+            pump.Started += () => attempts.Add(clock.Now - start);
+            Account current = outlook;
+            Task At(int seconds)
+            {
+                clock.Now = start + seconds;
+                return pump.Run([current], () => Task.CompletedTask, default);
+            }
+
+            pump.RequestRefresh([outlook]);
+            for (int t = 0; t <= 940; t += 5) await At(t);
+            That(attempts.SequenceEqual([0, 10, 30, 90, 210, 450, 930]), "Outlook reached its 15-minute backoff");
+            attempts.Clear();
+            engine.Clear();
+            // Retry passed at 990, but the next ordinary read is at 1830.
+            int wake = scenario == "earlier read" ? 1825 : 1060;
+            await At(wake);
+            offline = false;
+            if (scenario == "replacement") current = outlook with { Provider = "gmail" };
+            for (int elapsed = 5; elapsed <= 30; elapsed += 5) await At(wake + elapsed);
+            if (scenario == "replacement")
+                That(attempts.Count == 0, "An account reusing the ID cannot inherit a wake check");
+            else
+            {
+                long expected = scenario switch { "delivery" => 1065, "earlier read" => 1830, _ => 1070 };
+                That(attempts.SequenceEqual([expected]),
+                    $"Expected one {scenario} turn at {expected} after wake, got [{string.Join(", ", attempts)}]");
+                CheckInboxFirst(engine, outlook, true);
+            }
+        }
+    }
+
+    private static async Task DelayedProbe(Account outlook, Account gmail)
+    {
+        foreach (bool delivery in new[] { false, true })
+        {
+            var clock = new Clock(1_800_000_000);
+            var engine = new Recorder(new Script()
+                .On("sync", r => r.GetProperty("accountId").GetString() == outlook.Id
+                    ? throw new MailException("offline") : new SyncPage(false, 0))
+                .On("deliverySchedule", _ => delivery ? new Dictionary<string, long> { [outlook.Id] = clock.Now }
+                    : new Dictionary<string, long>())
+                .On("status", _ => new MailStatus(0, false, false, false, 0, null)));
+            await using var mail = new Mail(engine);
+            var release = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var both = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int waiting = 0, attempts = 0;
+            var pump = new SyncPump(mail, (account, ct) =>
+            {
+                if (account.Id == outlook.Id)
+                {
+                    attempts++;
+                    return Task.FromResult("fictional");
+                }
+                if (++waiting == 2) both.TrySetResult();
+                return release.Task.WaitAsync(ct);
+            }, clock);
+            Task Tick(int seconds, params Account[] accounts)
+            {
+                clock.Now += seconds;
+                return pump.Run(accounts, () => Task.CompletedTask, default);
+            }
+
+            pump.RequestRefresh([outlook]);
+            foreach (int seconds in new[] { 0, 10, 20, 30, 30, 120 }) await Tick(seconds, outlook);
+            That(attempts == 5, "The wake failure at 210 schedules a check at 220");
+            engine.Clear();
+            var run = Tick(5, gmail, gmail with { Id = "other" }, outlook);
+            try
+            {
+                await both.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                clock.Now += 60; // Both workers were busy past Retry (270), before Next (450).
+            }
+            finally
+            {
+                release.TrySetResult("fictional");
+                await run.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            That(attempts == 6, "The first free worker takes the delayed check or a due delivery");
+            CheckInboxFirst(engine, outlook, true);
+            for (int i = 0; i < 11; i++) await Tick(5, outlook);
+            That(attempts == 6, "Neither a failed probe nor a due delivery spins on ordinary ticks");
+            await Tick(5, outlook);
+            That(attempts == (delivery ? 7 : 6), "A real send keeps its next retry, an Inbox check runs once");
+        }
+    }
+
+    private static async Task OfflineBackoff(Account gmail)
+    {
+        var clock = new Clock(1_800_000_000);
+        long? pause = null;
+        bool due = true;
+        var engine = new Recorder(new Script()
+            .On("sync", _ => throw new MailException("offline"))
+            .On("deliverySchedule", _ => due ? new Dictionary<string, long> { [gmail.Id] = clock.Now } : new Dictionary<string, long>())
+            .On("status", _ => new MailStatus(0, false, false, false, 0, pause)));
+        await using var mail = new Mail(engine);
+        var pump = new SyncPump(mail, (_, _) => Task.FromResult("fictional"), clock);
+        Task Tick(int seconds)
+        {
+            clock.Now += seconds;
+            return pump.Run([gmail], () => Task.CompletedTask, default);
+        }
+
+        pump.RequestRefresh([gmail]);
+        pump.Started += () =>
+        {
+            if (pump.Revision == 0) clock.Now += 120;
+        };
+        await Tick(0);
+        await Tick(10);
+        That(pump.Revision == 2, "One extra launch check also applies to Gmail");
+        pump.SetActive(false);
+        pump.SetActive(true);
+        await Tick(10);
+        await Tick(9);
+        That(pump.Revision == 2, "A slow launch pull and focus changes cannot rearm the extra retry");
+        await Tick(1);
+        That(pump.Revision == 3, "A failed extra check preserves the original 30-second deadline");
+        for (int i = 0; i < 11; i++) await Tick(5);
+        That(pump.Revision == 3, "The next ordinary failure waits a minute");
+        await Tick(5);
+        await Tick(10);
+        That(pump.Revision == 4, "A minute between attempts with regular ticks is not sleep");
+
+        // The fourth ordinary failure waits four minutes for reads, one minute for a due send.
+        await Tick(120);
+        pause = clock.Now + 20;
+        await Tick(10);
+        pause = null;
+        await Tick(49);
+        That(pump.Revision == 6, "A short provider pause on the extra check keeps the longer delivery backoff");
+        await Tick(1);
+        That(pump.Revision == 7, "Due mail retries at the original minute");
+        due = false;
+        await Tick(480);
+        await Tick(10);
+        for (int i = 0; i < 17; i++) await Tick(50);
+        await Tick(39);
+        That(pump.Revision == 9, "The extra check cannot shorten the ordinary 15-minute read backoff");
+        await Tick(1);
+        That(pump.Revision == 10, "The extra check cannot extend the ordinary read backoff either");
+        due = true;
+        pause = clock.Now + 120 + 45;
+        await Tick(120);
+        pause = null;
+        await Tick(10);
+        await Tick(34);
+        That(pump.Revision == 11, "The provider pause overrides wake recovery even with delivery due");
+        await Tick(1);
+        That(pump.Revision == 12, "The provider deadline still releases the mailbox");
+        CheckInboxFirst(engine, gmail, new bool[12]);
+    }
+
+    private static async Task OfflineReadBudget(Account gmail)
+    {
+        foreach (bool stillDue in new[] { false, true })
+        {
+            var clock = new Clock(1_800_000_000);
+            long resume = clock.Now + 180;
+            bool due = false;
+            var engine = new Recorder(new Script()
+                .On("sync", _ => due ? throw new MailException("offline") : new SyncPage(false, 0, ResumeAt: resume))
+                .On("deliverySchedule", _ => due ? new Dictionary<string, long> { [gmail.Id] = clock.Now } : new Dictionary<string, long>())
+                .On("status", _ => new MailStatus(0, false, false, false, 0, null)));
+            await using var mail = new Mail(engine);
+            var pump = new SyncPump(mail, (_, _) => Task.FromResult("fictional"), clock);
+            Task Tick(int seconds)
+            {
+                clock.Now += seconds;
+                return pump.Run([gmail], () => Task.CompletedTask, default);
+            }
+
+            pump.RequestRefresh([gmail]);
+            await Tick(0);
+            due = true;
+            await Tick(90);
+            due = stillDue;
+            await Tick(10);
+            long attempts = stillDue ? 3 : 2;
+            That(pump.Revision == attempts, "Only a still-due send can use the extra check during a read pause");
+            due = false;
+            await Tick(20);
+            await Tick(59);
+            That(pump.Revision == attempts, "A failed send cannot advance a budgeted read");
+            await Tick(1);
+            That(pump.Revision == attempts + 1, "The original read budget releases the Inbox on time");
         }
     }
 

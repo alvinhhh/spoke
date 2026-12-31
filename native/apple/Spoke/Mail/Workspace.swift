@@ -369,9 +369,9 @@ final class Workspace {
         // The narrow search field can hide the word a shorter suggestion drops.
         if shorterQuery != nil, onlinePages.isEmpty,
            let phrase = MailSearchFlags(query).removingFlags, phrase.count <= 64 {
-            return "No local matches for “\(phrase)”"
+            return "No matches for “\(phrase)” on this device"
         }
-        if onlinePages.isEmpty { return "No local matches" }
+        if onlinePages.isEmpty { return "No matches on this device" }
         return searchCoverageIncomplete ? "No matches on this device" : "No matches"
     }
     private(set) var snoozeRequest: SnoozeRequest?
@@ -2299,7 +2299,7 @@ final class Workspace {
                 checkAlerts()
                 guard scope == scopeGeneration else { refreshVisiblePage(); return }
                 reload(preferred: index)
-                announce(time.map { "Follow-up moved to " + $0.composerText } ?? "Follow-up done",
+                announce(time.map { "Reminder moved to " + $0.composerText } ?? "Reminder stopped",
                          receipt: receipt, for: FollowUpEdit.lifetime)
             } catch {
                 guard engine === self.engine else { return }
@@ -2591,6 +2591,39 @@ extension Workspace {
         let origin = DraftLocation(key: row.key, account: replyListAccount, loaded: drafts.count, scope: scopeGeneration)
         try await present(draft, origin: origin)
     }
+
+    func draftCc(_ row: MailDraftRow) async throws -> String? {
+        guard let engine, row.hasCc == true else { return nil }
+        let scope = scopeGeneration
+        let visit = sheetGeneration
+        func current() -> Bool {
+            !Task.isCancelled && engine === self.engine && showingExcerpts
+                && scope == scopeGeneration && visit == sheetGeneration
+                && (listAccount == nil || listAccount == row.accountId)
+                && !removingAccount && !changingAddress && editor == nil && pendingEditor == nil
+                && accounts.contains { $0.id == row.accountId } && drafts.contains(row)
+        }
+        guard current() else { return nil }
+        struct Copies: Decodable, Sendable {
+            let accountId, draftId, ccPreview: String
+            let revision: Int64
+        }
+        let response: Copies = try await engine.call(.init(op: "draftCc", accountId: row.accountId,
+            draftId: row.id, expectedRevision: row.revision))
+        guard current() else { return nil }
+        guard response.accountId == row.accountId, response.draftId == row.id else {
+            throw MailFailure(code: "wrongAccount")
+        }
+        guard response.revision == row.revision else { throw MailFailure(code: "conflict") }
+        let cc = response.ccPreview
+        let count = cc.unicodeScalars.count
+        guard !cc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              count <= 500 || (count == 501 && cc.hasSuffix("…")) else {
+            throw MailFailure(code: "invalid")
+        }
+        return cc
+    }
+
 
     private func listedDraft(_ row: MailDraftRow) async throws -> ComposeDraft? {
         guard let engine, sheet == .drafts, listAccount == nil || listAccount == row.accountId else { return nil }

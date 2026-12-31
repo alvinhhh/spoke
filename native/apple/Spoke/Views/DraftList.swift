@@ -489,6 +489,85 @@ private struct ThreadDraftRecipients: View {
     }
 }
 
+private struct DraftCcButton: View {
+    @Environment(Workspace.self) private var model
+    @Environment(\.scenePhase) private var phase
+    let row: MailDraftRow
+    let context: String
+    let select: () -> Void
+    @State private var showing = false
+    @State private var addresses: String?
+    @State private var failed = false
+
+    var body: some View {
+        Button {
+            select()
+            addresses = nil
+            failed = false
+            showing = true
+        } label: {
+            Text("Cc").font(.callout.weight(.medium))
+                .frame(minWidth: 28, minHeight: 28).touchTarget()
+        }
+        .buttonStyle(.borderless)
+        .accessibilityLabel("Show Cc")
+        .accessibilityValue(Text(verbatim: context))
+        .help("Show Cc")
+        .popover(isPresented: $showing) {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("Cc").font(.headline)
+                    Spacer()
+                    Button("Close") { showing = false }.keyboardShortcut(.cancelAction)
+                }
+                Text(verbatim: context).font(.caption).foregroundStyle(MailColor.secondary)
+                    .lineLimit(3).mailAddressLayout()
+                if failed {
+                    Text("Couldn’t load Cc. Refresh Drafts and try again.")
+                } else if let addresses, phase == .active {
+                    ScrollView {
+                        Text(verbatim: addresses).mailAddressLayout().textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(maxHeight: 280)
+                    .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    ProgressView()
+                }
+            }
+            .padding()
+            #if os(macOS)
+            .frame(width: 340)
+            #else
+            .presentationDetents([.medium, .large])
+            #endif
+            .task {
+                do {
+                    let loaded = try await model.draftCc(row)
+                    guard !Task.isCancelled, showing else { return }
+                    if let loaded { addresses = loaded } else { showing = false }
+                } catch {
+                    guard !Task.isCancelled, showing else { return }
+                    failed = true
+                }
+            }
+        }
+        .onChange(of: showing) { if !showing { addresses = nil } }
+        .onChange(of: phase) { if phase != .active { dismiss() } }
+        .onChange(of: row) { dismiss() }
+        .onChange(of: model.accountId) { dismiss() }
+        .onChange(of: model.sheet) { dismiss() }
+        .onDisappear { dismiss() }
+    }
+
+    private func dismiss() {
+        showing = false
+        addresses = nil
+    }
+}
+
+
 private struct DraftLine: View {
     let draft: MailDraftRow
     let account: MailAccount?
@@ -508,10 +587,11 @@ private struct DraftLine: View {
         let title = draft.subject.isEmpty ? "No subject" : draft.subject
         let hasTo = !draft.to.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let recipient = hasTo ? "To \(draft.to)" : draft.copies.map { "\($0) only" } ?? "No recipients"
-        let copies = hasTo ? draft.copies.map { "Includes \($0)" } : nil
+        let copies = hasTo && draft.hasBcc == true ? "Includes Bcc" : nil
         let time = draft.editDate?.formatted(date: .abbreviated, time: .shortened)
         let mailbox = account.map { $0.sample ? "From \($0.shortName) · \($0.email)" : "From \($0.email)" }
-        let description = [recipient, copies,
+        let spokenCopies = hasTo ? draft.copies.map { "Includes " + $0 } : nil
+        let description = [recipient, spokenCopies,
                            mailbox, title, draft.hasAttachments ? "Has attachments" : nil,
                            draft.preview, time.map { "Edited \($0)" }].compactMap { $0 }.joined(separator: ", ")
         let detail = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 3))
@@ -524,15 +604,17 @@ private struct DraftLine: View {
                             .mailAddressLayout()
                             .lineLimit(typeSize.isAccessibilitySize ? 3 : 1).truncationMode(.middle)
                             .fixedSize(horizontal: false, vertical: true)
-                        if let copies {
-                            Text(verbatim: copies).font(.caption).foregroundStyle(MailColor.secondary)
-                                .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
-                        }
                         if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
                         if let date = draft.editDate {
                             DraftEditTime(date: date)
                                 .font(.caption.monospacedDigit()).foregroundStyle(MailColor.secondary).layoutPriority(1)
                         }
+                    }
+                    if let copies {
+                        Text(verbatim: copies).font(.caption).foregroundStyle(MailColor.secondary)
+                            .mailAddressLayout()
+                            .lineLimit(typeSize.isAccessibilitySize ? 3 : 1).truncationMode(.middle)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                     let subject = HStack(alignment: .firstTextBaseline, spacing: 6) {
                         Text(verbatim: title).lineLimit(typeSize.isAccessibilitySize ? 3 : 1)
@@ -585,6 +667,11 @@ private struct DraftLine: View {
             .accessibilityAction(named: "Discard draft") { discard() }
             .contextMenu { rowActions }
             #endif
+            if draft.hasCc == true {
+                let context = [mailbox, recipient, title, time.map { "Edited \($0)" }]
+                    .compactMap { $0 }.joined(separator: " · ")
+                DraftCcButton(row: draft, context: context, select: select)
+            }
             #if os(macOS)
             Menu { rowActions } label: {
                 Image(systemName: "ellipsis").foregroundStyle(MailColor.secondary).frame(width: 28, height: 28)

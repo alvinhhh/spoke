@@ -283,6 +283,7 @@ private struct InboxViewport: NSViewRepresentable {
     let query: String
     let locale: Locale
     let now: Date
+    var newestInboxDate: Int64? { folder == .inbox && query.isEmpty ? rows.first?.at : nil }
     #if SPOKE_BENCHMARK
     let victim: MailKey?
     #endif
@@ -412,7 +413,7 @@ struct InboxLayout {
     /// Preserve the first surviving conversation's position. A reader at the
     /// top should see incoming mail immediately. A scrolled reader should not
     /// lose their place when the density or search results change.
-    func anchoredTop(from old: InboxLayout, in rect: CGRect) -> CGFloat? {
+    func anchoredTop(from old: InboxLayout, in rect: CGRect, ignoringNewerThan cutoff: Int64? = nil) -> CGFloat? {
         guard rect.minY > 0 else { return nil }
         var offsets = [MailKey: CGFloat]()
         func adjusted(_ y: CGFloat, at index: Int) -> CGFloat {
@@ -442,6 +443,8 @@ struct InboxLayout {
         for (day, group) in days.enumerated() {
             for index in group.rows.indices {
                 guard let offset = offsets[group.rows[index].id], offset < (best?.offset ?? .infinity) else { continue }
+                // A reply can take the anchor itself to the top. Stay with its neighbours.
+                if let cutoff, group.rows[index].at > cutoff { continue }
                 best = (offset, origin(of: index, day: day) - adjusted(offset, at: index))
                 if offset == firstOffset { return best?.top }
             }
@@ -481,6 +484,8 @@ private final class InboxScroll: NSScrollView {
     private var waitingRows = [InboxRow]()
     private var headings = [InboxDateGroup.ID: NSHostingView<DayHeading>]()
     private var footer: NSHostingView<InboxFooter>?
+    private var arrivals = InboxArrivals()
+    private var newMail: NSHostingView<NewMailButton>?
     private var lastVisible: MailKey?
     private var renderedBounds: NSRect?
     private var rendering = false
@@ -594,6 +599,7 @@ private final class InboxScroll: NSScrollView {
     }
 
     func show(_ page: InboxViewport) {
+        arrivals.update(accountId: page.accountId, newestAt: page.newestInboxDate, atTop: contentView.bounds.minY <= 0)
         self.page = page
         renderedBounds = nil
         refresh()
@@ -635,13 +641,15 @@ private final class InboxScroll: NSScrollView {
             reveal = layout.reveal(index, in: contentView.bounds)
         } else if let old = displayedLayout, previous?.accountId == page.accountId,
                   rowsChanged || old.rowHeight != layout.rowHeight || priorBounds.height > contentView.bounds.height {
-            reveal = layout.anchoredTop(from: old, in: priorBounds)
+            let cutoff = arrivals.pending ? previous?.newestInboxDate : nil
+            reveal = layout.anchoredTop(from: old, in: priorBounds, ignoringNewerThan: cutoff)
             // Keep new arrivals in sight at the top. Otherwise move the anchor
             // only as far as needed to keep a fully visible selection in view.
             if priorBounds.minY > 0 || previous?.rows.first?.id == page.rows.first?.id,
                let selection = page.selection, let frame = rows[selection]?.frame,
                frame.minY >= priorBounds.minY + old.heading, frame.maxY <= priorBounds.maxY,
                let index = page.rows.firstIndex(where: { $0.id == selection }),
+               cutoff.map({ page.rows[index].at <= $0 }) ?? true,
                let day = layout.days.firstIndex(where: { $0.rows.indices.contains(index) }) {
                 let y = layout.origin(of: index, day: day)
                 let bottom = y + layout.height(of: index) - contentView.bounds.height
@@ -656,6 +664,9 @@ private final class InboxScroll: NSScrollView {
         displayedLayout = layout
         let rect = contentView.bounds
         renderedBounds = rect
+        if arrivals.pending && rect.minY <= 0 {
+            arrivals.update(accountId: page.accountId, newestAt: page.newestInboxDate, atTop: true)
+        }
         render(page, layout: layout, columns: columns, rect: rect, footerHeight: footerHeight)
     }
 
@@ -738,6 +749,24 @@ private final class InboxScroll: NSScrollView {
             order.append(button)
         } else {
             footer = nil
+        }
+        if arrivals.pending && page.enabled {
+            // Pin the same host as the clip moves. Scrolling never invalidates the SwiftUI page.
+            let button = newMail ?? NSHostingView(rootView: NewMailButton { [weak self] in
+                guard let self, !self.isHiddenOrHasHiddenAncestor else { return }
+                self.contentView.scroll(to: .zero)
+                self.reflectScrolledClipView(self.contentView)
+            })
+            if newMail == nil {
+                button.setFrameSize(button.intrinsicContentSize)
+                button.sizingOptions = []
+                newMail = button
+            }
+            button.setFrameOrigin(NSPoint(x: (rect.midX - button.frame.width / 2).rounded(), y: rect.minY + 8))
+            paint.append(button)
+            order.insert(button, at: 0)
+        } else {
+            newMail = nil
         }
         document.readingOrder = order
         if document.subviews != paint { document.subviews = paint }

@@ -983,6 +983,7 @@ final class EditorSession: Identifiable {
 
 private struct SourceSuggestionPreview: View {
     let text: String
+    let sender: String
     @State private var expanded = false
     @State private var displayedHeight: CGFloat = 0
     @State private var measuredHeight: CGFloat = 0
@@ -990,6 +991,10 @@ private struct SourceSuggestionPreview: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Suggestion").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            Text(verbatim: sender)
+                .font(.caption).foregroundStyle(MailColor.secondary)
+                .textSelection(.enabled)
+                .accessibilityIdentifier("suggestion.sourceSender")
             Text(verbatim: text)
                 .lineLimit(expanded ? nil : 3)
                 .fixedSize(horizontal: false, vertical: true)
@@ -1232,7 +1237,11 @@ struct ComposeHost: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
                         if current(), let text = session.sourceSuggestion(opened, threadVersion: writingVersion.token) {
-                            SourceSuggestionPreview(text: text)
+                            SourceSuggestionPreview(
+                                text: text,
+                                sender: session.senderUnavailable || session.sender.isEmpty
+                                    ? "Mailbox: \(account.email)" : "From: \(identity.senderWithLabel)"
+                            )
                             Divider()
                         }
                         if let record = opened.record {

@@ -25,7 +25,7 @@ enum MailCommand: String, CaseIterable, Identifiable {
         case .star: return ("Toggle star", "star", "S")
         case .read: return ("Mark read or unread", "envelope", "U")
         case .snooze: return ("Snooze", "clock", "H")
-        case .followUpDone: return ("Follow-up done", "checkmark", "D")
+        case .followUpDone: return ("Stop reminder", "bell.slash", "D")
         case .followUpLater: return ("Follow up later…", "bell", "T")
         case .trash: return ("Move to Trash", "trash", "⌘⌫")
         case .move: return ("Move or label", "folder", "V")
@@ -101,6 +101,12 @@ enum MailCommand: String, CaseIterable, Identifiable {
             if term == "done" || term == "archive" { return self == .archive || self == .done }
         }
         let name = label(in: model, isShown: isShown)
+        if self == .followUpDone {
+            // Keep the old name searchable without matching “to done” across “stop” and “done”.
+            return [name, "Follow-up done", "Follow up done"].contains { title in
+                terms.allSatisfy { title.localizedStandardContains(String($0)) }
+            }
+        }
         if self == .read {
             // Searching for “mark read” must not offer “Mark as unread”.
             let words = name.split(separator: " ")

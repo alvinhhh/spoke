@@ -492,6 +492,68 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testAccountChooserAnnouncesTheAddressOnceAndDistinguishesMatchingNames() {
+        let mail = Workspace()
+        func account(_ name: String, _ email: String, sample: Bool = false) -> MailAccount {
+            MailAccount(id: sample ? "work" : email, provider: .gmail, email: email, name: name,
+                        aliases: [], signature: "", sample: sample)
+        }
+        let work = account(" Alex \n", "alex@work.example")
+        let home = account("Alex", "alex@home.example")
+        mail.accounts = [work, home]
+        XCTAssertEqual(MobileAccountName(nil, in: mail).spoken, "All accounts")
+        XCTAssertEqual(MobileAccountName(work, in: mail).spoken, "Alex, alex@work.example")
+        XCTAssertEqual(MobileAccountName(home, in: mail).spoken, "Alex, alex@home.example")
+        for name in ["  ", " ALEX@work.example "] {
+            let label = MobileAccountName(account(name, work.email), in: mail)
+            XCTAssertEqual(label.title, work.email)
+            XCTAssertNil(label.address)
+            XCTAssertEqual(label.spoken, work.email)
+        }
+        let sample = account("Alex", "demo@work.example", sample: true)
+        mail.accounts = [sample, home]
+        XCTAssertEqual(MobileAccountName(sample, in: mail).spoken, "Work · Sample, demo@work.example")
+    }
+
+    func testAccountChooserFitsTwoAccountsAndBoundsOverflowAtAccessibilitySizes() {
+        let mail = Workspace()
+        mail.accounts = [
+            MailAccount(id: "work", provider: .graph, email: "alexandra.patel@research-department.example",
+                        name: "Alexandra Patel", aliases: [], signature: "", sample: false),
+            MailAccount(id: "home", provider: .gmail, email: "alexandra.patel@home.example",
+                        name: "Alexandra Patel", aliases: [], signature: "", sample: false)
+        ]
+        mail.accountId = "home"
+        for width in [CGFloat(320), 375] {
+            // Also allow for a popover inset on both sides of the phone.
+            for available in [width, width - 64] {
+                for size in [DynamicTypeSize.large, .accessibility5] {
+                    let rows = MobileAccountChoices { _ in XCTFail("Unexpected selection") }
+                        .environment(mail).environment(\.dynamicTypeSize, size)
+                    let chooser = MobileAccountChooser { _ in XCTFail("Unexpected selection") }
+                        .environment(mail).environment(\.dynamicTypeSize, size)
+                    let proposal = CGSize(width: available, height: 4000)
+                    let host = UIHostingController(rootView: chooser)
+                    let fit = host.sizeThatFits(in: proposal)
+                    XCTAssertEqual(fit.width, min(available, 360), accuracy: 1)
+                    let content = UIHostingController(rootView: rows)
+                        .sizeThatFits(in: CGSize(width: fit.width, height: proposal.height))
+                    XCTAssertLessThanOrEqual(content.width, fit.width + 1)
+                    XCTAssertGreaterThanOrEqual(content.height, 3 * 44)
+                    if size.isAccessibilitySize {
+                        XCTAssertGreaterThan(content.height, 440)
+                        XCTAssertEqual(fit.height, 440, accuracy: 1)
+                        let short = host.sizeThatFits(in: CGSize(width: available, height: 220))
+                        XCTAssertEqual(short.height, 220, accuracy: 1)
+                    } else {
+                        XCTAssertLessThan(fit.height, 440)
+                        XCTAssertEqual(fit.height, content.height, accuracy: 1)
+                    }
+                }
+            }
+        }
+    }
+
     func testPreviewKeepsAmountsTogetherWithoutChangingSourceTextOrOffsets() {
         let source = "🌿 Use USD 650, not GBP 800. Send PDF 2 and 42USD 10."
         let display = PreviewTypography.groupedAmounts(source)
@@ -513,7 +575,7 @@ final class InboxFlowTests: XCTestCase {
             XCTAssertTrue(mail.rows.isEmpty)
             let shorter = try XCTUnwrap(mail.shorterQuery)
             XCTAssertEqual(shorter, "photo credit")
-            XCTAssertEqual(mail.emptyListTitle, "No local matches for “photo credit corrections”")
+            XCTAssertEqual(mail.emptyListTitle, "No matches for “photo credit corrections” on this device")
             mail.trySuggestedSearch(shorter)
             XCTAssertNil(mail.shorterQuery)
             try await settle(mail)

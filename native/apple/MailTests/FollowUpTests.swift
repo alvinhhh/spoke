@@ -105,7 +105,8 @@ final class FollowUpTests: XCTestCase {
         XCTAssertFalse(names[5].hasPrefix("Due "))
         XCTAssertEqual(followUp(-25 * hour).dayName(at: now, short: true, calendar: calendar), "Yesterday")
         XCTAssertTrue(followUp(0).status(due: true).hasPrefix("Due "))
-        XCTAssertTrue(followUp(1).status(due: false).hasPrefix("Upcoming, "))
+        XCTAssertEqual(followUp(1).status(due: false), followUp(1).date.composerText + " if no reply")
+        XCTAssertFalse(followUp(0).status(due: true).contains("if no reply"))
 
         // The 1 PM row becomes due without a new page.
         let later = InboxDateGroup.group(rows, calendar: calendar, now: now.addingTimeInterval(3600))

@@ -34,7 +34,7 @@ extension FollowUp {
     }
 
     func status(due: Bool) -> String {
-        (due ? "Due " : "Upcoming, ") + date.composerText
+        due ? "Due " + date.composerText : date.composerText + " if no reply"
     }
 
     /// Past days are due. Today has a group on each side of the current time.
@@ -331,14 +331,14 @@ struct FollowUpControls: View {
     private var actions: some View {
         let enabled = model.canChangeFollowUp(followUp, in: target.key, inReader: true)
         let name = [followUp.recipient, followUp.date.composerText].compactMap { $0 }.joined(separator: ", ")
-        return HStack(spacing: 12) {
-            Button { model.changeFollowUp(target) } label: { face("Done", "checkmark") }
+        return WrappingLayout(spacing: 12) {
+            Button { model.changeFollowUp(target) } label: { face("Stop reminder", "bell.slash") }
                 #if os(macOS)
-                .buttonStyle(QuietButton()).help(shortcuts ? "Done  D" : "Done")
+                .buttonStyle(QuietButton()).help(shortcuts ? "Stop reminder  D" : "Stop reminder")
                 #else
                 .buttonStyle(.plain)
                 #endif
-                .accessibilityLabel("Follow-up done, " + name).accessibilityIdentifier("followUp.done")
+                .accessibilityLabel("Stop reminder, " + name).accessibilityIdentifier("followUp.done")
             Menu {
                 ForEach(FollowUp.Delay.allCases) { delay in
                     Button(delay.rawValue) {

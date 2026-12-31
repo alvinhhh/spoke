@@ -16,6 +16,7 @@ struct MobileInboxHeader: View {
     @FocusState.Binding var search: Bool
     @Binding var searchOpen: Bool
     @State private var editingSender = false
+    @State private var showingAccounts = false
 
     var body: some View {
         VStack(spacing: 2) {
@@ -50,38 +51,32 @@ struct MobileInboxHeader: View {
             .buttonStyle(.plain).accessibilityIdentifier("search")
             .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 12, style: .continuous))
             .hoverEffect(.highlight)
-            if model.accounts.count > 1 { accountMenu }
+            if model.accounts.count > 1 { accountButton }
         }
         .padding(.horizontal, 3)
         .background(MailColor.field, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .padding(.horizontal, MobileInboxMetrics.margin)
     }
 
-    private var accountMenu: some View {
-        Menu {
-            Picker("Accounts", selection: Binding(
-                get: { model.accountId },
-                set: { id in
-                    guard id != model.accountId else { return }
-                    search = false
-                    searchOpen = false
-                    model.navigate(model.folder, account: id)
-                }
-            )) {
-                Text("All accounts").tag(String?.none)
-                ForEach(model.accounts) { account in
-                    Text(verbatim: model.mailboxName(account)).tag(Optional(account.id))
-                }
-            }.pickerStyle(.inline)
-        } label: {
+    private var accountButton: some View {
+        Button { showingAccounts = true } label: {
             AccountBadge(account: model.selectedAccount).touchTarget()
         }
         .buttonStyle(.plain)
         .contentShape(.hoverEffect, Circle())
         .hoverEffect(.highlight)
         .accessibilityLabel("Switch account")
-        .accessibilityValue(model.searchScope)
+        .accessibilityValue(Text(verbatim: MobileAccountName(model.selectedAccount, in: model).spoken))
         .accessibilityIdentifier("mail.account")
+        .popover(isPresented: $showingAccounts, arrowEdge: .top) {
+            MobileAccountChooser { id in
+                showingAccounts = false
+                guard id != model.accountId else { return }
+                search = false
+                searchOpen = false
+                model.navigate(model.folder, account: id)
+            }
+        }
     }
 
     private var searchField: some View {
@@ -108,6 +103,121 @@ struct MobileInboxHeader: View {
                 .buttonStyle(.plain).touchTarget().fixedSize()
         }
         .padding(.horizontal, MobileInboxMetrics.margin)
+    }
+}
+
+struct MobileAccountName {
+    let title: String
+    let address: String?
+    var spoken: String { address.map { "\(title), \($0)" } ?? title }
+
+    @MainActor
+    init(_ account: MailAccount?, in model: Workspace) {
+        guard let account else {
+            title = "All accounts"
+            address = nil
+            return
+        }
+        let name = account.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let email = account.email.trimmingCharacters(in: .whitespacesAndNewlines)
+        let title: String
+        if account.sample {
+            title = model.mailboxName(account)
+        } else {
+            title = name.isEmpty || name.caseInsensitiveCompare(email) == .orderedSame ? email : name
+        }
+        self.title = title
+        address = email.isEmpty || title == email ? nil : email
+    }
+}
+
+struct MobileAccountChooser: View {
+    @Environment(\.dismiss) private var dismiss
+    let choose: (String?) -> Void
+
+    var body: some View {
+        AccountChooserLayout {
+            ScrollView { MobileAccountChoices(choose: choose) }
+                .scrollBounceBehavior(.basedOnSize)
+        }
+        .presentationBackground(MailColor.raised)
+        .presentationCompactAdaptation(.popover)
+        .accessibilityAction(.escape) { dismiss() }
+    }
+}
+
+/// Ask for the content height at the available width before limiting the
+/// scroll area. Long addresses can wrap differently even at the same text size.
+private struct AccountChooserLayout: Layout {
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = min(proposal.width ?? 320, 360)
+        let height = subviews[0].sizeThatFits(.init(width: width, height: nil)).height
+        return CGSize(width: width, height: min(height, proposal.height ?? 440, 440))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews[0].place(at: bounds.origin, anchor: .topLeading, proposal: .init(bounds.size))
+    }
+}
+
+struct MobileAccountChoices: View {
+    @Environment(Workspace.self) private var model
+    @Environment(\.dynamicTypeSize) private var textSize
+    let choose: (String?) -> Void
+
+    var body: some View {
+        VStack(spacing: 2) {
+            choice(nil)
+            ForEach(model.accounts) { account in
+                choice(account)
+            }
+        }
+        .padding(8)
+    }
+
+    private func choice(_ account: MailAccount?) -> some View {
+        let selected = model.accountId == account?.id
+        let name = MobileAccountName(account, in: model)
+        let stacked = textSize.isAccessibilitySize
+        let layout = stacked
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
+            : AnyLayout(HStackLayout(spacing: 10))
+        return Button { choose(account?.id) } label: {
+            layout {
+                AccountBadge(account: account)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: name.title)
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(MailColor.ink)
+                    if let address = name.address {
+                        Text(verbatim: address)
+                            .font(.footnote)
+                            .foregroundStyle(MailColor.muted)
+                    }
+                }
+                .mailAddressLayout()
+                .multilineTextAlignment(.leading)
+                .lineLimit(nil)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.trailing, stacked ? 0 : 28)
+            .overlay(alignment: stacked ? .topTrailing : .trailing) {
+                if selected {
+                    Image(systemName: "checkmark")
+                        .font(.subheadline.bold())
+                        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+                        .foregroundStyle(MailColor.accent)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.vertical, 8).padding(.horizontal, 10)
+            .background(selected ? MailColor.wash : Color.clear, in: RoundedRectangle(cornerRadius: 12))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text(verbatim: name.spoken))
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
 

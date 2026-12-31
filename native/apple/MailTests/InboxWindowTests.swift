@@ -1767,6 +1767,45 @@ final class InboxWindowTests: XCTestCase {
         await engine.shutdown()
     }
 
+    func testShowCcRequiresTheVisibleRevisionAndNeverIncludesBlindCopies() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        var draft: ComposeDraft = try await engine.call(.init(op: "compose", accountId: "work", mode: .new), lane: .write)
+        draft.to = "maya@paper.example"
+        draft.cc = "proof@print.example"
+        draft.bcc = "blind@studio.example"
+        draft.revision += 1
+        try await engine.perform(.init(op: "save", draft: draft))
+        mail.sheet = .drafts
+        try await mail.loadSideLists()
+        let row = try XCTUnwrap(mail.drafts.first { $0.id == draft.id })
+        XCTAssertNil(row.ccPreview)
+        XCTAssertNil(row.bccPreview)
+        let copies = try await mail.draftCc(row)
+        XCTAssertEqual(copies, draft.cc)
+        XCTAssertNil(mail.editor)
+        mail.draftListVisibility(active: false)
+        let hidden = try await mail.draftCc(row)
+        XCTAssertNil(hidden)
+        mail.draftListVisibility(active: true)
+        draft.revision += 1
+        draft.cc = "updated@print.example"
+        try await engine.perform(.init(op: "save", draft: draft, expectedRevision: row.revision))
+        try await mail.loadSideLists()
+        let stale = try await mail.draftCc(row)
+        XCTAssertNil(stale)
+        let current = try XCTUnwrap(mail.drafts.first { $0.id == draft.id })
+        let changed = try await mail.draftCc(current)
+        XCTAssertEqual(changed, draft.cc)
+        mail.sheet = nil
+        let closed = try await mail.draftCc(current)
+        XCTAssertNil(closed)
+        await engine.shutdown()
+    }
+
+
     func testDraftRefreshRejectsFailedForeignAndSupersededPages() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -2319,8 +2358,12 @@ final class InboxWindowTests: XCTestCase {
         await mail.engine?.shutdown()
     }
 
-    private func splitInbox(_ mail: Workspace) -> NSWindow {
-        let host = NSHostingView(rootView: MailList().environment(mail))
+    private func splitInbox(_ mail: Workspace, report: @escaping @MainActor ([String: CGRect]) -> Void = { _ in }) -> NSWindow {
+        let host = NSHostingView(rootView: MailList().environment(mail)
+            .coordinateSpace(name: "contentWindow")
+            .onPreferenceChange(DesktopControlBounds.self) { frames in
+                MainActor.assumeIsolated { report(frames) }
+            })
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 500),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.isRestorable = false
@@ -2366,6 +2409,11 @@ final class InboxWindowTests: XCTestCase {
         }
         let scroll = try XCTUnwrap(self.splitScroll(host))
         window.setContentSize(NSSize(width: 295, height: 320))
+        try await ready(waitingFor: "the selected last conversation to stay visible on resize") {
+            host.layoutSubtreeIfNeeded()
+            guard let document = scroll.documentView else { return false }
+            return scroll.bounds.height <= 320 && abs(scroll.documentVisibleRect.maxY - document.bounds.maxY) <= 1
+        }
         mail.selection = mail.rows.first?.id
         try await ready(waitingFor: "the day heading above the first conversation") {
             host.layoutSubtreeIfNeeded()
@@ -2382,10 +2430,11 @@ final class InboxWindowTests: XCTestCase {
     func testSplitListKeepsNewMailInSightOnlyAtTheTop() async throws {
         let mail = Workspace()
         let rows = splitRows()
-        mail.rows = Array(rows.dropFirst())
+        mail.rows = Array(rows.dropFirst(2))
         mail.loading = false
-        mail.selection = rows[1].id
-        let window = splitInbox(mail)
+        mail.selection = rows[2].id
+        var controls: [String: CGRect] = [:]
+        let window = splitInbox(mail) { controls = $0 }
         defer { window.close() }
         let host = try XCTUnwrap(window.contentView)
         try await ready(waitingFor: "the first page") {
@@ -2400,7 +2449,7 @@ final class InboxWindowTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         XCTAssertEqual(scroll.documentVisibleRect.minY, 0, accuracy: 1)
         let before = document.bounds.height
-        mail.rows = rows
+        mail.rows = Array(rows.dropFirst())
         try await ready(waitingFor: "new mail above a selected row") {
             host.layoutSubtreeIfNeeded()
             return document.bounds.height != before
@@ -2410,12 +2459,14 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertEqual(scroll.documentVisibleRect.minY, 0, accuracy: 1)
         XCTAssertEqual(mail.selection, rows[3].id)
 
+        XCTAssertNil(controls["inbox.newMail"])
         mail.selection = rows[90].id
         try await ready(waitingFor: "the selection on a later page") {
             host.layoutSubtreeIfNeeded()
             return scroll.documentVisibleRect.minY > scroll.bounds.height * 3
         }
-        for page in [Array(rows.dropFirst()), rows] {
+        for page in [Array(rows.dropFirst(2)), Array(rows.dropFirst()), rows] {
+            XCTAssertNil(controls["inbox.newMail"])
             let height = document.bounds.height
             let offset = scroll.documentVisibleRect.minY
             mail.rows = page
@@ -2429,6 +2480,81 @@ final class InboxWindowTests: XCTestCase {
             XCTAssertEqual(scroll.documentVisibleRect.minY, offset, accuracy: scroll.bounds.height / 2)
             XCTAssertEqual(mail.selection, rows[90].id)
         }
+        try await ready(waitingFor: "New mail in split view") { controls["inbox.newMail"]?.isEmpty == false }
+        let button = try XCTUnwrap(controls["inbox.newMail"])
+        try window.clickContent(button.midX, button.midY)
+        try await ready(waitingFor: "the top of the inbox") {
+            host.layoutSubtreeIfNeeded()
+            return scroll.documentVisibleRect.minY <= 1 && controls["inbox.newMail"] == nil
+        }
+        XCTAssertEqual(mail.selection, rows[90].id)
+        XCTAssertTrue(mail.rows[0].unread)
+    }
+
+    func testNewMailTracksArrivalsWithinOneInbox() {
+        var arrivals = InboxArrivals()
+        func update(_ date: Int64?, _ expected: Bool, account: String? = nil, atTop: Bool = false,
+                    line: UInt = #line) {
+            arrivals.update(accountId: account, newestAt: date, atTop: atTop)
+            XCTAssertEqual(arrivals.pending, expected, line: line)
+        }
+        update(100, false)
+        update(90, false)
+        update(100, false) // undo
+        update(110, true)
+        update(120, true)
+        update(110, true)
+        update(100, false) // both new rows filed
+        update(130, true)
+        update(200, false, account: "work")
+        update(201, true, account: "work")
+        update(nil, false, account: "work") // search
+        update(205, false, account: "work")
+        update(215, true, account: "work")
+        update(215, false, account: "work", atTop: true)
+        update(215, false, account: "work")
+    }
+
+    func testTableRevealsNewMailWithoutOpeningIt() async throws {
+        let mail = Workspace()
+        let rows = splitRows()
+        mail.rows = Array(rows.dropFirst())
+        mail.loading = false
+        mail.selection = rows[90].id
+        let content = NSHostingView(rootView: ConversationTable(compact: true).environment(mail))
+        let window = InboxTestWindow(contentRect: NSRect(x: 0, y: 0, width: 840, height: 440),
+                                     styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        window.contentView = content
+        window.orderForLayout()
+        defer { window.close() }
+        try await ready(waitingFor: "the selected row in the table") {
+            content.layoutSubtreeIfNeeded()
+            return self.line(for: rows[90].id, in: content) != nil
+        }
+        let scroll = try XCTUnwrap(line(for: rows[90].id, in: content)?.enclosingScrollView)
+        let document = try XCTUnwrap(scroll.documentView)
+        func arrivalButton() -> NSHostingView<NewMailButton>? {
+            document.subviews.compactMap { $0 as? NSHostingView<NewMailButton> }.first
+        }
+        XCTAssertGreaterThan(scroll.documentVisibleRect.minY, 500)
+        XCTAssertNil(arrivalButton())
+        mail.rows = rows
+        try await ready(waitingFor: "New mail in table view") {
+            content.layoutSubtreeIfNeeded()
+            return arrivalButton()?.bounds.isEmpty == false
+        }
+        XCTAssertNotNil(line(for: rows[90].id, in: content))
+        let button = try XCTUnwrap(arrivalButton())
+        let point = content.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), from: button)
+        try window.clickContent(point.x, content.isFlipped ? point.y : content.bounds.height - point.y)
+        try await ready(waitingFor: "first row in table") {
+            content.layoutSubtreeIfNeeded()
+            return scroll.documentVisibleRect.minY <= 1 && self.line(for: rows[0].id, in: content) != nil && arrivalButton() == nil
+        }
+        XCTAssertEqual(mail.selection, rows[90].id)
+        XCTAssertTrue(mail.rows[0].unread)
     }
 
     func testSplitListStartsAtTheFirstSearchResultBeforeSelection() async throws {
@@ -4410,6 +4536,49 @@ final class InboxWindowTests: XCTestCase {
         await mail.engine?.shutdown()
     }
 
+    func testReplySourceShowsTheProposalBeforeChangingTheDraft() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let key = MailKey(accountId: "work", threadId: "quote")
+        try await mail.setLocal(true, for: key.accountId)
+        mail.open(key)
+        try await ready { mail.selection == key && mail.messages.last?.threadId == key.threadId }
+        mail.compose(.reply)
+        try await ready { mail.editor != nil }
+        let session = try XCTUnwrap(mail.editor)
+        let version = session.writingVersion(for: mail.messages).token
+        let draft = session.draft
+        let review = SuggestionSession()
+        let request = SuggestionRequest(draft: draft, threadVersion: version, action: .write,
+                                        instruction: "Ask if they can hold the revised quote through Friday.")
+        review.start(request) { try await session.propose($0) }
+        try await ready(waitingFor: "Local reply suggestion") { review.phase != .streaming }
+        XCTAssertEqual(review.phase, .ready)
+        let link = try XCTUnwrap(review.sources.first)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 880, height: 620),
+                              styleMask: [.borderless, .resizable], backing: .buffered, defer: false)
+        window.isRestorable = false
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: .aqua)
+        window.contentViewController = NSHostingController(rootView: ComposeHost(session: session).environment(mail))
+        window.orderForLayout()
+        defer { window.close() }
+        session.showSource(link, review: review, request: request.id)
+        try await ready(waitingFor: "Reply source") { window.attachedSheet?.isVisible == true }
+        let source = try XCTUnwrap(session.source)
+        XCTAssertEqual(session.sender, "alex@northwind.example")
+        XCTAssertEqual(source.record?.accountId, key.accountId)
+        XCTAssertEqual(source.record?.threadId, key.threadId)
+        XCTAssertEqual(session.sourceSuggestion(source, threadVersion: version), review.reviewText)
+        try await record(try XCTUnwrap(window.attachedSheet), "reply-source")
+        XCTAssertEqual(session.draft, draft)
+        XCTAssertFalse(session.inOutbox)
+        session.source = nil
+        try await ready { window.attachedSheet == nil }
+        await mail.engine?.shutdown()
+    }
+
     func testNewMessageKeepsItsDeliveryTimeAndBodyWhenNarrowed() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -5168,7 +5337,7 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertNil(controls["inbox.goToDone"])
         func queryEditor() -> NSTextView? {
             guard let editor = window.firstResponder as? NSTextView,
-                  (editor.delegate as? DesktopSearchInput.Field)?.isQuery == true else { return nil }
+                  (editor.delegate as AnyObject? as? DesktopSearchInput.Field)?.isQuery == true else { return nil }
             return editor
         }
         try await ready { queryEditor() != nil }
@@ -5180,7 +5349,7 @@ final class InboxWindowTests: XCTestCase {
         try await ready { controls["mail.search.shorter"] != nil && !mail.fetching }
         let expanded = mail.query
         XCTAssertEqual(mail.shorterQuery, "photo credit")
-        XCTAssertEqual(mail.emptyListTitle, "No local matches for “photo credit corrections”")
+        XCTAssertEqual(mail.emptyListTitle, "No matches for “photo credit corrections” on this device")
         XCTAssertNil(controls["mail.search.clearFlags"])
         if let editor = queryEditor() { XCTAssertEqual(editor.string, expanded) }
         try await record(window, "search-shorter")
@@ -5228,6 +5397,74 @@ final class InboxWindowTests: XCTestCase {
             XCTAssertFalse(mail.readerPresented)
             XCTAssertTrue(mail.marked.isEmpty)
         }
+        await mail.engine?.shutdown()
+    }
+
+    func testDesktopAccountPickerKeepsBothAddressesAndChangesScope() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let second = try XCTUnwrap(mail.accounts.dropFirst().first)
+        let size = CGSize(width: 320, height: 224)
+        var controls: [String: CGRect] = [:]
+        func show() async throws -> NSWindow {
+            controls.removeAll()
+            let controller = NSHostingController(rootView: DesktopAccountChooser().environment(mail)
+                .frame(width: size.width, height: size.height, alignment: .top)
+                .background(MailColor.raised)
+                .coordinateSpace(name: "contentWindow")
+                .onPreferenceChange(DesktopControlBounds.self) { frames in
+                    MainActor.assumeIsolated { controls = frames }
+                })
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                                  styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentViewController = controller
+            window.setContentSize(size)
+            window.orderForLayout()
+            try await ready { controls["sidebar.account.2"]?.isEmpty == false }
+            return window
+        }
+        let window = try await show()
+        defer { window.close() }
+        let firstRow = try XCTUnwrap(controls["sidebar.account.1"])
+        let secondRow = try XCTUnwrap(controls["sidebar.account.2"])
+        XCTAssertGreaterThanOrEqual(secondRow.minY, firstRow.maxY)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(controls["sidebar.account.manage"]).maxY, size.height)
+        try await record(window, "account-switcher")
+        try window.clickContent(secondRow.midX, secondRow.midY)
+        try await ready { mail.accountId == second.id && !mail.fetching && !mail.rows.isEmpty }
+        XCTAssertTrue(mail.rows.allSatisfy { $0.accountId == second.id })
+        window.orderOut(nil)
+        // Selecting a mailbox dismisses the popover. Reopen it for the next switch.
+        let personal = try await show()
+        defer { personal.close() }
+        try await record(personal, "account-personal")
+        let all = try XCTUnwrap(controls["sidebar.account.0"])
+        XCTAssertTrue(mail.canChooseAccount)
+        try personal.clickContent(all.midX, all.midY)
+        try await ready(waitingFor: "the All accounts selection") { mail.accountId == nil }
+        try await ready(waitingFor: "the combined inbox") { !mail.fetching && !mail.rows.isEmpty }
+        XCTAssertEqual(Set(mail.rows.map(\.accountId)), Set(mail.accounts.map(\.id)))
+        personal.orderOut(nil)
+
+        // The active mailbox is the starting point for keyboard navigation.
+        mail.chooseAccount(second.id)
+        try await ready { mail.accountId == second.id && !mail.fetching && !mail.rows.isEmpty }
+        let keyboard = try await show()
+        defer { keyboard.close() }
+        func press(_ key: String, code: UInt16, flags: NSEvent.ModifierFlags = []) throws {
+            let event = try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: flags,
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: keyboard.windowNumber, context: nil,
+                characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: code))
+            keyboard.sendEvent(event)
+        }
+        try press("\u{F700}", code: 126, flags: [.function, .numericPad])
+        try await record(keyboard, "account-keyboard")
+        XCTAssertEqual(mail.accountId, second.id)
+        try press("\r", code: 36)
+        try await ready(waitingFor: "the account above Personal") { mail.accountId == mail.accounts.first?.id }
         await mail.engine?.shutdown()
     }
 

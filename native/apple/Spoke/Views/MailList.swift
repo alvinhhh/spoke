@@ -185,6 +185,7 @@ struct MailList: View {
     #elseif os(macOS)
     @State private var splitPosition: InboxEntry.ID?
     @State private var splitAtTop = true
+    @State private var arrivals = InboxArrivals()
     @State private var quickActions = SplitActionLayout.none
     @State private var lastArchiveClick: TimeInterval?
     #endif
@@ -220,6 +221,10 @@ struct MailList: View {
                 search = true
                 model.searchFocus = false
             }
+        }
+        #elseif os(macOS)
+        .onChange(of: splitInbox, initial: true) { _, inbox in
+            arrivals.update(accountId: inbox.accountId, newestAt: inbox.newestAt, atTop: inbox.atTop)
         }
         #endif
     }
@@ -298,6 +303,21 @@ struct MailList: View {
             }
             #if os(macOS)
             .contentMargins(.horizontal, 0, for: .scrollContent)
+            .overlay(alignment: .top) {
+                if arrivals.pending && !splitAtTop {
+                    NewMailButton {
+                        guard let first = model.rows.first else { return }
+                        let top = InboxEntry.ID.heading(first.id)
+                        if splitPosition == top {
+                            // A manual scroll can leave the last requested target unchanged.
+                            scroll.scrollTo(top, anchor: .top)
+                        } else {
+                            splitPosition = top
+                        }
+                    }
+                    .padding(.top, 8)
+                }
+            }
             .onGeometryChange(for: SplitActionLayout.self) { proxy in
                 SplitActionLayout(listWidth: proxy.size.width)
             } action: { quickActions = $0 }
@@ -478,6 +498,17 @@ struct MailList: View {
     }
 
     #if os(macOS)
+    private struct SplitInbox: Equatable {
+        let accountId: String?
+        let newestAt: Int64?
+        let atTop: Bool
+    }
+
+    private var splitInbox: SplitInbox {
+        let inbox = model.folder == .inbox && model.query.isEmpty
+        return SplitInbox(accountId: model.accountId, newestAt: inbox ? model.rows.first?.at : nil, atTop: splitAtTop)
+    }
+
     private func activateSplitRow(_ row: MailRow, command: SwipeCommand? = nil) {
         let marking = model.selecting || NSEvent.modifierFlags.contains(.command)
         // Filing can replace the button under the pointer with a different
@@ -516,6 +547,55 @@ struct MailList: View {
 }
 
 #if os(macOS)
+struct InboxArrivals {
+    private var accountId: String?
+    private var newest: Int64?
+    private var pendingAfter: Int64?
+
+    var pending: Bool { pendingAfter != nil }
+
+    mutating func update(accountId: String?, newestAt: Int64?, atTop: Bool) {
+        guard self.accountId == accountId, let previous = newest, let newestAt else {
+            self.accountId = accountId
+            newest = newestAt
+            pendingAfter = nil
+            return
+        }
+        // Keep the highest timestamp across removals so undo isn't an arrival.
+        newest = max(previous, newestAt)
+        if atTop {
+            pendingAfter = nil
+        } else if newestAt > previous {
+            pendingAfter = pendingAfter ?? previous
+        } else if let pendingAfter, newestAt <= pendingAfter {
+            self.pendingAfter = nil
+        }
+    }
+}
+
+struct NewMailButton: View {
+    let reveal: () -> Void
+
+    var body: some View {
+        Button(action: reveal) {
+            Label("New mail", systemImage: "arrow.up")
+                .labelStyle(.titleAndIcon)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(MailColor.ink)
+                .padding(.horizontal, 10).frame(height: 28)
+        }
+        .buttonStyle(QuietButton())
+        .background(MailColor.paper, in: RoundedRectangle(cornerRadius: 6))
+        .overlay { RoundedRectangle(cornerRadius: 6).strokeBorder(MailColor.line).allowsHitTesting(false) }
+        .shadow(color: .black.opacity(0.12), radius: 3, y: 1)
+        .keyboardShortcut(.upArrow, modifiers: [.control, .command])
+        .help("Scroll to new mail  ⌃⌘↑")
+        .accessibilityLabel("New mail")
+        .accessibilityHint("Scroll to the top of the Inbox")
+        .desktopIdentifier("inbox.newMail")
+    }
+}
+
 @available(macOS 15.0, *)
 private struct SplitScroll: ViewModifier {
     let target: InboxEntry.ID?
@@ -526,13 +606,21 @@ private struct SplitScroll: ViewModifier {
     func body(content: Content) -> some View {
         content
             .scrollPosition($position)
+            .defaultScrollAnchor(lastSelected && !more ? .bottom : nil, for: .initialOffset)
+            // The lazy stack first lays out an estimate. Follow revisions to the
+            // end of the list, but leave the viewport alone after a manual scroll.
+            .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                geometry.contentSize.height - geometry.containerSize.height
+            } action: { _, _ in
+                guard lastSelected, !more, !position.isPositionedByUser,
+                      case .conversation? = target else { return }
+                position.scrollTo(edge: .bottom)
+            }
             .onChange(of: target, initial: true) {
                 guard let target else {
                     position = ScrollPosition(idType: InboxEntry.ID.self)
                     return
                 }
-                // After a resize the lazy stack can revise its height as it
-                // measures distant rows. Track the edge until the user scrolls.
                 // A page with a Load more button ends below the last message.
                 switch target {
                 case .heading:

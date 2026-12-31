@@ -127,21 +127,11 @@ struct MailboxSidebar: View {
         let current = account?.inboxAccessibilityName ?? "All accounts"
         let label = account.map { names[$0.id] ?? $0.shortName } ?? "All accounts"
         let lastShortcut = min(9, model.accounts.count)
-        return Menu {
-            accountChoice("All accounts", id: nil, digit: 0)
-            Divider()
-            ForEach(Array(model.accounts.enumerated()), id: \.element.id) { index, account in
-                accountChoice(account.inboxAccessibilityName, id: account.id, digit: index + 1)
-            }
-            Divider()
-            Button("Manage accounts…") { MailCommand.accounts.run(in: model) }
-        } label: {
+        return DesktopAccountButton {
             line(label, active: true) {
                 HStack(spacing: 2) {
                     if let account, let mark = MailAccount.inboxMarks(model.accounts)[account.id] {
-                        Text(verbatim: mark).font(.system(size: 11, weight: .semibold).monospacedDigit())
-                            .foregroundStyle(account.color).frame(width: 22, height: 22)
-                            .background(account.color.opacity(0.13), in: Circle())
+                        DesktopAccountMark(account: account, mark: mark)
                     } else if rail || account != nil {
                         symbol("person.crop.circle")
                     } else {
@@ -159,24 +149,10 @@ struct MailboxSidebar: View {
             }
             .accessibilityElement(children: .combine)
         }
-        .menuStyle(.button).menuIndicator(.hidden).buttonStyle(SidebarButton())
-        .disabled(!model.canChooseAccount)
+        .buttonStyle(SidebarButton())
         .help(Text(verbatim: "Switch account  ⌘0–\(lastShortcut)\n\(current)"))
-        .accessibilityLabel("Switch account")
         .accessibilityValue(Text(verbatim: current))
-        .accessibilityIdentifier("sidebar.accounts")
-    }
-
-    // The menu bar owns the keyboard shortcuts. Keep full addresses here even when labels are compact.
-    private func accountChoice(_ name: String, id: String?, digit: Int) -> some View {
-        Toggle(isOn: Binding(get: { model.sidebarAccountId == id }, set: { chosen in
-            guard chosen else { return }
-            endSearchEditing()
-            model.chooseAccount(id)
-        })) {
-            Text(verbatim: name)
-        }
-        .accessibilityIdentifier("sidebar.account.\(digit)")
+        .desktopIdentifier("sidebar.accounts")
     }
 
     // MARK: Mailboxes
@@ -364,6 +340,177 @@ struct MailboxSidebar: View {
     private func symbol(_ name: String, active: Bool = false) -> some View {
         Image(systemName: name).font(.system(size: 13))
             .foregroundStyle(active ? MailColor.accent : MailColor.muted)
+    }
+}
+
+struct DesktopAccountButton<Label: View>: View {
+    @Environment(Workspace.self) private var model
+    @State private var presented = false
+    @ViewBuilder let label: () -> Label
+
+    var body: some View {
+        Button {
+            endSearchEditing()
+            presented.toggle()
+        } label: { label() }
+        .disabled(!model.canChooseAccount)
+        .accessibilityLabel("Switch account")
+        .popover(isPresented: $presented, arrowEdge: .bottom) {
+            DesktopAccountChooser()
+        }
+        .onChange(of: model.canChooseAccount) { if !model.canChooseAccount { presented = false } }
+        .onChange(of: model.sidebarAccountId) { presented = false }
+    }
+}
+
+private struct DesktopAccountMark: View {
+    let account: MailAccount
+    let mark: String
+
+    var body: some View {
+        Text(verbatim: mark).font(.system(size: 11, weight: .semibold).monospacedDigit())
+            .foregroundStyle(account.color).frame(width: 22, height: 22)
+            .background(account.color.opacity(0.13), in: Circle())
+            .accessibilityHidden(true)
+    }
+}
+
+struct DesktopAccountChooser: View {
+    private enum Target: Hashable {
+        case account(String?), manage
+    }
+
+    @Environment(Workspace.self) private var model
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorSchemeContrast) private var contrast
+    @State private var cursor: Target?
+
+    private var current: Target { .account(model.sidebarAccountId) }
+
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            choices.fixedSize(horizontal: false, vertical: true)
+            ScrollViewReader { scroll in
+                ScrollView { choices }
+                    .frame(height: 400)
+                    .onChange(of: cursor ?? current, initial: true) { _, target in
+                        scroll.scrollTo(target)
+                    }
+            }
+        }
+        .frame(width: 320)
+        .frame(maxHeight: 400)
+        .presentationBackground(MailColor.raised)
+        .onExitCommand { dismiss() }
+        .accessibilityAction(.escape) { dismiss() }
+    }
+
+    private var choices: some View {
+        let marks = MailAccount.inboxMarks(model.accounts)
+        let names = MailAccount.inboxLabels(model.accounts)
+        return VStack(spacing: 2) {
+            row(.account(nil), title: "All accounts") {
+                Emblem().frame(width: 22, height: 22)
+            }
+            .desktopIdentifier("sidebar.account.0")
+            ForEach(Array(model.accounts.enumerated()), id: \.element.id) { index, account in
+                let title = accountTitle(account, label: names[account.id])
+                row(.account(account.id), title: title, address: account.email) {
+                    DesktopAccountMark(account: account, mark: marks[account.id] ?? title.prefix(1).uppercased())
+                }
+                .desktopIdentifier("sidebar.account.\(index + 1)")
+            }
+            Rectangle().fill(MailColor.line).frame(height: 1).padding(.horizontal, 10).padding(.vertical, 4)
+            row(.manage, title: "Manage accounts…") {
+                Image(systemName: "gearshape").font(.system(size: 14)).foregroundStyle(MailColor.muted)
+                    .frame(width: 22, height: 22)
+            }
+            .desktopIdentifier("sidebar.account.manage")
+        }
+        .padding(8)
+        .focusable(interactions: .edit)
+        .focusEffectDisabled()
+        .onKeyPress(phases: [.down, .repeat]) { press($0) }
+    }
+
+    private func accountTitle(_ account: MailAccount, label: String?) -> String {
+        if account.sample { return model.mailboxName(account) }
+        let name = account.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !name.isEmpty, name.caseInsensitiveCompare(account.email) != .orderedSame { return name }
+        if let label, !label.isEmpty, label != account.email { return label }
+        return account.provider.title
+    }
+
+    private func row(_ target: Target, title: String, address: String = "",
+                     @ViewBuilder mark: () -> some View) -> some View {
+        let selected = target == current
+        let showAddress = !address.isEmpty && address != title
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return Button { activate(target) } label: {
+            HStack(spacing: 10) {
+                mark()
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: title)
+                        .font(.system(size: 13, weight: target == .manage ? .medium : .semibold))
+                        .foregroundStyle(MailColor.ink)
+                    if showAddress {
+                        Text(verbatim: address).font(.system(size: 12))
+                            .foregroundStyle(contrast == .increased ? MailColor.read : MailColor.muted)
+                    }
+                }
+                .mailAddressLayout().multilineTextAlignment(.leading)
+                .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                Image(systemName: "checkmark").font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(MailColor.accent).opacity(selected ? 1 : 0)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 10).padding(.vertical, 7)
+        }
+        .buttonStyle(SidebarButton(radius: 8))
+        .background(selected ? MailColor.wash : Color.clear, in: shape)
+        .focusable(false)
+        .overlay {
+            if cursor == target {
+                shape.strokeBorder(contrast == .increased ? MailColor.ink : MailColor.focus,
+                                   lineWidth: contrast == .increased ? 2 : 1)
+                    .allowsHitTesting(false)
+            }
+        }
+        .accessibilityLabel(Text(verbatim: showAddress ? "\(title), \(address)" : title))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .id(target)
+    }
+
+    private func press(_ event: KeyPress) -> KeyPress.Result {
+        guard event.modifiers.intersection([.command, .control, .option]).isEmpty,
+              !event.modifiers.contains(.shift) || event.key == .tab else { return .ignored }
+        let start = cursor ?? current
+        switch event.key {
+        case .upArrow, .downArrow, .tab:
+            let targets = [Target.account(nil)] + model.accounts.map { Target.account($0.id) } + [.manage]
+            let index = targets.firstIndex(of: start) ?? 0
+            let previous = event.key == .upArrow || event.modifiers.contains(.shift)
+            let next = index + (previous ? -1 : 1)
+            if event.key == .tab {
+                cursor = targets[(next + targets.count) % targets.count]
+            } else if targets.indices.contains(next) {
+                cursor = targets[next]
+            }
+        case .return, .space:
+            if event.phase == .down { activate(start) }
+        default: return .ignored
+        }
+        return .handled
+    }
+
+    private func activate(_ target: Target) {
+        dismiss()
+        guard model.canChooseAccount else { return }
+        switch target {
+        case .account(let id): model.chooseAccount(id)
+        case .manage: MailCommand.accounts.run(in: model)
+        }
     }
 }
 

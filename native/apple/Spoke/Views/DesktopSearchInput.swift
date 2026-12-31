@@ -23,6 +23,7 @@ struct DesktopSearchInput: NSViewRepresentable {
                 if window.makeFirstResponder(self), self.isQuery,
                    let editor = self.currentEditor() {
                     editor.selectedRange = NSRange(location: editor.string.utf16.count, length: 0)
+                    editor.scrollRangeToVisible(editor.selectedRange)
                 }
             }
         }
@@ -84,6 +85,8 @@ struct DesktopSearchInput: NSViewRepresentable {
             field.setAccessibilityHelp("Use the up and down arrow keys to select a command. Press Return to run it.")
             field.setAccessibilityIdentifier("commands.search")
         case .query:
+            field.cell?.usesSingleLineMode = true
+            field.cell?.isScrollable = true
             field.placeholderString = "Search"
             field.setAccessibilityLabel("Search")
             field.setAccessibilityIdentifier("mail.search")
@@ -105,6 +108,7 @@ struct DesktopSearchInput: NSViewRepresentable {
             guard field.isQuery, editor.string != search, !editor.hasMarkedText() else { return }
             editor.string = search
             editor.setSelectedRange(NSRange(location: search.utf16.count, length: 0))
+            editor.scrollRangeToVisible(editor.selectedRange())
         } else if field.stringValue != search {
             field.stringValue = search
         }

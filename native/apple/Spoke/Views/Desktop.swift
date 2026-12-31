@@ -28,8 +28,7 @@ extension View {
     }
 }
 
-/// Both menus use the visible account order. Install the key equivalents
-/// only in the menu bar so a keystroke cannot reach two SwiftUI controls.
+/// Only the Mailbox menu installs the account key equivalents.
 struct AccountChoices: View {
     let model: Workspace
     var shortcuts = false
@@ -461,12 +460,9 @@ struct DesktopMail: View {
                     .accessibilityAddTraits(.isHeader)
                 Spacer()
                 if !mailboxes || columns.rail {
-                    Menu { AccountChoices(model: model) } label: {
-                        Text(verbatim: model.accounts.first { $0.id == model.sidebarAccountId }?.shortName ?? "All accounts")
-                            .lineLimit(1).truncationMode(.middle)
-                    }
-                    .menuStyle(.borderlessButton).fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: 170, alignment: .trailing)
+                    accountButton(model.accounts.first { $0.id == model.sidebarAccountId }?.shortName ?? "All accounts")
+                        .desktopIdentifier("drafts.scope")
+                        .frame(maxWidth: 170, alignment: .trailing)
                 }
             }
             .padding(.leading, columns.navigationInset).padding(.trailing, 16)
@@ -532,6 +528,21 @@ struct DesktopMail: View {
                 .allowsHitTesting(!reading)
                 .accessibilityHidden(reading)
         }
+    }
+
+    private func accountButton(_ title: String) -> some View {
+        DesktopAccountButton {
+            HStack(spacing: 5) {
+                Text(verbatim: title).lineLimit(1).truncationMode(.middle)
+                    .frame(maxWidth: 146, alignment: .leading)
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+            }
+            .font(.system(size: 12, weight: .medium)).foregroundStyle(MailColor.secondary)
+            .frame(height: 28).padding(.horizontal, 5).contentShape(Rectangle())
+        }
+        .buttonStyle(QuietButton())
+        .accessibilityValue(Text(verbatim: title))
+        .help("Switch account  ⌘0–9")
     }
 
     private func mailboxPicker(includesAccounts: Bool) -> some View {
@@ -611,22 +622,9 @@ struct DesktopMail: View {
             } else {
                 mailboxPicker(includesAccounts: false)
                 if !mailboxes && !hasSearch && (model.accounts.count > 1 || model.selectedAccount != nil) {
-                    Menu {
-                        AccountChoices(model: model)
-                    } label: {
-                        HStack(spacing: 5) {
-                            Text(verbatim: model.searchScope).lineLimit(1).truncationMode(.middle)
-                                .frame(maxWidth: 146, alignment: .leading)
-                            Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
-                        }
-                        .font(.system(size: 12, weight: .medium)).foregroundStyle(MailColor.secondary)
-                        .frame(height: 28).padding(.horizontal, 5).contentShape(Rectangle())
-                    }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize(horizontal: true, vertical: false)
-                    .disabled(!model.canChooseAccount)
-                    .accessibilityIdentifier("mail.scope")
-                    .accessibilityLabel("Switch account").accessibilityValue(model.searchScope)
-                    .help("Switch account  ⌘0–9")
+                    accountButton(model.searchScope)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .desktopIdentifier("mail.scope")
                 }
             }
             InboxActivity().padding(.leading, 4)

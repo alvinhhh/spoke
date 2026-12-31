@@ -287,7 +287,13 @@ final class PaletteDestinationTests: XCTestCase {
         for query in ["Archive", "Done"] {
             XCTAssertTrue(MailCommand.archive.matches(query.split(separator: " "), in: mail))
         }
-        XCTAssertEqual(MailCommand.followUpDone.label(in: mail), "Follow-up done")
+        XCTAssertEqual(MailCommand.followUpDone.label(in: mail), "Stop reminder")
+        XCTAssertTrue(MailCommand.followUpDone.matches(["stop", "reminder"], in: mail))
+        XCTAssertTrue(MailCommand.followUpDone.matches(["follow", "up", "done"], in: mail))
+        XCTAssertFalse(MailCommand.followUpDone.matches(["to", "done"], in: mail))
+        XCTAssertFalse(MailCommand.followUpDone.matches(["go", "to", "done"], in: mail))
+        XCTAssertFalse(MailCommand.archive.matches(["stop", "reminder"], in: mail))
+        XCTAssertFalse(MailCommand.done.matches(["stop", "reminder"], in: mail))
         XCTAssertFalse(MailCommand.followUpDone.matches(["archive"], in: mail))
         XCTAssertFalse(MailCommand.archive.matches("follow-up done".split(separator: " "), in: mail))
         XCTAssertFalse(MailCommand.archive.matches("go to done".split(separator: " "), in: mail))

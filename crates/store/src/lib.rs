@@ -218,6 +218,28 @@ fn apply_schema(db: &Connection) -> Result<()> {
 
 struct Owner(std::fs::File);
 
+impl Owner {
+    fn acquire(
+        file: std::fs::File,
+        waits: &[u64],
+        mut sleep: impl FnMut(std::time::Duration),
+    ) -> Result<Self> {
+        let mut waits = waits.iter();
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(Self(file)),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let Some(&ms) = waits.next() else {
+                        return Err(Error::Conflict);
+                    };
+                    sleep(std::time::Duration::from_millis(ms));
+                }
+                Err(std::fs::TryLockError::Error(_)) => return Err(Error::Storage),
+            }
+        }
+    }
+}
+
 impl Drop for Owner {
     fn drop(&mut self) {
         // Release explicitly. A concurrent child process can briefly
@@ -310,10 +332,14 @@ impl Store {
             .write(true)
             .open(lockfile)
             .map_err(|_| Error::Storage)?;
-        owner.try_lock().map_err(|e| match e {
-            std::fs::TryLockError::WouldBlock => Error::Conflict,
-            std::fs::TryLockError::Error(_) => Error::Storage,
-        })?;
+        // On Windows the OS may finish releasing locks after a terminated
+        // process has exited. Wait only for ownership, before opening any DB.
+        let waits: &[u64] = if cfg!(windows) {
+            &[10, 20, 40, 80, 160]
+        } else {
+            &[]
+        };
+        let owner = Owner::acquire(owner, waits, std::thread::sleep)?;
         let catalog = open_db(&dir.join("accounts.db"), root)?;
         catalog.execute_batch("CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, generation TEXT NOT NULL UNIQUE, profile TEXT NOT NULL, secret BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS cleanup (generation TEXT PRIMARY KEY); PRAGMA user_version=1;")?;
@@ -324,7 +350,7 @@ impl Store {
             connected_only,
             readers: None,
             vault_lease: std::sync::Arc::new(()),
-            _owner: std::sync::Arc::new(Owner(owner)),
+            _owner: std::sync::Arc::new(owner),
         };
         // Removal has already committed and discarded the mailbox key. A locked
         // leftover must not keep the other mailboxes and their drafts offline.
@@ -626,5 +652,47 @@ impl Mailbox {
                 )?,
             self.get("offline")?.unwrap_or(false),
         ))
+    }
+}
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+
+    #[test]
+    fn delayed_release_allows_reopening_but_never_steals_a_live_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mail.lock");
+        let open = || {
+            std::fs::File::options()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap()
+        };
+        let mut previous = Some(Owner::acquire(open(), &[], |_| panic!("uncontended")).unwrap());
+        let mut slept = Vec::new();
+        let current = Owner::acquire(open(), &[10, 20, 40], |wait| {
+            slept.push(wait.as_millis());
+            if slept.len() == 2 {
+                drop(previous.take());
+            }
+        })
+        .unwrap();
+        assert_eq!(slept, [10, 20]);
+        slept.clear();
+        assert!(matches!(
+            Owner::acquire(open(), &[10, 20], |wait| slept.push(wait.as_millis())),
+            Err(Error::Conflict)
+        ));
+        assert_eq!(slept, [10, 20]);
+        assert!(matches!(
+            Owner::acquire(open(), &[], |_| panic!("no retry")),
+            Err(Error::Conflict)
+        ));
+        drop(current);
+        assert!(Owner::acquire(open(), &[10], |_| panic!("already released")).is_ok());
     }
 }

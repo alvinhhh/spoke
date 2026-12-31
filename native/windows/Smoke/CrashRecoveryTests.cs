@@ -12,8 +12,27 @@ internal static class CrashRecoveryTests
         Convert.ToBase64String("Synthetic estimate: USD 650"u8));
     private sealed record Receipt(string SavedId, Outgoing Queued);
 
+    private static void ReportFailure(string phase, Exception error)
+    {
+        var code = error is MailException mail ? $" code={mail.Code}" : "";
+        Console.Error.WriteLine($"Crash recovery failed phase={phase}{code}");
+    }
+
     // Only the child seeds sample mail. The parent must recover solely from the native store.
     internal static async Task Write(string folder)
+    {
+        try
+        {
+            await WriteReceipt(folder);
+        }
+        catch (MailException error)
+        {
+            ReportFailure("writer", error);
+            throw;
+        }
+    }
+
+    private static async Task WriteReceipt(string folder)
     {
         var key = Convert.FromBase64String(Console.ReadLine() ?? throw new EndOfStreamException());
         await using var mail = new Mail(await Store.OpenNative(folder, key));
@@ -72,29 +91,45 @@ internal static class CrashRecoveryTests
     {
         var folder = Directory.CreateTempSubdirectory("spoke-crash-");
         var key = RandomNumberGenerator.GetBytes(32);
+        var phase = "writer";
         try
         {
             var receipt = await InterruptWriter(library, folder.FullName, key);
+            phase = "reopen";
             await using var mail = new Mail(await Store.OpenNative(folder.FullName, key));
+            phase = "tick";
             await mail.Tick();
+            phase = "drafts";
             That(await mail.Drafts() is { More: false, Rows: [var row] } && row.AccountId == "work" && row.Id == receipt.SavedId,
                 "Only the offline draft is editable after recovery");
+            phase = "open-draft";
             var saved = await mail.OpenDraft("work", receipt.SavedId);
             That(saved is { Revision: 1, To: "kim@client.example", Cc: "lee@client.example", Bcc: "archive@northwind.example",
                 Subject: "Offline notes", Body: "First line\nStill editing." } && await mail.Identity(saved) == Alias,
                 "The offline draft retains its sender, recipients and text");
+            phase = "outbox";
             var item = (await mail.Outbox()).Single();
             That(item == receipt.Queued && item is { State: "queued", AccountId: "personal", FromPreview: "alex@harbor.example" },
                 "Exactly one send retains its original ticket, sender and deadline");
+            phase = "undo";
             var restored = await mail.CancelSend(item);
+            phase = "recheck";
             That(restored.Id == item.DraftId && (await mail.Outbox()).Length == 0 &&
                 await mail.Drafts() is { More: false, Rows.Length: 2 }, "Cancellation returns one draft and empties Outbox");
+            phase = "open-restored";
             var reopened = await mail.OpenDraft("personal", item.DraftId);
             That(reopened.Matches(restored) && reopened is { To: "lee@client.example", Cc: "kim@client.example",
                 Bcc: "copy@harbor.example", Subject: "Weekend", Body: "See you Saturday." } &&
                 await mail.Identity(reopened) == "alex@harbor.example", "The scheduled draft is editable with the original recipients and text");
             That(reopened.Attachments is [var file] && file == Estimate, "The scheduled attachment survived termination and cancellation");
+            phase = "recheck-offline";
             That((await mail.OpenDraft("work", receipt.SavedId)).Matches(saved), "Cancellation leaves the offline draft intact");
+            phase = "dispose";
+        }
+        catch (Exception error)
+        {
+            ReportFailure(phase, error);
+            throw;
         }
         finally
         {

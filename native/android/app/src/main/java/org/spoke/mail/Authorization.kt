@@ -58,7 +58,7 @@ internal class Authorization(
 ) {
     private val attempt = Mutex()
     /** Mailboxes and their sign-ins change together, one at a time. */
-    private val lock = Mutex()
+    private val lock = RefreshGate()
 
     /** Mail servers need no registration, so every build can use them. */
     fun available(provider: Provider) = provider.standard || libraries.getValue(provider).available
@@ -200,7 +200,7 @@ internal class Authorization(
         }
 
     /** Sends what is due and fetches new mail. With [background], one call fetches several pages in a short time. */
-    suspend fun refresh(engine: Engine, account: Account, background: Boolean = false): SyncResult = lock.withLock {
+    suspend fun refresh(engine: Engine, account: Account, background: Boolean = false): SyncResult = lock.withLock(account.id) {
         val current = connected(engine, account)
         val id = current.id
         if (current.provider.standard) {
@@ -267,9 +267,12 @@ internal class Authorization(
     }
 
     /** Clears sign-ins left by a removed mailbox or an unfinished attempt. Returns whether nothing is owed. */
-    suspend fun settle(engine: Engine): Boolean {
+    suspend fun settle(engine: Engine, onlyIfIdle: Boolean = false): Boolean {
         if (!attempt.tryLock()) return false // An open sign-in settles when it ends.
-        try { return lock.withLock { reconcile(engine) } } finally { attempt.unlock() }
+        return try {
+            if (onlyIfIdle) lock.ifIdle { reconcile(engine) } ?: false
+            else lock.withLock { reconcile(engine) }
+        } finally { attempt.unlock() }
     }
 
     private suspend fun mailboxIds(engine: Engine) = engine.accounts().mapTo(mutableSetOf()) { it.id }

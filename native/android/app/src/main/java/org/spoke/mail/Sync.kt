@@ -10,7 +10,43 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
+
+/** Refresh different mailboxes together. Changes to sign-ins or the whole store need both slots. */
+internal class RefreshGate(private val barrier: Mutex = Mutex()) {
+    companion object { const val LIMIT = 2 }
+    private val slots = Semaphore(LIMIT)
+    private class MailboxLock(val mutex: Mutex = Mutex(), var users: Int = 0)
+    private val accounts = mutableMapOf<String, MailboxLock>()
+
+    /** Optional maintenance must not reserve a slot while waiting for an active mailbox. */
+    suspend fun <T> ifIdle(action: suspend () -> T): T? {
+        if (!barrier.tryLock()) return null
+        return try {
+            if (slots.availablePermits == LIMIT) action() else null
+        } finally { barrier.unlock() }
+    }
+
+    suspend fun <T> withLock(id: String? = null, action: suspend () -> T): T {
+        if (id == null) return barrier.withLock {
+            slots.withPermit { slots.withPermit { action() } }
+        }
+        // A second window or worker waiting on this mailbox must not occupy the other slot.
+        val mailbox = synchronized(accounts) { accounts.getOrPut(id) { MailboxLock() }.also { it.users++ } }
+        try {
+            return mailbox.mutex.withLock {
+                barrier.withLock { slots.acquire() }
+                try { action() } finally { slots.release() }
+            }
+        } finally {
+            synchronized(accounts) { if (--mailbox.users == 0) accounts.remove(id) }
+        }
+    }
+}
 
 /** What the last sync of a mailbox left to show. [problem] is an error code. */
 internal data class Health(val problem: String? = null, val status: Status? = null, val incomplete: Boolean = false)
@@ -91,16 +127,29 @@ internal class Sync(
         wake.trySend(Unit)
     }
 
-    private class Sweep(val saved: Map<String, Long>) {
-        val reserved = mutableSetOf<String>()
-    }
-
     // On startup we can reach the second page of one mailbox before we've
     // checked the others. Read their saved deadlines in one call.
     private suspend fun savedDeadlines(): Map<String, Long> {
         val active = connected
         if (active.size < 2 || active.all { it.id in health }) return emptyMap()
         return try { engine.deliverySchedule() } catch (_: MailError) { emptyMap() }
+    }
+
+    private inner class Window(val saved: Map<String, Long>) {
+        val running = mutableSetOf<String>()
+        var occupied = 0
+
+        fun deliveryDue(account: Account): Boolean {
+            val id = account.id
+            val send = if (id in health) health[id]?.status?.nextSendAt else saved[id]
+            return turn(id).mail.any { it <= host.elapsed() } || (send != null && send <= host.now())
+        }
+
+        suspend fun refresh(account: Account) {
+            running += account.id
+            try { alerts.syncPass(account.id) { pass(account, this) } }
+            finally { running -= account.id }
+        }
     }
 
     suspend fun run(preferred: () -> String? = { null }) = coroutineScope {
@@ -113,55 +162,61 @@ internal class Sync(
             }
         }
         try {
+            val window = Window(savedDeadlines())
             while (true) {
-                // Reserve active passes and give each mailbox at most one priority turn per sweep.
-                val sweep = Sweep(savedDeadlines())
-                val first = preferred()
-                val order = if (first == null) connected else connected.sortedByDescending { it.id == first }
-                for (account in order) {
-                    if (account.id in sweep.reserved || turn(account.id).next > host.elapsed()) continue
-                    deliverDue(sweep)
-                    if (account.id in sweep.reserved || connected.none { it.id == account.id }) continue
-                    sweep.reserved += account.id
-                    alerts.syncPass(account.id) { pass(account, sweep) }
-                    sweep.reserved -= account.id
+                currentCoroutineContext().ensureActive()
+                // Never wait for a whole batch. A second mailbox can become due again while
+                // the first is still signing in or downloading a page.
+                if (window.occupied == RefreshGate.LIMIT) {
+                    wake.receive()
+                    continue
                 }
-                // A pull-to-refresh during a request still owns the follow-up pass.
-                if (refreshing && connected.none { turn(it.id).run { requested && next <= host.elapsed() } })
-                    refreshing = false
-                val next = connected.minOfOrNull { turn(it.id).next - host.elapsed() } ?: IDLE
+                val now = host.elapsed()
+                val waiting = connected.filter { it.id !in window.running }
+                val ready = waiting.filter { turn(it.id).next <= now }
+                val first = preferred()
+                // Start with the selection on open or manual refresh. For subsequent pages,
+                // the oldest deadline wins so another import cannot starve a later mailbox.
+                val account = ready.firstOrNull(window::deliveryDue)
+                    ?: ready.firstOrNull { it.id == first && turn(it.id).due == 0L }
+                    ?: ready.minByOrNull { turn(it.id).next }
+                if (account != null) {
+                    launch(start = CoroutineStart.UNDISPATCHED) {
+                        window.occupied++
+                        try { window.refresh(account) }
+                        finally {
+                            window.occupied--
+                            wake.trySend(Unit)
+                        }
+                    }
+                    continue
+                }
+                if (window.occupied == 0) refreshing = false
+                val next = waiting.minOfOrNull { turn(it.id).next - now } ?: IDLE
                 withTimeoutOrNull(next.coerceIn(1, LONGEST) * 1000) { wake.receive() }
             }
         } finally { refreshing = false }
     }
 
-    private suspend fun deliverDue(sweep: Sweep) {
-        while (true) {
-            val now = host.elapsed()
-            val wall = host.now()
-            val account = connected.firstOrNull {
-                val turn = turn(it.id)
-                val nextSend = if (it.id in health) health[it.id]?.status?.nextSendAt else sweep.saved[it.id]
-                it.id !in sweep.reserved && turn.next <= now &&
-                    (turn.mail.any { deadline -> deadline <= now } || (nextSend != null && nextSend <= wall))
-            } ?: return
-            sweep.reserved += account.id
-            alerts.syncPass(account.id) { pass(account, sweep) }
-        }
-    }
-
-    private suspend fun pass(account: Account, sweep: Sweep) {
+    private suspend fun pass(account: Account, window: Window) {
         val turn = turn(account.id)
         turn.requested = false
         val started = host.elapsed()
+        val startedAt = host.now()
         var problem: String? = null
         var result: SyncResult? = null
         for (page in 1..PAGES) {
             if (page > 1) {
-                deliverDue(sweep)
+                // Lend this slot to due mail between pages without restarting the import.
+                while (true) {
+                    val due = connected.firstOrNull {
+                        it.id !in window.running && turn(it.id).next <= host.elapsed() && window.deliveryDue(it)
+                    } ?: break
+                    window.refresh(due)
+                }
                 if (connected.none { it.id == account.id }) return
                 // Do not keep importing older pages while another mailbox is ready for its first.
-                if (connected.any { it.id !in sweep.reserved && turn(it.id).next <= host.elapsed() }) break
+                if (connected.any { it.id !in window.running && turn(it.id).next <= host.elapsed() }) break
             }
             try {
                 // Mail can go out or a draft can be refused before the rest of the sync fails.
@@ -208,7 +263,11 @@ internal class Sync(
         // restart. Only successful pulls may accelerate a message already due.
         status?.nextSendAt?.let { due ->
             if (problem == null || (problem == "rateLimited" && due > wall)) {
-                val wait = if (due <= wall) MORE else due - wall
+                val wait = when {
+                    due > wall -> due - wall
+                    due > startedAt -> 0L // The deadline passed during this pull.
+                    else -> MORE
+                }
                 turn.due = minOf(turn.due, now + wait)
             }
         }

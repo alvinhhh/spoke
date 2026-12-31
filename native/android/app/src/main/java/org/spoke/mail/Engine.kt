@@ -93,6 +93,7 @@ internal class Engine internal constructor(
     private val lifetime = ReentrantReadWriteLock()
     private val edits = Mutex()
     private val refresh = Mutex()
+    private val refreshes = RefreshGate(refresh)
     private val readers = io.limitedParallelism(3)
     private val cancels = CoroutineScope(SupervisorJob() + io)
     /** Visible windows listen here. They sync this store themselves, so background work only asks them to do it now. */
@@ -137,7 +138,7 @@ internal class Engine internal constructor(
     }
 
     private suspend inline fun <reified T> request(
-        op: String, lane: Mutex? = null, noinline eligible: (() -> Boolean)? = null,
+        op: String, lane: Mutex? = null, noinline eligible: (() -> Boolean)? = null, syncAccount: String? = null,
         crossinline fields: JsonObjectBuilder.() -> Unit = {},
     ): T {
         val execute: suspend () -> T = {
@@ -152,7 +153,11 @@ internal class Engine internal constructor(
                 catch (_: IllegalArgumentException) { throw MailError("internal") }
             }
         }
-        return if (lane == null) execute() else lane.withLock { execute() }
+        return when (lane) {
+            null -> execute()
+            refresh -> refreshes.withLock(syncAccount, execute)
+            else -> lane.withLock { execute() }
+        }
     }
 
     private fun JsonObjectBuilder.account(id: String?) { if (id != null) put("accountId", id) }
@@ -546,11 +551,11 @@ internal class Engine internal constructor(
             throw MailError("wrongAccount")
         device?.invalidate(it.id)
     }
-    suspend fun sync(id: String, token: String) = request<SyncResult>("sync", refresh) {
+    suspend fun sync(id: String, token: String) = request<SyncResult>("sync", refresh, syncAccount = id) {
         account(id); put("token", token)
     }
-    /** Several pages in one call, so that Outlook gets to the inbox among its folders. Other syncs have to wait for it. */
-    suspend fun backgroundSync(id: String, token: String) = request<SyncResult>("backgroundSync", refresh) {
+    /** Several pages in one call, so that Outlook gets to the inbox among its folders. */
+    suspend fun backgroundSync(id: String, token: String) = request<SyncResult>("backgroundSync", refresh, syncAccount = id) {
         account(id); put("token", token)
     }
     private fun JsonObjectBuilder.receiveFrom(mailbox: Account, credential: String) {
@@ -599,7 +604,7 @@ internal class Engine internal constructor(
     suspend fun syncStandard(id: String, password: String, background: Boolean) =
         syncStandard(id, ServerPasswords(password), background)
     /** Like [sync], or like [backgroundSync] with [background]. */
-    suspend fun syncStandard(id: String, passwords: ServerPasswords, background: Boolean) = request<SyncResult>("syncStandard", refresh) {
+    suspend fun syncStandard(id: String, passwords: ServerPasswords, background: Boolean) = request<SyncResult>("syncStandard", refresh, syncAccount = id) {
         account(id); appPassword(passwords); put("background", background)
     }
     suspend fun remoteSearch(id: String, token: String, query: String) = request<SyncResult>("remoteSearch", refresh) {

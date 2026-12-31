@@ -244,9 +244,13 @@ internal suspend fun Host.catchUp(sample: Boolean, wakeAt: Long = 0): Boolean {
     // Old one-time jobs can outlive cancellation of the periodic job. Never redirect them to live mail.
     if (sample) return false
     val engine = engine(false)
-    engine.accountsForStore(false)
+    val accounts = engine.accountsForStore(false)
     val alerts = alerts(false, engine)
-    return try { catchUpMail(engine, alerts, wakeAt) } finally { alerts?.reconcile() }
+    return try {
+        // Do not queue store maintenance behind a slow visible sync before waking the other mailboxes.
+        if (accounts.isNotEmpty() && engine.windows.subscriptionCount.value > 0) wakeWindow(engine, wakeAt)
+        else catchUpMail(engine, alerts, wakeAt)
+    } finally { alerts?.reconcile() }
 }
 
 // A provider pause can outlast every retry of the original job. The engine
@@ -260,6 +264,13 @@ private suspend fun Host.keepDeliveryWakes(engine: Engine, wakeAt: Long): Boolea
     return times.any { it <= now || it == wakeAt }
 }
 
+private suspend fun Host.wakeWindow(engine: Engine, wakeAt: Long): Boolean {
+    engine.windows.emit(Unit)
+    // Leaving the window can cancel a send before it reaches the server.
+    // Keep the worker's bounded retry until the foreground attempt settles.
+    return keepDeliveryWakes(engine, wakeAt) || engine.outbox().any { it.state == "sending" }
+}
+
 private suspend fun Host.catchUpMail(engine: Engine, alerts: ReminderAlerts?, wakeAt: Long): Boolean {
     engine.tick()
     var again = !auth.settle(engine)
@@ -269,12 +280,7 @@ private suspend fun Host.catchUpMail(engine: Engine, alerts: ReminderAlerts?, wa
         catch (_: MailError) { emptySet() }
     } else emptySet()
     for (account in accounts.sortedByDescending { it.id in due }) {
-        if (engine.windows.subscriptionCount.value > 0) {
-            engine.windows.emit(Unit)
-            // Leaving the window can cancel a send before it reaches the server.
-            // Keep the worker's bounded retry until the foreground attempt settles.
-            return keepDeliveryWakes(engine, wakeAt) || again || engine.outbox().any { it.state == "sending" }
-        }
+        if (engine.windows.subscriptionCount.value > 0) return wakeWindow(engine, wakeAt) || again
         try {
             alerts.syncPass(account.id) {
                 // Each call sends one message at most, and only a plain sync leaves enough time for large files.

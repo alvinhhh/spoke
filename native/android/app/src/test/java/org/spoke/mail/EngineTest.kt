@@ -416,6 +416,40 @@ class EngineTest {
         assertTrue(runCatching { engine.accounts() }.exceptionOrNull() is CancellationException)
     }
 
+    @Test fun slowRefreshAllowsAnotherMailboxThroughButKeepsItsOwnSendInOrder() = runBlocking {
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val calls = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val fake = Fake { request ->
+            val id = request.getValue("accountId").jsonPrimitive.content
+            calls += id
+            if (id == "home" && request["op"] == JsonPrimitive("sync")) {
+                entered.countDown()
+                check(release.await(8, TimeUnit.SECONDS))
+            }
+            ok("""{"more":false,"changed":0}""")
+        }
+        val engine = Engine(fake, 1)
+        val first = async(start = CoroutineStart.UNDISPATCHED) { engine.sync("home", "fixture") }
+        try {
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            val same = async(start = CoroutineStart.UNDISPATCHED) { engine.backgroundSync("home", "fixture") }
+            // Closing a window requests cancellation. Its native call can still be in flight.
+            first.cancel()
+            assertTrue(fake.canceled.await(3, TimeUnit.SECONDS))
+            withTimeout(3_000) { engine.sync("work", "fixture") }
+            assertEquals(listOf("home", "work"), calls)
+            release.countDown()
+            first.join()
+            assertTrue(first.isCancelled)
+            same.await()
+            assertEquals(listOf("home", "work", "home"), calls)
+        } finally {
+            release.countDown()
+            engine.close()
+        }
+    }
+
     @Test fun slowRefreshDoesNotBlockLocalActions() = runBlocking {
         val release = CountDownLatch(1)
         val fake = Fake { request ->

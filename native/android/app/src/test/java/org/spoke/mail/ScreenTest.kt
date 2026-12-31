@@ -1499,7 +1499,8 @@ class ScreenTest {
             .assertIsDisplayed().performClick()
         rule.onNode(hasText("The new quote is USD 650", substring = true) and hasAnyAncestor(isDialog()))
             .assertIsDisplayed()
-        tap("Close")
+        rule.onNode(hasText("Suggested reply") and hasAnyAncestor(isDialog())).assertIsDisplayed()
+        tap("Back to suggestion")
         shown("Suggested text · Local templates")
         // One filled action at a time: sending waits until the review is over.
         rule.onNodeWithText("Send").assertDoesNotExist()

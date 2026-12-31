@@ -72,7 +72,8 @@ class SyncTest {
 
     @Test fun queuedImportYieldsToTheNextMailboxAndManualRefreshStartsWithTheSelection() = runTest {
         val host = testHost()
-        host.fake.accounts += account
+        val other = account.copy(id = "other", email = "other@example.org")
+        host.fake.accounts += listOf(account, other)
         val office = host.addOutlook()
         val order = mutableListOf<String>()
         var importing = true
@@ -84,14 +85,48 @@ class SyncTest {
         var selected: String? = null
         val visible = launch { runner.run { selected } }
         runCurrent()
-        assertEquals(listOf(account.id, office.id), order)
+        assertEquals(listOf(account.id, other.id, office.id), order)
         importing = false
         advance(Sync.MORE)
-        assertEquals(listOf(account.id, office.id, account.id), order)
+        assertEquals(listOf(account.id, other.id, office.id, account.id), order)
+        // The selection is third in the list. It must get one of the first two slots
+        // even if both earlier accounts are waiting for the same provider.
+        val gate = CompletableDeferred<Unit>()
+        host.google.beforeSilent = { gate.await() }
+        order.clear()
         selected = office.id
         runner.refresh(); runCurrent()
-        assertEquals(listOf(office.id, account.id), order.takeLast(2))
+        assertEquals(listOf(office.id), order)
+        assertTrue(runner.refreshing)
+        gate.complete(Unit); runCurrent()
+        assertEquals(office.id, order.first())
+        assertEquals(listOf(account.id, other.id).sorted(), order.drop(1).sorted())
         assertFalse(runner.refreshing)
+        visible.cancelAndJoin()
+    }
+
+    @Test fun slowImportPagesCannotKeepTheLastMailboxFromGettingItsFirstTurn() = runTest {
+        var seconds = 0L
+        val host = TestHost(backgroundScope, StandardTestDispatcher(testScheduler)) { seconds }
+        host.fake.accounts += account
+        host.google.beforeSilent = { awaitCancellation() }
+        val office = host.addOutlook()
+        for (id in listOf("next", "last")) {
+            host.fake.accounts += office.copy(id = id, email = "$id@example.org")
+            host.ledger.microsoft.secrets[id] = "test-$id"
+            host.microsoft.kept += "test-$id"
+        }
+        val order = mutableListOf<String>()
+        host.fake.sync = { id ->
+            order += id
+            // The first account's next page is already due before the second page request ends.
+            if (order.size <= 3) seconds += Sync.MORE + 1
+            SyncResult(more = true, changed = 1)
+        }
+        val runner = Sync(host, host.engine, { host.fake.accounts }) {}
+        val visible = backgroundScope.launch { runner.run { office.id } }
+        runCurrent()
+        assertEquals(listOf(office.id, "next", "last"), order.take(3))
         visible.cancelAndJoin()
     }
 
@@ -169,17 +204,106 @@ class SyncTest {
         assertEquals("cancelled", runner.health.getValue(office.id).problem)
         host.microsoft.beforeSilent = {}
         runner.refresh(); runCurrent()
-        assertEquals(listOf(account.id, office.id, account.id), order)
+        assertEquals(listOf(account.id, office.id).sorted(), order.drop(1).sorted())
         assertNull(runner.health.getValue(office.id).problem)
         val waiting = CompletableDeferred<Unit>()
         host.microsoft.beforeSilent = { waiting.await() }
         runner.refresh(); runCurrent()
         assertTrue(runner.refreshing)
+        assertEquals(3, order.count { it == account.id })
+        assertEquals(1, order.count { it == office.id })
         visible.cancelAndJoin()
         waiting.complete(Unit)
         advance(120)
         assertFalse(runner.refreshing)
-        assertEquals(3, order.size)
+        assertEquals(4, order.size)
+    }
+
+    @Test fun aDuplicateDeliveryWaitsBehindItsMailboxWithoutTakingTheOtherSlot() = runTest {
+        val host = testHost()
+        host.fake.accounts += account
+        val office = host.addOutlook()
+        val third = host.atServers()
+        val homeGate = CompletableDeferred<Unit>()
+        val officeGate = CompletableDeferred<Unit>()
+        var homeStarts = 0
+        var officeStarts = 0
+        host.google.beforeSilent = { homeStarts++; homeGate.await() }
+        host.microsoft.beforeSilent = { officeStarts++; officeGate.await() }
+        val queued = Outbox(account.id, "a", "Proof", NOW, "queued", "one")
+        host.fake.outbox[queued.draftId] = queued
+        val calls = mutableListOf<String>()
+        val delivered = mutableListOf<String>()
+        host.fake.sync = { id ->
+            calls += id
+            if (id == account.id) host.fake.outbox.remove(queued.draftId)?.let { delivered += it.ticket }
+            SyncResult(false, 0)
+        }
+        fun refresh(owner: Account, background: Boolean = false) = backgroundScope.launch {
+            host.auth.refresh(host.engine, owner, background)
+        }
+        val first = refresh(account)
+        val duplicate = refresh(account, background = true)
+        val cancelled = refresh(account)
+        val second = refresh(office)
+        val last = refresh(third)
+        runCurrent()
+        assertEquals(1, homeStarts)
+        assertEquals(1, officeStarts)
+        assertTrue(calls.isEmpty())
+        cancelled.cancelAndJoin()
+        officeGate.complete(Unit); runCurrent()
+        assertEquals(listOf(office.id, third.id), calls)
+        assertEquals(1, homeStarts)
+        homeGate.complete(Unit); runCurrent()
+        assertTrue(listOf(first, duplicate, second, last).all { it.isCompleted && !it.isCancelled })
+        assertEquals(2, homeStarts)
+        assertEquals(listOf(office.id, third.id, account.id, account.id), calls)
+        assertEquals(listOf(queued.ticket), delivered)
+        assertEquals(1, host.fake.operations("backgroundSync").size)
+    }
+
+    @Test fun aWorkerWakeCannotBlockOutlookBehindAStalledForegroundSignIn() = runTest {
+        val host = testHost()
+        host.fake.accounts += account
+        val office = host.addOutlook()
+        host.google.beforeSilent = { awaitCancellation() }
+        host.fake.sync = { id ->
+            assertEquals(office.id, id)
+            starts += currentTime / 1000
+            SyncResult(false, 0)
+        }
+        val runner = Sync(host, host.engine, { host.fake.accounts }) {}
+        val visible = backgroundScope.launch { runner.run() }
+        advance(1)
+        val worker = backgroundScope.launch { assertFalse(host.catchUp(false)) }
+        advance(16)
+        assertEquals(listOf(0L, 1L, 16L), starts)
+        assertTrue(worker.isCompleted)
+        assertTrue(host.fake.operations("backgroundSync").isEmpty())
+        visible.cancelAndJoin()
+    }
+
+    @Test fun cancellingAnAccountChangeReleasesTheOtherRefreshSlot() = runTest {
+        val host = testHost()
+        host.fake.accounts += account
+        val office = host.addOutlook()
+        host.google.beforeSilent = { awaitCancellation() }
+        val slow = backgroundScope.launch { host.auth.refresh(host.engine, account) }
+        runCurrent()
+        val removal = backgroundScope.launch { host.auth.remove(host.engine, account, discardUnsent = false) }
+        runCurrent()
+        val waiting = backgroundScope.launch { host.auth.refresh(host.engine, office) }
+        runCurrent()
+        assertTrue(host.fake.operations("remove").isEmpty())
+        assertTrue(host.fake.operations("sync").isEmpty())
+        removal.cancelAndJoin()
+        runCurrent()
+        assertTrue(slow.isActive)
+        assertTrue(waiting.isCompleted && !waiting.isCancelled)
+        assertEquals(office.id, host.fake.operations("sync").single().getValue("accountId").jsonPrimitive.content)
+        assertTrue(account in host.fake.accounts)
+        slow.cancelAndJoin()
     }
 
     @Test fun syncsAtOnceThenEveryMinuteWhileVisible() = runTest {
@@ -226,8 +350,10 @@ class SyncTest {
         }
         val visible = launch { sync.run() }
         runCurrent()
-        assertEquals(listOf("work" to 0L, "home" to 0L, "work" to 4L, "other" to 4L,
-            "home" to 4L, "home" to 8L), calls)
+        assertEquals(listOf("work" to 0L, "home" to 0L), calls.take(2))
+        // Both due sends must start before the next import page, in either order.
+        assertEquals(setOf("work" to 4L, "other" to 4L), calls.subList(2, 4).toSet())
+        assertEquals(listOf("home" to 4L, "home" to 8L), calls.drop(4))
         assertTrue(host.fake.outbox.isEmpty())
         assertEquals(4, host.fake.operations("status").size)
         visible.cancelAndJoin()

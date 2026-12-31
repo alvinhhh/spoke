@@ -2368,7 +2368,8 @@ internal class Mailbox(
                 editor?.takeIf { it.account.id == id }?.dismiss()
             }
         }
-        if (!sample) work { host.auth.settle(engine) }
+        // A background pass already checks credentials before it starts refreshing mail.
+        if (!sample) work { host.auth.settle(engine, onlyIfIdle = true) }
         endpoints?.let { work { it.reconcile() } }
     }
 }

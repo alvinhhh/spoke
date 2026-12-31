@@ -212,6 +212,21 @@ struct ConversationReply: View {
 /// ScrollViewReader aligns the same fraction of the content and the viewport.
 /// Keep a line or two of overlap when reading a long message above a draft.
 enum ReplyScroll {
+    struct Fit: Equatable {
+        let content: CGFloat
+        let viewport: CGFloat
+
+        var overflows: Bool { ReplyScroll.overflows(height: content, limit: viewport, padding: 10) }
+
+        // Wait for a full measurement before adding the button. Keep its
+        // space when history changes but the message still needs paging.
+        // Removing it for a single layout pass changes the scroll target twice.
+        func needsPaging(for height: CGFloat?) -> Bool {
+            guard let height, overflows else { return false }
+            return ReplyScroll.overflows(height: height, limit: viewport, padding: 10)
+        }
+    }
+
     static func overflows(height: CGFloat, limit: CGFloat, padding: CGFloat) -> Bool {
         limit > 0 && height > limit + padding + 1
     }

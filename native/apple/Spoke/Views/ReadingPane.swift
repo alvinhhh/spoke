@@ -172,12 +172,7 @@ private struct ThreadFrame: ViewModifier {
     let scroll: ScrollViewProxy
     @Binding var nextPage: CGFloat?
     let replyTarget: String?
-    private struct Fit: Equatable {
-        let content: CGFloat
-        let viewport: CGFloat
-        var overflows: Bool { ReplyScroll.overflows(height: content, limit: viewport, padding: 10) }
-    }
-    @State private var fit: Fit?
+    @State private var fit: ReplyScroll.Fit?
 
     func body(content: Content) -> some View {
         // Position from the last complete measurement. Clearing the target
@@ -185,18 +180,16 @@ private struct ThreadFrame: ViewModifier {
         let initialMessage = fit.flatMap {
             replying && $0.overflows && $0.viewport < 240 ? replyTarget : nil
         }
-        // Expanding a file can shrink the editor. Wait for the matching
-        // viewport before reserving space for the paging button.
-        let overflow = replying && fit?.content == height && fit?.overflows == true
+        let overflow = replying && fit?.needsPaging(for: height) == true
         content
             .overlay(alignment: .bottom) {
                 if overflow, nextPage != nil { ReplyPageButton.fade }
             }
             .padding(.bottom, overflow ? ReplyPageButton.height : 0)
             .frame(maxHeight: height)
-            .onGeometryChange(for: Fit?.self) { area in
+            .onGeometryChange(for: ReplyScroll.Fit?.self) { area in
                 guard replying, let height else { return nil }
-                return Fit(content: height, viewport: area.size.height)
+                return ReplyScroll.Fit(content: height, viewport: area.size.height)
             } action: { fit = $0 }
             .overlay(alignment: .bottomTrailing) {
                 if overflow, let nextPage {

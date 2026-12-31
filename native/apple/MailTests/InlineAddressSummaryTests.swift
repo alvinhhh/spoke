@@ -24,6 +24,18 @@ final class InlineAddressSummaryTests: XCTestCase {
         XCTAssertTrue(ReplyScroll.overflows(height: 420, limit: 395, padding: 16))
     }
 
+    func testOpeningAndClosingHistoryKeepsThePagingInsetUntilTheThreadFits() {
+        let collapsed = ReplyScroll.Fit(content: 386, viewport: 222)
+        let expanded = ReplyScroll.Fit(content: 554, viewport: 222)
+        XCTAssertTrue(collapsed.needsPaging(for: 554))
+        XCTAssertTrue(expanded.needsPaging(for: 386))
+        XCTAssertFalse(expanded.needsPaging(for: 233))
+        XCTAssertFalse(expanded.needsPaging(for: nil))
+        // A shrinking editor can make room for the new height in the same pass.
+        XCTAssertFalse(ReplyScroll.Fit(content: 195, viewport: 222).needsPaging(for: 386))
+        XCTAssertFalse(ReplyScroll.Fit(content: 386, viewport: 420).needsPaging(for: 386))
+    }
+
     func testReadingAboveTheDraftPagesWithOverlapAndStopsBeforeBlankPadding() {
         func page(_ y: CGFloat, height: CGFloat = 200, total: CGFloat = 700) -> CGFloat? {
             ReplyScroll.next(height: total, viewport: CGRect(x: 0, y: y, width: 400, height: height), padding: 16)

@@ -1,6 +1,29 @@
 namespace Spoke;
 
-public enum InboxEmptyAction { None, Done, Snoozed, ShowInbox, ClearFilters, TryRelated }
+public enum InboxEmptyAction { None, Done, Snoozed, ShowInbox, ClearFilters, TryRelated, TryShorter }
+
+// The store chooses the phrase. Keep it tied to the empty search that offered it.
+public sealed record ShorterSearch(string Source, string Query, long Generation, long Selection)
+{
+    public string Label => $"Try “{Query}”";
+
+    public static ShorterSearch? Offer(MailPage? page, string source, SearchSession results, bool local)
+    {
+        if (!local || page is not { Rows.Length: 0, More: false, ShorterQuery: { Length: > 0 and <= 48 } query })
+            return null;
+        var terms = source.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (terms.Length is < 4 or > 6) return null;
+        var words = terms.Where(t => !t.Equals("is:related", StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (words.Length != terms.Length - 1 || words.Any(w => w.Length < 3 || !w.All(char.IsAsciiLetter)))
+            return null;
+        if (!Enumerable.Range(0, words.Length).Any(drop => string.Join(" ", words.Where((_, i) => i != drop)) == query))
+            return null;
+        return new(source, query, results.Generation, results.SelectionVersion);
+    }
+
+    public bool Current(string source, SearchSession results, bool composing) =>
+        !composing && Source == source && Generation == results.Generation && Selection == results.SelectionVersion;
+}
 
 // One full-inbox status from every account in view. Inbox pages leave out snoozed mail, so an empty page
 // can't stand in for these counts. Access from the window dispatcher only.

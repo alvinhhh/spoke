@@ -15,7 +15,8 @@ internal static class ContractTests
     [
         ("wire format", WireFormat), ("stale responses", StaleResponses), ("error messages", ErrorMessages),
         ("store keys are wiped after open", StoreKey), ("SQLCipher page lock allowance", PageLocks),
-        ("draft recovery", DraftRecovery), ("search filters", Filters), ("search scope changes", SearchScopes), ("local search while typing", SearchTyping), ("attachment total", AttachmentTotal),
+        ("draft recovery", DraftRecovery), ("search filters", Filters), ("search scope changes", SearchScopes),
+        ("shorter local search", ShorterLocalSearch), ("local search while typing", SearchTyping), ("attachment total", AttachmentTotal),
         ("date headings", DateHeadings), ("draft rows told apart", DraftLines), ("draft previews on request", DraftPreviews),
         ("return to a saved draft after reordering", SavedDraftReturn),
         ("opening a draft in its conversation", ThreadDrafts), ("choosing a conversation draft", ThreadDraftChoice),
@@ -100,7 +101,7 @@ internal static class ContractTests
         var emptySearch = Wire.Decode<MailPage>("""
             {"ok":true,"data":{"rows":[],"more":false,"offline":true,"incomplete":false,"version":4,"canTryRelated":true}}
             """);
-        That(emptySearch.CanTryRelated, "An offline search can offer a second try");
+        That(emptySearch.CanTryRelated && emptySearch.ShorterQuery == null, "An older page can still offer related results");
         var old = Wire.Decode<Suggestion>("""{"ok":true,"data":{"text":"Yes","sourceIds":["m"],"revision":2}}""");
         var bound = Wire.Decode<Suggestion>("""{"ok":true,"data":{"text":"Yes","sourceIds":[],"revision":2,"proposalId":"p"}}""");
         That(old.ProposalId == null && bound.ProposalId == "p", "Proposal ID is optional");
@@ -201,6 +202,50 @@ internal static class ContractTests
                 $"Expected room for SQLCipher page locks, got {limits}");
         }
         return Task.CompletedTask;
+    }
+
+    private static async Task ShorterLocalSearch()
+    {
+        await using var store = new Mail(new Script());
+        Account[] accounts = [Work, Home];
+        var session = new SearchSession();
+        const string source = "is:related photo credit corrections";
+        session.Select(store, accounts, Work.Id, source);
+        var page = Wire.Decode<MailPage>("""
+            {"ok":true,"data":{"rows":[],"more":false,"offline":true,"incomplete":false,"version":5,"shorterQuery":"photo credit"}}
+            """);
+        var offer = ShorterSearch.Offer(page, source, session, local: true)!;
+        That(offer.Label == "Try “photo credit”" && offer.Query == "photo credit" && offer.Current(source, session, false),
+            "The button names the plain local search exactly");
+        var next = ShorterSearch.Offer(page with { ShorterQuery = "credit corrections" }, source, session, local: true);
+        That(next != offer && next?.Label == "Try “credit corrections”", "A refresh can change the phrase in place");
+        That(!offer.Current(source, session, true) && !offer.Current(source + " now", session, false),
+            "Uncommitted input and newer edits keep their text");
+        That(ShorterSearch.Offer(page, source, session, local: false) == null &&
+            ShorterSearch.Offer(page with { More = true }, source, session, local: true) == null &&
+            ShorterSearch.Offer(page with { Rows = [new("w", "t", "A", "Quote", "", Start, false, false, 1, false, "", "", "inbox")] },
+                source, session, local: true) == null, "Only an empty local search offers a shorter phrase");
+        foreach (var text in new[] { "photo credit corrections", "is:related photo credit", source + " is:unread",
+            source + " from:sam", "is:related \"photo credit\" corrections", "is:related photo credit 2026",
+            "is:related photo credit by", "is:related photo credit corrections is:related" })
+            That(ShorterSearch.Offer(page, text, session, true) == null, "Other searches retain their normal action");
+        foreach (var phrase in new string?[] { null, "", "photo", "photo  credit", "photo\ncredit", "photo is:unread",
+            "photo crédit", "photo credit corrections", "other words", "credit photo", "photo photo" })
+            That(ShorterSearch.Offer(page with { ShorterQuery = phrase }, source, session, true) == null,
+                "Missing or invalid phrases never become search commands");
+        foreach (int length in new[] { 48, 49 })
+        {
+            const string suffix = " new day trip";
+            string phrase = new string('a', length - suffix.Length) + suffix;
+            var limit = ShorterSearch.Offer(page with { ShorterQuery = phrase }, phrase + " end IS:RELATED", session, true);
+            That(length == 48 ? limit?.Label == $"Try “{phrase}”" : limit == null, "Show a complete phrase within the limit");
+        }
+        session.SelectionChanged();
+        That(!offer.Current(source, session, false), "A new selection cancels the previous offer");
+        var fresh = ShorterSearch.Offer(page, source, session, true)!;
+        session.Select(store, accounts, Home.Id, source);
+        session.Select(store, accounts, Work.Id, source);
+        That(!fresh.Current(source, session, false), "Returning to the same mailbox and text needs a fresh offer");
     }
 
     private static async Task SearchTyping()

@@ -54,6 +54,7 @@ internal sealed partial class Workspace
     private (Location Place, MailPage? Page)? coverageResult;
     private Button inboxLink = null!;
     private InboxEmptyAction inboxAction;
+    private ShorterSearch? shorterSearch;
     private readonly SearchSession results = new();
     private QuerySlot pages => results.Pages;
     private CollectionViewSource grouped = null!;
@@ -624,7 +625,7 @@ internal sealed partial class Workspace
             more.Visibility = Shown(older);
             coverageResult = (current, page);
             if (!append && query == "" && current == Inbox && page != null) CheckInbox(page);
-            ShowCoverage(current.Kind, page);
+            ShowCoverage(current.Kind, page, append);
             bool visible = dialog == null && composer == null && MailShown && listPane.Visibility == Visibility.Visible;
             bool waiting = results.WaitingForRows;
             if (waiting && (!visible || !(searching ? HasFocus(search) : HasFocus(menu))))
@@ -813,7 +814,10 @@ internal sealed partial class Workspace
 
     private Task FollowEmptyLink()
     {
-        if (closing || Rows.Any() || !results.Matches(mail, accounts, AccountId, Query)) return Task.CompletedTask;
+        bool Empty() => !closing && !Rows.Any() && results.Matches(mail, accounts, AccountId, Query);
+        bool Current(ShorterSearch offer) => MailShown && listPane.Visibility == Visibility.Visible &&
+            dialog == null && providerSearch == null && shorterSearch == offer && offer.Current(Query, results, composing);
+        if (!Empty()) return Task.CompletedTask;
         return inboxAction switch
         {
             InboxEmptyAction.Done when ShowingInboxCoverage => Go(View.Archive),
@@ -821,12 +825,14 @@ internal sealed partial class Workspace
             InboxEmptyAction.ShowInbox when place == UnreadInbox && Query == "" => Go(Inbox),
             InboxEmptyAction.TryRelated when !composing && Query != "" && !SearchFilters.Parse(Query).Related =>
                 Find(SearchFilters.ToggleRelated(Query), edit: true),
+            InboxEmptyAction.TryShorter when shorterSearch is { } offer && Current(offer) =>
+                Find(offer.Query, edit: true, current: () => Empty() && Current(offer)),
             InboxEmptyAction.ClearFilters when !composing && SearchFilters.WithoutFlags(Query) is { } rest => Find(rest, edit: true),
             _ => Task.CompletedTask
         };
     }
 
-    private void ShowCoverage(Kind kind, MailPage? page)
+    private void ShowCoverage(Kind kind, MailPage? page, bool append = false)
     {
         if (kind == Kind.Mail && place == Inbox && Query == "" && !Rows.Any())
         {
@@ -837,21 +843,25 @@ internal sealed partial class Workspace
         else
         {
             var action = InboxEmptyAction.None;
+            ShorterSearch? offer = null;
             if (kind == Kind.Mail && !Rows.Any())
             {
+                offer = ShorterSearch.Offer(page, Query, results, local: !append && providerSearch == null);
                 if (Query == "" && place == UnreadInbox) action = InboxEmptyAction.ShowInbox;
+                else if (offer != null) action = InboxEmptyAction.TryShorter;
                 else if (Query != "" && page?.CanTryRelated == true) action = InboxEmptyAction.TryRelated;
                 else if (Query != "" && SearchFilters.WithoutFlags(Query) != null) action = InboxEmptyAction.ClearFilters;
             }
-            ShowCoverage(Coverage(kind, page), action);
+            ShowCoverage(Coverage(kind, page), action, offer);
         }
     }
 
-    private void ShowCoverage(string text, InboxEmptyAction action = InboxEmptyAction.None)
+    private void ShowCoverage(string text, InboxEmptyAction action = InboxEmptyAction.None, ShorterSearch? offer = null)
     {
         SetNote(coverage, text);
-        if (inboxAction == action) return;
+        if (inboxAction == action && shorterSearch == offer) return;
         inboxAction = action;
+        shorterSearch = offer;
         if (action == InboxEmptyAction.None)
         {
             if (HasFocus(inboxLink))
@@ -860,15 +870,21 @@ internal sealed partial class Workspace
                 else menu.Focus(FocusState.Programmatic);
             }
         }
-        else inboxLink.Content = action switch
+        else
         {
-            InboxEmptyAction.Done => "Go to Done",
-            InboxEmptyAction.Snoozed => "View Snoozed",
-            InboxEmptyAction.ShowInbox => "Show Inbox",
-            InboxEmptyAction.ClearFilters => "Clear filters",
-            InboxEmptyAction.TryRelated => "Try related results",
-            _ => throw new ArgumentOutOfRangeException(nameof(action))
-        };
+            string label = action switch
+            {
+                InboxEmptyAction.Done => "Go to Done",
+                InboxEmptyAction.Snoozed => "View Snoozed",
+                InboxEmptyAction.ShowInbox => "Show Inbox",
+                InboxEmptyAction.ClearFilters => "Clear filters",
+                InboxEmptyAction.TryRelated => "Try related results",
+                InboxEmptyAction.TryShorter => offer!.Label,
+                _ => throw new ArgumentOutOfRangeException(nameof(action))
+            };
+            AutomationProperties.SetName(inboxLink, label);
+            inboxLink.Content = offer == null ? label : new TextBlock { Text = label, TextWrapping = TextWrapping.Wrap };
+        }
         inboxLink.Visibility = Shown(action != InboxEmptyAction.None);
     }
 

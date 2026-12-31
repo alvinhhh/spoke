@@ -89,7 +89,8 @@ public sealed record Row(string AccountId, string ThreadId, string Sender, strin
     [JsonIgnore] public bool InInbox => InboxMembership ?? Folder == "inbox";
     public bool HasNewMessagesSince(Row previous) => At > previous.At || Count > previous.Count;
 }
-public sealed record MailPage(Row[] Rows, bool More, bool Incomplete, bool Offline, long Version, bool CanTryRelated = false);
+public sealed record MailPage(Row[] Rows, bool More, bool Incomplete, bool Offline, long Version, bool CanTryRelated = false,
+    string? ShorterQuery = null);
 public sealed record Receipt([property: JsonPropertyName("receipt")] string ReceiptId, int Changed)
 {
     // Present for a partial batch, for example when another device filed a row first.

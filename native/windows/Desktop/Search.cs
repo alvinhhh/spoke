@@ -153,10 +153,10 @@ internal sealed partial class Workspace
         await Load(reset: true, focus: true);
     }
 
-    private async Task Find(string query, bool edit = false)
+    private async Task Find(string query, bool edit = false, Func<bool>? current = null)
     {
         var scope = SearchMailbox;
-        if (!await ShowSearch() || scope != SearchMailbox) return;
+        if (!await ShowSearch() || scope != SearchMailbox || current?.Invoke() == false) return;
         online.Cancel();
         search.ItemsSource = null;
         composing = false;

@@ -245,14 +245,15 @@ internal sealed partial class Workspace
         choices.Items.Clear();
         if (accounts.Length > 1)
         {
-            Add(null, "All accounts");
+            Add(null);
             choices.Items.Add(new MenuFlyoutSeparator());
         }
-        foreach (var account in accounts) Add(accounts.Length > 1 ? account.Id : null, account.Email);
+        foreach (var account in accounts) Add(account);
 
-        void Add(string? id, string name)
+        void Add(Account? account)
         {
-            choices.Items.Add(Radio(name, "sidebarMailbox", AccountId == id, () =>
+            var id = accounts.Length > 1 ? account?.Id : null;
+            choices.Items.Add(MailboxRadio(account, "sidebarMailbox", AccountId == id, () =>
             {
                 CloseSidebarOverlays();
                 return AccountId == id ? Task.CompletedTask : ShowMailbox(id);

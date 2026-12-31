@@ -146,6 +146,21 @@ internal sealed partial class Workspace
         return item;
     }
 
+    private RadioMenuFlyoutItem MailboxRadio(Account? account, string group, bool on, Func<Task> run)
+    {
+        var item = Radio(account?.Email ?? "All accounts", group, on, run);
+        if (account != null && pump.MailboxNote(account) is string note)
+        {
+            // Keep the address on its own line and the radio's accessible name unchanged.
+            item.Text = account.Email + "\n" + note;
+            item.Height = double.NaN;
+            AutomationProperties.SetName(item, account.Email);
+            AutomationProperties.SetHelpText(item, note);
+            ToolTipService.SetToolTip(item, item.Text);
+        }
+        return item;
+    }
+
     private void BuildToolbar()
     {
         var arrow = Theme.Icon("\uE70D");
@@ -325,8 +340,9 @@ internal sealed partial class Workspace
         folders.Items.Add(Submenu("Categories", [.. Categories.Select(Folder)]));
         if (accounts.Length < 2) return;
         folders.Items.Add(new MenuFlyoutSeparator());
-        folders.Items.Add(Radio("All accounts", "mailbox", chosen == null, () => ShowMailbox(null)));
-        foreach (var account in accounts) folders.Items.Add(Radio(account.Email, "mailbox", chosen == account.Id, () => ShowMailbox(account.Id)));
+        folders.Items.Add(MailboxRadio(null, "mailbox", chosen == null, () => ShowMailbox(null)));
+        foreach (var account in accounts)
+            folders.Items.Add(MailboxRadio(account, "mailbox", chosen == account.Id, () => ShowMailbox(account.Id)));
     }
 
     private static MenuFlyoutSubItem Submenu(string label, MenuFlyoutItem[] items)

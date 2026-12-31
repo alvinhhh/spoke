@@ -334,7 +334,14 @@ class WindowsSetupTests(unittest.TestCase):
         self.assertRegex(self.mailbox, r"IsExpanded = change != null \|\|")
         self.assertIn("mailboxFolds[account.Id] = true", self.mailbox)
         self.assertIn("mailboxFolds[account.Id] = false", self.mailbox)
-        for state in ("New address to review", "changes waiting", "changes failed", "older mail is still loading"):
+        # The connection supplies the address warning on both the first and later reads.
+        pump = (DESKTOP.parent / "Binding/SyncPump.cs").read_text(encoding="utf-8")
+        connection = between(pump, "public sealed class MailboxConnection(", "public DateTimeOffset? PausedUntil(")
+        self.assertIn('if (reviewingAddress) return ("New address to review"', connection)
+        self.assertIn("new SyncPump.MailboxConnection(pump, account, state, change != null)", self.mailbox)
+        self.assertIn('Summary(state, status?.Note ?? "")', self.mailbox)
+        self.assertIn("summary.Text = Summary(next.State, next.Note)", self.mailbox)
+        for state in ("notes.Add(note)", "changes waiting", "changes failed", "older mail is still loading"):
             self.assertIn(state, self.mailbox)
 
     def test_only_welcome_uses_its_own_theme_colors(self):

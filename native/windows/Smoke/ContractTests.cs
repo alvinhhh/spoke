@@ -30,6 +30,7 @@ internal static class ContractTests
         ("grouped result pages", GroupedPages), ("list updates in place", InPlace), ("row place after Done and Undo", RowPlace),
         ("mailbox labels", Labels),
         ("last completed mailbox sync", LastCompletedSync),
+        ("account menu sync details", MailboxNotes),
         ("sync progress without focus", SyncProgress), ("sync back-off", SyncBackOff), ("provider rate limit", RateLimit),
         ("open mailbox settings after reconnect", SettingsReconnect),
         ("Gmail read budget", SyncReadBudget), ("one delivery schedule per tick", SyncDeliverySchedule),
@@ -1577,6 +1578,42 @@ internal static class ContractTests
         var refused = new Provider((account, _) => account == Work
             ? throw new MailException("unauthorized") : Task.FromResult("token " + account.Id));
         That(await refused.Tick(0) == "h" && refused.Pump.Problem("w") == "unauthorized", "Expired sign-in stays with its account");
+    }
+
+    private static async Task MailboxNotes()
+    {
+        var outlook = new MailStatus(0, false, false, false, 0, null, LastSyncedAt: Start, InboxCheckedAt: Start - 3600);
+        var gmail = outlook with { Offline = true, InboxCheckedAt = null };
+        bool refused = true, readable = true;
+        var engine = new Recorder(new Script()
+            .On("sync", _ => new SyncPage(false, 0))
+            .On("status", r => !readable ? throw new MailException("unavailable")
+                : Field<string>(r, "accountId") == Work.Id ? outlook : gmail));
+        await using var mail = new Mail(engine);
+        var clock = new Clock(Start);
+        var pump = new SyncPump(mail, (a, _) => refused && a == Work
+            ? throw new MailException("unauthorized") : Task.FromResult("token"), clock);
+        Task Tick(Account work) => pump.Run([work, Home, Sample], () => Task.CompletedTask, default);
+        await Tick(Work);
+        engine.Clear();
+        var replacement = Work with { };
+        That(pump.MailboxNote(Work) == "Sign in again\n" + outlook.LastSyncNote(Work, Start, CultureInfo.CurrentCulture) &&
+            pump.MailboxNote(Home) == "Offline\n" + gmail.LastSyncNote(Home, Start, CultureInfo.CurrentCulture),
+            "Outlook keeps its earlier Inbox check after a refusal. Offline Gmail shows only its own last sync");
+        That(pump.MailboxNote(replacement) == null && pump.MailboxNote(Aliased) == null &&
+            new Provider().Pump.MailboxNote(Work) == null && engine.Calls.Length == 0,
+            "Opening the menu makes no calls and cannot reuse another mailbox or store's status");
+
+        refused = false;
+        clock.Now += 60;
+        outlook = outlook with { InboxCheckedAt = clock.Now };
+        await Tick(Work);
+        That(pump.MailboxNote(Work) == outlook.LastSyncNote(Work, clock.Now, CultureInfo.CurrentCulture),
+            "A successful check with no new messages clears the sign-in warning");
+        readable = false;
+        clock.Now += 60;
+        await Tick(replacement);
+        That(pump.MailboxNote(replacement) == null, "A failed status read cannot recover the previous mailbox's check");
     }
 
     private static async Task SettingsReconnect()

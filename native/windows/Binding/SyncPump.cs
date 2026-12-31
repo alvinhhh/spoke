@@ -1,3 +1,5 @@
+using System.Globalization;
+
 namespace Spoke;
 
 // Connected mailboxes send, apply changes and receive only while Sync runs. Tick covers local and sample work alone.
@@ -11,6 +13,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         public DateTimeOffset Next, Retry, Blocked, LastAttempt;
         public DateTimeOffset? RegularFrom;
         public bool Pulling, Checked, Requested, Incomplete;
+        public Account? StatusOwner;
         public MailStatus? LastStatus;
         public long Completed;
         public int Failures;
@@ -54,6 +57,27 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     public long Revision => revision;
     public string? Problem(string accountId) => lanes.GetValueOrDefault(accountId)?.Problem;
 
+    private Lane? CurrentLane(Account account) =>
+        lanes.TryGetValue(account.Id, out var lane) && ReferenceEquals(lane.StatusOwner, account) ? lane : null;
+
+    private static bool NeedsSignIn(Account account, string? problem) =>
+        account.Kind != null && problem is "unauthorized" or "denied" or "smtpLogin" or "addressChanged";
+
+    // A failed attempt can change the warning but is never a new Inbox check.
+    public string? MailboxNote(Account account)
+    {
+        if (account.Sample || CurrentLane(account) is not { } lane) return null;
+        long now = clock.GetUtcNow().ToUnixTimeSeconds();
+        var status = lane.LastStatus;
+        var synced = status?.LastSyncNote(account, now, CultureInfo.CurrentCulture);
+        string? issue = null;
+        if (status?.AddressChange?.Fits(account, now) == true) issue = "Review address in Settings";
+        else if (NeedsSignIn(account, lane.Problem))
+            issue = lane.Problem == "smtpLogin" ? "Sign in again to send mail" : "Sign in again";
+        else if (lane.Problem == "offline" || status?.Offline == true) issue = "Offline";
+        return issue == null ? synced : synced == null ? issue : issue + "\n" + synced;
+    }
+
     // Keep the original mailbox and pump with an open Settings row. A different
     // store or a replacement account can reuse the same ID.
     public sealed class MailboxConnection(SyncPump owner, Account account, MailStatus initial, bool reviewingAddress)
@@ -66,13 +90,12 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         public (string Note, bool NeedsSignIn, MailStatus State)? Read(SyncPump current, Account[] accounts)
         {
             if (!IsCurrent(current, accounts)) return null;
-            var lane = owner.lanes.GetValueOrDefault(account.Id);
+            var lane = owner.CurrentLane(account);
             // Ignore a sync that predates the status read when this row opened.
             var state = lane != null && lane.Completed > opened ? lane.LastStatus ?? initial : initial;
             if (reviewingAddress) return ("New address to review", false, state);
             if (lane?.Problem is string problem)
-                return (new MailException(problem).Message, account.Kind != null &&
-                    problem is "unauthorized" or "denied" or "smtpLogin" or "addressChanged", state);
+                return (new MailException(problem).Message, NeedsSignIn(account, problem), state);
             return (state.Offline ? "Offline" : "Connected", false, state);
         }
     }
@@ -231,6 +254,14 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                             if (now < lane.Blocked) continue;
                             var checkOnly = now < lane.Next && (now < lane.Retry || !await MailDue(account.Id, now)) && !lane.Requested;
                             if (checkOnly && !awaited.Contains(account.Id)) continue;
+                            // A replacement can reuse the ID. Keep provider delays, but never
+                            // fall back to the previous mailbox if the new status read fails.
+                            if (!ReferenceEquals(lane.StatusOwner, account))
+                            {
+                                lane.StatusOwner = account;
+                                lane.LastStatus = null;
+                                lane.Problem = null;
+                            }
                             assigned.Add(account.Id);
                             if (account.Standard) standardBusy = true;
                             return (account, lane, checkOnly);

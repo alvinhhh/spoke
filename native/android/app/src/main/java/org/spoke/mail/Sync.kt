@@ -57,7 +57,8 @@ internal data class Health(val problem: String? = null, val status: Status? = nu
  */
 internal class Sync(
     private val host: Host, private val engine: Engine,
-    private val accounts: () -> List<Account>, private val alerts: ReminderAlerts? = null, private val changed: () -> Unit,
+    private val accounts: () -> List<Account>, private val alerts: ReminderAlerts? = null,
+    private val showingAccounts: () -> Boolean = { false }, private val changed: () -> Unit,
 ) {
     companion object {
         const val IDLE = 60L
@@ -238,6 +239,10 @@ internal class Sync(
                 if (connected.none { it.id == account.id }) return
                 // Do not keep importing older pages while another mailbox is ready for its first.
                 if (connected.any { it.id !in window.running && turn(it.id).next <= host.elapsed() }) break
+                // A fresh Inbox check can be saved before a long history page starts.
+                if (showingAccounts() && !account.provider.standard) {
+                    try { reread(account.id) } catch (_: MailError) { /* Read again at the end of the pass. */ }
+                }
             }
             try {
                 // Mail can go out or a draft can be refused before the rest of the sync fails.

@@ -190,6 +190,19 @@ class RulesTest {
         for (value in listOf(null, 0L, -1L, now + 1, Long.MAX_VALUE)) assertNull(clock.lastSync(value, now))
     }
 
+    @Test fun inboxCheckKeepsItsOwnDateEvenIfTheFullSyncFinishedLater() {
+        val clock = clock(Locale.UK)
+        val now = at(15)
+        assertEquals("Inbox checked 09:05", clock.lastSync(null, now, now))
+        assertEquals("Inbox checked 09:05", clock.lastSync(now, now, now))
+        assertEquals("Inbox checked 14 Dec, 09:05", clock.lastSync(now, now, at(14)))
+        assertEquals("Inbox checked 15/12/2025, 09:05", clock.lastSync(now, now, at(15, year = 2025)))
+        for (checked in listOf(null, 0L, -1L, now + 1, Long.MAX_VALUE)) {
+            assertEquals("Last synced 14 Dec, 09:05", clock.lastSync(at(14), now, checked))
+            assertNull(clock.lastSync(null, now, checked))
+        }
+    }
+
     @Test fun invalidMailDatesKeepTheMessageVisibleWithoutInventingATime() {
         val clock = clock(Locale.UK)
         for (value in listOf(Long.MIN_VALUE, -62_135_596_801L, 253_402_300_800L, Long.MAX_VALUE)) {

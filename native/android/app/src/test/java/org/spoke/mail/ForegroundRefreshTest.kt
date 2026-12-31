@@ -68,6 +68,57 @@ class ForegroundRefreshTest {
         assertTrue(host.fake.operations("sync").isEmpty())
     }
 
+    @Test fun incompletePassesPickUpChangesToOnlyTheInboxCheck() = runTest {
+        val host = testHost()
+        val fake = host.withOutlookSecond()
+        val office = fake.accounts.single { it.id == "work" }
+        val sync = Sync(host, host.engine, { listOf(office) }) {}
+        fake.sync = { SyncResult(false, 0, incomplete = true) }
+        fun status(checked: Long?) {
+            fake.answers["status"] = Json.parseToJsonElement(
+                """{"failed":0,"localAI":false,"lastSyncedAt":$NOW,"inboxCheckedAt":$checked}""")
+        }
+        status(NOW - 3600)
+        val visible = backgroundScope.launch { sync.run() }
+        runCurrent()
+        val previous = sync.health.getValue(office.id)
+        assertTrue(previous.incomplete)
+        assertEquals(NOW - 3600, previous.status?.inboxCheckedAt)
+        status(NOW - 60)
+        sync.refreshAccount(office); runCurrent()
+        val updated = sync.health.getValue(office.id)
+        assertEquals(previous.copy(status = previous.status!!.copy(inboxCheckedAt = NOW - 60)), updated)
+        status(null)
+        sync.reread(office.id)
+        assertNull(sync.health.getValue(office.id).status?.inboxCheckedAt)
+        assertEquals(NOW, sync.health.getValue(office.id).status?.lastSyncedAt)
+        visible.cancelAndJoin()
+    }
+
+    @Test fun aMissedProgressReadDoesNotInterruptTheHistoryImport() = runTest {
+        val host = testHost()
+        val fake = host.withOutlookSecond()
+        val office = fake.accounts.single { it.id == "work" }
+        var pages = 0
+        fake.sync = {
+            pages++
+            if (pages == 1) {
+                fake.inboxCheckedAt[office.id] = NOW
+                fake.loseReply += "status"
+            }
+            SyncResult(more = pages == 1, changed = 0, incomplete = true)
+        }
+        val sync = Sync(host, host.engine, { listOf(office) }, showingAccounts = { true }) {}
+        val visible = backgroundScope.launch { sync.run() }
+        runCurrent()
+        assertEquals(2, pages)
+        val health = sync.health.getValue(office.id)
+        assertNull(health.problem)
+        assertEquals(NOW, health.status?.inboxCheckedAt)
+        assertNull(health.status?.lastSyncedAt)
+        visible.cancelAndJoin()
+    }
+
     @Test fun providerSearchCannotAdvanceTheLastSyncAndClosingSettingsCannotLeaveRefreshBusy() = runTest {
         val host = testHost()
         val fake = host.withOutlookSecond()
@@ -303,15 +354,63 @@ class ForegroundRefreshScreenTest {
         }
     }
 
+    @Test fun settingsShowsTheNewInboxCheckWhileTheNextHistoryPageIsStillWaiting() {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        val fake = host.withOutlookSecond()
+        fake.lastSyncedAt["personal"] = NOW - 86400
+        fake.inboxCheckedAt["personal"] = NOW + 60
+        fake.lastSyncedAt["work"] = NOW - 300
+        fake.inboxCheckedAt["work"] = NOW - 86400
+        val history = CompletableDeferred<Unit>()
+        var pulls = 0
+        host.microsoft.beforeSilent = { if (pulls == 2) history.await() }
+        fake.sync = { id ->
+            if (id != "work") SyncResult(false, 0) else when (++pulls) {
+                1 -> throw MailError("offline")
+                2 -> {
+                    fake.inboxCheckedAt[id] = NOW
+                    SyncResult(more = true, changed = 0, incomplete = true)
+                }
+                else -> SyncResult(more = false, changed = 0, incomplete = true)
+            }
+        }
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            activity.onActivity { ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!.show(Place.Settings) }
+            val office = rule.onNode(hasText("alex@northwind.example") and hasText("Inbox checked ", substring = true))
+            val home = rule.onNode(hasText("alex@harbor.example") and hasText("Last synced ", substring = true))
+            fun status(row: SemanticsNodeInteraction) = row.fetchSemanticsNode().config[SemanticsProperties.Text]
+                .single { it.text.startsWith("Inbox checked ") || it.text.startsWith("Last synced ") }.text
+            val previous = status(office)
+            val fallback = status(home)
+            val warning = rule.onNodeWithText(MailError("offline").description)
+            warning.assertExists()
+            rule.onNodeWithContentDescription("Refresh Northwind").performScrollTo().performClick()
+            rule.onNodeWithText("Refreshing…").assertIsNotEnabled()
+            assertEquals(2, pulls)
+            val checked = status(office)
+            assertNotEquals(previous, checked)
+            assertEquals(fallback, status(home))
+            warning.assertExists()
+            activity.onActivity { history.complete(Unit) }
+            rule.onNodeWithContentDescription("Refresh Northwind").assertIsEnabled()
+            assertEquals(3, pulls)
+            assertEquals(checked, status(office))
+            warning.assertDoesNotExist()
+        }
+    }
+
     @Test fun sampleAccountsHaveNoSyncHistoryOrRefreshAction() {
         val host = (RuntimeEnvironment.getApplication() as TestApp).host
         host.fake.install()
         host.fake.lastSyncedAt["work"] = NOW
+        host.fake.inboxCheckedAt["work"] = NOW
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
             rule.waitForIdle()
             activity.onActivity { ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!.show(Place.Settings) }
             rule.onNodeWithText("Accounts").assertExists()
             rule.onNodeWithText("Last synced ", substring = true).assertDoesNotExist()
+            rule.onNodeWithText("Inbox checked ", substring = true).assertDoesNotExist()
             rule.onNodeWithContentDescription("Refresh Work").assertDoesNotExist()
             rule.onNodeWithContentDescription("Refresh Personal").assertDoesNotExist()
             assertTrue(host.fake.operations("sync").isEmpty())

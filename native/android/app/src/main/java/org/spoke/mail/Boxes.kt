@@ -471,7 +471,8 @@ private val Account.access get() = when {
             if (!account.sample) {
                 val clock = rememberClock()
                 val synced = health?.status?.lastSyncedAt
-                remember(clock, synced, vm.minute) { clock.lastSync(synced, vm.now()) }?.let {
+                val checked = health?.status?.inboxCheckedAt
+                remember(clock, synced, checked, vm.minute) { clock.lastSync(synced, vm.now(), checked) }?.let {
                     Text(it, color = quiet, style = type.bodyMedium)
                 }
             }

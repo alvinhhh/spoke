@@ -60,14 +60,15 @@ internal class Clock(
     }
     fun full(at: Long): String = mailDate(at)?.let { "${long.format(it)}, ${time.format(it)}" } ?: "Unknown date"
 
-    /** Only a sync completed today can be identified by its time alone. */
-    fun lastSync(seconds: Long?, now: Long): String? {
-        if (seconds == null || seconds !in 1L..now) return null
-        val synced = mailDate(seconds) ?: return null
+    /** Finishing a later history import does not mean the Inbox was checked again. */
+    fun lastSync(lastSyncedAt: Long?, now: Long, inboxCheckedAt: Long? = null): String? {
+        fun valid(seconds: Long?) = seconds?.takeIf { it in 1L..now }?.let(::mailDate)
+        val inbox = valid(inboxCheckedAt)
+        val value = inbox ?: valid(lastSyncedAt) ?: return null
         val today = mailDate(now)?.toLocalDate() ?: return null
-        val whenSynced = if (synced.toLocalDate() == today) time.format(synced)
-            else "${synced.date(today)}, ${time.format(synced)}"
-        return "Last synced $whenSynced"
+        val stamp = if (value.toLocalDate() == today) time.format(value)
+            else "${value.date(today)}, ${time.format(value)}"
+        return if (inbox != null) "Inbox checked $stamp" else "Last synced $stamp"
     }
 
     /** The heading a message belongs under, and what its own line still has to add. */

@@ -348,7 +348,8 @@ internal class Mailbox(
     val records = InboxRecords(host, organizer, scope, required = { id ->
         wholeInbox && page?.rows?.isEmpty() == true && (filter == null || filter == id)
     }) { this.accounts }
-    val sync = Sync(host, engine, { this.accounts }, alerts, ::afterSync)
+    val sync = Sync(host, engine, { this.accounts }, alerts,
+        showingAccounts = { place == Place.Settings }, changed = ::afterSync)
     private var syncRefresh: Job? = null
     private var listChanged = false
 

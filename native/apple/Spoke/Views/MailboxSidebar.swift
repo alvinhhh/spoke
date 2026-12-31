@@ -124,7 +124,8 @@ struct MailboxSidebar: View {
     private var accounts: some View {
         let names = MailAccount.inboxLabels(model.accounts)
         let account = model.accounts.first { $0.id == model.sidebarAccountId }
-        let current = account?.inboxAccessibilityName ?? "All accounts"
+        let name = account?.inboxAccessibilityName ?? "All accounts"
+        let current = account?.pickerProvider(beside: name).map { "\(name), \($0)" } ?? name
         let label = account.map { names[$0.id] ?? $0.shortName } ?? "All accounts"
         let lastShortcut = min(9, model.accounts.count)
         return DesktopAccountButton {
@@ -478,8 +479,8 @@ struct DesktopAccountChooser: View {
                         .allowsHitTesting(false)
                 }
             }
-            .accessibilityLabel(Text(verbatim: "Sign in again to \(account.email)"))
-            .help(Text(verbatim: "Sign in again to \(account.email)"))
+            .accessibilityLabel(Text(verbatim: account.reconnectLabel))
+            .help(Text(verbatim: account.reconnectLabel))
             .desktopIdentifier("sidebar.renew.\(index + 1)")
             .focusable(false)
             .padding(.trailing, 5)
@@ -530,13 +531,15 @@ struct DesktopAccountChooser: View {
         let selected = target == current
         let address = account?.email ?? ""
         let showAddress = !address.isEmpty && address != title
+        let provider = account?.pickerProvider(beside: title)
+        let spoken = [title, showAddress ? address : nil, provider].compactMap { $0 }.joined(separator: ", ")
         let status = model.accountChoiceStatus(account)
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         return Button { activate(target) } label: {
             HStack(spacing: 10) {
                 mark()
                 AccountChoiceLabel(title: title, address: showAddress ? address : nil, status: status,
-                                   showsRecovery: reconnect)
+                                   provider: provider, showsRecovery: reconnect)
                     .font(.system(size: 13, weight: target == .manage ? .medium : .semibold))
                 Image(systemName: "checkmark").font(.system(size: 13, weight: .bold))
                     .foregroundStyle(MailColor.accent).opacity(selected ? 1 : 0)
@@ -555,7 +558,7 @@ struct DesktopAccountChooser: View {
                     .allowsHitTesting(false)
             }
         }
-        .accessibilityLabel(Text(verbatim: showAddress ? "\(title), \(address)" : title))
+        .accessibilityLabel(Text(verbatim: spoken))
         .accessibilityValue(Text(verbatim: status.spoken))
         .accessibilityAddTraits(selected ? .isSelected : [])
         .id(target)

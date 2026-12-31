@@ -499,6 +499,18 @@ private fun Mailbox.canRenewSignIn(account: Account) =
         sync.health[account.id]?.refreshProblem == "unauthorized" &&
         signingIn == null && account.id !in sync.refreshingAccounts && available(account.provider)
 
+/** Shared domains use the whole address as the name. Avoid repeating the provider in either form. */
+private fun Account.switcherProvider(name: String): String? {
+    if (sample) return null
+    val label = when (provider) {
+        Provider.gmail -> "Gmail"
+        Provider.graph -> "Outlook"
+        Provider.imap, Provider.pop3 -> return null
+    }
+    val visible = name.substringAfterLast('@').substringBefore('.')
+    return label.takeUnless { it.equals(visible, ignoreCase = true) }
+}
+
 @Composable internal fun AccountChoices(vm: Mailbox, leave: (() -> Unit) -> Unit) {
     val clock = rememberClock()
     val activity = LocalActivity.current
@@ -506,9 +518,10 @@ private fun Mailbox.canRenewSignIn(account: Account) =
         if (vm.accounts.size > 1) Cell("All accounts", vm.filter == null, account = true) { leave { vm.narrow(null) } }
         vm.accounts.forEach { account ->
             val name = vm.listAccountName(account.id)
+            val provider = account.switcherProvider(name)
             Cell(name, vm.accounts.size == 1 || vm.filter == account.id,
                 detail = account.email.takeUnless { it == name }, account = true,
-                status = { AccountInboxStatus(vm, account, clock) }) {
+                status = { AccountInboxStatus(vm, account, clock, provider) }) {
                 leave { if (vm.accounts.size > 1 && vm.account(account.id) != null) vm.narrow(account.id) }
             }
             // Keep the row for switching. Renewing another mailbox leaves the current Inbox selected.
@@ -519,7 +532,10 @@ private fun Mailbox.canRenewSignIn(account: Account) =
                         if (vm.account(account.id) === account && vm.canRenewSignIn(account))
                             vm.signIn(activity, account.provider, account)
                     }
-                }, modifier = Modifier.semantics { contentDescription = "Sign in again to $name" }) {
+                }, modifier = Modifier.semantics {
+                    contentDescription = "Sign in again to $name"
+                    if (provider != null) stateDescription = provider
+                }) {
                     Text(if (showName) "Sign in to $name" else "Sign in again")
                 }
             }
@@ -527,7 +543,7 @@ private fun Mailbox.canRenewSignIn(account: Account) =
     }
 }
 
-@Composable private fun AccountInboxStatus(vm: Mailbox, account: Account, clock: Clock) {
+@Composable private fun AccountInboxStatus(vm: Mailbox, account: Account, clock: Clock, provider: String?) {
     if (account.sample) return
     val health = vm.sync.health[account.id]
     // A slow first sign-in can still be waiting when the sheet opens. Read only the local store.
@@ -545,9 +561,11 @@ private fun Mailbox.canRenewSignIn(account: Account) =
         "rateLimited" -> "Provider limit reached"
         else -> "Couldn’t refresh Inbox"
     }
-    if (stamp == null && warning == null) return
+    if (provider == null && stamp == null && warning == null) return
     val style = MaterialTheme.typography.bodySmall
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (provider != null) Text(provider, Modifier.clearAndSetSemantics { stateDescription = provider },
+            color = MaterialTheme.colorScheme.onSurfaceVariant, style = style)
         if (warning != null) Text(warning, color = MaterialTheme.colorScheme.error, style = style)
         if (stamp != null) Text(stamp, color = MaterialTheme.colorScheme.onSurfaceVariant, style = style)
     }
@@ -588,14 +606,16 @@ private fun Mailbox.canRenewSignIn(account: Account) =
     // A successful connection changes the account list and returns to the new inbox.
     var choosing by rememberSaveable(vm.accounts.size) { mutableStateOf(false) }
     val action = if (vm.accounts.size > 1) "Switch account" else "Accounts"
+    val provider = current?.let(vm::account)?.switcherProvider(name)
     val colors = MaterialTheme.colorScheme
-    Hint(action) {
+    Hint(if (provider == null) action else "$provider · $name") {
         IconButton(onClick = { choosing = true }, modifier = Modifier.semantics {
             contentDescription = action
             stateDescription = name
         }) {
             if (current == null) Icon(Icons.Outlined.AccountCircle, null, Modifier.size(30.dp), colors.onSurfaceVariant)
-            else Box(Modifier.size(30.dp).background(colors.secondary, CircleShape), contentAlignment = Alignment.Center) {
+            else Box(Modifier.size(30.dp).background(colors.secondary, CircleShape)
+                .semantics { if (provider != null) contentDescription = provider }, contentAlignment = Alignment.Center) {
                 Initial(name, colors.onSecondary)
             }
         }

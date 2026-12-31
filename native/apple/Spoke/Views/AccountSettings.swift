@@ -37,11 +37,40 @@ struct AccountChoiceStatus {
     }
 }
 
+extension MailAccount {
+    /// The saved connection tells us who hosts a custom domain. Never guess
+    /// a connection type from the address or repeat the name in the title.
+    func pickerProvider(beside title: String) -> String? {
+        guard !sample, !provider.isStandard else { return nil }
+        let domain = email.split(separator: "@").last?.lowercased() ?? ""
+        let label: String
+        switch provider {
+        case .gmail:
+            guard domain != "gmail.com", domain != "googlemail.com" else { return nil }
+            label = "Gmail"
+        case .graph:
+            guard !["outlook.com", "outlook.co.uk", "outlook.de", "outlook.fr", "outlook.jp",
+                    "hotmail.com", "hotmail.co.uk", "hotmail.fr", "hotmail.co.jp",
+                    "live.com", "live.co.uk", "live.jp", "msn.com"].contains(domain) else { return nil }
+            label = "Outlook"
+        default: return nil
+        }
+        let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return [label, provider.title].contains { name.caseInsensitiveCompare($0) == .orderedSame } ? nil : label
+    }
+
+    var reconnectLabel: String {
+        let action = "Sign in again to \(email)"
+        return pickerProvider(beside: email) == nil ? action : "\(action) with \(provider.title)"
+    }
+}
+
 struct AccountChoiceLabel: View {
     @Environment(\.colorSchemeContrast) private var contrast
     let title: String
     let address: String?
     let status: AccountChoiceStatus
+    let provider: String?
     var showsRecovery = false
 
     var body: some View {
@@ -86,8 +115,14 @@ struct AccountChoiceLabel: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    private var name: some View {
-        Text(verbatim: title).foregroundStyle(MailColor.ink)
+    private var name: Text {
+        let primary = Text(verbatim: title).foregroundStyle(MailColor.ink)
+        if let provider {
+            let detail = Text(verbatim: provider).font(.caption)
+                .foregroundStyle(contrast == .increased ? MailColor.ink : MailColor.muted)
+            return Text("\(primary)  \(detail)")
+        }
+        return primary
     }
 
     private func time(_ value: String) -> some View {

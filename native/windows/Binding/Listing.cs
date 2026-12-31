@@ -151,6 +151,20 @@ public sealed record DraftLine(string Heading, string Time, string Edited, strin
 
 public static class Mailboxes
 {
+    public static string? PickerProvider(Account account)
+    {
+        if (account.Sample) return null;
+        var domain = account.Email[(account.Email.LastIndexOf('@') + 1)..].ToLowerInvariant();
+        return account.Kind switch
+        {
+            Provider.Gmail when domain is not ("gmail.com" or "googlemail.com") => "Gmail",
+            Provider.Graph when domain is not ("outlook.com" or "outlook.co.uk" or "outlook.de" or "outlook.fr" or "outlook.jp"
+                or "hotmail.com" or "hotmail.co.uk" or "hotmail.fr" or "hotmail.co.jp"
+                or "live.com" or "live.co.uk" or "live.jp" or "msn.com") => "Outlook",
+            _ => null
+        };
+    }
+
     // The shortest part of the addresses that tells the mailboxes apart, by account ID.
     public static Dictionary<string, string> Labels(Account[] accounts)
     {

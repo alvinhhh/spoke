@@ -149,13 +149,16 @@ internal sealed partial class Workspace
     private RadioMenuFlyoutItem MailboxRadio(Account? account, string group, bool on, Func<Task> run)
     {
         var item = Radio(account?.Email ?? "All accounts", group, on, run);
-        if (account != null && pump.MailboxNote(account) is string note)
+        if (account == null) return item;
+        var provider = Mailboxes.PickerProvider(account);
+        var note = pump.MailboxNote(account);
+        if (provider != null || note != null)
         {
-            // Keep the address on its own line and the radio's accessible name unchanged.
-            item.Text = account.Email + "\n" + note;
+            var detail = provider == null ? note : note == null ? provider : $"{provider} · {note}";
+            item.Text = account.Email + "\n" + detail;
             item.Height = double.NaN;
-            AutomationProperties.SetName(item, account.Email);
-            AutomationProperties.SetHelpText(item, note);
+            AutomationProperties.SetName(item, provider == null ? account.Email : $"{account.Email}, {provider}");
+            if (note != null) AutomationProperties.SetHelpText(item, note);
             ToolTipService.SetToolTip(item, item.Text);
         }
         return item;
@@ -192,9 +195,12 @@ internal sealed partial class Workspace
         {
             if (pump.MailboxSignIn(account, Reconnect) is { } signIn)
             {
-                var action = Choice("Sign in again\n" + account.Email, () => signIn(pump, accounts));
+                var provider = Mailboxes.PickerProvider(account);
+                var label = provider == null ? "Sign in again" : $"Sign in again · {provider}";
+                var action = Choice(label + "\n" + account.Email, () => signIn(pump, accounts));
                 action.Height = double.NaN;
-                AutomationProperties.SetName(action, "Sign in to " + account.Email + " again");
+                var name = $"Sign in to {account.Email} again";
+                AutomationProperties.SetName(action, provider == null ? name : $"{name} with {provider}");
                 ToolTipService.SetToolTip(action, action.Text);
                 reconnect.Add(action);
             }

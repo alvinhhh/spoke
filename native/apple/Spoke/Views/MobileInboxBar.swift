@@ -109,13 +109,15 @@ struct MobileInboxHeader: View {
 struct MobileAccountName {
     let title: String
     let address: String?
-    var spoken: String { address.map { "\(title), \($0)" } ?? title }
+    let provider: String?
+    var spoken: String { [title, address, provider].compactMap { $0 }.joined(separator: ", ") }
 
     @MainActor
     init(_ account: MailAccount?, in model: Workspace) {
         guard let account else {
             title = "All accounts"
             address = nil
+            provider = nil
             return
         }
         let name = account.name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -127,6 +129,7 @@ struct MobileAccountName {
             title = name.isEmpty || name.caseInsensitiveCompare(email) == .orderedSame ? email : name
         }
         self.title = title
+        provider = account.pickerProvider(beside: title)
         address = email.isEmpty || title == email ? nil : email
     }
 }
@@ -179,7 +182,7 @@ struct MobileAccountChoices: View {
                             .contentShape(Rectangle())
                     }
                     .padding(.horizontal, 10)
-                    .accessibilityLabel(Text(verbatim: "Sign in again to \(account.email)"))
+                    .accessibilityLabel(Text(verbatim: account.reconnectLabel))
                 }
             }
         }
@@ -200,7 +203,7 @@ struct MobileAccountChoices: View {
                     .opacity(status.checking ? 0 : 1)
                     .overlay { if status.checking { ProgressView().controlSize(.small) } }
                 AccountChoiceLabel(title: name.title, address: name.address, status: status,
-                                   showsRecovery: reconnect)
+                                   provider: name.provider, showsRecovery: reconnect)
                     .font(.subheadline.weight(.semibold))
             }
             .padding(.trailing, stacked ? 0 : 28)

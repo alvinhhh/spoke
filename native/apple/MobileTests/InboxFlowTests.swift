@@ -558,13 +558,13 @@ final class InboxFlowTests: XCTestCase {
         let home = account("Alex", "alex@home.example")
         mail.accounts = [work, home]
         XCTAssertEqual(MobileAccountName(nil, in: mail).spoken, "All accounts")
-        XCTAssertEqual(MobileAccountName(work, in: mail).spoken, "Alex, alex@work.example")
-        XCTAssertEqual(MobileAccountName(home, in: mail).spoken, "Alex, alex@home.example")
+        XCTAssertEqual(MobileAccountName(work, in: mail).spoken, "Alex, alex@work.example, Gmail")
+        XCTAssertEqual(MobileAccountName(home, in: mail).spoken, "Alex, alex@home.example, Gmail")
         for name in ["  ", " ALEX@work.example "] {
             let label = MobileAccountName(account(name, work.email), in: mail)
             XCTAssertEqual(label.title, work.email)
             XCTAssertNil(label.address)
-            XCTAssertEqual(label.spoken, work.email)
+            XCTAssertEqual(label.spoken, work.email + ", Gmail")
         }
         let sample = account("Alex", "demo@work.example", sample: true)
         mail.accounts = [sample, home]

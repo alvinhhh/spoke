@@ -8,6 +8,24 @@ final class AccountSettingsTests: XCTestCase {
         MailAccount(id: id, provider: provider, email: "\(id)@example.test", name: "", aliases: [], signature: "", sample: sample)
     }
 
+    func testPickerIdentifiesCustomProvidersWithoutRepeatingTheTitleOrAddress() {
+        let work = account(provider: .graph)
+        XCTAssertEqual(work.pickerProvider(beside: "Work"), "Outlook")
+        XCTAssertEqual(work.reconnectLabel, "Sign in again to one@example.test with Microsoft")
+        XCTAssertNil(work.pickerProvider(beside: " outlook "))
+        XCTAssertNil(work.pickerProvider(beside: "Microsoft"))
+        XCTAssertEqual(account().pickerProvider(beside: "Work"), "Gmail")
+        XCTAssertNil(account().pickerProvider(beside: "Google"))
+        XCTAssertNil(account(sample: true).pickerProvider(beside: "Personal"))
+        XCTAssertNil(account(provider: .imap).pickerProvider(beside: "Other"))
+        for (provider, address) in [(MailProvider.gmail, "one@GMAIL.com"), (.graph, "one@outlook.jp")] {
+            let direct = MailAccount(id: "one", provider: provider, email: address, name: "Work",
+                                     aliases: [], signature: "", sample: false)
+            XCTAssertNil(direct.pickerProvider(beside: "Work"))
+            XCTAssertEqual(direct.reconnectLabel, "Sign in again to \(address)")
+        }
+    }
+
     @MainActor
     func testNewMessageAfterTryingSamplesUsesOnlyConnectedSendersInAllAccounts() {
         let mail = Workspace()

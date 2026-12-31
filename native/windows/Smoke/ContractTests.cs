@@ -1323,6 +1323,14 @@ internal static class ContractTests
     private static Task Labels()
     {
         Account At(string id, string email) => Work with { Id = id, Email = email };
+        That(Mailboxes.PickerProvider(Work) == "Outlook" && Mailboxes.PickerProvider(Home) == "Gmail",
+            "Custom domains show the connected provider in the account picker");
+        That(Mailboxes.PickerProvider(Work with { Email = "sam@Outlook.com" }) == null &&
+            Mailboxes.PickerProvider(Work with { Email = "sam@outlook.jp" }) == null &&
+            Mailboxes.PickerProvider(Home with { Email = "sam@GMAIL.COM" }) == null &&
+            Mailboxes.PickerProvider(Work with { Sample = true }) == null &&
+            Mailboxes.PickerProvider(Home with { Provider = "imap" }) == null,
+            "The picker skips obvious providers, samples and unrelated connections");
         That(Mailboxes.Labels([Work, Home]) is var plain && plain["w"] == "work" && plain["h"] == "home", "The shortest part that differs");
         var same = Mailboxes.Labels([At("a", "alex@gmail.com"), At("b", "studio@gmail.com")]);
         That(same["a"] == "alex" && same["b"] == "studio", "Two mailboxes at one provider");

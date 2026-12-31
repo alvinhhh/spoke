@@ -493,8 +493,14 @@ private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean) {
     FilterOption("Unread", vm.unreadOnly, modifier.semantics { onClick(label, null) }, vm::toggleUnread)
 }
 
-@Composable private fun AccountChoices(vm: Mailbox, leave: (() -> Unit) -> Unit) {
+private fun Mailbox.canRenewSignIn(account: Account) =
+    place == Place.Mail && !account.sample && !account.provider.standard &&
+        sync.health[account.id]?.refreshProblem == "unauthorized" &&
+        signingIn == null && account.id !in sync.refreshingAccounts && available(account.provider)
+
+@Composable internal fun AccountChoices(vm: Mailbox, leave: (() -> Unit) -> Unit) {
     val clock = rememberClock()
+    val activity = LocalActivity.current
     Column(CellInset) {
         if (vm.accounts.size > 1) Cell("All accounts", vm.filter == null, account = true) { leave { vm.narrow(null) } }
         vm.accounts.forEach { account ->
@@ -503,6 +509,18 @@ private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean) {
                 detail = account.email.takeUnless { it == name }, account = true,
                 status = { AccountInboxStatus(vm, account, clock) }) {
                 leave { if (vm.accounts.size > 1 && vm.account(account.id) != null) vm.narrow(account.id) }
+            }
+            // Keep the row for switching. Renewing another mailbox leaves the current Inbox selected.
+            if (activity != null && vm.canRenewSignIn(account)) {
+                val showName = vm.accounts.size > 1 && name.isNotBlank() && name != account.email
+                TextButton(onClick = {
+                    leave {
+                        if (vm.account(account.id) === account && vm.canRenewSignIn(account))
+                            vm.signIn(activity, account.provider, account)
+                    }
+                }, modifier = Modifier.semantics { contentDescription = "Sign in again to $name" }) {
+                    Text(if (showName) "Sign in to $name" else "Sign in again")
+                }
             }
         }
     }

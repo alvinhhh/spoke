@@ -3,11 +3,14 @@ package org.spoke.mail
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.text.format.DateFormat
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
@@ -548,6 +551,187 @@ class ForegroundRefreshTest {
 class ForegroundRefreshScreenTest {
     @get:Rule val rule = createEmptyComposeRule()
 
+    @Test fun anExpiredOutlookAccountCanSignInFromTheSwitcherWithoutLeavingGmail() = checkSwitcherSignIn()
+
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    @Test fun switcherSignInKeepsTheCheckedTimeAndGmailSelectionAtLargeText() {
+        RuntimeEnvironment.setFontScale(2f)
+        checkSwitcherSignIn()
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-night-mdpi")
+    @Test fun switcherSignInFitsAtLargeTextInDarkMode() {
+        RuntimeEnvironment.setFontScale(2f)
+        checkSwitcherSignIn()
+    }
+
+    private fun checkSwitcherSignIn() {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        val fake = host.withOutlookSecond()
+        val zone = ZoneId.systemDefault()
+        val checked = Instant.ofEpochSecond(NOW).atZone(zone).minusDays(1).with(LocalTime.of(17, 0)).toEpochSecond()
+        fake.inboxCheckedAt["work"] = checked
+        fake.lastSyncedAt["work"] = NOW - 60
+        var silent = 0
+        host.microsoft.beforeSilent = {
+            silent++
+            if (host.microsoft.asked == null) throw MailError("unauthorized")
+        }
+        val consent = CompletableDeferred<Unit>()
+        host.microsoft.asking = { consent.await(); Grant("work", "test-work") }
+        val pulls = mutableListOf<String>()
+        fake.sync = { id -> pulls += id; fake.inboxCheckedAt[id] = NOW; SyncResult(false, 0) }
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            lateinit var vm: Mailbox
+            lateinit var stamp: String
+            activity.onActivity {
+                vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!
+                vm.narrow("personal")
+                val locale = it.resources.configuration.locales[0]
+                val clock = Clock(zone, locale, DateFormat.is24HourFormat(it)) { pattern ->
+                    DateFormat.getBestDateTimePattern(locale, pattern)
+                }
+                stamp = requireNotNull(clock.lastSync(null, NOW, checked))
+            }
+            rule.waitForIdle()
+            pulls.clear()
+            val before = silent
+            val switcher = rule.onNodeWithContentDescription("Switch account")
+            switcher.assert(hasStateDescription("Harbor")).performClick()
+            val sheet = hasAnyAncestor(isDialog())
+            val home = rule.onNode(sheet and hasText("alex@harbor.example") and hasClickAction())
+            val work = rule.onNode(sheet and hasText("alex@northwind.example") and hasClickAction())
+            home.assertIsSelected()
+            work.assertIsNotSelected().assert(hasText("Sign-in expired") and hasText(stamp))
+            rule.onNode(sheet and hasText(stamp), useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+            assertEquals(before, silent)
+            assertNull(host.microsoft.asked)
+            assertNull(host.google.asked)
+            val signIn = rule.onNode(sheet and hasContentDescription("Sign in again to Northwind") and hasClickAction())
+            signIn.performScrollTo().assertIsDisplayed().assertIsEnabled()
+            signIn.assert(hasText("Sign in to Northwind"))
+            val lines = mutableListOf<TextLayoutResult>()
+            rule.onNode(sheet and hasText("Sign in to Northwind"), useUnmergedTree = true)
+                .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(lines) }
+            val line = lines.single()
+            assertEquals(1, line.lineCount)
+            assertFalse(line.isLineEllipsized(0))
+            assertEquals(line.layoutInput.text.length, line.getLineEnd(0, visibleEnd = true))
+            assertTrue(line.getLineLeft(0) >= -0.5f && line.getLineRight(0) <= line.size.width + 0.5f)
+            assertTrue(line.getLineBottom(0) <= line.size.height + 0.5f)
+            val target = signIn.fetchSemanticsNode().touchBoundsInRoot
+            val minimum = with(rule.density) { 48.dp.toPx() } - 1
+            assertTrue(target.width >= minimum && target.height >= minimum)
+            assertTrue(target.top >= work.fetchSemanticsNode().touchBoundsInRoot.bottom - 1)
+            rule.onAllNodes(sheet and hasText("Sign in", substring = true) and hasClickAction()).assertCountEquals(1)
+            signIn.performTouchInput { click() }
+            rule.waitForIdle()
+            assertEquals("alex@northwind.example", host.microsoft.asked)
+            assertEquals(before, silent)
+            assertEquals("personal", vm.filter)
+            activity.onActivity { consent.complete(Unit) }
+            rule.waitForIdle()
+            assertNull(host.google.asked)
+            assertEquals(listOf("work"), pulls)
+            assertEquals("personal", vm.filter)
+            assertEquals(Folder.inbox, vm.folder)
+            switcher.assert(hasStateDescription("Harbor")).performClick()
+            home.assertIsSelected()
+            work.assertIsNotSelected().assert(hasText("Sign-in expired").not() and hasText(stamp).not())
+            signIn.assertDoesNotExist()
+        }
+    }
+
+    @Test fun oneAccountKeepsTheShortSignInLabel() = checkShortSignInLabel(single = true)
+
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    @Test fun aSharedDomainDoesNotRepeatTheAddressInTheSignInButton() {
+        RuntimeEnvironment.setFontScale(2f)
+        checkShortSignInLabel(single = false)
+    }
+
+    private fun checkShortSignInLabel(single: Boolean) {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        val fake = host.withOutlookSecond()
+        if (single) fake.accounts.removeAll { it.id != "work" }
+        else fake.accounts.replaceAll {
+            it.copy(email = if (it.id == "work") "alex.print.proofs@northwind.example" else "personal@northwind.example")
+        }
+        val address = fake.accounts.single { it.id == "work" }.email
+        val name = if (single) "Northwind" else address
+        host.microsoft.beforeSilent = { throw MailError("unauthorized") }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            rule.onNodeWithContentDescription(if (single) "Accounts" else "Switch account").performClick()
+            val sheet = hasAnyAncestor(isDialog())
+            rule.onNode(sheet and hasContentDescription("Sign in again to $name"))
+                .performScrollTo().assertIsDisplayed().assertTextEquals("Sign in again")
+            rule.onAllNodes(sheet and hasText(address, substring = true), useUnmergedTree = true).assertCountEquals(1)
+            assertNull(host.microsoft.asked)
+        }
+    }
+
+    @Test fun delayedSwitcherActionRejectsARemovedOrReplacedAccount() {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        val accounts = host.withOutlookSecond().accounts.toMutableList()
+        val office = accounts.single { it.id == "work" }
+        host.microsoft.beforeSilent = { throw MailError("unauthorized") }
+        val vm = Mailbox(host, host.engine, host.scope, host.settings, accounts) {}
+        val visible = host.scope.launch { vm.sync.run() }
+        try {
+            Robolectric.buildActivity(ComponentActivity::class.java).setup().use { owner ->
+                val pending = mutableListOf<() -> Unit>()
+                owner.get().setContent { AccountChoices(vm) { pending += it } }
+                val button = rule.onNodeWithContentDescription("Sign in again to Northwind")
+                repeat(3) { button.performClick() }
+                rule.runOnIdle {
+                    assertEquals(3, pending.size)
+                    assertNull(host.microsoft.asked)
+                    accounts.remove(office)
+                    pending[0]()
+                    assertNull(host.microsoft.asked)
+                    accounts += office.copy()
+                    pending[1]()
+                    assertNull(host.microsoft.asked)
+                    accounts[accounts.lastIndex] = office
+                    pending[2]()
+                }
+                rule.waitForIdle()
+                assertEquals(office.email, host.microsoft.asked)
+            }
+        } finally { visible.cancel() }
+    }
+
+    @Test fun cancelingSwitcherSignInLeavesGmailSelectedAndTheOutlookRowStillNavigates() {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        val fake = host.withOutlookSecond()
+        host.microsoft.beforeSilent = { throw MailError("unauthorized") }
+        var requests = 0
+        host.microsoft.asking = { requests++; throw MailError("cancelled") }
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            lateinit var vm: Mailbox
+            activity.onActivity {
+                vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!
+                vm.narrow("personal")
+            }
+            val switcher = rule.onNodeWithContentDescription("Switch account")
+            val sheet = hasAnyAncestor(isDialog())
+            val signIn = rule.onNode(sheet and hasContentDescription("Sign in again to Northwind"))
+            switcher.performClick()
+            signIn.performClick()
+            signIn.assertDoesNotExist()
+            assertEquals("personal", vm.filter)
+            switcher.performClick()
+            signIn.assertIsEnabled()
+            rule.onNode(sheet and hasText("alex@northwind.example") and hasClickAction()).performTouchInput { click() }
+            rule.waitForIdle()
+            assertEquals("work", vm.filter)
+            assertEquals(1, requests)
+            assertTrue(fake.operations("connect").isEmpty())
+        }
+    }
+
     @Test fun accountChoosersShowTheLastInboxCheckAndRefreshFailureBeforeSwitching() {
         val host = (RuntimeEnvironment.getApplication() as TestApp).host
         val fake = host.withOutlookSecond()
@@ -668,6 +852,7 @@ class ForegroundRefreshScreenTest {
             rule.onNode(inSheet and hasText(other) and hasClickAction()).assertTextEquals(other)
             val row = rule.onNode(inSheet and hasText(office) and hasClickAction())
             row.assertTextEquals(office, "Offline")
+            rule.onNode(inSheet and hasText("Sign in again")).assertDoesNotExist()
             fake.answers.remove("status")
             fake.inboxCheckedAt["work"] = NOW - 86400
             activity.onActivity {
@@ -703,6 +888,7 @@ class ForegroundRefreshScreenTest {
                 .assertTextEquals("Work", "alex@northwind.example")
             rule.onNode(hasText("alex@harbor.example") and hasClickAction())
                 .assertTextEquals("Personal", "alex@harbor.example")
+            rule.onNodeWithText("Sign in again").assertDoesNotExist()
             assertTrue(fake.operations("sync").isEmpty())
         }
     }

@@ -1,5 +1,6 @@
 package org.spoke.mail
 
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.*
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -154,6 +155,7 @@ internal class HeldPlace(private val list: LazyListState) {
         MailKeys(vm, messages, commands, chooseSender = { choosingSender = true }) { false }
     val floatingCompose = showCompose && !split
     val inOutbox = vm.place == Place.Outbox
+    val recovery = vm.inboxRecovery()
     val listPadding = PaddingValues(bottom = if (floatingCompose) ComposeSize + 32.dp else 0.dp)
     val listPane = if (split) modifier.semantics { paneTitle = "Message list" } else modifier
     Scaffold(listPane, topBar = {
@@ -167,6 +169,7 @@ internal class HeldPlace(private val list: LazyListState) {
         }
     }, bottomBar = {
         if (selecting) SelectionActions(vm)
+        else if (recovery != null) InboxRecovery(vm, recovery, clock)
         // A long warning must leave the Outbox's retry and cancel controls reachable.
         else if (inOutbox && messages.currentSnackbarData != null) SnackbarHost(messages, Modifier.navigationBarsPadding())
     }, floatingActionButton = {
@@ -175,7 +178,7 @@ internal class HeldPlace(private val list: LazyListState) {
         PullToRefreshBox(vm.sync.refreshing, vm::refresh,
             Modifier.padding(padding).consumeWindowInsets(padding).imePadding().fillMaxSize()) {
             if (starting) SearchStart(vm, filters)
-            else if (vm.place == Place.Mail) Rows(vm, list, held, clock, split, listPadding, messages, commands, choosingSender) { choosingSender = true }
+            else if (vm.place == Place.Mail) Rows(vm, list, held, clock, split, listPadding, messages, commands, choosingSender, recovery) { choosingSender = true }
             else Column(Modifier.fillMaxSize()) {
                 // A failed refresh must stay reachable even hundreds of rows into a mailbox.
                 vm.boxProblem?.let { code ->
@@ -195,12 +198,12 @@ internal class HeldPlace(private val list: LazyListState) {
 
 @Composable private fun Rows(vm: Mailbox, list: LazyListState, held: HeldPlace, clock: Clock, split: Boolean,
                              listPadding: PaddingValues, messages: SnackbarHostState, commands: MailCommandMenu,
-                             choosingSender: Boolean, chooseSender: () -> Unit) {
+                             choosingSender: Boolean, recovery: Account?, chooseSender: () -> Unit) {
     val rows = vm.page?.rows.orEmpty()
     val now = vm.minute
     val sections = remember(rows, clock, now) { clock.inboxSections(rows, now) }
     val items = remember(sections) { sections.flatMap { (title, group) -> listOf(sectionKey(title)) + group.map { it.itemKey } } }
-    val notes = vm.notes()
+    val notes = vm.notes(recovery)
     val lead = (if (notes.isNotEmpty()) 1 else 0) + if (vm.terms.isNotEmpty()) 1 else 0
     val listing = vm.listing
     // One pass over the queue serves every row. A row redraws only when its own answer changes.
@@ -583,23 +586,66 @@ private fun LazyListScope.end(vm: Mailbox) {
     }
 }
 
+// Keep one recovery action in reach without moving the first visible message.
+private fun Mailbox.inboxRecovery(): Account? {
+    if (place != Place.Mail || folder != Folder.inbox || selected != null || searching || page?.rows.isNullOrEmpty()) return null
+    var offline: Account? = null
+    for (account in accounts) {
+        if (account.sample || filter != null && filter != account.id) continue
+        when (sync.health[account.id]?.refreshProblem) {
+            "unauthorized" -> if (!account.provider.standard && available(account.provider)) return account
+            "offline" -> if (offline == null) offline = account
+        }
+    }
+    return offline
+}
+
+@Composable private fun InboxRecovery(vm: Mailbox, account: Account, clock: Clock) {
+    val health = vm.sync.health[account.id] ?: return
+    val status = health.status
+    val previous = remember(clock, status, vm.minute) { clock.lastSync(status?.lastSyncedAt, vm.now(), status?.inboxCheckedAt) }
+    val name = vm.listAccountName(account.id)
+    val activity = LocalActivity.current
+    val refreshing = account.id in vm.sync.refreshingAccounts
+    val expired = health.refreshProblem == "unauthorized"
+    val action = if (refreshing) "Refreshing…" else if (expired) "Sign in again" else "Refresh"
+    Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
+        Box(Modifier.navigationBarsPadding()) {
+            val pending = vm.signingIn
+            if (pending != null) SignInProgress(vm, pending)
+            else Line(when {
+                refreshing -> name
+                expired -> "$name: Sign-in expired."
+                else -> "$name: Couldn’t refresh Inbox."
+            }, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, detail = previous, inset = ListEdge, trailing = {
+                TextButton(onClick = {
+                    if (expired) activity?.let { vm.signIn(it, account.provider, account) } else vm.sync.refreshAccount(account)
+                }, enabled = !refreshing && if (expired) activity != null else vm.sync.canRefresh(account),
+                    modifier = Modifier.maxShare(0.42f).semantics {
+                        contentDescription = if (expired && !refreshing) "Sign in again to $name" else "$action $name"
+                    }) { Text(action) }
+            })
+        }
+    }
+}
+
 // Notes above the list
 
 private class Note(val text: String, val accountId: String? = null, val problem: Boolean = true,
                    val action: String? = null, val perform: () -> Unit = {})
 /** Sync problems name the mailbox they belong to and come with the action that fixes them. */
-private fun Mailbox.notes(): List<Note> = buildList {
+private fun Mailbox.notes(recovery: Account?): List<Note> = buildList {
     problem?.let { add(Note(MailError(it).description)) }
     if (stuck > 0) add(Note(if (stuck == 1) "1 message in the outbox needs attention." else "$stuck messages in the outbox need attention.",
         action = "Open outbox", perform = ::showStuck))
-    var offline = page?.offline == true
+    var offline = page?.offline == true && recovery == null
     accounts.filter { filter == null || it.id == filter }.forEach { account ->
         val health = sync.health[account.id] ?: return@forEach
         val name = labels[account.id]
-        when (val code = health.problem) {
+        if (account != recovery) when (val code = health.problem) {
             // The note about the outbox covers a delivery that is not confirmed.
             null, "uncertain" -> {}
-            "offline" -> offline = true
+            "offline" -> if (recovery == null) offline = true
             "unauthorized", "denied", "otherAccount", "addressChanged" -> add(Note("$name: ${MailError(code).description}", account.id, action = "Open settings") { show(Place.Settings) })
             "smtpLogin", "appPassword", "serverDenied", "certificate" -> add(Note("$name: ${MailError(code).description}", account.id, action = "Sign in again") { connectServers(account) })
             else -> add(Note("$name: ${MailError(code).description}", account.id))

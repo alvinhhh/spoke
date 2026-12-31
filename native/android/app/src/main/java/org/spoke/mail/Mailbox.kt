@@ -2310,14 +2310,15 @@ internal class Mailbox(
     private val reloadAccountsAfterRestart = Notice("Restart Spoke to check which accounts were saved.")
     private fun recheckEnrollment() { backgroundNotice = reloadAccounts }
 
-    private suspend fun connected(account: Account) {
+    private suspend fun connected(account: Account, keepPlace: Boolean = false) {
         refreshingAccounts = true
         try {
             accounts = engine.accountsForStore(sample)
             if (backgroundNotice === reloadAccounts || backgroundNotice === reloadAccountsAfterRestart) backgroundNotice = null
             scheduleWake()
-            choose(account.id, Folder.inbox); loadSearches()
-            sync.refresh()
+            if (!keepPlace) choose(account.id, Folder.inbox)
+            loadSearches()
+            if (keepPlace) sync.refreshAccount(account) else sync.refresh()
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) {
             // Enrollment already committed. Retry opening the store, never
@@ -2329,6 +2330,7 @@ internal class Mailbox(
 
     fun signIn(activity: Activity, provider: Provider, expected: Account? = null, address: String? = expected?.email) {
         if (signingIn != null || sample || changingAddress || refreshingAccounts) return
+        val keepPlace = expected != null && place == Place.Mail
         val picker = if (expected == null) adding ?: welcome.takeIf { accounts.isEmpty() } else null
         picker?.signInProblem(provider, address, null)
         if (expected != null) reconnectProblem = null
@@ -2348,7 +2350,7 @@ internal class Mailbox(
                 // Until then the page keeps its address for another try.
                 attempt = null
                 adding = null
-                connected(account)
+                connected(account, keepPlace)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (e.code == "addressChanged") {

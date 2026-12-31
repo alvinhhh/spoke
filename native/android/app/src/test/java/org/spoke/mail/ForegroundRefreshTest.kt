@@ -2,6 +2,7 @@ package org.spoke.mail
 
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.text.format.DateFormat
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
@@ -10,6 +11,9 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
+import java.time.Instant
+import java.time.LocalTime
+import java.time.ZoneId
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -422,14 +426,112 @@ class ForegroundRefreshScreenTest {
 
     private val jump get() = rule.onNode(hasText("New mail") and hasClickAction())
 
-    private fun FakeEngine.longInbox(): Message {
+    private fun FakeEngine.longInbox(lastCheck: Long = NOW): Message {
         val sample = thread(ThreadKey("work", "quote")).last().copy(folder = "inbox", unread = true)
         messages.clear()
         messages += (1..32).map { n ->
-            sample.copy(id = "cached-$n", threadId = "cached-$n", subject = "Order $n", at = NOW - n)
+            sample.copy(id = "cached-$n", threadId = "cached-$n", subject = "Order $n", at = lastCheck - n)
         }
         return sample.copy(id = "proof", threadId = "proof", subject = "Updated print proof",
             body = "The new paper sample arrived.", at = NOW)
+    }
+
+    @Test fun aStalledInboxCanRefreshAndSignInAgainWithoutLosingTheCachedRow() {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        val fake = host.withOutlookSecond()
+        val zone = ZoneId.systemDefault()
+        val checked = Instant.ofEpochSecond(NOW).atZone(zone).minusDays(1).with(LocalTime.of(17, 0)).toEpochSecond()
+        val news = fake.longInbox(checked)
+        fake.inboxCheckedAt["work"] = checked
+        fake.lastSyncedAt["work"] = NOW - 60 // Imported history more recently than it checked the Inbox.
+        val stalled = CompletableDeferred<Unit>()
+        host.microsoft.beforeSilent = { stalled.await() }
+        val pulls = mutableListOf<String>()
+        fake.sync = { id ->
+            pulls += id
+            if (id != "work") SyncResult(false, 0) else {
+                if (host.microsoft.asked == null) throw MailError("offline")
+                fake.inboxCheckedAt[id] = NOW
+                fake.deliver(news)
+                SyncResult(false, 1)
+            }
+        }
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            rule.onNode(hasScrollToIndexAction()).performScrollToIndex(12)
+            val row = rule.onNode(hasText("Order 12", substring = true) and hasClickAction())
+            val top = row.assertIsDisplayed().getUnclippedBoundsInRoot().top
+            val refresh = rule.onNodeWithContentDescription("Refresh Northwind")
+            refresh.assertDoesNotExist()
+            lateinit var stamp: String
+            activity.onActivity {
+                val locale = it.resources.configuration.locales[0]
+                val clock = Clock(zone, locale, DateFormat.is24HourFormat(it)) { pattern ->
+                    DateFormat.getBestDateTimePattern(locale, pattern)
+                }
+                stamp = requireNotNull(clock.lastSync(NOW - 60, NOW, checked))
+                stalled.complete(Unit)
+            }
+            rule.onNodeWithText(stamp).assertIsDisplayed()
+            assertEquals(top, row.getUnclippedBoundsInRoot().top)
+            pulls.clear()
+            host.microsoft.beforeSilent = { throw MailError("unauthorized") }
+            refresh.assertIsDisplayed().performClick()
+            refresh.assertDoesNotExist()
+            rule.onNodeWithText(stamp).assertIsDisplayed()
+            rule.onNodeWithText("Sign-in expired", substring = true).assertIsDisplayed()
+            val afterSignIn = CompletableDeferred<Unit>()
+            host.microsoft.asking = {
+                host.microsoft.beforeSilent = { afterSignIn.await() }
+                Grant("work", "test-work")
+            }
+            rule.onNode(hasText("Sign in again") and hasClickAction()).assertIsDisplayed().performClick()
+            rule.onNodeWithText("Sign-in expired", substring = true).assertDoesNotExist()
+            rule.onNodeWithText("Refreshing…").assertIsDisplayed().assertIsNotEnabled()
+            activity.onActivity { afterSignIn.complete(Unit) }
+            ShadowLooper.idleMainLooper(500, TimeUnit.MILLISECONDS)
+            rule.waitForIdle()
+            assertEquals("alex@northwind.example", host.microsoft.asked)
+            assertNull(host.google.asked)
+            assertEquals(listOf("work"), pulls)
+            activity.onActivity { assertNull(ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!.filter) }
+            rule.onNodeWithText(stamp).assertDoesNotExist()
+            rule.onNodeWithText("Sign in again").assertDoesNotExist()
+            rule.onNodeWithText("Refreshing…").assertDoesNotExist()
+            assertEquals(top, row.assertIsDisplayed().getUnclippedBoundsInRoot().top)
+            jump.assertIsDisplayed().performClick()
+            rule.onNode(hasText(news.subject, substring = true) and hasClickAction()).assertIsDisplayed()
+        }
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-420dpi")
+    @Test fun inboxRecoveryStaysWithTheAffectedMailboxAndOnlyForFailedPulls() {
+        RuntimeEnvironment.setFontScale(2f)
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        val fake = host.withOutlookSecond()
+        fake.inboxCheckedAt["work"] = NOW + 60
+        fake.sync = { if (it == "work") throw MailError("offline") else SyncResult(false, 0) }
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            lateinit var vm: Mailbox
+            activity.onActivity { vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!! }
+            val refresh = rule.onNodeWithContentDescription("Refresh Northwind")
+            refresh.assertIsDisplayed().performClick()
+            rule.onNodeWithText("Northwind: Couldn’t refresh Inbox.").assertIsDisplayed()
+            rule.onNodeWithText("Offline.", substring = true).assertDoesNotExist()
+            rule.onNodeWithText("Inbox checked ", substring = true).assertDoesNotExist()
+            rule.onNodeWithText("Last synced ", substring = true).assertDoesNotExist()
+            assertTrue(rule.onNode(hasScrollToIndexAction()).getBoundsInRoot().bottom <= refresh.getBoundsInRoot().top)
+            activity.onActivity { vm.narrow("personal") }
+            refresh.assertDoesNotExist()
+            activity.onActivity { vm.narrow("work") }
+            refresh.assertIsDisplayed()
+            fake.sync = { SyncResult(false, 0) }
+            fake.answers["status"] = Json.parseToJsonElement("""{"failed":0,"localAI":false,"outgoingError":"offline"}""")
+            refresh.performClick()
+            refresh.assertDoesNotExist()
+            assertEquals("offline", vm.sync.health.getValue("work").problem)
+        }
     }
 
     @Test fun newOutlookMailIsReachableWithoutLosingMyPlaceDuringAnOlderImport() {

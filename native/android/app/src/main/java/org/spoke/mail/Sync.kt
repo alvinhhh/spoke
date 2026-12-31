@@ -48,8 +48,10 @@ internal class RefreshGate(private val barrier: Mutex = Mutex()) {
     }
 }
 
-/** What the last sync of a mailbox left to show. [problem] is an error code. */
-internal data class Health(val problem: String? = null, val status: Status? = null, val incomplete: Boolean = false)
+/** A send can fail even when the Inbox is current. */
+internal data class Health(val refreshProblem: String? = null, val status: Status? = null, val incomplete: Boolean = false) {
+    val problem get() = refreshProblem ?: status?.outgoingError
+}
 
 /**
  * Keeps connected mailboxes current while a window is visible. WorkManager covers the rest of the time.
@@ -299,6 +301,6 @@ internal class Sync(
         }
         if (problem == null) turn.due = minOf(turn.due, turn.mail.minOrNull() ?: turn.due)
         val incomplete = result?.incomplete ?: (health[account.id]?.incomplete == true)
-        health = health + (account.id to Health(problem ?: status?.outgoingError, status, incomplete))
+        health = health + (account.id to Health(problem, status, incomplete))
     }
 }

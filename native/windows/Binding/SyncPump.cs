@@ -17,6 +17,8 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     }
 
     private const int Pages = 3;
+    // Let quick imports finish in account order before starting a second mailbox.
+    private static readonly TimeSpan HeadStart = TimeSpan.FromMilliseconds(250);
     private static readonly TimeSpan Soon = TimeSpan.FromSeconds(5), Longest = TimeSpan.FromMinutes(15);
     // How old an attempt may be for a new alert, how near a sync makes a check pointless, and how long a check may take.
     private static readonly TimeSpan Recent = TimeSpan.FromMinutes(1), Near = TimeSpan.FromSeconds(30), CheckLimit = TimeSpan.FromMinutes(1);
@@ -26,6 +28,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     private long revision;
     private HashSet<string> awaited = [];
     private CancellationTokenSource? checking;
+    private TaskCompletionSource<bool>? wake;
 
     public TimeSpan Interval { get; set; } = TimeSpan.FromMinutes(1);
 
@@ -85,6 +88,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         }
         // Whoever asked for mail does not wait for an alert.
         checking?.Cancel();
+        wake?.TrySetResult(false);
     }
 
     public async Task Run(Account[] accounts, Func<Task> changed, CancellationToken ct)
@@ -93,7 +97,25 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         Running = true;
         try
         {
-            var connected = accounts.Where(a => !a.Sample).ToArray();
+            var connected = accounts.Where(a => !a.Sample).DistinctBy(a => a.Id).ToArray();
+            using var run = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            ct = run.Token;
+            using var updates = new SemaphoreSlim(1, 1);
+            async Task Changed()
+            {
+                await updates.WaitAsync(ct);
+                try { await changed(); }
+                finally { updates.Release(); }
+            }
+
+            // Both workers stay on the dispatcher. Keep the schedule and priority
+            // queue together across awaits, but never lock them during a pull.
+            using var selection = new SemaphoreSlim(1, 1);
+            HashSet<string> assigned = [];
+            // StandardPage holds accountChanges from password lookup through the
+            // native call. Leave the second slot free for an independent mailbox.
+            bool standardBusy = false;
+            bool Available(Account account) => !assigned.Contains(account.Id) && !(standardBusy && account.Standard);
             // Share the schedule across mailboxes. Refresh it after a slow page
             // in case someone queued a message while the request was in flight.
             Dictionary<string, long>? schedule = null;
@@ -114,50 +136,138 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             // Give each mailbox one priority turn so simultaneous imports can't
             // keep interrupting one another.
             HashSet<string> advanced = [];
-            Queue<Account> priority = new();
-            async Task<bool> Waiting(Account pulling)
+            List<Account> priority = [];
+            async Task<bool> Waiting(Account current)
             {
-                if (priority.Count > 0) return true;
-                var now = clock.GetUtcNow();
-                foreach (var other in connected)
+                // A standard pull can hand its slot to another password account.
+                // An unrelated pull cannot free that slot by ending early.
+                bool CanTakeTurn(Account other) => !assigned.Contains(other.Id) &&
+                    (current.Standard || !standardBusy || !other.Standard);
+                await selection.WaitAsync(ct);
+                try
                 {
-                    if (other.Id == pulling.Id || advanced.Contains(other.Id)) continue;
-                    // A provider pause and the wait after a failure hold here as on the mailbox's own turn.
-                    if (lanes.TryGetValue(other.Id, out var theirs) &&
-                        (now < theirs.Blocked || (now < theirs.Next && now < theirs.Retry))) continue;
-                    if (await MailDue(other.Id, now) && advanced.Add(other.Id)) priority.Enqueue(other);
+                    if (priority.Any(CanTakeTurn)) return true;
+                    var now = clock.GetUtcNow();
+                    foreach (var other in connected)
+                    {
+                        if (!CanTakeTurn(other) || advanced.Contains(other.Id)) continue;
+                        // A provider pause and the wait after a failure hold here as on the mailbox's own turn.
+                        if (lanes.TryGetValue(other.Id, out var theirs) &&
+                            (now < theirs.Blocked || (now < theirs.Next && now < theirs.Retry))) continue;
+                        if (await MailDue(other.Id, now) && advanced.Add(other.Id)) priority.Add(other);
+                    }
+                    return priority.Any(CanTakeTurn);
                 }
-                return priority.Count > 0;
+                finally { selection.Release(); }
             }
 
             foreach (var id in lanes.Keys.Except(accounts.Select(a => a.Id)).ToArray()) lanes.Remove(id);
-            int next = 0;
-            while (priority.Count > 0 || next < connected.Length)
+            HashSet<string> pending = [.. connected.Select(a => a.Id)];
+            bool Ready(Account account) => Available(account) &&
+                (pending.Contains(account.Id) || (assigned.Count > 0 &&
+                    lanes.TryGetValue(account.Id, out var lane) && lane.Requested && lane.Blocked <= clock.GetUtcNow()));
+
+            async Task<(Account, Lane, bool CheckOnly)?> Next()
             {
-                ct.ThrowIfCancellationRequested();
-                if (!priority.TryDequeue(out var account))
+                bool tick = false;
+                while (true)
                 {
-                    account = connected[next++];
-                    if (advanced.Contains(account.Id)) continue;
+                    await selection.WaitAsync(ct);
+                    try
+                    {
+                        // The window skips timer ticks during Run. Revisit idle
+                        // mailboxes only while a different turn is still in flight.
+                        if (tick && assigned.Count > 0)
+                        {
+                            foreach (var other in connected.Where(Available))
+                            {
+                                advanced.Remove(other.Id);
+                                pending.Add(other.Id);
+                            }
+                        }
+                        while ((priority.FirstOrDefault(Available) ?? connected.FirstOrDefault(Ready)) is { } account)
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            priority.Remove(account);
+                            pending.Remove(account.Id);
+                            if (!lanes.TryGetValue(account.Id, out var lane)) lanes[account.Id] = lane = new();
+                            var now = clock.GetUtcNow();
+                            if (now < lane.Blocked) continue;
+                            var checkOnly = now < lane.Next && (now < lane.Retry || !await MailDue(account.Id, now)) && !lane.Requested;
+                            if (checkOnly && !awaited.Contains(account.Id)) continue;
+                            assigned.Add(account.Id);
+                            if (account.Standard) standardBusy = true;
+                            return (account, lane, checkOnly);
+                        }
+                        if (assigned.Count == 0) return null;
+                    }
+                    finally { selection.Release(); }
+
+                    // Only the idle worker waits. Completion or Request wakes it
+                    // immediately without extending the run to the next tick.
+                    var signal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    wake = signal;
+                    try
+                    {
+                        using var timer = clock.CreateTimer(_ => signal.TrySetResult(true), null, Soon, Timeout.InfiniteTimeSpan);
+                        tick = await signal.Task.WaitAsync(ct);
+                    }
+                    finally { wake = null; }
                 }
-                if (!lanes.TryGetValue(account.Id, out var lane)) lanes[account.Id] = lane = new();
-                var now = clock.GetUtcNow();
-                if (now < lane.Blocked) continue;
-                if (now < lane.Next && (now < lane.Retry || !await MailDue(account.Id, now)) &&
-                    !await CheckReplies(account, lane, changed, ct)) continue;
-                lane.Checked = false;
-                lane.Requested = false;
-                lane.Pulling = true;
-                lane.Completed = 0;
+            }
+
+            // Only one check can own Request's cancellation handle. A slow check
+            // must still leave the other worker free to select a regular pull.
+            using var checks = new SemaphoreSlim(1, 1);
+            async Task Drain()
+            {
                 try
                 {
-                    Started?.Invoke();
-                    await Pull(account, lane, changed, () => Waiting(account), ct);
-                    lane.LastAttempt = clock.GetUtcNow();
-                    lane.Completed = ++revision;
+                    while (await Next() is { } turn)
+                    {
+                        var (account, lane, checkOnly) = turn;
+                        try
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            if (checkOnly)
+                            {
+                                await checks.WaitAsync(ct);
+                                try
+                                {
+                                    if (!lane.Requested && !await CheckReplies(account, lane, Changed, ct)) continue;
+                                }
+                                finally { checks.Release(); }
+                            }
+                            lane.Checked = false;
+                            lane.Requested = false;
+                            lane.Pulling = true;
+                            lane.Completed = 0;
+                            Started?.Invoke();
+                            await Pull(account, lane, Changed, () => Waiting(account), ct);
+                            lane.LastAttempt = clock.GetUtcNow();
+                            lane.Completed = ++revision;
+                        }
+                        finally
+                        {
+                            lane.Pulling = false;
+                            assigned.Remove(account.Id);
+                            if (account.Standard) standardBusy = false;
+                            wake?.TrySetResult(false);
+                        }
+                    }
                 }
-                finally { lane.Pulling = false; }
+                catch
+                {
+                    run.Cancel();
+                    throw;
+                }
             }
+
+            var first = Drain();
+            if (connected.Length > 1 && !first.IsCompleted &&
+                await Task.WhenAny(first, Task.Delay(HeadStart, ct)) != first && !ct.IsCancellationRequested)
+                await Task.WhenAll(first, Drain());
+            else await first;
         }
         finally { Running = false; }
     }

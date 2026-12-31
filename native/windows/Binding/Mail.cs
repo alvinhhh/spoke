@@ -81,6 +81,7 @@ public sealed partial class Mail : IAsyncDisposable
     private readonly IEngine engine;
     private readonly Lock gate = new();
     private readonly SemaphoreSlim edits = new(1), refresh = new(1);
+    private readonly Dictionary<string, TaskCompletionSource> pulls = new(StringComparer.Ordinal);
     private readonly CancellationTokenSource lifetime = new();
     private readonly TaskCompletionSource drained = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private int pending;
@@ -106,9 +107,35 @@ public sealed partial class Mail : IAsyncDisposable
         });
     }
 
+    // A pull holds refresh only for admission. Wait outside it so a duplicate
+    // account cannot block a different mailbox from taking the second slot.
+    private async Task EnterPull(string accountId, CancellationToken ct)
+    {
+        while (true)
+        {
+            await refresh.WaitAsync(ct).ConfigureAwait(false);
+            Task wait;
+            try
+            {
+                lock (gate)
+                {
+                    if (pulls.TryGetValue(accountId, out var current)) wait = current.Task;
+                    else if (pulls.Count == 2) wait = Task.WhenAny(pulls.Values.Select(p => p.Task));
+                    else
+                    {
+                        pulls.Add(accountId, new(TaskCreationOptions.RunContinuationsAsynchronously));
+                        return;
+                    }
+                }
+            }
+            finally { refresh.Release(); }
+            await wait.WaitAsync(ct).ConfigureAwait(false);
+        }
+    }
+
     // Stale results are dropped, except when the engine has already stored something the caller must know about.
     private async Task<T> Call<T>(object request, CancellationToken token = default, SemaphoreSlim? lane = null, bool stored = false,
-        bool sensitive = false, Action<T>? prepare = null)
+        bool sensitive = false, Action<T>? prepare = null, string? pullAccount = null)
     {
         ulong id;
 #if SPOKE_BENCHMARK
@@ -124,9 +151,17 @@ public sealed partial class Mail : IAsyncDisposable
         {
             using var link = CancellationTokenSource.CreateLinkedTokenSource(token, lifetime.Token);
             var ct = link.Token;
-            if (lane != null) await lane.WaitAsync(ct).ConfigureAwait(false);
+            if (pullAccount != null) await EnterPull(pullAccount, ct).ConfigureAwait(false);
+            else if (lane != null) await lane.WaitAsync(ct).ConfigureAwait(false);
             try
             {
+                // Exclusive refresh work prevents new admissions while outstanding pulls finish.
+                if (lane == refresh && pullAccount == null)
+                {
+                    Task idle;
+                    lock (gate) idle = Task.WhenAll(pulls.Values.Select(p => p.Task));
+                    await idle.WaitAsync(ct).ConfigureAwait(false);
+                }
                 Task cancellation = Task.CompletedTask;
                 T data;
                 try
@@ -175,7 +210,18 @@ public sealed partial class Mail : IAsyncDisposable
                 if (!stored) ct.ThrowIfCancellationRequested();
                 return data;
             }
-            finally { lane?.Release(); }
+            finally
+            {
+                if (pullAccount == null) lane?.Release();
+                else
+                {
+                    lock (gate)
+                    {
+                        pulls[pullAccount].SetResult();
+                        pulls.Remove(pullAccount);
+                    }
+                }
+            }
         }
         finally
         {
@@ -498,7 +544,7 @@ public sealed partial class Mail : IAsyncDisposable
     public Task<Account> Connect(Provider provider, string token, string? expectedId, CancellationToken ct = default) =>
         Call<Account>(new { op = "connect", provider, token, expectedId }, ct, refresh, stored: true);
     public Task<SyncPage> Sync(string accountId, string token, CancellationToken ct = default) =>
-        Call<SyncPage>(new { op = "sync", accountId, token }, ct, refresh);
+        Call<SyncPage>(new { op = "sync", accountId, token }, ct, refresh, pullAccount: accountId);
     // What the engine knows about the provider of an address. Nothing connects yet.
     public Task<MailSettings> MailSettings(string email, CancellationToken ct = default) =>
         Call<MailSettings>(new { op = "mailSettings", email }, ct);
@@ -512,7 +558,8 @@ public sealed partial class Mail : IAsyncDisposable
         Call<Unit>(new { op = "resumeStandard", accountId, receipt }, lane: refresh, stored: true);
     public Task<MailServerSettings> ServerSettings(string accountId) => Call<MailServerSettings>(new { op = "serverSettings", accountId });
     public Task<SyncPage> SyncStandard(string accountId, string appPassword, bool background = false, CancellationToken ct = default) =>
-        Call<SyncPage>(new { op = "syncStandard", accountId, appPassword = ServerPassword.Stored(appPassword), background }, ct, refresh, sensitive: true);
+        Call<SyncPage>(new { op = "syncStandard", accountId, appPassword = ServerPassword.Stored(appPassword), background },
+            ct, refresh, sensitive: true, pullAccount: accountId);
     public Task<SyncPage> RemoteSearch(string accountId, string token, string query, CancellationToken ct) =>
         Call<SyncPage>(new { op = "remoteSearch", accountId, token, query }, ct, refresh);
     public Task SetLocalAI(string accountId, bool enabled) =>

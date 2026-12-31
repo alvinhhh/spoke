@@ -32,7 +32,8 @@ internal static class ContractTests
         ("Gmail read budget", SyncReadBudget), ("one delivery schedule per tick", SyncDeliverySchedule),
         ("due mail during a long import", SyncDueDuringImport),
         ("reconnect during sync", SyncReconnect), ("per-account sync cancellation", SyncAccountCancellation),
-        ("sync overlap and cancellation", SyncOverlap), ("sign-in canceled after connect", ConnectRace),
+        ("sync overlap and cancellation", SyncOverlap), ("mailbox pull limits and cancellation", PullLimits),
+        ("sign-in canceled after connect", ConnectRace),
         ("Google sign-in ends its session", GoogleSession), ("provider access pages", ProviderAccessPages),
         ("edits during a slow removal", SlowRemoval),
         ("interrupted mailbox removal", InterruptedRemoval), ("removal and sign-in", RemoveAndSignIn),
@@ -1343,7 +1344,7 @@ internal static class ContractTests
     private sealed class Provider
     {
         public readonly Clock Clock = new(Start);
-        public readonly List<string> Synced = [];
+        private readonly List<string> synced = [];
         public readonly List<Outgoing> Outbox = [];
         public int Schedules;
         public int Refreshes;
@@ -1361,17 +1362,24 @@ internal static class ContractTests
                 {
                     var id = Field<string>(r, "accountId");
                     That(Field<string>(r, "token") == "token " + id, "Each account syncs with its own token");
-                    Synced.Add(id);
-                    var page = Sync(id);
-                    Outbox.RemoveAll(o => o.AccountId == id && o.Due <= Clock.Now);
-                    return page;
+                    // A scripted page can move the shared clock and queue deliveries.
+                    lock (synced)
+                    {
+                        synced.Add(id);
+                        var page = Sync(id);
+                        Outbox.RemoveAll(o => o.AccountId == id && o.Due <= Clock.Now);
+                        return page;
+                    }
                 })
                 .On("deliverySchedule", _ =>
                 {
-                    Schedules++;
-                    if (ScheduleUnavailable) throw new MailException("unavailable");
-                    return Outbox.Where(o => o.State == "queued").GroupBy(o => o.AccountId)
-                        .ToDictionary(g => g.Key, g => Math.Max(g.Min(o => o.Due), DeliveryHolds.GetValueOrDefault(g.Key)));
+                    lock (synced)
+                    {
+                        Schedules++;
+                        if (ScheduleUnavailable) throw new MailException("unavailable");
+                        return Outbox.Where(o => o.State == "queued").GroupBy(o => o.AccountId)
+                            .ToDictionary(g => g.Key, g => Math.Max(g.Min(o => o.Due), DeliveryHolds.GetValueOrDefault(g.Key)));
+                    }
                 })
                 .On("status", _ => new { conflicts = Array.Empty<object>(), failed = 0, incomplete = false, localAI = false,
                     offline = false, pending = 0, retryAfter = RetryAfter }));
@@ -1381,18 +1389,22 @@ internal static class ContractTests
         public async Task<string> Tick(long seconds, Account[]? accounts = null)
         {
             Clock.Now += seconds;
-            Synced.Clear();
+            synced.Clear();
             await Pump.Run(accounts ?? [Work, Home, Sample], () => { Refreshes++; return Task.CompletedTask; }, default);
-            return string.Join(' ', Synced);
+            return string.Join(' ', synced);
         }
     }
+
+    // Independent mailboxes can start in either order. Keep exact order checks for delivery handoffs.
+    private static bool SamePulls(string actual, string expected) =>
+        actual.Split(' ').Order(StringComparer.Ordinal).SequenceEqual(expected.Split(' ').Order(StringComparer.Ordinal));
 
     // The window stays in front the whole time and no mailbox is selected. Only the timer calls.
     private static async Task SyncProgress()
     {
         var provider = new Provider();
         That(!provider.Pump.ReplySnapshot()("w"), "Wait for the initial inbox check");
-        That(await provider.Tick(0) == "w h", "Connected accounts sync, sample mail never does");
+        That(SamePulls(await provider.Tick(0), "w h"), "Connected accounts sync, sample mail never does");
         That(provider.Pump.ReplySnapshot()("w"), "A completed inbox check is recent");
         var background = new Provider();
         background.Pump.Interval = TimeSpan.FromMinutes(5);
@@ -1411,12 +1423,12 @@ internal static class ContractTests
         That(await provider.Tick(20) == "w", "The other mailbox keeps its own schedule");
         That(await provider.Tick(20) == "h", "Each mailbox refreshes every minute");
         provider.Sync = _ => new(true, 1);
-        That(await provider.Tick(60) == "w w w h h h", "Three pages per mailbox, then the other mailbox");
-        That(await provider.Tick(5) == "w w w h h h", "A long first sync continues soon");
+        That(SamePulls(await provider.Tick(60), "w w w h h h"), "Three pages per mailbox");
+        That(SamePulls(await provider.Tick(5), "w w w h h h"), "A long first sync continues soon");
         provider.Sync = _ => new(false, 0);
         await provider.Tick(5);
         provider.Pump.Request();
-        That(await provider.Tick(1) == "w h", "Refresh does not wait for the interval");
+        That(SamePulls(await provider.Tick(1), "w h"), "Refresh does not wait for the interval");
         That(await provider.Tick(60, [Home]) == "h", "A removed account is not used");
     }
 
@@ -1425,7 +1437,7 @@ internal static class ContractTests
         var page = Wire.Decode<SyncPage>("""{"ok":true,"data":{"more":false,"changed":0,"incomplete":true,"resumeAt":2000000015}}""");
         That(!page.More && page.Incomplete && page.ResumeAt == Start + 15, "The wire keeps the unfinished page and its deadline");
         var provider = new Provider { Sync = id => id == "h" ? page : new(false, 0) };
-        That(await provider.Tick(0) == "w h" && provider.Refreshes == 1, "Show incomplete coverage even without new rows");
+        That(SamePulls(await provider.Tick(0), "w h") && provider.Refreshes == 1, "Show incomplete coverage even without new rows");
         That(provider.Pump.Problem("h") == null && provider.Pump.PausedUntil("h") == null, "Local pacing is not a provider error");
         That(await provider.Tick(14) == "", "No read before the budget resets");
         provider.Sync = _ => new(false, 0);
@@ -1438,14 +1450,14 @@ internal static class ContractTests
         That(await provider.Tick(5) == "h" && provider.Outbox.Count == 0, "Due mail can leave during read pacing");
         That(await provider.Tick(55) == "w" && await provider.Tick(5) == "", "Only Gmail waits beyond the usual interval");
         provider.Pump.Request();
-        That(await provider.Tick(1) == "w h", "An explicit refresh can still run");
+        That(SamePulls(await provider.Tick(1), "w h"), "An explicit refresh can still run");
     }
 
     private static async Task SyncBackOff()
     {
         var provider = new Provider();
         provider.Sync = id => id == "w" ? throw new MailException("offline") : new(false, 0);
-        That(await provider.Tick(0) == "w h", "One failing mailbox does not stop the other");
+        That(SamePulls(await provider.Tick(0), "w h"), "One failing mailbox does not stop the other");
         That(provider.Pump.Problem("w") == "offline" && provider.Pump.Problem("h") == null, "Problem belongs to its mailbox");
         That(await provider.Tick(29, [Work]) == "" && await provider.Tick(1, [Work]) == "w", "First retry after 30 seconds");
         That(await provider.Tick(59, [Work]) == "" && await provider.Tick(1, [Work]) == "w", "Then a minute");
@@ -1537,7 +1549,7 @@ internal static class ContractTests
         That(await overlapping.Tick(0, [Work, Home, third]) == "w h t" && overlapping.Outbox.Count == 0,
             "Each mailbox with mail due gets a turn before either import takes a second page");
         overlapping.Sync = _ => new(false, 0);
-        That(await overlapping.Tick(5, [Work, Home, third]) == "w h", "Both interrupted imports resume");
+        That(SamePulls(await overlapping.Tick(5, [Work, Home, third]), "w h"), "Both interrupted imports resume");
 
         var provider = new Provider();
         provider.Pump.Interval = TimeSpan.FromMinutes(5);
@@ -1550,7 +1562,7 @@ internal static class ContractTests
             sending();
             return new(true, 1);
         };
-        That(await provider.Tick(0) == "w w w h", "With nothing due the import keeps its three pages");
+        That(SamePulls(await provider.Tick(0), "w w w h"), "With nothing due the import keeps its three pages");
         provider.Outbox.Add(new("h", "d1", "Quote", provider.Clock.Now + 30, "queued"));
         That(await provider.Tick(5) == "w w h" && provider.Outbox.Count == 0,
             "The request in flight finishes, then due mail leaves ahead of the older pages");
@@ -1677,6 +1689,87 @@ internal static class ContractTests
         release.Set();
         await Canceled(first);
         That(!provider.Pump.Running && await provider.Tick(1, [Work]) == "w", "A canceled run can start again");
+    }
+
+    private static async Task PullLimits()
+    {
+        var limit = TimeSpan.FromSeconds(10);
+        using var entered = new SemaphoreSlim(0);
+        using var work = new ManualResetEventSlim();
+        using var home = new ManualResetEventSlim();
+        using var search = new ManualResetEventSlim();
+        using var stopWork = new CancellationTokenSource();
+        using var stopQueued = new CancellationTokenSource();
+        var calls = new ConcurrentQueue<string>();
+        using var canceled = new SemaphoreSlim(0);
+        SyncPage Page(string name, ManualResetEventSlim release)
+        {
+            calls.Enqueue(name);
+            entered.Release();
+            release.Wait();
+            calls.Enqueue(name + " finished");
+            return new(false, 0);
+        }
+        var script = new Script()
+            .On("accounts", _ => new[] { Work, Home })
+            .On("sync", r =>
+            {
+                if (Field<string>(r, "accountId") == "w") return Page("work", work);
+                calls.Enqueue("third");
+                return new SyncPage(false, 0);
+            })
+            .On("syncStandard", r => Field<string>(r, "accountId") == "h" ? Page("home", home) : Page("duplicate", work))
+            .On("remoteSearch", _ => Page("search", search));
+        script.Canceled = _ => canceled.Release();
+        await using var mail = new Mail(script);
+        try
+        {
+            var first = mail.Sync("w", "token", stopWork.Token);
+            await entered.WaitAsync().WaitAsync(limit);
+            var duplicate = mail.SyncStandard("w", "fixture", ct: stopQueued.Token);
+            var second = mail.SyncStandard("h", "fixture");
+            await entered.WaitAsync().WaitAsync(limit);
+            That(calls.SequenceEqual(["work", "home"]), "A duplicate waits without blocking a different mailbox");
+
+            var overflow = mail.Sync("t", "token", stopQueued.Token);
+            var abandoned = mail.RemoteSearch("t", "token", "quote", stopQueued.Token);
+            await mail.Accounts().WaitAsync(limit);
+            stopQueued.Cancel();
+            foreach (var queued in new Task[] { duplicate, overflow, abandoned })
+                await Canceled(queued.WaitAsync(limit));
+            That(calls.Count == 2 && canceled.CurrentCount == 0, "Queued cancellations never reach the engine");
+
+            var third = mail.Sync("t", "token");
+            stopWork.Cancel();
+            await canceled.WaitAsync().WaitAsync(limit);
+            That(!third.IsCompleted && calls.Count == 2, "A canceled pull still owns its slot until the engine returns");
+            work.Set();
+            await Canceled(first.WaitAsync(limit));
+            await third.WaitAsync(limit);
+            That(!second.IsCompleted && calls.SequenceEqual(["work", "home", "work finished", "third"]),
+                "Canceling one pull frees its slot and leaves the other running");
+
+            calls.Clear();
+            var exclusive = mail.RemoteSearch("t", "token", "quote", default);
+            var again = mail.Sync("w", "token");
+            await mail.Accounts().WaitAsync(limit);
+            That(calls.IsEmpty, "A waiting search blocks new pulls while the last mailbox finishes");
+            home.Set();
+            await second.WaitAsync(limit);
+            await entered.WaitAsync().WaitAsync(limit);
+            That(!again.IsCompleted && calls.SequenceEqual(["home finished", "search"]),
+                "Search waits for active pulls and holds back the next one");
+            search.Set();
+            await Task.WhenAll(exclusive, again).WaitAsync(limit);
+            That(calls.SequenceEqual(["home finished", "search", "search finished", "work", "work finished"]),
+                "The canceled account can sync again after search");
+        }
+        finally
+        {
+            work.Set();
+            home.Set();
+            search.Set();
+        }
     }
 
     private static async Task ConnectRace()

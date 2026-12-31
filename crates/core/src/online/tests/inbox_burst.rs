@@ -1,0 +1,476 @@
+//! New Outlook mail arriving during an unfinished Inbox import.
+use super::*;
+
+#[test]
+fn resumes_after_one_history_page_and_restart() {
+    let known = mail("known", DESK, "Earlier note", "Yesterday.");
+    let mut f = Fixture::new(&[INBOX], &[&known]);
+    f.expect([get(
+        listing(INBOX),
+        partial(&[known.state()], skip(INBOX, "history")),
+    )]);
+    f.sync().unwrap();
+    let earlier = now() - 60;
+    f.tune(|sync| {
+        sync.last_inbox_check = earlier;
+        sync.inbox_checked_at = Some(earlier);
+    });
+
+    let mut items = Vec::new();
+    for i in 0..20 {
+        let name = format!("arrival{i:02}");
+        let message = mail(&name, DESK, &name, "Today.");
+        f.know(&message);
+        let mut item = message.state();
+        item["receivedDateTime"] = json!(format!("2026-12-02T08:{:02}:00Z", 59 - i));
+        items.push(item);
+    }
+    items.push(known.state());
+    let front = || get(listing(INBOX), partial(&items, skip(INBOX, "unrelated")));
+    let history = |f: &Fixture| {
+        f.mailbox(|m| {
+            let sync = m.get::<SyncState>("sync").unwrap().unwrap();
+            sync.streams[0].next.clone()
+        })
+    };
+
+    f.expect([front()]);
+    assert_eq!(f.sync().unwrap()["more"], true);
+    f.done();
+    assert_eq!(f.status()["inboxCheckedAt"], earlier);
+    assert_eq!(history(&f), Some(skip(INBOX, "history")));
+    assert_eq!(f.mailbox(|m| m.count()).unwrap(), 13);
+    for i in 0..12 {
+        assert_eq!(f.places(&format!("arrival{i:02}")), ["inbox"]);
+    }
+
+    f.expect([get(
+        skip(INBOX, "history"),
+        partial(&[], skip(INBOX, "older")),
+    )]);
+    f.sync().unwrap();
+    f.done();
+    f.restart();
+    assert_eq!(f.status()["inboxCheckedAt"], earlier);
+    assert_eq!(
+        f.server()
+            .calls
+            .iter()
+            .filter(|c| c.path() == "mailFolders")
+            .count(),
+        1
+    );
+    // A due folder list still gets a turn between Inbox batches.
+    f.tune(|sync| {
+        let poll = Poll::Foreground(now());
+        assert!(sync.check_head(poll));
+        sync.discovered -= 7200;
+        assert!(sync.discover_before(poll));
+        assert!(!sync.check_head(poll));
+        sync.discovered += 7200;
+    });
+    let start = f.server().calls.len();
+    let before = now();
+    f.expect([front()]);
+    f.sync().unwrap();
+    f.done();
+    assert!((before..=now()).contains(&f.status()["inboxCheckedAt"].as_i64().unwrap()));
+    assert_eq!(history(&f), Some(skip(INBOX, "older")));
+    assert_eq!(f.mailbox(|m| m.count()).unwrap(), 21);
+    let server = f.server();
+    let fetched = server.calls[start..]
+        .iter()
+        .filter(|c| c.path().ends_with("/$value"))
+        .count();
+    assert_eq!(fetched, 8);
+    for message in server.mail.values() {
+        let body = format!("{}/$value", message.path());
+        let requests = server.calls.iter().filter(|c| c.path() == body).count();
+        assert_eq!(requests, 1, "{body}");
+    }
+}
+
+#[test]
+fn follows_its_own_next_link_without_moving_history() {
+    let known = mail("known", DESK, "Before sleep", "Yesterday.");
+    let mut f = Fixture::new(&[INBOX], &[&known]);
+    f.expect([get(
+        listing(INBOX),
+        partial(&[known.state()], skip(INBOX, "original")),
+    )]);
+    f.sync().unwrap();
+    let earlier = now() - 60;
+    f.tune(|sync| {
+        sync.last_inbox_check = earlier;
+        sync.inbox_checked_at = Some(earlier);
+    });
+    let arrivals: Vec<_> = (0..40)
+        .map(|i| {
+            let name = format!("wake{i:02}");
+            let m = mail(&name, DESK, &name, "Today.");
+            f.know(&m);
+            m
+        })
+        .collect();
+    let first: Vec<_> = arrivals[..32].iter().map(Mail::state).collect();
+    let mut next: Vec<_> = arrivals[32..].iter().map(Mail::state).collect();
+    next.push(known.state());
+    for (i, count) in [12, 24, 32].into_iter().enumerate() {
+        f.expect([get(listing(INBOX), partial(&first, skip(INBOX, "recent")))]);
+        f.sync().unwrap();
+        assert_eq!(f.mailbox(|m| m.count()).unwrap(), count + 1);
+        assert_eq!(f.status()["inboxCheckedAt"], earlier);
+        let old = if i == 0 {
+            "original".to_string()
+        } else {
+            format!("past{i}")
+        };
+        f.expect([get(
+            skip(INBOX, &old),
+            partial(&[], skip(INBOX, &format!("past{}", i + 1))),
+        )]);
+        f.sync().unwrap();
+        f.done();
+    }
+
+    f.restart();
+    // A continuation may describe a message before it was moved.
+    f.expect(
+        std::iter::once(get(
+            skip(INBOX, "recent"),
+            partial(&next, skip(INBOX, "ignore")),
+        ))
+        .chain(arrivals[32..].iter().map(|m| get(m.path(), m.state()))),
+    );
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(f.mailbox(|m| m.count()).unwrap(), 41);
+    assert!(f.status()["inboxCheckedAt"].as_i64().unwrap() > earlier);
+    f.tune(|sync| {
+        assert_eq!(sync.streams[0].next, Some(skip(INBOX, "past3")));
+        assert!(sync.inbox_scan.is_none());
+        assert_eq!(sync.inbox_head.first(), Some(&arrivals[0].id));
+    });
+}
+
+#[test]
+fn expired_link_keeps_the_import_and_last_check() {
+    let known = mail("before", DESK, "Yesterday", "Yesterday.");
+    let new = mail("arrival", DESK, "New arrival", "Today.");
+    let mut f = Fixture::new(&[INBOX], &[&known, &new]);
+    f.expect([get(
+        listing(INBOX),
+        partial(&[known.state()], skip(INBOX, "past")),
+    )]);
+    f.sync().unwrap();
+    let earlier = now() - 180;
+    f.tune(|sync| {
+        sync.last_inbox_check = earlier;
+        sync.inbox_checked_at = Some(earlier);
+    });
+    f.expect([
+        get(
+            listing(INBOX),
+            partial(&[new.state()], skip(INBOX, "recent")),
+        ),
+        get(skip(INBOX, "past"), partial(&[], skip(INBOX, "older"))),
+        step(
+            Method::GET,
+            skip(INBOX, "recent"),
+            error(410, "SyncStateNotFound"),
+        ),
+    ]);
+    f.sync().unwrap();
+    f.sync().unwrap();
+    f.restart();
+    assert_eq!(f.sync().unwrap()["recovering"], true);
+    f.done();
+    assert_eq!(f.places("arrival"), ["inbox"]);
+    assert_eq!(f.status()["inboxCheckedAt"], earlier);
+    f.tune(|sync| {
+        assert_eq!(sync.streams[0].next, Some(skip(INBOX, "older")));
+        assert!(sync.inbox_scan.as_ref().unwrap().1.at_front());
+        assert_eq!(sync.inbox_head, std::slice::from_ref(&known.id));
+    });
+}
+
+#[test]
+fn stops_at_older_mail_when_the_last_front_was_archived() {
+    let mut known = mail("filed", DESK, "Filed", "Yesterday.");
+    known.at = "2026-12-02T08:00:00Z";
+    let earlier = mail("early", DESK, "Earlier", "Before that.");
+    let mut new = mail("new", DESK, "Arrived", "Today.");
+    new.at = "2026-12-03T08:00:00Z";
+    let f = Fixture::new(&[INBOX], &[&known, &earlier, &new]);
+    f.expect([
+        get(
+            listing(INBOX),
+            partial(&[known.state()], skip(INBOX, "first")),
+        ),
+        get(
+            skip(INBOX, "first"),
+            partial(&[earlier.state()], skip(INBOX, "history")),
+        ),
+        get(earlier.path(), earlier.state()),
+    ]);
+    f.sync().unwrap();
+    f.sync().unwrap();
+    let last = now() - 60;
+    f.tune(|sync| {
+        sync.last_inbox_check = last;
+        sync.inbox_checked_at = Some(last);
+    });
+    f.expect([get(
+        listing(INBOX),
+        partial(&[new.state(), earlier.state()], skip(INBOX, "stale")),
+    )]);
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(f.places("arrived"), ["inbox"]);
+    assert!(f.status()["inboxCheckedAt"].as_i64().unwrap() > last);
+    assert_eq!(
+        f.server()
+            .calls
+            .iter()
+            .filter(|c| c.path() == format!("{}/$value", earlier.path()))
+            .count(),
+        1
+    );
+    f.tune(|s| assert_eq!(s.streams[0].next, Some(skip(INBOX, "history"))));
+}
+
+#[test]
+fn does_not_hide_fresh_arrivals_behind_a_slow_or_broken_link() {
+    let known = mail("old", DESK, "Yesterday", "Yesterday.");
+    let recent = mail("morning", DESK, "Morning", "Morning.");
+    let later = mail("afternoon", DESK, "Afternoon", "Afternoon.");
+    let f = Fixture::new(&[INBOX], &[&known, &recent, &later]);
+    f.expect([get(
+        listing(INBOX),
+        partial(&[known.state()], skip(INBOX, "a")),
+    )]);
+    f.sync().unwrap();
+    let last = now() - 60;
+    f.tune(|s| {
+        s.last_inbox_check = last;
+        s.inbox_checked_at = Some(last);
+    });
+    f.expect([
+        get(
+            listing(INBOX),
+            partial(&[recent.state()], skip(INBOX, "burst")),
+        ),
+        get(skip(INBOX, "a"), partial(&[], skip(INBOX, "b"))),
+    ]);
+    f.sync().unwrap();
+    f.sync().unwrap();
+    f.tune(|s| s.last_inbox_check -= 60);
+    f.expect([
+        get(
+            listing(INBOX),
+            partial(&[later.state(), recent.state()], skip(INBOX, "another")),
+        ),
+        get(skip(INBOX, "b"), partial(&[], skip(INBOX, "c"))),
+    ]);
+    f.sync().unwrap();
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(f.places("afternoon"), ["inbox"]);
+    assert_eq!(f.status()["inboxCheckedAt"], last);
+    for (from, to) in [("c", "d"), ("d", "e"), ("e", "f")] {
+        f.tune(|s| s.last_inbox_check -= 60);
+        f.expect([
+            step(
+                Method::GET,
+                skip(INBOX, "burst"),
+                error(500, "ErrorInternalServerError"),
+            ),
+            get(skip(INBOX, from), partial(&[], skip(INBOX, to))),
+        ]);
+        assert_eq!(f.sync().unwrap()["partial"], true);
+        f.sync().unwrap();
+        f.done();
+    }
+    f.tune(|s| {
+        assert!(s.inbox_scan.as_ref().unwrap().1.at_front());
+        assert_eq!(s.streams[0].next, Some(skip(INBOX, "f")));
+        s.last_inbox_check -= 60;
+    });
+    f.expect([get(
+        listing(INBOX),
+        partial(
+            &[later.state(), recent.state(), known.state()],
+            skip(INBOX, "end"),
+        ),
+    )]);
+    let before = f.server().calls.len();
+    f.sync().unwrap();
+    assert!(f.status()["inboxCheckedAt"].as_i64().unwrap() > last);
+    f.done();
+    assert!(
+        f.server().calls[before..]
+            .iter()
+            .all(|c| !c.path().ends_with("/$value"))
+    );
+}
+
+// An unfinished check of the front, a gap in the middle, and the original
+// history import can all be live at once.
+#[test]
+fn second_wave_finishes_before_the_gap() {
+    two_waves(false);
+}
+
+#[test]
+fn second_wave_takes_over_after_the_gap() {
+    two_waves(true);
+}
+
+fn two_waves(close_early: bool) {
+    let known = mail("old", DESK, "Before", "Yesterday.");
+    let morning = mail("morning", DESK, "Morning", "Today.");
+    let mut f = Fixture::new(&[INBOX], &[&known, &morning]);
+    f.expect([get(
+        listing(INBOX),
+        partial(&[known.state()], skip(INBOX, "history0")),
+    )]);
+    f.sync().unwrap();
+    let last = now() - 60;
+    f.tune(|s| {
+        s.last_inbox_check = last;
+        s.inbox_checked_at = Some(last);
+    });
+    let history = |i: usize| {
+        get(
+            skip(INBOX, &format!("history{i}")),
+            partial(&[], skip(INBOX, &format!("history{}", i + 1))),
+        )
+    };
+    f.expect([
+        get(
+            listing(INBOX),
+            partial(&[morning.state()], skip(INBOX, "gap0")),
+        ),
+        history(0),
+    ]);
+    f.sync().unwrap();
+    f.sync().unwrap();
+    let mut afternoon = Vec::new();
+    for i in 0..20 {
+        let name = format!("afternoon{i:02}");
+        let m = mail(&name, DESK, &name, "Second wave");
+        f.know(&m);
+        afternoon.push(m.state());
+    }
+    afternoon.push(morning.state());
+    let front = || get(listing(INBOX), partial(&afternoon, skip(INBOX, "newest")));
+    f.tune(|s| s.last_inbox_check -= 60);
+    let gap = if close_early {
+        vec![known.state()]
+    } else {
+        vec![]
+    };
+    f.expect([
+        front(),
+        history(1),
+        get(skip(INBOX, "gap0"), partial(&gap, skip(INBOX, "gap1"))),
+        history(2),
+    ]);
+    f.sync().unwrap();
+    assert_eq!(f.mailbox(|m| m.count()).unwrap(), 14);
+    for _ in 0..3 {
+        f.sync().unwrap();
+    }
+    f.done();
+    f.restart();
+    f.tune(|s| s.last_inbox_check -= 60);
+    f.expect([front()]);
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(f.mailbox(|m| m.count()).unwrap(), 22);
+    let history_link = if close_early {
+        "history3"
+    } else {
+        assert_eq!(f.status()["inboxCheckedAt"], last);
+        f.expect([
+            history(3),
+            get(
+                skip(INBOX, "gap1"),
+                partial(&[known.state()], skip(INBOX, "ignore")),
+            ),
+        ]);
+        f.sync().unwrap();
+        f.sync().unwrap();
+        f.done();
+        "history4"
+    };
+    assert!(f.status()["inboxCheckedAt"].as_i64().unwrap() > last);
+    f.tune(|s| {
+        assert!(s.inbox_scan.is_none());
+        assert_eq!(
+            s.inbox_head.first().map(String::as_str),
+            afternoon[0]["id"].as_str()
+        );
+        assert_eq!(s.streams[0].next, Some(skip(INBOX, history_link)));
+    });
+    let server = f.server();
+    assert_eq!(
+        server
+            .calls
+            .iter()
+            .filter(|c| c.path().ends_with("/$value"))
+            .count(),
+        22
+    );
+}
+
+#[test]
+fn recovers_a_damaged_body_on_the_second_page() {
+    let known = mail("old", DESK, "Yesterday", "Yesterday.");
+    let recent = mail("newest", DESK, "Morning", "Today.");
+    let bad = mail("damaged", DESK, "Broken item", "Bad download.");
+    let mut f = Fixture::new(&[INBOX], &[&known, &recent, &bad]);
+    f.expect([get(
+        listing(INBOX),
+        partial(&[known.state()], skip(INBOX, "old0")),
+    )]);
+    f.sync().unwrap();
+    f.tune(|s| s.last_inbox_check -= 60);
+    f.expect([get(
+        listing(INBOX),
+        partial(&[recent.state()], skip(INBOX, "middle")),
+    )]);
+    f.sync().unwrap();
+    f.server().lookups = true;
+    for attempt in 0..3 {
+        f.expect([get(
+            skip(INBOX, &format!("old{attempt}")),
+            partial(&[], skip(INBOX, &format!("old{}", attempt + 1))),
+        )]);
+        f.sync().unwrap();
+        f.restart();
+        f.tune(|s| s.last_inbox_check = if attempt == 0 { now() } else { now() - 60 });
+        f.expect([
+            get(
+                skip(INBOX, "middle"),
+                partial(&[bad.state(), known.state()], skip(INBOX, "ignore")),
+            ),
+            step(
+                Method::GET,
+                format!("{}/$value", bad.path()),
+                error(500, "ErrorInternalServerError"),
+            ),
+        ]);
+        let result = f.sync().unwrap();
+        f.done();
+        if attempt < 2 {
+            assert_eq!(result["partial"], true);
+        }
+    }
+    assert_eq!(f.places("broken"), ["inbox"]);
+    assert_eq!(f.places("morning"), ["inbox"]);
+    f.tune(|s| {
+        assert!(s.inbox_scan.is_none());
+        assert_eq!(s.streams[0].next, Some(skip(INBOX, "old3")));
+    });
+}

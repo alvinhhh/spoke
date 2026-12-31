@@ -1,4 +1,4 @@
-# Timely mail on phones
+# Mail sync and notifications
 
 Spoke checks mail directly with each provider. Local follow-up alerts work without a relay. There is no push service for incoming mail.
 
@@ -29,14 +29,32 @@ Measure delays on [real phones](#checks-before-release) for a week before adding
 3. **Gmail**, for people with their own Google project and their own build.
 4. **iPhone.** It needs a paid Apple team, and Apple advises against more than two or three silent wakes an hour.
 
+## Scheduled mail
+
+The device where you schedule a message keeps it in **Outbox**. You can change the time or cancel it there. A draft saved with your provider does not make Gmail or Outlook responsible for sending it.
+
+- **Mac** — You can close the window. Leave Spoke running and the Mac awake and online. If you quit, pending mail waits for the next launch.
+- **Windows** — Leave Spoke open. You can minimize the window. Closing the app stops delivery until you reopen it.
+- **iPhone and Android** — Spoke requests background time for queued mail. The phone can delay or skip that request. Open Spoke on the sending device if the message is overdue.
+
+If the provider stops responding after submission, check **Sent** before sending another copy. Spoke looks for the original in that account and holds the message if it cannot confirm the outcome.
+
+For a deadline that has to hold while the device is off, schedule the message in the provider's own app. Gmail's [message](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/send) and [draft](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.drafts/send) send methods take no scheduled time. Exchange has a [deferred send property](https://learn.microsoft.com/en-us/office/client-developer/outlook/mapi/pidtagdeferredsendtime-canonical-property). [Microsoft Graph's send response](https://learn.microsoft.com/en-us/graph/api/user-sendmail) only confirms acceptance. Spoke can't use that response to verify Outlook will wait until the requested time.
+
 ## Background sync
+
+Open **Settings → Accounts** to check a mailbox. **Inbox checked** records the last successful check for new mail, even while Spoke is downloading older messages. **Last synced** shows the last completed sync if no Inbox time is available. A failed check leaves the previous time in place.
+
+On Mac, iPhone and Android, choose **Refresh** to check one account. On Windows, press **F5** to check the selected mailbox first.
+
+Spoke checks connected accounts on launch. These are typical intervals after a successful check. A slow network, a provider's rate limit or a sign-in error can delay the next check.
 
 | App | Sync schedule | Requirements |
 |---|---|---|
-| Android ([`Spoke.kt`](../native/android/app/src/main/java/org/spoke/mail/Spoke.kt), [`Sync.kt`](../native/android/app/src/main/java/org/spoke/mail/Sync.kt)) | About every minute while visible. In the background every 30 minutes, with a network | Android [postpones this work](https://developer.android.com/training/monitoring-device-state/doze-standby) while the phone sleeps, and [limits it further](https://developer.android.com/topic/performance/power/power-details) for apps that are rarely opened |
-| iPhone ([`SpokeApp.swift`](../native/apple/Spoke/SpokeApp.swift)) | About every minute while open. In the background [when iOS chooses](https://developer.apple.com/documentation/backgroundtasks/bgtaskrequest/earliestbegindate), 15 minutes after leaving at the earliest | A locked phone, see below |
-| Mac | About every minute while active. Scheduled sends and checks for replies to due follow-ups also run while another app is in front | The app must be open and the Mac awake |
-| Windows ([`Workspace.cs`](../native/windows/Desktop/Workspace.cs)) | Every minute, or every five minutes while inactive | Nothing runs once it is closed |
+| [Android](../native/android/app/src/main/java/org/spoke/mail/Sync.kt) | Outlook every 15 seconds, other accounts every minute while visible. Requests a [background check](../native/android/app/src/main/java/org/spoke/mail/Spoke.kt) every 30 minutes with a network connection | Android can [defer work during sleep](https://developer.android.com/training/monitoring-device-state/doze-standby) or [limit it for rarely used apps](https://developer.android.com/topic/performance/power/power-details) |
+| [iPhone](../native/apple/Spoke/SpokeApp.swift) | Outlook every 15 seconds, other accounts every 30 seconds while open. Requests another check after 15 minutes in the background or sooner for a scheduled send | [iOS chooses when to run the check](https://developer.apple.com/documentation/backgroundtasks/bgtaskrequest/earliestbegindate). A locked phone can prevent access to mailbox keys |
+| [Mac](../native/apple/Spoke/Mail/Workspace.swift) | Outlook every 15 seconds, other accounts every 30 seconds. Both intervals double while inactive | Spoke must be running and the Mac awake |
+| [Windows](../native/windows/Binding/SyncPump.cs) | Every 15 seconds while active, every minute while inactive | Spoke must be running and the PC awake |
 
 ### Follow-up alerts
 

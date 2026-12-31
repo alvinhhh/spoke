@@ -78,9 +78,144 @@ const RECOVERABLE: &str = "recoverableitemsdeletions";
 /// Message searches end here without telling that there are more matches.
 /// https://learn.microsoft.com/en-us/graph/search-query-parameter
 const SEARCH_LIMIT: usize = 1000;
-/// Keep the entire probe within the ID window retained by the import cursor.
+/// Retain the first page of IDs as the boundary for the next Inbox check.
 const INBOX_HEAD_ROWS: u16 = 32;
 const MAX_GRAPH: usize = 4 * 1024 * 1024;
+
+/// A separate, short-lived walk from the front of Inbox to its last known
+/// messages. Never substitute this continuation for the older mail import.
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct InboxScan {
+    #[serde(flatten)]
+    current: InboxWindow,
+    /// A later group of arrivals can itself take several batches. Keep its
+    /// progress separate until the gap in the original check has closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    arrivals: Option<InboxWindow>,
+    rechecked: bool,
+}
+
+impl InboxScan {
+    pub fn at_front(&self) -> bool {
+        self.current.at_front()
+    }
+
+    /// Alternate new arrivals with progress on the saved continuation.
+    pub fn needs_front(&self, due: bool) -> bool {
+        !self.at_front() && !self.rechecked && (due || self.arrivals.is_some())
+    }
+
+    pub fn pending(&self) -> bool {
+        self.current.pending()
+    }
+
+    pub fn take_arrivals(&mut self) -> Option<Self> {
+        self.arrivals.take().map(|current| Self {
+            current,
+            ..Default::default()
+        })
+    }
+
+    pub fn boundary(self) -> (Vec<String>, Option<i64>) {
+        (self.current.newest, self.current.oldest)
+    }
+
+    /// Re-list after a lost continuation. Skip committed bodies, but don't
+    /// use them as a stopping point: pages below them are still missing.
+    pub fn restart(&mut self) {
+        let mut read = self.current.committed_front();
+        if let Some(mut newer) = self.arrivals.take() {
+            read.extend(newer.committed_front());
+        }
+        self.current.read = read;
+        self.current.next = None;
+        self.rechecked = false;
+    }
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+struct InboxWindow {
+    newest: Vec<String>,
+    oldest: Option<i64>,
+    read: Vec<String>,
+    next: Option<String>,
+}
+
+impl InboxWindow {
+    fn at_front(&self) -> bool {
+        self.next.is_none()
+    }
+
+    fn pending(&self) -> bool {
+        !self.at_front() || !self.read.is_empty()
+    }
+
+    fn committed_front(&mut self) -> Vec<String> {
+        if self.at_front() {
+            std::mem::take(&mut self.read)
+        } else {
+            std::mem::take(&mut self.newest)
+        }
+    }
+
+    fn select(
+        &mut self,
+        ids: &mut Vec<&str>,
+        listed: &HashMap<&str, Option<&Value>>,
+        known: &[String],
+        next: Option<&str>,
+        limit: usize,
+    ) {
+        let previous: HashSet<_> = known.iter().map(String::as_str).collect();
+        let mut overlap = ids.iter().any(|id| previous.contains(id));
+        let date = |id: &str| listed[id].and_then(received_at);
+        // A user can file every message from the previous check. In that
+        // case, leave rows older than that window to the original import.
+        // Ties are still candidates, as are entries without a reliable date.
+        if let Some(oldest) = self.oldest {
+            ids.retain(|id| {
+                let older = date(id).is_some_and(|at| at < oldest);
+                overlap |= older;
+                !older
+            });
+        }
+        if self.at_front() {
+            self.newest = ids
+                .iter()
+                .take(usize::from(INBOX_HEAD_ROWS))
+                .map(|id| id.to_string())
+                .collect();
+        }
+        // Bound the skip list even when the front keeps changing.
+        if !self.read.is_empty() {
+            let current: HashSet<_> = ids.iter().copied().collect();
+            self.read.retain(|id| current.contains(id.as_str()));
+        }
+        let read: HashSet<_> = self.read.iter().map(String::as_str).collect();
+        ids.retain(|id| !previous.contains(id) && !read.contains(id));
+        if ids.len() > limit {
+            // Read the same listing again, skipping committed bodies.
+            ids.truncate(limit);
+            self.read.extend(ids.iter().map(|id| id.to_string()));
+        } else {
+            self.read.clear();
+            self.next = if overlap || (previous.is_empty() && self.oldest.is_none()) {
+                None
+            } else {
+                next.map(str::to_owned)
+            };
+        }
+    }
+}
+
+fn received_at(item: &Value) -> Option<i64> {
+    item["receivedDateTime"]
+        .as_str()
+        .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+        .map(OffsetDateTime::unix_timestamp)
+        // Graph shows an unset date as the year 1.
+        .filter(|&at| at > 0)
+}
 
 fn collection_fields() -> String {
     format!("{FIELDS},{ENVELOPE}")
@@ -555,13 +690,7 @@ impl<T: Transport> Client<T> {
         msg.starred = item["flag"]["flagStatus"] == "flagged";
         msg.labels = categories(item)?;
         msg.labels.retain(|l| l != BODY_UNAVAILABLE);
-        if let Some(at) = item["receivedDateTime"]
-            .as_str()
-            .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
-            .map(OffsetDateTime::unix_timestamp)
-            // Graph shows an unset date as the year 1.
-            .filter(|&at| at > 0)
-        {
+        if let Some(at) = received_at(item) {
             msg.at = at;
         }
         if msg.internet_id.is_empty()
@@ -679,10 +808,10 @@ impl<T: Transport> Client<T> {
         next: Option<&str>,
         listing: Listing,
         limit: u16,
-        head_cache: Option<&[String]>,
+        head_cache: Option<(&[String], &mut InboxWindow)>,
     ) -> Result<(Page, usize)> {
         let delta = matches!(listing, Listing::Delta(_) | Listing::DeltaContinuation);
-        let head_rows = head_cache.map(|_| INBOX_HEAD_ROWS);
+        let head_rows = head_cache.as_ref().map(|_| INBOX_HEAD_ROWS);
         // Later pages can repeat an ID with state from before a move or deletion.
         // A move can also appear on the first page, including after a reset.
         // Check the immutable ID if the row belongs to another folder.
@@ -729,10 +858,23 @@ impl<T: Transport> Client<T> {
         let mut listed = HashMap::new();
         let mut ids = Vec::new();
         // Head probes spend their budget newest first, even with an empty cache.
-        // Bound the scan locally in case Graph ignores the page size preference.
-        let mut rows = items
-            .iter()
-            .take(head_rows.map_or(items.len(), usize::from));
+        // If Graph ignores the preferred size, stop at the usual window
+        // when it overlaps our cache. Otherwise the gap can span more rows.
+        let width = head_cache.as_ref().map_or(items.len(), |(known, _)| {
+            let width = usize::from(INBOX_HEAD_ROWS);
+            if items.len() > width
+                && items.iter().take(width).any(|item| {
+                    item["id"]
+                        .as_str()
+                        .is_some_and(|id| known.iter().any(|old| old == id))
+                })
+            {
+                width
+            } else {
+                items.len()
+            }
+        });
+        let mut rows = items.iter().take(width);
         let reverse = delta && head_cache.is_none();
         while let Some(item) = if reverse {
             rows.next_back()
@@ -753,10 +895,14 @@ impl<T: Transport> Client<T> {
                     Some(item)
                 });
         }
-        if let Some(known) = head_cache {
-            let known: HashSet<_> = known.iter().map(String::as_str).collect();
-            ids.retain(|id| !known.contains(*id));
-            ids.truncate(usize::from(limit));
+        if let Some((known, scan)) = head_cache {
+            scan.select(
+                &mut ids,
+                &listed,
+                known,
+                page.next.as_deref(),
+                usize::from(limit),
+            );
         }
         let current_item = |id: &str| {
             // A delta removal is scoped to a folder. A move may already have
@@ -835,11 +981,59 @@ impl<T: Transport> Client<T> {
     /// Check the newest Inbox page during import without advancing its delta stream.
     /// Ordinary sync handles changes and removals for IDs already in `known`.
     pub fn graph_inbox_head(&self, known: &[String], limit: u16) -> Result<Page> {
+        self.graph_inbox_batch(known, None, None, limit)
+            .map(|(page, _)| page)
+    }
+
+    /// Resume a burst without re-downloading bodies from previous batches.
+    pub fn graph_inbox_batch(
+        &self,
+        known: &[String],
+        oldest: Option<i64>,
+        resume: Option<&InboxScan>,
+        limit: u16,
+    ) -> Result<(Page, InboxScan)> {
         if self.account.provider != Provider::Graph {
             return Err(Error::Unsupported);
         }
-        let mut page =
-            self.graph_delta_page("inbox", None, None, limit.clamp(1, 100), Some(known))?;
+        let mut scan = resume.cloned().unwrap_or_else(|| InboxScan {
+            current: InboxWindow {
+                oldest,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let page = self.inbox_window(known, &mut scan.current, limit)?;
+        scan.rechecked = false;
+        Ok((page, scan))
+    }
+
+    /// Check the front during a long catch-up, without losing the next link.
+    pub fn graph_inbox_arrivals(&self, saved: &InboxScan, limit: u16) -> Result<(Page, InboxScan)> {
+        let mut scan = saved.clone();
+        let mut front = scan.arrivals.take().unwrap_or_else(|| InboxWindow {
+            oldest: scan.current.oldest,
+            ..Default::default()
+        });
+        let page = self.inbox_window(&scan.current.newest, &mut front, limit)?;
+        if front.pending() {
+            scan.arrivals = Some(front);
+        } else if !front.newest.is_empty() {
+            scan.current.newest = front.newest;
+        }
+        scan.rechecked = true;
+        Ok((page, scan))
+    }
+
+    fn inbox_window(&self, known: &[String], window: &mut InboxWindow, limit: u16) -> Result<Page> {
+        let next = window.next.clone();
+        let mut page = self.graph_delta_page(
+            "inbox",
+            None,
+            next.as_deref(),
+            limit.clamp(1, 100),
+            Some((known, window)),
+        )?;
         page.next = None;
         page.cursor = None;
         Ok(page)
@@ -851,7 +1045,7 @@ impl<T: Transport> Client<T> {
         cursor: Option<&str>,
         next: Option<&str>,
         limit: u16,
-        head_cache: Option<&[String]>,
+        head_cache: Option<(&[String], &mut InboxWindow)>,
     ) -> Result<Page> {
         let id = self.resolve_folder(folder)?;
         self.cache_folder(&id, &id)?;

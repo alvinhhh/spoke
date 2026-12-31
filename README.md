@@ -104,6 +104,8 @@ Press <kbd>Enter</kbd> to open a conversation. Press it again to reply. In the e
 
 [Undo send](docs/gallery.md#undo-send) reopens the draft. You have 10 seconds by default. Choose 5, 10, 20 or 30 seconds in **Settings**. To reschedule a reply, choose [Change time](docs/gallery.md#scheduled-mail) in the conversation. In **Outbox**, check the sending address and choose the message to edit.
 
+[Scheduled mail](docs/notifications.md#scheduled-mail) sends from the device where you queued it. If the device is asleep or offline at the scheduled time, delivery can be late.
+
 ## Images and writing tools
 
 Spoke shows embedded images offline. For [remote images](docs/privacy.md#remote-content-and-read-receipts), choose **Load images once** or save an exception in the message. Remove exceptions in the mailbox's **Images** settings.

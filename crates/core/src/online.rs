@@ -94,6 +94,11 @@ struct SyncState {
     /// First-page IDs already hydrated while Graph is still listing older mail.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     inbox_head: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inbox_oldest: Option<i64>,
+    /// Start time of the most recent front page and work left from that check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inbox_scan: Option<(i64, spoke_sync::InboxScan)>,
     #[serde(default)]
     head_failures: u8,
     /// A one-page wake might always be longer than the Inbox polling interval.
@@ -155,8 +160,13 @@ impl SyncState {
             | Poll::Continue(Slot::Live | Slot::AfterRotation) => now(),
             _ => return false,
         };
+        // An interrupted burst can stay active for many turns. Let an
+        // overdue folder listing run in its usual slot between batches.
+        if self.inbox_scan.is_some() && self.discovery_due(clock) && self.discover_before(poll) {
+            return false;
+        }
         !self.resume_import
-            && self.inbox_due(clock)
+            && (self.inbox_due(clock) || (self.inbox_scan.is_some() && self.head_failures == 0))
             && self.streams.iter().any(|stream| {
                 stream.folder == "inbox" && stream.cursor.is_none() && stream.next.is_some()
             })
@@ -175,7 +185,9 @@ impl SyncState {
             Poll::Foreground(clock) => {
                 // A second account can take longer than the Inbox interval.
                 // Once we checked Inbox after discovery came due, let it proceed.
-                !self.resume_import
+                // While catching up across multiple Inbox batches, pair
+                // discovery with the older page we already owe the import.
+                (!self.resume_import || self.inbox_scan.is_some())
                     && (!self.inbox_due(clock)
                         || self.last_inbox_check
                             > self
@@ -887,17 +899,53 @@ impl Engine {
         } else if graph && cursor.check_head(poll) {
             // A nextLink walks into the past. Check the front of the Inbox
             // separately, without replacing the continuation or rotating folders.
-            cursor.last_inbox_check = now();
+            let clock = now();
+            let fresh = cursor.inbox_due(clock) && cursor.head_failures == 0;
             cursor.resume_import = true;
+            let resume = cursor.inbox_scan.as_ref().map(|(_, scan)| scan);
+            let at_front = resume.is_none_or(|s| s.at_front());
+            let peek = resume.filter(|s| s.needs_front(fresh));
+            if at_front || peek.is_some() {
+                cursor.last_inbox_check = clock;
+            }
             // Preserve the turn even if the OS suspends the app during the read.
             self.lock()?.store.mailbox(id)?.set("sync", &cursor)?;
-            let page = match client.graph_inbox_head(&cursor.inbox_head, 12) {
-                Ok(page) => page,
+            let checked = match &cursor.inbox_scan {
+                Some((when, scan)) if !scan.at_front() => *when,
+                _ => cursor.last_inbox_check,
+            };
+            let fetched = match peek {
+                Some(saved) => client.graph_inbox_arrivals(saved, 12),
+                None => {
+                    client.graph_inbox_batch(&cursor.inbox_head, cursor.inbox_oldest, resume, 12)
+                }
+            };
+            let (page, mut scan) = match fetched {
+                Ok(result) => result,
+                Err(Remote::Expired) if resume.is_some() => {
+                    // Only this Inbox check expired. Keep the original import intact.
+                    if let Some((_, scan)) = &mut cursor.inbox_scan {
+                        scan.restart();
+                    }
+                    self.lock()?.store.mailbox(id)?.set("sync", &cursor)?;
+                    return Ok(
+                        json!({"changed":0, "more":true, "incomplete":true, "recovering":true}),
+                    );
+                }
                 Err(e) => {
                     let damaged =
                         matches!(e, Remote::Server | Remote::Forbidden | Remote::Protocol);
                     if damaged || matches!(e, Remote::Offline | Remote::Invalid) {
                         cursor.head_failures = cursor.head_failures.saturating_add(1);
+                        cursor.last_inbox_check = clock;
+                        // The third attempt can still recover a broken body
+                        // from its headers. Only then abandon a failing link.
+                        if !at_front
+                            && cursor.head_failures >= 3
+                            && let Some((_, scan)) = &mut cursor.inbox_scan
+                        {
+                            scan.restart();
+                        }
                         self.lock()?.store.mailbox(id)?.set("sync", &cursor)?;
                     }
                     if damaged {
@@ -911,16 +959,13 @@ impl Engine {
             };
             check(cancel)?;
             cursor.head_failures = 0;
-            cursor.inbox_checked_at = Some(now());
-            cursor.inbox_head = page
-                .messages
-                .iter()
-                .rev()
-                .map(|m| &m.id)
-                .chain(&cursor.inbox_head)
-                .take(32)
-                .cloned()
-                .collect();
+            if scan.pending() {
+                cursor.inbox_scan = Some((checked, scan));
+            } else {
+                cursor.inbox_checked_at = Some(checked);
+                cursor.inbox_scan = scan.take_arrivals().map(|newer| (checked, newer));
+                (cursor.inbox_head, cursor.inbox_oldest) = scan.boundary();
+            }
             let mut state = self.lock()?;
             check(cancel)?;
             let (changed, _) = commit_page(
@@ -1152,7 +1197,14 @@ impl Engine {
             cursor.resume_import = false;
         }
         if first_listing && stream.folder == "inbox" {
+            cursor.inbox_scan = None;
             cursor.head_failures = 0;
+            cursor.inbox_oldest = page
+                .messages
+                .iter()
+                .map(|m| m.at)
+                .min()
+                .filter(|&at| at > 0 && at <= now());
             cursor.inbox_head = page
                 .messages
                 .iter()
@@ -1185,6 +1237,8 @@ impl Engine {
             stream.cursor = Some(page.cursor.clone().ok_or(Error::Unavailable)?);
             if stream.folder == "inbox" {
                 cursor.inbox_head.clear();
+                cursor.inbox_oldest = None;
+                cursor.inbox_scan = None;
                 cursor.head_failures = 0;
             }
             stream.rounds = stream.rounds.saturating_add(1);

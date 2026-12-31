@@ -11,6 +11,8 @@ use spoke_sync::{Method, Request as WireRequest, Response, parse_mime};
 use tempfile::TempDir;
 use url::Url;
 
+#[path = "inbox_burst.rs"]
+mod inbox_burst;
 #[path = "recovery.rs"]
 mod recovery;
 

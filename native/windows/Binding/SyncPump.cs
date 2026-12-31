@@ -11,6 +11,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         public DateTimeOffset Next, Retry, Blocked, LastAttempt;
         public DateTimeOffset? RegularFrom;
         public bool Pulling, Checked, Requested, Incomplete;
+        public MailStatus? LastStatus;
         public long Completed;
         public int Failures;
         public string? Problem;
@@ -48,9 +49,34 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     // Run also looks for due mail without a sync. Only an exchange with a provider leaves the inbox in doubt.
     public bool Syncing => lanes.Values.Any(lane => lane.Pulling);
     public event Action? Started;
+    public event Action<string>? MailboxChecked;
     // Moves on after every attempt, whether or not it changed any mail.
     public long Revision => revision;
     public string? Problem(string accountId) => lanes.GetValueOrDefault(accountId)?.Problem;
+
+    // Keep the original mailbox and pump with an open Settings row. A different
+    // store or a replacement account can reuse the same ID.
+    public sealed class MailboxConnection(SyncPump owner, Account account, MailStatus initial, bool reviewingAddress)
+    {
+        private readonly long opened = owner.Revision;
+
+        public bool IsCurrent(SyncPump current, Account[] accounts) =>
+            current == owner && accounts.Any(a => ReferenceEquals(a, account));
+
+        public (string Note, bool NeedsSignIn, MailStatus State)? Read(SyncPump current, Account[] accounts)
+        {
+            if (!IsCurrent(current, accounts)) return null;
+            var lane = owner.lanes.GetValueOrDefault(account.Id);
+            // Ignore a sync that predates the status read when this row opened.
+            var state = lane != null && lane.Completed > opened ? lane.LastStatus ?? initial : initial;
+            if (reviewingAddress) return ("New address to review", false, state);
+            if (lane?.Problem is string problem)
+                return (new MailException(problem).Message, account.Kind != null &&
+                    problem is "unauthorized" or "denied" or "smtpLogin" or "addressChanged", state);
+            return (state.Offline ? "Offline" : "Connected", false, state);
+        }
+    }
+
     public DateTimeOffset? PausedUntil(string accountId) =>
         lanes.TryGetValue(accountId, out var lane) && lane.Blocked > clock.GetUtcNow() ? lane.Blocked : null;
 
@@ -256,6 +282,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                             await Pull(account, lane, Changed, () => Waiting(account), ct);
                             lane.LastAttempt = clock.GetUtcNow();
                             lane.Completed = ++revision;
+                            MailboxChecked?.Invoke(account.Id);
                         }
                         finally
                         {
@@ -431,14 +458,15 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
 
     private async Task Pause(string accountId, Lane lane, bool limited, DateTimeOffset now)
     {
-        var after = await RetryAfter(accountId);
+        long? after = null;
+        try
+        {
+            var status = await mail.Status(accountId);
+            lane.LastStatus = status;
+            after = status.RetryAfter;
+        }
+        catch (MailException) { /* Keep the last successful status. */ }
         if (after != null || limited) lane.Blocked = Resume(after, now);
-    }
-
-    private async Task<long?> RetryAfter(string accountId)
-    {
-        try { return (await mail.Status(accountId)).RetryAfter; }
-        catch (MailException) { return null; }
     }
 
     private static TimeSpan Shorter(TimeSpan a, TimeSpan b) => a < b ? a : b;

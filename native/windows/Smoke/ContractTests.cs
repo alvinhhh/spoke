@@ -31,6 +31,7 @@ internal static class ContractTests
         ("mailbox labels", Labels),
         ("last completed mailbox sync", LastCompletedSync),
         ("sync progress without focus", SyncProgress), ("sync back-off", SyncBackOff), ("provider rate limit", RateLimit),
+        ("open mailbox settings after reconnect", SettingsReconnect),
         ("Gmail read budget", SyncReadBudget), ("one delivery schedule per tick", SyncDeliverySchedule),
         ("due mail during a long import", SyncDueDuringImport),
         ("reconnect during sync", SyncReconnect), ("per-account sync cancellation", SyncAccountCancellation),
@@ -1455,6 +1456,7 @@ internal static class ContractTests
         public readonly Dictionary<string, long> DeliveryHolds = [];
         public Func<string, SyncPage> Sync = _ => new(false, 0);
         public long? RetryAfter;
+        public long? InboxCheckedAt;
         public readonly Mail Mail;
         public readonly SyncPump Pump;
 
@@ -1485,7 +1487,7 @@ internal static class ContractTests
                     }
                 })
                 .On("status", _ => new { conflicts = Array.Empty<object>(), failed = 0, incomplete = false, localAI = false,
-                    offline = false, pending = 0, retryAfter = RetryAfter }));
+                    offline = false, pending = 0, retryAfter = RetryAfter, inboxCheckedAt = InboxCheckedAt }));
             Pump = new(Mail, token ?? ((account, _) => Task.FromResult("token " + account.Id)), Clock);
         }
 
@@ -1575,6 +1577,67 @@ internal static class ContractTests
         var refused = new Provider((account, _) => account == Work
             ? throw new MailException("unauthorized") : Task.FromResult("token " + account.Id));
         That(await refused.Tick(0) == "h" && refused.Pump.Problem("w") == "unauthorized", "Expired sign-in stays with its account");
+    }
+
+    private static async Task SettingsReconnect()
+    {
+        Account[] accounts = [Home, Work];
+        bool refused = true;
+        var provider = new Provider((account, _) => account == Work && refused
+            ? throw new MailException("unauthorized") : Task.FromResult("token " + account.Id));
+        var pump = provider.Pump;
+        await provider.Tick(0, accounts);
+        var initial = new MailStatus(1, true, false, true, 2, null, InboxCheckedAt: Start - 3_600);
+        var home = initial with { Offline = false };
+        var outlook = new SyncPump.MailboxConnection(pump, Work, initial, reviewingAddress: false);
+        var gmail = new SyncPump.MailboxConnection(pump, Home, home, reviewingAddress: false);
+        That(outlook.Read(pump, accounts) == (new MailException("unauthorized").Message, true, initial) &&
+            gmail.Read(pump, accounts) == ("Connected", false, home), "Only the refused Outlook mailbox needs sign-in");
+
+        pump.Request();
+        That(outlook.Read(pump, accounts)?.NeedsSignIn == true, "A request alone does not clear the failure");
+        await provider.Tick(1, accounts);
+        That(outlook.Read(pump, accounts)?.NeedsSignIn == true, "A refused retry still needs sign-in");
+
+        refused = false;
+        provider.InboxCheckedAt = Start + 2;
+        provider.Sync = id => id == Home.Id ? throw new MailException("denied") : new(false, 0);
+        pump.Request();
+        await provider.Tick(1, accounts);
+        var recovered = new MailStatus(0, false, false, false, 0, null, InboxCheckedAt: Start + 2);
+        That(provider.Refreshes == 0 && outlook.Read(pump, accounts) == ("Connected", false, recovered) &&
+            gmail.Read(pump, accounts) is { NeedsSignIn: true } failed && failed.Note == new MailException("denied").Message,
+            "With no changed mail, the same Settings rows show recovery and the other mailbox's new failure");
+        That(outlook.Read(pump, [Home, Work with { }]) == null && outlook.Read(new Provider().Pump, accounts) == null,
+            "A replacement mailbox or store cannot update an old Settings row");
+        var review = new SyncPump.MailboxConnection(pump, Work, recovered, reviewingAddress: true);
+        provider.InboxCheckedAt = Start + 62;
+        pump.Request();
+        await provider.Tick(60, accounts);
+        var latest = recovered with { InboxCheckedAt = Start + 62 };
+        That(outlook.Read(pump, accounts) == ("Connected", false, latest),
+            "The time advances even when the connection and message count stay the same");
+        That(review.Read(pump, accounts) == ("New address to review", false, latest), "Sync cannot dismiss an address review");
+
+        // A hanging Gmail prompt must not keep a recovered Outlook timestamp stale.
+        var gmailKey = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var checkedOutlook = new TaskCompletionSource<long?>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var blocked = new Provider((a, _) => a == Home ? gmailKey.Task : Task.FromResult("token " + a.Id));
+        var open = new SyncPump.MailboxConnection(blocked.Pump, Work, initial, reviewingAddress: false);
+        blocked.InboxCheckedAt = Start;
+        blocked.Pump.MailboxChecked += id =>
+        {
+            if (id == Work.Id) checkedOutlook.TrySetResult(open.Read(blocked.Pump, accounts)?.State.InboxCheckedAt);
+        };
+        blocked.Pump.Request(Work.Id);
+        var refresh = blocked.Tick(0, accounts);
+        try
+        {
+            That(await checkedOutlook.Task.WaitAsync(TimeSpan.FromSeconds(5)) == Start && !refresh.IsCompleted,
+                "Outlook reports its own check while another sign-in waits");
+        }
+        finally { gmailKey.TrySetResult("token " + Home.Id); }
+        await refresh;
     }
 
     private static async Task RateLimit()

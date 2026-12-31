@@ -527,11 +527,18 @@ internal sealed partial class Workspace : Window
         if (mail == null || sample || accounts.Length == 0 || pump.Running) return;
         var current = pump;
         var before = current.Revision;
-        await current.Run(accounts, () => Run(async () => { CheckAlerts(); await ReloadAfterSync(); }), work.Token);
+        void Checked(string accountId)
+        {
+            if (current == pump && !closing && !MailShown) refreshMailboxSettings?.Invoke(accountId);
+        }
+        current.MailboxChecked += Checked;
+        try { await current.Run(accounts, () => Run(async () => { CheckAlerts(); await ReloadAfterSync(); }), work.Token); }
+        finally { current.MailboxChecked -= Checked; }
         // Most ticks only check the delivery schedule. Leave even an empty Inbox alone then.
         if (current == pump && !current.Running && current.Revision != before)
         {
             ShowSync();
+            if (!closing && !MailShown) refreshMailboxSettings?.Invoke(null);
             // The last change callback runs before the pump settles its status.
             // Even a page with no changed rows can finish initial Inbox coverage.
             if (ShowingInboxCoverage && !Rows.Any()) await ReloadAfterSync();
@@ -732,9 +739,12 @@ internal sealed partial class Workspace : Window
             catch (Exception) { /* The open or close action reports its own error. */ }
         }
         if (!CanConnect(owner)) return;
-        pump.Request();
-        await Reload();
-        if (!CanConnect(owner) || !accounts.Any(a => a.Id == account.Id)) return;
+        pump.Request(account.Id);
+        // Reconnecting an existing mailbox needs a sync, not a new Settings page.
+        // Leave the controls in place while the provider verifies the new sign-in.
+        bool SameMailbox(Account a) => !a.Sample && a.Id == account.Id && a.Provider == account.Provider && a.Email == account.Email;
+        if (MailShown || !accounts.Any(SameMailbox)) await Reload();
+        if (!CanConnect(owner) || !accounts.Any(SameMailbox)) return;
         _ = Run(Sync);
         Notify(account.Email + " is connected.");
     }

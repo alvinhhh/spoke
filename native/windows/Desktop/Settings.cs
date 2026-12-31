@@ -10,8 +10,9 @@ namespace Spoke.Desktop;
 
 internal sealed partial class Workspace
 {
-    // Mailboxes the user opened or closed on the page. It is rebuilt after every change and keeps them that way.
+    // Mailboxes the user opened or closed on the page.
     private readonly Dictionary<string, bool> mailboxFolds = [];
+    private Action<string?>? refreshMailboxSettings;
 
     private static readonly Uri PrivacyPage = new("https://spoke.alvinhua.ng/privacy");
     private static readonly Uri SupportPage = new("https://spoke.alvinhua.ng/support");
@@ -40,15 +41,18 @@ internal sealed partial class Workspace
         page.Padding = new(16, 8, 16, 32);
         // The visible page can still accept a switch change while this one loads.
         var sections = new List<UIElement>();
+        var updates = new Dictionary<string, Action>();
         CancellationToken preferencesChanged;
         do
         {
             preferencesChanged = alerts?.PreferencesChanged ?? default;
             sections.Clear();
-            foreach (var account in accounts)
+            updates.Clear();
+            var listed = accounts;
+            foreach (var account in listed)
             {
-                sections.Add(await MailboxSettings(account));
-                if (owner != mail || closing) return;
+                sections.Add(await MailboxSettings(account, updates));
+                if (owner != mail || closing || listed != accounts) return;
                 if (preferencesChanged.IsCancellationRequested) break;
             }
         } while (preferencesChanged.IsCancellationRequested);
@@ -87,6 +91,13 @@ internal sealed partial class Workspace
         var focused = MailShown ? null : FocusedSetting();
         double offset = MailShown ? 0 : settings.VerticalOffset;
         AutomationProperties.SetName(settings, "Settings");
+        // Sync may have finished while another section was loading.
+        refreshMailboxSettings = id =>
+        {
+            if (id == null) { foreach (var update in updates.Values) update(); }
+            else if (updates.TryGetValue(id, out var refresh)) refresh();
+        };
+        refreshMailboxSettings(null);
         settings.Content = page;
         settings.Visibility = Visibility.Visible;
         split.Visibility = Visibility.Collapsed;
@@ -135,6 +146,7 @@ internal sealed partial class Workspace
 
     private async Task CloseSettings()
     {
+        refreshMailboxSettings = null;
         settings.Visibility = Visibility.Collapsed;
         split.Visibility = Visibility.Visible;
         if (shown == null) detail = false;
@@ -263,39 +275,46 @@ internal sealed partial class Workspace
     }
 
     // One line for each mailbox, with its state. What needs a decision comes first inside, then the settings by task.
-    private async Task<Expander> MailboxSettings(Account account)
+    private async Task<Expander> MailboxSettings(Account account, Dictionary<string, Action> updates)
     {
         var state = await mail.Status(account.Id);
         var change = state.AddressChange?.Fits(account, Now) == true ? state.AddressChange : null;
-        var problem = account.Sample ? null : pump.Problem(account.Id);
-        var notes = new List<string>
+        var connection = new SyncPump.MailboxConnection(pump, account, state, change != null);
+        var status = connection.Read(pump, accounts);
+        string Summary(MailStatus snapshot, string note)
         {
-            account.Sample ? "Sample mail" : account.Kind switch
+            var notes = new List<string>
             {
-                Provider.Gmail => "Google", Provider.Graph => "Microsoft", Provider.Imap => "IMAP", Provider.Pop3 => "POP3", _ => account.Provider
+                account.Sample ? "Sample mail" : account.Kind switch
+                {
+                    Provider.Gmail => "Google", Provider.Graph => "Microsoft", Provider.Imap => "IMAP", Provider.Pop3 => "POP3", _ => account.Provider
+                }
+            };
+            if (!account.Sample)
+            {
+                notes.Add(note);
+                if (snapshot.LastSyncNote(account, Now, CultureInfo.CurrentCulture) is string synced) notes.Add(synced);
+                if (snapshot.Incomplete) notes.Add("older mail is still loading");
+                if (account.Standard) notes.Add(account.Kind == Provider.Pop3 ? "drafts and changes stay on this device" : "drafts stay on this device");
             }
-        };
-        if (!account.Sample)
-        {
-            notes.Add(change != null ? "New address to review" : problem != null ? new MailException(problem).Message : state.Offline ? "Offline" : "Connected");
-            if (state.LastSyncNote(account, Now, CultureInfo.CurrentCulture) is string synced) notes.Add(synced);
-            if (state.Incomplete) notes.Add("older mail is still loading");
-            if (account.Standard) notes.Add(account.Kind == Provider.Pop3 ? "drafts and changes stay on this device" : "drafts stay on this device");
+            if (snapshot.Pending > 0) notes.Add(snapshot.Pending == 1 ? "1 change waiting" : $"{snapshot.Pending} changes waiting");
+            if (snapshot.Failed > 0) notes.Add(snapshot.Failed == 1 ? "1 change failed" : $"{snapshot.Failed} changes failed");
+            return string.Join(", ", notes);
         }
-        if (state.Pending > 0) notes.Add(state.Pending == 1 ? "1 change waiting" : $"{state.Pending} changes waiting");
-        if (state.Failed > 0) notes.Add(state.Failed == 1 ? "1 change failed" : $"{state.Failed} changes failed");
 
         var access = new List<UIElement>();
         Button? signIn = account.Sample || account.Kind == null ? null
-            : Action("Sign in again", "Sign in to " + account.Email + " again", () => FindAddress(() => SignInAgain(account)));
-        // A new address is reviewed first. Signing in again follows it.
-        bool signedOut = signIn != null && change == null && problem is "unauthorized" or "denied" or "smtpLogin" or "addressChanged";
-
+            : Action("Sign in again", "Sign in to " + account.Email + " again", () =>
+                connection.IsCurrent(pump, accounts) ? FindAddress(() => SignInAgain(account)) : Task.CompletedTask);
+        bool signedOut = signIn != null && status?.NeedsSignIn == true;
+        var signInNeeded = Theme.Text("Sign-in needed");
+        signInNeeded.VerticalAlignment = VerticalAlignment.Center;
+        signInNeeded.Visibility = Shown(signedOut);
         var urgent = Column(12);
         if (change != null) urgent.Children.Add(AddressReview(account, change));
-        // The line above says why.
-        if (signedOut) urgent.Children.Add(Setting("Sign-in needed", "", signIn!));
-        else if (signIn != null) access.Add(signIn);
+        // Keep the same button in the tree even if it has keyboard focus when sync finishes.
+        if (signedOut) urgent.Children.Add(Line(signInNeeded, signIn!));
+        else if (signIn != null) access.AddRange([signInNeeded, signIn]);
         if (state.LostEdits > 0)
             urgent.Children.Add(Setting(state.LostEdits == 1 ? "One change couldn’t be verified" : $"{state.LostEdits} changes couldn’t be verified",
                 state.LostEdits == 1 ? "The message moved or disappeared." : "Messages moved or disappeared.",
@@ -351,7 +370,8 @@ internal sealed partial class Workspace
         inbox.Children.Add(Setting("Inbox achievements", "Track days with an empty inbox.",
             Action("View", "View inbox achievements for " + account.Email, () => OpenTool(ShowAchievements, account))));
 
-        bool attention = urgent.Children.Count > 0;
+        bool otherAttention = change != null || state.Failed > 0 || state.LostEdits > 0;
+        bool attention = signedOut || otherAttention;
         var content = Column(24);
         if (attention) content.Children.Add(urgent);
         content.Children.Add(inbox);
@@ -361,7 +381,7 @@ internal sealed partial class Workspace
 
         var address = Theme.Text(account.Email);
         address.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
-        var summary = Theme.Text(string.Join(", ", notes), Theme.Secondary);
+        var summary = Theme.Text(Summary(state, status?.Note ?? ""), Theme.Secondary);
         summary.TextWrapping = TextWrapping.Wrap;
         if (attention) summary.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
         var header = Column(2, address, summary);
@@ -377,6 +397,16 @@ internal sealed partial class Workspace
         // The whole row is the heading.
         AutomationProperties.SetName(row, $"{account.Email}, {summary.Text}");
         AutomationProperties.SetHeadingLevel(row, AutomationHeadingLevel.Level3);
+        if (!account.Sample) updates.Add(account.Id, () =>
+        {
+            if (connection.Read(pump, accounts) is not { } next || next == status) return;
+            status = next;
+            summary.Text = Summary(next.State, next.Note);
+            summary.FontWeight = change != null || next.State.Failed > 0 || next.State.LostEdits > 0 || next.NeedsSignIn
+                ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
+            signInNeeded.Visibility = Shown(next.NeedsSignIn);
+            AutomationProperties.SetName(row, $"{account.Email}, {summary.Text}");
+        });
         row.Expanding += (_, _) => mailboxFolds[account.Id] = true;
         row.Collapsed += (_, _) => mailboxFolds[account.Id] = false;
         return row;

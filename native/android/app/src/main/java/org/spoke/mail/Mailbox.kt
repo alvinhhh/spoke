@@ -29,7 +29,7 @@ private inline fun backgroundUpdate(action: () -> Unit): Notice? = try {
     null
 } catch (e: CancellationException) {
     throw e
-} catch (_: RuntimeException) {
+} catch (_: Exception) {
     Notice("Keep Spoke open. Background updates are unavailable.")
 }
 
@@ -88,6 +88,7 @@ internal class Shell(private val host: Host, initialTap: ReminderTap? = null, un
                 mailbox = Mailbox(host, engine, scope, settings, accounts, reminderAccount, ::open).also {
                     if (returnToSettings && reminderAccount == null) it.show(Place.Settings)
                     it.notice = notice ?: scheduling ?: cleanup
+                    it.restoreDeliveryWakes()
                 }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { problem = e.description() }
@@ -344,7 +345,7 @@ internal class Mailbox(
         visible = true
         updateDraftView()
         try {
-            launch { sync.run() }
+            launch { sync.run { filter } }
             alerts?.refresh()
             watch()
         } finally {
@@ -362,9 +363,12 @@ internal class Mailbox(
 
     /** Notices changes made by syncing, background work or another window. */
     private suspend fun watch() {
-        if (watchedVersion == null) watchedVersion = page?.version ?: 0
-        while (true) {
+        if (watchedVersion == null) {
+            watchedVersion = page?.version ?: 0
             delay(POLL)
+        }
+        // On return, read changes made while the window was stopped before waiting for another poll.
+        while (true) {
             // A day can have ended. Sample mail has no sync that would notice.
             if (now() / 60 != minute / 60) { minute = now(); records.refresh(); alerts?.refresh() }
             try {
@@ -393,6 +397,7 @@ internal class Mailbox(
                 problem = null
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { problem = e.code }
+            delay(POLL)
         }
     }
 
@@ -2026,6 +2031,15 @@ internal class Mailbox(
     }
     private fun scheduleWake(due: Long? = null) {
         backgroundUpdate { host.schedule(sample, due) }?.let { backgroundNotice = it }
+    }
+    /** A process can stop after saving the queue but before WorkManager persists the wake. */
+    fun restoreDeliveryWakes() {
+        if (sample || accounts.isEmpty()) return
+        host.scope.launch {
+            backgroundUpdate {
+                engine.deliverySchedule().values.distinct().forEach { host.keepDeliveryWake(it) }
+            }?.let { if (scope.isActive) backgroundNotice = it }
+        }
     }
     private fun expectSend(accountId: String, due: Long) {
         if (!sample) sync.expect(accountId, due)

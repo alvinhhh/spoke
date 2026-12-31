@@ -3,11 +3,20 @@ package org.spoke.mail
 import android.app.Application
 import android.content.ContentResolver
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.SystemClock
 import androidx.core.content.edit
 import androidx.work.*
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -50,6 +59,7 @@ internal interface Host {
     val scope: CoroutineScope
     val auth: Authorization
     val resolver: ContentResolver
+    val networkAvailable: Flow<Boolean> get() = emptyFlow()
     suspend fun engine(sample: Boolean): Engine
     fun alerts(sample: Boolean, engine: Engine): ReminderAlerts? = null
     suspend fun settings(): Settings
@@ -65,6 +75,33 @@ internal interface Host {
     fun elapsedMillis(): Long = elapsed() * 1000
 }
 
+internal fun Context.validatedNetwork(): Flow<Boolean> = callbackFlow {
+    val manager = getSystemService(ConnectivityManager::class.java) ?: run { close(); return@callbackFlow }
+    val callback = object : ConnectivityManager.NetworkCallback() {
+        private var active: Network? = null
+        override fun onAvailable(network: Network) { active = network }
+        override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+            if (active == network) trySend(capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
+        }
+        override fun onLost(network: Network) {
+            if (active == network) { active = null; trySend(false) }
+        }
+    }
+    try {
+        trySend(manager.getNetworkCapabilities(manager.activeNetwork)
+            ?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true)
+        manager.registerDefaultNetworkCallback(callback)
+    } catch (_: RuntimeException) {
+        // A missing callback must not interrupt ordinary timed checks.
+        close()
+        return@callbackFlow
+    }
+    awaitClose {
+        try { manager.unregisterNetworkCallback(callback) }
+        catch (_: RuntimeException) { /* The connectivity service can release it first. */ }
+    }
+}.distinctUntilChanged()
+
 internal class Spoke : Application(), Host {
     // Android also constructs Application inside an isolated service. Keep all
     // mailbox initialization lazy and refuse to open a store in that process.
@@ -73,6 +110,7 @@ internal class Spoke : Application(), Host {
         Authorization(Vault(this, false), mapOf(Provider.gmail to Google(this), Provider.graph to Microsoft(this)), scope)
     }
     override val resolver: ContentResolver get() = contentResolver
+    override val networkAvailable = validatedNetwork().flowOn(Dispatchers.IO)
     private val writer by lazy {
         if (supportsDeviceWriting && !android.os.Process.isIsolated()) {
             val files = WriterModels(this)
@@ -145,7 +183,8 @@ internal class Spoke : Application(), Host {
 
     private fun enqueueWake(due: Long) = WorkManager.getInstance(this).enqueueUniqueWork(
         "${name(false)}-$due", ExistingWorkPolicy.KEEP,
-        OneTimeWorkRequestBuilder<MailWorker>().setInitialDelay((due - now()).coerceAtLeast(0), TimeUnit.SECONDS)
+        OneTimeWorkRequestBuilder<MailWorker>().setInputData(workDataOf(WAKE_AT to due))
+            .setInitialDelay((due - now()).coerceAtLeast(0), TimeUnit.SECONDS)
             .setConstraints(Constraints(requiredNetworkType = NetworkType.CONNECTED)).build())
 
     override suspend fun keepDeliveryWake(due: Long) {
@@ -168,6 +207,7 @@ internal class Spoke : Application(), Host {
 }
 
 private const val LOCAL_ALERTS = "follow-up-live"
+private const val WAKE_AT = "wakeAt"
 private val supportsAlerts get() = BuildConfig.BUILD_TYPE != "probe" && BuildConfig.BUILD_TYPE != "benchmark"
 
 class ReminderWorker(context: Context, parameters: WorkerParameters) : CoroutineWorker(context, parameters) {
@@ -188,8 +228,9 @@ class MailWorker(context: Context, parameters: WorkerParameters) : CoroutineWork
     override suspend fun doWork(): Result {
         val host = applicationContext as Host
         return try {
-            val again = host.catchUp(inputData.getBoolean("sample", false))
-            if (again && runAttemptCount < 3) Result.retry() else Result.success()
+            val wakeAt = inputData.getLong(WAKE_AT, 0)
+            val again = host.catchUp(inputData.getBoolean("sample", false), wakeAt)
+            if (again && (runAttemptCount < 3 || wakeAt > host.now())) Result.retry() else Result.success()
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) { if (runAttemptCount < 3) Result.retry() else Result.failure() }
     }
@@ -199,44 +240,58 @@ class MailWorker(context: Context, parameters: WorkerParameters) : CoroutineWork
 private val NEEDS_PERSON = setOf("unauthorized", "denied", "unregistered", "wrongAccount", "otherAccount", "addressChanged", "appPassword", "serverDenied", "certificate")
 
 /** One background pass over a store. Returns whether trying again soon could help. */
-internal suspend fun Host.catchUp(sample: Boolean): Boolean {
+internal suspend fun Host.catchUp(sample: Boolean, wakeAt: Long = 0): Boolean {
     // Old one-time jobs can outlive cancellation of the periodic job. Never redirect them to live mail.
     if (sample) return false
     val engine = engine(false)
     engine.accountsForStore(false)
     val alerts = alerts(false, engine)
-    return try { catchUpMail(engine, alerts) } finally { alerts?.reconcile() }
+    return try { catchUpMail(engine, alerts, wakeAt) } finally { alerts?.reconcile() }
 }
 
 // A provider pause can outlast every retry of the original job. The engine
 // also excludes sends that need confirmation or a new SMTP password.
-private suspend fun Host.keepDeliveryWakes(engine: Engine): Boolean {
+private suspend fun Host.keepDeliveryWakes(engine: Engine, wakeAt: Long): Boolean {
     val times = engine.deliverySchedule().values
     val now = now()
-    times.filter { it > now }.distinct().forEach { keepDeliveryWake(it) }
-    return times.any { it <= now }
+    // If the wall clock moved back, KEEP cannot replace the worker that is still running.
+    // Retry that worker for its own deadline and persist any other future wakes before returning.
+    times.filter { it > now && it != wakeAt }.distinct().forEach { keepDeliveryWake(it) }
+    return times.any { it <= now || it == wakeAt }
 }
 
-private suspend fun Host.catchUpMail(engine: Engine, alerts: ReminderAlerts?): Boolean {
+private suspend fun Host.catchUpMail(engine: Engine, alerts: ReminderAlerts?, wakeAt: Long): Boolean {
     engine.tick()
     var again = !auth.settle(engine)
-    for (account in engine.accountsForStore(false)) {
+    val accounts = engine.accountsForStore(false)
+    val due = if (accounts.size > 1 && engine.windows.subscriptionCount.value == 0) {
+        try { engine.deliverySchedule().filterValues { it <= now() }.keys }
+        catch (_: MailError) { emptySet() }
+    } else emptySet()
+    for (account in accounts.sortedByDescending { it.id in due }) {
         if (engine.windows.subscriptionCount.value > 0) {
             engine.windows.emit(Unit)
             // Leaving the window can cancel a send before it reaches the server.
             // Keep the worker's bounded retry until the foreground attempt settles.
-            return keepDeliveryWakes(engine) || again || engine.outbox().any { it.state == "sending" }
+            return keepDeliveryWakes(engine, wakeAt) || again || engine.outbox().any { it.state == "sending" }
         }
         try {
             alerts.syncPass(account.id) {
                 // Each call sends one message at most, and only a plain sync leaves enough time for large files.
-                repeat(engine.outbox(account.id).count { it.state == "queued" && it.due <= now() }) { auth.refresh(engine, account) }
+                repeat(engine.outbox(account.id).count { it.state == "queued" && !it.needsSignIn && it.due <= now() }) {
+                    auth.refresh(engine, account)
+                }
                 auth.refresh(engine, account, background = true)
             }
+        }
+        catch (e: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            again = true
         }
         catch (e: MailError) { if (e.code !in NEEDS_PERSON) again = true }
     }
     if (!again && engine.accounts().isEmpty()) unschedule(false)
-    else keepDeliveryWakes(engine)
+    // A deadline can pass while checking a later mailbox, after its owner's turn has ended.
+    else if (keepDeliveryWakes(engine, wakeAt)) again = true
     return again
 }

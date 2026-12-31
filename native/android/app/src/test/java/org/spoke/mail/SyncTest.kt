@@ -1,7 +1,15 @@
 package org.spoke.mail
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -9,6 +17,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.*
@@ -25,6 +34,153 @@ class SyncTest {
         return Sync(host, host.engine, { host.fake.accounts }) {}
     }
     private fun TestScope.advance(seconds: Long) { advanceTimeBy(seconds * 1000); runCurrent() }
+
+    private fun TestHost.addOutlook() = account.copy(id = "office", provider = Provider.graph,
+        email = "office@example.org").also {
+        fake.accounts += it
+        ledger.microsoft.secrets[it.id] = "test-office"
+        microsoft.kept += "test-office"
+    }
+
+    private fun TestScope.withNetwork(states: MutableStateFlow<Boolean>) =
+        object : TestHost(backgroundScope, StandardTestDispatcher(testScheduler), { currentTime / 1000 }) {
+            override val networkAvailable = states
+        }
+
+    @Test fun outlookRefreshesAtLaunchWhileOpenAndOnReturnWithoutDuplicatingTheLaunch() = runTest {
+        val host = testHost()
+        host.addOutlook()
+        host.fake.sync = { starts += currentTime / 1000; SyncResult(false, 0) }
+        val runner = Sync(host, host.engine, { host.fake.accounts }) {}
+        var visible = launch { runner.run() }
+        runCurrent()
+        runner.resume(); runCurrent()
+        advance(31)
+        assertEquals(listOf(0L, 15L, 30L), starts)
+        advance(5)
+        runner.resume(); runner.resume(); runCurrent()
+        assertEquals(listOf(0L, 15L, 30L, 36L), starts)
+        visible.cancelAndJoin()
+        advance(20)
+        assertEquals(4, starts.size)
+        visible = launch { runner.run() }
+        runCurrent()
+        assertEquals(listOf(0L, 15L, 30L, 36L, 56L), starts)
+        assertNull(host.microsoft.asked)
+        visible.cancelAndJoin()
+    }
+
+    @Test fun queuedImportYieldsToTheNextMailboxAndManualRefreshStartsWithTheSelection() = runTest {
+        val host = testHost()
+        host.fake.accounts += account
+        val office = host.addOutlook()
+        val order = mutableListOf<String>()
+        var importing = true
+        host.fake.sync = { id ->
+            order += id
+            SyncResult(more = importing && id == account.id, changed = 0)
+        }
+        val runner = Sync(host, host.engine, { host.fake.accounts }) {}
+        var selected: String? = null
+        val visible = launch { runner.run { selected } }
+        runCurrent()
+        assertEquals(listOf(account.id, office.id), order)
+        importing = false
+        advance(Sync.MORE)
+        assertEquals(listOf(account.id, office.id, account.id), order)
+        selected = office.id
+        runner.refresh(); runCurrent()
+        assertEquals(listOf(office.id, account.id), order.takeLast(2))
+        assertFalse(runner.refreshing)
+        visible.cancelAndJoin()
+    }
+
+    @Test fun aValidatedConnectionRestoresOfflineMailOnceEvenIfTheWindowWasStopped() = runTest {
+        val network = MutableStateFlow(false)
+        val host = withNetwork(network)
+        val runner = sync(host) {
+            if (!network.value) throw MailError("offline")
+            SyncResult(false, 0)
+        }
+        var visible = launch { runner.run() }
+        advance(3)
+        network.value = true; runCurrent()
+        assertEquals(listOf(0L, 3L), starts)
+        assertNull(runner.health.getValue(account.id).problem)
+        assertFalse(runner.refreshing)
+        network.value = false; runCurrent()
+        runner.refresh(); runCurrent()
+        assertEquals("offline", runner.health.getValue(account.id).problem)
+        visible.cancelAndJoin()
+        assertEquals(0, network.subscriptionCount.value)
+        network.value = true
+        advance(3)
+        visible = launch { runner.run() }
+        runCurrent()
+        assertEquals(listOf(0L, 3L, 3L, 6L), starts)
+        assertNull(runner.health.getValue(account.id).problem)
+        visible.cancelAndJoin()
+    }
+
+    @Test fun recoveryAndResumeRespectBothProviderAndLocalReadDeadlines() = runTest {
+        val network = MutableStateFlow(true)
+        val host = withNetwork(network)
+        host.addOutlook()
+        host.fake.sync = {
+            starts += currentTime / 1000
+            if (starts.size == 1) {
+                host.fake.retryAfter = NOW + 25
+                throw MailError("rateLimited")
+            }
+            host.fake.retryAfter = null
+            if (starts.size == 2) SyncResult(true, 1, incomplete = true, resumeAt = NOW + 75)
+            else SyncResult(false, 0)
+        }
+        val runner = Sync(host, host.engine, { host.fake.accounts }) {}
+        var visible = launch { runner.run() }
+        advance(10)
+        network.value = false; runCurrent()
+        network.value = true; runCurrent()
+        runner.resume(); runner.refresh(); runCurrent()
+        advance(15)
+        assertEquals(listOf(0L, 25L), starts)
+        advance(10)
+        runner.resume(); runCurrent()
+        network.value = false; runCurrent()
+        network.value = true; runCurrent()
+        visible.cancelAndJoin()
+        visible = launch { runner.run() }
+        advance(40)
+        assertEquals(listOf(0L, 25L, 75L), starts)
+        visible.cancelAndJoin()
+    }
+
+    @Test fun providerCancellationDoesNotStopOtherMailboxesOrSwallowWindowCancellation() = runTest {
+        val host = testHost()
+        val office = host.addOutlook()
+        host.fake.accounts += account
+        host.microsoft.beforeSilent = { throw CancellationException("provider canceled") }
+        val order = mutableListOf<String>()
+        host.fake.sync = { id -> order += id; SyncResult(false, 0) }
+        val runner = Sync(host, host.engine, { host.fake.accounts }) {}
+        val visible = launch { runner.run() }
+        runCurrent()
+        assertEquals(listOf(account.id), order)
+        assertEquals("cancelled", runner.health.getValue(office.id).problem)
+        host.microsoft.beforeSilent = {}
+        runner.refresh(); runCurrent()
+        assertEquals(listOf(account.id, office.id, account.id), order)
+        assertNull(runner.health.getValue(office.id).problem)
+        val waiting = CompletableDeferred<Unit>()
+        host.microsoft.beforeSilent = { waiting.await() }
+        runner.refresh(); runCurrent()
+        assertTrue(runner.refreshing)
+        visible.cancelAndJoin()
+        waiting.complete(Unit)
+        advance(120)
+        assertFalse(runner.refreshing)
+        assertEquals(3, order.size)
+    }
 
     @Test fun syncsAtOnceThenEveryMinuteWhileVisible() = runTest {
         val sync = sync(testHost())
@@ -370,6 +526,132 @@ class SyncTest {
         assertEquals(listOf(0L, 10L, 15L), starts)
         assertEquals(setOf("unknown", "work"), host.fake.outbox.keys)
         visible.cancelAndJoin()
+    }
+
+    @Test fun aScheduledReplySurvivesClosingItsWindowAndALateWakeInAFreshProcess() = runTest {
+        val host = testHost()
+        host.fake.install(sample = false)
+        host.ledger.microsoft.secrets["work"] = "test-work"
+        host.microsoft.kept += "test-work"
+        val window = CoroutineScope(backgroundScope.coroutineContext + SupervisorJob(backgroundScope.coroutineContext.job))
+        val vm = Mailbox(host, host.engine, window, Settings(), host.fake.accounts.toList()) {}
+        val visible = window.launch { vm.foreground() }
+        vm.open(ThreadKey("work", "quote")); runCurrent()
+        vm.compose("work", Mode.reply); runCurrent()
+        val due = NOW + 300
+        requireNotNull(vm.editor).edit { copy(body = "Please use the corrected price.", sendAt = due) }
+        vm.send(); runCurrent()
+        val item = host.fake.outbox.values.single()
+        assertEquals(due, item.due)
+        assertTrue(due in host.scheduled)
+        window.cancel()
+        visible.join()
+        assertEquals(0, host.engine.windows.subscriptionCount.value)
+
+        // Restore just the stored records, without any window, timer, or in-memory sync state.
+        advance(310)
+        val restarted = object : TestHost(backgroundScope, StandardTestDispatcher(testScheduler), { currentTime / 1000 }) {
+            override fun elapsed() = 2L
+        }
+        restarted.fake.accounts += host.fake.accounts
+        restarted.fake.outbox.putAll(host.fake.outbox)
+        restarted.ledger.microsoft.secrets["work"] = "test-work"
+        restarted.microsoft.kept += "test-work"
+        val deliveries = mutableListOf<String>()
+        restarted.fake.sync = { id ->
+            if (id == item.accountId && restarted.now() >= item.due && restarted.fake.outbox.remove(item.draftId) != null)
+                deliveries += item.draftId
+            SyncResult(false, 0)
+        }
+        assertFalse(restarted.catchUp(false, due))
+        assertTrue(restarted.fake.outbox.isEmpty())
+        assertFalse(restarted.catchUp(false, due))
+        assertEquals(listOf(item.draftId), deliveries)
+        assertEquals(1, host.fake.operations("queue").size)
+        assertTrue(restarted.fake.operations("queue").isEmpty())
+    }
+
+    @Test fun aTimedOutMailboxDoesNotStrandItsDeliveryOrBlockOtherBackgroundChecks() = runTest {
+        val host = testHost()
+        val office = host.addOutlook()
+        host.fake.accounts += account
+        val item = Outbox(office.id, "a", "Proof", NOW, "queued", "one")
+        host.fake.outbox[item.draftId] = item
+        host.microsoft.beforeSilent = { withTimeout(100) { awaitCancellation() } }
+        val calls = mutableListOf<String>()
+        host.fake.sync = { id ->
+            calls += id
+            if (id == office.id) host.fake.outbox.remove(item.draftId)
+            SyncResult(false, 0)
+        }
+        assertTrue(host.catchUp(false, item.due))
+        assertEquals(listOf(account.id), calls)
+        assertEquals(item, host.fake.outbox[item.draftId])
+        host.microsoft.beforeSilent = {}
+        assertFalse(host.catchUp(false, item.due))
+        assertTrue(host.fake.outbox.isEmpty())
+        assertEquals(1, host.fake.operations("sync").size)
+        assertTrue(host.fake.operations("queue").isEmpty())
+    }
+
+    @Test fun reopeningRestoresUniqueEligibleWakesEvenIfTheWindowClosesImmediately() = runTest {
+        val host = testHost()
+        host.fake.accounts += account
+        val office = host.addOutlook()
+        val item = Outbox(account.id, "a", "Proof", NOW + 90, "queued", "one")
+        host.fake.outbox["a"] = item
+        host.fake.outbox["b"] = item.copy(accountId = office.id, draftId = "b", ticket = "two")
+        host.fake.outbox["c"] = item.copy(draftId = "c", state = "uncertain", due = NOW)
+        val window = CoroutineScope(backgroundScope.coroutineContext + SupervisorJob(backgroundScope.coroutineContext.job))
+        val vm = Mailbox(host, host.engine, window, Settings(), host.fake.accounts.toList()) {}
+        vm.restoreDeliveryWakes()
+        window.cancel()
+        runCurrent()
+        assertEquals(listOf(item.due), host.scheduled)
+        assertTrue(host.fake.operations("sync").isEmpty() && host.fake.operations("queue").isEmpty())
+    }
+
+    @Test fun aWorkerKeepsItsOwnEarlyWakeAndSchedulesOtherDeadlines() = runTest {
+        val host = testHost()
+        host.fake.accounts += account
+        val office = host.addOutlook()
+        val item = Outbox(office.id, "a", "Proof", NOW + 60, "queued", "one")
+        host.fake.outbox[item.draftId] = item
+        host.fake.outbox["b"] = item.copy(accountId = account.id, draftId = "b", due = NOW + 600)
+        assertTrue(host.catchUp(false, item.due))
+        assertEquals(listOf(NOW + 600), host.scheduled)
+        assertTrue(host.fake.operations("sync").isEmpty())
+        host.fake.calls.clear()
+        val calls = mutableListOf<String>()
+        host.fake.sync = { id ->
+            calls += id
+            if (id == office.id) host.fake.outbox.remove(item.draftId)
+            SyncResult(false, 0)
+        }
+        advance(60)
+        assertFalse(host.catchUp(false, item.due))
+        assertEquals(office.id, calls.first())
+        assertEquals(setOf("b"), host.fake.outbox.keys)
+        assertEquals(1, host.fake.operations("sync").size)
+    }
+
+    @Test fun aDeadlineCrossedDuringAnotherMailboxesPullRequiresAFollowUpWake() = runTest {
+        var seconds = 0L
+        val host = TestHost(backgroundScope, StandardTestDispatcher(testScheduler)) { seconds }
+        host.fake.accounts += account
+        val office = host.addOutlook()
+        val item = Outbox(account.id, "a", "Proof", NOW + 4, "queued", "one")
+        host.fake.outbox[item.draftId] = item
+        host.fake.sync = { id ->
+            if (id == office.id) seconds += 6
+            if (id == account.id && host.now() >= item.due) host.fake.outbox.remove(item.draftId)
+            SyncResult(false, 0)
+        }
+        assertTrue(host.catchUp(false))
+        assertEquals(item, host.fake.outbox[item.draftId])
+        assertFalse(host.catchUp(false))
+        assertTrue(host.fake.outbox.isEmpty())
+        assertEquals(1, host.fake.operations("sync").size)
     }
 
     @Test fun backgroundWorkMakesOneLongerCallPerMailbox() = runTest {

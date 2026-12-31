@@ -4,8 +4,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -22,6 +25,7 @@ internal class Sync(
 ) {
     companion object {
         const val IDLE = 60L
+        private const val OUTLOOK = 15L
         const val MORE = 5L
         const val LONGEST = 300L
         const val PAGES = 3
@@ -30,6 +34,8 @@ internal class Sync(
     private class Turn {
         var due = 0L
         var blockedUntil = 0L
+        var readAfter = 0L
+        var lastSuccess: Long? = null
         var requested = false
         var failures = 0
         val mail = mutableSetOf<Long>()
@@ -38,6 +44,7 @@ internal class Sync(
     }
     private val turns = mutableMapOf<String, Turn>()
     private val wake = Channel<Unit>(Channel.CONFLATED)
+    private var online: Boolean? = null
     private fun turn(id: String) = turns.getOrPut(id) { Turn() }
     private val connected get() = accounts().filterNot { it.sample }
 
@@ -55,8 +62,25 @@ internal class Sync(
         if (connected.isEmpty()) return
         refreshing = true; hurry()
     }
-    private fun hurry() {
-        turns.values.forEach { it.requested = true; it.due = 0; it.failures = 0 }
+    /** A paused Activity can resume without ever leaving STARTED. Avoid two pulls at launch. */
+    fun resume() {
+        val now = host.elapsed()
+        var ready = false
+        for (turn in turns.values) {
+            val last = turn.lastSuccess ?: continue
+            if (turn.failures == 0 && now - last >= MORE && turn.readAfter <= now && turn.due > now) {
+                turn.due = 0
+                ready = true
+            }
+        }
+        if (ready) wake.trySend(Unit)
+    }
+    private fun hurry(reconnected: Boolean = false) {
+        for ((id, turn) in turns) {
+            if (reconnected && (turn.readAfter > host.elapsed() ||
+                    turn.failures != 0 && health[id]?.problem !in setOf("offline", "cancelled"))) continue
+            turn.requested = true; turn.due = 0; turn.failures = 0
+        }
         wake.trySend(Unit)
     }
     /** Brings a mailbox's next sync forward to when its queued mail goes out. */
@@ -79,15 +103,22 @@ internal class Sync(
         return try { engine.deliverySchedule() } catch (_: MailError) { emptyMap() }
     }
 
-    suspend fun run() = coroutineScope {
-        turns.values.forEach { if (it.failures == 0) it.due = 0 }
-        // The network can be back long before a pause after failures ends.
-        launch { engine.windows.collect { hurry() } }
+    suspend fun run(preferred: () -> String? = { null }) = coroutineScope {
+        turns.values.forEach { if (it.failures == 0 && it.readAfter <= host.elapsed()) it.due = 0 }
+        launch(start = CoroutineStart.UNDISPATCHED) { engine.windows.collect { hurry() } }
+        launch {
+            host.networkAvailable.collect { available ->
+                if (available && online == false) hurry(reconnected = true)
+                online = available
+            }
+        }
         try {
             while (true) {
                 // Reserve active passes and give each mailbox at most one priority turn per sweep.
                 val sweep = Sweep(savedDeadlines())
-                for (account in connected) {
+                val first = preferred()
+                val order = if (first == null) connected else connected.sortedByDescending { it.id == first }
+                for (account in order) {
                     if (account.id in sweep.reserved || turn(account.id).next > host.elapsed()) continue
                     deliverDue(sweep)
                     if (account.id in sweep.reserved || connected.none { it.id == account.id }) continue
@@ -95,7 +126,9 @@ internal class Sync(
                     alerts.syncPass(account.id) { pass(account, sweep) }
                     sweep.reserved -= account.id
                 }
-                refreshing = false
+                // A pull-to-refresh during a request still owns the follow-up pass.
+                if (refreshing && connected.none { turn(it.id).run { requested && next <= host.elapsed() } })
+                    refreshing = false
                 val next = connected.minOfOrNull { turn(it.id).next - host.elapsed() } ?: IDLE
                 withTimeoutOrNull(next.coerceIn(1, LONGEST) * 1000) { wake.receive() }
             }
@@ -127,13 +160,20 @@ internal class Sync(
             if (page > 1) {
                 deliverDue(sweep)
                 if (connected.none { it.id == account.id }) return
+                // Do not keep importing older pages while another mailbox is ready for its first.
+                if (connected.any { it.id !in sweep.reserved && turn(it.id).next <= host.elapsed() }) break
             }
             try {
                 // Mail can go out or a draft can be refused before the rest of the sync fails.
                 val part = try { host.auth.refresh(engine, account) } finally { changed() }
                 result = part
-                if (!part.more) break
-            } catch (e: CancellationException) { throw e }
+                if (!part.more || part.resumeAt != null) break
+            } catch (e: CancellationException) {
+                // A provider can cancel its own request while this window is still active.
+                currentCoroutineContext().ensureActive()
+                problem = "cancelled"
+                break
+            }
             catch (e: Exception) { problem = e.code; break }
         }
         if (connected.none { it.id == account.id }) return
@@ -144,6 +184,8 @@ internal class Sync(
         val wall = host.now()
         val retry = ((status?.retryAfter ?: 0) - wall).coerceAtLeast(0)
         val resumeAt = result?.resumeAt
+        turn.readAfter = if (resumeAt == null) 0L else now + (resumeAt - wall).coerceAtLeast(1)
+        if (problem == null) turn.lastSuccess = now
         val pause = when {
             // A reconnect may have arrived while the previous pull was in flight.
             turn.requested -> 0L
@@ -154,8 +196,9 @@ internal class Sync(
             }
             problem != null -> (IDLE shl (turn.failures - 1).coerceAtMost(4)).coerceAtMost(LONGEST)
             // The local read budget only changes the next routine pull. Sends can still wake it.
-            resumeAt != null -> (resumeAt - wall).coerceAtLeast(1)
+            resumeAt != null -> turn.readAfter - now
             result?.more == true -> MORE
+            account.provider == Provider.graph -> OUTLOOK
             else -> IDLE
         }
         turn.blockedUntil = now + retry

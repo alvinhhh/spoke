@@ -62,6 +62,11 @@ class MainActivity : ComponentActivity() {
         ReminderTap.read(this, intent)?.let(shell::openReminder)
     }
 
+    override fun onResume() {
+        super.onResume()
+        shell.mailbox?.sync?.resume()
+    }
+
     override fun onStop() { shell.flush(); super.onStop() }
 }
 

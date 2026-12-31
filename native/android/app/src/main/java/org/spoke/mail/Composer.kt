@@ -376,11 +376,10 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     editor.deviceWriter?.let { DeviceComposer(editor, it, clock) }
     editor.writer?.let { EndpointComposer(editor, it, clock) }
     editor.pairedWriter?.let { PairingComposer(editor, it, clock, vm.now(), editor::stopWriting) }
-    val note = "Mail leaves from this device. It can be late if the device is offline or Android delays it."
     if (scheduling && !editor.recoveryPending) TimeSheet(if (draft.sendAt == null) "Send later" else "Change send time",
         laterTimes(clock.at(vm.now())), vm.now(), { scheduling = false },
         draft.sendAt?.let { "Remove send time" to { editor.edit { copy(sendAt = null) } } },
-        current = draft.sendAt, summary = note) { editor.edit { copy(sendAt = it) } }
+        current = draft.sendAt, summary = listOf(SEND_TIME_NOTE)) { editor.edit { copy(sendAt = it) } }
     if (reminding && !editor.recoveryPending) TimeSheet("Remind me if no one replies", reminderTimes(clock.at(draft.sendAt ?: vm.now())), vm.now(), { reminding = false },
         draft.remindAt?.let { "Remove reminder" to { editor.edit { copy(remindAt = null) } } },
         "A reply cancels the reminder after the next sync.") { editor.edit { copy(remindAt = it) } }

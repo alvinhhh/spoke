@@ -6,6 +6,40 @@ import XCTest
 
 @MainActor
 final class InboxFlowTests: XCTestCase {
+    func testSendLaterShowsTheAliasAndMailboxEvenOnANarrowPhone() {
+        let sender = ComposerIdentity(accountId: "work", label: "maya@northwind.example",
+                                      name: "Maya", address: "support@northwind.example")
+        XCTAssertEqual(sender.senderDescription, "support@northwind.example through maya@northwind.example")
+        func height(_ address: String, _ size: DynamicTypeSize) -> CGFloat {
+            let picker = TimeSheet(title: "Send later", explanation: "", sender: address,
+                                   options: [], earliest: .now, current: nil, removeTitle: "Remove time") { _ in }
+            let view = picker.fromLine.font(.callout).dynamicTypeSize(size)
+            return UIHostingController(rootView: view).sizeThatFits(in: CGSize(width: 273, height: 2000)).height
+        }
+        for size: DynamicTypeSize in [.large, .accessibility3] {
+            XCTAssertGreaterThan(height(sender.senderDescription, size), height(sender.address, size))
+        }
+    }
+
+    func testOpenSentLeavesAnEmptyOutboxInTheSameMailbox() async throws {
+        try await withInbox { mail, _ in
+            mail.navigate(.inbox, account: "work")
+            try await self.settle(mail)
+            mail.open(self.quote, showMobile: true)
+            try await self.settle(mail)
+            mail.sheet = .outbox
+            XCTAssertFalse(mail.canOpenSentFromOutbox)
+            await mail.refreshOutbox()
+            XCTAssertTrue(mail.canOpenSentFromOutbox)
+            mail.openSentFromOutbox(account: "work")
+            try await self.settle(mail)
+            XCTAssertNil(mail.sheet)
+            XCTAssertFalse(mail.mobileThread)
+            XCTAssertEqual(mail.folder, .sent)
+            XCTAssertEqual(mail.accountId, "work")
+        }
+    }
+
     func testAnUpcomingSendCanRequestAnEarlierBackgroundRefresh() {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let soon = now.addingTimeInterval(90)

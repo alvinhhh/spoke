@@ -2121,6 +2121,7 @@ private struct ComposerContent: View {
             TimeSheet(
                 title: "Send later",
                 explanation: "Confirm with Schedule in the draft. \(MailQueue.schedulingNote)",
+                sender: host.identities.first { $0.accountId == draft.accountId }?.senderDescription,
                 options: TimeOption.sending(now: now),
                 earliest: now.addingTimeInterval(60),
                 current: sendDate,

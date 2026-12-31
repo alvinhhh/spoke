@@ -37,7 +37,7 @@ The device where you schedule a message keeps it in **Outbox**. You can change t
 - **Windows** — Leave Spoke open. You can minimize the window. Closing the app stops delivery until you reopen it.
 - **iPhone and Android** — Spoke requests background time for queued mail. The phone can delay or skip that request. Open Spoke on the sending device if the message is overdue.
 
-If the provider stops responding after submission, check **Sent** before sending another copy. Spoke looks for the original in that account and holds the message if it cannot confirm the outcome.
+If the connection drops during a send, check **Sent** before sending another copy. In an empty **Outbox**, **Open Sent** takes you there in the same mailbox. Spoke holds any message whose delivery it cannot confirm.
 
 For a deadline that has to hold while the device is off, schedule the message in the provider's own app. Gmail's [message](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/send) and [draft](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.drafts/send) send methods take no scheduled time. Exchange has a [deferred send property](https://learn.microsoft.com/en-us/office/client-developer/outlook/mapi/pidtagdeferredsendtime-canonical-property). [Microsoft Graph's send response](https://learn.microsoft.com/en-us/graph/api/user-sendmail) only confirms acceptance. Spoke can't use that response to verify Outlook will wait until the requested time.
 

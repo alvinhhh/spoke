@@ -1,7 +1,12 @@
 package org.spoke.mail
 
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.test.core.app.ActivityScenario
@@ -10,7 +15,10 @@ import androidx.work.NetworkType
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import org.junit.Assert.*
@@ -37,6 +45,152 @@ class DeliveryWakeScreenTest {
         microsoft.kept += "test-work"
     }
 
+    @Config(qualifiers = "w320dp-h640dp-night-mdpi")
+    @Test fun emptyOutboxOpensSentForTheCurrentAccountOrAllAtLargeText() {
+        RuntimeEnvironment.setFontScale(2f)
+        val host = connected()
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            lateinit var vm: Mailbox
+            activity.onActivity {
+                vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!
+                vm.toggleUnread()
+            }
+            for (account in listOf("personal", null)) {
+                activity.onActivity { vm.narrow(account); vm.show(Place.Outbox) }
+                rule.onNode(hasText("Nothing waiting to send") and isHeading()).assertIsDisplayed()
+                val action = rule.onNodeWithText("Open Sent").assertIsDisplayed().assertHasClickAction().assertHeightIsAtLeast(48.dp)
+                assertEquals(action.getUnclippedBoundsInRoot(), action.getBoundsInRoot())
+                action.performTouchInput { click() }
+                rule.waitForIdle()
+                assertEquals(Place.Mail, vm.place)
+                assertEquals(Folder.sent, vm.folder)
+                assertEquals(account, vm.filter)
+                assertFalse(vm.unreadOnly)
+                rule.onNodeWithText("Open Sent").assertDoesNotExist()
+            }
+            assertTrue(host.fake.operations("queue").isEmpty())
+            assertTrue(host.fake.operations("rescheduleSend").isEmpty())
+            assertTrue(host.fake.operations("cancelSend").isEmpty())
+        }
+    }
+
+    @Test fun aFailedOutboxReadCanRetryAndOpenPersonalSentWhileWorkHasQueuedMail() {
+        val host = connected()
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            lateinit var vm: Mailbox
+            activity.onActivity {
+                vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!
+                host.fake.failures["mailboxOverview"] = "storage"
+                vm.show(Place.Outbox)
+            }
+            val action = rule.onNodeWithText("Open Sent")
+            action.assertDoesNotExist()
+            rule.onNodeWithText("Nothing waiting to send").assertDoesNotExist()
+            host.fake.failures.clear()
+            rule.onNodeWithText("Try again").performClick()
+            val tap = action.assertIsDisplayed().fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+            activity.onActivity {
+                vm.narrow("personal")
+                tap()
+                assertEquals(Place.Outbox, vm.place)
+                host.fake.outbox[lateReply.draftId] = lateReply
+                vm.loadBoxes()
+            }
+            rule.onNodeWithText("Nothing waiting to send").assertIsDisplayed()
+            rule.onNodeWithText(lateReply.subject).assertDoesNotExist()
+            action.assertIsDisplayed().performClick()
+            rule.waitForIdle()
+            assertEquals(Place.Mail, vm.place)
+            assertEquals(Folder.sent, vm.folder)
+            assertEquals("personal", vm.filter)
+            activity.onActivity {
+                vm.narrow(null)
+                vm.show(Place.Outbox)
+                tap()
+                assertEquals(Place.Outbox, vm.place)
+            }
+            rule.onNodeWithText(lateReply.subject).assertIsDisplayed()
+            action.assertDoesNotExist()
+            assertEquals(lateReply, host.fake.outbox.values.single())
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun refreshingAnEmptyOutboxKeepsTheSameQuietActionUntilTheAccountChanges() = runTest {
+        val host = testHost()
+        host.fake.install()
+        val vm = Mailbox(host, host.engine, backgroundScope, host.settings, host.fake.accounts.toList()) {}
+        vm.show(Place.Outbox)
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            activity.onActivity {
+                it.setContent {
+                    SpokeTheme {
+                        val clock = rememberClock()
+                        LazyColumn { outbox(vm, clock) }
+                    }
+                }
+            }
+            val action = rule.onNodeWithText("Open Sent")
+            val empty = rule.onNodeWithText("Nothing waiting to send")
+            action.assertDoesNotExist()
+            empty.assertDoesNotExist()
+            runCurrent()
+            val original = action.assertIsEnabled().fetchSemanticsNode()
+            val tap = original.config[SemanticsActions.OnClick].action!!
+            repeat(2) {
+                vm.loadBoxes()
+                tap()
+                assertEquals(Place.Outbox, vm.place)
+                rule.mainClock.advanceTimeBy(500)
+                empty.assertIsDisplayed()
+                assertEquals(original.id, action.assertIsNotEnabled().fetchSemanticsNode().id)
+                rule.onNodeWithContentDescription("Loading Outbox").assertDoesNotExist()
+                rule.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.LiveRegion)).assertCountEquals(0)
+                runCurrent()
+                action.assertIsEnabled()
+            }
+            vm.loadBoxes()
+            vm.narrow("personal")
+            action.assertDoesNotExist()
+            empty.assertDoesNotExist()
+            runCurrent()
+            action.assertIsEnabled()
+            host.fake.failures["mailboxOverview"] = "storage"
+            vm.loadBoxes(); runCurrent()
+            action.assertDoesNotExist()
+            empty.assertDoesNotExist()
+        }
+    }
+
+    @Test fun aQueryOrAnOpenThreadInvalidatesTheEmptyOutboxAction() {
+        connected()
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            lateinit var vm: Mailbox
+            activity.onActivity {
+                vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!
+                vm.show(Place.Outbox)
+            }
+            val action = rule.onNodeWithText("Open Sent")
+            fun checkHidden(change: () -> Unit) {
+                val tap = action.assertIsDisplayed().fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+                activity.onActivity {
+                    change()
+                    tap()
+                    assertEquals(Place.Outbox, vm.place)
+                }
+                action.assertDoesNotExist()
+                activity.onActivity { vm.show(Place.Outbox) }
+            }
+            checkHidden { vm.openSearch() }
+            checkHidden { vm.search("proof", 0) }
+            checkHidden { vm.open(ThreadKey("work", "quote")) }
+            action.assertIsDisplayed()
+        }
+    }
+
     @Test fun anOverdueReplyExplainsRetryBeforeOpeningChangeTime() {
         val host = connected()
         val reply = lateReply.copy(doneAfterSend = true, toPreview = "maya@paper.example")
@@ -60,6 +214,12 @@ class DeliveryWakeScreenTest {
             assertEquals(reply, host.fake.outbox.values.single())
             rule.onNodeWithText("Overdue", substring = true).assertIsDisplayed()
             retryNote.assertIsDisplayed()
+            rule.onNodeWithText("Change time").performClick()
+            val due = rule.onNodeWithText("Was due", substring = true).assertIsDisplayed()
+            val note = rule.onNode(hasText("this device", substring = true) and hasText("Android", substring = true))
+                .assert(hasText("offline", substring = true) and hasText("delay", substring = true)).assertIsDisplayed()
+            assertTrue(due.getBoundsInRoot().bottom <= note.getBoundsInRoot().top)
+            rule.onNodeWithText("Pick a date and time").performScrollTo().assertIsDisplayed()
             assertTrue(host.fake.operations("queue").isEmpty())
             assertTrue(host.fake.operations("rescheduleSend").isEmpty())
             assertTrue(host.fake.operations("cancelSend").isEmpty())

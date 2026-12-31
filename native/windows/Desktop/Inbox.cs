@@ -744,14 +744,14 @@ internal sealed partial class Workspace
         Arrange();
     }
 
-    private async Task Go(Location next)
+    private async Task Go(Location next, Func<bool>? current = null)
     {
-        if (!await Leave()) return;
+        if (!await Leave(current) || current?.Invoke() == false) return;
         Select(next);
         await Load(reset: true, focus: true);
     }
 
-    private Task Go(View view) => Go(Places.First(p => p.View == view && p.Kind == Kind.Mail));
+    private Task Go(View view, Func<bool>? current = null) => Go(Places.First(p => p.View == view && p.Kind == Kind.Mail), current);
     private Task Go(Kind kind) => Go(Places.First(p => p.Kind == kind));
 
     private async Task ShowMailbox(string? id)

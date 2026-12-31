@@ -9,6 +9,7 @@ enum ComposerSheet: Identifiable {
 struct TimeSheet: View {
     let title: String
     let explanation: String
+    let sender: String?
     let options: [TimeOption]
     let earliest: Date
     let current: Date?
@@ -26,6 +27,7 @@ struct TimeSheet: View {
     init(
         title: String,
         explanation: String,
+        sender: String? = nil,
         options: [TimeOption],
         earliest: Date,
         current: Date?,
@@ -35,6 +37,7 @@ struct TimeSheet: View {
     ) {
         self.title = title
         self.explanation = explanation
+        self.sender = sender
         self.options = options
         let minute = Self.minute(earliest)
         self.earliest = minute < earliest ? minute.addingTimeInterval(60) : minute
@@ -44,6 +47,16 @@ struct TimeSheet: View {
         self.onChoose = onChoose
         let fallback = options.first?.date ?? earliest.addingTimeInterval(3_600)
         _customDate = State(initialValue: Self.minute(current ?? fallback))
+    }
+
+    @ViewBuilder var fromLine: some View {
+        if let sender {
+            // An alias and its mailbox must never truncate into one address.
+            Text(verbatim: "From " + sender)
+                .mailAddressLayout()
+                .foregroundStyle(MailColor.ink)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     #if os(macOS)
@@ -73,7 +86,8 @@ struct TimeSheet: View {
                 if let problem {
                     Text(problem).fontWeight(.medium).foregroundStyle(MailColor.ink)
                 }
-                Text(explanation).foregroundStyle(MailColor.secondary)
+                fromLine
+                Text(verbatim: explanation).foregroundStyle(MailColor.secondary)
             }
             .font(.system(size: 11.5))
             .fixedSize(horizontal: false, vertical: true)
@@ -110,7 +124,8 @@ struct TimeSheet: View {
     #else
     var body: some View {
         ComposerSheetFrame(title: title, header: { EmptyView() }) {
-            Text(explanation)
+            fromLine.font(.callout)
+            Text(verbatim: explanation)
                 .font(.callout)
                 .foregroundStyle(MailColor.secondary)
                 .fixedSize(horizontal: false, vertical: true)

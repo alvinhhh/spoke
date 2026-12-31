@@ -1,6 +1,15 @@
 namespace Spoke;
 
-public enum InboxEmptyAction { None, Done, Snoozed, ShowInbox, ClearFilters, TryRelated, TryShorter }
+public enum InboxEmptyAction { None, Done, Snoozed, ShowInbox, ClearFilters, TryRelated, TryShorter, OpenSent }
+
+// A draft may still be saving when the user changes folders or accounts.
+public sealed record EmptyOutbox(long Generation, string? AccountId)
+{
+    public View Destination => View.Sent;
+
+    public static EmptyOutbox? Offer(bool loaded, bool hasRows, string query, SearchSession results, string? accountId) =>
+        loaded && !hasRows && query == "" ? new(results.Generation, accountId) : null;
+}
 
 // The store chooses the phrase. Keep it tied to the empty search that offered it.
 public sealed record ShorterSearch(string Source, string Query, long Generation, long Selection)

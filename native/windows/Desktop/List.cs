@@ -147,6 +147,7 @@ internal sealed partial class Workspace
             notes.Children.Add(note);
         }
         inboxLink = Action("", FollowEmptyLink, quiet: true);
+        inboxLink.AllowFocusWhenDisabled = true;
         inboxLink.Visibility = Visibility.Collapsed;
         notes.Children.Insert(1, inboxLink);
 
@@ -583,6 +584,9 @@ internal sealed partial class Workspace
             ? null : results.RestoreSelection(selection, restore);
         if (focus) results.RequestFocus(searching, windowInput);
         if (reset) _ = Run(LoadSearches);
+        // A routine reload of this Outbox must not move focus back to the
+        // folder menu. Keep the last result until its replacement is ready.
+        if (inboxAction == InboxEmptyAction.OpenSent) inboxLink.IsEnabled = false;
         var source = pages.Start();
         var query = Query;
         bool Current() => pages.Active(source) && results.Matches(mail, accounts, AccountId, Query);
@@ -876,6 +880,9 @@ internal sealed partial class Workspace
     private bool ShowingInboxCoverage => coverageResult is { Place: var location } && location == Inbox &&
         place == Inbox && Query == "" && !closing && results.Matches(mail, accounts, AccountId, Query);
 
+    private EmptyOutbox? SentLink => EmptyOutbox.Offer(
+        place.Kind == Kind.Outbox && coverageResult?.Place == place, Rows.Any(), Query, results, AccountId);
+
     private void RefreshInboxCoverage()
     {
         if (ShowingInboxCoverage) ShowCoverage(Kind.Mail, coverageResult!.Value.Page);
@@ -886,12 +893,14 @@ internal sealed partial class Workspace
         bool Empty() => !closing && !Rows.Any() && results.Matches(mail, accounts, AccountId, Query);
         bool Current(ShorterSearch offer) => MailShown && listPane.Visibility == Visibility.Visible &&
             dialog == null && providerSearch == null && shorterSearch == offer && offer.Current(Query, results, composing);
-        if (!Empty()) return Task.CompletedTask;
+        if (!inboxLink.IsEnabled || !Empty()) return Task.CompletedTask;
         return inboxAction switch
         {
             InboxEmptyAction.Done when ShowingInboxCoverage => Go(View.Archive),
             InboxEmptyAction.Snoozed when ShowingInboxCoverage => Go(View.Snoozed),
             InboxEmptyAction.ShowInbox when place == UnreadInbox && Query == "" => Go(Inbox),
+            InboxEmptyAction.OpenSent when SentLink is { } link =>
+                Go(link.Destination, () => Empty() && SentLink == link),
             InboxEmptyAction.TryRelated when !composing && Query != "" && !SearchFilters.Parse(Query).Related =>
                 Find(SearchFilters.ToggleRelated(Query), edit: true),
             InboxEmptyAction.TryShorter when shorterSearch is { } offer && Current(offer) =>
@@ -913,6 +922,7 @@ internal sealed partial class Workspace
         {
             var action = InboxEmptyAction.None;
             ShorterSearch? offer = null;
+            if (kind == Kind.Outbox && SentLink != null) action = InboxEmptyAction.OpenSent;
             if (kind == Kind.Mail && !Rows.Any())
             {
                 offer = ShorterSearch.Offer(page, Query, results, local: !append && providerSearch == null);
@@ -928,6 +938,7 @@ internal sealed partial class Workspace
     private void ShowCoverage(string text, InboxEmptyAction action = InboxEmptyAction.None, ShorterSearch? offer = null)
     {
         SetNote(coverage, text);
+        if (!inboxLink.IsEnabled) inboxLink.IsEnabled = true;
         if (inboxAction == action && shorterSearch == offer) return;
         inboxAction = action;
         shorterSearch = offer;
@@ -946,6 +957,7 @@ internal sealed partial class Workspace
                 InboxEmptyAction.Done => "Go to Done",
                 InboxEmptyAction.Snoozed => "View Snoozed",
                 InboxEmptyAction.ShowInbox => "Show Inbox",
+                InboxEmptyAction.OpenSent => "Open Sent",
                 InboxEmptyAction.ClearFilters => "Clear filters",
                 InboxEmptyAction.TryRelated => "Try related results",
                 InboxEmptyAction.TryShorter => offer!.Label,

@@ -12,9 +12,31 @@ internal static class InboxEmptyStateTests
     public static async Task Run()
     {
         Pages();
+        await OpenSentFromOutbox();
         await Confirmation();
         await Leaving();
         await Syncing();
+    }
+
+    private static async Task OpenSentFromOutbox()
+    {
+        await using var mail = new Mail(new Script());
+        Account[] accounts = [Work, Home];
+        var results = new SearchSession();
+        foreach (string? account in new string?[] { Work.Id, Home.Id, null })
+        {
+            results.Select(mail, accounts, account, "");
+            EmptyOutbox? Offer(bool loaded = true, bool hasRows = false, string query = "") =>
+                EmptyOutbox.Offer(loaded, hasRows, query, results, account);
+
+            var link = Offer();
+            That(link is { Destination: View.Sent } && link.AccountId == account,
+                "Open Sent keeps the selected account or All accounts");
+            That(Offer(loaded: false) == null && Offer(hasRows: true) == null && Offer(query: "is:unread") == null,
+                "Loading, failed, populated and filtered lists cannot offer Open Sent");
+            results.Select(mail, accounts, account, "", reset: true);
+            That(Offer() != link, "Leaving and returning while saving a draft invalidates the original link");
+        }
     }
 
     private static void Pages()

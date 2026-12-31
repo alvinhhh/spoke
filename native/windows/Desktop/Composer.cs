@@ -1632,6 +1632,9 @@ internal sealed partial class Workspace
             fields.Children.Insert(0, choices);
             if (!canRemove && current is long due)
                 fields.Children.Insert(0, Theme.Text($"Scheduled for {When(due)}", Theme.Secondary));
+            var hint = Theme.Text("Spoke can send while minimized. Sending pauses if you quit Spoke or this PC sleeps or goes offline.", Theme.Secondary);
+            hint.TextWrapping = TextWrapping.Wrap;
+            fields.Children.Add(hint);
         }
         var problem = Theme.Text("", Theme.Secondary);
         problem.Visibility = Visibility.Collapsed;

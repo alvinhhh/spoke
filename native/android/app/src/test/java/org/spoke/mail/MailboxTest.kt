@@ -1296,6 +1296,33 @@ class MailboxTest {
         assertEquals(2, host.fake.operations("mailboxOverview").size)
     }
 
+    @Test fun anEmptyOutboxNeedsTheLatestOverviewToFinishSuccessfully() = runTest {
+        val io = GatedDispatcher().apply { holding = true }
+        val host = TestHost(backgroundScope, io) { 0 }
+        val vm = open(host)
+        assertFalse(vm.outboxLoaded)
+        io.resume(); runCurrent()
+        assertTrue(vm.outboxLoaded)
+        assertTrue(vm.outbox.isEmpty())
+
+        io.holding = true
+        vm.show(Place.Outbox)
+        assertFalse(vm.outboxLoaded)
+        runCurrent()
+        vm.loadBoxes() // Another change arrived while the first empty result was in flight.
+        io.step(); runCurrent()
+        assertFalse(vm.outboxLoaded)
+        host.fake.failures["mailboxOverview"] = "storage"
+        io.resume(); runCurrent()
+        assertEquals("storage", vm.boxProblem)
+        assertFalse(vm.outboxLoaded)
+
+        host.fake.failures.clear()
+        vm.loadBoxes(); runCurrent()
+        assertTrue(vm.outboxLoaded)
+        assertNull(vm.boxProblem)
+    }
+
     @Test fun aFailedContinuationKeepsThePreviousDraftsOutboxAndWarningsTogether() = runTest {
         val host = testHost()
         host.fake.drafts["old"] = Draft("old", "work", revision = 1)

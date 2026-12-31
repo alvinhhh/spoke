@@ -311,7 +311,7 @@ private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean) {
                 EmptyResult(title) {
                     val shorter = vm.shorterSearch(page)
                     if (shorter != null) {
-                        EmptyAction(shorter.text, shorter.action)
+                        EmptyAction(shorter.text, onClick = shorter.action)
                     } else {
                         if (page.canTryRelated && !vm.searchTokens.openQuote && !vm.searchTokens.pending) {
                             EmptyAction("Try related results") {
@@ -367,17 +367,18 @@ private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean) {
                 if (retry && !hasRecovery && !vm.sync.refreshing && vm.accounts.none {
                     (vm.filter == null || it.id == vm.filter) &&
                         vm.sync.health[it.id]?.refreshProblem in setOf("unregistered", "rateLimited")
-                }) EmptyAction("Refresh", vm::refresh)
+                }) EmptyAction("Refresh", onClick = vm::refresh)
             }
             else -> Unit
         }
     }
 }
 
-@Composable private fun EmptyResult(title: String, detail: String? = null, confirmed: Boolean = false, content: @Composable () -> Unit) {
+@Composable internal fun EmptyResult(title: String, detail: String? = null, confirmed: Boolean = false,
+                                    announce: Boolean = true, content: @Composable () -> Unit) {
     val colors = MaterialTheme.colorScheme
     val type = MaterialTheme.typography
-    Column(Modifier.fillMaxWidth().padding(horizontal = ListEdge, vertical = Edge).semantics { liveRegion = LiveRegionMode.Polite },
+    Column(Modifier.fillMaxWidth().padding(horizontal = ListEdge, vertical = Edge).semantics { if (announce) liveRegion = LiveRegionMode.Polite },
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (confirmed) Icon(Icons.Outlined.CheckCircle, null, Modifier.size(32.dp), colors.primary)
         Text(title, Modifier.semantics { heading() }, color = colors.onSurface,
@@ -387,9 +388,9 @@ private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean) {
     }
 }
 
-@Composable private fun EmptyAction(label: String, onClick: () -> Unit) {
+@Composable internal fun EmptyAction(label: String, enabled: Boolean = true, onClick: () -> Unit) {
     val width = if (LocalDensity.current.fontScale >= 1.3f) Modifier.fillMaxWidth() else Modifier
-    FilledTonalButton(onClick, width.heightIn(min = 48.dp)) {
+    FilledTonalButton(onClick, width.heightIn(min = 48.dp), enabled = enabled) {
         Text(label, width, textAlign = TextAlign.Center)
     }
 }

@@ -1506,6 +1506,8 @@ internal class Mailbox(
 
     var drafts by mutableStateOf(emptyList<DraftRow>()); private set
     var outbox by mutableStateOf(emptyList<Outbox>()); private set
+    /** An empty list is meaningful only after the latest overview has succeeded. */
+    var outboxLoaded by mutableStateOf(false); private set
     val shownDrafts get() = drafts.filter { filter == null || it.accountId == filter }
     val shownOutbox get() = outbox.filter { filter == null || it.accountId == filter }
     /** Messages in any mailbox that will not go out without a decision. */
@@ -1559,6 +1561,7 @@ internal class Mailbox(
     }
 
     fun loadBoxes() {
+        outboxLoaded = false
         boxesChanged = true
         if (boxes?.isActive == true) return
         boxes = scope.launch {
@@ -1590,6 +1593,7 @@ internal class Mailbox(
                     sendNotices.reconcile(outbox)
                     issues = overview.delivery
                     boxProblem = null
+                    outboxLoaded = true
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) { ensureActive(); boxProblem = e.code }
             }

@@ -66,6 +66,45 @@ final class FinishEditingTests: XCTestCase {
 
     // MARK: Outbox
 
+    func testEmptyOutboxCanOpenSentInTheSelectedAccountOrAllAccounts() async throws {
+        try await withMail { mail, _ in
+            for scope: String? in ["work", "personal", nil] {
+                mail.navigate(.inbox, account: scope, search: "proof")
+                await self.wait { !mail.fetching }
+                mail.sheet = .outbox
+                XCTAssertFalse(mail.canOpenSentFromOutbox)
+                await mail.refreshOutbox()
+                XCTAssertTrue(mail.canOpenSentFromOutbox)
+                mail.openSentFromOutbox(account: scope)
+                XCTAssertNil(mail.sheet)
+                XCTAssertEqual(mail.folder, .sent)
+                XCTAssertEqual(mail.accountId, scope)
+                XCTAssertTrue(mail.query.isEmpty)
+                await self.wait { !mail.fetching }
+            }
+        }
+    }
+
+    func testOpenSentIgnoresAnOldAccountOrANewQueueEntry() async throws {
+        try await withMail { mail, _ in
+            mail.accountId = "work"
+            mail.sheet = .outbox
+            await mail.refreshOutbox()
+            XCTAssertTrue(mail.canOpenSentFromOutbox)
+            mail.accountId = "personal"
+            XCTAssertFalse(mail.canOpenSentFromOutbox)
+            await mail.refreshOutbox()
+            mail.openSentFromOutbox(account: "work")
+            XCTAssertEqual(mail.sheet, .outbox)
+            XCTAssertEqual(mail.accountId, "personal")
+            mail.outbox = [MailQueue(draftId: "due", accountId: "personal", subject: "Trip",
+                                     state: "queued", ticket: "due", due: 1234)]
+            mail.openSentFromOutbox(account: "personal")
+            XCTAssertEqual(mail.sheet, .outbox)
+            XCTAssertFalse(mail.canOpenSentFromOutbox)
+        }
+    }
+
     func testEmptyOutboxRequiresAReadOnEveryVisitAndAfterFailure() async throws {
         try await withMail { mail, _ in
             mail.sheet = .outbox
@@ -117,6 +156,7 @@ final class FinishEditingTests: XCTestCase {
             await mail.refreshOutbox()
             XCTAssertEqual(mail.outboxPlaceholder, .loaded)
             XCTAssertFalse(mail.showingSavedOutbox)
+            XCTAssertFalse(mail.canOpenSentFromOutbox)
         }
     }
 
@@ -135,6 +175,7 @@ final class FinishEditingTests: XCTestCase {
                 XCTFail("Expected cancellation before applying the overview")
             } catch is CancellationError {}
             XCTAssertEqual(mail.outboxPlaceholder, .failed)
+            XCTAssertFalse(mail.canOpenSentFromOutbox)
             await mail.refreshOutbox()
             XCTAssertEqual(mail.outboxPlaceholder, .loaded)
         }

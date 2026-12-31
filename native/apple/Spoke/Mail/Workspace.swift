@@ -174,6 +174,7 @@ final class Workspace {
     var accountId: String? {
         didSet {
             guard accountId != oldValue else { return }
+            if sheet == .outbox { outboxLoad = .loading }
             resetOnlineSearch()
             invalidateDraftVisit()
             discardGeneration &+= 1

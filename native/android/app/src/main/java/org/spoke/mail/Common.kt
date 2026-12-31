@@ -391,13 +391,13 @@ internal val CellInset = Modifier.fillMaxWidth().padding(horizontal = Edge - 12.
 }
 
 /**
- * Offers a few likely times, then any date and time. [summary] says what is set now.
+ * Offers a few likely times, then any date and time. [summary] appears above the choices.
  * [earliest] is read when a picked time is set, and refuses one before it.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable internal fun TimeSheet(title: String, options: List<TimeOption>, now: Long, dismiss: () -> Unit,
                                    clear: Pair<String, () -> Unit>? = null, note: String? = null, current: Long? = null,
-                                   summary: String? = null, earliest: (() -> Long)? = null, choose: (Long) -> Unit) {
+                                   summary: List<String> = emptyList(), earliest: (() -> Long)? = null, choose: (Long) -> Unit) {
     val clock = rememberClock()
     val soonest = remember { clock.at(now).plusHours(1) }
     // Changing a time starts from the one that is already set, however near it is.
@@ -408,7 +408,7 @@ internal val CellInset = Modifier.fillMaxWidth().padding(horizontal = Edge - 12.
     val date = day
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     if (!custom) Sheet(dismiss, title) { leave ->
-        if (summary != null) Text(summary, Modifier.padding(horizontal = Edge).padding(bottom = 8.dp),
+        for (line in summary) Text(line, Modifier.padding(horizontal = Edge).padding(bottom = 8.dp),
             style = MaterialTheme.typography.bodyMedium, color = quiet)
         options.forEach { option ->
             Line(option.title, detail = clock.full(option.at)) { leave { choose(option.at) } }

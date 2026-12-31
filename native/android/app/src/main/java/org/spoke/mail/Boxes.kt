@@ -215,6 +215,7 @@ internal val Outbox.toLine: String? get() = addressLine("To", toPreview)
 internal val Outbox.fromLine: String? get() = addressLine("From", fromPreview)
 
 internal const val SIGN_IN_TO_SEND = "Sign in again to send"
+internal const val SEND_TIME_NOTE = "Mail goes out from this device. It may be late if you’re offline or Android delays it."
 
 // A scheduled send can fall between minute marks. Give it a full minute from its deadline.
 private fun Outbox.overdue(now: Long, clock: Clock) = clock.mailDate(due) != null && now >= due + 60
@@ -245,7 +246,7 @@ internal fun Outbox.status(now: Long, clock: Clock, uncertain: Boolean) = if (un
 
 internal fun LazyListScope.outbox(vm: Mailbox, clock: Clock) {
     val waiting = vm.shownOutbox
-    if (waiting.isEmpty() && vm.boxProblem == null) item("empty") { Empty("Nothing waiting to send") }
+    if (waiting.isEmpty() && vm.boxProblem == null) item("empty") { EmptyOutbox(vm) }
     val labels = waiting.map { it.actionLabel }
     val counts = labels.groupingBy { it }.eachCount()
     // A new time brings a new ticket. The row stays the same one, and keeps focus.
@@ -253,6 +254,25 @@ internal fun LazyListScope.outbox(vm: Mailbox, clock: Clock) {
         val label = labels[index]
         val position = if (counts.getValue(label) > 1) "${index + 1} of ${waiting.size}" else null
         OutboxItem(vm, item, clock, label, position, Modifier.animateItem())
+    }
+}
+
+@Composable private fun EmptyOutbox(vm: Mailbox) {
+    val account = vm.filter
+    fun current() = vm.place == Place.Outbox && vm.filter == account && !vm.searching &&
+        vm.query.isEmpty() && vm.opened == null && vm.selected == null
+    if (!current()) return
+    key(vm, account) {
+        // Another account's queued mail can cause frequent refreshes. Keep this empty view in place.
+        val ready = vm.outboxLoaded
+        var shown by remember { mutableStateOf(false) }
+        if (ready) SideEffect { shown = true }
+        if (!ready && !shown) Waiting("Loading Outbox")
+        else EmptyResult("Nothing waiting to send", announce = false) {
+            EmptyAction("Open Sent", enabled = ready) {
+                if (current() && vm.outboxLoaded && vm.shownOutbox.isEmpty()) vm.goTo(MailCommand.Sent)
+            }
+        }
     }
 }
 
@@ -322,7 +342,7 @@ private val Outbox.actionLabel: String
             else -> "Was due ${clock.full(item.due)}"
         }
         TimeSheet("Change send time", queuedTimes(due, clock.at(start)), start, { choosing = null }, current = item.due,
-            summary = summary, earliest = { vm.now() + SEND_LEAD }) {
+            summary = listOfNotNull(summary, SEND_TIME_NOTE), earliest = { vm.now() + SEND_LEAD }) {
             choosing = null
             if (current()) vm.reschedule(item, it)
         }

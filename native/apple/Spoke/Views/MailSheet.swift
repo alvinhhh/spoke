@@ -79,6 +79,18 @@ extension Workspace {
     var showingSavedOutbox: Bool {
         outboxLoad == .failed && !visibleOutbox.isEmpty
     }
+
+    var canOpenSentFromOutbox: Bool {
+        sheet == .outbox && outboxThread == nil && replyListAccount == nil && outboxPlaceholder == .loaded
+            && editor == nil && pendingEditor == nil && afterSheet == nil && !working
+    }
+
+    func openSentFromOutbox(account: String?) {
+        guard canOpenSentFromOutbox, account == accountId,
+              account == nil || accounts.contains(where: { $0.id == account }) else { return }
+        sheet = nil
+        navigate(.sent, account: account)
+    }
 }
 
 struct MailSheet: View {
@@ -205,7 +217,16 @@ struct MailSheet: View {
                     Button("Try again") { queueAttempt += 1 }
                 }
             case .loaded:
-                ContentUnavailableView(model.outboxThread == nil ? "Outbox is empty" : "No pending replies", systemImage: "tray.and.arrow.up")
+                ContentUnavailableView {
+                    Label(model.outboxThread == nil ? "Outbox is empty" : "No pending replies", systemImage: "tray.and.arrow.up")
+                } actions: {
+                    if model.canOpenSentFromOutbox {
+                        Button("Open Sent") { [account = model.accountId] in
+                            model.openSentFromOutbox(account: account)
+                        }
+                        .outboxIdentifier("openSent")
+                    }
+                }
             case nil:
                 // Keep the footer at its natural height. SheetFrame otherwise
                 // gives it half the available space, clipping the send controls.

@@ -515,21 +515,42 @@ internal static class ContractTests
         }));
         That(status is { Offline: true, Failed: 1, Pending: 2 } && status.RetryAfter == now + 60 && status.LastSyncedAt == completed,
             "A later failure keeps the last successful sync alongside the retry and counts");
+        var archive = Wire.Decode<MailStatus>(Wire.Encode(new
+        {
+            ok = true, data = new { inboxCheckedAt = completed, lastSyncedAt = now }
+        }));
+        That(archive.InboxCheckedAt == completed && archive.LastSyncedAt == now, "Inbox and mailbox times decode separately");
+        var importing = Wire.Decode<MailStatus>(Wire.Encode(new
+        {
+            ok = true, data = new { incomplete = true, inboxCheckedAt = completed, lastSyncedAt = (long?)null }
+        }));
         foreach (var culture in new[] { CultureInfo.GetCultureInfo("en-US"), CultureInfo.GetCultureInfo("de-DE") })
         {
             var expected = "Last synced " + yesterday.ToString("g", culture);
             That(status.LastSyncNote(Work, now, culture) == expected && status.LastSyncNote(Work, completed, culture) == expected,
                 "Local date and time distinguish yesterday at 17:00 from today");
+            var inbox = "Inbox checked " + yesterday.ToString("g", culture);
+            That(archive.LastSyncNote(Work, now, culture) == inbox, "A later Archive sync keeps the earlier Inbox check");
+            That(importing is { Incomplete: true, LastSyncedAt: null } && importing.LastSyncNote(Home, completed, culture) == inbox,
+                "A fresh Inbox check is visible during a partial import");
         }
         var region = CultureInfo.InvariantCulture;
-        That(status.LastSyncNote(Aliased, now, region) == null, "No sync time for sample mail");
+        That(archive.LastSyncNote(Aliased, now, region) == null, "No sync time for sample mail");
+        var fallback = "Last synced " + yesterday.ToString("g", region);
         foreach (long invalid in new[] { long.MinValue, -1L, 0L, now + 1, long.MaxValue })
+        {
             That((status with { LastSyncedAt = invalid }).LastSyncNote(Work, now, region) == null, "Ignore invalid sync times");
+            That((status with { InboxCheckedAt = invalid }).LastSyncNote(Work, now, region) == fallback, "Ignore invalid Inbox times");
+            That((importing with { InboxCheckedAt = invalid }).LastSyncNote(Home, now, region) == null, "No usable time during import");
+        }
         That((status with { LastSyncedAt = long.MaxValue }).LastSyncNote(Work, long.MaxValue, region) == null, "Outside the calendar");
-        foreach (var json in new[] { """{"ok":true,"data":{}}""", """{"ok":true,"data":{"lastSyncedAt":null}}""" })
+        That((status with { InboxCheckedAt = long.MaxValue }).LastSyncNote(Work, long.MaxValue, region) == fallback,
+            "An Inbox time outside the calendar still allows the last sync");
+        foreach (var json in new[] { """{"ok":true,"data":{}}""", """{"ok":true,"data":{"lastSyncedAt":null,"inboxCheckedAt":null}}""" })
         {
             var missing = Wire.Decode<MailStatus>(json);
-            That(missing.LastSyncedAt == null && missing.LastSyncNote(Work, now, region) == null, "Older or never synced");
+            That(missing is { LastSyncedAt: null, InboxCheckedAt: null } && missing.LastSyncNote(Work, now, region) == null,
+                "Older or never synced");
         }
         return Task.CompletedTask;
     }

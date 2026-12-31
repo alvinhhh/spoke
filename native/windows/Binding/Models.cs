@@ -236,12 +236,17 @@ public sealed class GoogleTokens
     public required long ExpiresAt { get; init; }
 }
 public sealed record MailStatus(int Failed, bool Incomplete, bool LocalAI, bool Offline, int Pending, long? RetryAfter, int LostEdits = 0, string? OutgoingError = null,
-    AddressChange? AddressChange = null, long? LastSyncedAt = null)
+    AddressChange? AddressChange = null, long? LastSyncedAt = null, long? InboxCheckedAt = null)
 {
     public string? LastSyncNote(Account account, long now, CultureInfo culture)
     {
-        if (account.Sample || LastSyncedAt is not long at || at <= 0 || at > now) return null;
-        return Timeline.Local(at, culture) is DateTime local ? "Last synced " + local.ToString("g", culture) : null;
+        if (account.Sample) return null;
+        string? Note(long? timestamp, string label)
+        {
+            if (timestamp is not long at || at <= 0 || at > now) return null;
+            return Timeline.Local(at, culture) is DateTime local ? label + local.ToString("g", culture) : null;
+        }
+        return Note(InboxCheckedAt, "Inbox checked ") ?? Note(LastSyncedAt, "Last synced ");
     }
 }
 // A verified sign-in found another primary address for the same account. It waits here until the user confirms it or it expires.

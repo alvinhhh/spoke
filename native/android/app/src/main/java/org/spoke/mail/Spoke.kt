@@ -272,14 +272,15 @@ private suspend fun Host.wakeWindow(engine: Engine, wakeAt: Long): Boolean {
 }
 
 private suspend fun Host.catchUpMail(engine: Engine, alerts: ReminderAlerts?, wakeAt: Long): Boolean {
-    engine.tick()
-    var again = !auth.settle(engine)
+    // A previous worker may still be using the other mailbox's sign-in or download slot.
+    engine.tickIfIdle()
+    var again = !auth.settle(engine, onlyIfIdle = true)
     val accounts = engine.accountsForStore(false)
     val due = if (accounts.size > 1 && engine.windows.subscriptionCount.value == 0) {
-        try { engine.deliverySchedule().filterValues { it <= now() }.keys }
-        catch (_: MailError) { emptySet() }
-    } else emptySet()
-    for (account in accounts.sortedByDescending { it.id in due }) {
+        try { engine.deliverySchedule().filterValues { it <= now() } }
+        catch (_: MailError) { emptyMap() }
+    } else emptyMap()
+    for (account in accounts.sortedBy { due[it.id] ?: Long.MAX_VALUE }) {
         if (engine.windows.subscriptionCount.value > 0) return wakeWindow(engine, wakeAt) || again
         try {
             alerts.syncPass(account.id) {

@@ -941,6 +941,48 @@ class SyncTest {
         assertEquals(1, host.fake.operations("sync").size)
     }
 
+    @Test fun aLaterDueMailboxCannotDelayAnEarlierSendOnReconnect() = runTest {
+        checkOverdueSendOrder(reopen = false)
+    }
+
+    @Test fun reopeningDoesNotPutTwoLaterSendsAheadOfTheOldestDeadline() = runTest {
+        checkOverdueSendOrder(reopen = true)
+    }
+
+    private suspend fun TestScope.checkOverdueSendOrder(reopen: Boolean) {
+        val host = testHost()
+        host.fake.accounts += account
+        val other = account.copy(id = "other", email = "other@example.org")
+        host.fake.accounts += other
+        val office = host.addOutlook()
+        val early = Outbox(office.id, "first", "Proof", NOW + 10, "queued", "one")
+        val later = Outbox(account.id, "second", "Follow-up", NOW + 60, "queued", "two")
+        val last = Outbox(other.id, "third", "Plans", NOW + 80, "queued", "three")
+        for (item in listOf(early, later, last)) host.fake.outbox[item.draftId] = item
+        advance(90)
+        val gate = CompletableDeferred<Unit>()
+        host.google.beforeSilent = { gate.await() }
+        val sent = mutableListOf<String>()
+        host.fake.sync = { id ->
+            host.fake.outbox.values.firstOrNull { it.accountId == id && it.due <= host.now() }?.let {
+                sent += it.ticket
+                host.fake.outbox.remove(it.draftId)
+            }
+            SyncResult(false, 0)
+        }
+        val job = backgroundScope.launch {
+            if (reopen) Sync(host, host.engine, { host.fake.accounts }) {}.run { other.id }
+            else host.catchUp(false, later.due)
+        }
+        runCurrent()
+        assertEquals(listOf("one"), sent)
+        gate.complete(Unit); runCurrent()
+        if (reopen) job.cancelAndJoin() else assertTrue(job.isCompleted)
+        assertEquals(3, sent.size)
+        assertEquals(setOf("one", "two", "three"), sent.toSet())
+        assertTrue(host.fake.outbox.isEmpty())
+    }
+
     @Test fun aDeadlineCrossedDuringAnotherMailboxesPullRequiresAFollowUpWake() = runTest {
         var seconds = 0L
         val host = TestHost(backgroundScope, StandardTestDispatcher(testScheduler)) { seconds }

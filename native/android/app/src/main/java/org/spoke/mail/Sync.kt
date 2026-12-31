@@ -180,10 +180,17 @@ internal class Sync(
         val running = mutableSetOf<String>()
         var occupied = 0
 
-        fun deliveryDue(account: Account): Boolean {
-            val id = account.id
-            val send = if (id in health) health[id]?.status?.nextSendAt else saved[id]
-            return turn(id).mail.any { it <= host.elapsed() } || (send != null && send <= host.now())
+        fun earliestDelivery(ready: List<Account>): Account? {
+            // Compare the time left on each clock. Stored deadlines use wall time, local wakes use elapsed time.
+            val wall = host.now()
+            val elapsed = host.elapsed()
+            fun remaining(account: Account): Long {
+                val id = account.id
+                val send = if (id in health) health[id]?.status?.nextSendAt else saved[id]
+                return minOf(send?.minus(wall) ?: Long.MAX_VALUE,
+                    turn(id).mail.minOrNull()?.minus(elapsed) ?: Long.MAX_VALUE)
+            }
+            return ready.minByOrNull(::remaining)?.takeIf { remaining(it) <= 0 }
         }
 
         suspend fun refresh(account: Account) {
@@ -224,7 +231,7 @@ internal class Sync(
                 val first = preferred()
                 // Start with the selection on open or manual refresh. For subsequent pages,
                 // the oldest deadline wins so another import cannot starve a later mailbox.
-                val account = ready.firstOrNull(window::deliveryDue)
+                val account = window.earliestDelivery(ready)
                     ?: ready.firstOrNull { it.id == first && turn(it.id).due == 0L }
                     ?: ready.minByOrNull { turn(it.id).next }
                 if (account != null) {
@@ -262,9 +269,9 @@ internal class Sync(
             if (page > 1) {
                 // Lend this slot to due mail between pages without restarting the import.
                 while (true) {
-                    val due = connected.firstOrNull {
-                        it.id !in window.running && turn(it.id).next <= host.elapsed() && window.deliveryDue(it)
-                    } ?: break
+                    val due = window.earliestDelivery(connected.filter {
+                        it.id !in window.running && turn(it.id).next <= host.elapsed()
+                    }) ?: break
                     window.refresh(due)
                 }
                 if (connected.none { it.id == account.id }) return

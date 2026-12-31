@@ -486,6 +486,10 @@ internal class Engine internal constructor(
         put("internetId", send.internetId); put("confirmed", true)
     }
     suspend fun tick() = request<Unit>("tick", refresh)
+    /** Background cache pruning must not reserve both refresh slots behind a slow download. */
+    suspend fun tickIfIdle() {
+        refreshes.ifIdle { request<Unit>("tick") }
+    }
     suspend fun changes(since: Long) = request<Changes>("changes") { put("since", since) }
     // A peer may take minutes to approve a request. Leave readers and the
     // edit queue available, including for a cancellation from the same window.

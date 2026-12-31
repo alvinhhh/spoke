@@ -21,9 +21,12 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -349,6 +352,88 @@ class ForegroundRefreshTest {
 
     @Test fun openingDuringABackgroundSignInStillShowsOutlookMail() = runTest {
         checkOutlookRefresh(duringImport = false, workerFirst = true)
+    }
+
+    @Test fun reopeningAfterAnOlderDownloadCannotStrandAnOutlookSend() = runTest {
+        checkOverlappingWakes(download = true)
+    }
+
+    @Test fun reopeningAfterAnOlderSignInCannotStrandAnOutlookSend() = runTest {
+        checkOverlappingWakes(download = false)
+    }
+
+    @Test fun anEarlyWorkerWakeDoesNotBlockReopeningOrSendFutureMail() = runTest {
+        checkOverlappingWakes(download = true, sendDue = false)
+    }
+
+    private suspend fun TestScope.checkOverlappingWakes(download: Boolean, sendDue: Boolean = true) {
+        val host = object : TestHost(backgroundScope, StandardTestDispatcher(testScheduler), { currentTime / 1000 }) {
+            override val networkAvailable = MutableStateFlow(false)
+        }
+        val fake = host.withOutlookSecond()
+        val early = Outbox("work", "first", "Proof", NOW + if (sendDue) 10 else 90, "queued", "one")
+        val later = Outbox("personal", "later", "Follow-up", NOW + 600, "queued", "two")
+        for (item in listOf(early, later)) fake.outbox[item.draftId] = item
+        fake.inboxCheckedAt["work"] = NOW - 600
+        val news = fake.thread(quote).last().copy(id = "delivery", threadId = "proof", at = NOW + 10)
+        fake.sync = { throw MailError("offline") }
+        val vm = Mailbox(host, host.engine, host.scope, host.settings, fake.accounts.toList()) {}
+        val initial = backgroundScope.launch { vm.foreground() }
+        runCurrent()
+        assertEquals(NOW - 600, vm.sync.health.getValue("work").status?.inboxCheckedAt)
+        initial.cancelAndJoin()
+
+        // A periodic worker starts before the send is due. Hold either the sign-in or the
+        // return from the first mailbox's download, with its refresh slot still occupied.
+        val signIn = CompletableDeferred<Unit>()
+        val old = object : CoroutineDispatcher() {
+            var waiting = false
+            var result: Runnable? = null
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                if (waiting) result = block else block.run()
+            }
+        }
+        if (!download) host.google.beforeSilent = { signIn.await() }
+        val sent = mutableListOf<Long>()
+        fake.sync = { id ->
+            if (id == "personal" && old.result == null) old.waiting = download
+            if (id == "work") {
+                if (host.now() >= early.due && fake.outbox.remove(early.draftId) != null) sent += host.now()
+                fake.inboxCheckedAt[id] = host.now()
+                if (fake.messages.none { it.id == news.id }) fake.deliver(news)
+            }
+            SyncResult(false, 1)
+        }
+        host.networkAvailable.value = true
+        val periodic = backgroundScope.launch(old) { host.catchUp(false) }
+        runCurrent()
+        try {
+            assertTrue(periodic.isActive)
+            assertEquals(download, old.result != null)
+            host.ledger.debts = Cleanup(microsoft = true)
+            host.microsoft.kept += "unused"
+            advanceTimeBy(10_000)
+            val wake = backgroundScope.launch { host.catchUp(false, early.due) }
+            runCurrent()
+            val visible = backgroundScope.launch { vm.foreground() }
+            advanceTimeBy(500); runCurrent()
+            assertTrue(periodic.isActive)
+            assertEquals(if (sendDue) listOf(early.due) else emptyList(), sent)
+            assertEquals(NOW + 10, vm.sync.health.getValue("work").status?.inboxCheckedAt)
+            assertTrue(vm.page!!.rows.any { it.key == ThreadKey(news.accountId, news.threadId) })
+            assertEquals(if (sendDue) listOf(later) else listOf(early, later), fake.outbox.values.toList())
+            assertTrue("unused" in host.microsoft.kept)
+            visible.cancelAndJoin()
+            wake.cancelAndJoin()
+        } finally {
+            old.waiting = false
+            old.result?.run()
+            signIn.complete(Unit)
+            runCurrent()
+            periodic.cancelAndJoin()
+        }
+        assertTrue(host.auth.settle(host.engine, onlyIfIdle = true))
+        assertEquals(listOf("test-work"), host.microsoft.kept)
     }
 
     private suspend fun TestScope.checkOutlookRefresh(duringImport: Boolean, workerFirst: Boolean = false) {

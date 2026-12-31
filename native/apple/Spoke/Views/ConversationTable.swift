@@ -67,14 +67,45 @@ struct InboxDay: View {
 struct CoverageNotice: View {
     @Environment(Workspace.self) private var model
     var body: some View {
-        let warning = model.visibleSyncIssue
-        if let message = warning ?? coverageMessage {
+        let issues = model.visibleSyncIssues
+        let warning = issues.first
+        if let message = warning?.message ?? coverageMessage {
             HStack(spacing: 8) {
                 Image(systemName: model.offline ? "wifi.slash" : "arrow.triangle.2.circlepath")
                     .accessibilityHidden(true)
-                Text(message)
-                Spacer()
-                if warning != nil { Button("Accounts") { model.sheet = .options }.buttonStyle(.borderless) }
+                VStack(alignment: .leading, spacing: 2) {
+                    if let warning, model.accountId == nil && model.accounts.count > 1 {
+                        Text(verbatim: warning.account.shortName)
+                            .fontWeight(.medium).lineLimit(1).truncationMode(.middle)
+                    }
+                    Text(verbatim: message)
+                    if let warning, let checked = model.lastSyncNote(warning.account) {
+                        Text(verbatim: checked).font(.caption)
+                    }
+                }
+                Spacer(minLength: 0)
+                if issues.count > 1 {
+                    Menu {
+                        ForEach(issues, id: \.account.id) { issue in
+                            Button { model.openSyncSettings(issue) } label: {
+                                Text(verbatim: issue.account.shortName)
+                                Text(verbatim: issue.message)
+                            }
+                        }
+                    } label: {
+                        Text("Accounts (\(issues.count))")
+                    }
+                    .fixedSize()
+                    .accessibilityLabel("Accounts needing attention, \(issues.count)")
+                } else if let warning {
+                    Button("Accounts") { model.openSyncSettings(warning) }
+                        .buttonStyle(.borderless)
+                        .fixedSize()
+                        .accessibilityLabel("Account settings for \(warning.account.shortName)")
+                        #if os(macOS)
+                        .desktopIdentifier("mail.syncAccount")
+                        #endif
+                }
             }
             .font(.callout).foregroundStyle(MailColor.secondary)
             .padding(.horizontal, 22).padding(.vertical, 9)

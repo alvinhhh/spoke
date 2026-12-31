@@ -128,6 +128,9 @@ final class Workspace {
     var accounts: [MailAccount] = [] {
         didSet {
             syncRecovery.keep(accounts)
+            if let id = syncSettingsAccount, !accounts.contains(where: { $0.id == id }) {
+                syncSettingsAccount = nil
+            }
             if accounts != oldValue, !onlinePages.isEmpty {
                 remoteTask?.cancel()
                 onlineRequest = nil
@@ -307,15 +310,40 @@ final class Workspace {
 
     var addressChanges = [String: AddressChange]()
 
-    var visibleSyncIssue: String? {
+    struct SyncIssue {
+        let account: MailAccount
+        let message: String
+    }
+
+    var visibleSyncIssues: [SyncIssue] {
+        var blocked = [SyncIssue]()
+        var changes = [SyncIssue]()
         for account in accounts where accountId == nil || accountId == account.id {
-            if let issue = syncIssues[account.id] { return issue }
-            if let status = mailFailures[account.id], status.failed > 0 {
-                return status.failed == 1 ? "One change needs attention." : "\(status.failed) changes need attention."
+            let issue = syncIssues[account.id]
+            let offer = addressChanges[account.id]
+            guard let message = AccountAttention.summary(for: account, offer: offer, issue: issue,
+                                                          status: mailFailures[account.id]) else { continue }
+            let warning = SyncIssue(account: account, message: message)
+            // A failed change in another mailbox must not hide a stopped inbox.
+            if issue != nil || offer?.matches(account) == true {
+                blocked.append(warning)
+            } else {
+                changes.append(warning)
             }
         }
-        return nil
+        return blocked + changes
     }
+
+    var visibleSyncIssue: SyncIssue? { visibleSyncIssues.first }
+
+    private(set) var syncSettingsAccount: String?
+
+    func openSyncSettings(_ issue: SyncIssue) {
+        guard sheet == nil, visibleSyncIssues.contains(where: { $0.account == issue.account }) else { return }
+        syncSettingsAccount = issue.account.id
+        sheet = .accounts
+    }
+
     var syncing = false
     var ticking = false
     enum ProviderSearch { case idle, searching, partial, interrupted }
@@ -441,6 +469,7 @@ final class Workspace {
             invalidateDraftVisit()
             sheetGeneration &+= 1
             if sheet != .drafts { draftLocation = nil }
+            if sheet != .accounts { syncSettingsAccount = nil }
             if sheet == nil { offerSendNotice() }
             if oldValue == .related { relatedThread = nil }
             if oldValue == .label { filing = nil }

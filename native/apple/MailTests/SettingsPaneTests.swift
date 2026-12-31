@@ -81,6 +81,68 @@ final class SettingsPaneTests: XCTestCase {
         XCTAssertEqual(mail.sheet, .options)
     }
 
+    func testInboxWarningOpensAccountsFromTheCombinedInbox() async throws {
+        let mail = Workspace()
+        mail.accounts = [account("one"), account("two")]
+        mail.syncFailed(mail.accounts[1], MailFailure(code: "unauthorized"))
+        var action: CGRect?
+        let host = NSHostingView(rootView: CoverageNotice().environment(mail)
+            .coordinateSpace(name: "contentWindow")
+            .onPreferenceChange(DesktopControlBounds.self) { frames in
+                MainActor.assumeIsolated { action = frames["mail.syncAccount"] }
+            })
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 340, height: 128),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        window.setFrameOrigin(NSPoint(x: -10_000, y: -10_000))
+        window.contentView = host
+        window.orderBack(nil)
+        defer { window.close() }
+
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while action == nil && ContinuousClock.now < deadline {
+            host.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let frame = try XCTUnwrap(action)
+        XCTAssertTrue(host.bounds.contains(frame))
+        let point = NSPoint(x: frame.midX, y: host.bounds.height - frame.midY)
+        for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: kind, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
+            window.sendEvent(event)
+        }
+        XCTAssertEqual(mail.sheet, .accounts)
+        XCTAssertNil(mail.accountId)
+        mail.syncIssues.removeAll()
+        let opening = SettingsPage.opening(mail)
+        XCTAssertEqual(opening.page, .accounts)
+        XCTAssertEqual(opening.account, "two")
+        mail.sheet = nil
+        mail.sheet = .accounts
+        XCTAssertNil(mail.syncSettingsAccount)
+        XCTAssertEqual(SettingsPage.opening(mail).account, "one")
+    }
+
+    func testInboxWarningDoesNotSwitchToAnotherFailingMailbox() throws {
+        let mail = Workspace()
+        mail.accounts = [account("one"), account("two")]
+        mail.syncIssues = ["one": "Offline", "two": "Sign in again"]
+        let issue = try XCTUnwrap(mail.visibleSyncIssue)
+        XCTAssertEqual(issue.account.id, "one")
+        mail.accountId = "two"
+        mail.openSyncSettings(issue)
+        XCTAssertNil(mail.sheet)
+        let other = try XCTUnwrap(mail.visibleSyncIssue)
+        XCTAssertEqual(other.account.id, "two")
+        mail.openSyncSettings(other)
+        XCTAssertEqual(SettingsPage.opening(mail).account, "two")
+        mail.accounts.removeLast()
+        XCTAssertNil(mail.syncSettingsAccount)
+    }
+
     func testAccountMenuAndPaletteOpenTheSamePage() {
         let mail = Workspace()
         mail.accounts = [account("one"), account("two")]

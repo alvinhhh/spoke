@@ -46,6 +46,33 @@ final class AccountSettingsTests: XCTestCase {
                    conflicts: [], retryAfter: nil)
     }
 
+    @MainActor
+    func testBlockedInboxTakesPriorityOverAFailedChangeInAnotherMailbox() throws {
+        let mail = Workspace()
+        let gmail = account()
+        let outlook = account("two", provider: .graph)
+        mail.accounts = [gmail, outlook]
+        mail.mailFailures[gmail.id] = status(failed: 1)
+        mail.syncFailed(outlook, MailFailure(code: "unauthorized"))
+        let issue = try XCTUnwrap(mail.visibleSyncIssue)
+        XCTAssertEqual(issue.account, outlook)
+        XCTAssertEqual(mail.visibleSyncIssues.map(\.account), [outlook, gmail])
+        let other = try XCTUnwrap(mail.visibleSyncIssues.last)
+        mail.openSyncSettings(other)
+        XCTAssertEqual(mail.syncSettingsAccount, gmail.id)
+        mail.sheet = nil
+        mail.openSyncSettings(issue)
+        XCTAssertEqual(mail.syncSettingsAccount, outlook.id)
+        mail.sheet = nil
+        mail.accountId = gmail.id
+        XCTAssertEqual(mail.visibleSyncIssues.map(\.account), [gmail])
+        mail.accountId = nil
+        mail.mailFailures.removeAll()
+        mail.openSyncSettings(other)
+        XCTAssertNil(mail.sheet)
+        XCTAssertEqual(mail.visibleSyncIssue?.account, outlook)
+    }
+
     func testAttentionLeadsWithTheStepThatUnblocksTheAccount() {
         let issue = "Sign in again to resume syncing."
         XCTAssertEqual(AccountAttention.summary(for: account(), offer: offer(), issue: issue, status: status(failed: 2), now: now),

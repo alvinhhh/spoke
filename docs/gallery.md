@@ -6,9 +6,13 @@ Captured in the native apps with fictional mail. Select a screenshot to see it a
 
 ## Inbox
 
-The left sidebar switches mailboxes. The right sidebar shows the selected contact’s conversations in the same account.
+The left sidebar switches mailboxes. The right sidebar shows the selected contact’s conversations in the same account. On Mac, open the account switcher and use **↑** or **↓** to highlight a mailbox. Press **Return** to switch or **Esc** to stay in the account with the checkmark.
 
-On Mac, click **Unread** beside Inbox. On Windows, select the unread count. On mobile, tap the inbox filter. To include Done and Snoozed, search for `is:unread`.
+<p align="center">
+  <a href="../.github/readme/mac-account-keyboard.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@73ea823f2add9a17822284661f3b394585b07796/.github/readme/mac-account-keyboard.png" width="320" alt="Mac account switcher with the current mailbox checked and another highlighted"></a>
+</p>
+
+On Mac, click **Show unread** beside Inbox. On Windows, select the unread count. On iPhone, tap the inbox filter. On Android, tap **Unread** to filter the inbox. Swipe left to mark a conversation **Done** with the default gestures. To include Done and Snoozed, search for `is:unread`.
 
 Opening a conversation marks it read. Turn off **Mark as read when opened** in Settings to keep it unread. New replies that arrive while you’re reading stay unread. On Mac and iPhone, if **Undo** puts a read conversation back in Inbox while you’re filtering for unread mail, choose **Show** to see it.
 
@@ -53,6 +57,8 @@ Open **Settings → Shortcuts** on Mac. Search by action or key. In the inbox, *
 Press **⌘ K** on Mac or iPad, or **Ctrl K** on Windows or Android, to find a command. On Android, you can also tap **More → Commands**. Press **/** to search mail.
 
 In source builds, search for `pictures` and choose **Related** to find messages that say “photos” or “images.” If there are no matches, choose **Try related results** when offered. On Windows, open **Search filters → Include related results**. You can also type `is:related from:theo pictures`. Ordinary matches come first. Other matches appear under headings such as **Related · Today**, with the matching words highlighted when a preview is available.
+
+In the demo, search for `photo credit corrections` and turn on **Related**. If there are no results, choose **Try “photo credit”**. Spoke offers a shorter search only when it matches a message in the same mailboxes.
 
 The English vocabulary works offline. Quoted phrases, sender names in `from:`, dates and other filters keep their usual meaning. For example, `is:related "flight" receipts` can find a flight invoice while keeping “flight” literal.
 
@@ -138,16 +144,18 @@ On Mac, click **Undo send** or press **Z** to reopen the reply. If you move on t
 Choose **Send later** and pick a time. **Schedule** keeps the thread in your inbox. **Schedule & Done** moves the original messages to Done after delivery. New replies stay in the inbox.
 
 <p align="center">
-  <a href="../.github/readme/mac-scheduled-undo.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a97c808c614fc5f35258a4ea2c15c3d31613a64c/.github/readme/mac-scheduled-undo.png" width="49%" alt="The scheduled reply appears in the conversation with a shortcut to Outbox"></a>
+  <a href="../.github/readme/mac-scheduled-undo.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@7c4be075822a9117bb20d1a8a03b72d44bd945c4/.github/readme/mac-scheduled-undo.png" width="49%" alt="The scheduled reply appears in the conversation with a shortcut to Outbox"></a>
   <a href="../.github/readme/mac-edit-scheduled-reply.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a97c808c614fc5f35258a4ea2c15c3d31613a64c/.github/readme/mac-edit-scheduled-reply.png" width="49%" alt="A canceled reply with its previous time available for rescheduling"></a>
 </p>
 
 <p align="center">
-  <a href="../.github/readme/mac-scheduled-outbox.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a97c808c614fc5f35258a4ea2c15c3d31613a64c/.github/readme/mac-scheduled-outbox.png" width="49%" alt="A scheduled reply showing the recipient, sending address and delivery time"></a>
+  <a href="../.github/readme/mac-scheduled-outbox.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@7c4be075822a9117bb20d1a8a03b72d44bd945c4/.github/readme/mac-scheduled-outbox.png" width="49%" alt="A scheduled reply showing the recipient, sending address and delivery time"></a>
   <a href="../.github/readme/mac-change-time.png"><img src="https://cdn.jsdelivr.net/gh/alvinhhh/spoke@a97c808c614fc5f35258a4ea2c15c3d31613a64c/.github/readme/mac-change-time.png" width="49%" alt="The current delivery time and the proposed time one hour later"></a>
 </p>
 
 Check the sending address in the conversation or in **Outbox**. Choose **Change time** to reschedule. For an upcoming send, **+1 hour** and **+1 day** count from the scheduled time. Choose **Cancel and edit** to stop delivery and reopen the draft.
+
+On Mac, you can close the window. Leave Spoke running and the Mac awake and online to send on time. If the Mac is asleep, Spoke tries again when it wakes and reconnects. If delivery is unconfirmed, check Sent before retrying. See [scheduled delivery on each device](notifications.md).
 
 ## Saved drafts
 

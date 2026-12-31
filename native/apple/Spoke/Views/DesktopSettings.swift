@@ -37,6 +37,15 @@ enum SettingsPage: String, CaseIterable, Identifiable {
         return pages[min(max(index + step, 0), pages.count - 1)]
     }
 
+    @MainActor
+    static func opening(_ model: Workspace) -> (page: Self, account: String?) {
+        // The warning names a specific mailbox, even when another account
+        // has an address change or the selected conversation belongs to it.
+        if let id = model.syncSettingsAccount { return (.accounts, id) }
+        return opening(model.accounts, offers: model.addressChanges, preferred: model.currentAccount?.id,
+                       showAccounts: model.sheet == .accounts)
+    }
+
     /// An address change that needs review takes priority over the requested page.
     static func opening(_ accounts: [MailAccount], offers: [String: AddressChange], preferred: String?,
                         showAccounts: Bool = false, now: Date = Date()) -> (page: Self, account: String?) {
@@ -183,8 +192,7 @@ struct DesktopSettings: View {
         .onChange(of: model.engine == nil) { _, missing in if missing { editingDelivery = false } }
         .onAppear {
             guard accountId == nil else { return }
-            (page, accountId) = SettingsPage.opening(model.accounts, offers: model.addressChanges,
-                                                     preferred: model.currentAccount?.id, showAccounts: model.sheet == .accounts)
+            (page, accountId) = SettingsPage.opening(model)
             if model.sheet == .shortcuts && page == .general { open(.shortcuts) }
         }
     }

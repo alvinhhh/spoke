@@ -72,6 +72,9 @@ struct SettingsPane: View {
         #if os(macOS)
         .frame(minWidth: 640, idealWidth: 700, minHeight: 435, idealHeight: 520)
         #else
+        .onAppear {
+            if let id = model.syncSettingsAccount { path = [id] }
+        }
         .onChange(of: model.accounts.map(\.id)) { _, ids in
             path.removeAll { !ids.contains($0) }
         }

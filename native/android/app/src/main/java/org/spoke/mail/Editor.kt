@@ -51,6 +51,7 @@ internal class Editor(
     private val host: Host, val engine: Engine, private val scope: CoroutineScope,
     val account: Account, draft: Draft, alreadySaved: Boolean = draft.revision > 0,
     private var expectedSender: String? = null, val forwarding: Boolean = false,
+    val startAtRecipients: Boolean = false,
     private val undoPreference: () -> UndoSend = { UndoSend.Ten },
     private val notify: (Notice) -> Unit,
 ) {

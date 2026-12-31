@@ -826,6 +826,11 @@ class ScreenTest {
         rule.onNode(hasSetTextAction()).performTextInput("Maya Patel")
         idle(500)
         bothVisible()
+        mailbox.narrow("work")
+        searchField.assertTextEquals("Maya Patel").assert(hasStateDescription(work))
+        rule.onNodeWithText(work, useUnmergedTree = true).assertIsDisplayed()
+        mailbox.narrow(null)
+        searchField.assertTextEquals("Maya Patel").assert(hasStateDescription("All accounts"))
         back()
         tap("Inbox"); tap("Drafts")
         bothVisible("From ")
@@ -845,8 +850,10 @@ class ScreenTest {
         studio.assert(hasText("Work"))
             .assert(hasContentDescription("Work, alex@northwind.example", substring = true))
         touch("Search")
-        rule.onNode(hasSetTextAction()).performTextInput("Studio visit")
+        searchField.assert(hasStateDescription("All accounts")).performTextInput("Studio visit")
         idle(500)
+        searchField.assert(hasStateDescription("All accounts")).assertTextEquals("Studio visit")
+        rule.onNodeWithText("All accounts", useUnmergedTree = true).assertIsDisplayed()
         studio.assertIsDisplayed().assert(hasText("Work"))
             .assert(hasContentDescription("Work, alex@northwind.example", substring = true))
         back()
@@ -956,6 +963,45 @@ class ScreenTest {
     private fun chip(text: String) = rule.onNode(hasText(text) and hasClickAction() and !hasSetTextAction())
     private val searchField get() = rule.onNode(hasSetTextAction() and !hasContentDescription("From"))
 
+    @Test fun scopedSearchShowsTheAccountAcrossFoldersAndKeepsTheQueryWhenScopeChanges() {
+        start()
+        tap("Inbox"); tap("alex@northwind.example")
+        tap("Inbox"); tap("Sent")
+        touch("Search")
+        searchField.assert(hasStateDescription("Work")).performTextInput("quote")
+        idle(500)
+        quote.assertIsDisplayed().assert(hasText("Work").not())
+        rule.onNodeWithText("Work", useUnmergedTree = true).assertIsDisplayed()
+        assertEquals(JsonPrimitive("work"), fake.operations("list").last()["accountId"])
+
+        val query = "quote is:unread"
+        searchField.performTextReplacement(query)
+        idle(500)
+        mailbox.narrow("personal")
+        rule.waitForIdle()
+        searchField.assertTextEquals(query).assert(hasStateDescription("Personal"))
+        rule.onNodeWithText("Personal", useUnmergedTree = true).assertIsDisplayed()
+        chip("Unread").assertIsSelected()
+        quote.assertDoesNotExist()
+        val request = fake.operations("list").last()
+        assertEquals(JsonPrimitive("personal"), request["accountId"])
+        assertEquals(JsonPrimitive(query), request["query"])
+    }
+
+    @Test fun singleAccountSearchDoesNotAddAnAccountLabel() {
+        start {
+            fake.install()
+            fake.accounts.removeAll { it.id != "work" }
+            fake.messages.removeAll { it.accountId != "work" }
+        }
+        touch("Search")
+        searchField.performTextInput("quote")
+        idle(500)
+        searchField.assertTextEquals("quote").assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.StateDescription))
+        rule.onNodeWithText("All accounts", useUnmergedTree = true).assertDoesNotExist()
+        quote.assertIsDisplayed()
+    }
+
     @Config(qualifiers = "w320dp-h640dp-420dpi")
     @Test fun searchFiltersFitThePhoneWithoutScrollingSideways() {
         start()
@@ -987,7 +1033,11 @@ class ScreenTest {
         chip("Has files").performScrollTo().assertIsDisplayed()
         mailList.performScrollToNode(hasText("Revised quote for the print run"))
         quote.assertIsDisplayed()
-        searchField.assertIsDisplayed()
+        searchField.assertIsDisplayed().assertTextEquals("quote").assert(hasStateDescription("All accounts"))
+        assertEquals(listOf("All accounts"), visibleLines("All accounts"))
+        for (control in listOf("Close search", "Clear search", "Add a filter")) {
+            rule.onNodeWithContentDescription(control).assertIsDisplayed().assertIsEnabled()
+        }
     }
 
     @Test fun aSenderIsAddedEditedAndRemovedBesideTheQuickFilters() {
@@ -1456,10 +1506,10 @@ class ScreenTest {
         assertTrue(fake.drafts.isEmpty())
         tap("Use this text")
         assertEquals(1, fake.operations("applySuggestion").size)
-        field("Message").assertTextContains("Thank you for the quote of USD 650", substring = true)
+        field("Message").assertTextContains("Thanks for the USD 650 quote. What time on Friday do you need a decision?", substring = true)
         tap("Send")
         assertEquals(1, fake.outbox.size)
-        shown("Sending")
+        shown("Queued")
     }
 
     @Test fun comparingAndEditingASuggestionLeavesTheDraftUntouchedOnDismiss() {
@@ -1472,7 +1522,7 @@ class ScreenTest {
         shown("Current draft")
         shown("Changes are in bold.")
         field("Message").assertTextContains(original, substring = true)
-        val suggestion = rule.onNode(hasSetTextAction() and hasText("Thank you for the quote", substring = true))
+        val suggestion = rule.onNode(hasSetTextAction() and hasText("Thanks for the USD 650 quote", substring = true))
         suggestion.performTextReplacement(original)
         shown("No changes")
         tap("Hide changes")
@@ -1661,16 +1711,18 @@ class ScreenTest {
     @Config(qualifiers = "w320dp-h700dp-mdpi")
     @Test fun draftCopyLabelsFitLargeTextWithoutExposingAddresses() {
         RuntimeEnvironment.setFontScale(2f)
+        val recipient = "Jules Lee <jules@example.org>"
         start {
             fake.install()
-            val first = Draft("one", "work", to = "Pat", subject = "Proofs", cc = "copy@example.org",
+            val first = Draft("one", "work", to = recipient, subject = "Proofs", cc = "copy@example.org",
                 bcc = "hidden@example.org", revision = 1)
             fake.drafts["one"] = first
             fake.drafts["two"] = first.copy(id = "two", to = "", subject = "Estimate")
         }
         mailbox.show(Place.Drafts)
         rule.waitForIdle()
-        row("From Work, To Pat, Includes Cc and Bcc, Proofs").assertIsDisplayed()
+        row("From Work, To $recipient, Includes Cc and Bcc, Proofs").assertIsDisplayed()
+        assertTrue(visibleLines("To $recipient").first().contains("Jules Lee"))
         row("From Work, Cc and Bcc only, Estimate").assertIsDisplayed()
         for (label in listOf("+ Cc + Bcc", "Cc and Bcc only")) {
             assertEquals(label, visibleLines(label).joinToString(" "))

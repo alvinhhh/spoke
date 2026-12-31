@@ -147,7 +147,8 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
         contentAlignment = Alignment.CenterStart) {
         // Measure the text column after reserving the sender initial or checkbox.
         val stack = mail && (fontScale >= 1.3f || maxWidth < 256.dp * fontScale || '@' in account)
-        val lines = if (stack || fontScale >= 1.5f) 2 else 1
+        val copiesBelow = copies != null && (fontScale >= 1.3f || maxWidth < 300.dp * fontScale)
+        val lines = if (stack || copiesBelow || fontScale >= 1.5f) 2 else 1
         // At large type the time can force only the bold, unread sender onto a second
         // line. Give the name the full width so reading a message keeps its place.
         val timeBelow = mail && fontScale >= 1.5f && time.isNotEmpty()
@@ -169,7 +170,7 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
                 HStack(Modifier.weight(1f).alignByBaseline(), gap) {
                     Text(title, Modifier.weight(1f, fill = false).alignByBaseline(), maxLines = lines, overflow = TextOverflow.Ellipsis,
                         style = senderStyle)
-                    if (copies != null) Text(copies, Modifier.maxShare(0.5f).alignByBaseline(), quiet,
+                    if (copies != null && !copiesBelow) Text(copies, Modifier.maxShare(0.5f).alignByBaseline(), quiet,
                         style = type.labelMedium, maxLines = lines, overflow = TextOverflow.Ellipsis)
                     if (count > 1) Text("($count)", Modifier.maxShare(0.3f).alignByBaseline(), quiet,
                         style = type.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -181,8 +182,15 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
                             style = accountStyle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
-                if (!timeBelow && time.isNotEmpty()) Text(timeText, Modifier.maxShare(0.4f).alignByBaseline(), quiet,
+                if (!timeBelow && !copiesBelow && time.isNotEmpty()) Text(timeText, Modifier.maxShare(0.4f).alignByBaseline(), quiet,
                     style = timeStyle, maxLines = lines, overflow = TextOverflow.Ellipsis)
+            }
+            if (copiesBelow) {
+                FlowRow(Modifier.fillMaxWidth(), Arrangement.spacedBy(8.dp, Alignment.Start),
+                    itemVerticalAlignment = Alignment.CenterVertically) {
+                    Text(copies, color = quiet, style = type.labelMedium)
+                    if (!timeBelow && time.isNotEmpty()) Text(timeText, color = quiet, style = timeStyle)
+                }
             }
             val snippet = @Composable {
                 if (!preview.isNullOrBlank()) {

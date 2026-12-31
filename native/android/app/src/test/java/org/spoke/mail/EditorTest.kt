@@ -963,7 +963,7 @@ class EditorTest {
         val it = reply().reviewed(this)
         it.editor.accept(); runCurrent()
         assertNull(it.fake.operations("applySuggestion").single()["editedBody"])
-        assertTrue(it.editor.draft.body.startsWith("Thank you for the quote of USD 650."))
+        assertTrue(it.editor.draft.body.startsWith("Thanks for the USD 650 quote."))
     }
 
     @Test fun noEarlierAutosaveCanReplaceAUsedSuggestion() = runTest {
@@ -977,7 +977,7 @@ class EditorTest {
         runCurrent(); advanceTimeBy(5000); runCurrent()
         val used = it.editor.draft
         assertEquals("Quote", used.subject)
-        assertTrue(used.body.startsWith("Thank you for the quote"))
+        assertTrue(used.body.startsWith("Thanks for the USD 650 quote."))
         assertEquals(used, it.stored)
         assertTrue(it.saves().all { save -> save.revision() < used.revision })
         it.editor.edit { copy(body = "Later") }

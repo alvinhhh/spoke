@@ -215,11 +215,14 @@ private enum class ReplyLabels(val reply: String, val replyAll: String, val forw
     }, bottomBar = {
         if (draftOnly == null) key(visit) {
             BoxWithConstraints {
-                // Leave room to read even when every action wraps to its own row.
+                val draft = visit?.takeIf { it.key == key && (row?.hasDraft == true || it.savedDraftId != null) }
+                // Keep the three secondary actions on one line under Continue draft.
+                val tight = draft != null && delivered?.hasAdditionalReplyRecipients(account) == true &&
+                    maxWidth < 330.dp * LocalDensity.current.fontScale
                 ReplyBar(vm, account, delivered, replyLabels, actions,
-                    draftVisit = visit?.takeIf { it.key == key && (row?.hasDraft == true || it.savedDraftId != null) },
+                    draftVisit = draft,
                     name = if (vm.accounts.size > 1 && '@' !in mailbox) mailbox else "",
-                    compact = maxHeight < 540.dp,
+                    compact = maxHeight < 540.dp || tight,
                     modifier = Modifier.heightIn(max = maxHeight / 2).verticalScroll(rememberScrollState()))
             }
         }
@@ -975,7 +978,9 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
             }
         }, dismissButton = {
             if (conversation != null) TextButton(onClick = { shown = null; conversation() }) { Text("Conversation") }
-        }, confirmButton = { TextButton(onClick = { shown = null }) { Text("Close") } })
+        }, confirmButton = {
+            TextButton(onClick = { shown = null }) { Text(if (preview != null) "Back to suggestion" else "Close") }
+        })
     }
 }
 

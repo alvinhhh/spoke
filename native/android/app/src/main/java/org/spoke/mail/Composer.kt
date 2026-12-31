@@ -240,9 +240,11 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     val senderAway by remember(editor) { derivedStateOf { scroll.value >= senderEnd } }
     var recipientsEnd by remember(editor) { mutableIntStateOf(Int.MAX_VALUE) }
     val recipientsAway by remember(editor) { derivedStateOf { scroll.value >= recipientsEnd } }
-    val recipientLabel = if (recipientsAway) remember(draft.to, draft.cc, draft.bcc.isNotBlank()) {
+    val compactReview = editor.startAtRecipients && column == null
+    val hint = if (recipientsAway || compactReview) remember(draft.to, draft.cc, draft.bcc.isNotBlank()) {
         draft.recipientLabel()
     } else null
+    val recipientLabel = hint.takeIf { recipientsAway }
     fun showRecipients() {
         if (vm.editor === editor && recipientsAway) scope.launch { scroll.animateScrollTo(senderEnd) }
     }
@@ -262,7 +264,9 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     @Composable fun Attach() {
         Action(Symbols.Attach, "Attach files", enabled = enabled) { files.launch(arrayOf("*/*")) }
     }
+    val toFocus = remember(editor) { FocusRequester() }
     val bodyFocus = remember(editor) { FocusRequester() }
+    var focused by rememberSaveable { mutableStateOf(false) }
     var copyFocus by remember(editor) { mutableStateOf<CopyField?>(null) }
     Scaffold(Modifier.imePadding().onPreviewKeyEvent { event ->
         val key = event.nativeKeyEvent
@@ -323,7 +327,8 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             Problems(vm, editor)
             if (!editor.recoveryPending) TrackingProblem(editor.tracking)
             Sender(editor, mailbox, column, Modifier.onPlaced { senderEnd = (it.positionInParent().y + it.size.height).roundToInt() })
-            Fields(editor, enabled, column, bodyFocus, copyFocus, { recipientsEnd = it }) { copyFocus = null }
+            Fields(editor, enabled, column, toFocus, bodyFocus, copyFocus, hint.takeIf { compactReview },
+                { recipientsEnd = it }) { copyFocus = null }
             if (!editor.recoveryPending) draft.sendAt?.let { Extra("Schedule for ${clock.full(it)}", "Remove send time", enabled) { editor.edit { copy(sendAt = null) } } }
             if (!editor.recoveryPending) draft.remindAt?.let { Extra("Remind me ${clock.full(it)} if no reply", "Remove reminder", enabled) { editor.edit { copy(remindAt = null) } } }
             if (!editor.recoveryPending) TrackingRows(editor.tracking, enabled)
@@ -348,6 +353,16 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             if (comparison != null) Text("Current draft", Modifier.padding(start = Edge, top = 12.dp),
                 style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Body(editor, body, enabled, comparison?.draft, bodyFocus, ::update)
+            // A reviewed reply opens at its addresses. Wait for the wrapped rows to be measured
+            // before moving From into the toolbar, and never refocus on a later edit or resize.
+            if (!focused && (!editor.startAtRecipients || senderEnd != Int.MAX_VALUE && recipientsEnd != Int.MAX_VALUE)) {
+                LaunchedEffect(editor) {
+                    if (editor.startAtRecipients && recipientsEnd > scroll.viewportSize) scroll.scrollTo(senderEnd)
+                    if (editor.startAtRecipients || editor.draft.to.isBlank()) toFocus.requestFocus()
+                    else bodyFocus.requestFocus()
+                    focused = true
+                }
+            }
             if (draft.threadId != null && vm.editor === editor) key(editor, draft.key, draft.id) {
                 ReplyCard(vm, editor, clock, vm.minute, enabled, reference) { reading = it }
             }
@@ -511,23 +526,20 @@ private object AddressSize : TextAutoSize {
 
 private enum class CopyField { Cc, Bcc }
 
-@Composable private fun Fields(editor: Editor, enabled: Boolean, column: Dp?, bodyFocus: FocusRequester,
-                               copyFocus: CopyField?, onRecipientsEnd: (Int) -> Unit, onFocused: () -> Unit) {
+@Composable private fun Fields(editor: Editor, enabled: Boolean, column: Dp?, start: FocusRequester, bodyFocus: FocusRequester,
+                               copyFocus: CopyField?, hint: String?, onRecipientsEnd: (Int) -> Unit, onFocused: () -> Unit) {
     val draft = editor.draft
     var copies by rememberSaveable { mutableStateOf(draft.cc.isNotEmpty() || draft.bcc.isNotEmpty()) }
     val showCopies = copies || copyFocus != null
-    val start = remember { FocusRequester() }
     val cc = remember { FocusRequester() }
     val subject = remember { FocusRequester() }
-    var focused by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(Unit) { if (!focused && draft.to.isBlank()) start.requestFocus(); focused = true }
     val address = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next)
     Field("To", draft.to, enabled, address, column, start, if (showCopies) cc else subject, if (showCopies) null else ({
         TextButton(onClick = { copies = true }, enabled = enabled,
             colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)) {
             Text("Cc/Bcc", style = MaterialTheme.typography.bodyMedium)
         }
-    })) { editor.edit { copy(to = it) } }
+    }), hint = hint.takeIf { showCopies }) { editor.edit { copy(to = it) } }
     if (showCopies) {
         val bcc = remember { FocusRequester() }
         Field("Cc", draft.cc, enabled, address, column, cc, bcc) { editor.edit { copy(cc = it) } }
@@ -594,24 +606,26 @@ private enum class CopyField { Cc, Bcc }
 
 @Composable private fun Field(label: String, value: String, enabled: Boolean, keyboard: KeyboardOptions, column: Dp?,
                               focus: FocusRequester, next: FocusRequester, button: (@Composable () -> Unit)? = null,
-                              change: (String) -> Unit) = FieldRow(label, column, button = button) {
-    // Addresses and subjects wrap so they can be checked, but never contain a line break.
-    Input(value, label, enabled, keyboard, 48.dp, Modifier.weight(1f).alignByBaseline().focusRequester(focus), next) {
-        change(it.replace(Regex("[\\r\\n]+"), " "))
+                              hint: String? = null, change: (String) -> Unit) =
+    FieldRow(label, column, button = button, note = if (hint == null) null else ({ place ->
+        Text(hint, place.maxShare(0.8f), MaterialTheme.colorScheme.onSurfaceVariant,
+            style = MaterialTheme.typography.bodySmall)
+    })) {
+        // Addresses and subjects wrap so they can be checked, but never contain a line break.
+        Input(value, label, enabled, keyboard, 48.dp, Modifier.weight(1f).alignByBaseline().focusRequester(focus), next) {
+            change(it.replace(Regex("[\\r\\n]+"), " "))
+        }
     }
-}
 
 @Composable private fun Body(editor: Editor, value: TextFieldValue, enabled: Boolean, marks: WordMarks?,
                              focus: FocusRequester, change: (TextFieldValue) -> Unit) {
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
-    var focused by rememberSaveable { mutableStateOf(false) }
     val hint = when {
         !enabled -> null
         value.text.isEmpty() -> if (editor.draft.threadId != null) "Write a reply" else "Write a message"
         editor.emptyReply && value.text.startsWith("\n\n") -> "Write a reply"
         else -> null
     }
-    LaunchedEffect(Unit) { if (!focused && editor.draft.to.isNotBlank()) focus.requestFocus(); focused = true }
     BasicTextField(value, change,
         Modifier.fillMaxWidth().padding(horizontal = Edge).focusRequester(focus)
             .semantics {
@@ -1015,7 +1029,7 @@ internal fun composerLayout(available: Dp, suggestion: Dp, delivery: Dp, later: 
     key(review) {
         Sources(review.sources, clock, vm.now(), conversation.takeIf { editor.draft.threadId != null }) { message ->
             if (vm.editor === editor && editor.review === review && editor.account.id == editor.draft.accountId) {
-                review.suggestionFor(editor.draft, message)?.let { SuggestedReplyPreview(it) }
+                review.suggestionFor(editor.draft, message)?.let { SuggestedReplyPreview(it, editor) }
             }
         }
     }
@@ -1030,11 +1044,19 @@ internal fun Review.suggestionFor(draft: Draft, message: Message): String? {
     return text.takeIf { it.isNotBlank() }
 }
 
-@Composable private fun SuggestedReplyPreview(text: String) {
+@Composable private fun SuggestedReplyPreview(text: String, editor: Editor) {
     Column(Modifier.fillMaxWidth().heightIn(max = 160.dp)) {
         Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text("Suggested reply", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
+            val sender = editor.from
+            val mailbox = editor.account.email
+            val identity = when {
+                sender.isBlank() || editor.senderUnavailable -> "Mailbox: $mailbox"
+                sender.equals(mailbox, ignoreCase = true) -> "From: $sender"
+                else -> "From: $sender through $mailbox"
+            }
+            Text(identity, style = MaterialTheme.typography.bodySmall)
             MessageText(AnnotatedString(text))
         }
         HorizontalDivider(Modifier.padding(vertical = 8.dp))

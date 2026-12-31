@@ -1686,7 +1686,7 @@ internal class Mailbox(
                         cancel = { if (current()) cancelCompose() },
                     )
                 } else edit(account, draft, alreadySaved = reply?.resumed == true, expectedSender = sender,
-                    forwarding = mode == Mode.forward)
+                    forwarding = mode == Mode.forward, startAtRecipients = reviewed != null)
             } catch (e: MailError) {
                 if (!current()) return@prepareEditor
                 if (anchor != null && e.code == "replyTargetChanged") {
@@ -1797,7 +1797,7 @@ internal class Mailbox(
                     if (review.sender != sender) throw MailError("conflict")
                 }
                 threadDraftRead = null
-                edit(target.owner, draft, expectedSender = sender)
+                edit(target.owner, draft, expectedSender = sender, startAtRecipients = review != null)
             } catch (e: MailError) {
                 if (!current()) return@launch
                 if (e.code == "conflict" || e.code == "unavailable") {
@@ -1812,6 +1812,17 @@ internal class Mailbox(
             }
         }
         threadDraftRead?.start()
+    }
+
+    suspend fun draftCc(row: DraftRow): String {
+        val view = draftView ?: throw MailError("conflict")
+        fun current() = scope.isActive && visible && place == Place.Drafts && editor == null && !removing &&
+            view === draftView && (filter == null || filter == row.accountId) && row in drafts && row.hasCc
+        if (!current()) throw MailError("conflict")
+        val cc = engine.draftCc(row)
+        currentCoroutineContext().ensureActive()
+        if (!current()) throw MailError("conflict")
+        return cc
     }
 
     fun edit(row: DraftRow, fromList: Boolean = false) {
@@ -1841,13 +1852,14 @@ internal class Mailbox(
     }
     private fun edit(draft: Draft) { account(draft.accountId)?.let { edit(it, draft) } }
     private fun edit(account: Account, draft: Draft, alreadySaved: Boolean = true,
-                     expectedSender: String? = null, replacing: Editor? = null, forwarding: Boolean = replacing?.forwarding == true) {
+                     expectedSender: String? = null, replacing: Editor? = null, forwarding: Boolean = replacing?.forwarding == true,
+                     startAtRecipients: Boolean = false) {
         // Only an explicit, successful copy may replace the editor that requested it.
         if (editor !== replacing || removing || this.account(account.id) != account || draft.accountId != account.id) return
         clearCompose(keepReminder = true)
         replacing?.finish()
         editor = Editor(host, engine, scope, account, draft, alreadySaved, expectedSender, forwarding,
-            undoPreference = { settings.undoSend }) { notice = it }
+            startAtRecipients = startAtRecipients, undoPreference = { settings.undoSend }) { notice = it }
         updateDraftView()
     }
     private fun closed() {
@@ -2022,8 +2034,8 @@ internal class Mailbox(
                 sendNotices.complete(number, current.account, item, when {
                     scheduled && andDone -> "Scheduled in Outbox · Done after sending"
                     scheduled -> "Scheduled in Outbox"
-                    andDone -> "Sending, then Done"
-                    else -> "Sending"
+                    andDone -> "Queued · Done after sending"
+                    else -> "Queued"
                 }, undoSend, if (scheduled) "Cancel and edit" else "Undo send")
                 closed()
             }

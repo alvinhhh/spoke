@@ -2067,7 +2067,7 @@ class MailboxTest {
         vm.editor!!.edit { copy(body = "Yes, please." + body) }
         vm.send(); runCurrent()
         assertNull(vm.editor)
-        assertEquals("Sending" to "Undo send", vm.notice!!.text to vm.notice!!.action)
+        assertEquals("Queued" to "Undo send", vm.notice!!.text to vm.notice!!.action)
         assertEquals(NOW + 10, host.scheduled.last())
         vm.notice!!.perform(); runCurrent()
         assertTrue(vm.editor!!.draft.body.startsWith("Yes, please."))

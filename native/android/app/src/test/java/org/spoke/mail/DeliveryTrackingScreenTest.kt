@@ -206,7 +206,7 @@ class DeliveryTrackingScreenTest {
         gone("Simulates image loads")
         tap("Send")
         assertEquals(FakeTracking.Saved("https://images.example.org", receipt = true), tracking.queued.values.single())
-        shown("Sending")
+        shown("Queued")
         tap("Undo send")
         shown("Requests a read receipt"); gone("Simulates image loads")
         input("Message").assertTextContains("Are these final?", substring = true)

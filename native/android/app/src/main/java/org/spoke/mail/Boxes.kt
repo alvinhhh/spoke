@@ -72,6 +72,8 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -91,7 +93,7 @@ private val DraftRow.copyFields get() = when {
 }
 internal val DraftRow.recipient get() = if (to.isNotBlank()) "To $to" else copyFields?.let { "$it only" } ?: "No recipient"
 
-// The copy label shares the first line with the To address and time.
+// With no To address the recipient label already names the copy fields.
 internal val DraftRow.copies get() = when {
     to.isBlank() -> null
     hasCc && hasBcc -> "+ Cc + Bcc"
@@ -152,6 +154,7 @@ internal fun LazyListScope.drafts(vm: Mailbox, clock: Clock) {
                     },
                 preview = draft.preview, copies = draft.copies,
                 time = clock.brief(draft.updated, vm.minute), fullTime = fullTime, files = draft.hasAttachments)
+            if (draft.hasCc) DraftCcButton(vm, draft, account, fullTime)
             // Warnings and their actions remain separate from the button that opens the draft.
             val inset = Modifier.padding(horizontal = Edge)
             when (vm.trouble(draft.accountId, draft.id)) {
@@ -163,6 +166,35 @@ internal fun LazyListScope.drafts(vm: Mailbox, clock: Clock) {
             }
         }
     }
+}
+
+@Composable private fun DraftCcButton(vm: Mailbox, row: DraftRow, account: String, edited: String) {
+    var show by remember(vm, vm.filter, vm.place, vm.visible, vm.editor, vm.removing, vm.account(row.accountId), row) {
+        mutableStateOf(false)
+    }
+    val context = listOfNotNull(account.takeIf { it.isNotBlank() }?.let { "From $it" },
+        row.recipient, row.title, edited).joinToString(", ")
+    TextButton(onClick = { show = true }, modifier = Modifier.padding(horizontal = Edge).semantics {
+        contentDescription = "Show Cc, $context"
+    }) { Text("Show Cc") }
+    if (!show) return
+
+    // Keep the read and its result scoped to this disclosure, including during a refresh.
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { show = false }
+    val preview by produceState("Loading…") {
+        value = try {
+            vm.draftCc(row)
+        } catch (error: MailError) {
+            if (error.code == "conflict") "Draft changed. Refresh Drafts." else "Couldn’t load Cc."
+        }
+    }
+    AlertDialog(onDismissRequest = { show = false }, text = {
+        Column(Modifier.verticalScroll(rememberScrollState())) {
+            Text("Cc", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+            Text(preview, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            Text(context, Modifier.padding(top = 12.dp), style = MaterialTheme.typography.bodySmall)
+        }
+    }, confirmButton = { TextButton(onClick = { show = false }) { Text("Close") } })
 }
 
 /** Replies in one conversation that are not known to be sent, the next to go out first. */

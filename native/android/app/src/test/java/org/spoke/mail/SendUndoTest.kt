@@ -366,12 +366,12 @@ class SendUndoTest {
         assertNull(vm.outbox.single().toPreview)
         val shown = requireNotNull(vm.sendUndo)
         val visuals = NoticeVisuals(shown, androidx.compose.material3.SnackbarDuration.Indefinite, sendText = vm::sendNoticeText)
-        assertEquals("Sending · Work", visuals.message)
+        assertEquals("Queued · Work", visuals.message)
         vm.narrow("personal"); runCurrent()
         assertNull(vm.sendNoticeText(shown))
         vm.narrow("work"); runCurrent()
         assertSame(shown, vm.sendUndo)
-        assertEquals("Sending · Work", visuals.message)
+        assertEquals("Queued · Work", visuals.message)
         assertTrue(host.fake.operations("cancelSend").isEmpty())
     }
 
@@ -407,7 +407,7 @@ class SendUndoTest {
             host.fake.outbox[draft.id] = queued.copy(needsSignIn = !reconnecting)
             vm.loadBoxes(); runCurrent()
             assertSame(before, vm.notice)
-            assertEquals(if (reconnecting) "Sending" else SIGN_IN_TO_SEND, visuals.message)
+            assertEquals(if (reconnecting) "Queued" else SIGN_IN_TO_SEND, visuals.message)
             assertTrue(vm.finishSendNotice(before, performed = true))
             runCurrent()
             assertEquals(draft, vm.editor!!.draft)

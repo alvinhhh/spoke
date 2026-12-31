@@ -602,6 +602,27 @@ class ConversationActionsScreenTest {
         rule.onNodeWithContentDescription("Show recipients").assertDoesNotExist()
     }
 
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    @Test fun groupReplyActionsFitOneLineBeneathContinueDraftAtLargeType() {
+        RuntimeEnvironment.setFontScale(1.4f)
+        val held = Draft("held", key.accountId, key.threadId, to = "maya@paper.example", body = "Unsent draft", revision = 1)
+        open {
+            deliver(thread(key).last().copy(cc = listOf("copy@example.org"), canReplyAll = true))
+            drafts[held.id] = held
+        }
+        val primary = button("Continue draft").assertIsDisplayed().getBoundsInRoot()
+        val buttons = listOf("Reply", "Reply all", "Forward").map { label ->
+            rule.onNodeWithContentDescription(label).assertIsDisplayed().assertIsEnabled().assertHasClickAction()
+                .assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp).getBoundsInRoot()
+        }
+        assertTrue(buttons.all { it.top >= primary.bottom && it.top == buttons.first().top })
+        assertTrue(buttons.zipWithNext().all { (a, b) -> a.right <= b.left })
+        rule.onNodeWithContentDescription("Reply all").performTouchInput { click() }
+        rule.waitForIdle()
+        assertRequest("beginReply", "replyAll")
+        assertEquals(held, fake.drafts[held.id])
+    }
+
     @OptIn(ExperimentalTestApi::class)
     @Test fun enterOnContinueDraftOpensOnlyTheSavedReplyWithoutPreviewingIt() {
         val held = Draft("held", key.accountId, key.threadId, to = "maya@paper.example", subject = "Unsent subject",

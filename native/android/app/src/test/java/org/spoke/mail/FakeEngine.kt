@@ -259,6 +259,16 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
             }
         }
         "draftRows" -> json(request.draftPage(request.maybe("accountId")))
+        "draftCc" -> {
+            val draft = waiting().find { it.id == request.text("draftId") } ?: throw MailError("conflict")
+            if (draft.accountId != request.text("accountId")) throw MailError("wrongAccount")
+            if (draft.revision != request.long("expectedRevision") || draft.cc.isBlank()) throw MailError("conflict")
+            val cc = draft.cc
+            buildJsonObject {
+                put("accountId", draft.accountId); put("draftId", draft.id); put("revision", draft.revision)
+                put("ccPreview", if (cc.codePointCount(0, cc.length) > 500) cc.substring(0, cc.offsetByCodePoints(0, 500)) + "…" else cc)
+            }
+        }
         "threadDraftRows" -> {
             val key = request.thread()
             json(request.draftPage(key.accountId, key.threadId))
@@ -636,7 +646,7 @@ internal class FakeEngine(val now: () -> Long = { NOW }) : Bridge {
         val own = BodyParts(draft.body).message.trim()
         // The engine writes from fixed wording and refuses anything else.
         val text = when (request.text("instruction")) {
-            "" -> if (thread.isEmpty()) throw MailError("unavailable") else "Thank you for the quote of USD 650. Could you confirm what it includes?"
+            "" -> if (thread.isEmpty()) throw MailError("unavailable") else "Thanks for the USD 650 quote. What time on Friday do you need a decision?"
             "shorten" -> own.substringBefore('.') + "."
             "ask for an invoice" -> "Could you please send an invoice?"
             else -> throw MailError("unavailable")

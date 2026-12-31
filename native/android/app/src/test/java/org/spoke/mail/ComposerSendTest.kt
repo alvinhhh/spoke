@@ -44,7 +44,7 @@ class ComposerSendTest {
         assertNull(vm.editor)
         val item = host.fake.outbox.values.single()
         assertEquals(NOW + 10, host.scheduled.last())
-        assertEquals("Sending, then Done", vm.notice?.text)
+        assertEquals("Queued · Done after sending", vm.notice?.text)
         assertEquals("Undo send", vm.notice?.action)
         vm.notice!!.perform(); runCurrent()
         val undo = host.fake.operations("cancelSend").single()

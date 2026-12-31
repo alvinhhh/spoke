@@ -43,6 +43,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -378,8 +379,8 @@ private fun LazyListScope.end(vm: Mailbox) {
 
 // Heading
 
-@Composable private fun MailSearchBar(content: @Composable RowScope.() -> Unit) =
-    HStack(Modifier.fillMaxWidth().padding(horizontal = ListEdge).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
+@Composable private fun MailSearchBar(inset: Dp = ListEdge, content: @Composable RowScope.() -> Unit) =
+    HStack(Modifier.fillMaxWidth().padding(horizontal = inset).clip(CircleShape).background(MaterialTheme.colorScheme.surfaceContainerHigh)
         .heightIn(min = 52.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically, content = content)
 
 @Composable private fun ListTitle(vm: Mailbox, choose: (() -> Unit)?, commands: MailCommandMenu, compose: @Composable () -> Unit) {
@@ -785,20 +786,35 @@ private class Filters(vm: Mailbox) {
     val focus = remember { FocusRequester() }
     val keyboard = LocalSoftwareKeyboardController.current
     val value = vm.searchInput
+    // A result names its own account, even when the search includes other accounts.
+    val account = vm.filter
+    val scope = if (vm.accounts.size > 1) account?.let(vm::listAccountName) ?: "All accounts" else null
+    val inset = if (scope != null && LocalDensity.current.fontScale >= 1.5f) 8.dp else ListEdge
     LaunchedEffect(vm.query) { if (vm.query.isEmpty() || vm.query.endsWith(':')) focus.requestFocus() }
-    MailSearchBar {
+    MailSearchBar(inset) {
         Action(Icons.AutoMirrored.Outlined.ArrowBack, "Close search", onClick = vm::closeSearch)
         val colors = MaterialTheme.colorScheme
         val style = MaterialTheme.typography.bodyLarge
         // The keyboard can send several edits before the next frame.
         var previous = value.text
         BasicTextField(value, { if (vm.editSearch(previous, it)) previous = it.text },
-            Modifier.weight(1f).padding(horizontal = 4.dp).focusRequester(focus),
+            Modifier.weight(1f).padding(horizontal = 4.dp).focusRequester(focus).semantics {
+                if (scope != null) stateDescription = scope
+            },
             textStyle = style.copy(color = colors.onSurface), singleLine = true, cursorBrush = SolidColor(colors.primary),
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search), keyboardActions = KeyboardActions { keyboard?.hide() }) { text ->
-            Box(Modifier.heightIn(min = 48.dp), contentAlignment = Alignment.CenterStart) {
-                if (vm.query.isEmpty()) Text("Search all mail", color = colors.onSurfaceVariant, style = style, maxLines = 1)
-                text()
+            Column(Modifier.heightIn(min = 52.dp).padding(vertical = 4.dp), Arrangement.Center) {
+                if (scope != null) key(scope) {
+                    // Shared domains use full addresses. Panning the label leaves the query and caret alone.
+                    Box(Modifier.clearAndSetSemantics {}) {
+                        val label = if (account == null) Modifier else Modifier.horizontalScroll(rememberScrollState())
+                        Text(scope, label, colors.onSurfaceVariant, style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+                Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
+                    if (vm.query.isEmpty()) Text("Search all mail", color = colors.onSurfaceVariant, style = style, maxLines = 1)
+                    text()
+                }
             }
         }
         if (vm.query.isNotEmpty()) {
@@ -807,7 +823,7 @@ private class Filters(vm: Mailbox) {
         }
     }
     // Keep the active field above the keyboard even when the filters scroll away.
-    vm.senderEdit?.let { SenderField(vm, it) }
+    vm.senderEdit?.let { SenderField(vm, it, inset) }
     Spacer(Modifier.height(8.dp))
 }
 
@@ -838,7 +854,7 @@ private class Filters(vm: Mailbox) {
     }) { vm.editSender(sender) }
 }
 
-@Composable private fun SenderField(vm: Mailbox, edit: SenderEdit) {
+@Composable private fun SenderField(vm: Mailbox, edit: SenderEdit, inset: Dp) {
     val focus = remember { FocusRequester() }
     val manager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -849,7 +865,7 @@ private class Filters(vm: Mailbox) {
     val colors = MaterialTheme.colorScheme
     val style = MaterialTheme.typography.bodyLarge
     val empty = edit.text.text.isEmpty()
-    MailSearchBar {
+    MailSearchBar(inset) {
         BasicTextField(edit.text, Modifier.weight(1f).padding(start = 12.dp, end = 4.dp).focusRequester(focus).semantics {
             contentDescription = "From"
             if (empty) stateDescription = "Name or email"

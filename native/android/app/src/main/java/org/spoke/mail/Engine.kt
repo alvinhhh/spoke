@@ -30,6 +30,12 @@ private fun draftExcerpt(text: String, limit: Int = 160): String? {
     return text.replace(excerptBreaks, " ").trim().ifEmpty { null }
 }
 
+private fun copyExcerpt(text: String) = draftExcerpt(text, if (text.endsWith('…')) 501 else 500)
+
+@Serializable private class DraftCc(
+    val accountId: String, val draftId: String, val revision: Long, val ccPreview: String,
+)
+
 /** Older engines return only the draft. Keep the fallback bounded even for a long message. */
 internal fun ReplyStart.savedPreview(): String? {
     val text = replyContext?.preview ?: draft.body
@@ -394,6 +400,16 @@ internal class Engine internal constructor(
             if (it.accountId != id || it.id != draftId) throw MailError("wrongAccount")
         }
     suspend fun openDraft(id: String, draftId: String) = stored("openDraft", id, draftId)
+    suspend fun draftCc(row: DraftRow): String {
+        val revision = row.revision ?: throw MailError("conflict")
+        if (!row.hasCc || row.accountId.isBlank() || row.id.isBlank() || revision < 0) throw MailError("conflict")
+        val result = request<DraftCc>("draftCc") {
+            draft(row.accountId, row.id); expected(revision)
+        }
+        if (result.accountId != row.accountId || result.draftId != row.id) throw MailError("wrongAccount")
+        if (result.revision != revision) throw MailError("conflict")
+        return copyExcerpt(result.ccPreview) ?: throw MailError("internal")
+    }
     suspend fun threadDraftRows(key: ThreadKey, limit: Int = 2, offset: Int = 0, includePreview: Boolean = false): DraftPage {
         require(limit in 1..200 && offset in 0..10_000)
         val page = request<DraftPage>("threadDraftRows") {
@@ -404,9 +420,7 @@ internal class Engine internal constructor(
             page.rows.distinctBy { it.id }.size != page.rows.size) throw MailError("conflict")
         return page.copy(rows = page.rows.map { row ->
             if (row.id.isBlank() || row.revision == null || row.revision < 0) throw MailError("conflict")
-            // The picker can receive 500 characters plus a trailing ellipsis.
-            fun copies(value: String?) = if (includePreview && value != null)
-                draftExcerpt(value, if (value.endsWith('…')) 501 else 500) else null
+            fun copies(value: String?) = if (includePreview) value?.let(::copyExcerpt) else null
             row.copy(preview = if (includePreview) row.preview?.let(::draftExcerpt) else null,
                 ccPreview = copies(row.ccPreview), bccPreview = copies(row.bccPreview))
         })

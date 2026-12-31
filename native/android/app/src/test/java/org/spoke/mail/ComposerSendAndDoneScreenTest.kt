@@ -58,7 +58,7 @@ class ComposerSendAndDoneScreenTest {
         val otherKey = ThreadKey(other.accountId, other.threadId)
         val shown = rule.runOnIdle { requireNotNull(vm.sendUndo).also { vm.open(otherKey) } }
         rule.waitForIdle()
-        val status = "Sending, then Done · Work"
+        val status = "Queued · Done after sending · Work"
         val undo = rule.onNode(hasText("Undo send") and hasClickAction())
         val description = "Undo send: $status, To proof@example.org and 1 more"
         rule.onNodeWithText(status).assertIsDisplayed()

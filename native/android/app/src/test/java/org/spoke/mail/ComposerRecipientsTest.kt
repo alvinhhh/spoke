@@ -8,6 +8,8 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ActivityScenario
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.encodeToJsonElement
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Rule
@@ -70,14 +72,82 @@ class ComposerRecipientsScreenTest {
         activity = ActivityScenario.launch(MainActivity::class.java)
         rule.waitForIdle()
         rule.onNode(hasText("Revised quote", substring = true) and hasClickAction()).performClick()
-        action("Reply all").assertExists()
+        rule.onNode((hasText("Reply all") or hasContentDescription("Reply all")) and hasClickAction()).assertExists()
         action("Continue draft").performClick()
-        if (draft.cc.isNotBlank() || draft.bcc.isNotBlank()) action("Edit draft").performClick()
+        if (draft.cc.isNotBlank() || draft.bcc.isNotBlank()) {
+            if (rule.onAllNodesWithText("Edit draft").fetchSemanticsNodes().isEmpty())
+                rule.onNode(hasScrollToIndexAction() and hasAnyAncestor(isDialog())).performScrollToNode(hasText("Edit draft"))
+            action("Edit draft").assertIsDisplayed().performClick()
+        }
         rule.waitForIdle()
+    }
+
+    @Config(qualifiers = "w320dp-h480dp-mdpi")
+    @Test fun shortReviewedReplyStartsAtToAndKeepsTheUsersEditsWhenReturningFromTheBody() {
+        RuntimeEnvironment.setFontScale(2f)
+        val draft = held.copy(to = "a@paper.org", cc = "b@paper.org", bcc = "private@example.org", body = "See the proof.")
+        resume(draft)
+        rule.onNodeWithText("Check recipients").assertIsDisplayed()
+        field("To").assertIsDisplayed().assertIsFocused().assert(hasText(draft.to))
+        field("Cc").assertIsDisplayed().assert(hasText(draft.cc))
+        field("Message").assert(hasText(draft.body))
+        assertEquals(draft, fake.drafts[draft.id])
+        assertTrue(fake.operations("save").isEmpty())
+
+        field("To").performImeAction()
+        val edited = "orders@example.org; print@example.org"
+        field("Cc").assertIsFocused().performTextReplacement(edited)
+        field("Cc").assertIsFocused().performImeAction()
+        field("Bcc").assertIsFocused().assert(hasText(draft.bcc)).performImeAction()
+        field("Subject").assertIsFocused().performImeAction()
+        field("Message").assertIsFocused().performTextReplacement("New unsent text.")
+        scroll(3000f)
+        rule.onNodeWithContentDescription("More").performClick()
+        action("Check recipients").assertIsDisplayed().performClick()
+        field("To").assertIsDisplayed().assert(hasText(draft.to))
+        field("Cc").assert(hasText(edited))
+        field("Bcc").assert(hasText(draft.bcc))
+        field("Message").assert(hasText("New unsent text."))
+        assertTrue(fake.operations("queue").isEmpty() && fake.operations("queueAndDone").isEmpty())
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    @Test fun longReviewedAddressesOpenAtTheFirstRecipientWithoutExposingBlindCopiesInTheHint() {
+        RuntimeEnvironment.setFontScale(2f)
+        val draft = held.copy(to = "\"Lee, Jules\" <jules@example.org>; proofs@example.org",
+            cc = "team@example.org,   print@example.org", bcc = "copy@example.org; owner@example.org")
+        resume(draft)
+        rule.onNodeWithText("Check recipients").assertIsDisplayed()
+            .assert(hasContentDescription("owner@example.org", substring = true).not())
+        field("To").assertIsFocused().assertIsDisplayed().assert(hasText(draft.to))
+        field("Cc").assertIsDisplayed().assert(hasText(draft.cc))
+        field("Bcc").assert(hasText(draft.bcc))
+        assertEquals(draft, fake.drafts[draft.id])
+        assertTrue(fake.operations("save").isEmpty())
+    }
+
+    @Test fun acceptingTheDifferentRecipientsWarningFocusesToEvenWithoutCopies() {
+        fake.install()
+        val draft = held.copy(to = "orders@example.org")
+        fake.drafts[draft.id] = draft
+        fake.answers["beginReply"] = Json.encodeToJsonElement(ReplyStart(draft, resumed = true, recipientsChanged = true))
+        activity = ActivityScenario.launch(MainActivity::class.java)
+        rule.onNode(hasText("Revised quote", substring = true) and hasClickAction()).performClick()
+        action("Reply").performClick()
+        rule.onNodeWithText("Continue saved reply?").assertIsDisplayed()
+        rule.onNode(hasText("Continue draft") and hasAnyAncestor(isDialog())).performClick()
+        field("To").assertIsDisplayed().assertIsFocused().assert(hasText(draft.to))
+        field("Cc").assertDoesNotExist()
+        field("Bcc").assertDoesNotExist()
+        field("Message").assert(hasText(draft.body))
+        assertEquals(2, fake.operations("beginReply").size)
+        assertTrue(fake.operations("save").isEmpty() && fake.operations("queue").isEmpty())
     }
 
     @Test fun scrollingADirectDraftInAGroupShowsOnlyItsOwnRecipientAndKeepsBodyFocus() {
         resume(held)
+        field("Message").assertIsFocused()
+        field("Bcc").assertDoesNotExist()
         scroll(-10000f)
         field("To").assertIsDisplayed()
         action("1 recipient").assertDoesNotExist()

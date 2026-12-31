@@ -345,6 +345,24 @@ final class Workspace {
     }
 
     var syncing = false
+    private var refreshingMailboxes = Set<String>()
+    private var requestedMailboxes = [String: String]()
+
+    func canRefresh(_ account: MailAccount) -> Bool {
+        !account.sample && isCurrent(account) && !removingAccount && !changingAddress &&
+            !refreshingMailboxes.contains(account.id) && requestedMailboxes[account.id] != account.email &&
+            !pausedByProvider().contains(account.id)
+    }
+
+    private func takeMailboxRequests() -> Set<String> {
+        guard !requestedMailboxes.isEmpty else { return [] }
+        let requests = requestedMailboxes
+        requestedMailboxes.removeAll()
+        return Set(accounts.compactMap { account in
+            requests[account.id] == account.email && canRefresh(account) ? account.id : nil
+        })
+    }
+
     var ticking = false
     enum ProviderSearch { case idle, searching, partial, interrupted }
     private struct OnlinePage {
@@ -3005,7 +3023,17 @@ extension Workspace {
             return
         }
         if syncTask != nil {
-            if !background, requested == nil {
+            guard !background else { return }
+            if let requested {
+                // An unrelated login may stall a whole pass. Wake its event loop
+                // without requesting another pass over the other mailboxes.
+                let idle = accounts.filter { requested.contains($0.id) && canRefresh($0) }
+                if !idle.isEmpty {
+                    let wake = requestedMailboxes.isEmpty && pendingRefresh == nil
+                    for account in idle { requestedMailboxes[account.id] = account.email }
+                    if wake { refreshEvents?.yield(.check) }
+                }
+            } else {
                 enqueue(.request(paused))
             }
             return
@@ -3019,23 +3047,28 @@ extension Workspace {
         }
         guard !initial.isEmpty else { return }
         syncing = true
+        refreshingMailboxes = Set(initial.map(\.id))
         syncTask = Task {
             defer {
                 syncTask = nil
                 syncing = false
+                refreshingMailboxes.removeAll()
+                let requested = takeMailboxRequests()
                 let last = pendingRefresh
                 pendingRefresh = nil
                 // A reconnect or explicit refresh may arrive while the final
                 // page is being applied, after its event reader has closed.
-                if !Task.isCancelled, self.engine === engine, let last {
+                if !Task.isCancelled, self.engine === engine {
                     switch last {
                     case .request(let paused):
-                        refresh(except: paused, pull: pull)
+                        refresh(except: paused.subtracting(requested), pull: pull)
                     case .tick(let now, let inactive, true):
                         var due = syncRecovery.due(accounts, at: now, background: inactive, returning: true)
                         due.formUnion(dueForRecovery(at: now))
-                        if !due.isEmpty { refresh(background: inactive, only: due, pull: pull) }
-                    case .tick: break
+                        due.formUnion(requested)
+                        if !due.isEmpty { refresh(background: inactive && requested.isEmpty, only: due, pull: pull) }
+                    case .tick, nil:
+                        if !requested.isEmpty { refresh(only: requested, pull: pull) }
                     }
                 }
             }
@@ -3088,8 +3121,9 @@ extension Workspace {
     ) async -> [MailAccount] {
         let (events, sink) = AsyncStream<RefreshEvent>.makeStream()
         refreshEvents = sink
-        if pendingRefresh != nil { sink.yield(.check) }
-        defer { refreshEvents = nil; sink.finish() }
+        refreshingMailboxes = Set(batch.map(\.id))
+        if pendingRefresh != nil || !requestedMailboxes.isEmpty { sink.yield(.check) }
+        defer { refreshEvents = nil; refreshingMailboxes.removeAll(); sink.finish() }
         return await withDiscardingTaskGroup { group in
             var waiting = batch
             var running = Set<String>()
@@ -3112,13 +3146,15 @@ extension Workspace {
                         } catch { sink.yield(.page(account, started, .failure(error))) }
                     }
                 }
-                guard !running.isEmpty || pendingRefresh != nil, let event = await next.next() else { break }
+                guard !running.isEmpty || pendingRefresh != nil || !requestedMailboxes.isEmpty,
+                      let event = await next.next() else { break }
                 // A slow page or password prompt mustn't mask the next check of
                 // an account that already finished, including a newly due send.
                 guard case .page(let account, let started, let result) = event else {
                     let trigger = pendingRefresh
                     pendingRefresh = nil
-                    guard let trigger, !removingAccount, !changingAddress else { continue }
+                    let requested = takeMailboxRequests()
+                    guard !removingAccount, !changingAddress else { continue }
                     var due = Set<String>()
                     var sends = Set<String>()
                     switch trigger {
@@ -3132,18 +3168,24 @@ extension Workspace {
                     case .request(let paused):
                         due = Set(accounts.map(\.id)).subtracting(paused)
                         reconnected.formUnion(running.intersection(due))
+                    case nil: break
                     }
+                    due.formUnion(requested)
                     let idle = accounts.filter { !$0.sample && !running.contains($0.id) }
                     let queued = Set(waiting.map(\.id))
                     waiting.removeAll { sends.contains($0.id) }
                     waiting.insert(contentsOf: idle.filter { sends.contains($0.id) }, at: 0)
                     waiting += idle.filter { due.contains($0.id) && !queued.contains($0.id) && !sends.contains($0.id) }
+                    refreshingMailboxes.formUnion(waiting.map(\.id))
                     continue
                 }
                 running.remove(account.id)
                 let retryOffline = reconnected.remove(account.id) != nil
                 let sendCameDue = dueWhileRunning.remove(account.id) != nil
-                defer { alerts?.endChecking(account.id) }
+                defer {
+                    if !waiting.contains(where: { $0.id == account.id }) { refreshingMailboxes.remove(account.id) }
+                    alerts?.endChecking(account.id)
+                }
                 guard !Task.isCancelled, self.engine === engine, isCurrent(account) else { continue }
                 do {
                     let data = try result.get()

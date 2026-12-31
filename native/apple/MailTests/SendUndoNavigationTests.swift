@@ -785,6 +785,80 @@ final class SendUndoNavigationTests: XCTestCase {
         }
     }
 
+    func testManualOutlookRefreshDoesNotWaitForOtherSignIns() async throws {
+        let (mail, _) = try await inbox()
+        mail.accounts = mail.accounts.map {
+            MailAccount(id: $0.id, provider: $0.id == "work" ? .gmail : .graph,
+                        email: $0.email, name: $0.name, aliases: [], signature: "", sample: false)
+        }
+        let outlook = try XCTUnwrap(mail.accounts.first { $0.id == "personal" })
+        let gmail = try XCTUnwrap(mail.accounts.first { $0.id == "work" })
+        var attempts = [String]()
+        var release = false
+        defer { release = true }
+        mail.refresh { _, account, _, _ in
+            attempts.append(account.id)
+            if account == gmail {
+                while !release { try await Task.sleep(for: .milliseconds(10)) }
+            } else if attempts.filter({ $0 == outlook.id }).count == 1 {
+                throw MailFailure(code: "offline")
+            }
+            return ProviderResult(more: false, changed: 0, incomplete: false)
+        }
+        try await ready { mail.syncIssues[outlook.id] != nil && attempts.count == 2 }
+        XCTAssertTrue(mail.canRefresh(outlook))
+        XCTAssertFalse(mail.canRefresh(gmail))
+        // Settings requests only this mailbox. Two quick taps must coalesce.
+        mail.refresh(only: [outlook.id])
+        XCTAssertFalse(mail.canRefresh(outlook))
+        // Saving a signature reloads the same mailbox while its request is queued.
+        let edited = MailAccount(id: outlook.id, provider: outlook.provider, email: outlook.email,
+                                 name: outlook.name, aliases: [], signature: "Regards", sample: false)
+        mail.accounts = [gmail, edited]
+        XCTAssertFalse(mail.canRefresh(edited))
+        mail.refresh(only: [edited.id])
+        try await ready { mail.syncIssues[outlook.id] == nil && mail.canRefresh(edited) }
+        XCTAssertFalse(mail.canRefresh(gmail))
+        XCTAssertTrue(mail.syncing)
+        release = true
+        try await ready { !mail.syncing }
+        XCTAssertEqual(attempts.sorted(), ["personal", "personal", "work"])
+    }
+
+    func testTargetedRefreshDoesNotLoseAnotherRequestOrBreakAProviderHold() async throws {
+        let (mail, _) = try await inbox()
+        let active = mail.accounts.map {
+            MailAccount(id: $0.id, provider: .graph, email: $0.email,
+                        name: $0.name, aliases: [], signature: "", sample: false)
+        }
+        let held = MailAccount(id: "held", provider: .graph, email: "held@example.test",
+                               name: "Held", aliases: [], signature: "", sample: false)
+        let waiting = MailAccount(id: "waiting", provider: .gmail, email: "waiting@example.test",
+                                  name: "Waiting", aliases: [], signature: "", sample: false)
+        mail.accounts = active + [held, waiting]
+        mail.syncFailed(held, MailFailure(code: "rateLimited"))
+        XCTAssertFalse(mail.canRefresh(held))
+        var attempts = [String]()
+        var release = false
+        defer { release = true }
+        mail.refresh(only: [waiting.id]) { _, account, _, _ in
+            attempts.append(account.id)
+            if account == waiting {
+                while !release { try await Task.sleep(for: .milliseconds(10)) }
+                throw MailFailure(code: "offline")
+            }
+            return ProviderResult(more: false, changed: 0, incomplete: false)
+        }
+        try await ready { attempts == [waiting.id] }
+        for item in active + [held, waiting] { mail.refresh(only: [item.id]) }
+        try await ready { attempts.count >= 3 }
+        release = true
+        try await ready { !mail.syncing }
+        XCTAssertEqual(attempts.sorted(), ["personal", "waiting", "work"])
+        XCTAssertNotNil(mail.syncIssues[held.id])
+        XCTAssertTrue(mail.canRefresh(waiting))
+    }
+
     func testOutlookShowsFreshMailWhileAnotherAccountWaitsToSignIn() async throws {
         for inactive in [false, true] {
             let (mail, _) = try await inbox()

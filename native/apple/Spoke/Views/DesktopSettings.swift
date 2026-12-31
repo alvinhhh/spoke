@@ -780,7 +780,7 @@ private struct AccountDetails: View {
                         Spacer(minLength: 8)
                         Button("Refresh") { model.refresh(only: [account.id]) }
                             .names(account)
-                            .disabled(model.syncing || model.pausedByProvider().contains(account.id))
+                            .disabled(!model.canRefresh(account))
                     }
                 }
                 attention

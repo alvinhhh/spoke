@@ -185,7 +185,7 @@ struct AccountSettings: View {
             }
             if !account.sample {
                 action("Refresh") { model.refresh(only: [account.id]) }
-                    .disabled(model.syncing || model.pausedByProvider().contains(account.id))
+                    .disabled(!model.canRefresh(account))
                 action("Sign in again") { model.signIn(account.provider, existing: account) }
             }
         }

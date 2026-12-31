@@ -62,16 +62,15 @@ internal sealed partial class Workspace
         return (chosen, instruction.Text.ReplaceLineEndings("\n"));
     }
 
-    private async Task<(bool Apply, string? Edit)> ReviewWriting(Draft original, string suggested, string text,
-        ModelWarning[] warnings, StackPanel excerpts, string title)
+    private async Task<(bool Apply, string? Edit)> ReviewWriting(Draft original, ModelProposal proposal, StackPanel excerpts, string title)
     {
+        var (suggested, text) = (proposal.Message, proposal.Text);
         if (!text.StartsWith(suggested, StringComparison.Ordinal)) throw new MailException("invalid");
         var edited = Input("Proposed message", lines: true);
         edited.Text = suggested;
-        var review = Column(10, Theme.Text("Warnings cover only the original suggestion. Check facts and commitments after editing."));
-        foreach (var warning in warnings) review.Children.Add(ModelText(WarningLine(warning)));
-        review.Children.Add(edited);
-        review.Children.Add(excerpts);
+        var warnings = Column(6, Theme.Text("Warnings apply to the original suggestion. Check any edits before sending."));
+        foreach (var warning in proposal.Warnings) warnings.Children.Add(ModelText(WarningLine(warning)));
+        var review = Column(10, excerpts);
         if (text.Length > suggested.Length)
         {
             review.Children.Add(Theme.Text("Retained text", Theme.Strong));
@@ -79,7 +78,8 @@ internal sealed partial class Workspace
         }
         review.Children.Add(Theme.Text("Current message", Theme.Strong));
         review.Children.Add(ModelText(original.Body.Length == 0 ? "(Empty)" : original.Body));
-        if (!await Ask(title, ModelPage(review), "Replace message", "Keep current", safe: false)) return (false, null);
+        var layout = ReviewLayout(ModelPage(review), edited, warnings);
+        if (!await Ask(title, layout, "Replace message", "Keep current", safe: false)) return (false, null);
         var message = edited.Text.ReplaceLineEndings("\n").TrimEnd();
         return (true, message == suggested ? null : message);
     }
@@ -98,7 +98,8 @@ internal sealed partial class Workspace
         AutomationProperties.SetName(note, "Message warnings");
         var excerpts = SourceReview(request.Sources, request.Omitted, request.Withheld, request.Shortened);
         AutomationProperties.SetAutomationId(excerpts, "DeviceModelReviewSources");
-        var content = Column(10, Theme.Text("Check facts and commitments. Warnings can miss errors."), edited, excerpts);
+        var content = Column(10, Theme.Text("Check facts and commitments. Warnings can miss errors."));
+        content.Children.Add(excerpts);
         if (proposal.Text.Length > proposal.Message.Length)
         {
             content.Children.Add(Theme.Text("Retained text", Theme.Strong));
@@ -106,14 +107,7 @@ internal sealed partial class Workspace
         }
         content.Children.Add(Theme.Text("Current message", Theme.Strong));
         content.Children.Add(ModelText(original.Body.Length == 0 ? "(Empty)" : original.Body));
-        var page = ModelPage(content);
-        var layout = new Grid { MinWidth = DialogWidth, MaxHeight = page.MaxHeight };
-        layout.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
-        layout.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        var warningPage = new ScrollViewer { Content = note, MaxHeight = layout.MaxHeight * .4 };
-        Grid.SetRow(warningPage, 1);
-        layout.Children.Add(page);
-        layout.Children.Add(warningPage);
+        var layout = ReviewLayout(ModelPage(content), edited, note);
         var form = new ContentDialog
         {
             Title = "Review local draft", Content = layout, PrimaryButtonText = "Replace message",
@@ -301,7 +295,7 @@ internal sealed partial class Workspace
             run.EndProgress();
         }
         if (!run.Current(proposal.ExpiresAt)) return;
-        var review = await ReviewWriting(original, proposal.Message, proposal.Text, proposal.Warnings, excerpts(), title);
+        var review = await ReviewWriting(original, proposal, excerpts(), title);
         if (!review.Apply || !run.Current(proposal.ExpiresAt)) return;
         if (!await apply(proposal, review.Edit))
         {

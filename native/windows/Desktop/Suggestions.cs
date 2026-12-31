@@ -34,6 +34,47 @@ internal sealed partial class Workspace
         return new() { Content = content, Padding = new(0, 0, 16, 0) };
     }
 
+    // Keep the actual editor in view while the cited messages scroll. There is no
+    // second copy of the suggestion to refresh when a keystroke precedes TextChanged.
+    private FrameworkElement ReviewLayout(ScrollViewer page, TextBox suggestion, FrameworkElement note)
+    {
+        double scale = display.TextScaleFactor;
+        // ContentDialog caps its height even when the host window is much taller.
+        double room = Math.Clamp(root.ActualHeight - 260, 160, 540);
+        page.IsTabStop = true;
+        page.MaxHeight = room;
+        if (string.IsNullOrEmpty(AutomationProperties.GetAutomationId(suggestion)))
+            AutomationProperties.SetAutomationId(suggestion, "SuggestionMessage");
+        AutomationProperties.SetAutomationId(page, "SuggestionSources");
+        suggestion.MinHeight = 80 * scale;
+        suggestion.MaxHeight = Math.Clamp(room * .35, 96 * scale, 160 * scale);
+        ScrollViewer.SetVerticalScrollBarVisibility(suggestion, ScrollBarVisibility.Auto);
+
+        // With large type or a short window, let the whole review scroll together
+        // instead of leaving only a sliver of the source or the warning visible.
+        if (room < 256 * scale && page.Content is StackPanel content)
+        {
+            content.Children.Insert(0, suggestion);
+            content.Children.Insert(1, note);
+            return page;
+        }
+        var layout = new Grid { MinWidth = DialogWidth, MaxHeight = room, RowSpacing = 8 };
+        layout.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        layout.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
+        layout.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        layout.Children.Add(suggestion);
+        Grid.SetRow(page, 1);
+        layout.Children.Add(page);
+        var warnings = new ScrollViewer
+        {
+            Content = note, IsTabStop = true, MaxHeight = Math.Max(64 * scale, room * .24)
+        };
+        AutomationProperties.SetName(warnings, "Message warnings");
+        Grid.SetRow(warnings, 2);
+        layout.Children.Add(warnings);
+        return layout;
+    }
+
     private async Task Suggest()
     {
         if (closing || finishing || dialog != null || composer is not Editing open) return;

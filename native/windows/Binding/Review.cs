@@ -59,7 +59,8 @@ public static class Review
         current.Revision == original.Revision && suggestion.Revision == current.Revision &&
         !(suggestion.ExpiresAt <= now) && (current.ThreadId == null) == (latest.Length == 0) &&
         latest.All(m => m.AccountId == current.AccountId && m.ThreadId == current.ThreadId) &&
-        before.Select(m => (m.Id, m.Revision, m.Body)).SequenceEqual(latest.Select(m => (m.Id, m.Revision, m.Body))) &&
+        before.Select(m => (m.AccountId, m.ThreadId, m.Id, m.Revision, m.Body))
+            .SequenceEqual(latest.Select(m => (m.AccountId, m.ThreadId, m.Id, m.Revision, m.Body))) &&
         suggestion.SourceIds.All(id => latest.Any(m => m.Id == id));
 }
 

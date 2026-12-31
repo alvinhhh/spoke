@@ -2683,6 +2683,10 @@ internal static class ContractTests
         var repeated = new Assistant { Sources = ["m1", "m1"] };
         var proposal = await repeated.Form.Session.Suggest("", default);
         That(Review.Sources(proposal.Result, proposal.Thread) is [{ Id: "m1" }], "Repeated sources are shown once");
+        var source = proposal.Thread.Single();
+        foreach (var other in new[] { source with { AccountId = "h" }, source with { ThreadId = "another" } })
+            That(!await repeated.Form.Session.IsCurrent(proposal with { Thread = [other] }, default),
+                "A matching message ID, revision and body cannot substitute for the cited mailbox and conversation");
         await repeated.Form.Session.Reject(proposal);
         That(repeated.Canceled is ["p1"] && repeated.Text == "Hello", "Keeping the draft withdraws the proposal");
         var older = new Assistant { ProposalId = null };

@@ -424,23 +424,16 @@ internal sealed partial class Workspace
         if (composer != open || !await open.Session.IsCurrent(proposal, ct)) return Reviewed.Stale;
         var text = Input("Suggested message", lines: true);
         text.Text = proposal.Message;
-        text.MaxHeight = 220;
-        var items = new List<UIElement> { text };
+        var sources = Review.Sources(proposal.Result, proposal.Thread);
+        var items = new List<UIElement>();
         if (proposal.Retained is { Length: > 0 } retained)
             items.Add(Column(4, Theme.Text("Retained text", Theme.Strong), ModelText(retained)));
         items.Add(Column(4, Theme.Text("Current message", Theme.Strong),
             ModelText(proposal.Original.Body.Length == 0 ? "(Empty)" : proposal.Original.Body)));
 
-        // Keep warnings above the buttons while the editor and source messages scroll independently.
-        var page = ReviewContent(Review.Sources(proposal.Result, proposal.Thread), [.. items]);
+        var page = ReviewContent(sources, [.. items]);
         var note = DialogNote();
-        var layout = new Grid { MinWidth = DialogWidth, MaxHeight = Math.Clamp(root.ActualHeight - 260, 160, 540) };
-        layout.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
-        layout.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        var warnings = new ScrollViewer { Content = note, MaxHeight = layout.MaxHeight * .4 };
-        Grid.SetRow(warnings, 1);
-        layout.Children.Add(page);
-        layout.Children.Add(warnings);
+        var layout = ReviewLayout(page, text, note);
         var form = new ContentDialog
         {
             Title = "Review the suggestion", Content = layout, PrimaryButtonText = "Replace message",

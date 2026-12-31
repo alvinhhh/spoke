@@ -57,6 +57,7 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | recoverDraft | draft:Draft, sender:String, recoveryId?:String, restoreDelivery?:Selection, undoDiscard?:Bool | Save a separate unscheduled copy and return the persisted Draft. |
 | mailboxOverview | accountId?, draftAccountId?, limit?, offset?, includePreview?:Bool | {drafts:DraftPage,delivery:Map<AccountId,DeliveryIssues>,outbox:Outbox[],searches:Map<String,String>} |
 | draftRows | accountId?, limit?, offset?, includePreview?:Bool | {rows:DraftRow[],more:Bool} |
+| draftCc | accountId, draftId, expectedRevision | {accountId, draftId, revision, ccPreview} |
 | openDraft | accountId, draftId | Draft |
 | threadDraftRows | accountId, threadId, limit?, offset?, includePreview?:Bool | {rows:DraftRow[],more:Bool} |
 | openThreadDraft | accountId, threadId, draftId, expectedRevision, requireSingle:Bool | {draft:Draft,resumed:true,recipientsChanged:Bool,replyContext:{sender:String,parentVerified:Bool,preview:String}} |
@@ -205,6 +206,8 @@ Queued messages stop for review. Uncertain attempts remain on hold until reconci
 In Outbox, show `toPreview` under the subject when present. It contains only the To field, truncated after 500 characters with an ellipsis. Older engines can omit this field. Keep it out of notifications and logs. Use the account, draft ID and ticket to change a pending send. The full saved envelope determines delivery.
 
 `draftRows` returns the draft and account IDs, revision, modification time, subject, To and flags for Cc, Bcc and attachments. For a visible Drafts page, request `includePreview: true` to add an optional one-line excerpt of up to 160 characters. Keep it out of background reads and drop it when leaving the list. No attachment contents or copied addresses are included. Use `openDraft` for the full draft and check the revision against the version displayed before acting on a row. Resolve its sender with `identity`. A `chooseSender` response requires an explicit authorized sender on a new compose call. Use `signature` to update future drafts.
+
+**Show Cc** calls `draftCc` only for the draft the user chose. It returns up to 500 Unicode scalar values from Cc and adds an ellipsis if truncated. The response never includes Bcc. Check the mailbox, draft ID and revision before displaying it. Discard the preview when the user dismisses it, leaves Drafts or changes accounts, or when the row changes. If the draft has changed, refresh the list instead of opening a different revision.
 
 **Open draft** uses `threadDraftRows` to list saved replies to this conversation within the receiving mailbox. The page limits match `draftRows`. Request metadata first. If exactly one row exists, pass its ID and revision to `openThreadDraft` with `requireSingle: true`. If several exist, show previews for this conversation alone. Only an explicit selection permits `requireSingle: false`. With `includePreview: true` this list also returns optional `ccPreview` and `bccPreview` fields. Each contains up to 500 characters with an ellipsis if more follow. Clear these values with the excerpt when leaving the picker.
 

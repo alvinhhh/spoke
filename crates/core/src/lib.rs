@@ -1039,6 +1039,18 @@ impl Engine {
                     &cancel,
                 )?);
             }
+            DraftCc {
+                account_id,
+                draft_id,
+                expected_revision,
+            } => {
+                let mailbox = state.store.mailbox(&account_id)?;
+                let cc = mailbox.draft_cc_preview(&draft_id, expected_revision)?;
+                return Ok(json!({
+                    "accountId": account_id, "draftId": draft_id,
+                    "revision": expected_revision, "ccPreview": cc
+                }));
+            }
             ThreadDraftRows {
                 account_id,
                 thread_id,

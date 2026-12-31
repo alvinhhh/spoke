@@ -214,6 +214,11 @@ pub enum Request {
         limit: Option<usize>,
         offset: Option<usize>,
     },
+    DraftCc {
+        account_id: String,
+        draft_id: String,
+        expected_revision: i64,
+    },
     ThreadDraftRows {
         account_id: String,
         thread_id: String,

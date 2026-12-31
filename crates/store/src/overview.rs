@@ -1,5 +1,5 @@
 //! Navigation uses metadata. Only visible draft lists request excerpts.
-//! Copied addresses are limited to the selected conversation.
+//! Copied addresses stay in the selected conversation or a single explicit Cc lookup.
 //! The full body and attachment bytes belong to openDraft.
 use super::*;
 
@@ -118,6 +118,29 @@ impl Mailbox {
             .optional()?
             .unwrap_or_default();
         Ok(())
+    }
+
+    /// Show Cc for one displayed revision. Keep Bcc, text and attachments out of the result.
+    pub fn draft_cc_preview(&self, id: &str, revision: i64) -> Result<String> {
+        if id.is_empty() || revision < 0 {
+            return Err(Error::Invalid);
+        }
+        let cc = self
+            .db
+            .prepare_cached(
+                "SELECT substr(json_extract(d.payload,'$.cc'),1,501)
+               FROM drafts d WHERE d.id=?1 AND d.revision=?2 AND d.conflict<>3
+                AND NOT EXISTS (SELECT 1 FROM outbox q WHERE q.id=d.id)
+                AND NOT EXISTS (SELECT 1 FROM retired r WHERE r.draft=d.id)",
+            )?
+            .query_row(params![id, revision], |row| row.get(0))
+            .optional()?
+            .ok_or(Error::Conflict)?;
+        let preview = address_preview(cc);
+        if preview.is_empty() {
+            return Err(Error::Unavailable);
+        }
+        Ok(preview)
     }
 
     /// An explicit selection from this thread. Never choose a different draft

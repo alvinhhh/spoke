@@ -286,6 +286,59 @@ fn only_a_visible_conversation_gets_bounded_copies_and_the_editor_gets_full_deta
 }
 
 #[test]
+fn show_cc_reads_only_the_selected_saved_revision() {
+    let (_dir, app) = sample();
+    let mut draft = fresh(&app, &begin("quote", "reply"));
+    draft["cc"] = json!("lena@northwind.example");
+    draft["bcc"] = json!("private@northwind.example");
+    draft["body"] = json!("A private reply.");
+    draft["revision"] = json!(1);
+    run(&app, json!({"op":"save","draft":draft}));
+    let request = |account: &str, revision: i64| {
+        json!({
+            "op":"draftCc", "accountId":account, "draftId":draft["id"], "expectedRevision":revision
+        })
+    };
+    assert_eq!(
+        run(&app, request("work", 1)),
+        json!({
+            "accountId":"work", "draftId":draft["id"], "revision":1, "ccPreview":draft["cc"]
+        })
+    );
+    assert!(call(&app, request("personal", 1)).is_err());
+    assert!(call(&app, request("work", -1)).is_err());
+    let mut next = draft.clone();
+    next["cc"] = json!("a".repeat(498) + "東京駅@example.org");
+    next["revision"] = json!(2);
+    run(&app, json!({"op":"save","draft":next,"expectedRevision":1}));
+    assert!(call(&app, request("work", 1)).is_err());
+    assert_eq!(
+        run(&app, request("work", 2))["ccPreview"],
+        "a".repeat(498) + "東京…"
+    );
+    next["cc"] = draft["cc"].clone();
+    next["revision"] = json!(3);
+    run(&app, json!({"op":"save","draft":next,"expectedRevision":2}));
+    run(
+        &app,
+        json!({"op":"queue","draft":next,"expectedRevision":3}),
+    );
+    assert!(call(&app, request("work", 3)).is_err());
+    let mut blind = fresh(&app, &begin("launch", "reply"));
+    blind["bcc"] = json!("private@northwind.example");
+    blind["revision"] = json!(1);
+    run(&app, json!({"op":"save","draft":blind}));
+    assert_eq!(
+        call(
+            &app,
+            json!({"op":"draftCc", "accountId":"work",
+            "draftId":blind["id"], "expectedRevision":1})
+        ),
+        Err(Error::Store(spoke_store::Error::Unavailable))
+    );
+}
+
+#[test]
 fn thread_draft_cannot_bypass_delivery_review_for_another_copy() {
     let (_dir, app) = sample();
     let mut queued = fresh(&app, &begin("quote", "replyAll"));

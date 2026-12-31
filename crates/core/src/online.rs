@@ -478,7 +478,7 @@ fn record_refresh(m: &Mailbox, result: &Result<Value>) -> Result<()> {
         m.set("lastFullRefresh", &at)?;
         m.record_clearance(at)?;
     } else {
-        m.clear("lastFullRefresh")?;
+        m.invalidate_refresh()?;
     }
     Ok(())
 }

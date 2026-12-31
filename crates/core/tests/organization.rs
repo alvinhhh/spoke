@@ -172,6 +172,29 @@ fn cleanup_rechecks_stars_rejects_duplicates_and_rolls_back_the_whole_selection(
 }
 
 #[test]
+fn last_sync_belongs_to_one_connected_mailbox_and_never_proves_inbox_zero_after_a_gap() {
+    for sample in [false, true] {
+        let dir = seed(sample);
+        let store = Store::open(dir.path(), &KEY).unwrap();
+        let desk = store.mailbox("desk").unwrap();
+        for at in [NOW - 30, NOW] {
+            desk.set("lastFullRefresh", &at).unwrap();
+            let expected = (!sample).then_some(at);
+            assert_eq!(desk.last_synced_at(NOW).unwrap(), expected);
+            assert_eq!(desk.last_synced_at(at - 1).unwrap(), None);
+            desk.invalidate_refresh().unwrap();
+            desk.invalidate_refresh().unwrap();
+            assert_eq!(desk.last_synced_at(NOW).unwrap(), expected);
+            assert_eq!(desk.get::<i64>("lastFullRefresh").unwrap(), None);
+            assert_eq!(
+                store.mailbox("home").unwrap().last_synced_at(NOW).unwrap(),
+                None
+            );
+        }
+    }
+}
+
+#[test]
 fn incomplete_offline_pending_failed_stale_and_filtered_views_never_qualify() {
     let dir = seed(false);
     let mut store = Store::open(dir.path(), &KEY).unwrap();

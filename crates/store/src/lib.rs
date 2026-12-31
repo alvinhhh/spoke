@@ -584,6 +584,27 @@ impl Mailbox {
         self.db.execute("DELETE FROM settings WHERE k=?1", [k])?;
         Ok(())
     }
+    /// Only a complete refresh can qualify Inbox Zero. Keep its time for
+    /// Accounts if a later attempt goes offline or has more pages to fetch.
+    pub fn invalidate_refresh(&self) -> Result<()> {
+        self.db.execute(
+            "UPDATE OR REPLACE settings SET k='previousFullRefresh' WHERE k='lastFullRefresh'",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn last_synced_at(&self, clock: i64) -> Result<Option<i64>> {
+        if self.account.sample {
+            return Ok(None);
+        }
+        let at = match self.get::<i64>("lastFullRefresh")? {
+            Some(at) => Some(at),
+            None => self.get("previousFullRefresh")?,
+        };
+        Ok(at.filter(|at| *at > 0 && *at <= clock))
+    }
+
     /// Clear the incoming and SMTP pauses together once the replacement
     /// credential is in the system vault. Missing offline defaults to false.
     pub fn resume_servers(&self) -> Result<()> {

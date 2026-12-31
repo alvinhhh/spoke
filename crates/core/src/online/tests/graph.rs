@@ -539,6 +539,9 @@ impl Fixture {
                 engine.pull(&self.account, &client, query, &Arc::default())
             });
         record_result(&mut engine.lock().unwrap(), id, &generation, &result).unwrap();
+        if query.is_none() {
+            self.mailbox(|m| record_refresh(m, &result)).unwrap();
+        }
         result
     }
     fn wake(&self, cancel: &Cancel, deadline: Instant) -> Result<Value> {
@@ -3054,4 +3057,43 @@ fn only_a_healthy_feed_of_new_mail_holds_an_alert() {
     assert_eq!(inbox(None), Err(Error::Offline));
     assert_eq!(f.alert()["notify"], true);
     f.done();
+}
+
+#[test]
+fn last_sync_requires_finished_mail_and_survives_partial_refresh_and_reopen() {
+    let mut f = Fixture::new(&[INBOX], &[]);
+    assert_eq!(f.status().get("lastSyncedAt"), Some(&Value::Null));
+    let before = now();
+    f.expect([holds(INBOX, &[])]);
+    f.settle();
+    let at = f.status()["lastSyncedAt"].as_i64().unwrap();
+    assert!((before..=now()).contains(&at));
+
+    // A provider search can return a complete page without checking the inbox.
+    let earlier = at - 320;
+    f.mailbox(|m| m.set("lastFullRefresh", &earlier)).unwrap();
+    f.expect([get("messages", json!({"value":[]}))]);
+    f.search("filing renewal").unwrap();
+    assert_eq!(f.status()["lastSyncedAt"], earlier);
+    f.expect([step(Method::GET, delta(INBOX, "1"), Err(Remote::Offline))]);
+    assert_eq!(f.sync(), Err(Error::Offline));
+    f.done();
+    f.restart();
+    let status = f.status();
+    assert_eq!(status["lastSyncedAt"], earlier);
+    assert_eq!(status["offline"], true);
+    assert_eq!(
+        f.mailbox(|m| m.get::<i64>("lastFullRefresh")).unwrap(),
+        None
+    );
+    f.expect([get(delta(INBOX, "1"), partial(&[], skip(INBOX, "late")))]);
+    assert_eq!(f.sync().unwrap()["more"], true);
+    assert_eq!(f.status()["lastSyncedAt"], earlier);
+    f.expect([get(skip(INBOX, "late"), complete(&[], delta(INBOX, "2")))]);
+    f.settle();
+    assert!(f.status()["lastSyncedAt"].as_i64().unwrap() >= at);
+    f.done();
+    f.mailbox(|m| m.set("lastFullRefresh", &(now() + 3600)))
+        .unwrap();
+    assert_eq!(f.status().get("lastSyncedAt"), Some(&Value::Null));
 }

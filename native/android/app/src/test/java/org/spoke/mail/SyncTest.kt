@@ -190,6 +190,162 @@ class SyncTest {
         visible.cancelAndJoin()
     }
 
+    /** The first request after a provider hold starts offline at 30s. Connectivity returns at 31s. */
+    private inner class InterruptedOutlook(private val scope: TestScope) {
+        val network = MutableStateFlow(true)
+        val host = scope.withNetwork(network)
+        val office = host.addOutlook()
+        val runner = Sync(host, host.engine, { host.fake.accounts }) {}
+        val delivered = mutableListOf<Pair<String, Long>>()
+
+        fun store(ticket: String, due: Long, state: String = "queued") =
+            Outbox(office.id, ticket, "Proof", NOW + due, state, ticket).also { host.fake.outbox[it.draftId] = it }
+
+        fun reconnect(failure: Exception = MailError("offline"), beforeResult: () -> Unit = {}) {
+            val interrupted = CompletableDeferred<Unit>()
+            host.fake.retryAfter = NOW + 30
+            host.microsoft.beforeSilent = {
+                starts += host.now() - NOW
+                if (starts.size == 2) {
+                    interrupted.await()
+                    throw failure
+                }
+            }
+            host.fake.sync = {
+                if (host.now() < requireNotNull(host.fake.retryAfter)) throw MailError("rateLimited")
+                host.fake.outbox.values.firstOrNull { it.state == "queued" && it.due <= host.now() }?.let {
+                    delivered += it.ticket to (host.now() - NOW)
+                    host.fake.outbox.remove(it.draftId)
+                }
+                SyncResult(false, 0)
+            }
+            scope.backgroundScope.launch { runner.run() }
+            scope.advance(1)
+            network.value = false; scope.advance(29)
+            assertEquals(listOf(0L, 30L), starts)
+            scope.advance(1)
+            network.value = true; scope.runCurrent()
+            beforeResult(); scope.runCurrent()
+            interrupted.complete(Unit); scope.runCurrent()
+        }
+    }
+
+    @Test fun reconnectingDuringTheFirstAttemptAfterAProviderHoldWakesOnlyDueMail() = runTest {
+        val mail = InterruptedOutlook(this)
+        // Reopened with two stored deadlines and no in-memory send timers.
+        mail.store("first", 10)
+        mail.store("second", 20)
+        val unknown = mail.store("unconfirmed", 0, "uncertain")
+        mail.reconnect()
+        advance(5)
+        assertEquals(listOf("first" to 31L, "second" to 36L), mail.delivered)
+        assertEquals(listOf(0L, 30L, 31L, 36L), starts)
+        assertEquals(listOf(unknown), mail.host.fake.outbox.values.toList())
+        assertTrue(mail.host.fake.operations("retry").isEmpty())
+    }
+
+    @Test fun reconnectingWithAnEmptyQueueRefreshesOnceAndDoesNotDelayTheNextSend() = runTest {
+        val mail = InterruptedOutlook(this)
+        mail.reconnect()
+        advance(9)
+        val queued = mail.store("new", 50)
+        mail.runner.expect(mail.office.id, queued.due)
+        advance(9)
+        assertEquals(queued, mail.host.fake.outbox[queued.draftId])
+        assertTrue(mail.delivered.isEmpty())
+        advance(2)
+        assertEquals(listOf("new" to 50L), mail.delivered)
+        assertEquals(listOf(0L, 30L, 31L, 46L, 50L), starts)
+        assertNull(mail.runner.health.getValue(mail.office.id).problem)
+    }
+
+    @Test fun reconnectingAsTheProviderCancelsRefreshesOnceWithoutRetryingUncertainMail() = runTest {
+        val mail = InterruptedOutlook(this)
+        val unknown = mail.store("unconfirmed", 0, "uncertain")
+        mail.reconnect(CancellationException("provider cancelled"))
+        advance(14)
+        assertEquals(listOf(0L, 30L, 31L), starts)
+        assertNull(mail.runner.health.getValue(mail.office.id).problem)
+        assertEquals(listOf(unknown), mail.host.fake.outbox.values.toList())
+        assertTrue(mail.host.fake.operations("retry").isEmpty())
+        assertTrue(mail.delivered.isEmpty())
+        advance(1)
+        assertEquals(listOf(0L, 30L, 31L, 46L), starts)
+    }
+
+    @Test fun aRenewedProviderHoldStillAppliesAfterReconnecting() = runTest {
+        val mail = InterruptedOutlook(this)
+        mail.store("queued", 10)
+        mail.reconnect { mail.host.fake.retryAfter = NOW + 60 }
+        advance(28)
+        assertEquals(listOf(0L, 30L), starts)
+        assertTrue(mail.delivered.isEmpty())
+        advance(1)
+        assertEquals(listOf(0L, 30L, 60L), starts)
+        assertEquals(listOf("queued" to 60L), mail.delivered)
+    }
+
+    @Test fun aSecondDisconnectPreventsThePendingRetryUntilTheNextConnection() = runTest {
+        val mail = InterruptedOutlook(this)
+        val queued = mail.store("queued", 10)
+        mail.reconnect { mail.network.value = false }
+        advance(20)
+        assertEquals(listOf(0L, 30L), starts)
+        assertEquals(queued, mail.host.fake.outbox[queued.draftId])
+        mail.network.value = true; runCurrent()
+        assertEquals(listOf(0L, 30L, 51L), starts)
+        assertEquals(listOf("queued" to 51L), mail.delivered)
+    }
+
+    @Test fun oneReconnectCannotRepeatASecondFailedPull() = runTest {
+        val mail = InterruptedOutlook(this)
+        mail.reconnect { mail.host.fake.sync = { throw MailError("offline") } }
+        advance(59)
+        assertEquals(listOf(0L, 30L, 31L), starts)
+        assertEquals("offline", mail.runner.health.getValue(mail.office.id).refreshProblem)
+        advance(1)
+        assertEquals(listOf(0L, 30L, 31L, 91L), starts)
+    }
+
+    @Test fun aNewWakeDuringDeliveryCannotBeMistakenForTheOldFallback() = runTest {
+        val host = testHost()
+        val due = NOW + 10
+        host.fake.outbox["one"] = Outbox(account.id, "one", "Proof", due, "queued", "one")
+        lateinit var runner: Sync
+        runner = sync(host) {
+            if (host.fake.outbox.isNotEmpty() && host.now() >= due) {
+                host.fake.outbox.clear()
+                // Retrying a draft also calls expect, but has no queued send in the store.
+                runner.expect(account.id, host.now())
+            }
+            SyncResult(false, 0)
+        }
+        runner.expect(account.id, due)
+        backgroundScope.launch { runner.run() }
+        advance(12)
+        assertEquals(listOf(0L, 10L, 11L), starts)
+    }
+
+    @Test fun theFallbackWakeSurvivesAnOutstandingDeadlineOrAMissingStatus() = runTest {
+        val host = testHost()
+        val runner = sync(host) {
+            when (host.now() - NOW) {
+                11L -> host.fake.outbox.remove("one")
+                20L -> host.fake.loseReply += "status"
+                21L -> host.fake.outbox.remove("two")
+            }
+            SyncResult(false, 0)
+        }
+        for ((ticket, due) in listOf("one" to 10L, "two" to 20L)) {
+            host.fake.outbox[ticket] = Outbox(account.id, ticket, "Proof", NOW + due, "queued", ticket)
+            runner.expect(account.id, NOW + due)
+        }
+        backgroundScope.launch { runner.run() }
+        advance(22)
+        assertEquals(listOf(0L, 10L, 11L, 20L, 21L), starts)
+        assertTrue(host.fake.outbox.isEmpty())
+    }
+
     @Test fun providerCancellationDoesNotStopOtherMailboxesOrSwallowWindowCancellation() = runTest {
         val host = testHost()
         val office = host.addOutlook()

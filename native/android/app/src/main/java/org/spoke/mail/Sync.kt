@@ -68,6 +68,7 @@ internal class Sync(
         const val MORE = 5L
         const val LONGEST = 300L
         const val PAGES = 3
+        private val connectionFailures = setOf("offline", "cancelled")
     }
     /** [mail] holds the times at which queued mail goes out. */
     private class Turn {
@@ -76,8 +77,10 @@ internal class Sync(
         var readAfter = 0L
         var lastSuccess: Long? = null
         var requested = false
+        var reconnected = false
         var failures = 0
         val mail = mutableSetOf<Long>()
+        var mailVersion = 0L
         // A manual refresh or a delivery deadline can shorten local backoff only.
         val next get() = maxOf(due, blockedUntil)
     }
@@ -134,15 +137,20 @@ internal class Sync(
     }
     private fun hurry(reconnected: Boolean = false) {
         for ((id, turn) in turns) {
-            if (reconnected && (turn.readAfter > host.elapsed() ||
-                    turn.failures != 0 && health[id]?.problem !in setOf("offline", "cancelled"))) continue
-            turn.requested = true; turn.due = 0; turn.failures = 0
+            if (reconnected) {
+                // An in-flight attempt may still be showing the previous attempt's error.
+                turn.reconnected = true
+                if (turn.readAfter > host.elapsed() ||
+                    turn.failures != 0 && health[id]?.refreshProblem !in connectionFailures) continue
+            } else turn.requested = true
+            turn.due = 0; turn.failures = 0
         }
         wake.trySend(Unit)
     }
     /** Brings a mailbox's next sync forward to when its queued mail goes out. */
     fun expect(id: String, at: Long) {
         val turn = turn(id)
+        turn.mailVersion++
         turn.mail += host.elapsed() + (at - host.now()).coerceAtLeast(0) + 1
         if (turn.failures == 0) turn.due = minOf(turn.due, turn.mail.min())
         wake.trySend(Unit)
@@ -234,6 +242,8 @@ internal class Sync(
         turn.requested = false
         val started = host.elapsed()
         val startedAt = host.now()
+        val sendAt = health[account.id]?.status?.nextSendAt
+        val mailVersion = turn.mailVersion
         var problem: String? = null
         var result: SyncResult? = null
         for (page in 1..PAGES) {
@@ -253,6 +263,7 @@ internal class Sync(
                     try { reread(account.id) } catch (_: MailError) { /* Read again at the end of the pass. */ }
                 }
             }
+            turn.reconnected = false
             try {
                 // Mail can go out or a draft can be refused before the rest of the sync fails.
                 val part = try { host.auth.refresh(engine, account) } finally { changed() }
@@ -269,7 +280,9 @@ internal class Sync(
         if (connected.none { it.id == account.id }) return
         val status = try { engine.status(account.id) } catch (_: MailError) { null }
         if (connected.none { it.id == account.id }) return
-        turn.failures = if (problem == null || turn.requested) 0 else turn.failures + 1
+        // Retry a stale connection failure once, even if there was no mail waiting to go out.
+        val again = turn.requested || (turn.reconnected && online == true && problem in connectionFailures)
+        turn.failures = if (problem == null || again) 0 else turn.failures + 1
         val now = host.elapsed()
         val wall = host.now()
         val retry = ((status?.retryAfter ?: 0) - wall).coerceAtLeast(0)
@@ -277,8 +290,7 @@ internal class Sync(
         turn.readAfter = if (resumeAt == null) 0L else now + (resumeAt - wall).coerceAtLeast(1)
         if (problem == null) turn.lastSuccess = now
         val pause = when {
-            // A reconnect may have arrived while the previous pull was in flight.
-            turn.requested -> 0L
+            again -> 0L
             // Combine a send just after expiry with the retry, but don't wait for a distant send.
             problem == "rateLimited" && retry > 0 -> {
                 val send = (status?.nextSendAt ?: wall) - wall
@@ -294,6 +306,10 @@ internal class Sync(
         turn.blockedUntil = now + retry
         turn.due = now + pause
         turn.mail.removeAll { it <= started }
+        // The store can beat expect's fallback by one second. Keep any request made during this pass.
+        if (sendAt == startedAt && mailVersion == turn.mailVersion &&
+            problem == null && status != null && status.nextSendAt == null)
+            turn.mail.remove(started + 1)
         // The store accounts for provider pauses even on the first pass after
         // restart. Only successful pulls may accelerate a message already due.
         status?.nextSendAt?.let { due ->

@@ -943,6 +943,68 @@ final class SendUndoNavigationTests: XCTestCase {
         }
     }
 
+    func testOfflineWakeRechecksTheDueMailboxWithoutAnotherNetworkEvent() async throws {
+        let (mail, _) = try await inbox()
+        let sendAt = Date.now.unixSeconds + 120
+        let sent = try await send("Quote", from: mail, at: sendAt)
+        mail.accounts = mail.accounts.map {
+            MailAccount(id: $0.id, provider: .graph, email: $0.email, name: $0.name,
+                        aliases: [], signature: "", sample: false)
+        }
+        let work = try XCTUnwrap(mail.accounts.first { $0.id == sent.item.accountId })
+        let wake = sent.item.date.addingTimeInterval(900)
+        let due = try await mail.dueForDelivery(at: wake)
+        XCTAssertEqual(due, [work.id])
+        mail.deliveryPullFailed(work.id, started: wake)
+        mail.syncFailed(work, MailFailure(code: "offline"), now: wake)
+
+        // A different account is still connecting when Wi-Fi recovers.
+        var attempts: [String] = []
+        var release = false
+        defer { release = true }
+        mail.refresh(background: true, only: ["personal"], intent: .automatic) { _, account, mode, _ in
+            attempts.append(account.id)
+            XCTAssertEqual(mode, .background)
+            if account.id == "personal" {
+                while !release { try await Task.sleep(for: .milliseconds(10)) }
+            }
+            return ProviderResult(more: false, changed: 0, incomplete: false)
+        }
+        try await ready { attempts == ["personal"] }
+        mail.checkForMail(background: true, now: wake.addingTimeInterval(10))
+        try await ready { attempts.contains(work.id) }
+        release = true
+        try await ready { !mail.syncing }
+        XCTAssertEqual(attempts, ["personal", "work"])
+    }
+
+    func testWakeGetsOneEarlyRetryEvenWhenAlreadyOfflineBeforeSleep() async throws {
+        let mail = try await outlookInbox()
+        let work = try XCTUnwrap(mail.accounts.first { $0.id == "work" })
+        mail.syncFailed(work, MailFailure(code: "offline"), now: .now.addingTimeInterval(-3600))
+
+        var attempts = 0
+        var release = false
+        defer { release = true }
+        mail.refresh(background: true, only: ["personal"], intent: .automatic) { _, account, _, _ in
+            if account.id == "personal" {
+                while !release { try await Task.sleep(for: .milliseconds(10)) }
+            } else {
+                attempts += 1
+                if attempts == 1 { throw MailFailure(code: "offline") }
+            }
+            return ProviderResult(more: false, changed: 0, incomplete: false)
+        }
+        mail.checkForMail(background: true, returning: true)
+        try await ready { attempts == 1 && !mail.checkingInbox(work) }
+        let finished = Date.now
+        mail.checkForMail(background: true, now: finished.addingTimeInterval(10))
+        try await ready { attempts == 2 }
+        release = true
+        try await ready { !mail.syncing }
+        XCTAssertNil(mail.syncIssues[work.id])
+    }
+
     func testDeadlineDuringAnUnsuccessfulPullRemainsDue() async throws {
         let (mail, _) = try await inbox()
         let sent = try await send("Flight", from: mail, at: Date.now.unixSeconds + 120)

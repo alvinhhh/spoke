@@ -1014,6 +1014,48 @@ final class SyncRecoveryTests: XCTestCase {
         XCTAssertEqual(due(-10), ["home", "ms"])
     }
 
+    func testFirstOfflineCheckRetriesIfWifiReturnsWithoutARouteChange() {
+        let work = MailAccount(id: "work", provider: .graph, email: "jules@example.test",
+                               name: "Work", aliases: [], signature: "", sample: false)
+        let personal = account("personal")
+        for background in [true, false] {
+            var recovery = SyncRecovery()
+            func due(_ second: Double) -> Set<String> {
+                recovery.due([work, personal], at: at(second), background: background, returning: false)
+            }
+            recovery.failed(personal, code: "unauthorized", retryAfter: nil, at: start)
+            recovery.failed(work, code: "offline", retryAfter: nil, at: start, inboxFirst: true)
+            XCTAssertEqual(due(5), [])
+            XCTAssertEqual(due(10), ["work"])
+            XCTAssertTrue(recovery.retryInbox(work))
+            recovery.failed(work, code: "offline", retryAfter: nil, at: at(10))
+            XCTAssertEqual(due(20), [])
+            XCTAssertEqual(due(59), [])
+            XCTAssertEqual(due(69), ["personal"])
+            XCTAssertEqual(due(70), ["personal", "work"])
+            recovery.succeeded(work, more: false, resumeAt: nil, at: at(71))
+            recovery.failed(work, code: "offline", retryAfter: nil, at: at(72))
+            XCTAssertFalse(due(81).contains("work"))
+            XCTAssertTrue(due(82).contains("work"))
+        }
+    }
+
+    func testOfflineRetryKeepsBothProviderAndReadBudgetDeadlines() {
+        let work = account("work"), personal = account("personal")
+        var recovery = SyncRecovery()
+        recovery.failed(work, code: "rateLimited", retryAfter: epoch(80), at: start)
+        recovery.succeeded(personal, more: true, resumeAt: epoch(120), at: start)
+        for account in [work, personal] {
+            recovery.failed(account, code: "offline", retryAfter: nil, at: at(1))
+        }
+        for returning in [false, true] {
+            let due = recovery.due([work, personal], at: at(65), background: true, returning: returning)
+            XCTAssertTrue(due.isEmpty)
+        }
+        XCTAssertEqual(recovery.takeDue(at: at(80)), ["work"])
+        XCTAssertEqual(recovery.takeDue(at: at(120)), ["personal"])
+    }
+
     func testReturningOrWakingRespectsBothRetryAndQuotaDeadlines() {
         let work = account("work"), home = account("home")
         var recovery = SyncRecovery()
@@ -1023,8 +1065,28 @@ final class SyncRecoveryTests: XCTestCase {
         XCTAssertEqual(recovery.due(live, at: at(59), background: false, returning: true), [])
         XCTAssertEqual(recovery.due(live, at: at(61), background: true, returning: true), ["home"])
         recovery.failed(home, code: "offline", retryAfter: nil, at: at(62))
+        XCTAssertEqual(recovery.due(live, at: at(71), background: true, returning: false), [])
+        XCTAssertEqual(recovery.due(live, at: at(72), background: true, returning: false), ["home"])
+        recovery.failed(home, code: "offline", retryAfter: nil, at: at(72))
         XCTAssertEqual(recovery.due(live, at: at(119), background: true, returning: false), [])
         XCTAssertEqual(recovery.takeDue(at: at(120)), ["work"])
+    }
+
+    func testOfflineCheckAfterAnExpiredPageWaitGetsOneEarlyRetry() {
+        let work = account("work")
+        var recovery = SyncRecovery()
+        func due(_ second: Double) -> Set<String> {
+            recovery.due([work], at: at(second), background: true, returning: false)
+        }
+        recovery.succeeded(work, more: true, resumeAt: nil, at: start)
+        XCTAssertEqual(recovery.takeDue(at: at(100)), ["work"])
+        recovery.failed(work, code: "offline", retryAfter: nil, at: at(100))
+        XCTAssertEqual(due(109), [])
+        XCTAssertEqual(due(110), ["work"])
+        recovery.failed(work, code: "offline", retryAfter: nil, at: at(110))
+        XCTAssertEqual(due(120), [])
+        XCTAssertEqual(recovery.takeDue(at: at(169)), [])
+        XCTAssertEqual(recovery.takeDue(at: at(170)), ["work"])
     }
 
     func testReconnectingSkipsTheLocalRetryDelayOnlyAfterAnOfflineAttempt() {

@@ -575,6 +575,8 @@ struct SyncRecovery {
         enum Outcome { case success, offline, failed }
         let outcome: Outcome
         var retryInbox = false
+        enum OfflineRetry { case available, pending, used }
+        var offlineRetry = OfflineRetry.available
     }
     private var checks = [String: Check]()
 
@@ -585,16 +587,25 @@ struct SyncRecovery {
         return check.retryInbox
     }
 
+    // The last attempt before sleep may itself have been offline.
+    mutating func connectionReturned() {
+        for (id, check) in checks where check.outcome == .offline {
+            checks[id]?.offlineRetry = .available
+        }
+    }
+
     /// A successful catch-up in one account shouldn't postpone the others.
     /// A send deadline and an explicit refresh have their own paths.
     func due(_ accounts: [MailAccount], at now: Date, background: Bool, returning: Bool) -> Set<String> {
         Set(accounts.compactMap { account -> String? in
             let id = account.id
             guard !account.sample else { return nil }
-            let resumed = returning && checks[id]?.outcome == .offline
+            let check = checks[id].flatMap { $0.email == account.email ? $0 : nil }
+            let resumed = returning && check?.outcome == .offline
+            let retry = check.map { $0.offlineRetry == .pending && now.timeIntervalSince($0.completed) >= 10 } ?? false
             if let wait = waits[id], wait.email == account.email, wait.at > now,
-               !(resumed && wait.reason == .retry) { return nil }
-            guard !resumed, let check = checks[id], check.email == account.email else { return id }
+               !(wait.reason == .retry && (resumed || retry)) { return nil }
+            guard let check, !resumed, !retry else { return id }
             let elapsed = now.timeIntervalSince(check.completed)
             if elapsed < 0 { return id }
             if returning && elapsed >= 3 { return id }
@@ -642,14 +653,25 @@ struct SyncRecovery {
         // A follow-up can check for replies before the next full Inbox pull.
         // Another offline result must not consume the pending request.
         let retry = offline && (inboxFirst || retryInbox(account))
-        checks[account.id] = Check(email: account.email, completed: now, outcome: offline ? .offline : .failed,
-                                   retryInbox: retry)
+        // Wi-Fi can come back after wake without a route change. Try
+        // once after ten seconds, then keep the usual offline interval.
+        var check = Check(email: account.email, completed: now, outcome: offline ? .offline : .failed,
+                          retryInbox: retry)
+        if offline {
+            let previous = checks[account.id]
+            let first = previous?.email != account.email || previous?.offlineRetry == .available
+            check.offlineRetry = first ? .pending : .used
+        }
+        checks[account.id] = check
         switch code {
         case "rateLimited": wait(account, until: retryAfter, reason: .provider, at: now)
         // Only the user can resolve these.
         case "unauthorized", "addressChanged", "wrongAccount", "denied", "registration": waits[account.id] = nil
         // Being offline doesn't use up the attempt.
-        default: if let at = waits[account.id]?.at, at <= now { postpone(account.id, at: now) }
+        default:
+            if let wait = waits[account.id], wait.at <= now || (offline && wait.reason == .retry) {
+                postpone(account.id, at: now)
+            }
         }
     }
 

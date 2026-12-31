@@ -3061,6 +3061,7 @@ extension Workspace {
 
     func checkForMail(background: Bool, returning: Bool = false, now: Date = .now) {
         guard connected, !initializing, !removingAccount, !changingAddress else { return }
+        if returning { syncRecovery.connectionReturned() }
         if returning && pullingForAlerts {
             refresh(except: pausedByProvider(at: now), intent: .automatic)
             return

@@ -87,6 +87,10 @@ struct SyncState {
     read_first: bool,
     #[serde(default)]
     last_inbox_check: i64,
+    /// A failed attempt can reserve a turn, but only a committed read
+    /// can tell someone when we last checked their Inbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inbox_checked_at: Option<i64>,
     /// First-page IDs already hydrated while Graph is still listing older mail.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     inbox_head: Vec<String>,
@@ -467,6 +471,20 @@ fn settling(m: &Mailbox, clock: i64) -> Result<bool> {
             recent(s.pending_since) || ((s.live() || s.relisting()) && recent(s.change_started))
         }) || (settle_window(sync.last_inbox_check, clock) && sync.stale_folder().is_some())
     }))
+}
+
+pub(super) fn inbox_checked_at(m: &Mailbox, clock: i64) -> Result<Option<i64>> {
+    if m.account.sample || m.account.provider.is_standard() {
+        return Ok(None);
+    }
+    // Status only needs the time. Skip allocating folder and history cursors.
+    #[derive(Deserialize)]
+    struct Check {
+        inbox_checked_at: Option<i64>,
+    }
+    Ok(m.get::<Check>("sync")?
+        .and_then(|s| s.inbox_checked_at)
+        .filter(|at| *at > 0 && *at <= clock))
 }
 
 fn record_refresh(m: &Mailbox, result: &Result<Value>) -> Result<()> {
@@ -893,6 +911,7 @@ impl Engine {
             };
             check(cancel)?;
             cursor.head_failures = 0;
+            cursor.inbox_checked_at = Some(now());
             cursor.inbox_head = page
                 .messages
                 .iter()
@@ -1118,6 +1137,16 @@ impl Engine {
         };
         if page.next.is_some() && stream.next == page.next {
             return Err(Error::Unavailable);
+        }
+        // Listing starts with the newest messages. Later pages only fetch
+        // older mail. A change feed catches up on its final page instead.
+        let checked = if stream.cursor.is_some() {
+            page.next.is_none()
+        } else {
+            stream.next.is_none()
+        };
+        if checked && (stream.folder == "inbox" || a.provider == Provider::Gmail) {
+            cursor.inbox_checked_at = Some(now());
         }
         if stream.folder == "inbox" {
             cursor.resume_import = false;

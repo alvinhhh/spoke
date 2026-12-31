@@ -291,6 +291,33 @@ fn exiting_after_dispatch_keeps_the_reserved_reads_until_expiry() {
     f.wire.done();
 }
 
+fn inbox_checked_at(f: &Fixture) -> Value {
+    let status = f
+        .engine
+        .execute(Request::Status {
+            account_id: f.account.id.clone(),
+        })
+        .unwrap();
+    status.get("inboxCheckedAt").unwrap().clone()
+}
+
+// Make a same-second rewrite observable without sleeping or moving the cursors.
+fn backdate_inbox_check(f: &Fixture) -> i64 {
+    let mut sync = saved::<Value>(f, "sync").unwrap();
+    let earlier = sync["inbox_checked_at"].as_i64().unwrap() - 300;
+    sync["inbox_checked_at"] = json!(earlier);
+    f.engine
+        .lock()
+        .unwrap()
+        .store
+        .mailbox(&f.account.id)
+        .unwrap()
+        .set("sync", &sync)
+        .unwrap();
+    assert_eq!(inbox_checked_at(f), earlier);
+    earlier
+}
+
 #[test]
 fn interrupted_listing_allows_a_fresh_history_check_on_the_next_wake() {
     let mut f = Fixture::gmail();
@@ -315,13 +342,55 @@ fn interrupted_listing_allows_a_fresh_history_check_on_the_next_wake() {
         get("messages/arrival", raw("arrival", "An arrival")),
         get("messages?pageToken=old", json!({})),
     ]);
+    assert_eq!(inbox_checked_at(&f), Value::Null);
+    let before = now();
     f.sync(None).unwrap();
+    assert!((before..=now()).contains(&inbox_checked_at(&f).as_i64().unwrap()));
+
+    let earlier = backdate_inbox_check(&f);
     f.wake_page().unwrap();
+    assert_eq!(inbox_checked_at(&f), earlier);
     assert_eq!(f.wake_page(), Err(Error::Cancelled));
+    assert_eq!(inbox_checked_at(&f), earlier);
     f.restart();
+    assert_eq!(inbox_checked_at(&f), earlier);
+
+    let before = now();
     assert_eq!(f.wake_page().unwrap()["changed"], 1);
     assert_eq!(count(&f), 1);
+    assert!((before..=now()).contains(&inbox_checked_at(&f).as_i64().unwrap()));
+
+    let earlier = backdate_inbox_check(&f);
     f.wake_page().unwrap();
+    assert_eq!(inbox_checked_at(&f), earlier);
+    f.wire.done();
+}
+
+#[test]
+fn gmail_search_and_failed_history_preserve_the_last_inbox_check() {
+    let mut f = Fixture::gmail();
+    f.wire.expect([
+        get("profile", json!({"historyId":"20"})),
+        get("messages", json!({})),
+        get("messages", json!({})),
+        Exchange {
+            verb: Method::GET,
+            suffix: "history?startHistoryId=20",
+            reply: Err(Remote::Offline),
+        },
+        get("history?startHistoryId=20", json!({"historyId":"21"})),
+    ]);
+    f.sync(None).unwrap();
+    let earlier = backdate_inbox_check(&f);
+    f.sync(Some("renewal")).unwrap();
+    assert_eq!(inbox_checked_at(&f), earlier);
+    assert_eq!(f.sync(None), Err(Error::Offline));
+    assert_eq!(inbox_checked_at(&f), earlier);
+
+    let before = now();
+    f.sync(None).unwrap();
+    f.restart();
+    assert!((before..=now()).contains(&inbox_checked_at(&f).as_i64().unwrap()));
     f.wire.done();
 }
 

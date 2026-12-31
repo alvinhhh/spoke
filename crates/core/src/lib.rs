@@ -1257,7 +1257,8 @@ impl Engine {
                     "pending":pending,"failed":failed,"lostEdits":m.lost_edits()?,"conflicts":m.conflicts()?,
                     "localAI":assistant::enabled(m)?,"deviceModel":device_model::enabled(m)?,
                     "retryAfter":m.get::<i64>("retryAfter")?,"outgoingError":m.get::<String>("outgoingError")?,
-                    "lastSyncedAt":m.last_synced_at(now())?,
+                    "lastSyncedAt":m.last_synced_at(clock)?,
+                    "inboxCheckedAt":online::inbox_checked_at(m, clock)?,
                     "nextSendAt":online::next_send_at(m)?
                 }));
             }

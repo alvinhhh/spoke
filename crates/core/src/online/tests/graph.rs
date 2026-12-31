@@ -2109,6 +2109,7 @@ fn a_closed_window_or_cancellation_never_starts_another_page() {
 
 #[test]
 fn incoming_mail_during_import_does_not_replace_the_saved_history_page() {
+    let before = now();
     let old = mail("old", DESK, "Earlier note", "January.");
     let known = mail("known", DESK, "A recent note", "February.");
     let new = mail("arrived", DESK, "Arrived during import", "Today.");
@@ -2118,9 +2119,13 @@ fn incoming_mail_during_import_does_not_replace_the_saved_history_page() {
         partial(&[known.state()], skip(INBOX, "history")),
     )]);
     assert_eq!(f.sync().unwrap()["more"], true);
+    let first = f.status()["inboxCheckedAt"].as_i64().unwrap();
+    assert!((before..=now()).contains(&first));
+    let earlier = first - 60;
     f.mailbox(|m| {
-        let mut state = m.get::<SyncState>("sync").unwrap().unwrap();
-        state.last_inbox_check -= 60;
+        let mut state = m.get::<Value>("sync").unwrap().unwrap();
+        state["last_inbox_check"] = json!(earlier);
+        state["inbox_checked_at"] = json!(earlier);
         m.set("sync", &state).unwrap();
     });
     f.restart();
@@ -2133,6 +2138,14 @@ fn incoming_mail_during_import_does_not_replace_the_saved_history_page() {
     assert_eq!(page["incomplete"], true);
     assert_eq!(f.places("arrived"), ["inbox"]);
     assert_eq!(f.mailbox(|m| m.count()).unwrap(), 2);
+    assert!(f.status()["inboxCheckedAt"].as_i64().unwrap() >= first);
+    assert!(f.status()["lastSyncedAt"].is_null());
+    // Finishing the older listing later isn't another fresh Inbox read.
+    f.mailbox(|m| {
+        let mut state = m.get::<Value>("sync").unwrap().unwrap();
+        state["inbox_checked_at"] = json!(earlier);
+        m.set("sync", &state).unwrap();
+    });
     assert_eq!(
         f.server()
             .calls
@@ -2149,11 +2162,16 @@ fn incoming_mail_during_import_does_not_replace_the_saved_history_page() {
         ),
         get(old.path(), old.state()),
     ]);
-    f.settle();
+    let history = f.sync().unwrap();
+    assert_eq!(f.status()["inboxCheckedAt"], earlier);
+    if history["more"] == true {
+        f.settle();
+    }
     f.done();
     assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "1")));
     assert_eq!(f.mailbox(|m| m.count()).unwrap(), 3);
     assert_eq!(f.places("arrived"), ["inbox"]);
+    assert!(f.status()["lastSyncedAt"].as_i64().unwrap() >= first);
 }
 
 #[test]
@@ -2171,13 +2189,16 @@ fn sparse_wakes_and_timeouts_cannot_pin_a_mailbox_to_the_front_page() {
             f.mailbox(|m| {
                 let mut s = m.get::<SyncState>("sync").unwrap().unwrap();
                 s.last_inbox_check -= 180;
+                s.inbox_checked_at = Some(s.last_inbox_check);
                 m.set("sync", &s).unwrap()
             });
         };
         elapse(&f);
         if let Some(error) = failure {
+            let last = f.status()["inboxCheckedAt"].as_i64().unwrap();
             f.expect([step(Method::GET, listing(INBOX), Err(error))]);
             assert!(f.sync().is_err());
+            assert_eq!(f.status()["inboxCheckedAt"], last);
         } else {
             f.expect([get(
                 listing(INBOX),
@@ -3072,6 +3093,11 @@ fn last_sync_requires_finished_mail_and_survives_partial_refresh_and_reopen() {
     // A provider search can return a complete page without checking the inbox.
     let earlier = at - 320;
     f.mailbox(|m| m.set("lastFullRefresh", &earlier)).unwrap();
+    f.mailbox(|m| {
+        let mut state = m.get::<Value>("sync").unwrap().unwrap();
+        state["inbox_checked_at"] = json!(earlier);
+        m.set("sync", &state).unwrap();
+    });
     f.expect([get("messages", json!({"value":[]}))]);
     f.search("filing renewal").unwrap();
     assert_eq!(f.status()["lastSyncedAt"], earlier);
@@ -3081,6 +3107,7 @@ fn last_sync_requires_finished_mail_and_survives_partial_refresh_and_reopen() {
     f.restart();
     let status = f.status();
     assert_eq!(status["lastSyncedAt"], earlier);
+    assert_eq!(status["inboxCheckedAt"], earlier);
     assert_eq!(status["offline"], true);
     assert_eq!(
         f.mailbox(|m| m.get::<i64>("lastFullRefresh")).unwrap(),
@@ -3089,11 +3116,19 @@ fn last_sync_requires_finished_mail_and_survives_partial_refresh_and_reopen() {
     f.expect([get(delta(INBOX, "1"), partial(&[], skip(INBOX, "late")))]);
     assert_eq!(f.sync().unwrap()["more"], true);
     assert_eq!(f.status()["lastSyncedAt"], earlier);
+    assert_eq!(f.status()["inboxCheckedAt"], earlier);
     f.expect([get(skip(INBOX, "late"), complete(&[], delta(INBOX, "2")))]);
     f.settle();
     assert!(f.status()["lastSyncedAt"].as_i64().unwrap() >= at);
+    assert!(f.status()["inboxCheckedAt"].as_i64().unwrap() >= at);
     f.done();
     f.mailbox(|m| m.set("lastFullRefresh", &(now() + 3600)))
         .unwrap();
     assert_eq!(f.status().get("lastSyncedAt"), Some(&Value::Null));
+    f.mailbox(|m| {
+        let mut state = m.get::<SyncState>("sync").unwrap().unwrap();
+        state.inbox_checked_at = Some(now() + 3600);
+        m.set("sync", &state).unwrap();
+    });
+    assert_eq!(f.status().get("inboxCheckedAt"), Some(&Value::Null));
 }

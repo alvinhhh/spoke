@@ -36,7 +36,7 @@ final class ComposerInput {
 ///             cancelSend: { try await outbox.cancel(draft.id) },
 ///             close: { dismiss() },
 ///             discard: { store.delete($0) },
-///             openSource: { reader.show($0.messageId) }))
+///             openSource: { link, _, _ in reader.show(link.messageId) }))
 ///
 /// - `draft` must update synchronously. Each edit raises `revision` by one, sets the binding
 ///   and then autosaves that same value. Never write a saved draft or its revision back,
@@ -874,15 +874,12 @@ private struct ComposerContent: View {
         case .unknown: EmptyView()
         case .saving: Text("Saving…")
         case .saved:
-            #if os(macOS)
-            Text(draft.sendAt == nil ? "Saved" : "Draft saved")
-                .accessibilityLabel("Draft saved")
-                .help(draft.sendAt == nil ? "Draft saved" : "Choose Schedule to queue this draft")
-            #else
             ViewThatFits(in: .horizontal) {
                 Text("Draft saved").fixedSize()
                 Text("Saved").accessibilityLabel("Draft saved")
             }
+            #if os(macOS)
+            .help(draft.sendAt == nil ? "Saved to Drafts" : "Choose Schedule to queue this draft")
             #endif
         case .failed(let reason, _):
             Button { revealNotice += 1 } label: {
@@ -1389,18 +1386,14 @@ private struct ComposerContent: View {
                 plannedTime(
                     date.deliveryTime(relativeTo: clock.date, locale: locale), symbol: "clock", picker: .sendLater,
                     help: "Change send time · \(date.composerText)"
-                ) { $0 }
+                ) { time in
+                    canEdit ? Text("\(time) · Not scheduled yet") : time
+                }
                 .accessibilityLabel("Change send time")
-                .accessibilityValue(date.composerText)
+                .accessibilityValue(canEdit ? "\(date.composerText), not scheduled yet" : date.composerText)
                 .accessibilityHint("Opens the time picker. Choose Schedule to confirm.")
             }
             iconButton("Remove send time", "xmark") { edit { $0.sendAt = nil } }
-            if canEdit {
-                Text("Not scheduled")
-                    .font(ComposerStyle.detail).foregroundStyle(MailColor.secondary)
-                    .padding(.leading, 6).fixedSize(horizontal: false, vertical: true)
-                    .accessibilityHint("Choose Schedule to confirm this time.")
-            }
         }
         .font(.callout)
     }
@@ -1732,7 +1725,7 @@ private struct ComposerContent: View {
                 plannedSendTime(time)
             }
             HStack(spacing: compact ? 4 : 8) {
-                desktopSendButton(showOptions: !directDone)
+                desktopSendButton(showOptions: !directDone, showShortcut: !compact || !showLaterTitle)
                 if directDone {
                     Button { send(.button, intent: .sendAndDone) } label: {
                         HStack(spacing: 5) {
@@ -1754,8 +1747,10 @@ private struct ComposerContent: View {
                 } else {
                     Button { sheet = .sendLater } label: {
                         HStack(spacing: 5) {
-                            if !compact || !showLaterTitle { Image(systemName: "clock") }
-                            if !compact || showLaterTitle { Text("Send later") }
+                            if !compact || !showLaterTitle { Image(systemName: "calendar.badge.clock") }
+                            if !compact || showLaterTitle {
+                                Text("Send later…").desktopIdentifier("compose.sendLaterTitle")
+                            }
                         }
                         .padding(.horizontal, compact ? 0 : 6)
                         .frame(minWidth: ComposerStyle.target, minHeight: ComposerStyle.target)
@@ -1774,7 +1769,7 @@ private struct ComposerContent: View {
                         iconButton("Remind me", "bell", help: ComposerCommand.remind.help) { sheet = .remind }
                     }
                     if compact {
-                        suggestButton.labelStyle(.iconOnly)
+                        writingTools(title: "AI").labelStyle(.titleOnly)
                     } else {
                         suggestButton.labelStyle(.titleAndIcon)
                     }
@@ -1798,7 +1793,12 @@ private struct ComposerContent: View {
             if draft.sendAt == nil {
                 desktopSendActions(compact: true, directDone: canSendAndDone, showLaterTitle: true)
             }
-            if canSendAndDone { desktopSendActions(compact: true, directDone: true) }
+            if canSendAndDone {
+                desktopSendActions(compact: true, directDone: true)
+                if draft.sendAt == nil {
+                    desktopSendActions(compact: true, showLaterTitle: true)
+                }
+            }
             desktopSendActions(compact: true)
             if draft.sendAt != nil { desktopSendActions(compact: true, showTimeAbove: true) }
             #else
@@ -1905,14 +1905,16 @@ private struct ComposerContent: View {
     #if os(macOS)
     private var sendButton: some View { desktopSendButton(showOptions: true) }
 
-    private func desktopSendButton(showOptions: Bool) -> some View {
+    private func desktopSendButton(showOptions: Bool, showShortcut: Bool = true) -> some View {
         let title = ComposerSendIntent.send.title(for: draft)
         let button = HStack(spacing: 0) {
             Button { send(.button) } label: {
                 HStack(spacing: 10) {
                     Text(title)
-                    Text(ComposerCommand.send.shortcutText)
-                        .font(.system(size: 12)).accessibilityHidden(true)
+                    if showShortcut {
+                        Text(ComposerCommand.send.shortcutText)
+                            .font(.system(size: 12)).accessibilityHidden(true)
+                    }
                 }
             }
             .buttonStyle(DesktopSendButtonStyle())
@@ -1963,7 +1965,11 @@ private struct ComposerContent: View {
         return "Undo is available for \(host.undoSendSeconds) seconds."
     }
 
-    @ViewBuilder private var suggestButton: some View {
+    private var suggestButton: some View {
+        writingTools(title: "Writing tools")
+    }
+
+    @ViewBuilder private func writingTools(title: String) -> some View {
         if host.handoff != nil || host.endpoint != nil || host.paired != nil || host.assistance.access != .off {
             Menu {
                 if host.assistance.access != .off {
@@ -2014,14 +2020,15 @@ private struct ComposerContent: View {
                     Button(host.assistance.access == .off ? "Set up AI…" : "Writing settings…", action: configure)
                 }
             } label: {
-                menuLabel("Writing tools", "text.bubble")
+                menuLabel(title, "sparkles")
             }
+            .accessibilityLabel("Writing tools")
             .fixedSize()
             .pointerHighlight(outset: ComposerStyle.menuOutset)
             // The shortcut only opens suggestions, so it is not promised while they are off.
             .help(host.assistance.access == .off ? "Writing tools" : "Writing tools. \(ComposerCommand.suggest.help)")
         } else if let configure = host.configureAssistance {
-            titledButton("Writing tools", "text.bubble", help: "Set up writing tools", action: configure)
+            titledButton(title, "sparkles", help: "Set up writing tools", action: configure)
                 .accessibilityLabel("Set up writing tools")
         }
     }

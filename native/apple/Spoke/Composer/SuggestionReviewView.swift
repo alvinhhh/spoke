@@ -20,7 +20,7 @@ struct SuggestionReviewView: View {
     let onRecheck: () -> Void
     /// The second value is the text the user was shown when they accepted.
     let onAccept: (SuggestionPlacement, String) -> Void
-    let onOpenSource: (SuggestionSource) -> Void
+    let onOpenSource: (SuggestionSource, SuggestionSession, UUID) -> Void
     let onConversation: (() -> Void)?
     let onClose: () -> Void
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -264,7 +264,10 @@ struct SuggestionReviewView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Based on").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
                 ForEach(session.sources) { source in
-                    Button { onOpenSource(source) } label: {
+                    let requestID = session.request?.id
+                    Button {
+                        if let requestID { onOpenSource(source, session, requestID) }
+                    } label: {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(verbatim: source.label).underline().foregroundStyle(ComposerStyle.accent)
                             if !source.excerpt.isEmpty {

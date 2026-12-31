@@ -170,7 +170,7 @@ struct ComposerActions {
     /// Deletes the draft. The composer has already asked for confirmation.
     var discard: @MainActor (ComposeDraft) -> Void
     /// Shows a message that a suggestion refers to.
-    var openSource: @MainActor (SuggestionSource) -> Void
+    var openSource: @MainActor (SuggestionSource, SuggestionSession, UUID) -> Void
 
     init(
         autosave: @escaping @MainActor (ComposeDraft) -> Void,
@@ -178,7 +178,7 @@ struct ComposerActions {
         cancelSend: @escaping @MainActor () async throws -> Void,
         close: @escaping @MainActor () -> Void,
         discard: @escaping @MainActor (ComposeDraft) -> Void,
-        openSource: @escaping @MainActor (SuggestionSource) -> Void = { _ in },
+        openSource: @escaping @MainActor (SuggestionSource, SuggestionSession, UUID) -> Void = { _, _, _ in },
         queueSendAndDone: (@MainActor (ComposeDraft) async throws -> Void)? = nil
     ) {
         self.autosave = autosave

@@ -521,6 +521,64 @@ final class TemplateWritingTests: XCTestCase {
         }
     }
 
+    func testSourceShowsCurrentSuggestionIncludingPendingEdits() async throws {
+        await review(DraftShape.inlineReply.body)
+        let snapshot = editor.draft
+        let request = try XCTUnwrap(suggestion.request?.id)
+        let link = try XCTUnwrap(suggestion.sources.first)
+        editor.showSource(link, review: suggestion, request: request)
+        let opened = try XCTUnwrap(editor.source)
+        XCTAssertEqual(opened.record?.id, link.messageId)
+        XCTAssertTrue(suggestion.reviewText.contains("650"))
+        XCTAssertEqual(editor.sourceSuggestion(opened, threadVersion: nil), suggestion.reviewText)
+        editor.source = nil
+
+        suggestion.beginEditing()
+        let edit = try XCTUnwrap(suggestion.editID)
+        let input = SuggestionReviewInput(draft: snapshot, threadVersion: nil)
+        let wording = "Can you hold the $625 price?\n\nThanks."
+        suggestion.edit(wording, editor: edit, for: input) { _, _, _ in [] }
+        editor.showSource(link, review: suggestion, request: request)
+        let edited = try XCTUnwrap(editor.source)
+        XCTAssertEqual(suggestion.editCheck, .checking)
+        XCTAssertEqual(editor.sourceSuggestion(edited, threadVersion: nil), wording)
+        XCTAssertNil(editor.sourceSuggestion(opened, threadVersion: nil))
+        suggestion.edit(" \n", editor: edit, for: input) { _, _, _ in [] }
+        XCTAssertNil(editor.sourceSuggestion(edited, threadVersion: nil))
+        XCTAssertEqual(editor.draft, snapshot)
+        XCTAssertFalse(editor.inOutbox)
+    }
+
+    func testSourceRejectsMismatchedAndRetiredReviews() async throws {
+        await review(DraftShape.inlineReply.body)
+        let request = try XCTUnwrap(suggestion.request?.id)
+        let link = try XCTUnwrap(suggestion.sources.first)
+        var altered = link
+        altered.excerpt += "Unrelated."
+        editor.showSource(altered, review: suggestion, request: request)
+        XCTAssertNil(editor.source)
+        editor.showSource(link, review: suggestion, request: UUID())
+        XCTAssertNil(editor.source)
+
+        let snapshot = editor.draft
+        editor.showSource(link, review: suggestion, request: request)
+        let opened = try XCTUnwrap(editor.source)
+        XCTAssertNil(editor.sourceSuggestion(opened, threadVersion: "new message"))
+        editor.draft = ComposeDraft(id: snapshot.id, accountId: "personal", threadId: snapshot.threadId,
+                                    subject: snapshot.subject, body: snapshot.body)
+        XCTAssertNil(editor.sourceSuggestion(opened, threadVersion: nil))
+        editor.source = nil
+        editor.showSource(link, review: suggestion, request: request)
+        XCTAssertNil(editor.source)
+        editor.draft = snapshot
+        editor.showSource(link, review: suggestion, request: request)
+        let reopened = try XCTUnwrap(editor.source)
+        suggestion.clear()
+        XCTAssertNil(editor.sourceSuggestion(reopened, threadVersion: nil))
+        editor.cancelSuggestion()
+        XCTAssertNil(editor.source)
+    }
+
     /// Unlike the device route, this one also keeps the spaces that end the user's last line.
     func testSpacesLineBreaksAndHiddenCharactersInAQuoteStay() async {
         let kept = " \r\n\r\n> Yes?\u{202E} \r\nNo.\u{200B}  \r\n\n"

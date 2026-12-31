@@ -208,7 +208,15 @@ final class EditorSession: Identifiable {
         set { status.senderUnavailable = newValue }
     }
     var busy = false
-    var source: MailMessage?
+    struct OpenSource: Identifiable {
+        let id = UUID()
+        let link: SuggestionSource
+        /// Device writing cites only the supplied excerpt.
+        let record: MailMessage?
+        let review: SuggestionSession
+        let requestID: UUID
+    }
+    var source: OpenSource?
 
     struct ReplySource: Decodable, Sendable {
         let message: MailMessage
@@ -268,7 +276,6 @@ final class EditorSession: Identifiable {
         }
         return result
     }
-    var deviceSource: SuggestionSource?
     var failure: String?
     var needsRecovery = false
     // Keep the exact write until it is acknowledged, even if typing continues.
@@ -831,7 +838,6 @@ final class EditorSession: Identifiable {
     }
 
     func cancelSuggestion() {
-        deviceSource = nil
         source = nil
         deviceWriter.cancel()
         requestID = nil
@@ -948,9 +954,63 @@ final class EditorSession: Identifiable {
         return warnings.map { $0.description }
     }
 
-    func showSource(_ link: SuggestionSource) {
-        source = proposalSources.first { $0.id == link.messageId && $0.accountId == account.id && $0.threadId == draft.threadId }
-        deviceSource = source == nil ? deviceWriter.source(link, for: draft) : nil
+    func showSource(_ link: SuggestionSource, review: SuggestionSession, request: UUID) {
+        source = nil
+        guard let origin = review.request, origin.id == request, review.sources.contains(link),
+              origin.accountId == account.id, draft.accountId == account.id,
+              origin.draftId == id, draft.id == id, origin.threadId == draft.threadId else { return }
+        let record = proposalSources.first {
+            $0.id == link.messageId && $0.accountId == account.id && $0.threadId == draft.threadId
+        }
+        if record != nil {
+            guard requestID == request else { return }
+        } else {
+            guard deviceWriter.source(link, for: draft) != nil else { return }
+        }
+        source = OpenSource(link: link, record: record, review: review, requestID: request)
+    }
+
+    func sourceSuggestion(_ opened: OpenSource, threadVersion: String?) -> String? {
+        let review = opened.review
+        guard source?.id == opened.id, review.phase == .ready,
+              review.request?.id == opened.requestID, review.request?.subject == draft.subject,
+              review.fit(with: draft, threadVersion: threadVersion) == .unchanged,
+              opened.record != nil || deviceWriter.source(opened.link, for: draft) != nil else { return nil }
+        let text = review.reviewText
+        return text.allSatisfy(\.isWhitespace) ? nil : text
+    }
+}
+
+private struct SourceSuggestionPreview: View {
+    let text: String
+    @State private var expanded = false
+    @State private var displayedHeight: CGFloat = 0
+    @State private var measuredHeight: CGFloat = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Suggestion").font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
+            Text(verbatim: text)
+                .lineLimit(expanded ? nil : 3)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+                .accessibilityIdentifier("suggestion.sourcePreview")
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { displayedHeight = $0 }
+                .background {
+                    // A fourth line tells us whether the preview clips at this width and type size.
+                    Text(verbatim: text).lineLimit(4).fixedSize(horizontal: false, vertical: true)
+                        .hidden()
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { measuredHeight = $0 }
+                }
+            if expanded || measuredHeight > displayedHeight {
+                Button(expanded ? "Show less" : "Show full suggestion") { expanded.toggle() }
+                    .buttonStyle(.borderless)
+                    .touchTarget()
+                    .accessibilityLabel(expanded ? "Collapse suggestion" : "Show full suggestion")
+                    .accessibilityIdentifier("suggestion.expandSourcePreview")
+            }
+        }
     }
 }
 
@@ -1167,17 +1227,20 @@ struct ComposeHost: View {
         #if os(macOS)
         .sheet(isPresented: $handoff) { HandoffSheet(session: session) }
         #endif
-        .sheet(item: $session.source) { record in
-            SheetFrame("Source", done: { session.source = nil }) {
-                ScrollView { MessageCard(record: record) }.padding()
-            }
-        }
-        .sheet(item: $session.deviceSource) { link in
-            SheetFrame("Source excerpt", done: { session.deviceSource = nil }) {
+        .sheet(item: $session.source) { opened in
+            SheetFrame(opened.record == nil ? "Source excerpt" : "Source", done: { session.source = nil }) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text(verbatim: link.label).font(.headline)
-                        Text(verbatim: link.excerpt).textSelection(.enabled)
+                        if current(), let text = session.sourceSuggestion(opened, threadVersion: writingVersion.token) {
+                            SourceSuggestionPreview(text: text)
+                            Divider()
+                        }
+                        if let record = opened.record {
+                            MessageCard(record: record)
+                        } else {
+                            Text(verbatim: opened.link.label).font(.headline)
+                            Text(verbatim: opened.link.excerpt).textSelection(.enabled)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }.padding()

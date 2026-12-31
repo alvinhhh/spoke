@@ -4305,6 +4305,7 @@ final class InboxWindowTests: XCTestCase {
         session.expandedReply = false
         window.appearance = NSAppearance(named: .darkAqua)
         window.setContentSize(NSSize(width: 916, height: 570))
+        try await ready { (controls["compose.sendLaterTitle"]?.width ?? 0) > 40 }
         try await record(window, "reply-compact-dark")
         // The compact reader ends above the draft. Page the quoted message
         // there without sending input to any other window or moving the caret.

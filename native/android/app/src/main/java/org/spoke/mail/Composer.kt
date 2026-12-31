@@ -23,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.KeyboardArrowUp
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -92,6 +93,28 @@ internal fun bodyStyle(quiet: Color?, marks: WordMarks? = null, emphasis: SpanSt
 /** Never use a keyboard completion with the revision that preceded it. */
 internal fun TextFieldValue.matchesDraft(shown: Draft, current: Draft): Boolean =
     current === shown && composition == null && text == current.body
+
+/** Only the current draft knows its recipients. Don't expose blind copies or guess at an incomplete list. */
+internal fun Draft.recipientLabel(): String {
+    val check = "Check recipients"
+    if (bcc.isNotBlank()) return check
+    // The shared splitter discards empty entries, including an address still being typed.
+    for (line in listOf(to, cc)) {
+        when (line.trimEnd().lastOrNull()) {
+            ',', ';' -> return check
+        }
+    }
+    val direct = recipients(to)
+    if (direct.isEmpty()) return check
+    val addresses = direct + recipients(cc)
+    val seen = mutableSetOf<String>()
+    for (entry in addresses) {
+        if (!validRecipient(entry)) return check
+        val address = entry.substringAfter('<').removeSuffix(">").trim().lowercase()
+        if (!seen.add(address)) return check
+    }
+    return if (seen.size == 1) "1 recipient" else "${seen.size} recipients"
+}
 
 internal data class SendCautions(
     val messages: List<String>, val earlier: EarlierSend?, val revision: Long,
@@ -218,6 +241,14 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
     val column = valueColumn()?.takeIf { width - WindowInsets.navigationBars.asPaddingValues().horizontal() >= 360.dp }
     var senderEnd by remember(editor) { mutableIntStateOf(Int.MAX_VALUE) }
     val senderAway by remember(editor) { derivedStateOf { scroll.value >= senderEnd } }
+    var recipientsEnd by remember(editor) { mutableIntStateOf(Int.MAX_VALUE) }
+    val recipientsAway by remember(editor) { derivedStateOf { scroll.value >= recipientsEnd } }
+    val recipientLabel = if (recipientsAway) remember(draft.to, draft.cc, draft.bcc.isNotBlank()) {
+        draft.recipientLabel()
+    } else null
+    fun showRecipients() {
+        if (vm.editor === editor && recipientsAway) scope.launch { scroll.animateScrollTo(senderEnd) }
+    }
     if (inserting) {
         Snippets(editor.engine, draft.accountId, Modifier, { inserting = false }) { text ->
             if (vm.editor === editor && body.matchesDraft(draft, editor.draft)) update(insertSnippet(body, text))
@@ -258,10 +289,11 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
                     else -> "New message"
                 },
                     (editor.previousSender ?: editor.from).takeIf { senderAway && it.isNotEmpty() },
-                    status.takeIf { statusInBar }, draft.revision > 0)
+                    status.takeIf { statusInBar }, draft.revision > 0, recipientLabel.takeIf { statusInBar }, ::showRecipients)
             }, actions = {
                 if (layout != ComposerLayout.WithAttachment) Attach()
                 Overflow(listOfNotNull(
+                    if (!statusInBar && recipientLabel != null) Item(recipientLabel, action = ::showRecipients) else null,
                     if (draft.threadId != null) Item("Review conversation") { reading = ReplyView.Conversation } else null,
                     if (draft.threadId != null) Item("Show original") { reading = ReplyView.Original } else null,
                     if (editor.canWriteOnDevice && editor.canStartWriting)
@@ -294,7 +326,7 @@ internal fun insertSnippet(value: TextFieldValue, snippet: String): TextFieldVal
             Problems(vm, editor)
             if (!editor.recoveryPending) TrackingProblem(editor.tracking)
             Sender(editor, mailbox, column, Modifier.onPlaced { senderEnd = (it.positionInParent().y + it.size.height).roundToInt() })
-            Fields(editor, enabled, column, bodyFocus, copyFocus) { copyFocus = null }
+            Fields(editor, enabled, column, bodyFocus, copyFocus, { recipientsEnd = it }) { copyFocus = null }
             if (!editor.recoveryPending) draft.sendAt?.let { Extra("Schedule for ${clock.full(it)}", "Remove send time", enabled) { editor.edit { copy(sendAt = null) } } }
             if (!editor.recoveryPending) draft.remindAt?.let { Extra("Remind me ${clock.full(it)} if no reply", "Remove reminder", enabled) { editor.edit { copy(remindAt = null) } } }
             if (!editor.recoveryPending) TrackingRows(editor.tracking, enabled)
@@ -383,16 +415,31 @@ private object AddressSize : TextAutoSize {
 }
 
 /** Once From has scrolled away, [address] takes the place of the title, so the sending address stays in view. */
-@Composable private fun ComposerTitle(title: String, address: String?, status: String?, edited: Boolean) = Column {
+@Composable private fun ComposerTitle(title: String, address: String?, status: String?, edited: Boolean,
+                                      recipientLabel: String?, showRecipients: () -> Unit) {
+    val action = if (recipientLabel == null) Modifier else Modifier.heightIn(min = 48.dp)
+        .clickable(role = Role.Button, onClickLabel = "Show recipients", onClick = showRecipients)
     val small = MaterialTheme.typography.bodySmall
-    // The From field already says the address, and Send repeats it. The heading stays the same for a screen reader.
-    Text(address ?: title, Modifier.clearAndSetSemantics { heading(); text = AnnotatedString(title) },
-        autoSize = if (address == null) null else TextAutoSize.StepBased(10.sp, 16.sp),
-        maxLines = if (status == null) 2 else 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
-    if (!status.isNullOrEmpty()) Text(status, color = MaterialTheme.colorScheme.onSurfaceVariant, style = small,
-        maxLines = 1, overflow = TextOverflow.Ellipsis)
-    // Hold the line between saves, so the title doesn't move while someone types.
-    else if (status != null && edited) Spacer(Modifier.height(with(LocalDensity.current) { small.lineHeight.toDp() }))
+    val quiet = MaterialTheme.colorScheme.onSurfaceVariant
+    Column(action, verticalArrangement = Arrangement.Center) {
+        // The From field already says the address, and Send repeats it. The heading stays the same for a screen reader.
+        Text(address ?: title, Modifier.clearAndSetSemantics { heading(); text = AnnotatedString(title) },
+            autoSize = if (address == null) null else TextAutoSize.StepBased(10.sp, 16.sp),
+            maxLines = if (status == null) 2 else 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleMedium)
+        if (recipientLabel != null || !status.isNullOrEmpty()) {
+            HStack(verticalAlignment = Alignment.CenterVertically) {
+                if (recipientLabel != null) {
+                    Text(recipientLabel, style = small, color = quiet, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Icon(Icons.Outlined.KeyboardArrowUp, null, Modifier.size(16.dp), tint = quiet)
+                    if (!status.isNullOrEmpty()) Spacer(Modifier.width(8.dp))
+                }
+                if (!status.isNullOrEmpty()) Text(status, color = quiet, style = small,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        // Hold the line between saves, so the title doesn't move while someone types.
+        else if (status != null && edited) Spacer(Modifier.height(with(LocalDensity.current) { small.lineHeight.toDp() }))
+    }
 }
 
 /** The address was chosen when the draft was created, so this reads like the other fields but takes no input. */
@@ -468,7 +515,7 @@ private object AddressSize : TextAutoSize {
 private enum class CopyField { Cc, Bcc }
 
 @Composable private fun Fields(editor: Editor, enabled: Boolean, column: Dp?, bodyFocus: FocusRequester,
-                               copyFocus: CopyField?, onFocused: () -> Unit) {
+                               copyFocus: CopyField?, onRecipientsEnd: (Int) -> Unit, onFocused: () -> Unit) {
     val draft = editor.draft
     var copies by rememberSaveable { mutableStateOf(draft.cc.isNotEmpty() || draft.bcc.isNotEmpty()) }
     val showCopies = copies || copyFocus != null
@@ -495,6 +542,8 @@ private enum class CopyField { Cc, Bcc }
             onFocused()
         }
     }
+    // Follow wrapping and expanded copy fields without changing the focused text field.
+    Spacer(Modifier.onPlaced { onRecipientsEnd(it.positionInParent().y.roundToInt()) })
     Field("Subject", draft.subject, enabled, KeyboardOptions(KeyboardCapitalization.Sentences, imeAction = ImeAction.Next),
         column, subject, bodyFocus) {
         editor.edit { copy(subject = it) }

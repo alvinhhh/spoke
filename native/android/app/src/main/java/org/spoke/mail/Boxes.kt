@@ -83,17 +83,25 @@ import kotlinx.coroutines.withContext
 internal const val MISSING_DRAFT = "The provider’s draft is missing. This copy is saved on this device."
 internal const val REJECTED_DRAFT = "The provider did not accept this draft. This copy is saved on this device."
 
-internal val DraftRow.copies get() = when {
-    hasCc && hasBcc -> "Cc, Bcc"
+private val DraftRow.copyFields get() = when {
+    hasCc && hasBcc -> "Cc and Bcc"
     hasCc -> "Cc"
     hasBcc -> "Bcc"
     else -> null
 }
-internal val DraftRow.recipient get() = if (to.isBlank()) copies ?: "No recipient" else "To $to"
+internal val DraftRow.recipient get() = if (to.isNotBlank()) "To $to" else copyFields?.let { "$it only" } ?: "No recipient"
+
+// The copy label shares the first line with the To address and time.
+internal val DraftRow.copies get() = when {
+    to.isBlank() -> null
+    hasCc && hasBcc -> "+ Cc + Bcc"
+    else -> copyFields?.let { "+ $it" }
+}
 internal val DraftRow.title get() = subject.ifBlank { "No subject" }
 
 internal fun DraftRow.spokenLabel(account: String?, time: String) = listOfNotNull(
-    account?.takeIf { it.isNotBlank() }?.let { "From $it" }, recipient, copies?.takeIf { to.isNotBlank() },
+    account?.takeIf { it.isNotBlank() }?.let { "From $it" }, recipient,
+    if (to.isNotBlank()) copyFields?.let { "Includes $it" } else null,
     title, preview, time, "Has files".takeIf { hasAttachments },
 ).joinToString(", ")
 
@@ -142,7 +150,7 @@ internal fun LazyListScope.drafts(vm: Mailbox, clock: Clock) {
                         // Android reads only the first text item. Keep the row in one utterance.
                         this[SemanticsProperties.Text] = listOf(AnnotatedString(draft.spokenLabel(account, fullTime)))
                     },
-                preview = draft.preview, copies = draft.copies?.takeIf { draft.to.isNotBlank() },
+                preview = draft.preview, copies = draft.copies,
                 time = clock.brief(draft.updated, vm.minute), fullTime = fullTime, files = draft.hasAttachments)
             // Warnings and their actions remain separate from the button that opens the draft.
             val inset = Modifier.padding(horizontal = Edge)

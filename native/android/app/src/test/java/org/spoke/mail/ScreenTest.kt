@@ -1627,8 +1627,33 @@ class ScreenTest {
         val first = row("From Work, To maya@paper.example, Proofs, Hold until Friday?").assertIsDisplayed()
         assertEquals(1, first.fetchSemanticsNode().config[SemanticsProperties.Text].size)
         rule.onNode(hasText("private@paper.example", substring = true)).assertDoesNotExist()
-        row("From Work, To maya@paper.example, Bcc, Proofs, Please confirm delivery.").assertIsDisplayed().performClick()
+        assertEquals(listOf("+ Bcc"), visibleLines("+ Bcc"))
+        row("From Work, To maya@paper.example, Includes Bcc, Proofs, Please confirm delivery.").assertIsDisplayed().performClick()
         field("Message").assertTextContains("Please confirm delivery.")
+    }
+
+    @Config(qualifiers = "w320dp-h700dp-mdpi")
+    @Test fun draftCopyLabelsFitLargeTextWithoutExposingAddresses() {
+        RuntimeEnvironment.setFontScale(2f)
+        start {
+            fake.install()
+            val first = Draft("one", "work", to = "Pat", subject = "Proofs", cc = "copy@example.org",
+                bcc = "hidden@example.org", revision = 1)
+            fake.drafts["one"] = first
+            fake.drafts["two"] = first.copy(id = "two", to = "", subject = "Estimate")
+        }
+        mailbox.show(Place.Drafts)
+        rule.waitForIdle()
+        row("From Work, To Pat, Includes Cc and Bcc, Proofs").assertIsDisplayed()
+        row("From Work, Cc and Bcc only, Estimate").assertIsDisplayed()
+        for (label in listOf("+ Cc + Bcc", "Cc and Bcc only")) {
+            assertEquals(label, visibleLines(label).joinToString(" "))
+        }
+        for (address in listOf("copy@example.org", "hidden@example.org")) {
+            rule.onNode(hasText(address, substring = true) or hasContentDescription(address, substring = true),
+                useUnmergedTree = true).assertDoesNotExist()
+        }
+        assertTrue(fake.operations("openDraft").isEmpty())
     }
 
     private val mailbox: Mailbox get() {

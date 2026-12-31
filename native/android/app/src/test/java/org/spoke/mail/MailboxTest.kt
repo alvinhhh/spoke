@@ -1569,12 +1569,12 @@ class MailboxTest {
         assertTrue(host.fake.operations("mailboxOverview").all { it["includePreview"] == JsonPrimitive(false) })
         vm.show(Place.Drafts); runCurrent()
         val rows = vm.shownDrafts.associateBy { it.id }
-        assertEquals("From Work, To Pat, Cc, Proofs, First idea, Tuesday", rows.getValue("d1").spokenLabel("Work", "Tuesday"))
+        assertEquals("From Work, To Pat, Includes Cc, Proofs, First idea, Tuesday", rows.getValue("d1").spokenLabel("Work", "Tuesday"))
         val row = rows.getValue("d2")
-        assertEquals("From Work, To Pat, Cc, Bcc, Proofs, Second idea, Tuesday", row.spokenLabel("Work", "Tuesday"))
+        assertEquals("From Work, To Pat, Includes Cc and Bcc, Proofs, Second idea, Tuesday", row.spokenLabel("Work", "Tuesday"))
         assertEquals("No recipient, Proofs, Second idea, Tuesday", row.copy(to = "", hasCc = false,
             hasBcc = false).spokenLabel("", "Tuesday"))
-        assertEquals("Bcc, No subject, Tuesday, Has files", row.copy(to = "", subject = "", hasCc = false,
+        assertEquals("Bcc only, No subject, Tuesday, Has files", row.copy(to = "", subject = "", hasCc = false,
             preview = null, hasAttachments = true).spokenLabel(null, "Tuesday"))
         assertTrue(host.fake.operations("openDraft").isEmpty())
         vm.edit(row); runCurrent()
@@ -1585,6 +1585,26 @@ class MailboxTest {
         vm.closeEditor(save = false); runCurrent()
         assertEquals("Second idea", vm.shownDrafts.first { it.id == "d2" }.preview)
         window.cancelAndJoin()
+    }
+
+    @Test fun draftCopyLabelsUseOnlyPresenceFlagsAndDescribeEachFieldOnce() {
+        val base = DraftRow("one", "work", 5, "Proofs", "Pat", false,
+            ccPreview = "copy@example.org", bccPreview = "hidden@example.org")
+        assertNull(base.copies)
+        assertEquals("To Pat, Proofs, Tuesday", base.spokenLabel(null, "Tuesday"))
+        fun check(cc: Boolean, bcc: Boolean, fields: String, compact: String) {
+            val row = base.copy(hasCc = cc, hasBcc = bcc)
+            assertEquals("To Pat", row.recipient)
+            assertEquals(compact, row.copies)
+            assertEquals("To Pat, Includes $fields, Proofs, Tuesday", row.spokenLabel(null, "Tuesday"))
+            val only = row.copy(to = "  ")
+            assertEquals("$fields only", only.recipient)
+            assertNull(only.copies)
+            assertEquals("$fields only, Proofs, Tuesday", only.spokenLabel(null, "Tuesday"))
+        }
+        check(true, false, "Cc", "+ Cc")
+        check(false, true, "Bcc", "+ Bcc")
+        check(true, true, "Cc and Bcc", "+ Cc + Bcc")
     }
 
     @Test fun aClosedDraftIsShownOnlyInAFreshListAndForgottenAfterLeavingIt() = runTest {

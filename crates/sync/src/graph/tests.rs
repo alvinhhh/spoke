@@ -432,6 +432,163 @@ fn inbox_head_never_reads_past_a_full_cached_window() {
     );
 }
 
+fn timed_row(id: &str, at: &str) -> Value {
+    let mut entry = search_item(id, "Inbox");
+    entry["receivedDateTime"] = json!(at);
+    entry
+}
+
+#[test]
+fn a_tie_beyond_the_requested_window_is_read_without_repeating_the_burst() {
+    let at = "2025-05-01T12:00:00Z";
+    let mut rows: Vec<_> = (0..31)
+        .map(|i| timed_row(&format!("probe-{i}"), "2025-05-01T12:01:00Z"))
+        .collect();
+    rows.push(timed_row("probe-seen", at));
+    rows.push(timed_row("probe-tie", at));
+    rows.push(timed_row("probe-history", "2025-05-01T11:59:00Z"));
+    let listing = mailbox(Value::Array(rows), None, true);
+    let known = ["probe-seen".into()];
+    let mut scan = None;
+    let mut seen = HashSet::new();
+    for count in [12, 12, 8] {
+        let (page, saved) = listing
+            .graph_inbox_batch(&known, Some(1), scan.as_ref(), 12)
+            .unwrap();
+        assert_eq!(page.messages.len(), count);
+        for message in page.messages {
+            assert!(seen.insert(message.id));
+        }
+        scan = Some(saved);
+    }
+    assert!(seen.contains("probe-tie"));
+    assert!(!seen.contains("probe-history"));
+    let completed = scan.unwrap();
+    assert!(!completed.pending());
+    let (known, cutoff) = completed.boundary();
+    assert_eq!(known.len(), 32);
+    let (page, saved) = listing.graph_inbox_batch(&known, cutoff, None, 12).unwrap();
+    assert!(page.messages.is_empty());
+    assert!(!saved.pending());
+}
+
+#[test]
+fn a_short_or_duplicated_page_ends_on_the_real_tie_and_keeps_the_old_cutoff() {
+    let at = "2025-05-01T12:00:00Z";
+    let known = ["probe-seen".into()];
+    for (count, duplicate) in [(2, false), (30, true)] {
+        let mut rows: Vec<_> = (0..count)
+            .map(|i| timed_row(&format!("probe-{i}"), "2025-05-01T12:01:00Z"))
+            .collect();
+        rows.push(timed_row("probe-seen", at));
+        if duplicate {
+            rows.push(timed_row("probe-seen", at));
+        }
+        let first = mailbox(Value::Array(rows), None, true);
+        let (page, saved) = first.graph_inbox_batch(&known, Some(1), None, 32).unwrap();
+        assert_eq!(page.messages.len(), count);
+        assert!(saved.pending());
+        let resume = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        let last = mailbox(
+            json!([
+                timed_row("probe-tie", at),
+                timed_row("probe-old", "2025-05-01T11:00:00Z")
+            ]),
+            None,
+            false,
+        );
+        let (page, saved) = last
+            .graph_inbox_batch(&known, Some(1), Some(&resume), 12)
+            .unwrap();
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].id, "probe-tie");
+        assert!(!saved.pending());
+        let (_, cutoff) = saved.boundary();
+        assert_eq!(cutoff, Some(1));
+        assert_eq!(first.transport.requests.lock().unwrap().len(), 1 + count);
+        // The continuation rechecks the folder before fetching the body.
+        let requests = last.transport.requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1].path(), "/v1.0/me/messages/probe-tie");
+        assert_eq!(requests[2].path(), "/v1.0/me/messages/probe-tie/$value");
+    }
+}
+
+#[test]
+fn inbox_tie_after_a_page_larger_than_requested() {
+    let at = "2025-05-01T12:00:00Z";
+    let mut rows: Vec<_> = (0..40)
+        .map(|i| timed_row(&format!("probe-{i}"), "2025-05-01T12:01:00Z"))
+        .collect();
+    rows.push(timed_row("probe-seen", at));
+    let known = ["probe-seen".into()];
+    let first = mailbox(Value::Array(rows), None, true);
+    let (page, scan) = first.graph_inbox_batch(&known, Some(1), None, 50).unwrap();
+    assert_eq!(page.messages.len(), 40);
+    assert!(scan.pending());
+    let last = mailbox(json!([timed_row("probe-tie", at)]), None, false);
+    let (page, end) = last
+        .graph_inbox_batch(&known, Some(1), Some(&scan), 12)
+        .unwrap();
+    assert_eq!(page.messages[0].id, "probe-tie");
+    assert!(!end.pending());
+}
+
+#[test]
+fn inbox_tie_survives_expiry_and_a_known_only_continuation() {
+    let at = "2025-05-01T12:00:00Z";
+    let cached = timed_row("probe-seen", at);
+    let known = ["probe-seen".into()];
+    let first = mailbox(
+        json!([timed_row("probe-new", "2025-05-01T12:01:00Z"), cached]),
+        None,
+        true,
+    );
+    let (_, mut restarted) = first.graph_inbox_batch(&known, Some(1), None, 12).unwrap();
+    assert!(restarted.pending());
+    restarted.restart();
+    // The new message has been archived while the link was being renewed.
+    // The only row left on this short page is known.
+    let partial = mailbox(json!([cached]), None, true);
+    let mut continued = InboxScan::default();
+    continued.current.next = Some(OLD.to_owned());
+    continued.current.oldest = Some(1);
+    for scan in [restarted, continued] {
+        let (page, scan) = partial
+            .graph_inbox_batch(&known, Some(1), Some(&scan), 12)
+            .unwrap();
+        assert!(page.messages.is_empty());
+        assert!(scan.pending());
+        let last = mailbox(
+            json!([
+                timed_row("probe-tie", at),
+                timed_row("probe-old", "2025-05-01T11:59:00Z")
+            ]),
+            None,
+            false,
+        );
+        let (page, end) = last
+            .graph_inbox_batch(&known, Some(1), Some(&scan), 12)
+            .unwrap();
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].id, "probe-tie");
+        assert!(!end.pending());
+        assert_eq!(end.boundary().1, Some(1));
+    }
+}
+
+#[test]
+fn a_bad_row_outside_an_unchanged_inbox_window_does_not_block_refresh() {
+    let known: Vec<_> = (1..=32).map(|i| format!("probe-{i}")).collect();
+    let mut rows: Vec<_> = known.iter().map(|id| search_item(id, "Cached")).collect();
+    rows.push(json!({"isRead":true}));
+    let client = mailbox(Value::Array(rows), None, true);
+    let (page, saved) = client.graph_inbox_batch(&known, Some(1), None, 12).unwrap();
+    assert!(page.messages.is_empty());
+    assert!(!saved.pending());
+    assert_eq!(client.transport.requests.lock().unwrap().len(), 1);
+}
+
 #[test]
 fn inbox_head_limits_bodies_even_before_the_first_id_is_cached() {
     let client = mailbox(

@@ -1,6 +1,14 @@
 //! New Outlook mail arriving during an unfinished Inbox import.
 use super::*;
 
+// A next link with a cached last row may still lead to messages sharing
+// its timestamp. Only a strictly older row proves we reached history.
+fn history_row() -> Value {
+    let mut old = mail("outside", DESK, "History", "From last month.");
+    old.at = "2026-11-01T08:00:00Z";
+    old.state()
+}
+
 #[test]
 fn resumes_after_one_history_page_and_restart() {
     let known = mail("known", DESK, "Earlier note", "Yesterday.");
@@ -26,6 +34,7 @@ fn resumes_after_one_history_page_and_restart() {
         items.push(item);
     }
     items.push(known.state());
+    items.push(history_row());
     let front = || get(listing(INBOX), partial(&items, skip(INBOX, "unrelated")));
     let history = |f: &Fixture| {
         f.mailbox(|m| {
@@ -115,6 +124,7 @@ fn follows_its_own_next_link_without_moving_history() {
     let first: Vec<_> = arrivals[..32].iter().map(Mail::state).collect();
     let mut next: Vec<_> = arrivals[32..].iter().map(Mail::state).collect();
     next.push(known.state());
+    next.push(history_row());
     for (i, count) in [12, 24, 32].into_iter().enumerate() {
         f.expect([get(listing(INBOX), partial(&first, skip(INBOX, "recent")))]);
         f.sync().unwrap();
@@ -150,6 +160,63 @@ fn follows_its_own_next_link_without_moving_history() {
         assert_eq!(sync.streams[0].next, Some(skip(INBOX, "past3")));
         assert!(sync.inbox_scan.is_none());
         assert_eq!(sync.inbox_head.first(), Some(&arrivals[0].id));
+    });
+}
+
+#[test]
+fn a_cached_message_at_the_page_break_does_not_hide_a_tied_arrival() {
+    let known = mail("cached", DESK, "Already here", "Yesterday.");
+    let tied = mail("tied", DESK, "Tied arrival", "Today.");
+    let mut f = Fixture::new(&[INBOX], &[&known, &tied]);
+    f.expect([get(
+        listing(INBOX),
+        partial(&[known.state()], skip(INBOX, "history0")),
+    )]);
+    f.sync().unwrap();
+    let earlier = now() - 60;
+    f.tune(|sync| {
+        sync.last_inbox_check = earlier;
+        sync.inbox_checked_at = Some(earlier);
+    });
+    let mut first = Vec::new();
+    for i in 0..31 {
+        let name = format!("new{i:02}");
+        let mut next = mail(&name, DESK, &name, "Today.");
+        next.at = "2026-12-02T08:00:00Z";
+        f.know(&next);
+        first.push(next.state());
+    }
+    first.push(known.state());
+    for i in 0..3 {
+        f.expect([get(listing(INBOX), partial(&first, skip(INBOX, "ties")))]);
+        f.sync().unwrap();
+        f.done();
+        assert_eq!(f.status()["inboxCheckedAt"], earlier);
+        f.expect([get(
+            skip(INBOX, &format!("history{i}")),
+            partial(&[], skip(INBOX, &format!("history{}", i + 1))),
+        )]);
+        f.sync().unwrap();
+        f.done();
+    }
+    f.restart();
+    let mut older = mail("past", DESK, "Prior day", "Yesterday.");
+    older.at = "2026-11-30T08:00:00Z";
+    f.expect([
+        get(
+            skip(INBOX, "ties"),
+            partial(&[tied.state(), older.state()], skip(INBOX, "unrelated")),
+        ),
+        get(tied.path(), tied.state()),
+    ]);
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(f.places("tied"), ["inbox"]);
+    assert_eq!(f.mailbox(|m| m.count()).unwrap(), 33);
+    assert!(f.status()["inboxCheckedAt"].as_i64().unwrap() > earlier);
+    f.tune(|sync| {
+        assert!(sync.inbox_scan.is_none());
+        assert_eq!(sync.streams[0].next, Some(skip(INBOX, "history3")));
     });
 }
 
@@ -371,7 +438,10 @@ fn does_not_hide_fresh_arrivals_behind_a_slow_or_broken_link() {
     f.expect([
         get(
             listing(INBOX),
-            partial(&[later.state(), recent.state()], skip(INBOX, "another")),
+            partial(
+                &[later.state(), recent.state(), history_row()],
+                skip(INBOX, "another"),
+            ),
         ),
         get(skip(INBOX, "b"), partial(&[], skip(INBOX, "c"))),
     ]);
@@ -402,7 +472,7 @@ fn does_not_hide_fresh_arrivals_behind_a_slow_or_broken_link() {
     f.expect([get(
         listing(INBOX),
         partial(
-            &[later.state(), recent.state(), known.state()],
+            &[later.state(), recent.state(), known.state(), history_row()],
             skip(INBOX, "end"),
         ),
     )]);
@@ -466,10 +536,11 @@ fn two_waves(close_early: bool) {
         afternoon.push(m.state());
     }
     afternoon.push(morning.state());
+    afternoon.push(history_row());
     let front = || get(listing(INBOX), partial(&afternoon, skip(INBOX, "newest")));
     f.tune(|s| s.last_inbox_check -= 60);
     let gap = if close_early {
-        vec![known.state()]
+        vec![known.state(), history_row()]
     } else {
         vec![]
     };
@@ -499,7 +570,7 @@ fn two_waves(close_early: bool) {
             history(3),
             get(
                 skip(INBOX, "gap1"),
-                partial(&[known.state()], skip(INBOX, "ignore")),
+                partial(&[known.state(), history_row()], skip(INBOX, "ignore")),
             ),
         ]);
         f.sync().unwrap();
@@ -556,7 +627,10 @@ fn recovers_a_damaged_body_on_the_second_page() {
         f.expect([
             get(
                 skip(INBOX, "middle"),
-                partial(&[bad.state(), known.state()], skip(INBOX, "ignore")),
+                partial(
+                    &[bad.state(), known.state(), history_row()],
+                    skip(INBOX, "ignore"),
+                ),
             ),
             step(
                 Method::GET,

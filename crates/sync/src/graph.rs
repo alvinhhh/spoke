@@ -174,6 +174,10 @@ struct InboxWindow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     front_oldest: Option<i64>,
     oldest: Option<i64>,
+    // Temporary limit for the current tied group. The next independent
+    // check must still accept older messages restored to a short Inbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tie_at: Option<i64>,
     read: Vec<String>,
     next: Option<String>,
 }
@@ -218,12 +222,37 @@ impl InboxWindow {
         limit: usize,
     ) {
         let previous: HashSet<_> = known.iter().map(String::as_str).collect();
-        let mut overlap = ids.iter().any(|id| previous.contains(id));
         let date = |id: &str| listed[id].and_then(received_at);
+        let width = usize::from(INBOX_HEAD_ROWS);
+        let mut overlap = false;
+        // Once a tied group is open, only an older row or the end of
+        // the listing can close it. This also holds after a link expires.
+        if self.tie_at.is_none()
+            && let Some(index) = ids.iter().position(|id| previous.contains(id))
+        {
+            // Graph orders by receive time without a tie breaker. A known
+            // row at the page edge can precede an unseen row at the same
+            // time. Graph can return fewer or more rows than requested.
+            let edge = ids.len().min(width.max(index + 1));
+            if (next.is_some() || ids.len() > edge)
+                && let Some(at) = date(ids[index])
+                && date(ids[edge - 1]) == Some(at)
+                && (!self.at_front() || ids[..edge].iter().any(|id| !previous.contains(id)))
+                && at <= OffsetDateTime::now_utc().unix_timestamp()
+            {
+                self.tie_at = Some(at);
+            } else {
+                overlap = true;
+                // Don't download history on every unchanged front check.
+                if index < width {
+                    ids.truncate(width);
+                }
+            }
+        }
         // A user can file every message from the previous check. In that
         // case, leave rows older than that window to the original import.
         // Ties are still candidates, as are entries without a reliable date.
-        if let Some(oldest) = self.oldest {
+        if let Some(oldest) = self.oldest.max(self.tie_at) {
             ids.retain(|id| {
                 let older = date(id).is_some_and(|at| at < oldest);
                 overlap |= older;
@@ -922,24 +951,8 @@ impl<T: Transport> Client<T> {
         let items = values(&v)?;
         let mut listed = HashMap::new();
         let mut ids = Vec::new();
-        // Head probes spend their budget newest first, even with an empty cache.
-        // If Graph ignores the preferred size, stop at the usual window
-        // when it overlaps our cache. Otherwise the gap can span more rows.
-        let width = head_cache.as_ref().map_or(items.len(), |(known, _)| {
-            let width = usize::from(INBOX_HEAD_ROWS);
-            if items.len() > width
-                && items.iter().take(width).any(|item| {
-                    item["id"]
-                        .as_str()
-                        .is_some_and(|id| known.iter().any(|old| old == id))
-                })
-            {
-                width
-            } else {
-                items.len()
-            }
-        });
-        let mut rows = items.iter().take(width);
+        // Resolve duplicate revisions before looking for a boundary.
+        let mut rows = items.iter();
         let reverse = delta && head_cache.is_none();
         while let Some(item) = if reverse {
             rows.next_back()
@@ -959,6 +972,17 @@ impl<T: Transport> Client<T> {
                     ids.push(id);
                     Some(item)
                 });
+            // An unchanged window cannot use any extra rows. Ignore malformed
+            // history outside it, just as if Graph honored the page size.
+            if items.len() > usize::from(INBOX_HEAD_ROWS)
+                && ids.len() == usize::from(INBOX_HEAD_ROWS)
+                && let Some((known, window)) = &head_cache
+                && window.at_front()
+                && window.tie_at.is_none()
+                && ids.iter().all(|id| known.iter().any(|old| id == old))
+            {
+                break;
+            }
         }
         if let Some((known, scan)) = head_cache {
             scan.select(

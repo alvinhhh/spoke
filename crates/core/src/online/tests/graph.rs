@@ -2112,7 +2112,8 @@ fn a_closed_window_or_cancellation_never_starts_another_page() {
 #[test]
 fn incoming_mail_during_import_does_not_replace_the_saved_history_page() {
     let before = now();
-    let old = mail("old", DESK, "Earlier note", "January.");
+    let mut old = mail("old", DESK, "Earlier note", "January.");
+    old.at = "2026-01-01T08:00:00Z";
     let known = mail("known", DESK, "A recent note", "February.");
     let new = mail("arrived", DESK, "Arrived during import", "Today.");
     let mut f = Fixture::new(&[INBOX], &[&old, &known, &new]);
@@ -2133,7 +2134,10 @@ fn incoming_mail_during_import_does_not_replace_the_saved_history_page() {
     f.restart();
     f.expect([get(
         listing(INBOX),
-        partial(&[new.state(), known.state()], skip(INBOX, "unrelated")),
+        partial(
+            &[new.state(), known.state(), old.state()],
+            skip(INBOX, "unrelated"),
+        ),
     )]);
     let page = f.sync().unwrap();
     assert_eq!(page["more"], true);

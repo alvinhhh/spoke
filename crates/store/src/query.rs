@@ -461,7 +461,8 @@ impl Mailbox {
     ) -> Result<Vec<Row>> {
         let mut chronological = filter.is_some();
         if let Some(expression) = filter.and_then(Filter::plain_search)
-            && (1..=100).contains(&limit)
+            // Include the extra row used to detect another page of 100.
+            && (1..=101).contains(&limit)
         {
             // Count only enough hits to choose a plan. Never truncate the results.
             let hits: i64 = self.db.prepare_cached(

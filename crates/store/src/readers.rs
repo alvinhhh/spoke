@@ -132,7 +132,16 @@ pub(super) fn read_pair(
     let mut thread = open()?;
     thread.account.email.clone_from(&account.email);
     thread.account.aliases.clone_from(&account.aliases);
-    Ok([open()?, thread])
+    // Search reads both the text index and the timeline from this connection.
+    // Keep their hot pages together without growing the thread reader's cache.
+    let pages = open()?;
+    let cache_kib = if cfg!(any(target_os = "android", target_os = "ios")) {
+        4096
+    } else {
+        8192
+    };
+    pages.db.pragma_update(None, "cache_size", -cache_kib)?;
+    Ok([pages, thread])
 }
 
 impl InboxReaders {

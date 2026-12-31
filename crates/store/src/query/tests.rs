@@ -2,6 +2,7 @@ use super::*;
 use spoke_model::{Attachment, Message, Page};
 
 mod archive;
+mod chronology;
 mod related;
 
 #[test]

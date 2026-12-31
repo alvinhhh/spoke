@@ -54,12 +54,16 @@ if [ "$platform" = test-simulator ]; then
     exit 2
   fi
 fi
-# Xcode links a static library built outside the project. Ask Cargo for the
-# current one before testing. It reuses the build on Swift-only edits.
+# Xcode links a fixed path. A direct Cargo build may have put a different
+# minimum OS or feature set there. Cargo reuses matching dependencies.
 case "$platform" in
-  test) ../../scripts/build-rust.sh macos "${SPOKE_RUST_PROFILE:-release}" ;;
-  test-simulator) ../../scripts/build-rust.sh simulator "${SPOKE_RUST_PROFILE:-release}" ;;
+  test|macos) rust_target=macos ;;
+  test-simulator|simulator) rust_target=simulator ;;
+  ios) rust_target=ios ;;
+  *) echo "Use macos, ios, simulator, test or test-simulator." >&2; exit 2 ;;
 esac
+CARGO_TARGET_DIR="$(cd ../.. && pwd)/target" \
+  ../../scripts/build-rust.sh "$rust_target" "${SPOKE_RUST_PROFILE:-release}"
 if [[ -n "$test_target" && "$config" = Debug && "$spec" = project.yml ]]; then
   # XcodeGen tracks spec and source changes. Also check the outputs because
   # registered.yml and direct XcodeGen runs can replace the same project.

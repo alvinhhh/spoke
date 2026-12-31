@@ -180,7 +180,6 @@ For development, omit `SPOKE_DISTRIBUTION=1`, `-Pspoke.distribution=true` and `-
 For Microsoft sign-in, set `SPOKE_MICROSOFT_CLIENT_ID` and install the .NET 11 SDK. Leave both Google settings unset for an ad hoc build.
 
 ```sh
-scripts/build-rust.sh macos release
 SPOKE_APPLE_SPEC=registered.yml SPOKE_DISTRIBUTION=0 scripts/build-apple.sh macos Release
 ```
 
@@ -199,7 +198,6 @@ mkdir -p "$out"
 # Mac app and drag-to-Applications disk image
 export SPOKE_GOOGLE_CLIENT_ID="<Mac client ID, type iOS>"
 export SPOKE_GOOGLE_REVERSE_ID="<reversed Mac client ID>"
-scripts/build-rust.sh macos release
 SPOKE_ARCHIVE_PATH="$out/Mac.xcarchive" scripts/build-apple.sh macos Release
 python3 scripts/apple_export.py macos "$out/Mac.xcarchive" "$out/Mac"
 python3 -m venv "$out/tools"
@@ -210,7 +208,6 @@ python3 -m venv "$out/tools"
 # iPhone and iPad
 rustup target add aarch64-apple-ios
 export SPOKE_GOOGLE_CLIENT_ID="<iOS client ID>" SPOKE_GOOGLE_REVERSE_ID="<reversed iOS client ID>"
-scripts/build-rust.sh ios release
 SPOKE_ARCHIVE_PATH="$out/iOS.xcarchive" scripts/build-apple.sh ios Release
 python3 scripts/apple_export.py ios "$out/iOS.xcarchive" "$out/iOS"
 ```

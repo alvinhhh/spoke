@@ -11,7 +11,6 @@ Use the [development prerequisites](build.md). Run from the repository root with
 ```sh
 cargo test --locked -p spoke-plan -p spoke-bridge --features spoke-bridge/callback-probe -- probe
 
-SPOKE_CALLBACK_PROBE=1 scripts/build-rust.sh simulator
 SPOKE_CALLBACK_PROBE=1 scripts/build-apple.sh simulator Release
 
 SPOKE_CALLBACK_PROBE=1 scripts/build-rust.sh android

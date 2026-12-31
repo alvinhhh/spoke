@@ -89,7 +89,6 @@ On GitHub, run [Mac mailbox timing](https://github.com/alvinhhh/spoke/actions/wo
 To measure on your own Mac, keep the benchmark window in front for each run.
 
 ```sh
-SPOKE_BENCHMARK=1 scripts/build-rust.sh macos
 SPOKE_BENCHMARK=1 scripts/build-apple.sh macos Release
 app=target/apple-benchmark-Release/Build/Products/Release/Spoke.app/Contents/MacOS/Spoke
 "$app"                     # first launch of a new build seeds the store

@@ -14,7 +14,7 @@ Run `scripts/run-macos.sh --build-only` to print the app path without launching 
 
 ### UI edit and test loop
 
-The test commands build the Rust library if needed. Cargo reuses it when only Swift files have changed.
+The Apple build script checks the Rust library before every build, test and archive. Cargo reuses it when only Swift files have changed.
 
 The Mac tests use a background process with a separate bundle identifier. They leave an open inbox and its drafts alone. Run a test class or a single method while you edit.
 
@@ -54,7 +54,7 @@ It checks Undo, delivery after restart, attachment contents and follow-up cancel
 
 ## iOS
 
-The iOS build requires Xcode, XcodeGen and the matching Rust target. For a simulator, run `rustup target add aarch64-apple-ios-sim`, `scripts/build-rust.sh simulator` and `scripts/build-apple.sh simulator Release`. Install the resulting `target/apple-Release/Build/Products/Release-iphonesimulator/Spoke.app` on an Apple silicon simulator. For an unsigned device build use `aarch64-apple-ios` and replace both script arguments with `ios`. A physical installation requires signing. See [Apple identity](../native/apple/Identity.md).
+The iOS build requires Xcode, XcodeGen and the matching Rust target. For a simulator, run `rustup target add aarch64-apple-ios-sim` and `scripts/build-apple.sh simulator Release`. Install the resulting `target/apple-Release/Build/Products/Release-iphonesimulator/Spoke.app` on an Apple silicon simulator. For an unsigned device build, run `rustup target add aarch64-apple-ios` and `scripts/build-apple.sh ios Release`. A physical installation requires signing. See [Apple identity](../native/apple/Identity.md).
 
 ## Android
 

@@ -216,8 +216,8 @@ internal val Outbox.fromLine: String? get() = addressLine("From", fromPreview)
 
 internal const val SIGN_IN_TO_SEND = "Sign in again to send"
 
-// The displayed send time has minute precision. Don't label a send late during that minute.
-private fun Outbox.overdue(now: Long, clock: Clock) = due / 60 < now / 60 && clock.mailDate(due) != null
+// A scheduled send can fall between minute marks. Give it a full minute from its deadline.
+private fun Outbox.overdue(now: Long, clock: Clock) = clock.mailDate(due) != null && now >= due + 60
 
 // An offline refresh can mask a separate outgoing sign-in error. Check both before describing a retry.
 private val retryableSendProblems = setOf(null, "offline", "rateLimited", "smtpUnavailable")

@@ -41,7 +41,7 @@ class SendUndoTest {
         return editor.draft
     }
 
-    private fun TestScope.queueReply(host: TestHost, vm: Mailbox, account: String): Draft {
+    private fun TestScope.queueReply(host: TestHost, vm: Mailbox, account: String, due: Long? = null): Draft {
         vm.narrow(account)
         val message = host.fake.messages.first { it.accountId == account && it.folder == "inbox" }
         val thread = ThreadKey(account, message.threadId)
@@ -50,7 +50,7 @@ class SendUndoTest {
         vm.compose(account, Mode.reply, vm.account(account)!!.email)
         runCurrent()
         val editor = requireNotNull(vm.editor)
-        editor.edit { copy(body = "Reply from $account") }
+        editor.edit { copy(body = "Reply from $account", sendAt = due) }
         runCurrent()
         val reply = editor.draft
         assertEquals(thread, reply.key)
@@ -908,8 +908,7 @@ class SendUndoTest {
         val due = NOW + 60
         val gate = CompletableDeferred<Unit>()
         host.confirm = { gate.await() }
-        val draft = prepare(vm, "Offline", due = due)
-        vm.send(); runCurrent()
+        val draft = queueReply(host, vm, "work", due)
         val item = vm.outbox.single()
         advanceTimeBy(6_000)
         gate.completeExceptionally(IllegalStateException("Work unavailable")); runCurrent()
@@ -926,12 +925,13 @@ class SendUndoTest {
         assertEquals(listOf(due, due), host.attempts)
         assertEquals(listOf(due), host.scheduled)
         host.networkAvailable.value = false
-        advanceTimeBy(65_000)
+        advanceTimeBy((due + 15 * 60 - host.now()) * 1000)
+        assertEquals(15 * 60L, host.now() - item.due)
         val deliveries = mutableListOf<String>()
         host.fake.sync = { id ->
             if (!host.networkAvailable.value) throw MailError("offline")
-            if (id == item.accountId && host.now() >= item.due && host.fake.outbox.remove(draft.id) != null)
-                deliveries += item.ticket
+            if (id == item.accountId && host.now() >= item.due)
+                host.fake.outbox.remove(draft.id)?.let { deliveries += it.ticket }
             SyncResult(false, 0)
         }
         assertTrue(host.catchUp(false, due))
@@ -940,12 +940,15 @@ class SendUndoTest {
         val visible = backgroundScope.launch { next.foreground() }
         runCurrent()
         assertTrue(deliveries.isEmpty())
+        val offlinePasses = host.fake.operations("sync").size
         host.networkAvailable.value = true
         runCurrent()
         assertEquals(listOf(item.ticket), deliveries)
         visible.cancelAndJoin()
         assertFalse(host.catchUp(false, due))
         assertEquals(listOf(item.ticket), deliveries)
+        val online = host.fake.operations("sync").drop(offlinePasses)
+        assertEquals(1, online.count { it["accountId"] == JsonPrimitive(item.accountId) })
         assertTrue(host.fake.outbox.isEmpty())
         assertEquals(1, host.fake.operations("queue").size)
         assertTrue(host.fake.operations("retry").isEmpty())

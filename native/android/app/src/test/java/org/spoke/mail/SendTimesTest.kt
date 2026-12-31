@@ -25,6 +25,15 @@ class SendTimesTest {
         assertEquals("Overdue · Tue, Dec 15, 2026, 8:00 AM", reply.status(due + 15 * 60, clock, false))
     }
 
+    @Test fun anOffMinuteDeadlineGetsAFullMinuteBeforeItIsOverdue() {
+        val clock = Clock(zone, Locale.US, true) { if (it == "Hm") "HH:mm" else "MMM d" }
+        val due = seconds("2026-12-15T08:00:59-05:00")
+        val reply = Outbox("work", "proof", "Print proof", due, "queued", "send-1", "quote")
+        val stamp = clock.full(due)
+        assertEquals(listOf("Waiting to send · Due $stamp", "Waiting to send · Due $stamp", "Overdue · $stamp"),
+            listOf(1L, 59L, 60L).map { elapsed -> reply.status(due + elapsed, clock, false) })
+    }
+
     @Test fun aMessageStillAheadMovesOnFromItsOwnTime() {
         val due = at("2026-12-18T14:20:30-05:00")
         val times = queuedTimes(due, now)

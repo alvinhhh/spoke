@@ -655,6 +655,14 @@ class SyncTest {
     }
 
     @Test fun aScheduledReplySurvivesClosingItsWindowAndALateWakeInAFreshProcess() = runTest {
+        checkLateReplyAfterRestart(uncertain = false)
+    }
+
+    @Test fun anotherWakeDoesNotResubmitAnUnconfirmedReplyAfterRestart() = runTest {
+        checkLateReplyAfterRestart(uncertain = true)
+    }
+
+    private suspend fun TestScope.checkLateReplyAfterRestart(uncertain: Boolean) {
         val host = testHost()
         host.fake.install(sample = false)
         host.ledger.microsoft.secrets["work"] = "test-work"
@@ -675,7 +683,7 @@ class SyncTest {
         assertEquals(0, host.engine.windows.subscriptionCount.value)
 
         // Restore just the stored records, without any window, timer, or in-memory sync state.
-        advance(310)
+        advance(due - host.now() + 15 * 60)
         val restarted = object : TestHost(backgroundScope, StandardTestDispatcher(testScheduler), { currentTime / 1000 }) {
             override fun elapsed() = 2L
         }
@@ -683,18 +691,34 @@ class SyncTest {
         restarted.fake.outbox.putAll(host.fake.outbox)
         restarted.ledger.microsoft.secrets["work"] = "test-work"
         restarted.microsoft.kept += "test-work"
-        val deliveries = mutableListOf<String>()
+        assertEquals(15 * 60L, restarted.now() - item.due)
+        val attempts = mutableListOf<String>()
         restarted.fake.sync = { id ->
-            if (id == item.accountId && restarted.now() >= item.due && restarted.fake.outbox.remove(item.draftId) != null)
-                deliveries += item.draftId
+            val pending = restarted.fake.outbox[item.draftId]
+            if (id == item.accountId && pending?.state == "queued" && restarted.now() >= pending.due) {
+                attempts += pending.ticket
+                if (uncertain) {
+                    restarted.fake.outbox[pending.draftId] = pending.copy(state = "uncertain")
+                    throw MailError("uncertain")
+                }
+                restarted.fake.outbox.remove(pending.draftId)
+            }
             SyncResult(false, 0)
         }
+        val retry = restarted.catchUp(false, due)
+        if (!uncertain) assertFalse(retry)
+        assertEquals(listOf(item.ticket), attempts)
         assertFalse(restarted.catchUp(false, due))
-        assertTrue(restarted.fake.outbox.isEmpty())
-        assertFalse(restarted.catchUp(false, due))
-        assertEquals(listOf(item.draftId), deliveries)
+        assertEquals(listOf(item.ticket), attempts)
+        // A routine background refresh can still run. No second delivery pass or new queue entry.
+        val passes = restarted.fake.operations("sync").map { it.getValue("accountId").jsonPrimitive.content }
+        assertEquals(listOf(item.accountId), passes)
+        if (uncertain) assertEquals(item.copy(state = "uncertain"), restarted.fake.outbox.values.single())
+        else assertTrue(restarted.fake.outbox.isEmpty())
         assertEquals(1, host.fake.operations("queue").size)
-        assertTrue(restarted.fake.operations("queue").isEmpty())
+        assertTrue(restarted.scheduled.none { it != null })
+        for (op in listOf("queue", "queueAndDone", "rescheduleSend", "retry"))
+            assertTrue(op, restarted.fake.operations(op).isEmpty())
     }
 
     @Test fun aTimedOutMailboxDoesNotStrandItsDeliveryOrBlockOtherBackgroundChecks() = runTest {

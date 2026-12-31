@@ -57,6 +57,14 @@ struct MailNotice: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(notice.message)
                     .fixedSize(horizontal: false, vertical: true)
+                #if os(macOS)
+                if notice.scheduled {
+                    Text(MailQueue.schedulingNote)
+                        .font(.caption).foregroundStyle(MailColor.paper.opacity(0.86))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: 280, alignment: .leading)
+                }
+                #endif
                 if notice.sendDeadline != nil, let receipt = notice.receipt,
                    let details = model.sendDetails(for: receipt, previews: !compact && previewLines > 0) {
                     Group {

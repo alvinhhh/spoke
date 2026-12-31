@@ -1592,8 +1592,11 @@ fn throttling_inside_a_page_stores_nothing_and_holds_back_later_requests() {
     // The commands themselves wait, also after a restart. Without the pause they would refuse the
     // empty token instead, so this cannot reach a network either.
     f.restart();
-    for op in ["sync", "remoteSearch"] {
-        let command = json!({"op":op,"token":"","query":"alpha"});
+    for command in [
+        json!({"op":"sync","token":""}),
+        json!({"op":"sync","token":"","inboxFirst":true}),
+        json!({"op":"remoteSearch","token":"","query":"alpha"}),
+    ] {
         assert_eq!(f.ask(command), Err(Error::RateLimited));
     }
     assert_eq!(f.status()["retryAfter"], until);

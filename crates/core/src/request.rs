@@ -348,6 +348,8 @@ pub enum Request {
     Sync {
         account_id: String,
         token: String,
+        #[serde(default)]
+        inbox_first: bool,
     },
     CheckReplies {
         account_id: String,

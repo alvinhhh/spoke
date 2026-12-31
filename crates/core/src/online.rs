@@ -117,6 +117,8 @@ struct SyncState {
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum SyncMode {
     Foreground,
+    /// First page of a launch or an explicit refresh.
+    InboxFirst,
     Background,
     ReceiveOnly,
 }
@@ -148,10 +150,17 @@ impl Slot {
 #[derive(Clone, Copy)]
 enum Poll {
     Foreground(i64),
+    InboxFirst,
     /// The only page of a background check that also pushes local changes.
     Wake,
     Continue(Slot),
     ReceiveOnly(Slot),
+}
+
+impl Poll {
+    fn foreground(self) -> bool {
+        matches!(self, Self::Foreground(_) | Self::InboxFirst)
+    }
 }
 
 impl SyncState {
@@ -161,18 +170,23 @@ impl SyncState {
 
     fn front_due(&self, poll: Poll) -> bool {
         let clock = match poll {
+            Poll::InboxFirst => return true,
             Poll::Foreground(t) => t,
             _ => now(),
         };
         self.head_failures == 0 && self.inbox_due(clock)
     }
 
+    fn reads_front(&self, poll: Poll) -> bool {
+        matches!(poll, Poll::InboxFirst)
+            || self
+                .inbox_scan
+                .as_ref()
+                .is_none_or(|(_, scan)| scan.reads_front(self.front_due(poll)))
+    }
+
     fn inbox_failures(&self, poll: Poll) -> u8 {
-        if self
-            .inbox_scan
-            .as_ref()
-            .is_none_or(|(_, scan)| scan.reads_front(self.front_due(poll)))
-        {
+        if self.reads_front(poll) {
             self.front_failures
         } else {
             self.head_failures
@@ -181,6 +195,9 @@ impl SyncState {
 
     fn check_head(&self, poll: Poll) -> bool {
         let clock = match poll {
+            // Check the newest mail even if the last automatic poll was recent.
+            // The next ordinary page still owes the import its saved continuation.
+            Poll::InboxFirst => return self.importing_inbox(),
             Poll::Foreground(clock) => clock,
             Poll::Wake
             | Poll::ReceiveOnly(Slot::Inbox | Slot::Live | Slot::AfterRotation)
@@ -195,9 +212,13 @@ impl SyncState {
         !self.resume_import
             && (self.inbox_due(clock)
                 || (self.inbox_scan.is_some() && self.inbox_failures(poll) == 0))
-            && self.streams.iter().any(|stream| {
-                stream.folder == "inbox" && stream.cursor.is_none() && stream.next.is_some()
-            })
+            && self.importing_inbox()
+    }
+
+    fn importing_inbox(&self) -> bool {
+        self.streams.iter().any(|stream| {
+            stream.folder == "inbox" && stream.cursor.is_none() && stream.next.is_some()
+        })
     }
 
     fn discovery_due(&self, clock: i64) -> bool {
@@ -223,7 +244,7 @@ impl SyncState {
                                 .saturating_add(3600)
                                 .max(self.retry_discovery))
             }
-            Poll::Wake | Poll::ReceiveOnly(Slot::Inbox) => false,
+            Poll::InboxFirst | Poll::Wake | Poll::ReceiveOnly(Slot::Inbox) => false,
             Poll::Continue(slot) | Poll::ReceiveOnly(slot) => {
                 self.discovered == 0 || matches!(slot, Slot::AfterRotation | Slot::Spare)
             }
@@ -233,7 +254,7 @@ impl SyncState {
     fn index(&self, poll: Poll) -> usize {
         let turn = self.turn % self.streams.len().max(1);
         let slot = match poll {
-            Poll::Wake => Slot::Inbox,
+            Poll::InboxFirst | Poll::Wake => Slot::Inbox,
             Poll::Continue(slot) | Poll::ReceiveOnly(slot) => slot,
             Poll::Foreground(time) if self.inbox_due(time) => Slot::Inbox,
             Poll::Foreground(_) => Slot::Rotation,
@@ -732,17 +753,18 @@ impl Engine {
         let result = (|| {
             check(cancel)?;
             let deadline = Instant::now() + Duration::from_secs(20);
-            let mut client = if mode != SyncMode::Foreground || !refreshing {
+            let foreground = matches!(mode, SyncMode::Foreground | SyncMode::InboxFirst);
+            let mut client = if !foreground || !refreshing {
                 Client::background(account.clone(), token.to_string(), &subject, deadline)
             } else {
                 Client::new_bound(account.clone(), token.to_string(), &subject)
             }
             .map_err(|err| self.network_error(id, err))?;
             check(cancel)?;
-            if mode != SyncMode::Foreground {
+            if !foreground {
                 return self.background(&account, &mut client, cancel, deadline, mode);
             }
-            let page = self.foreground_page(&account, &mut client, query, cancel)?;
+            let page = self.foreground_page(&account, &mut client, query, cancel, mode)?;
             // Mail is committed first. An optional settings endpoint failing
             // must never prevent primary-address mail or mark a page missing.
             if refreshing
@@ -861,10 +883,18 @@ impl Engine {
         client: &mut Client<T>,
         query: Option<String>,
         cancel: &Cancel,
+        mode: SyncMode,
     ) -> Result<Value> {
         // Use the same slot for retries and the actual request even if pushing
         // local changes takes us past the priority threshold.
-        let poll = Poll::Foreground(now());
+        let poll = if mode == SyncMode::InboxFirst
+            && account.provider == Provider::Graph
+            && query.is_none()
+        {
+            Poll::InboxFirst
+        } else {
+            Poll::Foreground(now())
+        };
         if query.is_none() {
             let failures = content_failures(self.lock()?.store.mailbox(&account.id)?, poll)?;
             client.set_content_retry(failures >= 2);
@@ -905,7 +935,7 @@ impl Engine {
                 m.get::<bool>("reconcileYield")? == Some(true),
             )
         };
-        if matches!(poll, Poll::Foreground(_) | Poll::Wake) && !cursor.read_first {
+        if (poll.foreground() || matches!(poll, Poll::Wake)) && !cursor.read_first {
             self.push(id, client, cancel, Some(&mut cursor))?;
         }
         check(cancel)?;
@@ -931,9 +961,14 @@ impl Engine {
             let fresh = cursor.front_due(poll);
             cursor.resume_import = true;
             let resume = cursor.inbox_scan.as_ref().map(|(_, scan)| scan);
-            let at_front = resume.is_none_or(|s| s.reads_front(fresh));
-            let peek = resume.filter(|s| s.needs_front(fresh));
-            if at_front {
+            let at_front = cursor.reads_front(poll);
+            // An automatic poll alternates the newest arrivals with saved gaps.
+            // A second tap should still check the newest mail, keeping both links.
+            let peek = resume.filter(|s| !s.at_front() && (at_front || s.needs_front(fresh)));
+            // A failed gap uses this clock to schedule its retry. Checking
+            // newer mail in the meantime must not keep moving that deadline.
+            let retrying_gap = peek.is_some() && at_front && cursor.head_failures != 0;
+            if at_front && !retrying_gap {
                 cursor.last_inbox_check = clock;
             }
             // Preserve the turn even if the OS suspends the app during the read.
@@ -955,7 +990,7 @@ impl Engine {
                     // Equal timestamps have no stable secondary order. Periodically
                     // check past an unchanged page without restarting a saved walk.
                     // A short wake has to leave room for the import.
-                    let probe = (matches!(poll, Poll::Foreground(_))
+                    let probe = (poll.foreground()
                         && resume.is_none()
                         && cursor.inbox_ties_checked.is_none_or(|finished| {
                             !(0..60).contains(&clock.saturating_sub(finished))
@@ -994,7 +1029,9 @@ impl Engine {
                         } else {
                             cursor.head_failures = cursor.head_failures.saturating_add(1);
                         }
-                        cursor.last_inbox_check = clock;
+                        if !retrying_gap {
+                            cursor.last_inbox_check = clock;
+                        }
                         // The third attempt can still recover a broken body
                         // from its headers. Only then abandon a failing link.
                         if !at_front
@@ -1015,7 +1052,9 @@ impl Engine {
                 }
             };
             check(cancel)?;
-            cursor.head_failures = 0;
+            if !retrying_gap {
+                cursor.head_failures = 0;
+            }
             if at_front {
                 cursor.front_failures = 0;
             }
@@ -1048,7 +1087,7 @@ impl Engine {
             // A continuation already used this wake for mail. Reserving the
             // next one as well would repeatedly skip the outgoing queue.
             cursor.retry_discovery = now() + 300;
-            cursor.read_first = matches!(poll, Poll::Foreground(_));
+            cursor.read_first = poll.foreground();
             self.lock()?.store.mailbox(id)?.set("sync", &cursor)?;
             let folders = match client.folders() {
                 Ok(folders) => {
@@ -1097,7 +1136,10 @@ impl Engine {
             && cursor.streams[i].folder == "inbox"
             && matches!(
                 poll,
-                Poll::Foreground(_) | Poll::Wake | Poll::ReceiveOnly(Slot::Inbox)
+                Poll::Foreground(_)
+                    | Poll::InboxFirst
+                    | Poll::Wake
+                    | Poll::ReceiveOnly(Slot::Inbox)
             )
         {
             cursor.resume_import = false;
@@ -1340,10 +1382,7 @@ impl Engine {
         }
         cursor.turn = next_turn;
         let more = cursor.more(graph)
-            || (graph
-                && matches!(poll, Poll::Foreground(_))
-                && cursor.discovery_due(now())
-                && !sent_yielded);
+            || (graph && poll.foreground() && cursor.discovery_due(now()) && !sent_yielded);
         // A routine poll of the next folder need not show a backfill banner.
         let incomplete = graph && cursor.discovered == 0
             || cursor.retry_discovery != 0

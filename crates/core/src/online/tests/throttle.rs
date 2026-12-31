@@ -44,8 +44,13 @@ fn interrupted_history_body_retries_across_restart_without_blocking_later_mail()
         get("history?startHistoryId=22", json!({"historyId":"23"})),
     ]);
     let refresh = |f: &mut Fixture| {
-        f.engine
-            .foreground_page(&f.account, &mut f.client, None, &Cancel::default())
+        f.engine.foreground_page(
+            &f.account,
+            &mut f.client,
+            None,
+            &Cancel::default(),
+            SyncMode::Foreground,
+        )
     };
     refresh(&mut f).unwrap();
     for _ in 0..2 {

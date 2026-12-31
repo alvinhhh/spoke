@@ -491,10 +491,18 @@ impl Engine {
                 };
                 (account_id, access, SyncMode::ReceiveOnly)
             }
-            Sync { account_id, token } => (
+            Sync {
+                account_id,
+                token,
+                inbox_first,
+            } => (
                 account_id,
                 ReplyAccess::Provider { token },
-                SyncMode::Foreground,
+                if inbox_first {
+                    SyncMode::InboxFirst
+                } else {
+                    SyncMode::Foreground
+                },
             ),
             BackgroundSync { account_id, token } => (
                 account_id,

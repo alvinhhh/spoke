@@ -13,8 +13,12 @@ internal static class SyncScheduleTests
         await SuspendedMailbox(outlook, gmail, duringSync: true);
         await SelectedRefresh(gmail, outlook);
         await RefreshOneMailbox(gmail, outlook);
+        await ReplacedLogin(outlook);
+        await ConfirmedAddress(outlook, gmail);
         await RefreshDuringFollowUp(gmail, outlook, refresh: outlook);
         await RefreshDuringFollowUp(gmail, outlook, refresh: gmail);
+        await RefreshDuringFollowUp(gmail, outlook, refresh: gmail with { Signature = "Regards" });
+        await RefreshDuringFollowUp(gmail, outlook, refresh: gmail with { Email = "new@example.net" });
         await RefreshDuringFollowUp(gmail, outlook, refresh: null);
         await RefreshWhileBlocked(gmail, outlook);
         await PasswordQueue(outlook);
@@ -273,6 +277,83 @@ internal static class SyncScheduleTests
             "The queued refresh runs once when the pause ends");
     }
 
+    private static async Task ConfirmedAddress(Account work, Account home)
+    {
+        var clock = new Clock(1_800_000_000);
+        var contacts = new List<Account>();
+        var engine = new Recorder(new Script()
+            .On("sync", _ => new SyncPage(false, 0))
+            .On("status", _ => new MailStatus(0, false, false, false, 0, null)));
+        await using var mail = new Mail(engine);
+        var pump = new SyncPump(mail, (account, _) =>
+        {
+            contacts.Add(account);
+            return account.Id == work.Id ? throw new MailException("unauthorized") : Task.FromResult("fictional");
+        }, clock);
+        Task Run(Account account) => pump.Run([account, home], () => Task.CompletedTask, default);
+        await Run(work);
+        var previous = pump.ReplySnapshot();
+        contacts.Clear();
+        var updated = work with { Email = "confirmed@example.org" };
+        await Run(updated);
+        That(contacts.SequenceEqual([updated]) && pump.MailboxNote(work) == null &&
+            pump.MailboxSignIn(updated, _ => Task.CompletedTask) != null &&
+            !previous(updated.Id) && pump.ReplySnapshot()(updated.Id),
+            "A confirmed address gets a new sign-in check without waiting for the old login or refreshing Gmail");
+        contacts.Clear();
+        await Run(updated);
+        That(contacts.Count == 0, "The new login observes its own retry delay");
+    }
+
+    private static async Task ReplacedLogin(Account original)
+    {
+        var clock = new Clock(1_800_000_000);
+        var saved = original with { Signature = "Regards" };
+        var replacement = saved with { Email = "new@example.org" };
+        var status = new MailStatus(0, false, false, false, 0, null, InboxCheckedAt: clock.Now);
+        bool readable = true;
+        var engine = new Recorder(new Script()
+            .On("sync", _ => new SyncPage(false, 0))
+            .On("status", _ => readable ? status : throw new MailException("unavailable")));
+        await using var mail = new Mail(engine);
+        var pump = new SyncPump(mail, (account, _) => ReferenceEquals(account, original)
+            ? throw new MailException("unauthorized") : Task.FromResult("fictional"), clock);
+        Task Run(Account account) => pump.Run([account], () => Task.CompletedTask, default);
+        await Run(original);
+        var before = pump.ReplySnapshot();
+        That(pump.Problem(original.Id) == "unauthorized" && pump.MailboxNote(original) != null && before(original.Id),
+            "The first login has a warning and a recent attempt");
+
+        var originalAction = pump.MailboxSignIn(original, _ => throw new Exception("Stale sign-in action"));
+        await Run(saved);
+        That(pump.Problem(saved.Id) == "unauthorized" && before(saved.Id) && engine.Count("sync") == 0 &&
+            pump.MailboxSignIn(saved, _ => Task.CompletedTask) != null && pump.MailboxNote(original) == null,
+            "Saving a signature keeps the warning for this login without another sync");
+        await originalAction!(pump, [saved]);
+        That(pump.RequestMailbox(saved) && pump.CheckingMailbox(saved) && pump.MailboxNote(saved) != null &&
+            pump.Problem(saved.Id) == "unauthorized" && !before(saved.Id),
+            "The warning persists until an accepted refresh gets a new result");
+        status = status with { RetryAfter = clock.Now + 60 };
+        await Run(saved);
+        That(!pump.CheckingMailbox(saved) && pump.MailboxNote(saved) != null && pump.ReplySnapshot()(saved.Id),
+            "The reloaded account sees its own completed check");
+
+        await Run(replacement);
+        That(!pump.RequestMailbox(replacement) && pump.PausedUntil(replacement.Id) != null &&
+            pump.MailboxNote(replacement) == null && !pump.ReplySnapshot()(replacement.Id) && engine.Count("sync") == 1,
+            "A reused ID keeps the provider pause without inheriting a recent check");
+        clock.Now += 60;
+        var changedProvider = replacement with { Provider = "gmail" };
+        That(pump.RequestMailbox(changedProvider) && pump.CheckingMailbox(changedProvider) &&
+            !pump.CheckingMailbox(replacement) && pump.MailboxNote(changedProvider) == null,
+            "An accepted request belongs to the new provider even before the next run");
+        readable = false;
+        await Run(changedProvider);
+        That(!pump.CheckingMailbox(changedProvider) && pump.MailboxNote(changedProvider) == null &&
+            pump.ReplySnapshot()(changedProvider.Id) && engine.Count("sync") == 2,
+            "A new attempt counts for replies but a failed status read cannot restore an old success");
+    }
+
     // Advance only when the idle worker has finished its previous turn and
     // armed its next timer. A real timeout bounds a missing wake-up.
     private sealed class PumpClock : TimeProvider
@@ -310,7 +391,7 @@ internal static class SyncScheduleTests
             .On("sync", _ => new SyncPage(false, 0))
             .On("checkReplies", _ => new SyncPage(false, 0))
             .On("deliverySchedule", _ => new Dictionary<string, long>())
-            .On("status", _ => new MailStatus(0, false, false, false, 0, null)));
+            .On("status", _ => new MailStatus(0, false, false, false, 0, null, InboxCheckedAt: clock.GetUtcNow().ToUnixTimeSeconds())));
         await using var mail = new Mail(engine);
         var release = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         bool checking = false;
@@ -332,10 +413,20 @@ internal static class SyncScheduleTests
             await clock.Idle();
             That(blocked == 1, "The first follow-up is waiting for Gmail");
             That(!pump.CheckingMailbox(gmail), "A follow-up check must not disable a manual refresh");
-            if (refresh == gmail)
+            if (refresh != null && refresh.Id == gmail.Id)
             {
-                That(pump.RequestMailbox(gmail), "A manual refresh can interrupt the mailbox's own reply check");
+                That(pump.RequestMailbox(refresh) && pump.CheckingMailbox(refresh),
+                    "A full refresh shows progress as soon as it interrupts a reply check");
                 await run.WaitAsync(TimeSpan.FromSeconds(5));
+                if (refresh.Email != gmail.Email)
+                {
+                    That(engine.Count("sync") == 2 && pump.CheckingMailbox(refresh) && !pump.CheckingMailbox(gmail) &&
+                        !pump.ReplySnapshot()(gmail.Id), "The old run cannot consume the new login's request or report its check");
+                    accounts[0] = refresh;
+                    await Run().WaitAsync(TimeSpan.FromSeconds(5));
+                }
+                That(!pump.CheckingMailbox(refresh) && pump.ReplySnapshot()(refresh.Id) && pump.MailboxNote(refresh) != null,
+                    "The full refresh completes for the requesting account");
             }
             else if (refresh == outlook)
             {

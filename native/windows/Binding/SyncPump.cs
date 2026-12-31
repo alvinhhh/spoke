@@ -8,16 +8,42 @@ namespace Spoke;
 // The secret is an access token, or the app password of an IMAP or POP3 mailbox. Each goes only to the call made for it.
 public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<string>> secret, TimeProvider? time = null)
 {
-    private sealed class Lane
+    private sealed class Lane(Account account)
     {
         public DateTimeOffset Next, Retry, Blocked, LastAttempt;
         public DateTimeOffset? RegularFrom;
         public bool Pulling, Checked, Requested, Incomplete;
-        public Account? StatusOwner;
+        public Account Mailbox { get; private set; } = account;
+        private Account? statusOwner;
         public MailStatus? LastStatus;
         public long Completed;
         public int Failures;
         public string? Problem;
+
+        public bool HasCurrentResult => statusOwner is { } owner && Matches(owner);
+        public bool Matches(Account other) => Mailbox.Provider == other.Provider && Mailbox.Email == other.Email;
+
+        public void Bind(Account value)
+        {
+            // A signature edit replaces every Account object but keeps its status.
+            // A confirmed address needs a fresh sign-in check. Provider pauses still apply.
+            if (!Matches(value))
+            {
+                statusOwner = null;
+                if (Mailbox.Provider == value.Provider && value.Kind is Provider.Gmail or Provider.Graph)
+                    RequestPull(this);
+            }
+            Mailbox = value;
+        }
+
+        public void BeginAttempt(Account owner)
+        {
+            if (ReferenceEquals(statusOwner, owner)) return;
+            statusOwner = owner;
+            LastStatus = null;
+            Problem = null;
+            Completed = 0;
+        }
     }
 
     private const int Pages = 3;
@@ -55,10 +81,11 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     public event Action<string>? MailboxChecked;
     // Moves on after every attempt, whether or not it changed any mail.
     public long Revision => revision;
-    public string? Problem(string accountId) => lanes.GetValueOrDefault(accountId)?.Problem;
+    public string? Problem(string accountId) =>
+        lanes.GetValueOrDefault(accountId) is { HasCurrentResult: true } lane ? lane.Problem : null;
 
     private Lane? CurrentLane(Account account) =>
-        lanes.TryGetValue(account.Id, out var lane) && ReferenceEquals(lane.StatusOwner, account) ? lane : null;
+        lanes.TryGetValue(account.Id, out var lane) && ReferenceEquals(lane.Mailbox, account) && lane.HasCurrentResult ? lane : null;
 
     private static bool NeedsSignIn(Account account, string? problem) =>
         account.Kind != null && problem is "unauthorized" or "denied" or "smtpLogin" or "addressChanged";
@@ -133,7 +160,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
 
     private bool CheckedForReplies(string accountId, long before)
     {
-        if (!lanes.TryGetValue(accountId, out var lane) || lane.Pulling ||
+        if (!lanes.TryGetValue(accountId, out var lane) || !lane.HasCurrentResult || lane.Pulling ||
             lane.Completed == 0 || lane.Completed > before) return false;
         var now = clock.GetUtcNow();
         return now < lane.Blocked || (now < lane.Next &&
@@ -158,8 +185,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         // Saving a signature reloads the account objects. Progress still belongs to
         // the same address, but never to a different mailbox that reused this ID.
         if (account.Sample || PausedUntil(account.Id) != null ||
-            !lanes.TryGetValue(account.Id, out var lane) || lane.StatusOwner is not { } owner ||
-            owner.Provider != account.Provider || owner.Email != account.Email) return false;
+            !lanes.TryGetValue(account.Id, out var lane) || !lane.Matches(account)) return false;
         // A receive-only follow-up can be interrupted by a full refresh.
         return lane.Requested || (lane.Pulling && lane.Completed == 0 && checking?.Lane != lane);
     }
@@ -167,9 +193,9 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     public bool RequestMailbox(Account account)
     {
         if (account.Sample || PausedUntil(account.Id) != null) return false;
-        if (!lanes.TryGetValue(account.Id, out var lane)) lanes[account.Id] = lane = new();
+        if (!lanes.TryGetValue(account.Id, out var lane)) lanes[account.Id] = lane = new(account);
         if (lane.Pulling && checking?.Lane != lane) return false;
-        lane.StatusOwner ??= account;
+        lane.Bind(account);
         requestedFirst = account.Id;
         RequestPull(lane);
         if (checking is { } check && check.Lane == lane) check.Limit.Cancel();
@@ -191,6 +217,10 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         try
         {
             var connected = accounts.Where(a => !a.Sample).DistinctBy(a => a.Id).ToArray();
+            // A login can change while the provider is paused. Keep its deadline,
+            // but stop displaying the old result before considering any work.
+            foreach (var account in connected)
+                if (lanes.TryGetValue(account.Id, out var existing)) existing.Bind(account);
             using var run = CancellationTokenSource.CreateLinkedTokenSource(ct);
             ct = run.Token;
             using var updates = new SemaphoreSlim(1, 1);
@@ -212,7 +242,9 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             // StandardPage holds accountChanges from password lookup through the
             // native call. Leave the second slot free for an independent mailbox.
             bool standardBusy = false;
-            bool Available(Account account) => !assigned.Contains(account.Id) && !(standardBusy && account.Standard);
+            bool Unassigned(Account account) => !assigned.Contains(account.Id) &&
+                (!lanes.TryGetValue(account.Id, out var lane) || lane.Matches(account));
+            bool Available(Account account) => Unassigned(account) && !(standardBusy && account.Standard);
             // Share the schedule across mailboxes. Refresh it after a slow page
             // in case someone queued a message while the request was in flight.
             Dictionary<string, long>? schedule = null;
@@ -238,7 +270,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             {
                 // A standard pull can hand its slot to another password account.
                 // An unrelated pull cannot free that slot by ending early.
-                bool CanTakeTurn(Account other) => !assigned.Contains(other.Id) &&
+                bool CanTakeTurn(Account other) => Unassigned(other) &&
                     (current.Standard || !standardBusy || !other.Standard);
                 await selection.WaitAsync(ct);
                 try
@@ -293,11 +325,11 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                             if (account.Id == requestedFirst) requestedFirst = null;
                             priority.Remove(account);
                             pending.Remove(account.Id);
-                            if (!lanes.TryGetValue(account.Id, out var lane)) lanes[account.Id] = lane = new();
+                            if (!lanes.TryGetValue(account.Id, out var lane)) lanes[account.Id] = lane = new(account);
                             var now = clock.GetUtcNow();
                             if (now < lane.Blocked) continue;
                             var checkOnly = now < lane.Next && (now < lane.Retry || !await MailDue(account.Id, now)) && !lane.Requested;
-                            if (checkOnly && !awaited.Contains(account.Id)) continue;
+                            if (!lane.Matches(account) || (checkOnly && !awaited.Contains(account.Id))) continue;
                             if (checkOnly && checkingReplies)
                             {
                                 deferredChecks.Add(account.Id);
@@ -305,17 +337,9 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                             }
                             deferredChecks.Remove(account.Id);
                             if (checkOnly) checkingReplies = true;
-                            // A replacement can reuse the ID. Keep provider delays, but never
-                            // fall back to the previous mailbox if the new status read fails.
-                            if (!ReferenceEquals(lane.StatusOwner, account))
-                            {
-                                lane.StatusOwner = account;
-                                lane.LastStatus = null;
-                                lane.Problem = null;
-                            }
                             assigned.Add(account.Id);
                             if (account.Standard) standardBusy = true;
-                            return (account, lane, checkOnly);
+                            return (lane.Mailbox, lane, checkOnly);
                         }
                         if (assigned.Count == 0) return null;
                     }
@@ -358,6 +382,10 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                                     wake?.TrySetResult(false);
                                 }
                             }
+                            // A request may have interrupted a reply check from an older snapshot.
+                            if (!lane.Matches(account)) continue;
+                            account = lane.Mailbox;
+                            lane.BeginAttempt(account);
                             lane.Checked = false;
                             lane.Requested = false;
                             lane.Pulling = true;
@@ -415,6 +443,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             // The follow-up may have been answered, dismissed or turned off since.
             var pending = await AlertDue(account.Id);
             if (pending == null) return false;
+            lane.BeginAttempt(account);
             // Another request may have been told to wait. Nothing asks for a token until then.
             await Pause(account.Id, lane, false, now);
             if (lane.Blocked > now) return false;

@@ -34,6 +34,42 @@ internal sealed partial class Workspace
         return new() { Content = content, Padding = new(0, 0, 16, 0) };
     }
 
+    private TextBlock ReviewSender(Editing open)
+    {
+        var (session, account) = (open.Session, open.Account);
+        var (draft, store) = (session.Current, mail);
+        var sender = session.Sender;
+        var line = Theme.Text("Sender unavailable", Theme.Secondary);
+        line.TextWrapping = TextWrapping.Wrap;
+        AutomationProperties.SetAutomationId(line, "SuggestionSender");
+        if (draft.AccountId != account.Id || string.IsNullOrWhiteSpace(account.Email)) return line;
+
+        var mailbox = $"Mailbox {account.Email}";
+        var unavailable = $"Sender unavailable · {mailbox}";
+        if (open.SenderNote.IsOpen || string.IsNullOrWhiteSpace(sender))
+            line.Text = unavailable;
+        else if (sender.Equals(account.Email, StringComparison.OrdinalIgnoreCase))
+            line.Text = $"From {sender}";
+        else
+        {
+            // The draft keeps its alias even after the mailbox loses permission to use it.
+            line.Text = mailbox;
+            bool Current() => line.IsLoaded && !closing && mail == store && composer == open && session.Current.Id == draft.Id;
+            line.Loaded += async (_, _) =>
+            {
+                if (!Current()) return;
+                SenderOptions? options = null;
+                try { options = await store.SenderOptions(account, session.Stored ? draft.Id : null); }
+                catch (MailException) { }
+                catch (Exception e) when (e is OperationCanceledException or ObjectDisposedException) { return; }
+                if (!Current()) return;
+                line.Text = !open.SenderNote.IsOpen && options?.Addresses.Contains(sender, StringComparer.OrdinalIgnoreCase) == true
+                    ? $"From {sender} · through {account.Email}" : unavailable;
+            };
+        }
+        return line;
+    }
+
     // Keep the actual editor in view while the cited messages scroll. There is no
     // second copy of the suggestion to refresh when a keystroke precedes TextChanged.
     private FrameworkElement ReviewLayout(ScrollViewer page, TextBox suggestion, FrameworkElement note)
@@ -50,13 +86,17 @@ internal sealed partial class Workspace
         suggestion.MaxHeight = Math.Clamp(room * .35, 96 * scale, 160 * scale);
         ScrollViewer.SetVerticalScrollBarVisibility(suggestion, ScrollBarVisibility.Auto);
 
-        // With large type or a short window, let the whole review scroll together
-        // instead of leaving only a sliver of the source or the warning visible.
-        if (room < 256 * scale && page.Content is StackPanel content)
+        if (page.Content is StackPanel content)
         {
-            content.Children.Insert(0, suggestion);
-            content.Children.Insert(1, note);
-            return page;
+            // With large type or a short window, let the whole review scroll together.
+            bool compact = room < 256 * scale;
+            if (compact)
+            {
+                content.Children.Insert(0, suggestion);
+                content.Children.Insert(1, note);
+            }
+            if (composer is Editing open) content.Children.Insert(0, ReviewSender(open));
+            if (compact) return page;
         }
         var layout = new Grid { MinWidth = DialogWidth, MaxHeight = room, RowSpacing = 8 };
         layout.RowDefinitions.Add(new() { Height = GridLength.Auto });

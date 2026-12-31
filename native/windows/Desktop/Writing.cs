@@ -422,6 +422,7 @@ internal sealed partial class Workspace
     private async Task<Reviewed> ReviewText(Editing open, Proposal proposal, CancellationToken ct, bool preparedReply = false)
     {
         if (composer != open || !await open.Session.IsCurrent(proposal, ct)) return Reviewed.Stale;
+        if (composer != open || ct.IsCancellationRequested) return Reviewed.Stale;
         var text = Input("Suggested message", lines: true);
         text.Text = proposal.Message;
         var sources = Review.Sources(proposal.Result, proposal.Thread);

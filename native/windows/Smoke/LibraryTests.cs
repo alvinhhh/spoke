@@ -271,7 +271,12 @@ internal static class LibraryTests
             opened.Attachments.SequenceEqual(saved.Attachments), "The editor keeps sender, recipients, files and revision");
         await Refused(launch, row);
 
+        var listed = (await mail.Drafts("work", includePreview: true)).Rows.Single(r => r.Id == saved.Id);
+        That(listed is { CcPreview: null, BccPreview: null } && await mail.DraftCc(listed) == saved.Cc,
+            "Only the requested Cc is shown without opening the draft");
+
         saved = await mail.Save(saved with { Revision = 2, Body = "Revised" }, saved.Revision);
+        await Fails("conflict", () => mail.DraftCc(listed));
         await Fails("conflict", () => mail.OpenThreadDraft(Quote, row, requireSingle: true));
         var other = await mail.Save((await Reply(store)) with { Body = "Second reply", Revision = 1 });
         var first = await mail.ThreadDrafts(Quote, 1, includePreview: true);
@@ -289,6 +294,7 @@ internal static class LibraryTests
         var latest = (await mail.ThreadDrafts(Quote, 2)).Rows.Single();
         var queued = await mail.Queue(saved, sender, saved.Revision);
         await Refused(Quote, latest);
+        await Fails("conflict", () => mail.DraftCc(latest));
         That((await mail.ThreadDrafts(Quote)).Rows.Length == 0 && (await mail.Outbox("work")).Single().DraftId == queued.DraftId,
             "A pending send leaves the draft list");
     }

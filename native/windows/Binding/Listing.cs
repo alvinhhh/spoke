@@ -100,6 +100,14 @@ public sealed record DraftLine(string Heading, string Time, string Edited, strin
         return Copies(row) is { } copies ? copies + " only" : "No recipient";
     }
 
+    // A reader can land on the Cc button without hearing the rest of the row.
+    public static string CcContext(DraftRow row, string? mailbox, string edited) =>
+        string.Join(" · ", new[]
+        {
+            string.IsNullOrWhiteSpace(mailbox) ? "" : "From " + Excerpt(mailbox, 320),
+            Excerpt(Recipient(row)), Excerpt(row.Subject) is { Length: > 0 } subject ? subject : "No subject", edited
+        }.Where(part => part.Length > 0));
+
     // A note says what is wrong with the draft. Its row then stands under another heading, so the time must do without the day.
     public static DraftLine Of(DraftRow row, string note, DateTime today, CultureInfo culture)
     {
@@ -121,13 +129,13 @@ public sealed record DraftLine(string Heading, string Time, string Edited, strin
         return at.Date <= today.Date.AddDays(1) ? at : null;
     }
 
-    // One line of at most 160 characters. Invisible characters could reorder or hide the text around them, except for the
+    // One line, limited to 160 characters for body excerpts. Invisible characters could reorder or hide the text around them, except for the
     // two joiners that emoji and some scripts need.
-    private static string Excerpt(string? text)
+    internal static string Excerpt(string? text, int limit = 160)
     {
         var line = new StringBuilder();
         bool gap = false;
-        foreach (var rune in (text ?? "").EnumerateRunes().Take(160))
+        foreach (var rune in (text ?? "").EnumerateRunes().Take(limit))
         {
             if (Rune.IsWhiteSpace(rune) || Rune.IsControl(rune)) gap = line.Length > 0;
             else if (Rune.GetUnicodeCategory(rune) != UnicodeCategory.Format || rune.Value is 0x200C or 0x200D)

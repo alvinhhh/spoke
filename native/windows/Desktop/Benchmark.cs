@@ -455,8 +455,14 @@ internal sealed partial class Workspace
                 bar.ReplyAll is { } all && (bar.Panel.Children[1] != all || !all.IsEnabled || !all.IsTabStop ||
                     all.Visibility != Visibility.Visible || AutomationProperties.GetAutomationId(all) != "ConversationReplyAll"))
                 throw new BenchmarkStop("The conversation lost its direct, keyboard-accessible reply actions.");
-            if (app.commands.PrimaryCommands.Contains(app.replyButton) || app.commands.PrimaryCommands.Contains(app.replyAll))
-                throw new BenchmarkStop("Inline replies left duplicate permanent toolbar controls.");
+            // Reply stays reachable when the conversation footer is offscreen.
+            // Reply all belongs in the footer and overflow, never on the toolbar.
+            if (!app.commands.PrimaryCommands.Contains(app.replyButton) ||
+                app.commands.SecondaryCommands.Contains(app.replyButton) ||
+                AutomationProperties.GetAutomationId(app.replyButton) != "ReaderToolbarReply" ||
+                app.commands.PrimaryCommands.Contains(app.replyAll) ||
+                !app.commands.SecondaryCommands.Contains(app.replyAll))
+                throw new BenchmarkStop("The reader must keep Reply on the toolbar and Reply all in the menu.");
             try
             {
                 bar.Panel.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));

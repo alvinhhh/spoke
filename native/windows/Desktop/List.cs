@@ -612,6 +612,9 @@ internal sealed partial class Workspace
             if (!append) rowVersions = versions;
             else foreach (var (row, cursor) in versions) rowVersions.TryAdd(row, cursor);
             if (append || restore != null) endPositioning?.Invoke();
+            // A refresh can replace a draft without a SelectionChanged event.
+            if (current.Kind == Kind.Drafts && readingCc is { } cc && draftReads.Active(cc.Request) &&
+                !entries.Any(e => e.Source is DraftRow row && row == cc.Draft)) draftReads.Cancel();
             bool inboxRefresh = !replaced && !append && !panes && !detail && current == Inbox && query.Length == 0;
 #if SPOKE_BENCHMARK
             benchmark.MergingPage();
@@ -716,8 +719,11 @@ internal sealed partial class Workspace
                 var drafts = overview.Drafts;
                 while (true)
                 {
-                    foreach (var draft in drafts.Rows)
+                    foreach (var listed in drafts.Rows)
                     {
+                        // Even if an older engine returns copy previews, keep them out of list entries.
+                        var draft = listed.CcPreview == null && listed.BccPreview == null ? listed :
+                            listed with { CcPreview = null, BccPreview = null };
                         var note = states.GetValueOrDefault((draft.AccountId, draft.Id)) switch
                         {
                             "missing" => "Missing at the provider", "rejected" => "Not accepted by the provider", "conflict" => "Changed in two places", _ => ""
@@ -1092,7 +1098,7 @@ internal sealed partial class Workspace
             trailing = (FrameworkElement)cell.FindName("End");
             actions = (FrameworkElement)cell.FindName("Slot");
             Done = cell.Children.OfType<Button>().FirstOrDefault(button =>
-                AutomationProperties.GetAutomationId(button) is "DoneConversation" or "MoveConversationToInbox") ?? makeDone(cell);
+                AutomationProperties.GetAutomationId(button) is "DoneConversation" or "MoveConversationToInbox" or "ShowDraftCc") ?? makeDone(cell);
             if (!cell.Children.Contains(Done)) cell.Children.Add(Done);
             // The native cell can outlive its managed cache entry. Reuse its
             // passage and padding even when it comes back for ordinary mail.
@@ -1275,18 +1281,25 @@ internal sealed partial class Workspace
             from.Margin = new(queued ? 18 * textScale : 0, 0, from.Margin.Right, 0);
         }
 
-        public void Bind(Grid cell, Entry entry, string label, double labelWidth, bool dense, double textScale, DataTemplate template, bool canFinish)
+        public void Bind(Grid cell, Entry entry, string label, double labelWidth, bool dense, double textScale, DataTemplate template, bool canFinish, string? mailboxEmail)
         {
             bool matched = ShowMatch(cell, entry, template);
-            bool action = entry is { Source: Row, Thread: not null };
+            bool cc = entry.Source is DraftRow { HasCc: true };
+            bool action = cc || entry is { Source: Row, Thread: not null };
             bool inbox = entry.Source is Row { InInbox: true };
             Done.Visibility = Shown(action);
             Done.IsEnabled = !inbox || canFinish;
-            Name(Done, inbox ? "Done" : "Move to Inbox", "");
-            AutomationProperties.SetAutomationId(Done, inbox ? "DoneConversation" : "MoveConversationToInbox");
-            AutomationProperties.SetHelpText(Done, inbox ? "Archive this conversation. Undo restores it." :
+            Name(Done, cc ? "Show Cc" : inbox ? "Done" : "Move to Inbox", "");
+            AutomationProperties.SetAutomationId(Done, cc ? "ShowDraftCc" : inbox ? "DoneConversation" : "MoveConversationToInbox");
+            AutomationProperties.SetHelpText(Done, cc ? DraftLine.CcContext((DraftRow)entry.Source, mailboxEmail, entry.Spoken) :
+                inbox ? "Archive this conversation. Undo restores it." :
                 "Move this conversation to Inbox. Undo restores it.");
-            ((FontIcon)Done.Content).Glyph = inbox ? "\uE73E" : "\uE715";
+            if (cc) Done.Content = "Cc";
+            else
+            {
+                if (Done.Content is not FontIcon) Done.Content = new FontIcon { FontSize = 14 };
+                ((FontIcon)Done.Content).Glyph = inbox ? "\uE73E" : "\uE715";
+            }
             double reserve = action ? 32 : 0;
             trailing.Margin = new(trailing.Margin.Left, trailing.Margin.Top, reserve, trailing.Margin.Bottom);
             actions.Margin = new(actions.Margin.Left, actions.Margin.Top, reserve, actions.Margin.Bottom);
@@ -1371,7 +1384,7 @@ internal sealed partial class Workspace
         double accountSpace = accounts.Length > 1 && AccountId == null ? labelWidth : 0;
         parts.SetReplyClock(cell, queued, display.TextScaleFactor);
         parts.Bind(cell, entry, compactLabels.GetValueOrDefault(entry.Key.Account, email ?? ""), accountSpace,
-            look.Compact, display.TextScaleFactor, matchTemplate, CanFinish([entry]));
+            look.Compact, display.TextScaleFactor, matchTemplate, CanFinish([entry]), email);
         if (Equals(hover?.Cell, cell)) SizeActions(cell);
     }
 
@@ -1458,6 +1471,11 @@ internal sealed partial class Workspace
             var current = button.Releasing ?? RowDoneRows(cell);
             if (current() is { Length: 1 } rows)
             {
+                if (rows[0].Source is DraftRow)
+                {
+                    if (DraftCcCommand(rows[0], selected: false) is { } show) await Run(show);
+                    return;
+                }
                 if (button.FocusState != FocusState.Unfocused && Rows.FirstOrDefault(row => row.Key == rows[0].Key) is Entry focused)
                     FocusList(focused, tryRealized: true);
                 await Run(() => rows[0].Source is Row { InInbox: true } ? Archive(rows) : ToInbox(rows));
@@ -1470,7 +1488,8 @@ internal sealed partial class Workspace
     {
         DependencyObject? container = cell;
         while (container is not (null or ListViewItem)) container = VisualTreeHelper.GetParent(container);
-        if (container is not ListViewItem item || list.ItemFromContainer(item) is not Entry { Source: Row, Thread: not null } row)
+        if (container is not ListViewItem item || list.ItemFromContainer(item) is not Entry row ||
+            row is not ({ Source: Row, Thread: not null } or { Source: DraftRow { HasCc: true } }))
             return () => [];
         var origin = (mail, AccountId, place, Query);
         return () => !closing && origin == (mail, AccountId, place, Query) && MailShown &&
@@ -1478,6 +1497,57 @@ internal sealed partial class Workspace
             ReferenceEquals(item.ContentTemplateRoot, cell) && ReferenceEquals(list.ItemFromContainer(item), row) &&
             Scope.Any(account => account.Id == row.Key.Account) && Rows.Any(current => ReferenceEquals(current, row))
                 ? [CurrentFlags(row)] : [];
+    }
+
+    private (CancellationTokenSource Request, DraftRow Draft)? readingCc;
+
+    // A row button targets its own draft without selecting it. In split view
+    // selecting a draft would also load the message and open the editor.
+    private Func<Task>? DraftCcCommand(Entry entry, bool selected)
+    {
+        if (entry.Source is not DraftRow { HasCc: true } row || entry.Key != (row.AccountId, row.Id)) return null;
+        var store = mail;
+        var origin = (accounts, AccountId, place, results.Generation, results.SelectionVersion, panes, detail, composer);
+        bool Here() => !closing && !finishing && MailShown && stage.Children.Contains(desk) && !OverlayOpen &&
+            listPane.Visibility == Visibility.Visible && place.Kind == Kind.Drafts && Query == "" && store == mail &&
+            origin == (accounts, AccountId, place, results.Generation, results.SelectionVersion, panes, detail, composer) &&
+            results.Matches(store, accounts, AccountId, Query) && Scope.Any(a => a.Id == row.AccountId) &&
+            (!selected || list.SelectedItems.Count == 1 && ReferenceEquals(Selected, entry)) &&
+            (composer?.Session.Current is not Draft editing || (editing.AccountId, editing.Id) != entry.Key || editing.Revision == row.Revision) &&
+            Rows.Any(r => ReferenceEquals(r, entry)) && Seen(row.AccountId, row.Id, row.Revision) == row.Revision;
+        return Here() ? ShowCc : null;
+
+        async Task ShowCc()
+        {
+            if (dialog != null || !Here()) return;
+            var source = draftReads.Start();
+            readingCc = (source, row);
+            var visibility = UIElement.VisibilityProperty;
+            var mailbox = split.RegisterPropertyChangedCallback(visibility, (_, _) => source.Cancel());
+            var pane = listPane.RegisterPropertyChangedCallback(visibility, (_, _) => source.Cancel());
+            bool Current() => draftReads.Active(source) && Here();
+            try
+            {
+                var cc = await store.DraftCc(row, source.Token);
+                if (!Current() || dialog != null) return;
+                var context = Theme.Text(DraftLine.CcContext(row, mailboxEmails.GetValueOrDefault(row.AccountId), entry.Spoken));
+                var text = Theme.Text(cc);
+                context.TextWrapping = text.TextWrapping = TextWrapping.Wrap;
+                text.IsTextSelectionEnabled = true;
+                var body = new StackPanel { Spacing = 12, Children = { context, text } };
+                var form = new ContentDialog { Title = "Cc", Content = body, CloseButtonText = "Close" };
+                using var cancel = source.Token.Register(() => { if (dialog == form) form.Hide(); });
+                await Show(form);
+            }
+            catch (Exception) when (!Current()) { }
+            finally
+            {
+                split.UnregisterPropertyChangedCallback(visibility, mailbox);
+                listPane.UnregisterPropertyChangedCallback(visibility, pane);
+                if (readingCc?.Request == source) readingCc = null;
+                draftReads.Finish(source);
+            }
+        }
     }
 
     private Button Quick(string glyph, string name, Func<Entry[], Task> run)
@@ -1589,14 +1659,17 @@ internal sealed partial class Workspace
         while (element is not (null or ListViewItem)) element = VisualTreeHelper.GetParent(element);
         if (element is not ListViewItem item || list.ItemFromContainer(item) is not Entry row) return;
         e.Handled = true;
-        // The menu acts on the selection, so what it changes is what is highlighted.
-        if (!list.SelectedItems.Contains(row)) Choose(row);
-        var flyout = RowMenu(row);
+        // Selecting an unopened draft in split view would fetch the full draft
+        // before the person could choose Show Cc. Keep this menu on its row.
+        bool unselected = !list.SelectedItems.Contains(row);
+        bool direct = unselected && panes && row.Source is DraftRow { HasCc: true };
+        if (unselected && !direct) Choose(row);
+        var flyout = RowMenu(row, direct);
         if (e.TryGetPosition(item, out var point)) flyout.ShowAt(item, point);
         else flyout.ShowAt(item);
     }
 
-    private MenuFlyout RowMenu(Entry row)
+    private MenuFlyout RowMenu(Entry row, bool direct = false)
     {
         var flyout = new MenuFlyout();
         void Add(params MenuFlyoutItemBase[] items)
@@ -1605,15 +1678,25 @@ internal sealed partial class Workspace
             foreach (var item in items) flyout.Items.Add(item);
         }
         var rows = Targets;
-        var item = ForRows(rows);
+        MenuChoice item;
+        if (direct)
+        {
+            var check = CheckSelection(rows);
+            rows = [row];
+            item = ForSelection(() => check() && MailShown && listPane.Visibility == Visibility.Visible &&
+                Rows.Any(r => ReferenceEquals(r, row)));
+        }
+        else item = ForRows(rows);
         if (rows.Length == 1)
         {
             var open = item("Open", () => Rows.FirstOrDefault(r => r.Key == row.Key) is Entry current
-                ? OpenEntry(current) : Task.CompletedTask, ReadingConversation ? "" : "Enter");
-            if (DraftCommand(rows) is { } draft) Add(open, item("Open draft", draft));
+                ? OpenEntry(current) : Task.CompletedTask, direct || ReadingConversation ? "" : "Enter");
+            if (DraftCcCommand(row, selected: !direct) is { } showCc) Add(open, item("Show Cc", showCc));
+            else if (DraftCommand(rows) is { } draft) Add(open, item("Open draft", draft));
             else Add(open);
         }
-        if (rows.All(r => r.Source is DraftRow)) Add(item(rows.Length == 1 ? "Discard draft" : "Discard drafts", Trash, "Delete"));
+        if (direct) Add(item("Discard draft", () => Trash(rows)));
+        else if (rows.All(r => r.Source is DraftRow)) Add(item(rows.Length == 1 ? "Discard draft" : "Discard drafts", Trash, "Delete"));
         if (rows is [{ Source: Row { FollowUp: not null } }]) Add(item(FollowUp.StopLabel, StopFollowUp), Submenu("Later", LaterChoices(item)));
         if (rows.All(r => r.Thread == null)) return flyout;
         if (rows.Length == 1)

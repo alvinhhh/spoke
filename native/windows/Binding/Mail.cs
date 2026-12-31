@@ -4,6 +4,7 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Spoke;
 
@@ -353,6 +354,32 @@ public sealed partial class Mail : IAsyncDisposable
         bool includePreview = false) =>
         // Left out unless wanted, so that a plain read stays the same request.
         Call<DraftPage>(new { op = "draftRows", accountId, limit, offset, includePreview = includePreview ? true : (bool?)null }, ct);
+
+    [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
+    private sealed class DraftCcResult
+    {
+        public required string AccountId { get; init; }
+        public required string DraftId { get; init; }
+        public required long Revision { get; init; }
+        public required string CcPreview { get; init; }
+    }
+
+    public async Task<string> DraftCc(DraftRow row, CancellationToken ct = default)
+    {
+        if (!row.HasCc || string.IsNullOrWhiteSpace(row.AccountId) || string.IsNullOrWhiteSpace(row.Id) || row.Revision < 0)
+            throw new MailException("invalid");
+        var result = await Call<DraftCcResult>(new { op = "draftCc", row.AccountId, draftId = row.Id, expectedRevision = row.Revision },
+            ct).ConfigureAwait(false);
+        if (result.AccountId != row.AccountId || result.DraftId != row.Id) throw new MailException("wrongAccount");
+        if (result.Revision != row.Revision) throw new MailException("changed");
+        var cc = result.CcPreview;
+        if (string.IsNullOrWhiteSpace(cc)) throw new MailException("internal");
+        int length = cc.EnumerateRunes().Take(502).Count();
+        if (length > 501 || length == 501 && !cc.EndsWith('…')) throw new MailException("internal");
+        var line = DraftLine.Excerpt(cc, 501);
+        return line.Length > 0 ? line : throw new MailException("internal");
+    }
+
     public async Task<DraftPage> ThreadDrafts(ThreadKey key, int limit = 100, int offset = 0, CancellationToken ct = default,
         bool includePreview = false)
     {

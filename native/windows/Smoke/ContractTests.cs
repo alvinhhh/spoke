@@ -18,7 +18,7 @@ internal static class ContractTests
         ("draft recovery", DraftRecovery), ("search filters", Filters), ("search scope changes", SearchScopes),
         ("shorter local search", ShorterLocalSearch), ("local search while typing", SearchTyping), ("attachment total", AttachmentTotal),
         ("date headings", DateHeadings), ("draft rows told apart", DraftLines), ("draft previews on request", DraftPreviews),
-        ("return to a saved draft after reordering", SavedDraftReturn),
+        ("show Cc for one listed draft", DraftCc), ("return to a saved draft after reordering", SavedDraftReturn),
         ("opening a draft in its conversation", ThreadDrafts), ("choosing a conversation draft", ThreadDraftChoice),
         ("confirming saved draft recipients", ThreadDraftApproval), ("leaving a pending draft", ThreadDraftCanceled),
         ("mailbox overview and account boundaries", Overview), ("inbox preview by usable width", InboxWidths),
@@ -560,6 +560,16 @@ internal static class ContractTests
             Line(row with { HasCc = true, HasBcc = true }).Detail == "Includes Cc and Bcc", "Copies without a preview");
         That(Line(row with { HasBcc = true, Preview = "Hi" }, "Changed in two places").Detail == "Changed in two places · Includes Bcc · Hi", "A problem comes first");
 
+        var both = blind with { HasCc = true, CcPreview = "sam@example.org", Preview = "Hi" };
+        var context = DraftLine.CcContext(both with { To = row.To, Subject = "Re:\r\nQuote" },
+            "me@work.example", Line(row).Edited);
+        That(context == $"From me@work.example · To kim@client.example · Re: Quote · {Line(row).Edited}",
+            "The Cc button identifies the draft without reading the body or copied addresses");
+        That(DraftLine.Recipient(both) == "Cc and Bcc only" && Line(both).Detail == "Hi" &&
+            DraftLine.Recipient(both with { To = row.To }) == "To kim@client.example" &&
+            Line(both with { To = row.To }, "Changed in two places").Detail == "Changed in two places · Includes Cc and Bcc · Hi",
+            "Copy previews stay out of both list labels, including drafts without a To address");
+
         That(yes.Heading == "Today" && yes.Time.StartsWith("2:00") && yes.Edited.StartsWith("Edited 12/24/2026 2:00"), "Edited today");
         var old = Line(row with { Updated = At(new(2026, 11, 5, 9, 30, 0)) });
         That(old.Heading == "November" && old.Time.StartsWith("Nov 5, 9:30"), "An older draft keeps its time of day");
@@ -578,6 +588,50 @@ internal static class ContractTests
         That(Detail(string.Concat(Enumerable.Repeat("😀", 200))) == string.Concat(Enumerable.Repeat("😀", 160)), "The limit splits no character");
         That(Detail(null!) == "", "No preview at all");
         return Task.CompletedTask;
+    }
+
+    private static async Task DraftCc()
+    {
+        var row = new DraftRow("w", "d1", 0, "Quote", "kim@example.org", Start, false, "Body",
+            HasCc: true, HasBcc: true, CcPreview: "old@example.org", BccPreview: "hidden@example.org");
+        var valid = new { accountId = "w", draftId = "d1", revision = 0L, ccPreview = "  Sam\r\n<sam@\u202Eexample.org> " };
+        object response = valid;
+        var asked = new List<string>();
+        await using var mail = new Mail(new Script().On("draftCc", request =>
+        {
+            asked.Add(request.GetRawText());
+            return response;
+        }));
+        foreach (var invalid in new[] { row with { HasCc = false }, row with { AccountId = "" },
+            row with { Id = " " }, row with { Revision = -1 } })
+            await Fails("invalid", () => mail.DraftCc(invalid));
+        await Canceled(mail.DraftCc(row, new CancellationToken(true)));
+        That(await mail.DraftCc(row) == "Sam <sam@example.org>" &&
+            asked is ["""{"op":"draftCc","accountId":"w","draftId":"d1","expectedRevision":0}"""],
+            "Only the listed identifiers and revision reach the engine, and only the requested Cc comes back");
+        response = valid with { accountId = "h" };
+        await Fails("wrongAccount", () => mail.DraftCc(row));
+        response = valid with { draftId = "d2" };
+        await Fails("wrongAccount", () => mail.DraftCc(row));
+        response = valid with { revision = 1L };
+        await Fails("changed", () => mail.DraftCc(row));
+        var prefix = new string('a', 499) + "😀";
+        response = valid with { ccPreview = prefix + "…" };
+        That(await mail.DraftCc(row) == prefix + "…", "The truncation mark follows 500 complete characters");
+        foreach (string value in new[] { " \u202E", prefix + "b", prefix + "b…" })
+        {
+            response = valid with { ccPreview = value };
+            await Fails("internal", () => mail.DraftCc(row));
+        }
+        foreach (var malformed in new object[] {
+            new { valid.accountId, valid.draftId, valid.ccPreview },
+            new { valid.accountId, valid.draftId, valid.revision, valid.ccPreview, bccPreview = "hidden@example.org" }
+        })
+        {
+            response = malformed;
+            try { await mail.DraftCc(row); throw new InvalidOperationException("Unexpected Cc response accepted"); }
+            catch (JsonException) { }
+        }
     }
 
     private static async Task DraftPreviews()

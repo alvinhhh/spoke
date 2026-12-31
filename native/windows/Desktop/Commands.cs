@@ -455,6 +455,8 @@ internal sealed partial class Workspace
         }
         else if (DraftCommand(rows) is { } open)
             commands.Insert(1, ("Open draft", "", open));
+        if (rows is [var ccRow] && DraftCcCommand(ccRow, selected: true) is { } showCc)
+            commands.Insert(1, ("Show Cc", "", showCc));
         if (composer == null && rows is [{ Source: Row { FollowUp: not null } }])
             commands.InsertRange(0, new (string Name, string Keys, Func<Task> Run)[] {
                 (FollowUp.StopLabel, "", StopFollowUp),

@@ -289,7 +289,7 @@ final class InboxShortcutTests: XCTestCase {
         monitor.model = mail
         let original = "is:unread  \"project estimate\"  "
         mail.search(original)
-        mail.tryRelatedResults(try XCTUnwrap(MailSearchFlags(original).toggling(.related)))
+        mail.trySuggestedSearch(try XCTUnwrap(MailSearchFlags(original).toggling(.related)))
         XCTAssertEqual(mail.query, "is:related " + original)
 
         XCTAssertNil(monitor.handle(try key("\u{1b}", code: 53), firstResponder: nil))
@@ -311,7 +311,7 @@ final class InboxShortcutTests: XCTestCase {
         XCTAssertEqual(mail.query, "")
 
         mail.search("estimate")
-        mail.tryRelatedResults(wider)
+        mail.trySuggestedSearch(wider)
         mail.search(wider + " 2")
         mail.search(wider)
         mail.escapeSearch()
@@ -323,13 +323,13 @@ final class InboxShortcutTests: XCTestCase {
         let mail = inbox()
         let wider = "is:related estimate"
         mail.search("estimate")
-        mail.tryRelatedResults(wider)
+        mail.trySuggestedSearch(wider)
         mail.navigate(.inbox, account: "work", search: wider)
         XCTAssertTrue(mail.escapeInbox())
         XCTAssertEqual(mail.query, "")
 
         mail.search("estimate")
-        mail.tryRelatedResults(wider)
+        mail.trySuggestedSearch(wider)
         mail.accountId = nil
         XCTAssertTrue(mail.escapeInbox())
         XCTAssertEqual(mail.query, "")

@@ -298,6 +298,7 @@ struct MailPage: Decodable, Sendable {
     let more, incomplete, offline: Bool
     let version: UInt64
     var canTryRelated: Bool? = nil
+    var shorterQuery: String? = nil
 }
 struct MailReceipt: Decodable, Sendable {
     let receipt: String

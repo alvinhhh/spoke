@@ -5145,6 +5145,37 @@ final class InboxWindowTests: XCTestCase {
         try await ready { mail.query == #"subject:"orchid telescope""# && mail.editingSearch }
         XCTAssertEqual(mail.accountId, "work")
         XCTAssertNil(controls["inbox.goToDone"])
+        func queryEditor() -> NSTextView? {
+            guard let editor = window.firstResponder as? NSTextView,
+                  (editor.delegate as? DesktopSearchInput.Field)?.isQuery == true else { return nil }
+            return editor
+        }
+        try await ready { queryEditor() != nil }
+        let input = try XCTUnwrap(queryEditor())
+        input.selectAll(nil)
+        input.insertText("photo credit corrections", replacementRange: input.selectedRange())
+        try await ready { mail.query == "photo credit corrections" && !mail.fetching }
+        try await click("mail.search.tryRelated")
+        try await ready { controls["mail.search.shorter"] != nil && !mail.fetching }
+        let expanded = mail.query
+        XCTAssertEqual(mail.shorterQuery, "photo credit")
+        XCTAssertEqual(mail.emptyListTitle, "No local matches for “photo credit corrections”")
+        XCTAssertNil(controls["mail.search.clearFlags"])
+        if let editor = queryEditor() { XCTAssertEqual(editor.string, expanded) }
+        try await record(window, "search-shorter")
+        try await click("mail.search.shorter")
+        try await ready { !mail.fetching && mail.rows.contains { $0.id == MailKey(accountId: "work", threadId: "credits") } }
+        XCTAssertEqual(mail.accountId, "work")
+        XCTAssertEqual(mail.query, "photo credit")
+        if let editor = queryEditor() { XCTAssertEqual(editor.string, "photo credit") }
+        XCTAssertNil(mail.shorterQuery)
+        mail.escapeSearch()
+        XCTAssertEqual(mail.query, expanded)
+        try await ready { !mail.fetching && mail.shorterQuery != nil }
+        mail.navigate(.inbox, account: "personal", search: expanded)
+        XCTAssertNil(mail.shorterQuery)
+        try await ready { !mail.fetching && controls["mail.search.clearFlags"] != nil }
+        XCTAssertNil(controls["mail.search.shorter"])
         await mail.engine?.shutdown()
     }
 

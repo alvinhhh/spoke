@@ -99,7 +99,15 @@ struct DesktopSearchInput: NSViewRepresentable {
 
     func updateNSView(_ field: Field, context: Context) {
         context.coordinator.input = self
-        if field.stringValue != search && field.currentEditor() == nil { field.stringValue = search }
+        if let editor = field.currentEditor() as? NSTextView {
+            // A filter or suggested search can replace the query without moving focus.
+            // Leave ordinary keystrokes, selection and input method composition alone.
+            guard field.isQuery, editor.string != search, !editor.hasMarkedText() else { return }
+            editor.string = search
+            editor.setSelectedRange(NSRange(location: search.utf16.count, length: 0))
+        } else if field.stringValue != search {
+            field.stringValue = search
+        }
     }
 }
 #endif

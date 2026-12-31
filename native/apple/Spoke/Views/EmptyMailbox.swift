@@ -15,17 +15,20 @@ struct EmptyMailbox: View {
                     }
                 } else if !model.query.isEmpty {
                     let flags = MailSearchFlags(model.query)
+                    let account = model.accountId
                     if model.canTryRelated, !flags.contains(.related), let wider = flags.toggling(.related) {
                         PlaceholderAction("Try related results", id: "mail.search.tryRelated") {
-                            guard model.query == flags.text, model.canTryRelated else { return }
-                            #if os(macOS)
-                            model.tryRelatedResults(wider)
-                            #else
-                            model.search(wider)
-                            #endif
+                            guard model.query == flags.text, model.accountId == account, model.canTryRelated else { return }
+                            model.trySuggestedSearch(wider)
                         }
                     }
-                    if let original = flags.removingFlags {
+                    if let shorter = model.shorterQuery, flags.contains(.related) {
+                        PlaceholderAction("Try “\(shorter)”", id: "mail.search.shorter") {
+                            guard model.query == flags.text, model.accountId == account,
+                                  model.shorterQuery == shorter else { return }
+                            model.trySuggestedSearch(shorter)
+                        }
+                    } else if let original = flags.removingFlags {
                         PlaceholderAction("Clear filters", id: "mail.search.clearFlags") {
                             guard model.query == flags.text else { return }
                             model.search(original)

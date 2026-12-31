@@ -230,7 +230,7 @@ struct MailList: View {
         let lastSelected = model.rows.count > 1 && model.rows.last?.id == model.selection
         // Mounting a long List inside the resizable split view can reenter
         // AppKit's row delegate while it is still measuring the first page.
-        ScrollView {
+        let viewport = ScrollView {
             LazyVStack(spacing: 0, content: rows)
                 .scrollTargetLayout()
                 .onGeometryChange(for: Bool.self) { proxy in
@@ -238,9 +238,11 @@ struct MailList: View {
                 } action: { splitAtTop = $0 }
                 .frame(maxWidth: .infinity)
         }
-        // The stack revises its height estimate after a resize. Keep the last
-        // row visible as it settles. A single row uses the day heading.
-        .scrollPosition(id: $splitPosition, anchor: lastSelected ? .bottom : nil)
+        if #available(macOS 15.0, *) {
+            viewport.modifier(SplitScroll(target: splitPosition, lastSelected: lastSelected, more: model.more))
+        } else {
+            viewport.scrollPosition(id: $splitPosition, anchor: lastSelected ? .bottom : nil)
+        }
         #else
         List(content: rows)
             .listStyle(.plain).scrollContentBackground(.hidden)
@@ -514,6 +516,36 @@ struct MailList: View {
 }
 
 #if os(macOS)
+@available(macOS 15.0, *)
+private struct SplitScroll: ViewModifier {
+    let target: InboxEntry.ID?
+    let lastSelected: Bool
+    let more: Bool
+    @State private var position = ScrollPosition(idType: InboxEntry.ID.self)
+
+    func body(content: Content) -> some View {
+        content
+            .scrollPosition($position)
+            .onChange(of: target, initial: true) {
+                guard let target else {
+                    position = ScrollPosition(idType: InboxEntry.ID.self)
+                    return
+                }
+                // After a resize the lazy stack can revise its height as it
+                // measures distant rows. Track the edge until the user scrolls.
+                // A page with a Load more button ends below the last message.
+                switch target {
+                case .heading:
+                    position.scrollTo(edge: .top)
+                case .conversation where lastSelected && !more:
+                    position.scrollTo(edge: .bottom)
+                case .conversation:
+                    position.scrollTo(id: target, anchor: lastSelected ? .bottom : nil)
+                }
+            }
+    }
+}
+
 private enum SplitActionLayout: Int {
     case none = 0, two = 2, three = 3
 

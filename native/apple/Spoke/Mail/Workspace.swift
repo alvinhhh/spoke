@@ -147,7 +147,7 @@ final class Workspace {
             }
             if accounts != oldValue {
                 #if os(macOS)
-                queryBeforeRelated = nil
+                queryBeforeSuggestion = nil
                 #endif
                 forgetSends { !accounts.contains($0.account) }
                 sendOutcomes.removeAll { !accounts.contains($0.account) }
@@ -184,6 +184,7 @@ final class Workspace {
         didSet { if query != oldValue { resetOnlineSearch() } }
     }
     private(set) var canTryRelated = false
+    private(set) var shorterQuery: String?
     var more = false
     var incomplete = false
     var offline = false
@@ -357,6 +358,11 @@ final class Workspace {
             return incomplete || offline ? "No unread mail here on this device" : "No unread mail in Inbox"
         }
         if query.isEmpty { return "No conversations" }
+        // The narrow search field can hide the word a shorter suggestion drops.
+        if shorterQuery != nil, onlinePages.isEmpty,
+           let phrase = MailSearchFlags(query).removingFlags, phrase.count <= 64 {
+            return "No local matches for “\(phrase)”"
+        }
         if onlinePages.isEmpty { return "No local matches" }
         return searchCoverageIncomplete ? "No matches on this device" : "No matches"
     }
@@ -587,18 +593,22 @@ final class Workspace {
     var sourceID: String?
     var searchFocus = false
     var editingSearch = false
-    #if os(macOS)
-    private var queryBeforeRelated: String?
-    var searchEscapeTitle: String { queryBeforeRelated == nil ? "Close search" : "Back to previous search" }
 
-    func tryRelatedResults(_ wider: String) {
+    func trySuggestedSearch(_ suggestion: String) {
         let original = query
-        search(wider)
-        queryBeforeRelated = original
+        guard suggestion != original else { return }
+        search(suggestion)
+        #if os(macOS)
+        queryBeforeSuggestion = original
+        #endif
     }
 
+    #if os(macOS)
+    private var queryBeforeSuggestion: String?
+    var searchEscapeTitle: String { queryBeforeSuggestion == nil ? "Close search" : "Back to previous search" }
+
     func escapeSearch() {
-        let original = queryBeforeRelated
+        let original = queryBeforeSuggestion
         search(original ?? "")
         searchFocus = original != nil
     }
@@ -1429,6 +1439,7 @@ final class Workspace {
                 incomplete = page.incomplete
                 offline = page.offline
                 canTryRelated = page.canTryRelated == true
+                shorterQuery = rows.isEmpty && !page.more ? page.shorterQuery : nil
                 if !departing.isEmpty {
                     let remaining = departing.intersection(rows.lazy.map(\.id))
                     if remaining.count != departing.count { departing = remaining }
@@ -2933,10 +2944,11 @@ extension Workspace {
 
     private func resetOnlineSearch() {
         #if os(macOS)
-        queryBeforeRelated = nil
+        queryBeforeSuggestion = nil
         #endif
         pendingProviderSearch = false
         canTryRelated = false
+        shorterQuery = nil
         remoteTask?.cancel()
         if !onlinePages.isEmpty { onlinePages.removeAll() }
         if onlineRequest != nil { onlineRequest = nil }

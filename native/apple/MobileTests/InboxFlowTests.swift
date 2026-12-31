@@ -432,6 +432,35 @@ final class InboxFlowTests: XCTestCase {
         XCTAssertTrue(source.contains("USD 650"))
     }
 
+    func testShorterSearchStaysInTheMailboxAndExpiresOnEdit() async throws {
+        try await withInbox { mail, _ in
+            let original = "photo credit corrections"
+            mail.navigate(.inbox, account: "work", search: original)
+            try await settle(mail)
+            XCTAssertNil(mail.shorterQuery)
+            let related = try XCTUnwrap(MailSearchFlags(original).toggling(.related))
+            mail.trySuggestedSearch(related)
+            try await settle(mail)
+            XCTAssertTrue(mail.rows.isEmpty)
+            let shorter = try XCTUnwrap(mail.shorterQuery)
+            XCTAssertEqual(shorter, "photo credit")
+            XCTAssertEqual(mail.emptyListTitle, "No local matches for “photo credit corrections”")
+            mail.trySuggestedSearch(shorter)
+            XCTAssertNil(mail.shorterQuery)
+            try await settle(mail)
+            XCTAssertEqual(mail.accountId, "work")
+            XCTAssertTrue(mail.rows.contains { $0.threadId == "credits" && $0.related != true })
+            mail.search(related)
+            try await settle(mail)
+            XCTAssertEqual(mail.shorterQuery, shorter)
+            mail.navigate(.inbox, account: "personal", search: related)
+            XCTAssertNil(mail.shorterQuery)
+            try await settle(mail)
+            XCTAssertTrue(mail.rows.isEmpty)
+            XCTAssertNil(mail.shorterQuery)
+        }
+    }
+
     func testRelatedSearchOpensTheQuoteInTheReceivingMailbox() async throws {
         try await withInbox { mail, _ in
             mail.search("revised price")

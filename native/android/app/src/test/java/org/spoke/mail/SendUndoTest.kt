@@ -1,16 +1,21 @@
 package org.spoke.mail
 
 import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -814,6 +819,246 @@ class SendUndoTest {
     }
 
     private fun TestScope.withoutBackgroundWork() = testHost().apply { backgroundUnavailable = true }
+
+    private fun TestScope.withDelayedWakes() = object : TestHost(
+        backgroundScope, StandardTestDispatcher(testScheduler), { currentTime / 1000 }
+    ) {
+        override val networkAvailable = MutableStateFlow(true)
+        val attempts = mutableListOf<Long>()
+        var confirm: suspend (Long) -> Unit = {}
+        override suspend fun keepDeliveryWake(due: Long) {
+            attempts += due
+            confirm(due)
+            schedule(false, due)
+        }
+    }.also {
+        it.fake.install(sample = false)
+        it.ledger.microsoft.secrets["work"] = "test-work"
+        it.microsoft.kept += "test-work"
+    }
+
+    private fun TestScope.connected(host: TestHost, window: CoroutineScope = host.scope) =
+        Mailbox(host, host.engine, window, Settings(sample = false), host.fake.accounts.toList()) {}
+            .also { runCurrent() }
+
+    @Test fun lateSchedulerFailureKeepsTheOriginalUndoAndItsDeadline() = runTest {
+        val host = withDelayedWakes()
+        val gate = CompletableDeferred<Unit>()
+        host.confirm = { gate.await() }
+        val vm = connected(host)
+        val draft = prepare(vm, "Paper sample")
+        vm.send(); runCurrent()
+        val undo = requireNotNull(vm.sendUndo)
+        assertEquals("Undo send", undo.action)
+        assertNull(vm.editor)
+        assertEquals(listOf(NOW + 10), host.attempts)
+        assertTrue(host.scheduled.isEmpty())
+        advanceTimeBy(4_000)
+        gate.completeExceptionally(IllegalStateException("Work unavailable")); runCurrent()
+        assertSame(undo, vm.notice)
+        assertTrue(requireNotNull(vm.sendNoticeText(undo)).status.contains("Keep Spoke open"))
+        assertTrue(vm.finishSendNotice(undo, performed = true))
+        runCurrent()
+        assertEquals(draft, vm.editor?.draft)
+        assertTrue(vm.outbox.isEmpty())
+        assertNull(vm.notice)
+        assertEquals(1, host.fake.operations("queue").size)
+        assertEquals(1, host.fake.operations("cancelSend").size)
+    }
+
+    @Test fun reschedulingDoesNotWaitForTheOldWakeOrReviveTheOldTicket() = runTest {
+        val host = withDelayedWakes()
+        val oldWake = CompletableDeferred<Unit>()
+        val newWake = CompletableDeferred<Unit>()
+        host.confirm = { if (it == NOW + 60) oldWake.await() else newWake.await() }
+        val vm = connected(host)
+        prepare(vm, "Revised time", due = NOW + 60)
+        vm.send(); runCurrent()
+        val undo = requireNotNull(vm.sendUndo)
+        val original = vm.outbox.single()
+        vm.reschedule(original, NOW + 120); runCurrent()
+        val moved = vm.outbox.single()
+        assertEquals(listOf(NOW + 60, NOW + 120), host.attempts)
+        assertEquals(NOW + 120, moved.due)
+        assertNotEquals(original.ticket, moved.ticket)
+        assertNull(vm.sendUndo)
+        assertEquals("Send time changed", vm.notice?.text)
+        oldWake.completeExceptionally(IllegalStateException("Old job failed")); runCurrent()
+        vm.notice = null
+        assertNull(vm.notice)
+        newWake.completeExceptionally(CancellationException("Job cancelled")); runCurrent()
+        val recovery = requireNotNull(vm.notice)
+        assertEquals("Retry", recovery.action)
+        host.confirm = {}
+        recovery.perform(); recovery.perform(); runCurrent()
+        undo.perform(); runCurrent()
+        assertEquals(listOf(NOW + 60, NOW + 120, NOW + 120), host.attempts)
+        assertEquals(listOf(moved.due), host.scheduled)
+        assertNull(vm.notice)
+        assertEquals(moved, vm.outbox.single())
+        assertEquals(1, host.fake.operations("rescheduleSend").size)
+        assertEquals(1, host.fake.operations("queue").size)
+        assertTrue(host.fake.operations("cancelSend").isEmpty())
+    }
+
+    @Test fun retryingTheWakeDoesNotRequeueMailAndALateReconnectDeliversItOnce() = runTest {
+        val host = withDelayedWakes()
+        val window = CoroutineScope(backgroundScope.coroutineContext + Job())
+        val vm = connected(host, window)
+        val due = NOW + 60
+        val gate = CompletableDeferred<Unit>()
+        host.confirm = { gate.await() }
+        val draft = prepare(vm, "Offline", due = due)
+        vm.send(); runCurrent()
+        val item = vm.outbox.single()
+        advanceTimeBy(6_000)
+        gate.completeExceptionally(IllegalStateException("Work unavailable")); runCurrent()
+        assertEquals("Cancel and edit", vm.notice?.action)
+        advanceTimeBy(4_000); runCurrent()
+        val recovery = requireNotNull(vm.notice)
+        assertEquals("Retry", recovery.action)
+        val persisted = CompletableDeferred<Unit>()
+        host.confirm = { persisted.await() }
+        vm.notice = null
+        recovery.perform(); runCurrent()
+        window.cancel()
+        persisted.complete(Unit); runCurrent()
+        assertEquals(listOf(due, due), host.attempts)
+        assertEquals(listOf(due), host.scheduled)
+        host.networkAvailable.value = false
+        advanceTimeBy(65_000)
+        val deliveries = mutableListOf<String>()
+        host.fake.sync = { id ->
+            if (!host.networkAvailable.value) throw MailError("offline")
+            if (id == item.accountId && host.now() >= item.due && host.fake.outbox.remove(draft.id) != null)
+                deliveries += item.ticket
+            SyncResult(false, 0)
+        }
+        assertTrue(host.catchUp(false, due))
+        assertEquals(item, host.fake.outbox[draft.id])
+        val next = connected(host)
+        val visible = backgroundScope.launch { next.foreground() }
+        runCurrent()
+        assertTrue(deliveries.isEmpty())
+        host.networkAvailable.value = true
+        runCurrent()
+        assertEquals(listOf(item.ticket), deliveries)
+        visible.cancelAndJoin()
+        assertFalse(host.catchUp(false, due))
+        assertEquals(listOf(item.ticket), deliveries)
+        assertTrue(host.fake.outbox.isEmpty())
+        assertEquals(1, host.fake.operations("queue").size)
+        assertTrue(host.fake.operations("retry").isEmpty())
+    }
+
+    @Test fun closingTheWindowKeepsOnePendingJobAndShowsItsFailureOnlyWhereTheSendIsVisible() = runTest {
+        val host = withDelayedWakes()
+        val gate = CompletableDeferred<Unit>()
+        host.confirm = { gate.await() }
+        val window = CoroutineScope(backgroundScope.coroutineContext + Job())
+        val vm = connected(host, window)
+        val due = NOW + 180
+        prepare(vm, "Reopen", due = due)
+        vm.send(); runCurrent()
+        val item = vm.outbox.single()
+        window.cancel()
+        val next = connected(host)
+        next.restoreDeliveryWakes()
+        next.narrow("personal"); runCurrent()
+        gate.completeExceptionally(IllegalStateException("Work unavailable")); runCurrent()
+        assertNull(next.notice)
+        assertEquals(listOf(due), host.attempts)
+        next.narrow("work"); runCurrent()
+        val recovery = requireNotNull(next.notice)
+        assertTrue(next.needsDeliveryWake(item))
+        next.notice = null
+        assertNull(next.notice)
+        assertTrue(next.needsDeliveryWake(item))
+        next.recover(item); runCurrent()
+        recovery.perform()
+        next.retryDeliveryWake(item); runCurrent()
+        assertEquals(listOf(due), host.attempts)
+        assertTrue(host.fake.outbox.isEmpty())
+        assertNull(next.notice)
+    }
+
+    @Test fun oneFailedRestoredJobDoesNotStopTheOtherAccountOrLoseTheProviderDeadline() = runTest {
+        val host = withDelayedWakes()
+        val later = NOW + 900
+        val work = Outbox("work", "one", "Print", NOW + 60, "queued", "send-1")
+        val personal = Outbox("personal", "two", "Paper", later + 600, "queued", "send-2")
+        host.fake.outbox[work.draftId] = work
+        host.fake.outbox[personal.draftId] = personal
+        host.fake.retryAfter = later
+        host.confirm = { if (it == later) error("Work unavailable") }
+        val vm = connected(host)
+        vm.restoreDeliveryWakes(); runCurrent()
+        assertEquals(listOf(personal.due), host.scheduled)
+        vm.loadBoxes(); runCurrent()
+        assertTrue(vm.needsDeliveryWake(work))
+        assertFalse(vm.needsDeliveryWake(personal))
+        assertEquals("Retry", vm.notice?.action)
+        host.confirm = {}
+        vm.retryDeliveryWake(work); runCurrent()
+        assertEquals(listOf(personal.due, later), host.scheduled)
+        assertNull(vm.notice)
+        assertFalse(vm.needsDeliveryWake(work))
+        assertTrue(host.fake.operations("queue").isEmpty())
+    }
+
+    @Test fun undoWhileRegistrationIsPendingCannotLeaveAWarningOrResendTheDraft() = runTest {
+        val host = withDelayedWakes()
+        val gate = CompletableDeferred<Unit>()
+        host.confirm = { gate.await() }
+        val vm = connected(host)
+        val draft = prepare(vm, "Undo before confirmation")
+        vm.send(); runCurrent()
+        val item = vm.outbox.single()
+        assertTrue(vm.finishSendNotice(requireNotNull(vm.sendUndo), performed = true))
+        runCurrent()
+        assertEquals(draft, vm.editor?.draft)
+        gate.completeExceptionally(IllegalStateException("Work unavailable")); runCurrent()
+        vm.retryDeliveryWake(item); runCurrent()
+        assertNull(vm.notice)
+        assertEquals(listOf(item.due), host.attempts)
+        assertEquals(1, host.fake.operations("queue").size)
+        assertEquals(1, host.fake.operations("cancelSend").size)
+        assertTrue(host.fake.outbox.isEmpty())
+    }
+
+    @Test fun repeatedFailuresKeepRetryAvailableWithoutRevivingDismissedActionsOrCrossingSignIn() = runTest {
+        val host = withDelayedWakes()
+        host.confirm = { error("Work unavailable") }
+        val vm = connected(host)
+        val due = NOW + 120
+        prepare(vm, "Paper delivery", due = due)
+        vm.send(); runCurrent()
+        val item = vm.outbox.single()
+        val undo = requireNotNull(vm.sendUndo)
+        host.fake.outbox[item.draftId] = item.copy(needsSignIn = true)
+        vm.loadBoxes(); runCurrent()
+        assertSame(undo, vm.notice)
+        assertFalse(requireNotNull(vm.sendNoticeText(undo)).status.contains("Keep Spoke open"))
+        vm.retryDeliveryWake(item); runCurrent()
+        assertEquals(listOf(due), host.attempts)
+        advanceTimeBy(10_000); runCurrent()
+        assertNull(vm.notice)
+        host.fake.outbox[item.draftId] = item
+        vm.loadBoxes(); runCurrent()
+        val first = requireNotNull(vm.notice)
+        vm.notice = null
+        first.perform(); runCurrent()
+        val second = requireNotNull(vm.notice)
+        assertNotSame(first, second)
+        assertEquals("Retry", second.action)
+        host.confirm = {}
+        first.perform(); runCurrent()
+        assertEquals(listOf(due, due), host.attempts)
+        second.perform(); runCurrent()
+        assertEquals(listOf(due), host.scheduled)
+        assertNull(vm.notice)
+        assertEquals(1, host.fake.operations("queue").size)
+    }
 
     @Test fun aFailedWakeCannotHideUndoOrLeaveAQueuedMessageOpenForEditing() = runTest {
         val host = withoutBackgroundWork()

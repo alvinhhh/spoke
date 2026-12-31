@@ -8,6 +8,7 @@ import java.util.UUID
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -31,6 +32,47 @@ private inline fun backgroundUpdate(action: () -> Unit): Notice? = try {
     throw e
 } catch (_: Exception) {
     Notice("Keep Spoke open. Background updates are unavailable.")
+}
+
+/** Windows share the store and WorkManager uses one job per deadline, even across accounts. */
+internal class DeliveryWakes(private val engine: Engine) {
+    class Failure(val due: Long, val delayed: List<String>) {
+        fun covers(item: Outbox) = item.due == due || (item.due < due && item.accountId in delayed)
+    }
+    private val pending = mutableSetOf<Long>()
+    private val failed = mutableStateMapOf<Long, Failure>()
+    val hasFailures get() = failed.isNotEmpty()
+    fun failure(item: Outbox) = failed[item.due] ?: failed.values.firstOrNull { it.covers(item) }
+    fun snapshot() = failed.toMap()
+
+    // A registration belongs to the app. Closing the editor or taking back the send must not wait for it.
+    fun request(host: Host, due: Long, restoredFor: List<String> = emptyList()) {
+        if (!pending.add(due)) return
+        host.scope.launch {
+            try {
+                host.keepDeliveryWake(due)
+                failed.remove(due)
+            } catch (_: Exception) {
+                // A cancelled Operation can still leave a running app without a wake.
+                ensureActive()
+                // On reopen a provider hold can put the job later than the time printed in Outbox.
+                val delayed = restoredFor.filter { id ->
+                    try { engine.status(id).retryAfter == due } catch (_: MailError) { false }
+                }
+                failed[due] = Failure(due, delayed)
+            } finally {
+                pending.remove(due)
+            }
+        }
+    }
+
+    fun reconcile(beforeRead: Map<Long, Failure>, outbox: List<Outbox>) {
+        // A delayed read cannot clear a failure that happened after it started.
+        for ((due, failure) in beforeRead) {
+            if (failed[due] === failure && outbox.none { it.state == "queued" && failure.covers(it) })
+                failed.remove(due)
+        }
+    }
 }
 
 /** Reopens the same store after account changes or a failed launch. */
@@ -254,6 +296,19 @@ internal class Mailbox(
     private var beneath = Place.Mail
     private var otherNotice by mutableStateOf<Notice?>(null)
     private var backgroundNotice by mutableStateOf<Notice?>(null)
+    private var dismissedWakes by mutableStateOf(emptySet<DeliveryWakes.Failure>())
+    private val wakeProblems by derivedStateOf {
+        if (sample || !engine.deliveryWakes.hasFailures) emptySet() else shownOutbox.mapNotNull(::wakeProblem).toSet()
+    }
+    private val wakeNotice by derivedStateOf {
+        val problems = wakeProblems
+        if (problems.isEmpty() || problems == dismissedWakes) null
+        else Notice("Keep Spoke open to send queued mail.", "Retry") {
+            if (scope.isActive && !removing) wakeProblems.intersect(problems).forEach {
+                engine.deliveryWakes.request(host, it.due, it.delayed)
+            }
+        }
+    }
     private val backInInbox = Notice("Back in Inbox")
     private fun inMailScope(key: ThreadKey) =
         account(key.accountId) != null && (filter == null || filter == key.accountId)
@@ -267,14 +322,17 @@ internal class Mailbox(
         val item = sendNotices.itemFor(shown) ?: return null
         val preview = settings.preview != InboxPreview.None
         val mailbox = listAccountName(item.accountId).takeIf { it.isNotBlank() && (preview || '@' !in it) }
-        return item.sendNoticeText(if (mailbox == null) shown.text else "${shown.text} · $mailbox", preview)
+        val current = outbox.firstOrNull(item::sameSend) ?: item
+        val status = if (needsDeliveryWake(current)) "${shown.text} · Keep Spoke open" else shown.text
+        return item.sendNoticeText(if (mailbox == null) status else "$status · $mailbox", preview)
     }
     var notice: Notice?
-        get() = otherNotice ?: sendUndo ?: mailActions.current ?: backgroundNotice
+        get() = otherNotice ?: sendUndo ?: mailActions.current ?: wakeNotice ?: backgroundNotice
         set(value) {
             if (value != null || otherNotice != null) otherNotice = value
             else if (sendUndo != null) sendUndo?.let(sendNotices::take)
             else if (mailActions.current != null) mailActions.current?.let(mailActions::dismiss)
+            else if (wakeNotice != null) dismissedWakes = wakeProblems
             else backgroundNotice = null
         }
     fun finishSendNotice(shown: Notice, performed: Boolean): Boolean {
@@ -1510,6 +1568,7 @@ internal class Mailbox(
                 try {
                     val view = draftView
                     val id = view?.accountId
+                    val failedWakes = engine.deliveryWakes.snapshot()
                     val overview = engine.mailboxOverview(id, includePreview = view != null)
                     ensureActive()
                     if (boxesChanged) continue
@@ -1526,6 +1585,7 @@ internal class Mailbox(
                         returnedDraft = if (drafts.any(returned::matches)) returned.copy(listed = true) else null
                     }
                     outbox = overview.outbox
+                    engine.deliveryWakes.reconcile(failedWakes, outbox)
                     sendNotices.reconcile(outbox)
                     issues = overview.delivery
                     boxProblem = null
@@ -2049,13 +2109,26 @@ internal class Mailbox(
         if (sample || accounts.isEmpty()) return
         host.scope.launch {
             backgroundUpdate {
-                engine.deliverySchedule().values.distinct().forEach { host.keepDeliveryWake(it) }
+                engine.deliverySchedule().entries.groupBy({ it.value }, { it.key }).forEach { (due, accounts) ->
+                    engine.deliveryWakes.request(host, due, accounts)
+                }
             }?.let { if (scope.isActive) backgroundNotice = it }
         }
     }
     private fun expectSend(accountId: String, due: Long) {
-        if (!sample) sync.expect(accountId, due)
-        scheduleWake(due)
+        if (sample) return scheduleWake(due)
+        sync.expect(accountId, due)
+        engine.deliveryWakes.request(host, due)
+    }
+    private fun wakeProblem(item: Outbox) = engine.deliveryWakes.failure(item)?.takeIf {
+        !sample && item.state == "queued" && !item.needsSignIn && canChangeSend(item)
+    }
+    fun needsDeliveryWake(item: Outbox) = wakeProblem(item) != null
+    fun retryDeliveryWake(item: Outbox) {
+        if (!scope.isActive || removing) return
+        val current = shownOutbox.firstOrNull(item::sameSend) ?: return
+        val problem = wakeProblem(current) ?: return
+        engine.deliveryWakes.request(host, problem.due, problem.delayed)
     }
     private var takeBackVersion = 0L
     private var changingSends by mutableStateOf(emptySet<Outbox>())

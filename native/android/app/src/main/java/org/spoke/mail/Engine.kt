@@ -100,6 +100,7 @@ internal class Engine internal constructor(
     val windows = MutableSharedFlow<Unit>()
     /** A send edit finished after its window closed. A replacement may have read the old ticket. */
     val outboxEdited = MutableSharedFlow<String>()
+    val deliveryWakes = DeliveryWakes(this)
 
     suspend fun close() = withContext(NonCancellable + io) {
         if (closing.compareAndSet(false, true)) {

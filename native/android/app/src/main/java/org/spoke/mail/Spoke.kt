@@ -188,8 +188,8 @@ internal class Spoke : Application(), Host {
             .setConstraints(Constraints(requiredNetworkType = NetworkType.CONNECTED)).build())
 
     override suspend fun keepDeliveryWake(due: Long) {
-        // Let WorkManager persist the replacement before this worker can finish.
-        enqueueWake(due).await()
+        // Enqueue can fail after returning an Operation. Wait for persistence off the UI thread.
+        withContext(Dispatchers.IO) { enqueueWake(due).await() }
     }
 
     override fun unschedule(sample: Boolean) {

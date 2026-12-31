@@ -284,6 +284,8 @@ private val Outbox.actionLabel: String
     // When the time choices opened. They close if the message starts sending or changes elsewhere.
     var choosing by remember(item.ticket, item.state) { mutableStateOf<Long?>(null) }
     val ready = vm.canChangeSend(item)
+    val needsWake = vm.needsDeliveryWake(item)
+    if (needsWake) Problem("Keep Spoke open to send.")
     FlowRow(Flush) {
         TextButton(onClick = { if (current()) choosing = vm.now() }, Modifier.semantics { contentDescription = "Change time, $label" }, ready) {
             Text("Change time")
@@ -291,6 +293,10 @@ private val Outbox.actionLabel: String
         TextButton(onClick = { if (current()) vm.recover(item) }, Modifier.semantics { contentDescription = "$cancel, $label" }, ready) {
             Text(cancel)
         }
+        if (needsWake) TextButton(
+            onClick = { if (current()) vm.retryDeliveryWake(item) },
+            modifier = Modifier.semantics { contentDescription = "Retry scheduling, $label" },
+        ) { Text("Retry scheduling") }
     }
     choosing?.let { start ->
         val due = clock.mailDate(item.due)

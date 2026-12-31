@@ -177,6 +177,7 @@ impl Mailbox {
         &self,
         parent: &Message,
         files: Option<&[Option<crate::AttachmentInfo>]>,
+        sent: bool,
         envelope: (&str, &str, &str),
     ) -> Result<String> {
         let loaded;
@@ -194,6 +195,9 @@ impl Mailbox {
             &parent.thread_id,
             &parent.id,
             parent.labels.iter().any(|s| s == "spoke:body-unavailable"),
+            // A different From choice can change Cc when a Sent copy
+            // appears or disappears, even if the default envelope matches.
+            sent,
             files,
             envelope,
         ))?);

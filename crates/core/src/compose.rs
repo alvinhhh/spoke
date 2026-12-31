@@ -217,7 +217,7 @@ fn reader_target(
     // Reply and Reply all have identical To. Only Reply all can add Cc,
     // and reply_recipients never takes those addresses from Bcc.
     let (to, cc) = reply_recipients(m, mail, &sender, sent, true)?;
-    let version = m.compose_version(mail, files, (&sender, &to, &cc))?;
+    let version = m.compose_version(mail, files, sent, (&sender, &to, &cc))?;
     Ok((version, !cc.is_empty()))
 }
 

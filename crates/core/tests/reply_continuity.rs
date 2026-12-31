@@ -558,6 +558,80 @@ fn reader_source_stays_on_screen_while_another_person_replies() {
 }
 
 #[test]
+fn a_saved_reply_all_keeps_its_recipients_when_gmail_changes_authorship() {
+    use spoke_core::model::{Account, Provider};
+    let dir = tempfile::tempdir().unwrap();
+    let primary = "alex@northwind.example";
+    let shared = "studio@northwind.example";
+    let to = "lee@paper.example";
+    let peer = "maya@paper.example";
+    let mut store = Store::open(dir.path(), &KEY).unwrap();
+    store
+        .register(Account {
+            id: "work".into(),
+            provider: Provider::Gmail,
+            email: primary.into(),
+            name: "Alex".into(),
+            aliases: vec![],
+            signature: String::new(),
+            sample: false,
+        })
+        .unwrap();
+    store
+        .mailbox("work")
+        .unwrap()
+        .set_gmail_senders(primary, vec![shared.into()], 100)
+        .unwrap();
+    drop(store);
+    let mut mail = Message {
+        account_id: "work".into(),
+        id: "paper".into(),
+        thread_id: "quote".into(),
+        from: shared.into(),
+        to: vec![to.into()],
+        cc: vec![shared.into(), peer.into()],
+        reply_to: to.into(),
+        subject: "Pricing".into(),
+        body: "Is the quote current?".into(),
+        at: 10,
+        folder: "inbox".into(),
+        labels: vec!["SENT".into()],
+        ..Default::default()
+    };
+    add_message(&dir, mail.clone());
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    let (_, source) = displayed_quote(&app);
+    let mut request = begin("quote", "replyAll");
+    request["sender"] = json!(primary);
+    request["expectedSource"] = source.clone();
+    let mut draft = fresh(&app, &request);
+    assert_eq!(draft["cc"], peer);
+    draft["body"] = json!("Please see the attached quote.");
+    run(&app, json!({"op":"save","draft":draft}));
+    drop(app);
+
+    mail.labels.push("STARRED".into());
+    add_message(&dir, mail.clone());
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    assert_eq!(displayed_quote(&app).1, source);
+    drop(app);
+
+    // Automatic addressing is unchanged, but using the primary sender
+    // would now put the shared address in Cc.
+    mail.labels.retain(|label| label != "SENT");
+    add_message(&dir, mail);
+    let app = Engine::open(dir.path(), &KEY).unwrap();
+    assert_source_changed(&app, &source);
+    assert!(matches!(
+        call(&app, request.clone()),
+        Err(Error::ReplyTargetChanged)
+    ));
+    assert_eq!(run(&app, json!({"op":"drafts"})), json!([draft]));
+    request["expectedSource"] = displayed_quote(&app).1;
+    resumes(&app, &request, &draft, true);
+}
+
+#[test]
 fn reader_source_changes_with_the_address_text_or_file_but_not_with_flags() {
     let (dir, app) = sample();
     let (mut mail, initial) = displayed_quote(&app);

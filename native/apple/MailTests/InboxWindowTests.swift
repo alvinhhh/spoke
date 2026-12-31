@@ -5475,6 +5475,54 @@ final class InboxWindowTests: XCTestCase {
         await mail.engine?.shutdown()
     }
 
+    func testSignInFromTheChooserKeepsTheCurrentInbox() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        var presentations = 0
+        mail.useTestAccountHost(AccountHost(vault: .unavailable, client: { provider in
+            guard provider == .graph else { throw MailFailure(code: "registration") }
+            return "local-test"
+        }, presenter: {
+            presentations += 1
+            throw MailFailure(code: "signInWindow")
+        }))
+        mail.accounts = mail.accounts.enumerated().map { index, account in
+            MailAccount(id: account.id, provider: index == 0 ? .graph : .gmail,
+                        email: account.email, name: index == 0 ? "Work" : "Personal",
+                        aliases: [], signature: "", sample: false)
+        }
+        let outlook = try XCTUnwrap(mail.accounts.first)
+        let gmail = try XCTUnwrap(mail.accounts.dropFirst().first)
+        mail.chooseAccount(gmail.id)
+        try await ready { mail.accountId == gmail.id && !mail.fetching && !mail.rows.isEmpty }
+        mail.syncFailed(outlook, MailFailure(code: "unauthorized"))
+        var controls: [String: CGRect] = [:]
+        let window = accountWindow(mail, size: CGSize(width: 320, height: 300)) { controls = $0 }
+        defer { window.close() }
+        try await ready { controls["sidebar.renew.1"]?.isEmpty == false }
+        try press("\u{F700}", code: 126, flags: [.function, .numericPad], in: window)
+        try press("\u{F703}", code: 124, flags: [.function, .numericPad], in: window)
+        try await record(window, "account-reconnect-key")
+        mail.syncSucceeded(outlook, ProviderResult(more: false, changed: 0, incomplete: false))
+        try await ready { controls["sidebar.renew.1"] == nil && controls["sidebar.refresh.1"] != nil }
+        try press("\r", code: 36, in: window)
+        XCTAssertEqual(mail.accountId, gmail.id, "A recovered sign-in must not turn Return into a mailbox switch")
+        XCTAssertEqual(presentations, 0)
+        mail.syncFailed(outlook, MailFailure(code: "unauthorized"))
+        try await ready { controls["sidebar.renew.1"]?.isEmpty == false }
+        let button = try XCTUnwrap(controls["sidebar.renew.1"])
+        XCTAssertTrue(try XCTUnwrap(controls["sidebar.account.1"]).contains(button))
+        XCTAssertNil(controls["sidebar.refresh.1"])
+        XCTAssertNil(controls["sidebar.renew.2"])
+        try await record(window, "account-reconnect")
+        try window.clickContent(button.minX + 3, button.midY)
+        try await ready(waitingFor: "only Outlook attempted sign-in") { presentations == 1 && !mail.signingIn }
+        XCTAssertEqual(mail.accountId, gmail.id)
+        XCTAssertNotNil(mail.syncIssues[outlook.id])
+        await mail.engine?.shutdown()
+    }
+
     func testRefreshingFromTheChooserKeepsTheCurrentInbox() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

@@ -169,13 +169,24 @@ struct MobileAccountChoices: View {
         VStack(spacing: 2) {
             choice(nil)
             ForEach(model.accounts) { account in
-                choice(account)
+                let renew = model.canRenewInbox(account)
+                choice(account, reconnect: renew)
+                if renew {
+                    Button { model.renewInbox(account) } label: {
+                        Label("Sign in again", systemImage: "person.crop.circle.badge.checkmark")
+                            .font(.subheadline.weight(.medium))
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .padding(.horizontal, 10)
+                    .accessibilityLabel(Text(verbatim: "Sign in again to \(account.email)"))
+                }
             }
         }
         .padding(8)
     }
 
-    private func choice(_ account: MailAccount?) -> some View {
+    private func choice(_ account: MailAccount?, reconnect: Bool = false) -> some View {
         let selected = model.accountId == account?.id
         let name = MobileAccountName(account, in: model)
         let status = model.accountChoiceStatus(account)
@@ -188,7 +199,8 @@ struct MobileAccountChoices: View {
                 AccountBadge(account: account)
                     .opacity(status.checking ? 0 : 1)
                     .overlay { if status.checking { ProgressView().controlSize(.small) } }
-                AccountChoiceLabel(title: name.title, address: name.address, status: status)
+                AccountChoiceLabel(title: name.title, address: name.address, status: status,
+                                   showsRecovery: reconnect)
                     .font(.subheadline.weight(.semibold))
             }
             .padding(.trailing, stacked ? 0 : 28)

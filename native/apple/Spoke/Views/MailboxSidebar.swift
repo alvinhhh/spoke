@@ -377,10 +377,11 @@ private struct DesktopAccountMark: View {
 
 struct DesktopAccountChooser: View {
     private enum Target: Hashable {
-        case account(String?), refresh(String), manage
+        case account(String?), refresh(String), renew(MailAccount), manage
 
         var row: Self {
             if case .refresh(let id) = self { return .account(id) }
+            if case .renew(let account) = self { return .account(account.id) }
             return self
         }
     }
@@ -407,7 +408,7 @@ struct DesktopAccountChooser: View {
         .frame(width: 320)
         .frame(maxHeight: 400)
         .presentationBackground(MailColor.raised)
-        .onChange(of: model.accounts.map(\.id)) { cursor = nil }
+        .onChange(of: model.accounts) { cursor = nil }
         .onExitCommand { dismiss() }
         .accessibilityAction(.escape) { dismiss() }
     }
@@ -423,12 +424,15 @@ struct DesktopAccountChooser: View {
             ForEach(Array(model.accounts.enumerated()), id: \.element.id) { index, account in
                 let title = accountTitle(account, label: names[account.id])
                 let active = hovered == account.id || cursor?.row == .account(account.id)
-                row(.account(account.id), title: title, account: account) {
+                let reconnect = model.canRenewInbox(account)
+                row(.account(account.id), title: title, account: account, reconnect: reconnect) {
                     DesktopAccountMark(account: account, mark: marks[account.id] ?? title.prefix(1).uppercased())
                 }
                 .desktopIdentifier("sidebar.account.\(index + 1)")
                 .overlay(alignment: .trailing) {
-                    if !account.sample {
+                    if reconnect {
+                        renewButton(account, index: index)
+                    } else if !account.sample {
                         refreshButton(account, index: index, active: active)
                     }
                 }
@@ -437,7 +441,9 @@ struct DesktopAccountChooser: View {
                     else if hovered == account.id { hovered = nil }
                 }
                 .accessibilityActions {
-                    if model.canRefresh(account) {
+                    if reconnect {
+                        Button("Sign in again") { activate(.renew(account)) }
+                    } else if model.canRefresh(account) {
                         Button("Refresh") { model.refresh(only: [account.id]) }
                     }
                 }
@@ -453,6 +459,30 @@ struct DesktopAccountChooser: View {
         .focusable(interactions: .edit)
         .focusEffectDisabled()
         .onKeyPress(phases: [.down, .repeat]) { press($0) }
+    }
+
+    private func renewButton(_ account: MailAccount, index: Int) -> some View {
+        Button { activate(.renew(account)) } label: {
+            Text("Sign in")
+                .font(.system(size: 12, weight: .semibold))
+                .frame(width: 54, height: 28)
+                .contentShape(Rectangle())
+        }
+            .buttonStyle(QuietButton())
+            .foregroundStyle(MailColor.accent)
+            .overlay {
+                if cursor == .renew(account) {
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(contrast == .increased ? MailColor.ink : MailColor.focus,
+                                      lineWidth: contrast == .increased ? 2 : 1)
+                        .allowsHitTesting(false)
+                }
+            }
+            .accessibilityLabel(Text(verbatim: "Sign in again to \(account.email)"))
+            .help(Text(verbatim: "Sign in again to \(account.email)"))
+            .desktopIdentifier("sidebar.renew.\(index + 1)")
+            .focusable(false)
+            .padding(.trailing, 5)
     }
 
     private func refreshButton(_ account: MailAccount, index: Int, active: Bool) -> some View {
@@ -496,7 +526,7 @@ struct DesktopAccountChooser: View {
     }
 
     private func row(_ target: Target, title: String, account: MailAccount? = nil,
-                     @ViewBuilder mark: () -> some View) -> some View {
+                     reconnect: Bool = false, @ViewBuilder mark: () -> some View) -> some View {
         let selected = target == current
         let address = account?.email ?? ""
         let showAddress = !address.isEmpty && address != title
@@ -505,17 +535,18 @@ struct DesktopAccountChooser: View {
         return Button { activate(target) } label: {
             HStack(spacing: 10) {
                 mark()
-                AccountChoiceLabel(title: title, address: showAddress ? address : nil, status: status)
+                AccountChoiceLabel(title: title, address: showAddress ? address : nil, status: status,
+                                   showsRecovery: reconnect)
                     .font(.system(size: 13, weight: target == .manage ? .medium : .semibold))
                 Image(systemName: "checkmark").font(.system(size: 13, weight: .bold))
                     .foregroundStyle(MailColor.accent).opacity(selected ? 1 : 0)
                     .accessibilityHidden(true)
             }
             .padding(.horizontal, 10).padding(.vertical, 7)
-            .padding(.trailing, account?.sample == false ? 24 : 0)
+            .padding(.trailing, reconnect ? 58 : (account?.sample == false ? 24 : 0))
         }
         .buttonStyle(SidebarButton(radius: 8))
-        .background((cursor ?? current).row == target ? MailColor.wash : Color.clear, in: shape)
+        .background(selected ? MailColor.wash : Color.clear, in: shape)
         .focusable(false)
         .overlay {
             if cursor == target {
@@ -536,19 +567,27 @@ struct DesktopAccountChooser: View {
         let start = cursor ?? current
         switch event.key {
         case .leftArrow:
-            guard case .refresh = start else { return .ignored }
+            guard start != start.row else { return .ignored }
             cursor = start.row
         case .rightArrow:
             guard case .account(let id?) = start,
                   let account = model.accounts.first(where: { $0.id == id }),
                   model.canRefresh(account) else { return .ignored }
-            cursor = .refresh(id)
+            cursor = model.canRenewInbox(account) ? .renew(account) : .refresh(id)
         case .upArrow, .downArrow, .tab:
             var targets: [Target] = [.account(nil)]
             for account in model.accounts {
                 targets.append(.account(account.id))
-                if event.key == .tab, start == .refresh(account.id) || model.canRefresh(account) {
-                    targets.append(.refresh(account.id))
+                if event.key == .tab {
+                    // A background check can replace Sign in with Refresh. Retain
+                    // the old cursor's position until the user moves it.
+                    if start != start.row && start.row == .account(account.id) {
+                        targets.append(start)
+                    } else if model.canRenewInbox(account) {
+                        targets.append(.renew(account))
+                    } else if model.canRefresh(account) {
+                        targets.append(.refresh(account.id))
+                    }
                 }
             }
             targets.append(.manage)
@@ -569,9 +608,13 @@ struct DesktopAccountChooser: View {
 
     private func activate(_ target: Target) {
         switch target {
+        case .renew(let account):
+            guard model.canRenewInbox(account) else { return }
+            dismiss()
+            model.renewInbox(account)
         case .refresh(let id):
             guard let account = model.accounts.first(where: { $0.id == id }),
-                  model.canRefresh(account) else { return }
+                  model.canRefresh(account), !model.canRenewInbox(account) else { return }
             model.refresh(only: [id])
         case .account(let id):
             guard model.canChooseAccount else { return }

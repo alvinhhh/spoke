@@ -155,6 +155,7 @@ final class Workspace {
                     $0.email == previous.email && $0.sample == previous.sample
                 }) {
                     lastChecks.removeValue(forKey: previous.id)
+                    syncIssues.removeValue(forKey: previous.id)
                 }
                 #if os(macOS)
                 queryBeforeSuggestion = nil
@@ -369,11 +370,20 @@ final class Workspace {
 
     var syncing = false
     private var refreshingMailboxes = Set<String>()
-    private var requestedMailboxes = [String: String]()
+    private struct RefreshTarget: Equatable {
+        let email: String
+        let provider: MailProvider
+
+        init(_ account: MailAccount) {
+            email = account.email
+            provider = account.provider
+        }
+    }
+    private var requestedMailboxes = [String: RefreshTarget]()
 
     func checkingInbox(_ account: MailAccount) -> Bool {
         !account.sample && isCurrent(account) &&
-            (refreshingMailboxes.contains(account.id) || requestedMailboxes[account.id] == account.email)
+            (refreshingMailboxes.contains(account.id) || requestedMailboxes[account.id] == RefreshTarget(account))
     }
 
     func canRefresh(_ account: MailAccount) -> Bool {
@@ -386,7 +396,7 @@ final class Workspace {
         let requests = requestedMailboxes
         requestedMailboxes.removeAll()
         return Set(accounts.compactMap { account in
-            requests[account.id] == account.email && canRefresh(account) ? account.id : nil
+            requests[account.id] == RefreshTarget(account) && canRefresh(account) ? account.id : nil
         })
     }
 
@@ -498,6 +508,8 @@ final class Workspace {
         let scope: UInt64
     }
     private(set) var draftLocation: DraftLocation?
+    enum OutboxLoad: Equatable { case loading, loaded, failed }
+    private(set) var outboxLoad: OutboxLoad = .loading
     private(set) var outboxThread: MailKey?
     private var requestedTimeTicket: String?
     var visibleOutbox: [MailQueue] {
@@ -513,6 +525,10 @@ final class Workspace {
             guard oldValue != sheet else { return }
             invalidateDraftVisit()
             sheetGeneration &+= 1
+            if sheet == .outbox {
+                outboxLoad = .loading
+                sideGeneration &+= 1
+            }
             if sheet != .drafts { draftLocation = nil }
             if sheet != .accounts { syncSettingsAccount = nil }
             if sheet == nil { offerSendNotice() }
@@ -1070,9 +1086,24 @@ final class Workspace {
         reload()
     }
 
+    func useTestAccountHost(_ host: AccountHost) {
+        access = AccountAccess(host: host)
+    }
     #endif
 
-    func signIn(_ provider: MailProvider, existing: MailAccount? = nil, loginHint: String? = nil) {
+    func canRenewInbox(_ account: MailAccount) -> Bool {
+        guard !isDemo, sheet == nil, canChooseAccount, !account.provider.isStandard,
+              canRefresh(account), accountChoiceStatus(account).needsSignIn else { return false }
+        return access.offersSignIn(account.provider)
+    }
+
+    func renewInbox(_ account: MailAccount) {
+        guard canRenewInbox(account) else { return }
+        signIn(account.provider, existing: account, keepInbox: true)
+    }
+
+    func signIn(_ provider: MailProvider, existing: MailAccount? = nil, loginHint: String? = nil,
+                keepInbox: Bool = false) {
         guard !isDemo, let engine, !working else { return }
         if provider.isStandard {
             serverAccount = existing
@@ -1085,10 +1116,19 @@ final class Workspace {
             defer { working = false; signingIn = false }
             do {
                 let account = try await access.connect(provider, engine: engine, existing: existing, loginHint: loginHint)
+                guard self.engine === engine else { return }
                 try await loadAccounts()
-                sheet = nil
-                navigate(.inbox, account: account.id)
-                refresh()
+                guard self.engine === engine else { return }
+                if keepInbox, let existing {
+                    // Reauthorizing another inbox must leave the current view and search alone.
+                    guard existing.id == account.id, existing.provider == account.provider,
+                          isCurrent(account), !account.sample else { throw MailFailure(code: "wrongAccount") }
+                    refresh(only: [account.id])
+                } else {
+                    sheet = nil
+                    navigate(.inbox, account: account.id)
+                    refresh()
+                }
             } catch let error as MailFailure where error.code == "addressChanged" {
                 do {
                     try await loadAccounts()
@@ -2598,10 +2638,19 @@ extension Workspace {
         try await loadSideLists(atLaunch: false, readOverview: { try await $0.call($1) }, readPage: readPage)
     }
 
-    private func loadSideLists(
+    func refreshOutbox() async {
+        guard sheet == .outbox, !Task.isCancelled else { return }
+        outboxLoad = .loading
+        try? await loadSideLists()
+    }
+
+    func loadSideLists(
         atLaunch: Bool, readOverview: OverviewRead, readPage: DraftPageRead = { try await $0.call($1) }
     ) async throws {
-        guard let engine else { return }
+        guard let engine else {
+            if sheet == .outbox { outboxLoad = .failed }
+            return
+        }
         let scope = accountId
         let mailbox = listAccount
         let previews = showingExcerpts
@@ -2609,7 +2658,14 @@ extension Workspace {
         sideGeneration += 1
         let generation = sideGeneration
         draftLoadGeneration = generation
-        defer { if draftLoadGeneration == generation { draftLoadGeneration = nil } }
+        var applied = false
+        defer {
+            if draftLoadGeneration == generation { draftLoadGeneration = nil }
+            // Only the latest snapshot can establish that a queue is empty.
+            if sheet == .outbox, generation == sideGeneration {
+                outboxLoad = applied ? .loaded : .failed
+            }
+        }
         func current() -> Bool {
             engine === self.engine && scope == accountId && mailbox == listAccount && previews == showingExcerpts
                 && accounts.map(\.id) == all && generation == sideGeneration
@@ -2649,6 +2705,7 @@ extension Workspace {
             more = page.more
         }
         guard Set(rows.map(\.key)).count == rows.count else { throw MailFailure(code: "conflict") }
+        if sheet == .outbox { try Task.checkCancellation() }
         if rows != drafts { drafts = rows }
         let canLoadMore = more && rows.count <= Self.maxDraftOffset
         if moreDrafts != canLoadMore { moreDrafts = canLoadMore }
@@ -2656,6 +2713,7 @@ extension Workspace {
         let queued = overview.outbox.sorted { $0.due < $1.due }
         if queued != outbox { outbox = queued }
         savedSearches = scope == nil ? [:] : overview.searches
+        applied = true
     }
 
     func nextDrafts() async throws {
@@ -2889,9 +2947,14 @@ extension Workspace {
             }
             syncTask = nil
             pullingForAlerts = false
-            if refreshNext {
-                refreshNext = false
+            let requested = takeMailboxRequests()
+            let all = refreshNext
+            refreshNext = false
+            guard self.engine === engine else { return }
+            if all {
                 refresh(except: pausedByProvider())
+            } else if !requested.isEmpty {
+                refresh(only: requested)
             } else { checkAlerts() }
         }
     }
@@ -2904,7 +2967,9 @@ extension Workspace {
     }
 
     private func isCurrent(_ account: MailAccount) -> Bool {
-        accounts.contains { $0.id == account.id && $0.email == account.email }
+        accounts.contains {
+            $0.id == account.id && $0.email == account.email && $0.provider == account.provider && $0.sample == account.sample
+        }
     }
 
     func syncSucceeded(_ account: MailAccount, _ data: ProviderResult, now: Date = .now) {
@@ -3061,23 +3126,20 @@ extension Workspace {
         }
     ) {
         guard let engine, !removingAccount, !changingAddress else { return }
-        if pullingForAlerts {
-            // Someone is back. Don't make their mail wait for this.
-            refreshNext = true
-            syncTask?.cancel()
-            return
-        }
         if syncTask != nil {
             guard !background else { return }
             if let requested {
-                // An unrelated login may stall a whole pass. Wake its event loop
-                // without requesting another pass over the other mailboxes.
+                // Interrupt an alert check without turning a single-account
+                // refresh into a send and receive pass for every mailbox.
                 let idle = accounts.filter { requested.contains($0.id) && canRefresh($0) }
-                if !idle.isEmpty {
-                    let wake = requestedMailboxes.isEmpty && pendingRefresh == nil
-                    for account in idle { requestedMailboxes[account.id] = account.email }
-                    if wake { refreshEvents?.yield(.check) }
-                }
+                guard !idle.isEmpty else { return }
+                let wake = requestedMailboxes.isEmpty && pendingRefresh == nil
+                for account in idle { requestedMailboxes[account.id] = RefreshTarget(account) }
+                if pullingForAlerts { syncTask?.cancel() }
+                else if wake { refreshEvents?.yield(.check) }
+            } else if pullingForAlerts {
+                refreshNext = true
+                syncTask?.cancel()
             } else {
                 enqueue(.request(paused))
             }

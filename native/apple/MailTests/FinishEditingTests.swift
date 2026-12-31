@@ -64,6 +64,120 @@ final class FinishEditingTests: XCTestCase {
             .init(op: "save", draft: other, expectedRevision: known), lane: .write)
     }
 
+    // MARK: Outbox
+
+    func testEmptyOutboxRequiresAReadOnEveryVisitAndAfterFailure() async throws {
+        try await withMail { mail, _ in
+            mail.sheet = .outbox
+            XCTAssertEqual(mail.outboxPlaceholder, .loading)
+            await mail.refreshOutbox()
+            XCTAssertEqual(mail.outboxPlaceholder, .loaded)
+
+            mail.sheet = nil
+            mail.sheet = .outbox
+            XCTAssertEqual(mail.outboxPlaceholder, .loading)
+            do {
+                try await mail.loadSideLists(atLaunch: false, readOverview: { _, _ in
+                    XCTAssertEqual(mail.outboxPlaceholder, .loading)
+                    throw MailFailure(code: "storage")
+                })
+                XCTFail("Expected the overview read to fail")
+            } catch let error as MailFailure { XCTAssertEqual(error.code, "storage") }
+            XCTAssertEqual(mail.outboxPlaceholder, .failed)
+            await mail.refreshOutbox()
+            XCTAssertEqual(mail.outboxPlaceholder, .loaded)
+        }
+    }
+
+    func testReplyOutboxKeepsCachedRowsAndChecksOnlyTheVisibleThread() async throws {
+        try await withMail { mail, _ in
+            let key = try XCTUnwrap(mail.selection)
+            let reply = MailQueue(draftId: "reply", accountId: key.accountId, subject: "Proofs",
+                                  state: "queued", ticket: "reply", due: 1234, threadId: key.threadId)
+            let other = MailQueue(draftId: "other", accountId: key.accountId, subject: "Quote",
+                                  state: "queued", ticket: "other", due: 1235, threadId: "unrelated")
+            mail.outbox = [reply, other]
+            mail.showReplyOutbox(key)
+            XCTAssertEqual(mail.outboxThread, key)
+            XCTAssertFalse(mail.showingSavedOutbox)
+            XCTAssertNil(mail.outboxPlaceholder)
+            mail.outbox = [other]
+            XCTAssertEqual(mail.outboxPlaceholder, .loading)
+            mail.outbox = [reply, other]
+            try? await mail.loadSideLists(atLaunch: false, readOverview: { _, _ in
+                throw MailFailure(code: "storage")
+            })
+            XCTAssertEqual(mail.outboxLoad, .failed)
+            XCTAssertTrue(mail.showingSavedOutbox)
+            XCTAssertNil(mail.outboxPlaceholder)
+            XCTAssertEqual(mail.visibleOutbox, [reply])
+            mail.outbox = [other]
+            XCTAssertEqual(mail.outboxPlaceholder, .failed)
+            XCTAssertFalse(mail.showingSavedOutbox)
+            await mail.refreshOutbox()
+            XCTAssertEqual(mail.outboxPlaceholder, .loaded)
+            XCTAssertFalse(mail.showingSavedOutbox)
+        }
+    }
+
+    func testCancelledOutboxReadCannotConfirmAnEmptySnapshot() async throws {
+        try await withMail { mail, _ in
+            mail.sheet = .outbox
+            let read = Task { @MainActor in
+                try await mail.loadSideLists(atLaunch: false, readOverview: { engine, request in
+                    let snapshot: MailboxOverview = try await engine.call(request)
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    return snapshot
+                })
+            }
+            do {
+                try await read.value
+                XCTFail("Expected cancellation before applying the overview")
+            } catch is CancellationError {}
+            XCTAssertEqual(mail.outboxPlaceholder, .failed)
+            await mail.refreshOutbox()
+            XCTAssertEqual(mail.outboxPlaceholder, .loaded)
+        }
+    }
+
+    func testOnlyTheWinningSideListReadCanSettleOutbox() async throws {
+        try await withMail { mail, _ in
+            mail.sheet = .outbox
+            var pending = false
+            var release = false
+            let first = Task { @MainActor in
+                try await mail.loadSideLists(atLaunch: false, readOverview: { engine, request in
+                    let snapshot: MailboxOverview = try await engine.call(request)
+                    pending = true
+                    await self.wait { release }
+                    return snapshot
+                })
+            }
+            await wait { pending }
+            do {
+                try await mail.loadSideLists(atLaunch: false, readOverview: { _, _ in
+                    release = true
+                    try await first.value
+                    XCTAssertEqual(mail.outboxPlaceholder, .loading)
+                    throw MailFailure(code: "storage")
+                })
+                XCTFail("Expected the winning read to fail")
+            } catch let error as MailFailure { XCTAssertEqual(error.code, "storage") }
+            XCTAssertEqual(mail.outboxPlaceholder, .failed)
+
+            // A late error must also leave a newer successful refresh intact.
+            do {
+                try await mail.loadSideLists(atLaunch: false, readOverview: { _, _ in
+                    try await mail.loadSideLists()
+                    XCTAssertEqual(mail.outboxPlaceholder, .loaded)
+                    throw MailFailure(code: "storage")
+                })
+                XCTFail("Expected the superseded read to throw")
+            } catch let error as MailFailure { XCTAssertEqual(error.code, "storage") }
+            XCTAssertEqual(mail.outboxPlaceholder, .loaded)
+        }
+    }
+
     // MARK: Finishing
 
     func testSenderDirectoryRequiresOneMailboxAndOneCopyOfEachAddress() throws {

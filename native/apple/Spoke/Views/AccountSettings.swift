@@ -17,20 +17,23 @@ struct AccountChoiceStatus {
     let warning: String?
     let spoken: String
     let checking: Bool
+    let retrying: Bool
+    let needsSignIn: Bool
 
     init(check: MailStatus.Check? = nil, issue: String? = nil, checking: Bool = false, at now: Date = .now) {
         self.checking = checking
+        retrying = checking && issue == MailFailure(code: "offline").errorDescription
         checked = check?.inbox == true ? check?.note(at: now) : nil
+        needsSignIn = issue == MailFailure(code: "unauthorized").errorDescription || issue == "Sign in again to resume syncing."
         switch issue {
         case nil: warning = nil
-        case MailFailure(code: "offline").errorDescription: warning = "Offline"
-        case MailFailure(code: "unauthorized").errorDescription, "Sign in again to resume syncing.":
-            warning = "Sign in again"
+        case MailFailure(code: "offline").errorDescription: warning = retrying ? nil : "Offline"
+        case _ where needsSignIn: warning = "Sign in again"
         case MailFailure(code: "rateLimited").errorDescription: warning = "Refresh paused"
         case "Review the address change.": warning = "Review address"
         default: warning = "Check account"
         }
-        spoken = [checking ? "Checking inbox." : nil, issue, checked].compactMap { $0 }.joined(separator: " ")
+        spoken = [checking ? "Checking inbox." : nil, retrying ? nil : issue, checked].compactMap { $0 }.joined(separator: " ")
     }
 }
 
@@ -39,6 +42,7 @@ struct AccountChoiceLabel: View {
     let title: String
     let address: String?
     let status: AccountChoiceStatus
+    var showsRecovery = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -66,10 +70,13 @@ struct AccountChoiceLabel: View {
                     #endif
                     .foregroundStyle(contrast == .increased ? MailColor.ink : MailColor.muted)
             }
-            if let warning = status.warning {
+            if status.retrying {
+                Label("Checking…", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.caption).foregroundStyle(MailColor.accent)
+            } else if let warning = status.warning {
                 HStack(alignment: .firstTextBaseline, spacing: 4) {
                     Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(MailColor.flag)
-                    Text(verbatim: warning).foregroundStyle(MailColor.ink)
+                    Text(verbatim: showsRecovery ? "Sign-in expired" : warning).foregroundStyle(MailColor.ink)
                 }
                 .font(.caption)
             }

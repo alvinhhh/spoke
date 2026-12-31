@@ -111,6 +111,14 @@ final class AccountSettingsTests: XCTestCase {
         XCTAssertEqual(value.warning, "Offline")
         XCTAssertTrue(value.spoken.contains(try XCTUnwrap(value.checked)))
         XCTAssertTrue(value.spoken.contains(issue))
+        let retry = AccountChoiceStatus(check: inbox, issue: issue, checking: true, at: now)
+        XCTAssertTrue(retry.retrying)
+        XCTAssertNil(retry.warning)
+        XCTAssertFalse(retry.spoken.contains(issue))
+        XCTAssertTrue(retry.spoken.contains("Checking inbox"))
+        XCTAssertEqual(retry.checked, value.checked)
+        XCTAssertFalse(AccountChoiceStatus(check: inbox, checking: true, at: now).retrying)
+        XCTAssertEqual(AccountChoiceStatus(issue: "Sign in again to resume syncing.", checking: true).warning, "Sign in again")
         XCTAssertNil(AccountChoiceStatus(check: inbox, at: now.addingTimeInterval(-120)).checked)
         XCTAssertNil(AccountChoiceStatus(check: .init(date: now, inbox: false), at: now).checked)
     }
@@ -160,6 +168,45 @@ final class AccountSettingsTests: XCTestCase {
                                  (account(sample: true), offer()), (account(provider: .imap), offer())] {
             XCTAssertEqual(AccountAttention.summary(for: account, offer: offer, issue: issue, status: nil, now: now), issue)
         }
+    }
+
+    @MainActor
+    func testOnlyTheUnchangedExpiredAccountOffersSignInInTheSwitcher() {
+        let mail = Workspace()
+        let personal = account("home")
+        let work = account("work", provider: .graph)
+        let sample = account("demo", sample: true)
+        let server = account("server", provider: .imap)
+        mail.accounts = [personal, work, sample, server]
+        mail.loading = false
+        mail.connected = true
+        mail.accountId = personal.id
+        mail.useTestAccountHost(AccountHost(vault: .unavailable, client: { provider in
+            guard provider == .graph else { throw MailFailure(code: "registration") }
+            return "local-test"
+        }, presenter: { throw MailFailure(code: "signInWindow") }))
+        func offered(_ row: MailAccount) -> Bool { mail.canRenewInbox(row) }
+        XCTAssertFalse(offered(work))
+        mail.syncFailed(work, MailFailure(code: "offline"))
+        XCTAssertFalse(offered(work))
+        for row in [work, sample, server] { mail.syncFailed(row, MailFailure(code: "unauthorized")) }
+        XCTAssertTrue(offered(work))
+        mail.syncFailed(personal, MailFailure(code: "unauthorized"))
+        XCTAssertFalse(offered(personal))
+        XCTAssertFalse(offered(sample))
+        XCTAssertFalse(offered(server))
+        mail.signingIn = true
+        XCTAssertFalse(offered(work))
+        mail.signingIn = false
+        let replacement = MailAccount(id: work.id, provider: work.provider, email: "new@example.test",
+                                      name: "New", aliases: [], signature: "", sample: false)
+        mail.accounts = [personal, replacement]
+        XCTAssertFalse(offered(work))
+        XCTAssertFalse(offered(replacement))
+        mail.renewInbox(work)
+        XCTAssertFalse(mail.signingIn)
+        XCTAssertEqual(mail.accountId, personal.id)
+        XCTAssertNil(mail.syncIssues[work.id])
     }
 
     func testOnlyConfiguredBrowserSignInsAreOffered() {

@@ -785,6 +785,31 @@ final class SendUndoNavigationTests: XCTestCase {
         }
     }
 
+    func testCheckingOnlyOutlookDuringAReminderDoesNotRefreshGmail() async throws {
+        let (sample, engine) = try await inbox()
+        // A demo workspace has no credential store. An attempted refresh
+        // leaves a local failure for exactly the accounts it tried.
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let mail = Workspace(demoPreferences: defaults)
+        mail.engine = engine
+        mail.accounts = sample.accounts.map {
+            MailAccount(id: $0.id, provider: $0.id == "work" ? .gmail : .graph,
+                        email: $0.email, name: $0.name, aliases: [], signature: "", sample: false)
+        }
+        let outlook = try XCTUnwrap(mail.accounts.first { $0.id == "personal" })
+        let gmail = try XCTUnwrap(mail.accounts.first { $0.id == "work" })
+        mail.syncsForAlerts = true
+        XCTAssertEqual(mail.freshen(due: [gmail.id], shown: []), [gmail.id])
+        mail.refresh(only: [outlook.id])
+        XCTAssertTrue(mail.checkingInbox(outlook))
+        XCTAssertFalse(mail.checkingInbox(gmail))
+        try await ready { !mail.syncing && mail.syncIssues[outlook.id] != nil }
+        XCTAssertNil(mail.syncIssues[gmail.id])
+        XCTAssertFalse(mail.checkingInbox(outlook))
+    }
+
     func testManualOutlookRefreshDoesNotWaitForOtherSignIns() async throws {
         let (mail, _) = try await inbox()
         mail.accounts = mail.accounts.map {

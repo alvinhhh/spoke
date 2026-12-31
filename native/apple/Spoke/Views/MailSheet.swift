@@ -71,6 +71,16 @@ private extension View {
     }
 }
 
+extension Workspace {
+    var outboxPlaceholder: OutboxLoad? {
+        visibleOutbox.isEmpty ? outboxLoad : nil
+    }
+
+    var showingSavedOutbox: Bool {
+        outboxLoad == .failed && !visibleOutbox.isEmpty
+    }
+}
+
 struct MailSheet: View {
     #if os(macOS) && SPOKE_TEST_HOST
     @Environment(\.sheetControlBounds) private var sheetControlBounds
@@ -163,16 +173,10 @@ struct MailSheet: View {
     @State private var busyTicket: String?
     @State private var editingTime: MailQueue?
     @State private var timeProblem: String?
-    @State private var queueFailed = false
-
-    private func refreshQueue() async {
-        queueFailed = false
-        do { try await model.loadSideLists() }
-        catch { if !Task.isCancelled { queueFailed = true } }
-    }
+    @State private var queueAttempt = 0
 
     private var outboxHeight: CGFloat? {
-        guard !model.visibleOutbox.isEmpty, !queueFailed else { return 265 }
+        guard !model.visibleOutbox.isEmpty else { return 265 }
         #if os(macOS)
         // A single row determines the size, including a wrapping subject or inline time editor.
         if model.visibleOutbox.count == 1 { return nil }
@@ -191,20 +195,26 @@ struct MailSheet: View {
 
     private var queue: some View {
         SheetFrame(queueTitle, idealHeight: outboxHeight, done: close) {
-            if queueFailed {
+            switch model.outboxPlaceholder {
+            case .loading:
+                ProgressView("Loading Outbox")
+            case .failed:
                 ContentUnavailableView {
                     Label("Couldn’t load Outbox", systemImage: "tray.and.arrow.up")
                 } actions: {
-                    Button("Try again") { Task { await refreshQueue() } }
+                    Button("Try again") { queueAttempt += 1 }
                 }
-            } else if model.visibleOutbox.isEmpty {
+            case .loaded:
                 ContentUnavailableView(model.outboxThread == nil ? "Outbox is empty" : "No pending replies", systemImage: "tray.and.arrow.up")
-            } else {
+            case nil:
                 // Keep the footer at its natural height. SheetFrame otherwise
                 // gives it half the available space, clipping the send controls.
                 VStack(spacing: 0) {
                     #if os(macOS)
                     if model.visibleOutbox.count == 1, let message = model.visibleOutbox.first {
+                        if model.showingSavedOutbox {
+                            outboxRetry.padding(.horizontal, 19).padding(.top, 12)
+                        }
                         queueRow(message)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.horizontal, 19).padding(.vertical, 14)
@@ -238,9 +248,9 @@ struct MailSheet: View {
                     }
                 }
             }
-        }.task {
+        }.task(id: queueAttempt) {
                 if let item = model.takeTimeChange() { editTime(item) }
-                await refreshQueue()
+                await model.refreshOutbox()
             }
             .onChange(of: model.visibleOutbox) {
                 if let item = editingTime, !model.visibleOutbox.contains(item) {
@@ -260,8 +270,21 @@ struct MailSheet: View {
             }
     }
 
+    private var outboxRetry: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Couldn’t update Outbox. Delivery status may have changed.")
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Try again") { queueAttempt += 1 }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .font(.callout)
+    }
+
     private var queueList: some View {
         List {
+            if model.showingSavedOutbox {
+                outboxRetry.listRowBackground(MailColor.paper)
+            }
             ForEach(model.visibleOutbox) { item in
                 queueRow(item)
                     .listRowInsets(EdgeInsets(top: 14, leading: 19, bottom: 14, trailing: 16))
@@ -452,7 +475,7 @@ struct MailSheet: View {
                             guard model.sheet == .outbox, editingTime == item else { return }
                             editingTime = nil
                             model.show(error)
-                            await refreshQueue()
+                            await model.refreshOutbox()
                         }
                     }
                 }

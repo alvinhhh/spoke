@@ -45,14 +45,7 @@ final class SettingsPaneTests: XCTestCase {
         // Send mouse events straight to the hidden window. SwiftUI may leave
         // its accessibility tree empty in a headless test process.
         func click(_ x: CGFloat, _ y: CGFloat) async throws {
-            content.layoutSubtreeIfNeeded()
-            let point = NSPoint(x: x, y: content.bounds.height - y)
-            for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                let event = try XCTUnwrap(NSEvent.mouseEvent(with: kind, location: point, modifierFlags: [],
-                    timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                    context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
-                window.sendEvent(event)
-            }
+            try window.clickContent(x, y)
             try await Task.sleep(for: .milliseconds(50))
         }
 
@@ -107,12 +100,10 @@ final class SettingsPaneTests: XCTestCase {
         }
         let frame = try XCTUnwrap(action)
         XCTAssertTrue(host.bounds.contains(frame))
-        let point = NSPoint(x: frame.midX, y: host.bounds.height - frame.midY)
-        for kind in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-            let event = try XCTUnwrap(NSEvent.mouseEvent(with: kind, location: point, modifierFlags: [],
-                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
-                context: nil, eventNumber: 1, clickCount: 1, pressure: 1))
-            window.sendEvent(event)
+        try window.clickContent(frame.midX, frame.midY)
+        let opened = ContinuousClock.now.advanced(by: .seconds(1))
+        while mail.sheet == nil && ContinuousClock.now < opened {
+            try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertEqual(mail.sheet, .accounts)
         XCTAssertNil(mail.accountId)

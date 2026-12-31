@@ -98,13 +98,20 @@ struct CoverageNotice: View {
                     .fixedSize()
                     .accessibilityLabel("Accounts needing attention, \(issues.count)")
                 } else if let warning {
-                    Button("Accounts") { model.openSyncSettings(warning) }
-                        .buttonStyle(.borderless)
-                        .fixedSize()
-                        .accessibilityLabel("Account settings for \(warning.account.shortName)")
-                        #if os(macOS)
-                        .desktopIdentifier("mail.syncAccount")
-                        #endif
+                    Button { model.openSyncSettings(warning) } label: {
+                        Text("Accounts").padding(.horizontal, 6).padding(.vertical, 4)
+                    }
+                    #if os(macOS)
+                    .buttonStyle(QuietButton())
+                    #else
+                    .buttonStyle(.borderless)
+                    #endif
+                    .foregroundStyle(MailColor.accent)
+                    .fixedSize()
+                    .accessibilityLabel("Account settings for \(warning.account.shortName)")
+                    #if os(macOS)
+                    .desktopIdentifier("mail.syncAccount")
+                    #endif
                 }
             }
             .font(.callout).foregroundStyle(MailColor.secondary)

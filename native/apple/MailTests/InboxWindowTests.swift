@@ -5885,7 +5885,7 @@ final class InboxWindowTests: XCTestCase {
     }
 }
 
-private extension NSWindow {
+extension NSWindow {
     func clickContent(_ x: CGFloat, _ y: CGFloat, tracksMouse: Bool = false, clickCount: Int = 1) throws {
         let content = try XCTUnwrap(contentView)
         content.layoutSubtreeIfNeeded()

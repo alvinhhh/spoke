@@ -183,6 +183,29 @@ class ComposerSendAndDoneScreenTest {
         assertTrue(fake.operations("queue").isEmpty())
     }
 
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    @Test fun sendLaterShowsTheDeviceAndDelayBeforeChoosingATimeAtLargeText() {
+        RuntimeEnvironment.setFontScale(2f)
+        start()
+        rule.onNodeWithContentDescription("Compose").performClick()
+        tap("alex@northwind.example")
+        rule.onNodeWithText("Send later").assertIsDisplayed().performClick()
+        rule.onNode(hasText("Send later") and isHeading()).assertIsDisplayed()
+        val options = laterTimes(java.time.Instant.ofEpochSecond(host.now()).atZone(java.time.ZoneId.systemDefault()))
+        val first = rule.onNode(hasText(options.first().title) and hasClickAction()).assertIsDisplayed()
+        val choice = first.getUnclippedBoundsInRoot()
+        val note = rule.onNode(hasText("this device", substring = true) and hasText("Android", substring = true))
+            .assert(hasText("offline", substring = true) and hasText("delay", substring = true))
+        val full = note.getUnclippedBoundsInRoot()
+        assertEquals("The full delivery warning must be visible before choosing a time", full, note.getBoundsInRoot())
+        assertTrue(full.bottom <= choice.top)
+        assertEquals(choice, first.getBoundsInRoot())
+        rule.onNode(hasText("Pick a date and time") and hasClickAction()).performScrollTo().assertIsDisplayed()
+        first.performScrollTo().performClick()
+        rule.onNodeWithText("Schedule").assertIsDisplayed()
+        assertTrue(fake.operations("queue").isEmpty() && fake.operations("queueAndDone").isEmpty())
+    }
+
     @Test fun schedulingTheReplyChangesBothActionsAndTheConfirmation() {
         reply("See attached.")
         val due = laterTimes(java.time.Instant.ofEpochSecond(host.now()).atZone(java.time.ZoneId.systemDefault()))

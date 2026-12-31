@@ -79,6 +79,7 @@ internal fun serverNameIssue(name: String, protocol: String): String? {
 /** Mail servers while someone edits them. */
 internal class ServerForm(initial: MailServerSettings, pop3Settings: MailServerSettings? = null) {
     val email = initial.email
+    val startedWithoutServers = initial.incomingHost.isBlank() && initial.smtpHost.isBlank()
     var detailsExpanded by mutableStateOf(false)
     private class Incoming(val provider: Provider, email: String, settings: MailServerSettings?) {
         val host = TextFieldState(settings?.incomingHost.orEmpty())
@@ -767,6 +768,9 @@ private class ServerFocus {
     }, detail = if (expanded) null else form.portSummary(), inset = 0.dp, trailing = {
         Icon(if (expanded) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown, null)
     }) { form.detailsExpanded = !expanded }
+    if (!known && form.startedWithoutServers) {
+        Note("Ask your email provider for the server names, ports, and encryption settings.", Modifier.padding(bottom = 8.dp))
+    }
     if (!expanded && invalidDetail() != null) {
         Note("Open Ports and security to check ports and user names.", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
     }

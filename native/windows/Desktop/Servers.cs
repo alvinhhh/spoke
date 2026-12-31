@@ -253,7 +253,9 @@ internal sealed partial class Workspace
         }
         var incoming = Section("Incoming mail", type, host, security, port, user);
         var outgoing = Section("Outgoing mail", Theme.Text("SMTP", Theme.Secondary), sendHost, sendSecurity, sendPort, sendUser);
-        var content = ServerPair(incoming, outgoing, 24, 472);
+        FrameworkElement content = ServerPair(incoming, outgoing, 24, 472);
+        if (receive.Host.Length == 0 && send.Host.Length == 0)
+            content = Column(12, ServerText("Ask your email provider for the server names, ports, and encryption settings.", Theme.Secondary), content);
         var form = new ContentDialog
         {
             PrimaryButtonText = "Continue", CloseButtonText = "Back", DefaultButton = ContentDialogButton.Primary

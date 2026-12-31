@@ -305,6 +305,38 @@ class SetupScreenTest {
         }
     }
 
+    @Test fun serverHelpStaysInPlaceForManualSetupAndStaysOffPresets() {
+        host.settings = Settings(sample = false)
+        ActivityScenario.launch(MainActivity::class.java).use {
+            val help = rule.onNodeWithText("Ask your email provider for the server names, ports, and encryption settings.")
+            input("Email address").performTextInput("ada@studio.example")
+            input("Email address").performImeAction()
+            chooseServers()
+            val incoming = input("Incoming server").assertIsFocused()
+            val top = incoming.getUnclippedBoundsInRoot().top
+            assertTrue(help.assertWhole().getBoundsInRoot().bottom <= top)
+            incoming.performTextInput("imap.studio.example")
+            help.assertWhole()
+            incoming.performImeAction()
+            input("Outgoing server").assertIsFocused().performTextInput("smtp.studio.example")
+            help.assertWhole()
+            assertEquals(top, incoming.getUnclippedBoundsInRoot().top)
+            next().assertIsEnabled()
+            assertEquals(1, host.fake.operations("mailSettings").size)
+
+            tap("Edit")
+            input("Email address").performTextReplacement(FASTMAIL.email)
+            input("Email address").performImeAction()
+            help.assertDoesNotExist()
+            tap("Edit servers")
+            incoming.assertTextContains(FASTMAIL.incomingHost).performTextClearance()
+            input("Outgoing server").performScrollTo().performTextClearance()
+            help.assertDoesNotExist()
+            next().assertIsNotEnabled()
+            assertTrue(host.fake.operations("prepareStandard").isEmpty())
+        }
+    }
+
     @Test fun manualSetupKeepsServerDetailsAcrossDisclosureAndReview() {
         host.settings = Settings(sample = false)
         ActivityScenario.launch(MainActivity::class.java).use {

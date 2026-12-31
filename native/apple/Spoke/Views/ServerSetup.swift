@@ -30,6 +30,7 @@ struct ServerSetup: View {
     @State private var showChoices = false
     @State private var signingInWith: MailProvider?
     @State private var settings: MailServerSettings?
+    @State private var needsServerNames = false
     @State private var otherIncoming: MailServerSettings.IncomingDraft?
     @State private var connected: MailAccount?
     @State private var credentials = ServerSetupCredentials()
@@ -77,6 +78,11 @@ struct ServerSetup: View {
                                 confirmation(bound.wrappedValue)
                             } else {
                                 accountTitle("Mail servers", bound.wrappedValue.email)
+                                if needsServerNames {
+                                    Text("Ask your email provider for the server names, ports, and encryption settings.")
+                                        .font(.callout).foregroundStyle(MailColor.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                                 ServerFields(server: bound, otherIncoming: $otherIncoming, advanced: $advanced,
                                              focus: $focus, pendingField: $pendingField,
                                              problem: serverProblem, submit: submitServerField)
@@ -594,6 +600,7 @@ struct ServerSetup: View {
                     suggested = provider
                 case .manual, .choose:
                     guard let value = route.settings else { throw MailFailure(code: "invalid") }
+                    needsServerNames = route.provider == nil && value.incomingHost.isEmpty && value.smtpHost.isEmpty
                     settings = value
                     otherIncoming = value.pop3Draft(route.pop3Settings)
                     reviewing = route.provider != nil && value.setupIssue == nil

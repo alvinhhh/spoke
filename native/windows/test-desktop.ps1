@@ -1585,6 +1585,7 @@ function Test-ServerReview {
     }
     Wait-Until 'manual setup with the typed address and no guessed server' $StepSeconds {
         $script:ui.FocusedEdit('Incoming server', '') -and
+        $script:ui.ShowsParts($text, 'Ask your email provider for the server names') -and
         $script:ui.PreviewHolds('User name for incoming mail', 'sam@mail.example') -and
         $script:ui.PreviewHolds('User name for outgoing mail', 'sam@mail.example') -and $script:ui.Press('Back')
     }

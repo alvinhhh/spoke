@@ -15,6 +15,7 @@ internal enum class SearchFlag(val title: String, val token: String) {
 internal data class SearchSender(val index: Int, val source: String, val value: String)
 
 private val SEPARATORS = Regex("""[\s\p{Z}\p{Cc}"]+""")
+private val PLAIN_WORD = Regex("[A-Za-z]{3,}")
 /** A query cannot escape a quotation mark. The index ignores punctuation, so a space finds the same name. */
 internal fun senderValue(text: String) = text.replace(SEPARATORS, " ").trim()
 /** The engine refuses a value without a letter or digit. */
@@ -90,6 +91,16 @@ internal class SearchTokens(private val text: String) {
 
     operator fun contains(flag: SearchFlag) = tokens.any { it.flag == flag }
     val hasFlags get() = tokens.any { it.flag != null }
+
+    /** The store can drop one plain word from a related search, preserving the others in order. */
+    fun canShortenTo(words: String): Boolean {
+        if (words.length > 48 || tokens.size !in 4..6 || tokens.count { it.flag == SearchFlag.Related } != 1) return false
+        val original = tokens.filterNot { it.flag == SearchFlag.Related }.map { text.substring(it.start, it.end) }
+        if (original.any { !PLAIN_WORD.matches(it) }) return false
+        return original.indices.any { dropped ->
+            original.filterIndexed { index, _ -> index != dropped }.joinToString(" ") == words
+        }
+    }
 
     fun toggle(flag: SearchFlag, selection: TextRange): TextFieldValue {
         if (flag !in this) {

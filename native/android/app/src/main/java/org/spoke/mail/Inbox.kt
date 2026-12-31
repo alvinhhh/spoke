@@ -256,6 +256,18 @@ internal class HeldPlace(private val list: LazyListState) {
     }
 }
 
+/** The store checked this phrase against the local mail in this particular search. */
+internal fun Mailbox.shorterSearch(source: Page): Item? {
+    val words = source.shorterQuery ?: return null
+    if (source.rows.isNotEmpty() || source.more || !searchTokens.canShortenTo(words)) return null
+    val previous = query
+    val account = filter
+    fun current() = searching && place == Place.Mail && senderEdit == null && listProblem == null &&
+        page === source && query == previous && filter == account
+    if (!current()) return null
+    return Item("Try “$words”") { if (current()) search(words, 0) }
+}
+
 private fun LazyListScope.end(vm: Mailbox) {
     val page = vm.page
     val problem = vm.listProblem
@@ -274,12 +286,17 @@ private fun LazyListScope.end(vm: Mailbox) {
                     else -> "No matches for “${vm.terms}”"
                 }
                 EmptyResult(title) {
-                    if (page.canTryRelated && !vm.searchTokens.openQuote && !vm.searchTokens.pending) {
-                        EmptyAction("Try related results") {
-                            if (vm.query == query && vm.page?.canTryRelated == true) vm.toggleSearch(SearchFlag.Related)
+                    val shorter = vm.shorterSearch(page)
+                    if (shorter != null) {
+                        EmptyAction(shorter.text, shorter.action)
+                    } else {
+                        if (page.canTryRelated && !vm.searchTokens.openQuote && !vm.searchTokens.pending) {
+                            EmptyAction("Try related results") {
+                                if (vm.query == query && vm.page?.canTryRelated == true) vm.toggleSearch(SearchFlag.Related)
+                            }
                         }
+                        if (filtered) EmptyAction("Clear filters") { vm.clearSearchFlags(query) }
                     }
-                    if (filtered) EmptyAction("Clear filters") { vm.clearSearchFlags(query) }
                 }
             }
             vm.unreadOnly -> {

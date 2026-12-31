@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct MailNotice: View {
+    @AppStorage("compactList") private var compact = false
+    @AppStorage("previewLines") private var previewLines = 1
     #if os(macOS)
     var belowList = false
     #else
@@ -73,11 +75,22 @@ struct MailNotice: View {
                     }
                 }
                 if notice.sendDeadline != nil, let receipt = notice.receipt,
-                   let subject = model.sendSubject(for: receipt) {
-                    Text(verbatim: subject)
-                        .font(.caption).foregroundStyle(MailColor.paper.opacity(0.8))
-                        .lineLimit(1).truncationMode(.tail)
-                        .frame(maxWidth: 240, alignment: .leading)
+                   let details = model.sendDetails(for: receipt, previews: !compact && previewLines > 0) {
+                    Group {
+                        if let subject = details.subject {
+                            Text(verbatim: subject)
+                                .font(.callout.weight(.medium))
+                                .foregroundStyle(MailColor.paper)
+                                .help(Text(verbatim: subject))
+                        }
+                        if let recipient = details.recipient {
+                            Text(verbatim: recipient).truncationMode(.middle)
+                                .help(Text(verbatim: recipient))
+                        }
+                    }
+                    .font(.caption).foregroundStyle(MailColor.paper.opacity(0.8))
+                    .lineLimit(1)
+                    .frame(maxWidth: 280, alignment: .leading)
                 }
             }
         }

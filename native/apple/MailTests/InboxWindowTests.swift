@@ -3920,11 +3920,15 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertTrue(window.sheets.isEmpty)
         if andDone {
             try await ready(waitingFor: "Next conversation and the original subject on Undo") {
-                mail.selection == next && !mail.messages.isEmpty && mail.sendSubject(for: notice.receipt ?? "") != nil
+                mail.selection == next && !mail.messages.isEmpty && mail.sendDetails(for: notice.receipt ?? "", previews: true) != nil
             }
             XCTAssertNotEqual(origin.accountId, next.accountId)
-            XCTAssertEqual(mail.sendSubject(for: try XCTUnwrap(notice.receipt)), "Work · \(snapshot.subject)")
-            XCTAssertNil(mail.sendSubject(for: "another receipt"))
+            let receipt = try XCTUnwrap(notice.receipt)
+            let details = try XCTUnwrap(mail.sendDetails(for: receipt, previews: true))
+            XCTAssertEqual(details.subject, "Work · \(snapshot.subject)")
+            XCTAssertEqual(details.recipient, "To " + snapshot.to)
+            XCTAssertNil(mail.sendDetails(for: receipt, previews: false))
+            XCTAssertNil(mail.sendDetails(for: "another receipt", previews: true))
         } else {
             XCTAssertEqual(mail.selection, origin)
         }

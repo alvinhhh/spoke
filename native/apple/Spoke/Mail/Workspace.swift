@@ -3858,17 +3858,19 @@ extension Workspace {
 
     func hasOtherSend(for receipt: String) -> Bool { otherSend(for: receipt) != nil }
 
-    func sendSubject(for receipt: String) -> String? {
-        guard notice?.receipt == receipt,
+    func sendDetails(for receipt: String, previews: Bool) -> (recipient: String?, subject: String?)? {
+        guard previews, notice?.receipt == receipt,
               let entry = undoEntries.last(where: { $0.id == receipt && $0.applies(to: accountId) }),
               let send = entry.send, let account = accounts.first(where: { $0 == send.account }),
               selection?.accountId != account.id || selection?.threadId != send.thread || hasOtherSend(for: receipt),
               let item = outbox.first(where: { $0.ticket == send.ticket && $0.accountId == account.id }) else { return nil }
+        // Send & Done can already be showing a different conversation.
+        // Only the queued ticket has the correct To line.
         if accountId == nil && accounts.count > 1 {
             let label = MailAccount.inboxLabels(accounts)[account.id] ?? account.shortName
-            return item.subject.isEmpty ? label : "\(label) · \(item.subject)"
+            return (item.recipientLine, item.subject.isEmpty ? label : "\(label) · \(item.subject)")
         }
-        return item.subject.isEmpty ? nil : item.subject
+        return (item.recipientLine, item.subject.isEmpty ? nil : item.subject)
     }
 
     func showOtherSend(for receipt: String) {

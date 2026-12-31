@@ -240,6 +240,109 @@ fn stops_at_older_mail_when_the_last_front_was_archived() {
 }
 
 #[test]
+fn archived_burst_leaves_older_arrivals_to_the_original_gap() {
+    let known = mail("old", DESK, "Before sleep", "Yesterday.");
+    let mut late = mail("late", DESK, "Late", "Today.");
+    late.at = "2026-12-02T09:00:00Z";
+    let mut second = mail("second", DESK, "Second", "Today.");
+    second.at = "2026-12-02T10:00:00Z";
+    let mut f = Fixture::new(&[INBOX], &[&known, &late, &second]);
+    f.expect([get(
+        listing(INBOX),
+        partial(&[known.state()], skip(INBOX, "history0")),
+    )]);
+    f.sync().unwrap();
+    f.tune(|s| s.last_inbox_check -= 60);
+
+    let messages: Vec<_> = (0..64)
+        .map(|i| {
+            let name = format!("a{i:02}");
+            mail(&name, DESK, &name, "Today.")
+        })
+        .collect();
+    let mut arrivals = Vec::new();
+    for (i, message) in messages.iter().enumerate() {
+        f.know(message);
+        let mut item = message.state();
+        let t = 63 - i;
+        item["receivedDateTime"] = json!(format!("2026-12-02T08:{:02}:{:02}Z", t / 60, t % 60));
+        arrivals.push(item);
+    }
+    let history = |i: usize| {
+        get(
+            skip(INBOX, &format!("history{i}")),
+            partial(&[], skip(INBOX, &format!("history{}", i + 1))),
+        )
+    };
+    for (i, count) in [12, 24, 32].into_iter().enumerate() {
+        f.expect([
+            get(
+                listing(INBOX),
+                partial(&arrivals[..32], skip(INBOX, "gap0")),
+            ),
+            history(i),
+        ]);
+        f.sync().unwrap();
+        assert_eq!(f.mailbox(|m| m.count()).unwrap(), count + 1);
+        f.sync().unwrap();
+    }
+
+    // The rows exposed by archiving the first page belong to gap0.
+    for message in &messages[..32] {
+        f.know(&message.moved(ARCHIVE));
+    }
+    let mut front = vec![late.state()];
+    front.extend_from_slice(&arrivals[32..63]);
+    f.tune(|s| s.last_inbox_check -= 60);
+    f.expect([get(listing(INBOX), partial(&front, skip(INBOX, "rest")))]);
+    let start = f.server().calls.len();
+    f.sync().unwrap();
+    assert_eq!(
+        f.server().calls[start..]
+            .iter()
+            .map(Call::path)
+            .filter(|path| path.ends_with("/$value"))
+            .collect::<Vec<_>>(),
+        [format!("{}/$value", late.path())]
+    );
+
+    f.expect([
+        history(3),
+        get(
+            skip(INBOX, "gap0"),
+            partial(&arrivals[32..33], skip(INBOX, "gap1")),
+        ),
+        get(messages[32].path(), arrivals[32].clone()),
+        history(4),
+    ]);
+    for _ in 0..3 {
+        f.sync().unwrap();
+    }
+    f.done();
+    assert_eq!(f.places("a32"), ["inbox"]);
+
+    f.restart();
+    f.tune(|s| s.last_inbox_check -= 60);
+    // Restoring an earlier arrival keeps its received date. A short
+    // check above the archived page must not have raised the cutoff.
+    f.know(&messages[5]);
+    front.insert(1, arrivals[5].clone());
+    front.insert(0, second.state());
+    f.expect([get(
+        listing(INBOX),
+        partial(&front[..32], skip(INBOX, "rest2")),
+    )]);
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(f.places("second"), ["inbox"]);
+    assert!(
+        f.server().calls[start..]
+            .iter()
+            .any(|c| c.path() == format!("{}/$value", messages[5].path()))
+    );
+}
+
+#[test]
 fn does_not_hide_fresh_arrivals_behind_a_slow_or_broken_link() {
     let known = mail("old", DESK, "Yesterday", "Yesterday.");
     let recent = mail("morning", DESK, "Morning", "Morning.");
@@ -473,4 +576,78 @@ fn recovers_a_damaged_body_on_the_second_page() {
         assert!(s.inbox_scan.is_none());
         assert_eq!(s.streams[0].next, Some(skip(INBOX, "old3")));
     });
+}
+
+#[test]
+fn retries_a_broken_front_body_while_older_pages_advance() {
+    for two_bursts in [false, true] {
+        let old = mail("old", DESK, "Yesterday", "Before the import.");
+        let first = mail("first", DESK, "Morning", "First burst.");
+        let second = mail("second", DESK, "Afternoon", "Second burst.");
+        let good = mail("good", DESK, "Agenda", "Meeting at noon.");
+        let bad = mail("bad", DESK, "Minutes", "Unavailable text.");
+        let mut f = Fixture::new(&[INBOX], &[&old, &first, &second, &good, &bad]);
+        f.expect([get(
+            listing(INBOX),
+            partial(&[old.state()], skip(INBOX, "history0")),
+        )]);
+        f.sync().unwrap();
+        f.server().lookups = true;
+        f.server().broken = Some(("bad/$value", 500, "ErrorInternalServerError"));
+
+        let link = |name: &str, i: usize| skip(INBOX, &format!("{name}{i}"));
+        let mut history = 0;
+        let mut turn = |page: Step| {
+            f.tune(|s| s.last_inbox_check -= 60);
+            f.expect([
+                page,
+                get(
+                    link("history", history),
+                    partial(&[], link("history", history + 1)),
+                ),
+            ]);
+            f.sync().unwrap();
+            f.sync().unwrap();
+            f.done();
+            history += 1;
+            f.restart();
+        };
+        let gap = |i| get(link("gap", i), partial(&[], link("gap", i + 1)));
+        turn(get(
+            listing(INBOX),
+            partial(&[first.state()], link("gap", 0)),
+        ));
+        let known = if two_bursts {
+            turn(get(
+                listing(INBOX),
+                partial(&[second.state()], link("second", 0)),
+            ));
+            turn(gap(0));
+            &second
+        } else {
+            &first
+        };
+
+        // Every front check is due. Neither a successful gap page nor the
+        // original history import should reset retries for the broken body.
+        let front = [good.state(), bad.state(), known.state()];
+        for attempt in 0..3 {
+            turn(get(listing(INBOX), partial(&front, skip(INBOX, "unused"))));
+            if attempt < 2 {
+                turn(gap(usize::from(two_bursts) + attempt));
+            }
+        }
+
+        assert_eq!(f.places("agenda"), ["inbox"]);
+        assert_eq!(f.places("minutes"), ["inbox"]);
+        f.mailbox(|m| {
+            assert_eq!(m.message(&good.id).unwrap().body.trim(), "Meeting at noon.");
+            let header = m.message(&bad.id).unwrap();
+            assert!(spoke_sync::body_unavailable(&header));
+            assert!(header.body.is_empty());
+            let sync = m.get::<SyncState>("sync").unwrap().unwrap();
+            assert_eq!(sync.streams[0].next, Some(link("history", history)));
+            assert!(sync.inbox_scan.is_some());
+        });
+    }
 }

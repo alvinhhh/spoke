@@ -101,6 +101,10 @@ struct SyncState {
     inbox_scan: Option<(i64, spoke_sync::InboxScan)>,
     #[serde(default)]
     head_failures: u8,
+    /// A successful continuation says nothing about a failing body in the
+    /// newest batch. Keep its retry count across older pages and restarts.
+    #[serde(default)]
+    front_failures: u8,
     /// A one-page wake might always be longer than the Inbox polling interval.
     #[serde(default)]
     resume_import: bool,
@@ -152,6 +156,26 @@ impl SyncState {
         !(0..15).contains(&clock.saturating_sub(self.last_inbox_check))
     }
 
+    fn front_due(&self, poll: Poll) -> bool {
+        let clock = match poll {
+            Poll::Foreground(t) => t,
+            _ => now(),
+        };
+        self.head_failures == 0 && self.inbox_due(clock)
+    }
+
+    fn inbox_failures(&self, poll: Poll) -> u8 {
+        if self
+            .inbox_scan
+            .as_ref()
+            .is_none_or(|(_, scan)| scan.reads_front(self.front_due(poll)))
+        {
+            self.front_failures
+        } else {
+            self.head_failures
+        }
+    }
+
     fn check_head(&self, poll: Poll) -> bool {
         let clock = match poll {
             Poll::Foreground(clock) => clock,
@@ -166,7 +190,8 @@ impl SyncState {
             return false;
         }
         !self.resume_import
-            && (self.inbox_due(clock) || (self.inbox_scan.is_some() && self.head_failures == 0))
+            && (self.inbox_due(clock)
+                || (self.inbox_scan.is_some() && self.inbox_failures(poll) == 0))
             && self.streams.iter().any(|stream| {
                 stream.folder == "inbox" && stream.cursor.is_none() && stream.next.is_some()
             })
@@ -349,7 +374,7 @@ fn identity(p: Provider, subject: &str) -> String {
 fn content_failures(m: &Mailbox, poll: Poll) -> Result<u8> {
     let cursor = m.get::<SyncState>("sync")?.unwrap_or_default();
     if cursor.check_head(poll) {
-        return Ok(cursor.head_failures);
+        return Ok(cursor.inbox_failures(poll));
     }
     if let Some(history) = cursor.gmail_history.as_ref().filter(|h| h.due(poll)) {
         return Ok(history.feed.failures);
@@ -900,12 +925,12 @@ impl Engine {
             // A nextLink walks into the past. Check the front of the Inbox
             // separately, without replacing the continuation or rotating folders.
             let clock = now();
-            let fresh = cursor.inbox_due(clock) && cursor.head_failures == 0;
+            let fresh = cursor.front_due(poll);
             cursor.resume_import = true;
             let resume = cursor.inbox_scan.as_ref().map(|(_, scan)| scan);
-            let at_front = resume.is_none_or(|s| s.at_front());
+            let at_front = resume.is_none_or(|s| s.reads_front(fresh));
             let peek = resume.filter(|s| s.needs_front(fresh));
-            if at_front || peek.is_some() {
+            if at_front {
                 cursor.last_inbox_check = clock;
             }
             // Preserve the turn even if the OS suspends the app during the read.
@@ -915,7 +940,7 @@ impl Engine {
                 _ => cursor.last_inbox_check,
             };
             let fetched = match peek {
-                Some(saved) => client.graph_inbox_arrivals(saved, 12),
+                Some(saved) => client.graph_inbox_arrivals(saved, fresh, 12),
                 None => {
                     client.graph_inbox_batch(&cursor.inbox_head, cursor.inbox_oldest, resume, 12)
                 }
@@ -936,7 +961,14 @@ impl Engine {
                     let damaged =
                         matches!(e, Remote::Server | Remote::Forbidden | Remote::Protocol);
                     if damaged || matches!(e, Remote::Offline | Remote::Invalid) {
-                        cursor.head_failures = cursor.head_failures.saturating_add(1);
+                        if at_front {
+                            cursor.front_failures = cursor.front_failures.saturating_add(1);
+                            if let Some((_, scan)) = &mut cursor.inbox_scan {
+                                scan.yield_to_gap();
+                            }
+                        } else {
+                            cursor.head_failures = cursor.head_failures.saturating_add(1);
+                        }
                         cursor.last_inbox_check = clock;
                         // The third attempt can still recover a broken body
                         // from its headers. Only then abandon a failing link.
@@ -959,6 +991,9 @@ impl Engine {
             };
             check(cancel)?;
             cursor.head_failures = 0;
+            if at_front {
+                cursor.front_failures = 0;
+            }
             if scan.pending() {
                 cursor.inbox_scan = Some((checked, scan));
             } else {
@@ -1199,6 +1234,7 @@ impl Engine {
         if first_listing && stream.folder == "inbox" {
             cursor.inbox_scan = None;
             cursor.head_failures = 0;
+            cursor.front_failures = 0;
             cursor.inbox_oldest = page
                 .messages
                 .iter()
@@ -1240,6 +1276,7 @@ impl Engine {
                 cursor.inbox_oldest = None;
                 cursor.inbox_scan = None;
                 cursor.head_failures = 0;
+                cursor.front_failures = 0;
             }
             stream.rounds = stream.rounds.saturating_add(1);
             if graph {

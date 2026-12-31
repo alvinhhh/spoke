@@ -92,6 +92,10 @@ pub struct InboxScan {
     /// progress separate until the gap in the original check has closed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     arrivals: Option<InboxWindow>,
+    /// If both walks are paging into the past, remember bodies read at the
+    /// front without treating them as proof that the gap below is complete.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    prefetched: Vec<String>,
     rechecked: bool,
 }
 
@@ -105,19 +109,47 @@ impl InboxScan {
         !self.at_front() && !self.rechecked && (due || self.arrivals.is_some())
     }
 
+    /// A saved arrivals walk can itself be resuming a link. Only count
+    /// retries against the page that will actually be read.
+    pub fn reads_front(&self, due: bool) -> bool {
+        self.at_front()
+            || (self.needs_front(due)
+                && (due || self.arrivals.as_ref().is_some_and(InboxWindow::at_front)))
+    }
+
+    pub fn yield_to_gap(&mut self) {
+        self.rechecked = !self.at_front();
+    }
+
     pub fn pending(&self) -> bool {
         self.current.pending()
     }
 
     pub fn take_arrivals(&mut self) -> Option<Self> {
-        self.arrivals.take().map(|current| Self {
-            current,
-            ..Default::default()
+        self.arrivals.take().map(|current| {
+            let mut scan = Self {
+                current,
+                ..Default::default()
+            };
+            scan.resume_front(std::mem::take(&mut self.prefetched));
+            scan
         })
     }
 
+    fn resume_front(&mut self, read: Vec<String>) {
+        if !read.is_empty() {
+            self.arrivals = Some(InboxWindow {
+                read,
+                ..self.current.above()
+            });
+        }
+    }
+
     pub fn boundary(self) -> (Vec<String>, Option<i64>) {
-        (self.current.newest, self.current.oldest)
+        (
+            self.current.newest,
+            self.current.front_oldest.or(self.current.oldest),
+        )
     }
 
     /// Re-list after a lost continuation. Skip committed bodies, but don't
@@ -127,6 +159,7 @@ impl InboxScan {
         if let Some(mut newer) = self.arrivals.take() {
             read.extend(newer.committed_front());
         }
+        read.append(&mut self.prefetched);
         self.current.read = read;
         self.current.next = None;
         self.rechecked = false;
@@ -136,12 +169,30 @@ impl InboxScan {
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct InboxWindow {
     newest: Vec<String>,
+    // Keep the top page separate from the older boundary that this walk
+    // still has to reach. A new check can stop here even after a mass archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    front_oldest: Option<i64>,
     oldest: Option<i64>,
     read: Vec<String>,
     next: Option<String>,
 }
 
 impl InboxWindow {
+    fn update_front(&mut self, completed: Self) {
+        if !completed.newest.is_empty() {
+            self.newest = completed.newest;
+            self.front_oldest = completed.front_oldest;
+        }
+    }
+
+    fn above(&self) -> Self {
+        Self {
+            oldest: self.front_oldest.or(self.oldest),
+            ..Self::default()
+        }
+    }
+
     fn at_front(&self) -> bool {
         self.next.is_none()
     }
@@ -185,6 +236,20 @@ impl InboxWindow {
                 .take(usize::from(INBOX_HEAD_ROWS))
                 .map(|id| id.to_string())
                 .collect();
+            // Unknown dates and future timestamps cannot establish a cutoff.
+            // Equal timestamps are always eligible, even across page breaks.
+            let now = OffsetDateTime::now_utc().unix_timestamp();
+            self.front_oldest = self
+                .newest
+                .iter()
+                .try_fold(i64::MAX, |min, id| Some(min.min(date(id)?)))
+                .filter(|&at| at <= now);
+            // A short page may hold only one recent message after filing
+            // everything else. Raising the cutoff to its date would hide
+            // older mail moved back to Inbox before the import finishes.
+            if self.newest.len() < usize::from(INBOX_HEAD_ROWS) && self.front_oldest.is_some() {
+                self.front_oldest = self.oldest;
+            }
         }
         // Bound the skip list even when the front keeps changing.
         if !self.read.is_empty() {
@@ -1009,17 +1074,35 @@ impl<T: Transport> Client<T> {
     }
 
     /// Check the front during a long catch-up, without losing the next link.
-    pub fn graph_inbox_arrivals(&self, saved: &InboxScan, limit: u16) -> Result<(Page, InboxScan)> {
+    pub fn graph_inbox_arrivals(
+        &self,
+        saved: &InboxScan,
+        due: bool,
+        limit: u16,
+    ) -> Result<(Page, InboxScan)> {
         let mut scan = saved.clone();
-        let mut front = scan.arrivals.take().unwrap_or_else(|| InboxWindow {
-            oldest: scan.current.oldest,
-            ..Default::default()
-        });
-        let page = self.inbox_window(&scan.current.newest, &mut front, limit)?;
+        let mut front = scan.arrivals.take().unwrap_or_else(|| scan.current.above());
+        // A second burst can itself span pages. A due check must still see
+        // new mail. Keep at most one page of IDs until a walk is available.
+        let page = if due && !front.at_front() {
+            let mut latest = front.above();
+            latest.read = std::mem::take(&mut scan.prefetched);
+            let page = self.inbox_window(&front.newest, &mut latest, limit)?;
+            if latest.pending() {
+                scan.prefetched = latest.committed_front();
+            } else {
+                front.update_front(latest);
+            }
+            page
+        } else {
+            self.inbox_window(&scan.current.newest, &mut front, limit)?
+        };
         if front.pending() {
             scan.arrivals = Some(front);
-        } else if !front.newest.is_empty() {
-            scan.current.newest = front.newest;
+        } else {
+            scan.current.update_front(front);
+            let read = std::mem::take(&mut scan.prefetched);
+            scan.resume_front(read);
         }
         scan.rechecked = true;
         Ok((page, scan))

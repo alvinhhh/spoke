@@ -75,6 +75,17 @@ impl Transport for Mailbox {
             "/v1.0/me/messages/m/$value" | "/v1.0/me/messages/n/$value" => {
                 b"Subject: Receipt\r\n\r\nPaid".to_vec()
             }
+            path if path.starts_with("/v1.0/me/messages/probe-") && !path.ends_with("/$value") => {
+                let id = path.rsplit('/').next().unwrap();
+                self.entries
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|entry| entry["id"] == id)
+                    .expect("unlisted probe")
+                    .to_string()
+                    .into_bytes()
+            }
             path if path.starts_with("/v1.0/me/messages/probe-") && path.ends_with("/$value") => {
                 b"Subject: Arrival\r\n\r\nHello".to_vec()
             }
@@ -432,6 +443,189 @@ fn inbox_head_limits_bodies_even_before_the_first_id_is_cached() {
     assert_eq!(page.messages.len(), 1);
     assert_eq!(page.messages[0].id, "m");
     assert_eq!(client.transport.requests.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn inbox_arrivals_check_the_front_even_with_two_pending_links() {
+    // Restart with both walks below their first page, as in a busy inbox
+    // receiving a second burst while the first one is still downloading.
+    let mut saved: InboxScan = serde_json::from_value(json!({
+        "newest":["first"],"oldest":null,"read":[],"next":NEXT,
+        "arrivals":{"newest":["second"],"oldest":null,"read":[],"next":NEXT},
+        "rechecked":false
+    }))
+    .unwrap();
+    let latest = mailbox(
+        json!([
+            search_item("probe-late", "Late"),
+            search_item("second", "Seen")
+        ]),
+        None,
+        true,
+    );
+    let (page, newer) = latest.graph_inbox_arrivals(&saved, true, 12).unwrap();
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.messages[0].id, "probe-late");
+    assert_eq!(newer.current.next.as_deref(), Some(NEXT));
+    let arrival = newer.arrivals.as_ref().unwrap();
+    assert_eq!(arrival.next.as_deref(), Some(NEXT));
+    assert_eq!(arrival.newest, ["probe-late", "second"]);
+    assert!(!newer.needs_front(true));
+    saved = serde_json::from_value(serde_json::to_value(newer).unwrap()).unwrap();
+    assert_eq!(
+        saved.take_arrivals().unwrap().current.newest,
+        ["probe-late", "second"]
+    );
+}
+
+#[test]
+fn an_interrupted_third_wave_resumes_after_either_link_finishes() {
+    let mut saved = InboxScan::default();
+    saved.current.newest = vec!["first".into()];
+    saved.current.next = Some(NEXT.into());
+    saved.arrivals = Some(InboxWindow {
+        newest: vec!["second".into()],
+        next: Some(NEXT.into()),
+        ..Default::default()
+    });
+    let mut burst = (0..20)
+        .map(|i| search_item(&format!("probe-{i}"), "Now"))
+        .collect::<Vec<_>>();
+    burst.push(search_item("second", "Seen"));
+    let top = mailbox(json!(burst), None, true);
+    let (first, saved) = top.graph_inbox_arrivals(&saved, true, 12).unwrap();
+    assert_eq!(first.messages.len(), 12);
+    assert_eq!(saved.prefetched.len(), 12);
+    let saved: InboxScan = serde_json::from_value(serde_json::to_value(saved).unwrap()).unwrap();
+    let mut restarted = saved.clone();
+    restarted.restart();
+    assert!(restarted.at_front());
+    assert_eq!(restarted.current.read.len(), 14);
+
+    let end = mailbox(json!([]), None, false);
+    for original_first in [false, true] {
+        let newer = if original_first {
+            let (_, mut done) = end.graph_inbox_batch(&[], None, Some(&saved), 12).unwrap();
+            assert!(!done.pending());
+            done.take_arrivals().unwrap()
+        } else {
+            let (_, recovered) = end.graph_inbox_arrivals(&saved, false, 12).unwrap();
+            recovered
+        };
+        // The next head check must skip the 12 committed IDs without treating
+        // their presence as permission to stop before the other eight.
+        let (rest, done) = top.graph_inbox_arrivals(&newer, false, 12).unwrap();
+        assert_eq!(rest.messages.len(), 8);
+        let ids = first
+            .messages
+            .iter()
+            .chain(&rest.messages)
+            .map(|m| &m.id)
+            .collect::<HashSet<_>>();
+        assert_eq!(ids.len(), 20);
+        assert!(done.arrivals.is_none());
+        assert!(done.prefetched.is_empty());
+        assert_eq!(done.current.next.as_deref(), Some(NEXT));
+    }
+}
+
+#[test]
+fn a_completed_burst_does_not_download_the_second_page_again_after_archiving_the_first() {
+    let item_at = |i: usize| {
+        let mut row = search_item(&format!("probe-{i}"), "Delivered");
+        row["receivedDateTime"] = json!(format!("2025-05-01T12:{:02}:{:02}Z", i / 60, i % 60));
+        row
+    };
+    let batch = |rows, more| mailbox(Value::Array(rows), None, more);
+    let first = batch((33..=64).rev().map(item_at).collect(), true);
+    let (_, saved) = first
+        .graph_inbox_batch(&["old".into()], Some(1), None, 32)
+        .unwrap();
+    assert!(saved.pending());
+    let second = batch((1..=32).rev().map(item_at).collect(), false);
+    let (page, saved) = second
+        .graph_inbox_batch(&["old".into()], Some(1), Some(&saved), 32)
+        .unwrap();
+    assert_eq!(page.messages.len(), 32);
+    assert!(!saved.pending());
+    let (known, oldest) = saved.boundary();
+    let top = batch(
+        std::iter::once(65)
+            .chain((2..=32).rev())
+            .map(item_at)
+            .collect(),
+        true,
+    );
+    let (page, end) = top.graph_inbox_batch(&known, oldest, None, 12).unwrap();
+    assert_eq!(page.messages.len(), 1);
+    assert_eq!(page.messages[0].id, "probe-65");
+    assert!(!end.pending());
+}
+
+#[test]
+fn short_front_pages_keep_restored_messages_eligible_after_the_walk_finishes() {
+    let mut new = search_item("probe-new", "New");
+    new["receivedDateTime"] = json!("2025-05-01T09:00:00Z");
+    let mut restored = search_item("probe-back", "Restored");
+    restored["receivedDateTime"] = json!("2025-05-01T08:00:00Z");
+    for more in [false, true] {
+        let first = mailbox(json!([new]), None, more);
+        let (_, mut saved) = first
+            .graph_inbox_batch(&["old".into()], Some(1), None, 12)
+            .unwrap();
+        if more {
+            let end = mailbox(json!([]), None, false);
+            (_, saved) = end
+                .graph_inbox_batch(&["old".into()], Some(1), Some(&saved), 12)
+                .unwrap();
+        }
+        assert!(!saved.pending());
+        let (known, oldest) = saved.boundary();
+        let next = mailbox(json!([new, restored]), None, false);
+        let (page, _) = next.graph_inbox_batch(&known, oldest, None, 12).unwrap();
+        assert_eq!(
+            page.messages
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["probe-back"]
+        );
+    }
+}
+
+#[test]
+fn inbox_arrival_cutoff_does_not_hide_ties_or_unknown_dates() {
+    let rows = (0..INBOX_HEAD_ROWS)
+        .map(|i| {
+            let mut row = search_item(&format!("probe-edge-{i}"), "Latest");
+            row["receivedDateTime"] = json!("2025-05-01T12:00:00Z");
+            row
+        })
+        .collect();
+    let (_, saved) = mailbox(Value::Array(rows), None, true)
+        .graph_inbox_batch(&["original".into()], None, None, INBOX_HEAD_ROWS)
+        .unwrap();
+    let mut same = search_item("probe-tie", "Same second");
+    same["receivedDateTime"] = json!("2025-05-01T12:00:00.500Z");
+    let mut older = search_item("probe-older", "From older page");
+    older["receivedDateTime"] = json!("2025-05-01T11:59:59Z");
+    let top = mailbox(
+        json!([same, search_item("probe-undated", "Undated"), older]),
+        None,
+        true,
+    );
+    let (page, saved) = top.graph_inbox_arrivals(&saved, true, 12).unwrap();
+    assert_eq!(
+        page.messages
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        ["probe-undated", "probe-tie"]
+    );
+    assert!(saved.arrivals.is_none());
+    assert!(saved.current.front_oldest.is_none());
+    assert!(saved.current.next.is_some());
+    assert_eq!(saved.current.oldest, None);
 }
 
 #[test]

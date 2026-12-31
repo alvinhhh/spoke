@@ -47,6 +47,15 @@ internal sealed class OutboxEdits
         return result.Issue == null && await ready();
     }
 
+    // Read every mailbox after pending edits settle. Keeping the window open can help
+    // a queued send at any time, but cannot resolve a missing sign-in.
+    public static async Task<bool> ConfirmExit(Mail store, Func<int, long, Task<bool>> confirm)
+    {
+        var times = (await store.Outbox()).Where(item => item.State == "queued" && !item.NeedsSignIn)
+            .Select(item => item.Due).ToArray();
+        return times.Length == 0 || await confirm(times.Length, times.Min());
+    }
+
     private async Task<T> Track<T>(Func<Task<T>> edit, Func<Exception, string> problem, Func<T, Receipt>? success = null,
         Func<T, Task>? reopen = null)
     {

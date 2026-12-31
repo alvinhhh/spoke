@@ -25,7 +25,8 @@ internal static class SendUndoTests
         ("an attachment keeps the editor open without losing another message’s withdrawal", CloseDuringFileChoice),
         ("close during draft reopening remembers the completed withdrawal", CloseDuringReopen),
         ("a failed file read while close waits keeps the draft open", FileFailureDuringClose),
-        ("close respects the confirmed send time and the imminent send prompt", CloseDuringReschedule),
+        ("close checks queued sends across mailboxes regardless of send time", CloseWithQueuedMail),
+        ("close uses the confirmed send time after a reschedule", CloseDuringReschedule),
         ("close waits for the withdrawal receipt without waiting for sync", CloseDuringRecovery),
         ("close checks all accepted Outbox changes and ignores a dismissed picker", CloseWithSeveralEdits),
         ("send time choices use calendar days and reject skipped, repeated and elapsed times", TimeChoices),
@@ -56,7 +57,7 @@ internal static class SendUndoTests
         var single = Letter with { Cc = "", Bcc = "" };
         var item = Queued with { ToPreview = single.To, FromPreview = "sales@work.example" };
         var undo = new SendUndo(mail, item, single, () => Start);
-        That(undo.Notice(_ => "soon") == "Sending… To kim@client.example · Quote · From sales@work.example" &&
+        That(undo.Notice(_ => "soon") == "Queued. To kim@client.example · Quote · From sales@work.example" &&
             undo.ActionLabel == "Undo send", "One recipient needs no count or repeated button text");
 
         var draft = Letter with
@@ -67,7 +68,7 @@ internal static class SendUndoTests
         var done = item with { DoneAfterSend = true, ToPreview = draft.To, Subject = "Quote\r\nupdate" };
         undo = new SendUndo(mail, done, draft, () => Start);
         const string detail = " To kim@client.example +5 more · Quote update · From sales@work.example";
-        That(undo.Notice(_ => "soon") == "Sending, then Done." + detail, "Only the first To address is named");
+        That(undo.Notice(_ => "soon") == "Queued · Done after sending." + detail, "Only the first To address is named");
         That(undo.UpdateSignIn([done with { NeedsSignIn = true, ToPreview = "other@client.example", FromPreview = null }]) &&
             undo.Notice(_ => "soon") == "Queued. Sign in again to send · Done after sending." + detail &&
             undo.Until == done.Due, "Refresh keeps the original recipient, sender and deadline");
@@ -87,11 +88,11 @@ internal static class SendUndoTests
         foreach (var item in new[] { queued with { AccountId = "home" }, queued with { DraftId = "d2" },
             queued with { Ticket = "" }, queued with { ToPreview = null }, queued with { ToPreview = " " },
             queued with { ToPreview = "kim@clie…" }, queued with { ToPreview = "kim@client.example.org" } })
-            That(Notice(item, Letter) == "Sending…", "Hidden or mismatched details stay out of Undo");
+            That(Notice(item, Letter) == "Queued.", "Hidden or mismatched details stay out of Undo");
         var copies = Letter with { To = "" };
-        That(Notice(Queued, copies) == "Sending… 2 recipients" &&
-            Notice(Queued, copies with { Cc = "" }) == "Sending… 1 recipient" &&
-            Notice(Queued, copies with { Cc = "", Bcc = "" }) == "Sending…",
+        That(Notice(Queued, copies) == "Queued. 2 recipients" &&
+            Notice(Queued, copies with { Cc = "" }) == "Queued. 1 recipient" &&
+            Notice(Queued, copies with { Cc = "", Bcc = "" }) == "Queued.",
             "Neither Cc nor Bcc supplies a missing To address");
     }
 
@@ -103,7 +104,7 @@ internal static class SendUndoTests
         var undo = new SendUndo(mail, Queued, Letter, () => now);
         static string Time(long _) => "Wednesday at 3 PM";
         var held = Queued with { NeedsSignIn = true };
-        That(undo.Notice(Time) == "Sending…" && !undo.UpdateSignIn([]), "A missing row does not imply a sign-in change");
+        That(undo.Notice(Time) == "Queued." && !undo.UpdateSignIn([]), "A missing row does not imply a sign-in change");
         foreach (var other in new[] {
             held with { AccountId = "home" }, held with { DraftId = "d2" }, held with { Ticket = "ticket-2" },
             held with { Due = held.Due + 20 }, held with { State = "sending" }, held with { State = "uncertain" } })
@@ -113,7 +114,7 @@ internal static class SendUndoTests
         That(undo.UpdateSignIn([held]) && undo.Notice(Time) == "Queued. Sign in again to send." &&
             !undo.UpdateSignIn([held]) && undo.Until == Queued.Due, "A pause keeps the original deadline");
         now += 5;
-        That(undo.UpdateSignIn([Queued]) && undo.Notice(Time) == "Sending…" && undo.Until == Queued.Due,
+        That(undo.UpdateSignIn([Queued]) && undo.Notice(Time) == "Queued." && undo.Until == Queued.Due,
             "Reconnect does not buy more time");
         var returned = await undo.Withdraw();
         That(returned.Id == Letter.Id && returned.AccountId == Letter.AccountId &&
@@ -524,14 +525,14 @@ internal static class SendUndoTests
             string? warning = null;
             async Task Close()
             {
-                if (await edits.CanClose(() => Task.CompletedTask, async () => (await mail.Outbox()).Length == 0,
+                if (await edits.CanClose(() => Task.CompletedTask, () => OutboxEdits.ConfirmExit(mail, (_, _) => Task.FromResult(false)),
                     result => warning = result.Issue)) await mail.DisposeAsync();
             }
             var close = Close();
             try
             {
                 That(!close.IsCompleted && edits.Busy && engine.Calls.Length == 1 && !engine.Closed,
-                    "Close has neither checked imminent sends nor disposed the store while the edit is waiting");
+                    "Close has neither checked queued sends nor disposed the store while the edit is waiting");
             }
             finally { release.Set(); }
             await tick;
@@ -554,6 +555,36 @@ internal static class SendUndoTests
         }
     }
 
+    private static async Task CloseWithQueuedMail()
+    {
+        var later = Queued with { AccountId = "home", Due = Start + 86400 };
+        Outgoing[] items = [];
+        var engine = new Recorder(new Script().On("outbox", _ => items));
+        await using var mail = new Mail(engine);
+        Task<bool> Unexpected(int count, long next) => throw new InvalidOperationException("No send needs Spoke to stay open");
+        That(await OutboxEdits.ConfirmExit(mail, Unexpected), "An empty Outbox exits without asking");
+        items = [Queued with { DraftId = "held", NeedsSignIn = true }, Queued with { DraftId = "sent", State = "submitted" },
+            Queued with { DraftId = "unknown", State = "uncertain" }];
+        That(await OutboxEdits.ConfirmExit(mail, Unexpected), "Sign-in and non-queued states do not prompt");
+
+        items = [.. items, later];
+        That(!await OutboxEdits.ConfirmExit(mail, (count, next) =>
+        {
+            That(count == 1 && next == later.Due, "Tomorrow's send in another mailbox is enough to prompt");
+            return Task.FromResult(false);
+        }), "Keeping Spoke running vetoes shutdown");
+        items = [.. items, Queued, Queued with { DraftId = "d2", Due = Start - 1 }];
+        bool asked = false;
+        That(await OutboxEdits.ConfirmExit(mail, (count, next) =>
+        {
+            asked = true;
+            That(count == 3 && next == Start - 1, "Overdue, imminent and later sends share one prompt");
+            return Task.FromResult(true);
+        }) && asked, "Explicit exit allows shutdown");
+        That(engine.Calls.Length == 4 && engine.Calls.All(call => call.Op == "outbox" &&
+            !call.Request.TryGetProperty("accountId", out _)), "Each decision only reads the full Outbox once");
+    }
+
     private static async Task CloseDuringReschedule()
     {
         foreach (bool refused in new[] { false, true })
@@ -570,11 +601,11 @@ internal static class SendUndoTests
             var move = edits.ChangeTime(mail, item, () => Task.FromResult<long?>(Start + 30), () => verified.Task);
             string? warning = null;
             bool prompted = false;
-            async Task<bool> Ready()
+            Task<bool> Ready() => OutboxEdits.ConfirmExit(mail, (count, next) =>
             {
-                prompted = (await mail.Outbox()).Single().Due <= Start + 60;
-                return !prompted; // Keep open.
-            }
+                prompted = count == 1 && next == Start + 30;
+                return Task.FromResult(false);
+            });
             var close = edits.CanClose(() => Task.CompletedTask, Ready, result => warning = result.Message());
             That(!close.IsCompleted && engine.Calls.Length == 0, "An accepted time includes the reader ticket check");
             verified.SetResult(true);

@@ -19,8 +19,8 @@ internal sealed partial class Workspace
         return scope.Length == 0 || scope.Any(account => pump.Problem(account.Id) != null || pump.PausedUntil(account.Id) != null);
     }
 
-    // The timer reloads an empty Inbox every few seconds. Ask again only after a change or a sync,
-    // or after a minute because the engine's answer also depends on how recent the last full refresh is.
+    // Reuse confirmation until the page or sync changes, for at most a minute.
+    // The engine's answer also depends on how recent the last full refresh is.
     private void CheckInbox(MailPage page)
     {
         InboxConfirmation? check = null;

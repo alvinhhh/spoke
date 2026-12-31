@@ -832,11 +832,12 @@ public sealed class SpokeTestWindow
         return Try(delegate
         {
             var root = automation.ElementFromHandle(window);
-            if (First(root, Name, "Sending, then Done.", e => Visible(e) && Equals(e.GetCurrentPropertyValue(ControlType), Text)) == null)
+            // Details may follow the status when the queue returned a To preview.
+            if (Find(root, Text, n => n.StartsWith("Queued · Done after sending.", StringComparison.Ordinal), true) == null)
             {
                 if (First(root, Name, "You can undo this for a few seconds.", Visible) != null)
                     throw new System.IO.IOException("The sample reply asked for send confirmation.");
-                if (First(root, Name, "Sending\u2026", Visible) != null)
+                if (Find(root, Text, n => n == "Queued." || n.StartsWith("Queued. To ", StringComparison.Ordinal), true) != null)
                     throw new System.IO.IOException("The sample reply used Send instead of Send & Done.");
                 return false;
             }

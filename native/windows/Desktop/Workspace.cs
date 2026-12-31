@@ -427,6 +427,7 @@ internal sealed partial class Workspace : Window
         if (sample) sampleSidebars = new();
         auth = new(mail, vault);
         pump = new(mail, auth.Secret);
+        pump.SetActive(windowActive);
         pump.Started += RefreshInboxCoverage;
         StartAlerts();
         (last, version) = (null, 0);
@@ -525,9 +526,10 @@ internal sealed partial class Workspace : Window
     {
         if (mail == null || sample || accounts.Length == 0 || pump.Running) return;
         var current = pump;
-        var running = current.Run(accounts, () => Run(async () => { CheckAlerts(); await ReloadAfterSync(); }), work.Token);
-        await running;
-        if (current == pump && !current.Running)
+        var before = current.Revision;
+        await current.Run(accounts, () => Run(async () => { CheckAlerts(); await ReloadAfterSync(); }), work.Token);
+        // Most ticks only check the delivery schedule. Leave even an empty Inbox alone then.
+        if (current == pump && !current.Running && current.Revision != before)
         {
             ShowSync();
             // The last change callback runs before the pump settles its status.
@@ -558,13 +560,8 @@ internal sealed partial class Workspace : Window
     // Mail keeps arriving in the background, only less often.
     private void Focused(bool active)
     {
-        if (pump == null) return;
-        pump.Interval = TimeSpan.FromMinutes(active ? 1 : 5);
-        if (active && DateTimeOffset.UtcNow - left > TimeSpan.FromMinutes(1))
-        {
-            pump.Request();
-            _ = Run(Sync);
-        }
+        pump?.SetActive(active);
+        if (active && pump != null && DateTimeOffset.UtcNow - left >= timer.Interval) _ = Run(Sync);
         left = active ? DateTimeOffset.MaxValue : DateTimeOffset.UtcNow;
     }
 
@@ -672,10 +669,26 @@ internal sealed partial class Workspace : Window
             }
         }
         if (mail == null || sample) return true;
-        // Mail that needs a new sign-in is not about to send, however long ago it was due.
-        int soon = (await mail.Outbox()).Count(o => o.State == "queued" && !o.NeedsSignIn && o.Due <= Now + 60);
-        return soon == 0 || await Ask("Close before sending?", (soon == 1 ? "One message is" : $"{soon} messages are") +
-            " about to send. If you close now, delivery continues the next time Spoke is open and online.", "Close", "Keep open", safe: false);
+        return await OutboxEdits.ConfirmExit(mail, AskToExit);
+    }
+
+    private async Task<bool> AskToExit(int count, long next)
+    {
+        var presenter = AppWindow.Presenter as OverlappedPresenter;
+        // A close from the taskbar needs a visible window for the dialog.
+        if (presenter?.State == OverlappedPresenterState.Minimized) Raise();
+        var title = count == 1 ? "One message is waiting to send" : $"{count} messages are waiting to send";
+        var text = (next > Now ? $"The next send is scheduled for {When(next)}. " : "") +
+            "If you exit, delivery resumes when you reopen Spoke.";
+        if (presenter is not { IsMinimizable: true }) return await Ask(title, text, "Exit", "Keep open", safe: false);
+        var choice = await Show(new()
+        {
+            Title = title, Content = Theme.Text(text + "\n\nMinimize to the taskbar to keep sending while this PC is awake and online."),
+            PrimaryButtonText = "Minimize",
+            SecondaryButtonText = "Exit", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary
+        });
+        if (choice == ContentDialogResult.Primary) presenter.Minimize();
+        return choice == ContentDialogResult.Secondary;
     }
 
     private async Task SignIn(Provider provider, Account? expected = null, string? email = null)

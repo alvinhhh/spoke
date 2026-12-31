@@ -938,8 +938,8 @@ internal static class ContractTests
             Waiting(held with { ThreadId = null }, held.Due) == "Sign in again to send · Queued for soon", "The chosen time stays next to what holds it up");
 
         string Queued(Outgoing item, bool scheduled, bool done) => item.QueuedNotice(scheduled, done, _ => "soon");
-        That(Queued(ready, false, false) == "Sending…" && Queued(ready, false, true) == "Sending, then Done." &&
-            Queued(ready, true, false) == "Sends soon." && Queued(ready, true, true) == "Sends soon · Done after sending.", "Ordinary notices stay the same");
+        That(Queued(ready, false, false) == "Queued." && Queued(ready, false, true) == "Queued · Done after sending." &&
+            Queued(ready, true, false) == "Sends soon." && Queued(ready, true, true) == "Sends soon · Done after sending.", "Undo distinguishes queued, scheduled and filed-after-send mail");
         That(Queued(held, false, false) == "Queued. Sign in again to send." && Queued(held, false, true) == "Queued. Sign in again to send · Done after sending." &&
             Queued(held, true, false) == "Queued for soon. Sign in again to send.", "Nothing claims to be sending while the sign-in is missing");
         That(ready.MovedNotice(_ => "soon") == "Sends soon." && (ready with { DoneAfterSend = true }).MovedNotice(_ => "soon") == "Sends soon · Done after sending." &&

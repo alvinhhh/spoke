@@ -35,6 +35,7 @@ tests.Add(("go to folder shortcuts and cancellation", MailShortcutTests.Destinat
 tests.Add(("Enter, reply all and navigation after Ctrl+Space", MailShortcutTests.Context));
 tests.Add(("Done folder and archive wire identity", DoneTests.Run));
 tests.Add(("empty Inbox coverage", InboxEmptyStateTests.Run));
+tests.Add(("Inbox refresh on launch and activation", SyncScheduleTests.Run));
 tests.Add(("offline Microsoft component terms", MicrosoftTermsTests.Run));
 tests.Add(("sidebar preferences", SidebarLayoutTests.Run));
 tests.AddRange(ReaderVisitTests.All);

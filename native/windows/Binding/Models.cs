@@ -122,7 +122,7 @@ public sealed record Outgoing(string AccountId, string DraftId, string Subject, 
     public string QueuedNotice(bool scheduled, bool done, Func<long, string> when) =>
         AwaitsSignIn ? (scheduled ? $"Queued for {when(Due)}. " : "Queued. ") + SignInNote + (done ? " · Done after sending." : ".")
         : scheduled ? (done ? $"Sends {when(Due)} · Done after sending." : $"Sends {when(Due)}.")
-        : done ? "Sending, then Done." : "Sending…";
+        : done ? "Queued · Done after sending." : "Queued.";
     public string MovedNotice(Func<long, string> when) => QueuedNotice(true, FilingNote.Length > 0, when);
 
     private static string AddressLine(string label, string? address) =>

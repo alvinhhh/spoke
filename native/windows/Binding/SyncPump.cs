@@ -9,6 +9,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     private sealed class Lane
     {
         public DateTimeOffset Next, Retry, Blocked, LastAttempt;
+        public DateTimeOffset? RegularFrom;
         public bool Pulling, Checked, Requested, Incomplete;
         public long Completed;
         public int Failures;
@@ -27,6 +28,18 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     private CancellationTokenSource? checking;
 
     public TimeSpan Interval { get; set; } = TimeSpan.FromMinutes(1);
+
+    // A mailbox refreshed in the background may already be due when the window returns.
+    // Only shorten ordinary waits. Activation is not a manual retry or a new sign-in.
+    public void SetActive(bool active)
+    {
+        Interval = active ? TimeSpan.FromSeconds(15) : TimeSpan.FromMinutes(1);
+        if (!active) return;
+        foreach (var lane in lanes.Values)
+            if (lane.RegularFrom is { } start && start + Interval < lane.Next)
+                lane.Next = start + Interval;
+    }
+
     public bool Running { get; private set; }
     // Run also looks for due mail without a sync. Only an exchange with a provider leaves the inbox in doubt.
     public bool Syncing => lanes.Values.Any(lane => lane.Pulling);
@@ -67,6 +80,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         foreach (var lane in lanes.Values)
         {
             lane.Requested = true;
+            lane.RegularFrom = null;
             (lane.Next, lane.Retry, lane.Failures) = (default, default, 0);
         }
         // Whoever asked for mail does not wait for an alert.
@@ -274,6 +288,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             lane.Failures = problem == null ? 0 : Math.Min(lane.Failures + 1, 6);
             var wait = TimeSpan.FromSeconds(15 << lane.Failures);
             // A local read budget only schedules the next pull. Requests and due mail can still run.
+            lane.RegularFrom = problem == null && resumeAt == null && !more ? now : null;
             lane.Next = problem != null ? now + Shorter(wait, Longest)
                 : resumeAt is long at ? Deadline(at, now.ToUnixTimeSeconds())
                 : now + (more ? Soon : Interval);
@@ -281,7 +296,11 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         }
         await Pause(account.Id, lane, problem == "rateLimited", now);
         // A short provider pause can end before the ordinary failure backoff.
-        if (lane.Blocked > now) lane.Next = lane.Blocked;
+        if (lane.Blocked > now)
+        {
+            lane.RegularFrom = null;
+            lane.Next = lane.Blocked;
+        }
     }
 
     private async Task Pause(string accountId, Lane lane, bool limited, DateTimeOffset now)

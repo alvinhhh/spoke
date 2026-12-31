@@ -242,13 +242,13 @@ internal fun contactInitials(label: String): String {
                     for (item in info.followUps) {
                         val due = clock.full(item.due)
                         FlowRow(Modifier.fillMaxWidth(), itemVerticalAlignment = Alignment.CenterVertically) {
-                            Text("${item.section(now)} · $due", Modifier.padding(vertical = 6.dp),
+                            Text(item.deadlineLabel(now, due, inList = false), Modifier.padding(vertical = 6.dp),
                                 style = type.bodyMedium, color = if (item.due <= now) MaterialTheme.colorScheme.error else quiet)
                             if (item in vm.followUps) {
                                 TextButton(onClick = { leave { contact.done(vm, item) } },
                                     enabled = vm.canChangeFollowUp(source.visit.key, inList = false),
-                                    modifier = Modifier.semantics { contentDescription = "Mark follow-up done, $due" }) {
-                                    Text("Done")
+                                    modifier = Modifier.semantics { contentDescription = "Stop reminder, $due" }) {
+                                    Text("Stop reminder")
                                 }
                             }
                         }

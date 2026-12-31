@@ -169,6 +169,29 @@ class ScreenTest {
         row("Studio visit").assertIsDisplayed()
     }
 
+    private fun stopReminder(recipient: String) = rule.onNode(hasText("Stop reminder") and
+        hasContentDescription("Stop reminder, $recipient, ", substring = true) and hasClickAction())
+
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    @Test fun stopReminderInTheListLeavesTheNextReminderAndMailInPlace() {
+        val key = ThreadKey("work", "quote")
+        val first = FollowUp("sent", "revision", NOW + 3600, "client@example.org")
+        val next = FollowUp("other", "revision2", NOW + 7200, "other@example.org")
+        start { fake.install().followUps[key] = listOf(first, next) }
+        tap("Inbox")
+        rule.onNode(hasText("Follow-ups") and hasClickAction()).performScrollTo().performClick()
+        val date = rule.onNodeWithText("if no reply · 2 follow-ups", substring = true, useUnmergedTree = true)
+        val button = stopReminder("client@example.org").assertIsDisplayed()
+        val dateBounds = date.assertIsDisplayed().getUnclippedBoundsInRoot()
+        val buttonBounds = button.getUnclippedBoundsInRoot()
+        assertTrue(dateBounds.bottom <= buttonBounds.top || dateBounds.right <= buttonBounds.left)
+        button.performClick()
+        assertEquals(listOf(next), fake.followUps.getValue(key))
+        stopReminder("other@example.org").assertIsDisplayed()
+        assertTrue(fake.operations("thread").isEmpty())
+        assertTrue(mutations().isEmpty())
+    }
+
     @Test fun followUpActionsLeaveTheRowTapForOpeningMail() {
         val key = ThreadKey("work", "quote")
         val recipient = "client@example.org"
@@ -177,6 +200,7 @@ class ScreenTest {
         rule.onNode(hasText("Follow-ups") and hasClickAction()).performScrollTo().performClick()
         rule.onNode(hasText("Overdue") and isHeading()).assertIsDisplayed()
         quote.assert(hasText(recipient) and hasContentDescription("Overdue", substring = true))
+        rule.onNodeWithText("if no reply", substring = true).assertDoesNotExist()
         rule.onNode(hasContentDescription("Reschedule follow-up, $recipient", substring = true) and hasClickAction()).performClick()
         shown("Pick a date and time")
         shown("Tomorrow morning")
@@ -186,9 +210,11 @@ class ScreenTest {
         assertEquals(NOW + 3600, fake.followUps.getValue(key).single().due)
         quote.performClick()
         shown("Follow up with $recipient")
+        rule.onNode(hasText("Upcoming · ", substring = true) and hasText("if no reply", substring = true)).assertIsDisplayed()
         rule.onNode(hasText("Done") and hasClickAction()).assertIsDisplayed()
-        tap("Complete")
+        stopReminder(recipient).assertIsDisplayed().performClick()
         rule.onNodeWithText("Follow up with $recipient").assertDoesNotExist()
+        assertTrue(mutations().isEmpty())
         tap("Undo")
         shown("Follow up with $recipient")
     }

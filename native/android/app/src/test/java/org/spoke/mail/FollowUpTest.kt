@@ -49,7 +49,15 @@ class FollowUpTest {
         assertNull(vm.threadProblem)
     }
 
-    @Test fun doneAdvancesToNextDeadlineAndUndoStaysBoundToOriginalAccount() = runTest {
+    @Test fun onlyUpcomingRemindersMentionTheReplyCondition() {
+        val item = later.copy(count = 2)
+        assertEquals("10 AM if no reply · 2 follow-ups", item.deadlineLabel(NOW, "10 AM", inList = true))
+        assertEquals("Upcoming · June 5, 10 AM if no reply", item.deadlineLabel(NOW, "June 5, 10 AM", inList = false))
+        assertEquals("10 AM · 2 follow-ups", item.deadlineLabel(item.due, "10 AM", inList = true))
+        assertEquals("Overdue · June 5, 10 AM", item.deadlineLabel(item.due, "June 5, 10 AM", inList = false))
+    }
+
+    @Test fun stoppingOneReminderAdvancesToNextDeadlineAndUndoStaysBoundToOriginalAccount() = runTest {
         val host = testHost()
         val vm = mailbox(host)
         vm.choose(null, Folder.reminders); runCurrent()
@@ -61,6 +69,7 @@ class FollowUpTest {
             "draftId":"d1","revision":"opaque-r1"}"""), host.fake.operations("followUp").single())
         assertEquals(listOf(personal, work), vm.page!!.rows.map { it.key })
         assertEquals(later, vm.page!!.rows.last().followUp)
+        assertTrue(host.fake.operations("mutate").isEmpty())
         val offer = vm.notice!!
         assertEquals("Undo", offer.action)
         vm.choose("work", Folder.inbox); runCurrent()

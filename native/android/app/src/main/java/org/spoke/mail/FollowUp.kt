@@ -1,7 +1,6 @@
 package org.spoke.mail
 
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.layout.Row as HStack
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -12,6 +11,13 @@ import androidx.compose.ui.unit.dp
 
 internal fun FollowUp.section(now: Long) = if (due <= now) "Overdue" else "Upcoming"
 
+internal fun FollowUp.deadlineLabel(now: Long, time: String, inList: Boolean) = buildString {
+    if (!inList) append("${section(now)} · ")
+    append(time)
+    if (due > now) append(" if no reply")
+    if (inList && count > 1) append(" · $count follow-ups")
+}
+
 @Composable internal fun FollowUpLine(vm: Mailbox, key: ThreadKey, item: FollowUp, clock: Clock, inList: Boolean) {
     val now = vm.minute
     val recipient = item.recipient?.takeIf { it.isNotBlank() }
@@ -19,21 +25,19 @@ internal fun FollowUp.section(now: Long) = if (due <= now) "Overdue" else "Upcom
     val deadline = clock.full(item.due)
     val enabled = vm.canChangeFollowUp(key, inList)
     var choosing by remember(key, item) { mutableStateOf<Long?>(null) }
-    HStack(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
+    FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+        itemVerticalAlignment = Alignment.CenterVertically) {
+        Column {
             if (!inList) Text(name, style = MaterialTheme.typography.bodyMedium)
-            val label = if (!inList) "${item.section(now)} · $deadline" else {
-                val time = clock.sent(item.due, now)
-                if (item.count > 1) "$time · ${item.count} follow-ups" else time
-            }
-            Text(label, style = MaterialTheme.typography.labelMedium,
+            val time = if (inList) clock.sent(item.due, now) else deadline
+            Text(item.deadlineLabel(now, time, inList), style = MaterialTheme.typography.labelMedium,
                 color = if (item.due <= now) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        if (!inList || vm.selected == null) {
+        if (!inList || vm.selected == null) FlowRow {
             val target = listOfNotNull(recipient, deadline).joinToString(", ")
             TextButton(enabled = enabled, onClick = { vm.changeFollowUp(key, item) },
-                modifier = Modifier.semantics { contentDescription = "Mark follow-up done, $target" },
-                contentPadding = PaddingValues(horizontal = 8.dp)) { Text(if (inList) "Done" else "Complete") }
+                modifier = Modifier.semantics { contentDescription = "Stop reminder, $target" },
+                contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Stop reminder") }
             TextButton(enabled = enabled, onClick = { choosing = vm.now() },
                 modifier = Modifier.semantics { contentDescription = "Reschedule follow-up, $target" },
                 contentPadding = PaddingValues(horizontal = 8.dp)) { Text("Later") }

@@ -1336,7 +1336,7 @@ internal class Mailbox(
     }
 
     private fun offerFollowUpUndo(key: ThreadKey, item: FollowUp, due: Long?, receipt: String?) {
-        val text = if (due == null) "Follow-up done" else "Follow-up rescheduled"
+        val text = if (due == null) "Reminder stopped" else "Reminder rescheduled"
         if (receipt.isNullOrBlank()) { postFollowUp(key, Notice(text)); return }
         val expires = host.elapsed() + 30
         lateinit var latest: Notice

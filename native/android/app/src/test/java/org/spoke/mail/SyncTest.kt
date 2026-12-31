@@ -390,6 +390,261 @@ class SyncTest {
         visible.cancelAndJoin()
     }
 
+    @Test fun sameRouteRetryChecksOverdueOutlookWhileAnotherMailboxImports() = runTest {
+        val host = withNetwork(MutableStateFlow(true)) // No validation change when the route starts working again.
+        val office = host.addOutlook()
+        host.fake.accounts += account
+        val due = Outbox(office.id, "due", "Proof", NOW - 5, "queued", "ticket")
+        val later = due.copy(draftId = "later", due = NOW + 90, ticket = "later")
+        val unknown = due.copy(draftId = "unknown", state = "uncertain", ticket = "unknown")
+        for (item in listOf(due, later, unknown)) host.fake.outbox[item.draftId] = item
+        val history = CompletableDeferred<Unit>()
+        var pages = 0
+        host.google.beforeSilent = { if (pages > 0) history.await() }
+        var online = false
+        host.fake.sync = { id ->
+            if (id == account.id) SyncResult(more = ++pages == 1, changed = 0) else {
+                starts += host.now() - NOW
+                if (!online) throw MailError("offline")
+                host.fake.outbox.values.firstOrNull { it.state == "queued" && it.due <= host.now() }
+                    ?.let { host.fake.outbox.remove(it.draftId) }
+                SyncResult(false, 0)
+            }
+        }
+        val runner = Sync(host, host.engine, { host.fake.accounts }) {}
+        val visible = backgroundScope.launch { runner.run() }
+        advance(5)
+        online = true
+        advance(4)
+        assertEquals(listOf(0L), starts)
+        assertEquals(due, host.fake.outbox[due.draftId])
+        advance(1)
+        assertEquals(listOf(0L, 10L), starts)
+        assertEquals(1, pages)
+        assertEquals(setOf(later, unknown), host.fake.outbox.values.toSet())
+        assertTrue(host.fake.operations("retry").isEmpty())
+        assertNull(runner.health.getValue(office.id).problem)
+        history.complete(Unit); runCurrent()
+        assertEquals(2, pages)
+        visible.cancelAndJoin()
+    }
+
+    @Test fun sameRouteReturnAfterOfflineChecksAgainWithoutRestartingTheApp() = runTest {
+        checkOfflineReturn(stopped = true)
+    }
+
+    @Test fun sameRouteResumeAfterOfflineChecksOnceEvenWhenStillStarted() = runTest {
+        checkOfflineReturn(stopped = false)
+    }
+
+    private suspend fun TestScope.checkOfflineReturn(stopped: Boolean) {
+        // Android's last network snapshot can stay unvalidated even after the route recovers.
+        val host = withNetwork(MutableStateFlow(false))
+        val office = host.addOutlook()
+        host.microsoft.beforeSilent = {
+            starts += host.now() - NOW
+            if (host.now() < NOW + 25) throw MailError("offline")
+        }
+        val runner = Sync(host, host.engine, { host.fake.accounts }) {}
+        var visible = backgroundScope.launch { runner.run() }
+        advance(11)
+        if (stopped) visible.cancelAndJoin()
+        advance(9)
+        if (stopped) { visible = backgroundScope.launch { runner.run() }; runCurrent() }
+        runner.resume(); runCurrent()
+        runner.resume(); runCurrent()
+        assertEquals(listOf(0L, 10L, 20L), starts)
+        advance(9)
+        assertEquals(3, starts.size)
+        advance(1)
+        assertEquals(listOf(0L, 10L, 20L, 30L), starts)
+        assertNull(runner.health.getValue(office.id).problem)
+        visible.cancelAndJoin()
+    }
+
+    @Test fun sameRouteRetryHonorsAProviderHoldSavedDuringTheWait() = runTest {
+        val host = testHost()
+        val office = host.addOutlook()
+        host.microsoft.beforeSilent = {
+            starts += host.now() - NOW
+            if (starts.size == 1) throw MailError("offline")
+        }
+        val runner = Sync(host, host.engine, { host.fake.accounts }) {}
+        backgroundScope.launch { runner.run() }
+        advance(5)
+        host.fake.retryAfter = NOW + 35
+        advance(5)
+        assertFalse(runner.canRefresh(office))
+        runner.refreshAccount(office); runner.resume()
+        advance(24)
+        assertEquals(listOf(0L), starts)
+        advance(1)
+        assertEquals(listOf(0L, 35L), starts)
+        assertEquals(listOf(null), host.fake.priorities(office.id))
+    }
+
+    @Test fun aProviderHoldDefersTheOfflineRecheckWithoutGrantingAnotherOne() = runTest {
+        val host = testHost()
+        host.addOutlook()
+        host.microsoft.beforeSilent = {
+            starts += host.now() - NOW
+            throw MailError("offline")
+        }
+        val runner = Sync(host, host.engine, { host.fake.accounts }) {}
+        backgroundScope.launch { runner.run() }
+        advance(5)
+        host.fake.retryAfter = NOW + 35
+        advance(25)
+        // A second window extends the hold before the deferred check runs.
+        host.fake.retryAfter = NOW + 50
+        advance(20)
+        assertEquals(listOf(0L, 50L), starts)
+        advance(Sync.IDLE)
+        assertEquals(listOf(0L, 50L, 60L), starts)
+    }
+
+    @Test fun anOfflineRecheckDeferredPastTheMinuteDoesNotRunTwiceOnRelease() = runTest {
+        val host = testHost()
+        val runner = sync(host) {
+            if (starts.size == 1) host.fake.retryAfter = NOW + 75
+            throw MailError("offline")
+        }
+        backgroundScope.launch { runner.run() }
+        advance(74)
+        assertEquals(listOf(0L), starts)
+        advance(60)
+        assertEquals(listOf(0L, 75L), starts)
+        advance(121)
+        assertEquals(listOf(0L, 75L, 135L, 255L), starts)
+    }
+
+    @Test fun anOfflineRecheckFinishingAtTheMinuteDoesNotRepeatImmediately() = runTest {
+        val host = testHost()
+        host.addOutlook()
+        val finish = CompletableDeferred<Unit>()
+        host.microsoft.beforeSilent = {
+            starts += host.now() - NOW
+            if (starts.size == 2) finish.await()
+            throw MailError("offline")
+        }
+        val runner = Sync(host, host.engine, { host.fake.accounts }) {}
+        backgroundScope.launch { runner.run() }
+        advance(60)
+        finish.complete(Unit); runCurrent()
+        advance(59)
+        assertEquals(listOf(0L, 10L), starts)
+        advance(1)
+        assertEquals(listOf(0L, 10L, 120L), starts)
+    }
+
+    @Test fun aForegroundReturnJustBeforeTheOrdinaryRetryKeepsItsDeadline() = runTest {
+        val runner = sync(testHost()) { throw MailError("offline") }
+        backgroundScope.launch { runner.run() }
+        advance(55)
+        runner.resume(); runCurrent()
+        advance(10)
+        assertEquals(listOf(0L, 10L, 55L, 60L), starts)
+    }
+
+    @Test fun sameRouteFailedDeliveryKeepsTheUnexpiredReadBudgetDeadline() = runTest {
+        val network = MutableStateFlow(true)
+        val host = withNetwork(network)
+        val office = host.addOutlook()
+        host.fake.outbox["due"] = Outbox(office.id, "due", "Proof", NOW + 5, "queued", "ticket")
+        host.fake.sync = {
+            starts += host.now() - NOW
+            when (starts.size) {
+                1 -> SyncResult(true, 0, incomplete = true, resumeAt = NOW + 120)
+                2 -> throw MailError("offline")
+                else -> { host.fake.outbox.clear(); SyncResult(false, 0) }
+            }
+        }
+        val runner = Sync(host, host.engine, { host.fake.accounts }) {}
+        backgroundScope.launch { runner.run() }
+        advance(5)
+        assertEquals(listOf(0L, 5L), starts)
+        assertFalse(runner.canRefresh(office))
+        network.value = false; runCurrent()
+        network.value = true; runCurrent()
+        runner.refresh(); runner.refreshAccount(office); runner.resume()
+        advance(114)
+        assertEquals(listOf(0L, 5L), starts)
+        advance(1)
+        assertEquals(listOf(0L, 5L, 120L), starts)
+        assertTrue(runner.canRefresh(office))
+    }
+
+    @Test fun sameRouteSlowOlderPageWaitsFromFailureWithoutRepeatingInboxPriority() = runTest {
+        val host = testHost()
+        val office = host.addOutlook()
+        val older = CompletableDeferred<Unit>()
+        host.microsoft.beforeSilent = { if (starts.size == 1) older.await() }
+        host.fake.sync = {
+            starts += host.now() - NOW
+            if (starts.size == 2) throw MailError("offline")
+            SyncResult(more = starts.size == 1, changed = 0)
+        }
+        val runner = Sync(host, host.engine, { host.fake.accounts }) {}
+        backgroundScope.launch { runner.run() }
+        advance(17)
+        assertEquals(listOf(0L), starts)
+        older.complete(Unit); runCurrent()
+        advance(9)
+        assertEquals(listOf(0L, 17L), starts)
+        advance(1)
+        assertEquals(listOf(0L, 17L, 27L), starts)
+        assertEquals(listOf(JsonPrimitive(true), null, null), host.fake.priorities(office.id))
+    }
+
+    @Test fun sameRouteOfflineTriesOnceBeforeNormalBackoff() = runTest {
+        val runner = sync(testHost()) { throw MailError("offline") }
+        backgroundScope.launch { runner.run() }
+        advance(1100)
+        assertEquals(listOf(0L, 10L, 60L, 180L, 420L, 720L, 1020L), starts)
+    }
+
+    @Test fun sameRouteRecoveryAfterTheEarlyRecheckKeepsTheOriginalMinute() = runTest {
+        val host = withNetwork(MutableStateFlow(true))
+        val office = host.addOutlook()
+        val due = Outbox(office.id, "late", "Proof", NOW - 5, "queued", "ticket")
+        host.fake.outbox[due.draftId] = due
+        var online = false
+        host.fake.sync = {
+            starts += host.now() - NOW
+            if (!online) throw MailError("offline")
+            host.fake.outbox.remove(due.draftId)
+            SyncResult(false, 0)
+        }
+        val runner = Sync(host, host.engine, { host.fake.accounts }) {}
+        backgroundScope.launch { runner.run() }
+        advance(35)
+        online = true
+        advance(24)
+        assertEquals(listOf(0L, 10L), starts)
+        assertEquals(due, host.fake.outbox[due.draftId])
+        advance(1)
+        assertEquals(listOf(0L, 10L, 60L), starts)
+        assertTrue(host.fake.outbox.isEmpty())
+        assertTrue(host.fake.operations("retry").isEmpty())
+    }
+
+    @Test fun aRealReconnectReplacesTheTimedRecheckAndSuccessResetsIt() = runTest {
+        val network = MutableStateFlow(false)
+        val host = withNetwork(network)
+        val runner = sync(host) {
+            if (starts.size == 1 || starts.size == 3) throw MailError("offline")
+            SyncResult(false, 0)
+        }
+        backgroundScope.launch { runner.run() }
+        advance(4)
+        network.value = true; runCurrent()
+        assertEquals(listOf(0L, 4L), starts)
+        advance(Sync.IDLE)
+        assertEquals(listOf(0L, 4L, 64L), starts)
+        advance(10)
+        assertEquals(listOf(0L, 4L, 64L, 74L), starts)
+    }
+
     @Test fun aValidatedConnectionRestoresOfflineMailOnceEvenIfTheWindowWasStopped() = runTest {
         val network = MutableStateFlow(false)
         val host = withNetwork(network)
@@ -889,13 +1144,13 @@ class SyncTest {
         visible.cancelAndJoin()
     }
 
-    @Test fun failuresWaitLongerEachTimeAndReopeningDoesNotHurryThem() = runTest {
+    @Test fun signInFailuresWaitLongerEachTimeAndReopeningDoesNotHurryThem() = runTest {
         val host = testHost()
-        val sync = sync(host) { throw MailError("offline") }
+        val sync = sync(host) { throw MailError("unauthorized") }
         var visible = launch { sync.run() }
         advance(1100)
         assertEquals(listOf(0L, 60L, 180L, 420L, 720L, 1020L), starts)
-        assertEquals("offline", sync.health.getValue("home").problem)
+        assertEquals("unauthorized", sync.health.getValue("home").problem)
         visible.cancelAndJoin()
         visible = launch { sync.run() }
         advance(10)
@@ -1398,13 +1653,13 @@ class SyncTest {
         var offline = true
         val sync = sync(host) { if (offline) throw MailError("offline") else SyncResult(false, 0) }
         val visible = launch { sync.run() }
-        advance(70)
-        assertEquals(listOf(0L, 60L), starts)
-        // The network is back long before the window would try again.
+        advance(55)
+        assertEquals(listOf(0L, 10L), starts)
+        // The worker wakes the window just before its ordinary retry.
         offline = false
         assertFalse(host.catchUp(sample = false))
-        advance(1)
-        assertEquals(listOf(0L, 60L, 70L), starts)
+        advance(6)
+        assertEquals(listOf(0L, 10L, 55L), starts)
         assertTrue(host.fake.operations("backgroundSync").isEmpty())
         visible.cancelAndJoin()
         assertFalse(host.catchUp(sample = false))

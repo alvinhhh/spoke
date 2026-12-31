@@ -1031,12 +1031,53 @@ final class SyncRecoveryTests: XCTestCase {
             recovery.failed(work, code: "offline", retryAfter: nil, at: at(10))
             XCTAssertEqual(due(20), [])
             XCTAssertEqual(due(59), [])
-            XCTAssertEqual(due(69), ["personal"])
+            XCTAssertEqual(due(60), ["personal", "work"])
             XCTAssertEqual(due(70), ["personal", "work"])
             recovery.succeeded(work, more: false, resumeAt: nil, at: at(71))
             recovery.failed(work, code: "offline", retryAfter: nil, at: at(72))
             XCTAssertFalse(due(81).contains("work"))
             XCTAssertTrue(due(82).contains("work"))
+        }
+    }
+
+    func testAnEarlyRetryNeverPostponesTheOrdinaryCheckOrSpinsAfterALongRequest() {
+        let work = account("work")
+        for (finished, next) in [(10.0, 60.0), (48, 60), (60, 120), (79, 139)] {
+            var recovery = SyncRecovery()
+            func due(_ second: Double) -> Set<String> {
+                recovery.due([work], at: at(second), background: false, returning: false)
+            }
+            recovery.failed(work, code: "offline", retryAfter: nil, at: start)
+            XCTAssertEqual(due(10), ["work"])
+            recovery.failed(work, code: "offline", retryAfter: nil, at: at(finished))
+            XCTAssertEqual(due(next - 1), [])
+            XCTAssertEqual(due(next), ["work"])
+            recovery.failed(work, code: "offline", retryAfter: nil, at: at(next))
+            XCTAssertEqual(due(next + 59), [])
+            XCTAssertEqual(due(next + 60), ["work"])
+        }
+    }
+
+    func testReturningWhileOfflineKeepsTheOriginalRetryTime() {
+        let work = account("work")
+        for resume in [25.0, 55.0] {
+            var recovery = SyncRecovery()
+            func due(_ second: Double) -> Set<String> {
+                recovery.due([work], at: at(second), background: false, returning: false)
+            }
+            recovery.failed(work, code: "offline", retryAfter: nil, at: start)
+            recovery.failed(work, code: "offline", retryAfter: nil, at: at(10))
+            recovery.connectionReturned()
+            XCTAssertEqual(recovery.due([work], at: at(resume), background: false, returning: true), ["work"])
+            recovery.failed(work, code: "offline", retryAfter: nil, at: at(resume))
+            let next = min(60, resume + 10)
+            XCTAssertEqual(due(next - 1), [])
+            XCTAssertEqual(due(next), ["work"])
+            if next < 60 {
+                recovery.failed(work, code: "offline", retryAfter: nil, at: at(next))
+                XCTAssertEqual(due(59), [])
+                XCTAssertEqual(due(60), ["work"])
+            }
         }
     }
 
@@ -1085,8 +1126,10 @@ final class SyncRecoveryTests: XCTestCase {
         XCTAssertEqual(due(110), ["work"])
         recovery.failed(work, code: "offline", retryAfter: nil, at: at(110))
         XCTAssertEqual(due(120), [])
-        XCTAssertEqual(recovery.takeDue(at: at(169)), [])
-        XCTAssertEqual(recovery.takeDue(at: at(170)), ["work"])
+        XCTAssertEqual(due(159), [])
+        XCTAssertEqual(recovery.takeDue(at: at(159)), [])
+        XCTAssertEqual(due(160), ["work"])
+        XCTAssertEqual(recovery.takeDue(at: at(160)), ["work"])
     }
 
     func testReconnectingSkipsTheLocalRetryDelayOnlyAfterAnOfflineAttempt() {

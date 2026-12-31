@@ -571,11 +571,11 @@ struct SyncRecovery {
     private var waits = [String: Wait]()
     private struct Check {
         let email: String
-        let completed: Date
+        var intervalStart: Date
         enum Outcome { case success, offline, failed }
         let outcome: Outcome
         var retryInbox = false
-        enum OfflineRetry { case available, pending, used }
+        enum OfflineRetry: Equatable { case available, pending(Date), used }
         var offlineRetry = OfflineRetry.available
     }
     private var checks = [String: Check]()
@@ -602,11 +602,13 @@ struct SyncRecovery {
             guard !account.sample else { return nil }
             let check = checks[id].flatMap { $0.email == account.email ? $0 : nil }
             let resumed = returning && check?.outcome == .offline
-            let retry = check.map { $0.offlineRetry == .pending && now.timeIntervalSince($0.completed) >= 10 } ?? false
+            let retry: Bool
+            if case .pending(let at) = check?.offlineRetry { retry = now >= at }
+            else { retry = false }
             if let wait = waits[id], wait.email == account.email, wait.at > now,
                !(wait.reason == .retry && (resumed || retry)) { return nil }
             guard let check, !resumed, !retry else { return id }
-            let elapsed = now.timeIntervalSince(check.completed)
+            let elapsed = now.timeIntervalSince(check.intervalStart)
             if elapsed < 0 { return id }
             if returning && elapsed >= 3 { return id }
             let interval: TimeInterval = account.provider == .graph ? 15 : 30
@@ -630,7 +632,7 @@ struct SyncRecovery {
     }
 
     mutating func succeeded(_ account: MailAccount, more: Bool, resumeAt: Int64?, at now: Date) {
-        checks[account.id] = Check(email: account.email, completed: now, outcome: .success)
+        checks[account.id] = Check(email: account.email, intervalStart: now, outcome: .success)
         if let resumeAt { wait(account, until: resumeAt, reason: .budget, at: now) }
         else if more {
             // The app can become inactive just as a foreground pass runs out of pages.
@@ -655,12 +657,18 @@ struct SyncRecovery {
         let retry = offline && (inboxFirst || retryInbox(account))
         // Wi-Fi can come back after wake without a route change. Try
         // once after ten seconds, then keep the usual offline interval.
-        var check = Check(email: account.email, completed: now, outcome: offline ? .offline : .failed,
+        var check = Check(email: account.email, intervalStart: now, outcome: offline ? .offline : .failed,
                           retryInbox: retry)
         if offline {
             let previous = checks[account.id]
             let first = previous?.email != account.email || previous?.offlineRetry == .available
-            check.offlineRetry = first ? .pending : .used
+            check.offlineRetry = first ? .pending(now.addingTimeInterval(10)) : .used
+            // The extra check shouldn't postpone the ordinary one. If the
+            // request took the whole minute, start a fresh wait instead.
+            if let previous, previous.email == account.email, previous.outcome == .offline,
+               (0..<Self.fallback).contains(now.timeIntervalSince(previous.intervalStart)) {
+                check.intervalStart = previous.intervalStart
+            }
         }
         checks[account.id] = check
         switch code {
@@ -670,7 +678,7 @@ struct SyncRecovery {
         // Being offline doesn't use up the attempt.
         default:
             if let wait = waits[account.id], wait.at <= now || (offline && wait.reason == .retry) {
-                postpone(account.id, at: now)
+                postpone(account.id, at: check.intervalStart)
             }
         }
     }

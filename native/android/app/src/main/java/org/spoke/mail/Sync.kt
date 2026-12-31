@@ -65,6 +65,7 @@ internal class Sync(
     companion object {
         const val IDLE = 60L
         private const val OUTLOOK = 15L
+        private const val OFFLINE_RECHECK = 10L
         const val MORE = 5L
         const val LONGEST = 300L
         const val PAGES = 3
@@ -77,7 +78,9 @@ internal class Sync(
         var due = 0L
         var blockedUntil = 0L
         var readAfter = 0L
-        var lastSuccess: Long? = null
+        var lastCheck: Long? = null
+        // The early offline check must not move an existing ordinary retry later.
+        var regularRetryAt: Long? = null
         var requested = false
         var inboxFirst: InboxCheck? = null
         var interruptedInbox: Account? = null
@@ -149,14 +152,21 @@ internal class Sync(
         turn.failures = 0
         wake.trySend(Unit)
     }
+    private fun checkOnReturn(id: String, turn: Turn, now: Long): Boolean {
+        val offline = health[id]?.refreshProblem == "offline"
+        if (turn.readsAllowedAt > now || turn.failures != 0 && !offline) return false
+        if (offline && turn.regularRetryAt == null && turn.due > now) turn.regularRetryAt = turn.due
+        turn.due = 0
+        return true
+    }
+
     /** A paused Activity can resume without ever leaving STARTED. Avoid two pulls at launch. */
     fun resume() {
         val now = host.elapsed()
         var ready = false
         for ((id, turn) in turns) {
-            val last = turn.lastSuccess ?: continue
-            if (turn.failures == 0 && now - last >= MORE && turn.readAfter <= now && turn.due > now) {
-                turn.due = 0
+            val last = turn.lastCheck ?: continue
+            if (now - last >= MORE && turn.due > now && checkOnReturn(id, turn, now)) {
                 checkingOnOpen += id
                 ready = true
             }
@@ -224,7 +234,7 @@ internal class Sync(
     suspend fun run(preferred: () -> String? = { null }) = coroutineScope {
         val opened = host.elapsed()
         if (engine.claimLaunchRefresh()) connected.forEach { requestInbox(it) }
-        turns.values.forEach { if (it.failures == 0 && it.readAfter <= opened) it.due = 0 }
+        for ((id, turn) in turns) checkOnReturn(id, turn, opened)
         checkingOnOpen = connected.filter { (turns[it.id]?.next ?: 0L) <= opened }.mapTo(mutableSetOf()) { it.id }
         launch(start = CoroutineStart.UNDISPATCHED) { engine.windows.collect { hurry() } }
         launch {
@@ -282,7 +292,8 @@ internal class Sync(
             requestInbox(account, retryOnReconnect = false)
         turn.interruptedInbox = null
         // A provider hold can predate launch or come from another window during a disconnect.
-        if (turn.inboxFirst?.login === account) {
+        if (turn.inboxFirst?.login === account || turn.regularRetryAt != null ||
+            health[account.id]?.refreshProblem == "offline") {
             val saved = try { engine.status(account.id) } catch (_: MailError) { null }
             if (connected.none { it === account }) {
                 turn.inboxFirst = null
@@ -355,11 +366,29 @@ internal class Sync(
         // Retry a stale connection failure once, even if there was no mail waiting to go out.
         val again = turn.requested || turn.inboxFirst != null ||
             (turn.reconnected && online == true && problem in connectionFailures)
-        turn.failures = if (problem == null || again) 0 else turn.failures + 1
-        turn.readAfter = if (resumeAt == null) 0L else now + (resumeAt - wall).coerceAtLeast(1)
-        if (problem == null) turn.lastSuccess = now
+        // The same route can recover without a validation callback. Allow one extra attempt
+        // before ordinary backoff. A reconnect during the pull takes precedence, even if
+        // that connection was lost again before the pull finished.
+        val firstFailure = turn.failures == 0 && health[account.id]?.refreshProblem !in connectionFailures
+        val retryOffline = problem == "offline" && !again && !turn.reconnected &&
+            (account.id in checkingOnOpen || firstFailure)
+        // A slow request or a provider hold can carry the recheck past the original
+        // deadline. In that case wait a full minute instead of pulling twice in a row.
+        val regularRetry = turn.regularRetryAt
+        val remaining = regularRetry?.takeIf { it > now }?.minus(now)?.coerceAtMost(IDLE) ?: IDLE
+        turn.failures = when {
+            problem == null || again -> 0
+            retryOffline || regularRetry != null -> 1
+            else -> turn.failures + 1
+        }
+        turn.regularRetryAt = if (retryOffline) now + remaining else null
+        turn.lastCheck = now
+        // A delivery can run before the read budget refills. A failed attempt cannot release it.
+        if (problem == null) turn.readAfter = if (resumeAt == null) 0L else now + (resumeAt - wall).coerceAtLeast(1)
         val pause = when {
             again -> 0L
+            retryOffline -> minOf(OFFLINE_RECHECK, remaining)
+            problem == "offline" && regularRetry != null -> remaining
             // Combine a send just after expiry with the retry, but don't wait for a distant send.
             problem == "rateLimited" && retry > 0 -> {
                 val send = (status?.nextSendAt ?: wall) - wall
@@ -374,6 +403,7 @@ internal class Sync(
         }
         turn.blockedUntil = now + retry
         turn.due = now + pause
+        if (problem != null) turn.due = maxOf(turn.due, turn.readAfter)
         turn.mail.removeAll { it <= started }
         // The store can beat expect's fallback by one second. Keep any request made during this pass.
         if (sendAt == startedAt && mailVersion == turn.mailVersion &&

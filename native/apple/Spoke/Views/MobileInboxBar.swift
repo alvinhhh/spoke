@@ -178,6 +178,7 @@ struct MobileAccountChoices: View {
     private func choice(_ account: MailAccount?) -> some View {
         let selected = model.accountId == account?.id
         let name = MobileAccountName(account, in: model)
+        let status = model.accountChoiceStatus(account)
         let stacked = textSize.isAccessibilitySize
         let layout = stacked
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: 6))
@@ -185,21 +186,10 @@ struct MobileAccountChoices: View {
         return Button { choose(account?.id) } label: {
             layout {
                 AccountBadge(account: account)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: name.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(MailColor.ink)
-                    if let address = name.address {
-                        Text(verbatim: address)
-                            .font(.footnote)
-                            .foregroundStyle(MailColor.muted)
-                    }
-                }
-                .mailAddressLayout()
-                .multilineTextAlignment(.leading)
-                .lineLimit(nil)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                    .opacity(status.checking ? 0 : 1)
+                    .overlay { if status.checking { ProgressView().controlSize(.small) } }
+                AccountChoiceLabel(title: name.title, address: name.address, status: status)
+                    .font(.subheadline.weight(.semibold))
             }
             .padding(.trailing, stacked ? 0 : 28)
             .overlay(alignment: stacked ? .topTrailing : .trailing) {
@@ -217,7 +207,19 @@ struct MobileAccountChoices: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(Text(verbatim: name.spoken))
+        .accessibilityValue(Text(verbatim: status.spoken))
         .accessibilityAddTraits(selected ? .isSelected : [])
+        .contextMenu {
+            if let account, !account.sample {
+                Button("Refresh", systemImage: "arrow.clockwise") { model.refresh(only: [account.id]) }
+                    .disabled(!model.canRefresh(account))
+            }
+        }
+        .accessibilityActions {
+            if let account, model.canRefresh(account) {
+                Button("Refresh") { model.refresh(only: [account.id]) }
+            }
+        }
     }
 }
 

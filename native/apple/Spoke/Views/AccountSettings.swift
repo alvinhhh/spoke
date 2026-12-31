@@ -11,6 +11,83 @@ enum AccountAttention {
     }
 }
 
+/// A later history download doesn't tell us when new mail was checked.
+struct AccountChoiceStatus {
+    let checked: String?
+    let warning: String?
+    let spoken: String
+    let checking: Bool
+
+    init(check: MailStatus.Check? = nil, issue: String? = nil, checking: Bool = false, at now: Date = .now) {
+        self.checking = checking
+        checked = check?.inbox == true ? check?.note(at: now) : nil
+        switch issue {
+        case nil: warning = nil
+        case MailFailure(code: "offline").errorDescription: warning = "Offline"
+        case MailFailure(code: "unauthorized").errorDescription, "Sign in again to resume syncing.":
+            warning = "Sign in again"
+        case MailFailure(code: "rateLimited").errorDescription: warning = "Refresh paused"
+        case "Review the address change.": warning = "Review address"
+        default: warning = "Check account"
+        }
+        spoken = [checking ? "Checking inbox." : nil, issue, checked].compactMap { $0 }.joined(separator: " ")
+    }
+}
+
+struct AccountChoiceLabel: View {
+    @Environment(\.colorSchemeContrast) private var contrast
+    let title: String
+    let address: String?
+    let status: AccountChoiceStatus
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if let checked = status.checked {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 6) {
+                        name.fixedSize()
+                        Spacer(minLength: 0)
+                        time(checked).fixedSize()
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        name
+                        time(checked)
+                    }
+                }
+            } else {
+                name
+            }
+            if let address {
+                Text(verbatim: address)
+                    #if os(macOS)
+                    .font(.system(size: 12))
+                    #else
+                    .font(.footnote)
+                    #endif
+                    .foregroundStyle(contrast == .increased ? MailColor.ink : MailColor.muted)
+            }
+            if let warning = status.warning {
+                HStack(alignment: .firstTextBaseline, spacing: 4) {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(MailColor.flag)
+                    Text(verbatim: warning).foregroundStyle(MailColor.ink)
+                }
+                .font(.caption)
+            }
+        }
+        .mailAddressLayout().multilineTextAlignment(.leading)
+        .lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var name: some View {
+        Text(verbatim: title).foregroundStyle(MailColor.ink)
+    }
+
+    private func time(_ value: String) -> some View {
+        Text(verbatim: value).font(.caption).foregroundStyle(contrast == .increased ? MailColor.ink : MailColor.muted)
+    }
+}
+
 struct AttentionText: View {
     let message: String
     init(_ message: String) { self.message = message }

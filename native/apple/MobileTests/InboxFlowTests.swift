@@ -523,6 +523,10 @@ final class InboxFlowTests: XCTestCase {
             MailAccount(id: "home", provider: .gmail, email: "alexandra.patel@home.example",
                         name: "Alexandra Patel", aliases: [], signature: "", sample: false)
         ]
+        let status = MailStatus(incomplete: true, offline: false, localAI: false, deviceModel: nil, pending: 0,
+                                failed: 0, conflicts: [], retryAfter: nil, inboxCheckedAt: 1_780_000_000)
+        mail.noteLastCheck(status, for: mail.accounts[0])
+        mail.syncFailed(mail.accounts[0], MailFailure(code: "unauthorized"))
         mail.accountId = "home"
         for width in [CGFloat(320), 375] {
             // Also allow for a popover inset on both sides of the phone.

@@ -5400,6 +5400,32 @@ final class InboxWindowTests: XCTestCase {
         await mail.engine?.shutdown()
     }
 
+    private func accountWindow(_ mail: Workspace, size: CGSize,
+                               report: @escaping @MainActor ([String: CGRect]) -> Void) -> NSWindow {
+        let controller = NSHostingController(rootView: DesktopAccountChooser().environment(mail)
+            .frame(width: size.width, height: size.height, alignment: .top)
+            .background(MailColor.raised)
+            .coordinateSpace(name: "contentWindow")
+            .onPreferenceChange(DesktopControlBounds.self) { frames in
+                MainActor.assumeIsolated { report(frames) }
+            })
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                              styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = controller
+        window.setContentSize(size)
+        window.orderForLayout()
+        return window
+    }
+
+    private func press(_ key: String, code: UInt16, flags: NSEvent.ModifierFlags = [], in window: NSWindow) throws {
+        let event = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: flags,
+            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber, context: nil,
+            characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: code))
+        window.sendEvent(event)
+    }
+
     func testDesktopAccountPickerKeepsBothAddressesAndChangesScope() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -5409,19 +5435,7 @@ final class InboxWindowTests: XCTestCase {
         var controls: [String: CGRect] = [:]
         func show() async throws -> NSWindow {
             controls.removeAll()
-            let controller = NSHostingController(rootView: DesktopAccountChooser().environment(mail)
-                .frame(width: size.width, height: size.height, alignment: .top)
-                .background(MailColor.raised)
-                .coordinateSpace(name: "contentWindow")
-                .onPreferenceChange(DesktopControlBounds.self) { frames in
-                    MainActor.assumeIsolated { controls = frames }
-                })
-            let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
-                                  styleMask: .borderless, backing: .buffered, defer: false)
-            window.isReleasedWhenClosed = false
-            window.contentViewController = controller
-            window.setContentSize(size)
-            window.orderForLayout()
+            let window = accountWindow(mail, size: size) { controls = $0 }
             try await ready { controls["sidebar.account.2"]?.isEmpty == false }
             return window
         }
@@ -5453,18 +5467,88 @@ final class InboxWindowTests: XCTestCase {
         try await ready { mail.accountId == second.id && !mail.fetching && !mail.rows.isEmpty }
         let keyboard = try await show()
         defer { keyboard.close() }
-        func press(_ key: String, code: UInt16, flags: NSEvent.ModifierFlags = []) throws {
-            let event = try XCTUnwrap(NSEvent.keyEvent(
-                with: .keyDown, location: .zero, modifierFlags: flags,
-                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: keyboard.windowNumber, context: nil,
-                characters: key, charactersIgnoringModifiers: key, isARepeat: false, keyCode: code))
-            keyboard.sendEvent(event)
-        }
-        try press("\u{F700}", code: 126, flags: [.function, .numericPad])
+        try press("\u{F700}", code: 126, flags: [.function, .numericPad], in: keyboard)
         try await record(keyboard, "account-keyboard")
         XCTAssertEqual(mail.accountId, second.id)
-        try press("\r", code: 36)
+        try press("\r", code: 36, in: keyboard)
         try await ready(waitingFor: "the account above Personal") { mail.accountId == mail.accounts.first?.id }
+        await mail.engine?.shutdown()
+    }
+
+    func testRefreshingFromTheChooserKeepsTheCurrentInbox() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        mail.accounts = mail.accounts.enumerated().map { index, account in
+            MailAccount(id: account.id, provider: index == 0 ? .graph : .gmail,
+                        email: account.email, name: index == 0 ? "Work" : "Personal",
+                        aliases: [], signature: "", sample: false)
+        }
+        let outlook = try XCTUnwrap(mail.accounts.first)
+        let gmail = try XCTUnwrap(mail.accounts.dropFirst().first)
+        let now = Int64(Date.now.timeIntervalSince1970)
+        var status = MailStatus(incomplete: true, offline: false, localAI: false, deviceModel: nil,
+                                pending: 0, failed: 0, conflicts: [], retryAfter: nil, inboxCheckedAt: now - 600)
+        mail.noteLastCheck(status, for: outlook)
+        status.inboxCheckedAt = now - 120
+        mail.noteLastCheck(status, for: gmail)
+        mail.chooseAccount(gmail.id)
+        try await ready { mail.accountId == gmail.id && !mail.fetching && !mail.rows.isEmpty }
+
+        var attempts = [String]()
+        var release = false
+        var releaseRetry = false
+        defer { release = true; releaseRetry = true }
+        mail.refresh { _, account, _, _ in
+            attempts.append(account.id)
+            if account == gmail {
+                while !release { try await Task.sleep(for: .milliseconds(10)) }
+            } else if attempts.filter({ $0 == outlook.id }).count == 1 {
+                throw MailFailure(code: "offline")
+            } else if attempts.filter({ $0 == outlook.id }).count == 2 {
+                while !releaseRetry { try await Task.sleep(for: .milliseconds(10)) }
+            }
+            return ProviderResult(more: false, changed: 0, incomplete: false)
+        }
+        try await ready { mail.syncIssues[outlook.id] != nil && attempts.count == 2 && mail.canRefresh(outlook) }
+
+        var controls: [String: CGRect] = [:]
+        let size = CGSize(width: 320, height: 280)
+        let window = accountWindow(mail, size: size) { controls = $0 }
+        defer { window.close() }
+        try await ready { controls["sidebar.refresh.1"]?.isEmpty == false }
+        try press("\u{F700}", code: 126, flags: [.function, .numericPad], in: window)
+        try await record(window, "account-refresh")
+        let refresh = try XCTUnwrap(controls["sidebar.refresh.1"])
+        XCTAssertTrue(try XCTUnwrap(controls["sidebar.account.1"]).contains(refresh))
+        XCTAssertLessThanOrEqual(try XCTUnwrap(controls["sidebar.account.manage"]).maxY, size.height)
+        try window.clickContent(refresh.midX, refresh.midY)
+        try await ready { attempts.count == 3 && !mail.canRefresh(outlook) }
+        XCTAssertTrue(mail.accountChoiceStatus(outlook).checking)
+        XCTAssertTrue(mail.accountChoiceStatus(outlook).spoken.contains("Checking inbox"))
+        try await record(window, "account-checking")
+        releaseRetry = true
+        try await ready(waitingFor: "Outlook retry while Gmail is busy") {
+            attempts.count == 3 && mail.syncIssues[outlook.id] == nil
+        }
+        XCTAssertEqual(mail.accountId, gmail.id)
+        XCTAssertEqual(attempts.filter { $0 == outlook.id }.count, 2)
+        XCTAssertEqual(attempts.filter { $0 == gmail.id }.count, 1)
+
+        XCTAssertFalse(mail.accountChoiceStatus(outlook).checking)
+        // Arrow keys choose a row. Tab moves to its Refresh control without
+        // switching away from the message being read in the other mailbox.
+        try press("\t", code: 48, in: window)
+        try await record(window, "account-refresh-key")
+        try press("\r", code: 36, in: window)
+        try await ready(waitingFor: "keyboard refresh of Work") {
+            attempts.count == 4 || mail.accountId != gmail.id || mail.sheet != nil
+        }
+        XCTAssertEqual(mail.accountId, gmail.id)
+        XCTAssertEqual(attempts.filter { $0 == outlook.id }.count, 3)
+        XCTAssertNil(mail.sheet)
+        release = true
+        try await ready { !mail.syncing }
         await mail.engine?.shutdown()
     }
 

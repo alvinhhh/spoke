@@ -150,6 +150,12 @@ final class Workspace {
                 discardGeneration &+= 1
             }
             if accounts != oldValue {
+                for previous in oldValue where !accounts.contains(where: {
+                    $0.id == previous.id && $0.provider == previous.provider &&
+                    $0.email == previous.email && $0.sample == previous.sample
+                }) {
+                    lastChecks.removeValue(forKey: previous.id)
+                }
                 #if os(macOS)
                 queryBeforeSuggestion = nil
                 #endif
@@ -308,6 +314,23 @@ final class Workspace {
         return lastChecks[account.id]?.note(at: now)
     }
 
+    func noteLastCheck(_ status: MailStatus, for account: MailAccount, at now: Date = .now) {
+        guard isCurrent(account), let check = status.lastSync(for: account, at: now) else { return }
+        if let old = lastChecks[account.id], old.inbox && old.date <= now {
+            // A slow or incomplete status read must not replace an Inbox check
+            // with an earlier one or the time for downloading old mail.
+            guard check.inbox, check.date >= old.date else { return }
+        }
+        lastChecks[account.id] = check
+    }
+
+    func accountChoiceStatus(_ account: MailAccount?, at now: Date = .now) -> AccountChoiceStatus {
+        guard let account, !account.sample, isCurrent(account) else { return AccountChoiceStatus() }
+        let issue = AccountAttention.summary(for: account, offer: addressChanges[account.id],
+                                             issue: syncIssues[account.id], status: nil, now: now)
+        return AccountChoiceStatus(check: lastChecks[account.id], issue: issue, checking: checkingInbox(account), at: now)
+    }
+
     var addressChanges = [String: AddressChange]()
 
     struct SyncIssue {
@@ -348,10 +371,14 @@ final class Workspace {
     private var refreshingMailboxes = Set<String>()
     private var requestedMailboxes = [String: String]()
 
+    func checkingInbox(_ account: MailAccount) -> Bool {
+        !account.sample && isCurrent(account) &&
+            (refreshingMailboxes.contains(account.id) || requestedMailboxes[account.id] == account.email)
+    }
+
     func canRefresh(_ account: MailAccount) -> Bool {
-        !account.sample && isCurrent(account) && !removingAccount && !changingAddress &&
-            !refreshingMailboxes.contains(account.id) && requestedMailboxes[account.id] != account.email &&
-            !pausedByProvider().contains(account.id)
+        !account.sample && !removingAccount && !changingAddress && isCurrent(account) &&
+            !checkingInbox(account) && !pausedByProvider().contains(account.id)
     }
 
     private func takeMailboxRequests() -> Set<String> {
@@ -1007,14 +1034,14 @@ final class Workspace {
         connected = !accounts.isEmpty
         if !accounts.contains(where: { $0.id == accountId }) { accountId = nil }
         var failures = [String: MailStatus]()
-        var checks = [String: MailStatus.Check]()
         var changes = [String: AddressChange]()
         var consent = Set<String>()
         var devices = Set<String>()
         var optedIn = Set<String>()
         for a in values {
             let status: MailStatus = try await engine.call(.init(op: "status", accountId: a.id))
-            checks[a.id] = status.lastSync(for: a)
+            guard self.engine === engine else { return }
+            noteLastCheck(status, for: a)
             if status.failed > 0 { failures[a.id] = status }
             if let offer = status.addressChange, offer.matches(a) { changes[a.id] = offer }
             if let issue = status.outgoingError { syncIssues[a.id] = MailFailure(code: issue).errorDescription }
@@ -1026,7 +1053,6 @@ final class Workspace {
         }
         guard self.engine === engine else { return }
         addressChanges = changes
-        lastChecks = checks
         mailFailures = failures
         enabledAI = consent
         deviceMailboxes = devices
@@ -2891,6 +2917,7 @@ extension Workspace {
         guard isCurrent(account) else { return }
         let failure = error as? MailFailure
         // The limit ends by itself. A problem with sending may need the user, so it stays visible.
+        if let status { noteLastCheck(status, for: account, at: now) }
         let outgoing = failure?.code == "rateLimited" ? status?.outgoingError : nil
         syncIssues[account.id] = outgoing.flatMap { MailFailure(code: $0).errorDescription }
             ?? failure?.errorDescription ?? "Couldn’t refresh this account. Try again."
@@ -2935,7 +2962,7 @@ extension Workspace {
         guard let engine else { return }
         let status: MailStatus = try await engine.call(.init(op: "status", accountId: account.id))
         guard self.engine === engine, isCurrent(account) else { return }
-        lastChecks[account.id] = status.lastSync(for: account, at: now)
+        noteLastCheck(status, for: account, at: now)
         failedDeliveryPulls[account.id] = nil
         // A successful pull can send one message. Use the remaining eligible
         // schedule only after that pass, so a failed login never accelerates retries.

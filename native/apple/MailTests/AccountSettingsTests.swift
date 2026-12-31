@@ -47,6 +47,75 @@ final class AccountSettingsTests: XCTestCase {
     }
 
     @MainActor
+    func testPickerKeepsTheCheckWithTheAffectedMailboxAndSkipsSampleMail() {
+        let mail = Workspace()
+        let work = account("work", provider: .graph)
+        let home = account("home")
+        let sample = account("sample", sample: true)
+        mail.accounts = [work, home, sample]
+        mail.syncFailed(work, MailFailure(code: "unauthorized"))
+        mail.mailFailures[home.id] = status(failed: 1)
+        mail.syncFailed(sample, MailFailure(code: "offline"))
+        XCTAssertEqual(mail.accountChoiceStatus(work).warning, "Sign in again")
+        XCTAssertEqual(mail.accountChoiceStatus(work).spoken, MailFailure(code: "unauthorized").errorDescription)
+        XCTAssertTrue(mail.accountChoiceStatus(home).spoken.isEmpty)
+        XCTAssertTrue(mail.accountChoiceStatus(sample).spoken.isEmpty)
+        XCTAssertTrue(mail.accountChoiceStatus(nil).spoken.isEmpty)
+        mail.syncFailed(work, MailFailure(code: "offline"))
+        XCTAssertEqual(mail.accountChoiceStatus(work).warning, "Offline")
+        mail.accounts = [home]
+        XCTAssertTrue(mail.accountChoiceStatus(work).spoken.isEmpty)
+    }
+
+    @MainActor
+    func testLateStatusReadCannotReplaceANewerInboxCheckWithHistory() throws {
+        let mail = Workspace()
+        let work = account("work", provider: .graph)
+        mail.accounts = [work]
+        var progress = status(failed: 0)
+        progress.inboxCheckedAt = 900
+        mail.noteLastCheck(progress, for: work, at: now)
+        let time = try XCTUnwrap(mail.accountChoiceStatus(work, at: now).checked)
+        progress.inboxCheckedAt = 500
+        mail.noteLastCheck(progress, for: work, at: now)
+        XCTAssertEqual(mail.accountChoiceStatus(work, at: now).checked, time)
+        progress.inboxCheckedAt = nil
+        progress.lastSyncedAt = 990
+        mail.syncFailed(work, MailFailure(code: "rateLimited"), status: progress, now: now)
+        XCTAssertEqual(mail.accountChoiceStatus(work, at: now).checked, time)
+        XCTAssertEqual(mail.accountChoiceStatus(work, at: now).warning, "Refresh paused")
+        XCTAssertNil(mail.accountChoiceStatus(work, at: now.addingTimeInterval(-150)).checked)
+    }
+
+    @MainActor
+    func testReplacingAnAccountDoesNotReuseThePreviousInboxTime() {
+        let mail = Workspace()
+        let first = account("work", provider: .graph)
+        mail.accounts = [first]
+        var status = status(failed: 0)
+        status.inboxCheckedAt = 800
+        mail.noteLastCheck(status, for: first, at: now)
+        XCTAssertNotNil(mail.accountChoiceStatus(first, at: now).checked)
+        let replacement = MailAccount(id: first.id, provider: .graph, email: "new@example.test",
+                                      name: "", aliases: [], signature: "", sample: false)
+        mail.accounts = [replacement]
+        mail.noteLastCheck(status, for: first, at: now)
+        XCTAssertNil(mail.accountChoiceStatus(replacement, at: now).checked)
+    }
+
+    func testPickerOnlyShowsAConfirmedInboxTimeEvenWithARefreshFailure() throws {
+        let inbox = MailStatus.Check(date: now.addingTimeInterval(-60), inbox: true)
+        let issue = try XCTUnwrap(MailFailure(code: "offline").errorDescription)
+        let value = AccountChoiceStatus(check: inbox, issue: issue, at: now)
+        XCTAssertEqual(value.checked, inbox.note(at: now))
+        XCTAssertEqual(value.warning, "Offline")
+        XCTAssertTrue(value.spoken.contains(try XCTUnwrap(value.checked)))
+        XCTAssertTrue(value.spoken.contains(issue))
+        XCTAssertNil(AccountChoiceStatus(check: inbox, at: now.addingTimeInterval(-120)).checked)
+        XCTAssertNil(AccountChoiceStatus(check: .init(date: now, inbox: false), at: now).checked)
+    }
+
+    @MainActor
     func testBlockedInboxTakesPriorityOverAFailedChangeInAnotherMailbox() throws {
         let mail = Workspace()
         let gmail = account()

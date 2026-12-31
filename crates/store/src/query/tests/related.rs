@@ -34,6 +34,61 @@ fn empty_search_offers_a_second_try_only_for_expandable_words() {
     assert!(search("is:related receipt", 0).rows.is_empty());
 }
 
+#[test]
+fn shorter_search_only_offers_a_real_local_hit_without_dropping_filters() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = live_boxes(&dir);
+    store
+        .mailbox_mut("work")
+        .unwrap()
+        .apply(
+            &missing_page(vec![
+                mail("work", "credits", "Photo credit spelling", 1),
+                mail("work", "credits", "Design revisions", 2),
+                mail("work", "delivery", "Order shipped", 3),
+                mail("work", "other", &format!("{} details", "a".repeat(41)), 4),
+            ]),
+            None,
+        )
+        .unwrap();
+    let readers = store.inbox_readers().unwrap();
+    let pages = readers.pages().unwrap();
+    let search = |id: Option<&str>, q: &str, offset| {
+        pages
+            .list(id, View::All, q, 0, offset..offset + 1, Arc::default())
+            .unwrap()
+    };
+    for query in [
+        "IS:RELATED Photo credit corrections",
+        "Photo corrections credit is:related",
+        "is:related corrections Photo credit",
+    ] {
+        let page = search(Some("work"), query, 0);
+        assert!(page.rows.is_empty() && !page.more && !page.can_try_related);
+        assert_eq!(page.shorter_query.as_deref(), Some("Photo credit"));
+        assert!(search(Some("personal"), query, 0).shorter_query.is_none());
+        assert!(search(None, query, 1).shorter_query.is_none());
+        let hit = search(None, page.shorter_query.as_ref().unwrap(), 0);
+        assert_eq!(hit.rows[0].thread_id, "credits");
+    }
+    for query in [
+        "photo credit corrections",
+        "is:related photo credit spelling",
+        "is:related photo design corrections",
+        "is:related photo credit 2026",
+        "is:related photo credit from:someone",
+        "is:related photo credit is:starred",
+        "is:related photo credit corrections is:related",
+        "is:related photo credit -copy",
+        r#"is:related "photo" credit corrections"#,
+        "is:related photo missing",
+        "is:related photo credit spelling design revisions missing",
+        &format!("is:related {} details more", "a".repeat(41)),
+    ] {
+        assert!(search(None, query, 0).shorter_query.is_none(), "{query}");
+    }
+}
+
 fn mail(account: &str, tid: &str, body: &str, at: i64) -> Message {
     Message {
         id: format!("{tid}-{at}"),

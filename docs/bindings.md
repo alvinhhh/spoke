@@ -152,6 +152,8 @@ The bare `is:related` operator expands up to six unquoted English words in a loc
 
 An empty first page with `canTryRelated: true` means the vocabulary has alternatives. Offer to add the flag. It does not guarantee a match.
 
+If a related search also comes up empty, `shorterQuery` can suggest a local search that matched in the same mailbox selection. Show the words in a button, such as **Try “photo credit”**. Replace the query only on request and dismiss the offer when the search or mailbox changes. The suggestion drops one word from three to five plain English words. Searches with other filters, quotes or numbers never get this suggestion.
+
 The list returns ordinary matches across the selected mailboxes first, followed by additional conversations with `related: true`. Within each group, the newest conversation comes first. A missing flag means false. Use `searchMatch` to highlight the words found in the message and preserve the latest preview. Keep the stored query intact for pagination, saved searches and account changes.
 
 A cached search can return a `searchMatch` on a conversation. Its `messageId`, `at`, `folder` and `earlier` describe the source of the match. The row's sender, date and preview still describe the latest message. A match in a draft is labelled separately. A true `quoted` flag means the first body match falls inside detected quoted or forwarded text. The engine uses HTML quote formatting, plain-text quote markers and recognizable reply headers. It cannot infer every boundary in pasted text. The flag defaults to false when absent. It can be true even in the latest message.

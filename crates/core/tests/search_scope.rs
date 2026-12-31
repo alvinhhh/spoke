@@ -66,6 +66,26 @@ fn related_search_identifies_the_word_in_the_original_message() {
         .unwrap()
     };
     let search = |account, query| page(account, query)["rows"].clone();
+    let original = "photo credit corrections";
+    assert_eq!(page(None, original)["canTryRelated"], true);
+    assert!(page(None, original).get("shorterQuery").is_none());
+    let expanded = format!("is:related {original}");
+    let miss = page(Some("work"), &expanded);
+    assert_eq!(miss["rows"], json!([]));
+    assert_eq!(miss["shorterQuery"], "photo credit");
+    assert!(miss.get("canTryRelated").is_none());
+    assert!(
+        page(Some("personal"), &expanded)
+            .get("shorterQuery")
+            .is_none()
+    );
+    assert!(
+        search(Some("work"), "photo credit")
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["threadId"] == "credits" && r["related"] != true)
+    );
     assert_eq!(page(None, "pictures")["canTryRelated"], true);
     for query in [
         "is:related pictures",

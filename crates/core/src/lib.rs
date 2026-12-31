@@ -678,6 +678,7 @@ impl Engine {
                     incomplete,
                     offline,
                     can_try_related,
+                    shorter_query,
                 } = reader.list(
                     account_id.as_deref(),
                     view.unwrap_or_default(),
@@ -690,6 +691,9 @@ impl Engine {
                 let mut page = json!({"rows":rows,"more":more,"incomplete":incomplete,"offline":offline,"version":version});
                 if can_try_related {
                     page["canTryRelated"] = json!(true);
+                }
+                if let Some(shorter) = shorter_query {
+                    page["shorterQuery"] = json!(shorter);
                 }
                 #[cfg(feature = "benchmark")]
                 let page = benchmark::list_times(page, requested, acquired);

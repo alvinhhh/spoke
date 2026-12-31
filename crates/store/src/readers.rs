@@ -27,6 +27,7 @@ pub struct Matches {
     pub incomplete: bool,
     pub offline: bool,
     pub can_try_related: bool,
+    pub shorter_query: Option<String>,
 }
 
 #[derive(Default, Serialize)]
@@ -274,6 +275,7 @@ impl InboxRead<'_> {
             incomplete: false,
             offline: false,
             can_try_related: false,
+            shorter_query: None,
         };
         let filter = Filter::for_query(query)?;
         let limit = page
@@ -365,12 +367,15 @@ impl InboxRead<'_> {
             expanded = Some(plan);
         }
         matches.more = matches.rows.len() > page.end;
-        // Don't run another query on every miss. Offer a wider search only
-        // when the user's words have alternatives and the flag will fit.
-        matches.can_try_related = page.start == 0
+        if page.start == 0
+            && page.end > 0
             && matches.rows.is_empty()
-            && query.len() + "is:related ".len() <= 2048
-            && filter.as_ref().is_some_and(Filter::can_try_related);
+            && let Some(filter) = &filter
+        {
+            matches.can_try_related =
+                query.len() + "is:related ".len() <= 2048 && filter.can_try_related();
+            matches.shorter_query = filter.shorter_match(query, &accounts, &cancel)?;
+        }
         matches.rows.truncate(page.end);
         matches.rows.drain(..page.start.min(matches.rows.len()));
         if let Some(filter) = filter {

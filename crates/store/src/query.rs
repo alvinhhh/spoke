@@ -122,6 +122,57 @@ impl Filter {
         !self.include_related && self.related_terms().next().is_some()
     }
 
+    // Only after an empty Related search. Keep the original words and their
+    // order, prefer dropping the last word, and never guess at filter syntax.
+    pub(crate) fn shorter_match(
+        &self,
+        query: &str,
+        accounts: &[&Mailbox],
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Option<String>> {
+        if !self.include_related {
+            return Ok(None);
+        }
+        let mut words: Vec<_> = tokens(query).collect();
+        let Some(flag) = words
+            .iter()
+            .position(|s| s.eq_ignore_ascii_case("is:related"))
+        else {
+            return Ok(None);
+        };
+        words.remove(flag);
+        if !(3..=5).contains(&words.len())
+            || words
+                .iter()
+                .any(|s| s.len() < 3 || !s.bytes().all(|b| b.is_ascii_alphabetic()))
+        {
+            return Ok(None);
+        }
+        for index in (0..words.len()).rev() {
+            let mut shorter = words.clone();
+            shorter.remove(index);
+            let candidate = shorter.join(" ");
+            if candidate.len() > 48 {
+                continue;
+            }
+            let expression = Self::parse(&candidate)?.expression();
+            // Use the open read snapshots. Stop at the first matching
+            // message without reading bodies or assembling conversation rows.
+            for mailbox in accounts {
+                let found = mailbox.cancellable(cancel.clone(), || {
+                    Ok(mailbox
+                        .db
+                        .prepare_cached("SELECT EXISTS(SELECT 1 FROM search WHERE search MATCH ?)")?
+                        .query_row([&expression], |r| r.get::<_, bool>(0))?)
+                })?;
+                if found {
+                    return Ok(Some(candidate));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     pub(crate) fn expanded(&self) -> Option<Self> {
         if !self.include_related {
             return None;

@@ -86,6 +86,7 @@ internal fun Mailbox.emptyInboxState(): InboxEmptyState {
     val histories = shown.map { records.histories.getValue(it.id) }
     if (histories.any { !it.complete }) return InboxEmptyState.Unconfirmed
     if (histories.any { it.inboxCount != 0L }) return InboxEmptyState.HiddenMail
+    if (shown.any { it.id in sync.checkingOnOpen }) return InboxEmptyState.Checking
     return InboxEmptyState.Clear
 }
 

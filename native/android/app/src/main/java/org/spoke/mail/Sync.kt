@@ -90,6 +90,8 @@ internal class Sync(
     /** Only true for a refresh that a person asked for. Routine syncs stay quiet. */
     var refreshing by mutableStateOf(false); private set
     var refreshingAccounts by mutableStateOf(emptySet<String>()); private set
+    // Cached Inbox counts are not confirmation from this visit. Routine polls stay quiet.
+    var checkingOnOpen by mutableStateOf(emptySet<String>()); private set
     var health by mutableStateOf(emptyMap<String, Health>()); private set
 
     suspend fun reread(id: String) {
@@ -120,10 +122,11 @@ internal class Sync(
     fun resume() {
         val now = host.elapsed()
         var ready = false
-        for (turn in turns.values) {
+        for ((id, turn) in turns) {
             val last = turn.lastSuccess ?: continue
             if (turn.failures == 0 && now - last >= MORE && turn.readAfter <= now && turn.due > now) {
                 turn.due = 0
+                checkingOnOpen += id
                 ready = true
             }
         }
@@ -168,13 +171,16 @@ internal class Sync(
             try { alerts.syncPass(account.id) { pass(account, this) } }
             finally {
                 running -= account.id
+                if (account.id in checkingOnOpen) checkingOnOpen -= account.id
                 if (account.id in refreshingAccounts) refreshingAccounts -= account.id
             }
         }
     }
 
     suspend fun run(preferred: () -> String? = { null }) = coroutineScope {
-        turns.values.forEach { if (it.failures == 0 && it.readAfter <= host.elapsed()) it.due = 0 }
+        val opened = host.elapsed()
+        turns.values.forEach { if (it.failures == 0 && it.readAfter <= opened) it.due = 0 }
+        checkingOnOpen = connected.filter { (turns[it.id]?.next ?: 0L) <= opened }.mapTo(mutableSetOf()) { it.id }
         launch(start = CoroutineStart.UNDISPATCHED) { engine.windows.collect { hurry() } }
         launch {
             host.networkAvailable.collect { available ->
@@ -219,6 +225,7 @@ internal class Sync(
         } finally {
             refreshing = false
             refreshingAccounts = emptySet()
+            checkingOnOpen = emptySet()
         }
     }
 

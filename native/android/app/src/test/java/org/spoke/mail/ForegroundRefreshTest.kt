@@ -58,6 +58,51 @@ class ForegroundRefreshTest {
             .also { runCurrent() }
     }
 
+    @Test fun comingBackAfterDoneWaitsForTheShownMailboxButRoutinePollsStayQuiet() = runTest {
+        val host = testHost()
+        val fake = host.withOutlookSecond()
+        val vm = Mailbox(host, host.engine, host.scope, host.settings, fake.accounts.toList()) {}
+        val visible = backgroundScope.launch { vm.foreground() }
+        runCurrent()
+        assertTrue(vm.page!!.rows.isNotEmpty())
+        vm.selectAll()
+        vm.act(Target.Selection, Mutation.archive)
+        runCurrent()
+        assertTrue(vm.page!!.rows.isEmpty())
+        assertEquals(InboxEmptyState.Clear, vm.emptyInboxState())
+
+        val poll = CompletableDeferred<Unit>()
+        var polling = false
+        host.microsoft.beforeSilent = { polling = true; poll.await() }
+        advanceTimeBy(15_000); runCurrent()
+        assertTrue(polling)
+        assertEquals(InboxEmptyState.Clear, vm.emptyInboxState())
+        poll.complete(Unit); runCurrent()
+        visible.cancelAndJoin()
+
+        val returning = CompletableDeferred<Unit>()
+        host.microsoft.beforeSilent = { returning.await() }
+        val back = backgroundScope.launch { vm.foreground() }
+        runCurrent()
+        assertEquals(InboxEmptyState.Checking, vm.emptyInboxState())
+        vm.narrow("personal"); runCurrent()
+        assertEquals(InboxEmptyState.Clear, vm.emptyInboxState())
+        vm.narrow("work"); runCurrent()
+        assertEquals(InboxEmptyState.Checking, vm.emptyInboxState())
+        returning.complete(Unit); runCurrent()
+        assertEquals(InboxEmptyState.Clear, vm.emptyInboxState())
+
+        // A short trip away can pause without stopping the Activity.
+        val resumed = CompletableDeferred<Unit>()
+        host.microsoft.beforeSilent = { resumed.await() }
+        advanceTimeBy(6_000)
+        vm.sync.resume(); runCurrent()
+        assertEquals(InboxEmptyState.Checking, vm.emptyInboxState())
+        resumed.complete(Unit); runCurrent()
+        assertEquals(InboxEmptyState.Clear, vm.emptyInboxState())
+        back.cancelAndJoin()
+    }
+
     @Test fun settingsReadsTheSavedServerMailboxTimeWithoutRequiringASuccessfulPull() = runTest {
         val host = testHost()
         val owner = host.atServers()
@@ -434,6 +479,105 @@ class ForegroundRefreshScreenTest {
         }
         return sample.copy(id = "proof", threadId = "proof", subject = "Updated print proof",
             body = "The new paper sample arrived.", at = NOW)
+    }
+
+    @Test fun aClearedInboxWaitsForOutlookAndCanRecoverWithoutChangingMailboxes() {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        val fake = host.withOutlookSecond()
+        val news = fake.thread(ThreadKey("work", "quote")).last().copy(id = "proof", threadId = "proof",
+            folder = "inbox", subject = "Updated print proof", at = NOW)
+        fake.messages.replaceAll { if (it.folder == "inbox") it.copy(folder = "archive") else it }
+        val opening = CompletableDeferred<Unit>()
+        host.microsoft.beforeSilent = { opening.await() }
+        fake.sync = { id ->
+            if (id != "work") SyncResult(false, 0) else {
+                if (host.microsoft.asked == null) throw MailError("offline")
+                fake.deliver(news)
+                SyncResult(false, 1)
+            }
+        }
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.waitForIdle()
+            lateinit var vm: Mailbox
+            activity.onActivity { vm = ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!! }
+            fun unconfirmed() {
+                rule.onNodeWithText("Inbox clear").assertDoesNotExist()
+                rule.onNodeWithText("Go to Done").assertDoesNotExist()
+            }
+            unconfirmed()
+            rule.onNodeWithText("Checking Inbox").assertIsDisplayed()
+            activity.onActivity { vm.narrow("work"); opening.complete(Unit) }
+            unconfirmed()
+            rule.onNodeWithText("No downloaded mail in Inbox").assertIsDisplayed()
+            host.microsoft.beforeSilent = { throw MailError("unauthorized") }
+            rule.onNodeWithContentDescription("Refresh Northwind").assertIsDisplayed().performClick()
+            unconfirmed()
+            rule.onNodeWithText("Refresh").assertDoesNotExist()
+            rule.onNodeWithText("Open settings").assertDoesNotExist()
+            host.microsoft.asking = {
+                host.microsoft.beforeSilent = {}
+                Grant("work", "test-work")
+            }
+            rule.onNodeWithContentDescription("Sign in again to Northwind").assertIsDisplayed().performClick()
+            rule.onNode(hasText(news.subject, substring = true) and hasClickAction()).assertIsDisplayed()
+            assertEquals("alex@northwind.example", host.microsoft.asked)
+            assertEquals("work", vm.filter)
+            assertEquals(Folder.inbox, vm.folder)
+            rule.onNodeWithText("Sign in again").assertDoesNotExist()
+        }
+    }
+
+    @Test fun aNewEmptyMailboxCanRetryAnOfflinePageWithoutAnAccountError() {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        val fake = host.withOutlookSecond()
+        fake.accounts.removeAll { it.id != "work" }
+        fake.messages.clear()
+        fake.answers["list"] = Json.parseToJsonElement(
+            """{"rows":[],"more":false,"incomplete":false,"offline":true,"version":1}""")
+        ActivityScenario.launch(MainActivity::class.java).use {
+            rule.onNodeWithText("No downloaded mail in Inbox").assertIsDisplayed()
+            rule.onNodeWithText("Inbox clear").assertDoesNotExist()
+            fake.answers.remove("list")
+            rule.onNodeWithText("Refresh").assertIsDisplayed().performClick()
+            rule.onNodeWithText("Inbox clear").assertIsDisplayed()
+            rule.onNodeWithText("Refresh").assertDoesNotExist()
+        }
+    }
+
+    @Test fun anEmptyInboxRetriesOnlyTheUnavailableMailboxAndRespectsItsProviderLimit() {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        val fake = host.withOutlookSecond()
+        fake.messages.clear()
+        val pulls = mutableListOf<String>()
+        fake.sync = { id ->
+            pulls += id
+            if (id != "work") SyncResult(false, 0) else {
+                if (pulls.count { it == id } == 1) throw MailError("unavailable")
+                fake.retryAfter = NOW + 30
+                throw MailError("rateLimited")
+            }
+        }
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            rule.onNodeWithText("Inbox status unavailable").assertIsDisplayed()
+            rule.onAllNodesWithText("Refresh").assertCountEquals(1)
+            rule.onNodeWithContentDescription("Refresh Northwind").assertIsDisplayed().performClick()
+            rule.onNodeWithText(MailError("rateLimited").description, substring = true).assertIsDisplayed()
+            rule.onNodeWithText("Refresh").assertDoesNotExist()
+            rule.onNodeWithText("Inbox clear").assertDoesNotExist()
+            assertEquals(listOf("work"), pulls.drop(2))
+            activity.onActivity { assertNull(ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!.filter) }
+        }
+    }
+
+    @Test fun anEmptyInboxDoesNotOfferSignInOrRefreshWhenMicrosoftIsUnavailable() {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        host.withOutlookSecond().messages.clear()
+        host.microsoft.available = false
+        ActivityScenario.launch(MainActivity::class.java).use {
+            rule.onNodeWithText(MailError("unregistered").description, substring = true).assertIsDisplayed()
+            for (label in listOf("Refresh", "Sign in again", "Inbox clear", "Go to Done"))
+                rule.onNodeWithText(label).assertDoesNotExist()
+        }
     }
 
     @Test fun aStalledInboxCanRefreshAndSignInAgainWithoutLosingTheCachedRow() {

@@ -275,7 +275,7 @@ internal class HeldPlace(private val list: LazyListState) {
                     })
             }
         }
-        end(vm)
+        end(vm, recovery != null)
     }
 }
 
@@ -291,7 +291,7 @@ internal fun Mailbox.shorterSearch(source: Page): Item? {
     return Item("Try “$words”") { if (current()) search(words, 0) }
 }
 
-private fun LazyListScope.end(vm: Mailbox) {
+private fun LazyListScope.end(vm: Mailbox, hasRecovery: Boolean) {
     val page = vm.page
     val problem = vm.listProblem
     if (problem != null) item("problem") {
@@ -328,7 +328,7 @@ private fun LazyListScope.end(vm: Mailbox) {
                     EmptyAction("Show Inbox") { if (vm.unreadOnly) vm.toggleUnread() }
                 }
             }
-            vm.folder == Folder.inbox -> EmptyInbox(vm)
+            vm.folder == Folder.inbox -> EmptyInbox(vm, hasRecovery)
             vm.folder == Folder.all -> Empty("No mail")
             else -> Empty("Nothing in ${vm.folder.title}")
         }
@@ -350,7 +350,7 @@ private fun LazyListScope.end(vm: Mailbox) {
     }
 }
 
-@Composable private fun EmptyInbox(vm: Mailbox) {
+@Composable private fun EmptyInbox(vm: Mailbox, hasRecovery: Boolean) {
     val state = vm.emptyInboxState()
     EmptyResult(state.title, state.detail, confirmed = state == InboxEmptyState.Clear) {
         when (state) {
@@ -361,7 +361,14 @@ private fun LazyListScope.end(vm: Mailbox) {
                 }
             }
             InboxEmptyState.HiddenMail -> EmptyAction("View Snoozed") { vm.choose(vm.filter, Folder.snoozed) }
-            InboxEmptyState.Unavailable -> EmptyAction("Refresh", vm::refresh)
+            InboxEmptyState.Unavailable, InboxEmptyState.Partial -> {
+                // An offline page may have no error for an individual mailbox.
+                val retry = state == InboxEmptyState.Unavailable || (!vm.sample && vm.page?.offline == true)
+                if (retry && !hasRecovery && !vm.sync.refreshing && vm.accounts.none {
+                    (vm.filter == null || it.id == vm.filter) &&
+                        vm.sync.health[it.id]?.refreshProblem in setOf("unregistered", "rateLimited")
+                }) EmptyAction("Refresh", vm::refresh)
+            }
             else -> Unit
         }
     }
@@ -588,16 +595,18 @@ private fun LazyListScope.end(vm: Mailbox) {
 
 // Keep one recovery action in reach without moving the first visible message.
 private fun Mailbox.inboxRecovery(): Account? {
-    if (place != Place.Mail || folder != Folder.inbox || selected != null || searching || page?.rows.isNullOrEmpty()) return null
-    var offline: Account? = null
+    if (place != Place.Mail || folder != Folder.inbox || selected != null || searching) return null
+    val empty = page?.rows?.isEmpty() ?: return null
+    if (empty && (unreadOnly || terms.isNotEmpty() || listProblem != null)) return null
+    var retry: Account? = null
     for (account in accounts) {
         if (account.sample || filter != null && filter != account.id) continue
-        when (sync.health[account.id]?.refreshProblem) {
+        when (val problem = sync.health[account.id]?.refreshProblem) {
             "unauthorized" -> if (!account.provider.standard && available(account.provider)) return account
-            "offline" -> if (offline == null) offline = account
+            "offline", "unavailable" -> if (retry == null && (empty || problem == "offline")) retry = account
         }
     }
-    return offline
+    return retry
 }
 
 @Composable private fun InboxRecovery(vm: Mailbox, account: Account, clock: Clock) {

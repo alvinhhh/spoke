@@ -135,6 +135,8 @@ fn related_search_first_page() {
         "quarterly forecast",
         "has:attachment trips",
         "postponed",
+        "quarterly forecast redelivery",
+        "magnolias aurora kaleidoscope",
     ] {
         let expanded = format!("is:related {query}");
         let exact = list(query);
@@ -146,6 +148,13 @@ fn related_search_first_page() {
             let result = list(&expanded);
             timings.push(start.elapsed());
             let rows = result["rows"].as_array().unwrap();
+            if query == "quarterly forecast redelivery" {
+                assert!(rows.is_empty());
+                assert_eq!(result["shorterQuery"], "quarterly forecast");
+            } else if query == "magnolias aurora kaleidoscope" {
+                assert!(rows.is_empty());
+                assert!(result.get("shorterQuery").is_none());
+            }
             assert!(
                 rows.starts_with(literal),
                 "literal results changed for {query}"

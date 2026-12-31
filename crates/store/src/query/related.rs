@@ -79,6 +79,15 @@ const BOOKINGS: &[&str] = &[
 // single-word vocabulary. Keep phrases together so "confirmation" alone
 // cannot turn a password reset into a receipt.
 fn mail_terms(word: &str, with: impl Fn(&[&str]) -> bool) -> &'static [&'static str] {
+    const MEALS: &[&str] = &[
+        "dinner",
+        "dinners",
+        "supper",
+        "lunch",
+        "brunch",
+        "breakfast",
+    ];
+    const VISITORS: &[&str] = &["visitor", "visitors", "guest", "guests"];
     match word {
         "receipt" | "receipts" => &[
             "invoice",
@@ -165,6 +174,11 @@ fn mail_terms(word: &str, with: impl Fn(&[&str]) -> bool) -> &'static [&'static 
         "registration" | "registrations" if with(&["renew", "renewal"]) => {
             &["annual filing", "registration renewal"]
         }
+        "parcel" | "parcels" | "package" | "packages" | "shipment" | "shipments"
+            if with(&["pickup", "collection"]) =>
+        {
+            &["parcel", "package", "shipment"]
+        }
         "delivery" | "deliveries" | "shipping" | "shipment" | "package" | "packages" | "parcel" => {
             &[
                 "shipped",
@@ -176,15 +190,30 @@ fn mail_terms(word: &str, with: impl Fn(&[&str]) -> bool) -> &'static [&'static 
                 "parcel",
             ]
         }
-        "pickup" | "collection" if with(&["order", "orders", "parcel", "repair", "repairs"]) => &[
-            "ready to pick up",
-            "pick up your order",
-            "ready for pickup",
-            "ready to collect",
-            "ready for collection",
-            "available for pickup",
-            "available for collection",
-        ],
+        "pickup" | "collection"
+            if with(&[
+                "order",
+                "orders",
+                "parcel",
+                "parcels",
+                "package",
+                "packages",
+                "shipment",
+                "shipments",
+                "repair",
+                "repairs",
+            ]) =>
+        {
+            &[
+                "ready to pick up",
+                "pick up your order",
+                "ready for pickup",
+                "ready to collect",
+                "ready for collection",
+                "available for pickup",
+                "available for collection",
+            ]
+        }
         // A repair notice often describes the work without calling it a
         // repair. A replacement part on its own is also common in ads.
         "repair" | "repairs" if with(&["pickup", "collection"]) => &[
@@ -227,6 +256,24 @@ fn mail_terms(word: &str, with: impl Fn(&[&str]) -> bool) -> &'static [&'static 
         "swap" | "swaps" => &["exchange", "exchanges", "exchanging", "exchanged"],
         "dinner" | "dinners" => &["supper"],
         "supper" => &["dinner"],
+        "weekend" | "weekends" if with(MEALS) => &["saturday", "sunday"],
+        "invite" | "invites" | "invitation" | "invitations" if with(MEALS) => &[
+            "rsvp",
+            "invited",
+            "join us",
+            "can you bring",
+            "i m bringing",
+            "i ll bring",
+            "please bring",
+            "invitation",
+        ],
+        "visitor" | "visitors" if with(&["directions", "instructions", "access"]) => {
+            &["guest pass", "guest badge", "guest access", "visitor pass"]
+        }
+        "directions" | "instructions" if with(VISITORS) => {
+            &["check in", "report to", "reception desk", "sign in at"]
+        }
+        "pressroom" if with(VISITORS) => &["press room", "print room"],
         // A question about a venue needs both a location and directions.
         // Matching the place alone would also return notices about fees.
         "which" | "what" if with(&["entrance", "door", "exit", "gate", "platform"]) => &[

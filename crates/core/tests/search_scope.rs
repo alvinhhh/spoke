@@ -30,6 +30,8 @@ fn related_search_finds_mail_from_a_remembered_task() {
         ("renew registration", "personal", "renewal"),
         ("rail booking", "personal", "trains"),
         ("library book", "personal", "library"),
+        ("weekend dinner invite", "personal", "supper"),
+        ("pressroom visitor instructions", "work", "visitor-pass"),
     ] {
         let literal = page(words);
         assert_eq!(literal["rows"], json!([]), "{words}");

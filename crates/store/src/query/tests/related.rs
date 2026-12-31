@@ -317,6 +317,119 @@ fn related_results_keep_the_topic_when_looking_for_directions_and_links() {
 }
 
 #[test]
+fn a_meal_invitation_needs_a_day_and_signs_of_participation() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = live_boxes(&dir);
+    store
+        .mailbox_mut("work")
+        .unwrap()
+        .apply(
+            &missing_page(vec![
+                mail(
+                    "work",
+                    "potluck",
+                    "Saturday supper at the lodge. I'll bring tea. Please RSVP.",
+                    6,
+                ),
+                mail(
+                    "work",
+                    "friends",
+                    "I’m bringing dessert to the Sunday supper.",
+                    5,
+                ),
+                mail(
+                    "work",
+                    "menu",
+                    "Sunday dinner recipes. Sign up for emails.",
+                    4,
+                ),
+                mail(
+                    "work",
+                    "midweek",
+                    "Can you bring fruit to Wednesday's supper?",
+                    3,
+                ),
+                mail("work", "other", "Sunday yoga. Please RSVP.", 2),
+                mail("work", "separate", "Sunday brunch specials.", 1),
+                mail("work", "separate", "Please RSVP.", 0),
+            ]),
+            None,
+        )
+        .unwrap();
+    let mailbox = store.mailbox("work").unwrap();
+    let find = |q| related_ids(mailbox, q);
+    assert_eq!(find("weekend dinner invite"), ["potluck", "friends"]);
+    assert_eq!(find("saturday dinner invitation"), ["potluck"]);
+    assert!(find("weekend brunch invite").is_empty());
+    assert!(find(r#""weekend" dinner invite"#).is_empty());
+    assert!(find("weekend yoga invite").is_empty());
+    assert!(find("weekend").is_empty());
+}
+
+#[test]
+fn guest_directions_and_parcel_pickups_require_the_right_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = live_boxes(&dir);
+    store
+        .mailbox_mut("work")
+        .unwrap()
+        .apply(
+            &missing_page(vec![
+                mail(
+                    "work",
+                    "tour",
+                    "Your guest badge for the press room. Please check in at reception.",
+                    8,
+                ),
+                mail(
+                    "work",
+                    "studio",
+                    "Report to the east lobby for a guest pass to the print room.",
+                    7,
+                ),
+                mail(
+                    "work",
+                    "notice",
+                    "Print room guest pass fees have increased.",
+                    6,
+                ),
+                mail(
+                    "work",
+                    "parking",
+                    "Guest pass for parking. Check in at the gate.",
+                    5,
+                ),
+                mail(
+                    "work",
+                    "safety",
+                    "The print room now requires staff to check in.",
+                    4,
+                ),
+                mail(
+                    "work",
+                    "counter",
+                    "Your parcel is ready to collect at the counter.",
+                    3,
+                ),
+                mail("work", "door", "Your package is out for delivery.", 2),
+                mail("work", "library", "The books are ready for collection.", 1),
+            ]),
+            None,
+        )
+        .unwrap();
+    let mailbox = store.mailbox("work").unwrap();
+    let find = |q| related_ids(mailbox, q);
+    assert_eq!(find("pressroom visitor instructions"), ["tour", "studio"]);
+    assert_eq!(find("parking visitor directions"), ["parking"]);
+    assert!(find("pressroom").is_empty());
+    assert!(find("directions").is_empty());
+    assert!(find(r#"pressroom "visitor" instructions"#).is_empty());
+    assert_eq!(find("package pickup"), ["counter"]);
+    assert_eq!(find("parcel collection"), ["counter"]);
+    assert!(find("pickup").is_empty());
+}
+
+#[test]
 fn related_search_finds_boarding_passes_and_amended_invoices() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = live_boxes(&dir);

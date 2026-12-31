@@ -219,7 +219,11 @@ mod graph_retry {
         }
     }
 
-    fn check_retry(failure: Exchange, first_error: Option<Error>) {
+    fn check_retry(
+        failure: Exchange,
+        first_error: Option<Error>,
+        repeated_inbox_error: Option<(Remote, Error)>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::open(dir.path(), &[53; 32]).unwrap();
         let profile = spoke_sync::Profile {
@@ -264,15 +268,34 @@ mod graph_retry {
         if let Some(error) = first_error {
             assert_eq!(wake(), Err(error));
             wire.done();
-            let mut state = engine.lock().unwrap();
-            let m = state.store.mailbox_mut(&id).unwrap();
-            assert_eq!(m.outbox().unwrap(), std::slice::from_ref(&queued));
-            // Simulate a wake two hours later. Make the same ticket due
-            // again through the store, without waiting for the retry timer.
-            let job = m.claim(now() + 7200).unwrap().unwrap();
-            assert_eq!(job.draft.id, queued.draft_id);
-            m.settle(&job, SendOutcome::Retry { at: now() - 1 })
-                .unwrap();
+            let reschedule = |at| {
+                let mut state = engine.lock().unwrap();
+                let m = state.store.mailbox_mut(&id).unwrap();
+                assert_eq!(m.outbox().unwrap(), std::slice::from_ref(&queued));
+                let job = m.claim(now() + 7200).unwrap().unwrap();
+                assert_eq!(job.draft.id, queued.draft_id);
+                m.settle(&job, SendOutcome::Retry { at }).unwrap();
+            };
+            if let Some((remote, expected)) = repeated_inbox_error {
+                // Keep both wakes inside the send backoff without racing a real timer.
+                reschedule(now() + 3600);
+                for _ in 0..2 {
+                    wire.expect([Exchange {
+                        verb: Method::GET,
+                        suffix: "mailFolders/inbox",
+                        reply: Err(remote),
+                    }]);
+                    assert_eq!(wake().unwrap_err(), expected);
+                    wire.done();
+                }
+                // Once due, the original ticket must get another Sent lookup.
+                // A 500 keeps it queued and lets the Inbox recover in the same wake.
+                wire.expect([reply(Method::GET, SENT, 500, json!({}))]);
+            }
+            // Simulate a wake two hours later with the same ticket due again.
+            reschedule(now() - 1);
+            let state = engine.lock().unwrap();
+            let m = state.store.mailbox(&id).unwrap();
             assert!(m.next_send_at().unwrap().unwrap() <= now());
             let mut sync = m.get::<SyncState>("sync").unwrap().unwrap();
             sync.discovered -= 7200;
@@ -330,12 +353,31 @@ mod graph_retry {
                     reply: Err(remote),
                 },
                 Some(expected),
+                None,
+            );
+        }
+    }
+
+    #[test]
+    fn due_preflight_retries_after_two_interrupted_inbox_wakes() {
+        for failure in [
+            (Remote::WindowClosed, Error::Cancelled),
+            (Remote::Offline, Error::Offline),
+        ] {
+            check_retry(
+                Exchange {
+                    verb: Method::GET,
+                    suffix: SENT,
+                    reply: Err(Remote::WindowClosed),
+                },
+                Some(Error::Cancelled),
+                Some(failure),
             );
         }
     }
 
     #[test]
     fn sent_preflight_500_allows_inbox_in_the_same_wake() {
-        check_retry(reply(Method::GET, SENT, 500, json!({})), None);
+        check_retry(reply(Method::GET, SENT, 500, json!({})), None, None);
     }
 }

@@ -2295,6 +2295,146 @@ fn an_interrupted_folder_walk_leaves_the_next_refresh_for_new_mail() {
 }
 
 #[test]
+fn discovery_can_run_while_inbox_has_older_pages_in_an_eight_folder_rotation() {
+    let f = Fixture::new(&[INBOX], &[]);
+    f.expect([holds(INBOX, &[])]);
+    f.settle();
+    f.tune(|sync| {
+        sync.discovered -= 7200;
+        sync.last_inbox_check -= 7200;
+        let inbox = &mut sync.streams[0];
+        inbox.cursor = None;
+        inbox.next = Some(skip(INBOX, "backfill"));
+        for number in 1..8 {
+            let folder = format!("project{number}");
+            sync.streams.push(Stream {
+                cursor: Some(delta(&folder, "1")),
+                folder,
+                ..Default::default()
+            });
+        }
+        sync.turn = 1;
+    });
+    let start = f.server().calls.len();
+    f.expect([
+        get(listing(INBOX), partial(&[], skip(INBOX, "head"))),
+        step(Method::GET, "mailFolders", Err(Remote::WindowClosed)),
+    ]);
+    f.check(SyncMode::Background).unwrap();
+    f.done();
+    let server = f.server();
+    let checked = server.calls[start..]
+        .iter()
+        .take_while(|c| c.path() != "mailFolders")
+        .filter(|c| c.query("$deltatoken").is_some())
+        .count();
+    assert!(checked >= 2);
+    drop(server);
+    f.tune(|sync| {
+        assert_eq!(sync.streams[0].next, Some(skip(INBOX, "backfill")));
+        assert!(sync.resume_import);
+    });
+}
+
+#[test]
+fn discovery_survives_a_timeout_fetching_the_next_message_page() {
+    let mut f = Fixture::new(&[INBOX], &[]);
+    f.expect([holds(INBOX, &[])]);
+    f.settle();
+    f.tune(|sync| sync.discovered -= 7200);
+    f.server().folders.push(FOLDERS[1]);
+    f.expect([step(
+        Method::GET,
+        delta(INBOX, "1"),
+        Err(Remote::WindowClosed),
+    )]);
+    assert_eq!(f.sync(), Err(Error::Cancelled));
+    f.done();
+    f.restart();
+    f.tune(|sync| {
+        assert!(sync.streams.iter().any(|s| s.folder == "archive"));
+        assert_eq!(sync.retry_discovery, 0);
+        assert!(!sync.discovery_due(now()));
+    });
+    f.expect([holds(ARCHIVE, &[])]);
+    f.settle();
+    f.done();
+    assert_eq!(f.cursor("archive"), Some(delta(ARCHIVE, "1")));
+}
+
+#[test]
+fn widely_spaced_foreground_pages_check_inbox_then_find_folders() {
+    let f = Fixture::new(&[INBOX], &[]);
+    f.expect([holds(INBOX, &[])]);
+    f.settle();
+    f.tune(|sync| {
+        sync.discovered -= 7200;
+        sync.last_inbox_check -= 7200;
+    });
+    let start = f.server().calls.len();
+    assert_eq!(f.sync().unwrap()["more"], true);
+    assert!(
+        f.server().calls[start..]
+            .iter()
+            .any(|c| c.target() == delta(INBOX, "1"))
+    );
+    assert!(
+        !f.server().calls[start..]
+            .iter()
+            .any(|c| c.path() == "mailFolders")
+    );
+
+    // Other accounts can hold up the next page beyond the Inbox interval.
+    f.tune(|sync| sync.last_inbox_check -= 30);
+    f.sync().unwrap();
+    f.done();
+    assert_eq!(
+        f.server().calls[start..]
+            .iter()
+            .filter(|c| c.path() == "mailFolders")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn sparse_background_wakes_check_inbox_and_archive_before_retrying_discovery() {
+    let f = Fixture::new(&[INBOX, ARCHIVE], &[]);
+    f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[])]);
+    f.settle();
+    f.done();
+
+    let inbox = delta(INBOX, "1");
+    let archive = delta(ARCHIVE, "1");
+    for wake in 1..=3 {
+        // Each wake comes after both the discovery interval and the retry delay.
+        f.tune(|sync| {
+            let gap = 4000;
+            sync.discovered -= gap;
+            sync.retry_discovery = (sync.retry_discovery - gap).max(0);
+            sync.last_inbox_check -= gap;
+            for stream in &mut sync.streams {
+                stream.pending_since = stream.pending_since.map(|at| at - gap);
+                stream.checked_at = stream.checked_at.map(|at| at - gap);
+            }
+        });
+        let start = f.server().calls.len();
+        f.expect([step(Method::GET, "mailFolders", Err(Remote::WindowClosed))]);
+        f.check(SyncMode::Background).unwrap();
+        f.done();
+
+        let server = f.server();
+        let mut feeds = server.calls[start..]
+            .iter()
+            .take_while(|call| call.path() != "mailFolders")
+            .filter(|call| call.query("$deltatoken").is_some())
+            .map(Call::target);
+        assert_eq!(feeds.next(), Some(inbox.as_str()), "wake {wake}");
+        assert!(feeds.any(|url| url == archive), "wake {wake}");
+    }
+}
+
+#[test]
 fn unreadable_recent_body_does_not_hold_back_other_mail_during_import() {
     let bad = mail("damaged", DESK, "Broken item", "Bad download.");
     let new = mail("new", DESK, "This morning", "Fresh message.");

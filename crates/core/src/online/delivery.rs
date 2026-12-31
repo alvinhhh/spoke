@@ -215,15 +215,6 @@ impl Engine {
         err.into()
     }
 
-    pub(super) fn finish_reconcile_yield(&self, id: &str) -> Result<()> {
-        let state = self.lock()?;
-        let m = state.store.mailbox(id)?;
-        if m.get::<bool>("reconcileYield")? == Some(true) {
-            m.clear("reconcileYield")?;
-        }
-        Ok(())
-    }
-
     fn reconcile_outbox<T: Transport>(
         &self,
         id: &str,

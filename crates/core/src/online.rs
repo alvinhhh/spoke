@@ -111,6 +111,8 @@ pub(super) enum SyncMode {
 enum Slot {
     Inbox,
     Live,
+    // Like Live, after both Inbox and the saved rotation have had a turn.
+    AfterRotation,
     Rotation,
     Spare,
 }
@@ -120,6 +122,7 @@ impl Slot {
     fn of(page: usize) -> Self {
         match page {
             0 => Self::Inbox,
+            3 => Self::AfterRotation,
             _ if page % 3 == 2 => Self::Rotation,
             _ => Self::Live,
         }
@@ -144,8 +147,8 @@ impl SyncState {
         let clock = match poll {
             Poll::Foreground(clock) => clock,
             Poll::Wake
-            | Poll::ReceiveOnly(Slot::Inbox | Slot::Live)
-            | Poll::Continue(Slot::Live) => now(),
+            | Poll::ReceiveOnly(Slot::Inbox | Slot::Live | Slot::AfterRotation)
+            | Poll::Continue(Slot::Live | Slot::AfterRotation) => now(),
             _ => return false,
         };
         !self.resume_import
@@ -153,6 +156,34 @@ impl SyncState {
             && self.streams.iter().any(|stream| {
                 stream.folder == "inbox" && stream.cursor.is_none() && stream.next.is_some()
             })
+    }
+
+    fn discovery_due(&self, clock: i64) -> bool {
+        !self.read_first
+            && self.discovered.saturating_add(3600) < clock
+            && self.retry_discovery <= clock
+    }
+
+    // A slow folder listing can use up an entire wake. Check known feeds
+    // first, even when the previous retry time expired while the device slept.
+    fn discover_before(&self, poll: Poll) -> bool {
+        match poll {
+            Poll::Foreground(clock) => {
+                // A second account can take longer than the Inbox interval.
+                // Once we checked Inbox after discovery came due, let it proceed.
+                !self.resume_import
+                    && (!self.inbox_due(clock)
+                        || self.last_inbox_check
+                            > self
+                                .discovered
+                                .saturating_add(3600)
+                                .max(self.retry_discovery))
+            }
+            Poll::Wake | Poll::ReceiveOnly(Slot::Inbox) => false,
+            Poll::Continue(slot) | Poll::ReceiveOnly(slot) => {
+                self.discovered == 0 || matches!(slot, Slot::AfterRotation | Slot::Spare)
+            }
+        }
     }
 
     fn index(&self, poll: Poll) -> usize {
@@ -165,7 +196,7 @@ impl SyncState {
         };
         match slot {
             Slot::Inbox => self.streams.iter().position(|s| s.folder == "inbox"),
-            Slot::Live => self.live(turn),
+            Slot::Live | Slot::AfterRotation => self.live(turn),
             Slot::Spare => self.stale_folder(),
             Slot::Rotation => None,
         }
@@ -747,7 +778,9 @@ impl Engine {
                         .store
                         .mailbox(&a.id)?
                         .get::<SyncState>("sync")?
-                        .is_some_and(|sync| sync.stale_folder().is_some())
+                        .is_some_and(|sync| {
+                            sync.stale_folder().is_some() || sync.discovery_due(now())
+                        })
                 {
                     break;
                 }
@@ -818,6 +851,16 @@ impl Engine {
             self.push(id, client, cancel, Some(&mut cursor))?;
         }
         check(cancel)?;
+        // Reserve one attempt, not a successful download. If the network
+        // repeatedly drops during reads, writes must still get their turn.
+        let read_first = cursor.read_first;
+        if read_first {
+            cursor.read_first = false;
+            self.lock()?.store.mailbox(id)?.set("sync", &cursor)?;
+        }
+        if sent_yielded {
+            self.lock()?.store.mailbox(id)?.clear("reconcileYield")?;
+        }
         if cursor.streams.is_empty() {
             cursor.streams.push(Stream {
                 folder: if graph { "inbox" } else { "all" }.into(),
@@ -849,8 +892,6 @@ impl Engine {
                 }
             };
             check(cancel)?;
-            self.finish_reconcile_yield(id)?;
-            cursor.read_first = false;
             cursor.head_failures = 0;
             cursor.inbox_head = page
                 .messages
@@ -872,16 +913,15 @@ impl Engine {
             )?;
             return Ok(json!({"more":true,"changed":changed,"incomplete":true}));
         } else if graph
-            && !cursor.read_first
+            && !read_first
             && !sent_yielded
-            && !cursor.resume_import
-            && cursor.discovered.saturating_add(3600) < now()
-            && cursor.retry_discovery <= now()
+            && cursor.discovery_due(now())
+            && cursor.discover_before(poll)
         {
-            // If the wake expires partway through a folder walk, spend
-            // the next one on existing mailboxes instead of starting over.
+            // A continuation already used this wake for mail. Reserving the
+            // next one as well would repeatedly skip the outgoing queue.
             cursor.retry_discovery = now() + 300;
-            cursor.read_first = true;
+            cursor.read_first = matches!(poll, Poll::Foreground(_));
             self.lock()?.store.mailbox(id)?.set("sync", &cursor)?;
             let folders = match client.folders() {
                 Ok(folders) => {
@@ -905,6 +945,7 @@ impl Engine {
                     // permission and availability boundaries. Keep polling
                     // the streams we already know about.
                     cursor.retry_discovery = now() + 300;
+                    cursor.read_first = false;
                     Vec::new()
                 }
             };
@@ -916,6 +957,9 @@ impl Engine {
                     })
                 }
             }
+            // A short wake may end before the first page of a new folder.
+            check(cancel)?;
+            self.lock()?.store.mailbox(id)?.set("sync", &cursor)?;
         }
         check(cancel)?;
         let previous = cursor.turn % cursor.streams.len();
@@ -973,11 +1017,7 @@ impl Engine {
         } else {
             None
         };
-        if cursor.read_first {
-            check(cancel)?;
-            cursor.read_first = false;
-            self.lock()?.store.mailbox(id)?.set("sync", &cursor)?;
-        }
+        check(cancel)?;
         let stream = match &mut cursor.gmail_history {
             Some(history) if reading_history => &mut history.feed,
             _ => &mut cursor.streams[i],
@@ -1002,7 +1042,6 @@ impl Engine {
                 .set("retryAfter", &delivery::retry_at(*err))?;
         }
         check(cancel)?;
-        self.finish_reconcile_yield(id)?;
         if stream.folder == "inbox" && (stream.next.is_none() || stream.cursor.is_some()) {
             cursor.last_inbox_check = now();
         }
@@ -1150,7 +1189,11 @@ impl Engine {
             cursor.begin_folder_pass(now());
         }
         cursor.turn = next_turn;
-        let more = cursor.more(graph);
+        let more = cursor.more(graph)
+            || (graph
+                && matches!(poll, Poll::Foreground(_))
+                && cursor.discovery_due(now())
+                && !sent_yielded);
         // A routine poll of the next folder need not show a backfill banner.
         let incomplete = graph && cursor.discovered == 0
             || cursor.retry_discovery != 0

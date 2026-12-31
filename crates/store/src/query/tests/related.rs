@@ -46,6 +46,155 @@ fn mail(account: &str, tid: &str, body: &str, at: i64) -> Message {
     }
 }
 
+fn related_ids(mailbox: &Mailbox, words: &str) -> Vec<String> {
+    mailbox
+        .list(
+            View::All,
+            &format!("is:related {words}"),
+            0,
+            20,
+            Arc::default(),
+        )
+        .unwrap()
+        .into_iter()
+        .filter(|r| r.related)
+        .map(|r| r.thread_id)
+        .collect()
+}
+
+#[test]
+fn mail_context_only_broadens_unquoted_words_in_the_same_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = live_boxes(&dir);
+    store
+        .mailbox_mut("work")
+        .unwrap()
+        .apply(
+            &missing_page(vec![
+                mail("work", "hold", "Library: Your hold is ready for pickup", 8),
+                mail("work", "overdue", "Library: an item is overdue", 7),
+                mail("work", "orders", "Your order is ready for pickup", 6),
+                mail("work", "travel", "Here are your train tickets", 5),
+                mail("work", "help", "We opened a support ticket", 4),
+                mail(
+                    "work",
+                    "filing",
+                    "Your company's annual filing is due for renewal",
+                    3,
+                ),
+                mail("work", "letter", "Read our annual report", 2),
+                mail("work", "split", "Directions to the library", 1),
+                mail("work", "split", "Your hold is ready", 2),
+            ]),
+            None,
+        )
+        .unwrap();
+    let mailbox = store.mailbox("work").unwrap();
+    let find = |words| related_ids(mailbox, words);
+    assert_eq!(find("LIBRARY books"), ["hold", "overdue"]);
+    assert_eq!(find("library loan"), ["hold", "overdue"]);
+    assert_eq!(find("library due"), ["overdue"]);
+    assert_eq!(find("booking Rail"), ["travel"]);
+    assert_eq!(find("business registration"), ["filing"]);
+    for query in [
+        "book",
+        r#""library" book"#,
+        r#"library "book""#,
+        "from:maya book",
+        "booking",
+        "booking help",
+        "registration",
+        "business",
+        "business registration 2025",
+    ] {
+        assert!(find(query).is_empty(), "{query}");
+    }
+}
+
+#[test]
+fn related_search_finds_boarding_passes_and_amended_invoices() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = live_boxes(&dir);
+    store
+        .mailbox_mut("work")
+        .unwrap()
+        .apply(
+            &missing_page(vec![
+                mail("work", "pass", "Your boarding pass and ticket receipt", 3),
+                mail("work", "amendment", "Amended invoice", 2),
+                mail("work", "original", "Invoice", 1),
+            ]),
+            None,
+        )
+        .unwrap();
+    let mailbox = store.mailbox("work").unwrap();
+    assert_eq!(related_ids(mailbox, "flight ticket"), ["pass"]);
+    assert_eq!(related_ids(mailbox, "corrected invoices"), ["amendment"]);
+}
+
+#[test]
+fn related_search_requires_a_matching_subject_as_well_as_the_requested_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = live_boxes(&dir);
+    store
+        .mailbox_mut("work")
+        .unwrap()
+        .apply(
+            &missing_page(vec![
+                mail(
+                    "work",
+                    "registry",
+                    "Registry notice: annual filing due soon",
+                    15,
+                ),
+                mail("work", "gifts", "Wedding registry: register for gifts", 14),
+                mail("work", "footer", "Contoso Ltd, a registered company", 13),
+                mail(
+                    "work",
+                    "guide",
+                    "Train new staff before closing this support ticket",
+                    12,
+                ),
+                mail(
+                    "work",
+                    "support",
+                    "We received your support ticket. Allow two business days.",
+                    11,
+                ),
+                mail("work", "code", "Rails upgrade ticket", 10),
+                mail("work", "class", "Training tickets are on sale", 9),
+                mail("work", "party", "Wedding weekend itinerary", 8),
+                mail(
+                    "work",
+                    "finance",
+                    "Bankruptcy filing hits small business lenders",
+                    7,
+                ),
+                mail("work", "tax", "Renew your plan. Tax filing tips inside.", 6),
+                mail("work", "compliance", "Your LLC annual report is due", 5),
+                mail("work", "transit", "Your bus tickets", 4),
+                mail("work", "trip", "Rail reservations confirmed", 3),
+                mail("work", "return", "Here is your train ticket", 2),
+                mail("work", "offer", "Updated quote: USD 650", 1),
+            ]),
+            None,
+        )
+        .unwrap();
+    let mailbox = store.mailbox("work").unwrap();
+    let find = |words| related_ids(mailbox, words);
+    assert_eq!(find("bus booking"), ["transit"]);
+    assert_eq!(find("rail booking"), ["trip", "return"]);
+    assert_eq!(find("railroad bookings"), ["trip", "return"]);
+    assert_eq!(find("trains booking"), ["trip", "return"]);
+    assert_eq!(find("train booking"), ["trip", "return"]);
+    assert_eq!(find("train ticket"), ["trip"]);
+    assert!(find("flight booking").is_empty());
+    assert_eq!(find("business registration"), ["registry", "compliance"]);
+    assert!(find("renew registration").is_empty());
+    assert_eq!(find("revised price"), ["offer"]);
+    assert!(find("bus ticket").is_empty());
+}
+
 #[test]
 fn exact_results_win_globally_and_each_conversation_appears_once_across_pages() {
     let dir = tempfile::tempdir().unwrap();

@@ -72,7 +72,7 @@ pub struct Filter {
     // Only unquoted free text can be expanded. Provider plans always use text.
     include_related: bool,
     expandable: Vec<usize>,
-    alternatives: BTreeMap<usize, Vec<&'static str>>,
+    alternatives: BTreeMap<usize, related::Expansion>,
 }
 fn date(v: &str) -> Result<i64> {
     let format = time::macros::format_description!("[year]-[month]-[day]");
@@ -109,27 +109,24 @@ impl Filter {
         Ok(Some(filter))
     }
 
+    fn related_terms(&self) -> impl Iterator<Item = (usize, related::Expansion)> + '_ {
+        self.expandable.iter().filter_map(|&i| {
+            // Context comes only from ordinary words. An address, a quoted
+            // phrase or a filter must never change the meaning of other terms.
+            let context = self.expandable.iter().map(|&j| self.text[j].1.as_str());
+            related::neighbors(&self.text[i].1, context).map(|terms| (i, terms))
+        })
+    }
+
     pub(crate) fn can_try_related(&self) -> bool {
-        !self.include_related
-            && self
-                .expandable
-                .iter()
-                .any(|&i| !related::neighbors(&self.text[i].1).is_empty())
+        !self.include_related && self.related_terms().next().is_some()
     }
 
     pub(crate) fn expanded(&self) -> Option<Self> {
         if !self.include_related {
             return None;
         }
-        let alternatives: BTreeMap<_, _> = self
-            .expandable
-            .iter()
-            .filter_map(|&i| {
-                let words = related::neighbors(&self.text[i].1);
-                (!words.is_empty()).then_some((i, words))
-            })
-            .take(6)
-            .collect();
+        let alternatives: BTreeMap<_, _> = self.related_terms().take(6).collect();
         (!alternatives.is_empty()).then(|| Self {
             alternatives,
             ..self.clone()
@@ -141,18 +138,17 @@ impl Filter {
             .iter()
             .enumerate()
             .map(|(i, (field, word))| {
-                let literal = format!("{}\"{word}\"*", field.column());
                 let Some(words) = self.alternatives.get(&i) else {
-                    return literal;
+                    return format!("{}\"{word}\"*", field.column());
                 };
                 // A term can match literally anywhere as before. Model terms
                 // are whole words in content, never addresses or sender names.
-                let choices = words
-                    .iter()
-                    .map(|word| format!("\"{word}\""))
-                    .collect::<Vec<_>>()
-                    .join(" OR ");
-                format!("({literal} OR {{subject body filename}} : ({choices}))")
+                let choices = words.choices();
+                let prefix = if words.travel { "" } else { "*" };
+                format!(
+                    "({}\"{word}\"{prefix} OR {{subject body filename}} : ({choices}))",
+                    field.column()
+                )
             })
             .collect::<Vec<_>>()
             .join(" AND ")

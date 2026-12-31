@@ -19,10 +19,66 @@ fn model(word: &str) -> impl Iterator<Item = &'static str> {
         .flat_map(|i| entries[i].1.split('\t'))
 }
 
+#[derive(Clone)]
+pub(super) struct Expansion {
+    pub terms: Vec<&'static str>,
+    pub travel: bool,
+}
+
+impl Expansion {
+    pub fn choices(&self) -> String {
+        self.terms
+            .iter()
+            .map(|&word| {
+                // "Train new staff to handle support tickets" contains both
+                // words, but neither is evidence of a rail reservation.
+                if self.travel && matches!(word, "ticket" | "tickets") {
+                    format!(r#"("{word}" NOT "support {word}")"#)
+                } else {
+                    format!(r#""{word}""#)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" OR ")
+    }
+}
+
+const TRANSPORT: &[&[&str]] = &[
+    &[
+        "rail",
+        "train",
+        "trains",
+        "railway",
+        "railways",
+        "railroad",
+        "railroads",
+    ],
+    &["bus", "buses"],
+    &["ferry", "ferries"],
+    &[
+        "flight",
+        "flights",
+        "airline",
+        "airlines",
+        "airfare",
+        "boarding pass",
+    ],
+];
+const BOOKINGS: &[&str] = &[
+    "booking",
+    "bookings",
+    "reservation",
+    "reservations",
+    "booked",
+    "ticket",
+    "tickets",
+    "itinerary",
+];
+
 // Common phrases in transactional mail. They are absent from the model's
 // single-word vocabulary. Keep phrases together so "confirmation" alone
 // cannot turn a password reset into a receipt.
-fn mail_terms(word: &str) -> &'static [&'static str] {
+fn mail_terms(word: &str, with: impl Fn(&[&str]) -> bool) -> &'static [&'static str] {
     match word {
         "receipt" | "receipts" => &[
             "invoice",
@@ -44,6 +100,38 @@ fn mail_terms(word: &str) -> &'static [&'static str] {
         ],
         "estimate" | "estimates" => &["quote", "quotes", "quotation", "pricing proposal"],
         "quote" | "quotes" => &["estimate", "estimates", "quotation", "pricing proposal"],
+        "price" | "prices" | "pricing" => &[
+            "quote",
+            "quotes",
+            "estimate",
+            "estimates",
+            "quotation",
+            "price list",
+        ],
+        "revised" | "updated" | "corrected" | "amended"
+            if with(&[
+                "price",
+                "prices",
+                "pricing",
+                "quote",
+                "quotes",
+                "estimate",
+                "estimates",
+                "invoice",
+                "invoices",
+                "cost",
+                "costs",
+            ]) =>
+        {
+            &[
+                "revised",
+                "updated",
+                "corrected",
+                "amended",
+                "revision",
+                "correction",
+            ]
+        }
         "refund" | "refunds" => &["refunded", "reimbursement", "money back", "credited back"],
         "flight" | "flights" => &[
             "airfare",
@@ -56,6 +144,27 @@ fn mail_terms(word: &str) -> &'static [&'static str] {
         "vacation" | "vacations" => &["holiday", "trip", "travel", "time off"],
         "reservation" | "reservations" => &["booking", "booked"],
         "booking" | "bookings" => &["reservation", "reservations"],
+        "book" | "books" | "loan" | "loans" if with(&["library", "libraries"]) => &[
+            "your hold",
+            "ready for pickup",
+            "ready to collect",
+            "checked out",
+            "due back",
+            "overdue",
+        ],
+        "due" if with(&["library", "libraries"]) => &["overdue", "return by"],
+        "business" | "company" if with(&["registration", "registrations"]) => {
+            &["business", "company", "corporation", "llc", "registry"]
+        }
+        "registration" | "registrations" if with(&["business", "company"]) => &[
+            "annual filing",
+            "annual report",
+            "articles of incorporation",
+            "statement of information",
+        ],
+        "registration" | "registrations" if with(&["renew", "renewal"]) => {
+            &["annual filing", "registration renewal"]
+        }
         "delivery" | "deliveries" | "shipping" | "shipment" | "package" | "packages" | "parcel" => {
             &[
                 "shipped",
@@ -81,13 +190,47 @@ fn mail_terms(word: &str) -> &'static [&'static str] {
     }
 }
 
-pub(super) fn neighbors(term: &str) -> Vec<&'static str> {
+pub(super) fn neighbors<'a>(
+    term: &str,
+    context: impl Iterator<Item = &'a str> + Clone,
+) -> Option<Expansion> {
     if !term.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return Vec::new();
+        return None;
     }
     let word = term.to_ascii_lowercase();
+    let with = |hints: &[&str]| {
+        context
+            .clone()
+            .any(|term| hints.iter().any(|hint| term.eq_ignore_ascii_case(hint)))
+    };
+    // A support ticket mentioning "business days" is not a bus booking.
+    // Keep full transport words in the related pass. The earlier literal
+    // pass still matches prefixes, including partially typed words.
+    let travel = if BOOKINGS.contains(&word.as_str()) && TRANSPORT.iter().any(|mode| with(mode)) {
+        Some(BOOKINGS)
+    } else {
+        TRANSPORT
+            .iter()
+            .copied()
+            .find(|mode| mode.contains(&word.as_str()) && with(BOOKINGS))
+    };
+    if let Some(group) = travel {
+        return Some(Expansion {
+            terms: group
+                .iter()
+                .copied()
+                .filter(|other| *other != word)
+                .collect(),
+            travel: true,
+        });
+    }
+    // A registered-company footer says nothing about an annual filing.
+    // Only expand this phrase to the specific documents listed above.
+    let filing = matches!(word.as_str(), "registration" | "registrations")
+        && with(&["business", "company", "renew", "renewal"]);
+    let model_terms = model(&word).filter(|_| !filing);
     let mut words = Vec::new();
-    for other in mail_terms(&word).iter().copied().chain(model(&word)) {
+    for other in mail_terms(&word, with).iter().copied().chain(model_terms) {
         if !other.starts_with(&word) && !words.contains(&other) {
             words.push(other);
             if words.len() == 8 {
@@ -95,7 +238,10 @@ pub(super) fn neighbors(term: &str) -> Vec<&'static str> {
             }
         }
     }
-    words
+    (!words.is_empty()).then_some(Expansion {
+        terms: words,
+        travel: false,
+    })
 }
 
 #[cfg(test)]
@@ -115,6 +261,11 @@ mod tests {
             assert!(words.split('\t').count() <= 5);
             previous = term;
         }
+        let neighbors = |word: &str| {
+            neighbors(word, std::iter::empty())
+                .map(|group| group.terms)
+                .unwrap_or_default()
+        };
         assert!(neighbors("DENTIST").contains(&"dental"));
         assert!(neighbors("postponed").contains(&"delayed"));
         assert!(neighbors("abroad").contains(&"overseas"));

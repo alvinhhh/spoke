@@ -8,6 +8,49 @@ use spoke_store::Store;
 const QUERY: &str = "from:maya renewal";
 
 #[test]
+fn related_search_finds_mail_from_a_remembered_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Engine::open(dir.path(), &[27; 32]).unwrap();
+    app.execute(Request::Sample).unwrap();
+    let page = |query: &str| {
+        app.execute(Request::List {
+            account_id: None,
+            query: Some(query.to_owned()),
+            view: None,
+            limit: None,
+            offset: None,
+        })
+        .unwrap()
+    };
+    for (words, account, thread) in [
+        ("printer quote", "work", "quote"),
+        ("revised price", "work", "quote"),
+        ("pottery class", "personal", "weekend"),
+        ("business registration", "personal", "renewal"),
+        ("renew registration", "personal", "renewal"),
+        ("rail booking", "personal", "trains"),
+        ("library book", "personal", "library"),
+    ] {
+        let literal = page(words);
+        assert_eq!(literal["rows"], json!([]), "{words}");
+        assert_eq!(literal["canTryRelated"], true, "{words}");
+        let broadened = page(&format!("is:related {words}"));
+        assert_eq!(broadened["rows"].as_array().unwrap().len(), 1, "{words}");
+        let row = &broadened["rows"][0];
+        assert_eq!(row["threadId"], thread, "{words}");
+        assert_eq!(row["accountId"], account, "{words}");
+        assert_eq!(row["related"], true, "{words}");
+        assert!(
+            !row["searchMatch"]["highlights"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "{words}"
+        );
+    }
+}
+
+#[test]
 fn related_search_identifies_the_word_in_the_original_message() {
     let dir = tempfile::tempdir().unwrap();
     let app = Engine::open(dir.path(), &[65; 32]).unwrap();

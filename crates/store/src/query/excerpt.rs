@@ -226,7 +226,7 @@ impl<'db> Matcher<'db> {
         // Show the actual words that made this a related result, even if
         // an ordinary term or a sender filter matched earlier in the mail.
         if related {
-            for word in filter.alternatives.values().flatten() {
+            for word in filter.alternatives.values().flat_map(|group| &group.terms) {
                 phrases.push((
                     SearchField::Any,
                     word.split_ascii_whitespace().map(str::to_owned).collect(),

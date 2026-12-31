@@ -974,7 +974,7 @@ final class Workspace {
                     self?.freshen(due: due, shown: shown) ?? []
                 }
             }
-            try await loadAccounts()
+            try await loadAccounts(atLaunch: !retry)
             failure = nil
             if accounts.isEmpty {
                 alerts?.checkEmptyStore()
@@ -997,7 +997,9 @@ final class Workspace {
         }
     }
 
-    func loadAccounts() async throws {
+    typealias OverviewRead = @MainActor (MailEngine, MailRequest) async throws -> MailboxOverview
+
+    func loadAccounts(atLaunch: Bool = false, readOverview: OverviewRead = { try await $0.call($1) }) async throws {
         guard let engine else { return }
         let values: [MailAccount] = try await engine.call(.init(op: "accounts"))
         if isDemo && (values.isEmpty || !values.allSatisfy(\.sample)) { throw MailFailure(code: "wrongAccount") }
@@ -1031,7 +1033,7 @@ final class Workspace {
         preparationTask?.cancel()
         preparingMailboxes = optedIn
         preparedReplies.removeAll()
-        try await loadSideLists()
+        try await loadSideLists(atLaunch: atLaunch, readOverview: readOverview)
     }
 
     #if SPOKE_TEST_HOST
@@ -2564,8 +2566,14 @@ final class Workspace {
 }
 
 extension Workspace {
-    func loadSideLists(
-        readPage: @MainActor (MailEngine, MailRequest) async throws -> DraftPage = { try await $0.call($1) }
+    typealias DraftPageRead = @MainActor (MailEngine, MailRequest) async throws -> DraftPage
+
+    func loadSideLists(readPage: DraftPageRead = { try await $0.call($1) }) async throws {
+        try await loadSideLists(atLaunch: false, readOverview: { try await $0.call($1) }, readPage: readPage)
+    }
+
+    private func loadSideLists(
+        atLaunch: Bool, readOverview: OverviewRead, readPage: DraftPageRead = { try await $0.call($1) }
     ) async throws {
         guard let engine else { return }
         let scope = accountId
@@ -2583,9 +2591,19 @@ extension Workspace {
 
         // The overview and draftRows both default to 100 and accept at most 200.
         let target = previews ? max(100, drafts.count, draftLocation?.loaded ?? 0) : 100
-        let overview: MailboxOverview = try await engine.call(.init(
+        let request = MailRequest(
             op: "mailboxOverview", accountId: mailbox, limit: min(target, 200), includePreview: previews
-        ))
+        )
+        let overview: MailboxOverview
+        do {
+            overview = try await readOverview(engine, request)
+        } catch let error as MailFailure where atLaunch && error.code == "storage" {
+            // A temporary SQLite read failure also reports storage. Repeat only
+            // this snapshot, before startup can schedule a delivery refresh.
+            try Task.checkCancellation()
+            guard current() else { throw error }
+            overview = try await readOverview(engine, request)
+        }
         guard current() else { return }
         try overview.validate(scope: mailbox, accounts: all, previews: previews)
         var rows = overview.drafts.rows

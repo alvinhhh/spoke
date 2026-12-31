@@ -48,6 +48,89 @@ final class LaunchIsolationTests: XCTestCase {
         XCTAssertNil(mail.failure)
     }
 
+    private func sampleBeforeAccountLoad() async throws -> Workspace {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let engine = try await MailEngine.open(directory: directory, key: Data(repeating: 42, count: 32).base64EncodedString())
+        addTeardownBlock {
+            await engine.shutdown()
+            try FileManager.default.removeItem(at: directory)
+        }
+        let _: [MailAccount] = try await engine.call(.init(op: "sample"), lane: .write)
+        let mail = Workspace()
+        mail.engine = engine
+        return mail
+    }
+
+    func testLaunchRecoversFromOneOverviewStorageFailure() async throws {
+        let mail = try await sampleBeforeAccountLoad()
+        var reads = 0
+        try await mail.loadAccounts(atLaunch: true) { engine, request in
+            reads += 1
+            XCTAssertTrue(engine === mail.engine)
+            XCTAssertEqual(request.op, "mailboxOverview")
+            XCTAssertNil(request.accountId)
+            XCTAssertEqual(request.includePreview, false)
+            if reads == 1 { throw MailFailure(code: "storage") }
+            return try await engine.call(request)
+        }
+        XCTAssertEqual(reads, 2)
+        XCTAssertFalse(mail.accounts.isEmpty)
+        XCTAssertEqual(Set(mail.delivery.keys), Set(mail.accounts.map(\.id)))
+    }
+
+    func testLaunchPropagatesPersistentOverviewFailureAndOrdinaryLoadsNeverRetry() async throws {
+        let mail = try await sampleBeforeAccountLoad()
+        for (launch, code, expected) in [(true, "storage", 2), (false, "storage", 1), (true, "unauthorized", 1)] {
+            var reads = 0
+            do {
+                try await mail.loadAccounts(atLaunch: launch) { _, _ in
+                    reads += 1
+                    throw MailFailure(code: code)
+                }
+                XCTFail("The account load should fail")
+            } catch let failure as MailFailure {
+                XCTAssertEqual(failure.code, code)
+            }
+            XCTAssertEqual(reads, expected)
+            XCTAssertTrue(mail.delivery.isEmpty)
+        }
+    }
+
+    func testLaunchRejectsAnIncompleteOverviewAfterRecovery() async throws {
+        let mail = try await sampleBeforeAccountLoad()
+        var reads = 0
+        do {
+            try await mail.loadAccounts(atLaunch: true) { _, _ in
+                reads += 1
+                if reads == 1 { throw MailFailure(code: "storage") }
+                return MailboxOverview(drafts: .init(rows: [], more: false), outbox: [], delivery: [:], searches: [:])
+            }
+            XCTFail("Missing delivery data should fail validation")
+        } catch let failure as MailFailure {
+            XCTAssertEqual(failure.code, "wrongAccount")
+        }
+        XCTAssertEqual(reads, 2)
+        XCTAssertTrue(mail.delivery.isEmpty)
+    }
+
+    func testCancelledLaunchDoesNotRepeatOverviewRead() async throws {
+        let mail = try await sampleBeforeAccountLoad()
+        let task = Task { @MainActor in
+            var reads = 0
+            do {
+                try await mail.loadAccounts(atLaunch: true) { _, _ in
+                    reads += 1
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    throw MailFailure(code: "storage")
+                }
+                XCTFail("Cancellation should stop startup")
+            } catch is CancellationError {}
+            return reads
+        }
+        let reads = try await task.value
+        XCTAssertEqual(reads, 1)
+    }
+
     func testLegacyAndCurrentSampleLaunchesUseTheSameIsolation() async {
         for option in ["--sample", "--fresh-sample"] {
             XCTAssertTrue(MailRun.sampleRequested(arguments: ["Spoke", option], identifier: "org.spoke.mail.mac"))

@@ -62,7 +62,6 @@ internal sealed partial class Workspace
     private Dictionary<string, string> compactLabels = [];
     private Dictionary<string, string> mailboxEmails = [];
     private readonly Dictionary<ListViewItem, Entry> realized = [];
-    private HashSet<string>? sharedNames;
     private double labelWidth;
 
     // Measure once per set of accounts so different scripts share the same column.
@@ -213,12 +212,6 @@ internal sealed partial class Workspace
                 item.PointerMoved += Hover;
                 item.PointerExited += Unhover;
                 item.PointerCanceled += Unhover;
-                // Also follows selection restored quietly after a refresh or undo.
-                item.RegisterPropertyChangedCallback(ListViewItem.IsSelectedProperty, (sender, _) =>
-                {
-                    if (sender is ListViewItem changed && realized.TryGetValue(changed, out var row))
-                        UpdateMailbox(changed, row);
-                });
             }
             e.Handled = true;
             realized[item] = entry;
@@ -434,7 +427,6 @@ internal sealed partial class Workspace
         Reveal(null);
         realized.Clear();
         rowVersions.Clear();
-        sharedNames = null;
         // Never leave a previous result actionable while the next page loads.
         // Keep the grouped view attached within a mailbox so WinUI can reuse
         // its row containers and templates across successive edits.
@@ -731,7 +723,7 @@ internal sealed partial class Workspace
                         };
                         var line = DraftLine.Of(draft, note, today, culture);
                         entries.Add(new(draft, (draft.AccountId, draft.Id), null, note != "" ? Attention : line.Heading,
-                            draft.To != "" ? Flat(draft.To) : "No recipient", Named(draft.Subject), line.Detail, line.Time,
+                            DraftLine.Recipient(draft), Named(draft.Subject), line.Detail, line.Time,
                             Files: draft.HasAttachments, Spoken: note != "" ? $"{Attention}, {line.Edited}" : line.Edited));
                     }
                     if (!drafts.More || drafts.Rows.Length == 0 || entries.Count >= count) break;
@@ -915,28 +907,6 @@ internal sealed partial class Workspace
         return true;
     }
 
-    private bool MultipleMailboxes => accounts.Length > 1 && AccountId == null;
-    private bool ShowRowMailbox(ListViewItem item, Entry row) => MultipleMailboxes &&
-        (sharedNames == null || item.IsSelected || Equals(hover?.Item, item) || sharedNames.Contains(row.From));
-
-    private void UpdateMailbox(ListViewItem item, Entry row)
-    {
-        if (item.ContentTemplateRoot is not Grid cell) return;
-        if (!rowParts.TryGetValue(cell, out var parts)) Fill(item, row);
-        else if (parts.SetMailboxVisible(ShowRowMailbox(item, row))) parts.ArrangeStack(cell);
-    }
-
-    // An older page can make a name on an unchanged, already visible row ambiguous.
-    // Only the unified inbox suppresses labels. Search keeps them on every result.
-    private void IndexMailboxes(IEnumerable<Entry> rows)
-    {
-        var next = MultipleMailboxes && place == Inbox && Query.Length == 0
-            ? Mailboxes.SharedNames(rows.Select(r => (r.From, r.Key.Account))) : null;
-        if (next == null ? sharedNames == null : sharedNames?.SetEquals(next) == true) return;
-        sharedNames = next;
-        foreach (var (item, row) in realized) UpdateMailbox(item, row);
-    }
-
     // One keyboard archive inside a day has a known successor. The write,
     // undo snapshot and subsequent refresh use the same path as any selection.
     private bool RemoveFocusedRow(Entry row)
@@ -966,7 +936,6 @@ internal sealed partial class Workspace
                 (list.ContainerFromItem(next) as ListViewItem)?.Focus(listFocus);
             }
             day.RemoveAt(at);
-            if (sharedNames?.Contains(row.From) == true) IndexMailboxes(Rows);
             if (list.SelectedItems.Count != 1 || !ReferenceEquals(Selected, next)) Choose(next);
         });
         if (!ReferenceEquals(FocusedRow, next)) FocusList(next, tryRealized: true);
@@ -983,7 +952,6 @@ internal sealed partial class Workspace
         if (unchanged && restore == null) return;
         var next = unchanged ? null
             : entries.DistinctBy(e => e.Key).GroupBy(e => e.Heading).Select(g => new Day(g.Key, g)).ToArray();
-        if (next != null) IndexMailboxes(next.SelectMany(day => day));
         // A fresh single-pane result has no row to preserve or select.
         if (next != null && days.Count == 0 && restore == null && !panes)
         {
@@ -1088,7 +1056,7 @@ internal sealed partial class Workspace
         private TextBlock? match, latest, replyClock;
         public const string Passage = "SearchPassage", Latest = "LatestPreview";
         private double scale, inset;
-        private bool? compact, bold, files, starred, showMailbox, showPreview;
+        private bool? compact, bold, files, starred, showPreview;
 
         private readonly Style readText, unreadText;
         private readonly TextWidths widths;
@@ -1160,7 +1128,6 @@ internal sealed partial class Workspace
             double sender = widths.Of(from.Text, bold == true ? "RowUnreadStyle" : "RowTextStyle") * scale;
             // Only large text or a long date beside icons leaves too little for a name.
             bool separate = small || room < Math.Min(sender, 72 * scale);
-            // Decide this for a hidden account too. Showing it on hover must not move the sender or the icons.
             bool beside = !separate && label > 0 && room - gap - label >= Math.Min(sender, 160 * scale);
             bool beneath = !separate && !beside && label > 0;
             int header = separate ? 1 : 0;
@@ -1182,10 +1149,8 @@ internal sealed partial class Workspace
             double reserved = (label > 0 ? 44 * scale : 0) + indicators;
             time.MaxWidth = separate ? Math.Max(time.MinWidth, width - 52 - reserved) : double.PositiveInfinity;
 
-            // The subject gives up space only while the account is showing. The excerpt
-            // always leaves it free, or it would come and go with the pointer.
             double account = beneath ? label + gap : 0;
-            subject.Margin = new(0, 3, showMailbox == true ? account : 0, 0);
+            subject.Margin = new(0, 3, account, 0);
             // Moving the metadata alone shouldn't also add a line for the excerpt.
             bool ownLine = keepDetail || small || (followUp && narrow);
             double start = ownLine ? 0 : Math.Ceiling(subject.ActualWidth) + 16;
@@ -1275,14 +1240,6 @@ internal sealed partial class Workspace
             latest.Text = "";
         }
 
-        public bool SetMailboxVisible(bool visible)
-        {
-            if (showMailbox == visible) return false;
-            mailbox.Visibility = Shown(visible);
-            showMailbox = visible;
-            return true;
-        }
-
         // Keep the clock in the sender's column. Hover replaces the trailing marks
         // with actions and the leading dot with a checkbox.
         public void SetReplyClock(Grid cell, bool queued, double textScale)
@@ -1302,7 +1259,7 @@ internal sealed partial class Workspace
             from.Margin = new(queued ? 18 * textScale : 0, 0, from.Margin.Right, 0);
         }
 
-        public void Bind(Grid cell, Entry entry, string label, double labelWidth, bool showAccount, bool dense, double textScale, DataTemplate template, bool canFinish)
+        public void Bind(Grid cell, Entry entry, string label, double labelWidth, bool dense, double textScale, DataTemplate template, bool canFinish)
         {
             bool matched = ShowMatch(cell, entry, template);
             bool action = entry is { Source: Row, Thread: not null };
@@ -1325,7 +1282,7 @@ internal sealed partial class Workspace
             }
             if (files != entry.Files) { marks.Visibility = Shown(entry.Files); files = entry.Files; }
             if (starred != entry.Starred) { star.Visibility = Shown(entry.Starred); starred = entry.Starred; }
-            SetMailboxVisible(showAccount);
+            mailbox.Visibility = Shown(labelWidth > 0);
             from.Text = entry.From;
             mailbox.Text = label;
             if (below || preview == null)
@@ -1395,10 +1352,10 @@ internal sealed partial class Workspace
             parts = new RowParts(cell, StackResized, RowDone, list.Resources, widths);
             rowParts.Add(cell, parts);
         }
-        double accountSpace = MultipleMailboxes ? labelWidth : 0;
+        double accountSpace = accounts.Length > 1 && AccountId == null ? labelWidth : 0;
         parts.SetReplyClock(cell, queued, display.TextScaleFactor);
         parts.Bind(cell, entry, compactLabels.GetValueOrDefault(entry.Key.Account, email ?? ""), accountSpace,
-            ShowRowMailbox(item, entry), look.Compact, display.TextScaleFactor, matchTemplate, CanFinish([entry]));
+            look.Compact, display.TextScaleFactor, matchTemplate, CanFinish([entry]));
         if (Equals(hover?.Cell, cell)) SizeActions(cell);
     }
 
@@ -1575,17 +1532,14 @@ internal sealed partial class Workspace
     // visible when deciding which conversation to archive or trash.
     private void Reveal(ListViewItem? item)
     {
-        if (hover is (var oldItem, var previous, var slot, var end, var oldRow, _))
+        if (hover is { } previous)
         {
             hover = null;
-            previous.Children.Remove(quickSelect);
-            ((UIElement)previous.FindName("UnreadMark")).Opacity = 1;
+            previous.Cell.Children.Remove(quickSelect);
+            ((UIElement)previous.Cell.FindName("UnreadMark")).Opacity = 1;
             quickSelect.ClearValue(CheckBox.IsCheckedProperty);
-            slot.Children.Clear();
-            end.Opacity = 1;
-            if (ReferenceEquals(oldItem.ContentTemplateRoot, previous) &&
-                ReferenceEquals(list.ItemFromContainer(oldItem), oldRow))
-                UpdateMailbox(oldItem, oldRow);
+            previous.Slot.Children.Clear();
+            previous.End.Opacity = 1;
         }
         if (item?.ContentTemplateRoot is not Grid cell || list.ItemFromContainer(item) is not Entry { Source: Row { FollowUp: null } } row) return;
         var next = new HoverActions(item, cell, (Grid)cell.FindName("Slot"), (UIElement)cell.FindName("End"), row, CurrentFlags(row));
@@ -1602,7 +1556,6 @@ internal sealed partial class Workspace
         next.Slot.Children.Add(strip);
         next.End.Opacity = 0;
         hover = next;
-        UpdateMailbox(item, row);
     }
 
     private void SizeActions(Grid cell)

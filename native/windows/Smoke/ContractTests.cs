@@ -496,13 +496,24 @@ internal static class ContractTests
         DraftLine Line(DraftRow draft, string note = "", CultureInfo? culture = null) => DraftLine.Of(draft, note, today, culture ?? english);
         string Detail(string preview) => Line(row with { Preview = preview }).Detail;
 
+        That(DraftLine.Recipient(row) == "To kim@client.example" &&
+            DraftLine.Recipient(row with { To = " kim@client.example,\r\nlee@client.example " }) == "To kim@client.example, lee@client.example",
+            "The draft recipient is distinct from the mailbox on the same row");
+        That(DraftLine.Recipient(row with { To = "" }) == "No recipient" && DraftLine.Recipient(row with { To = " \r\n " }) == "No recipient",
+            "No To label for an empty recipient");
+        var blind = row with { To = "", HasBcc = true, BccPreview = "lee@client.example" };
+        That(DraftLine.Recipient(blind) == "Bcc only" && Line(blind).Detail == "" &&
+            DraftLine.Recipient(blind with { HasCc = true }) == "Cc and Bcc only" &&
+            DraftLine.Recipient(row with { To = " ", HasCc = true }) == "Cc only",
+            "A draft with copies has recipients even without a To address and does not reveal the copies");
+
         var yes = Line(row with { Preview = "Tuesday works.", HasCc = true });
         var no = Line(row with { Id = "b", Preview = "Tuesday is full.", Updated = At(today.AddHours(-2)) });
-        That(yes.Detail == "Cc · Tuesday works." && no.Detail == "Tuesday is full." && yes.Time != no.Time && yes.Edited != no.Edited,
+        That(yes.Detail == "Includes Cc · Tuesday works." && no.Detail == "Tuesday is full." && yes.Time != no.Time && yes.Edited != no.Edited,
             "Two replies to one message");
-        That(Line(row).Detail == "" && Line(row with { HasBcc = true }).Detail == "Bcc" &&
-            Line(row with { HasCc = true, HasBcc = true }).Detail == "Cc and Bcc", "Copies without a preview");
-        That(Line(row with { HasBcc = true, Preview = "Hi" }, "Changed in two places").Detail == "Changed in two places · Bcc · Hi", "A problem comes first");
+        That(Line(row).Detail == "" && Line(row with { HasBcc = true }).Detail == "Includes Bcc" &&
+            Line(row with { HasCc = true, HasBcc = true }).Detail == "Includes Cc and Bcc", "Copies without a preview");
+        That(Line(row with { HasBcc = true, Preview = "Hi" }, "Changed in two places").Detail == "Changed in two places · Includes Bcc · Hi", "A problem comes first");
 
         That(yes.Heading == "Today" && yes.Time.StartsWith("2:00") && yes.Edited.StartsWith("Edited 12/24/2026 2:00"), "Edited today");
         var old = Line(row with { Updated = At(new(2026, 11, 5, 9, 30, 0)) });
@@ -1106,16 +1117,6 @@ internal static class ContractTests
 
     private static Task Labels()
     {
-        var loaded = new List<(string Name, string Account)>
-        {
-            ("Maya Patel", "work"), ("Theo Grant", "work"), ("Maya Patel", "work")
-        };
-        That(Mailboxes.SharedNames(loaded).Count == 0, "Repeated names within one account need no label");
-        loaded.Add(("Maya Patel", "home"));
-        That(Mailboxes.SharedNames(loaded).SetEquals(["Maya Patel"]), "An older page can make an earlier sender ambiguous");
-        loaded.RemoveAt(loaded.Count - 1);
-        That(Mailboxes.SharedNames(loaded).Count == 0, "Removing the last cross-account match clears the label");
-
         Account At(string id, string email) => Work with { Id = id, Email = email };
         That(Mailboxes.Labels([Work, Home]) is var plain && plain["w"] == "work" && plain["h"] == "home", "The shortest part that differs");
         var same = Mailboxes.Labels([At("a", "alex@gmail.com"), At("b", "studio@gmail.com")]);
@@ -1141,6 +1142,13 @@ internal static class ContractTests
         That(prefix["a"] != prefix["b"], "One mailbox name may contain the entire other name");
         That(compact["c"] == "Work" && compact["d"].StartsWith("a1234e\u0301…", StringComparison.Ordinal),
             "Short labels and combining characters stay intact");
+        var teams = Mailboxes.Labels([
+            At("a", "brightwater-accounts-team@example.org"), At("b", "brightwater-billing-team@example.org"),
+            At("c", "northwind-ACCOUNTS-team@example.org"), At("d", "northwind-BILLING-team@example.org")
+        ]);
+        var distinct = Mailboxes.CompactLabels(teams);
+        That(teams.All(pair => distinct[pair.Key] == pair.Value),
+            "Keep the full labels when two teams would both shorten to accounts and billing, even with different casing");
         return Task.CompletedTask;
     }
 

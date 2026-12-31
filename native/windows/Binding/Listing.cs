@@ -89,10 +89,21 @@ public sealed record DraftLine(string Heading, string Time, string Edited, strin
 {
     public override string ToString() => "DraftLine(<redacted>)";
 
+    private static string? Copies(DraftRow row) => (row.HasCc, row.HasBcc) switch
+    {
+        (true, true) => "Cc and Bcc", (true, _) => "Cc", (_, true) => "Bcc", _ => null
+    };
+
+    public static string Recipient(DraftRow row)
+    {
+        if (!string.IsNullOrWhiteSpace(row.To)) return "To " + row.To.ReplaceLineEndings(" ").Trim();
+        return Copies(row) is { } copies ? copies + " only" : "No recipient";
+    }
+
     // A note says what is wrong with the draft. Its row then stands under another heading, so the time must do without the day.
     public static DraftLine Of(DraftRow row, string note, DateTime today, CultureInfo culture)
     {
-        var copies = (row.HasCc, row.HasBcc) switch { (true, true) => "Cc and Bcc", (true, _) => "Cc", (_, true) => "Bcc", _ => "" };
+        var copies = !string.IsNullOrWhiteSpace(row.To) && Copies(row) is { } fields ? "Includes " + fields : "";
         var detail = string.Join(" · ", new[] { note, copies, Excerpt(row.Preview) }.Where(s => s.Length > 0));
         if (At(row.Updated, today) is not DateTime at) return new("Date unknown", "", "Edit time unknown", detail);
         var clock = at.ToString("t", culture);
@@ -132,16 +143,6 @@ public sealed record DraftLine(string Heading, string Time, string Edited, strin
 
 public static class Mailboxes
 {
-    // Compare the names as displayed, across all loaded pages and day headings.
-    public static HashSet<string> SharedNames(IEnumerable<(string Name, string Account)> rows)
-    {
-        var owners = new Dictionary<string, string>();
-        var shared = new HashSet<string>();
-        foreach (var (name, account) in rows)
-            if (!owners.TryAdd(name, account) && owners[name] != account) shared.Add(name);
-        return shared;
-    }
-
     // The shortest part of the addresses that tells the mailboxes apart, by account ID.
     public static Dictionary<string, string> Labels(Account[] accounts)
     {

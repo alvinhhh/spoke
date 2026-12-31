@@ -331,7 +331,7 @@ function Assert-InboxHover([switch] $Dismissed) {
     $items = [System.Windows.Automation.PropertyCondition]::new(
         [System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem)
     $pointer = @{ moves = 0; found = $false; labels = 0; tools = 0 }
-    $what = if ($Dismissed) { 'J to dismiss the layout row tools and mailbox' } else { 'the mailbox and hover tools on the unselected layout row' }
+    $what = if ($Dismissed) { 'J to dismiss the hover tools and keep the mailbox visible' } else { 'the mailbox and hover tools on the unselected layout row' }
     try { Wait-Until $what $StepSeconds {
         try {
             $handle = $script:app.MainWindowHandle
@@ -367,7 +367,8 @@ function Assert-InboxHover([switch] $Dismissed) {
                 if ($Dismissed) {
                     $select = [System.Windows.Automation.PropertyCondition]::new(
                         [System.Windows.Automation.AutomationElement]::NameProperty, 'Select conversation')
-                    return $tools.Count -eq 1 -and $tools[0] -eq 'Done' -and $labels.Count -eq 0 -and -not $window.FindFirst($scope, $select)
+                    return $tools.Count -eq 1 -and $tools[0] -eq 'Done' -and $labels.Count -eq 1 -and
+                        $labels[0] -eq $mailbox -and -not $window.FindFirst($scope, $select)
                 }
                 if (-not ($script:ui.RowSelected($quote) -and $script:ui.FocusedQuote($false, $quote))) { return $false }
                 # Done stays visible without hover. Narrow rows omit Star and Trash.

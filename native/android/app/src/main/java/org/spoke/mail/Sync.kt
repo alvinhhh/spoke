@@ -70,6 +70,8 @@ internal class Sync(
         const val PAGES = 3
         private val connectionFailures = setOf("offline", "cancelled")
     }
+    private class InboxCheck(val login: Account, val manual: Boolean)
+
     /** [mail] holds the times at which queued mail goes out. */
     private class Turn {
         var due = 0L
@@ -77,12 +79,16 @@ internal class Sync(
         var readAfter = 0L
         var lastSuccess: Long? = null
         var requested = false
+        var inboxFirst: InboxCheck? = null
+        var interruptedInbox: Account? = null
+        var checkingInbox = false
         var reconnected = false
         var failures = 0
         val mail = mutableSetOf<Long>()
         var mailVersion = 0L
         // A manual refresh or a delivery deadline can shorten local backoff only.
         val next get() = maxOf(due, blockedUntil)
+        val readsAllowedAt get() = maxOf(blockedUntil, readAfter)
     }
     private val turns = mutableMapOf<String, Turn>()
     private val wake = Channel<Unit>(Channel.CONFLATED)
@@ -115,20 +121,30 @@ internal class Sync(
         health = health + (id to (health[id] ?: Health()).copy(status = latest))
     }
 
-    fun refresh() {
-        if (connected.isEmpty()) return
-        refreshing = true; hurry()
+    private fun requestInbox(account: Account, manual: Boolean = true) {
+        if (account.provider != Provider.graph) return
+        val turn = turn(account.id)
+        if (turn.readsAllowedAt <= host.elapsed() && (manual || turn.inboxFirst == null))
+            turn.inboxFirst = InboxCheck(account, manual)
+    }
+
+    fun refresh(filter: String? = null, manual: Boolean = true) {
+        val active = connected
+        if (active.isEmpty()) return
+        if (manual) active.forEach { if (filter == null || filter == it.id) requestInbox(it) }
+        refreshing = true; hurry(manual = manual)
     }
     fun canRefresh(account: Account): Boolean {
         if (account.sample || account !in accounts() || account.id in refreshingAccounts) return false
         val turn = turns[account.id] ?: return true
-        return maxOf(turn.blockedUntil, turn.readAfter) <= host.elapsed()
+        return turn.readsAllowedAt <= host.elapsed()
     }
     /** An account tap joins its current pass or moves just that mailbox ahead of local backoff. */
-    fun refreshAccount(account: Account) {
+    fun refreshAccount(account: Account, manual: Boolean = true) {
         if (!canRefresh(account)) return
         refreshingAccounts += account.id
         val turn = turn(account.id)
+        if (manual && !turn.checkingInbox) requestInbox(account)
         turn.due = 0
         turn.failures = 0
         wake.trySend(Unit)
@@ -147,14 +163,15 @@ internal class Sync(
         }
         if (ready) wake.trySend(Unit)
     }
-    private fun hurry(reconnected: Boolean = false) {
+    private fun hurry(reconnected: Boolean = false, manual: Boolean = false) {
         for ((id, turn) in turns) {
+            if (manual && turn.readsAllowedAt > host.elapsed()) continue
             if (reconnected) {
                 // An in-flight attempt may still be showing the previous attempt's error.
                 turn.reconnected = true
                 if (turn.readAfter > host.elapsed() ||
                     turn.failures != 0 && health[id]?.refreshProblem !in connectionFailures) continue
-            } else turn.requested = true
+            } else if (!manual || turn.inboxFirst == null) turn.requested = true
             turn.due = 0; turn.failures = 0
         }
         wake.trySend(Unit)
@@ -199,13 +216,14 @@ internal class Sync(
             finally {
                 running -= account.id
                 if (account.id in checkingOnOpen) checkingOnOpen -= account.id
-                if (account.id in refreshingAccounts) refreshingAccounts -= account.id
+                if (account.id in refreshingAccounts && turn(account.id).inboxFirst == null) refreshingAccounts -= account.id
             }
         }
     }
 
     suspend fun run(preferred: () -> String? = { null }) = coroutineScope {
         val opened = host.elapsed()
+        if (engine.claimLaunchRefresh()) connected.forEach { requestInbox(it, manual = false) }
         turns.values.forEach { if (it.failures == 0 && it.readAfter <= opened) it.due = 0 }
         checkingOnOpen = connected.filter { (turns[it.id]?.next ?: 0L) <= opened }.mapTo(mutableSetOf()) { it.id }
         launch(start = CoroutineStart.UNDISPATCHED) { engine.windows.collect { hurry() } }
@@ -250,6 +268,7 @@ internal class Sync(
                 withTimeoutOrNull(next.coerceIn(1, LONGEST) * 1000) { wake.receive() }
             }
         } finally {
+            turns.values.forEach { it.inboxFirst = null }
             refreshing = false
             refreshingAccounts = emptySet()
             checkingOnOpen = emptySet()
@@ -258,6 +277,27 @@ internal class Sync(
 
     private suspend fun pass(account: Account, window: Window) {
         val turn = turn(account.id)
+        // Reuse the normal reconnect retry. Remembering a tap never schedules another attempt.
+        if (turn.interruptedInbox === account && turn.reconnected && online == true)
+            requestInbox(account, manual = false)
+        turn.interruptedInbox = null
+        // A provider hold can predate launch or come from another window during a disconnect.
+        if (turn.inboxFirst?.login === account) {
+            val saved = try { engine.status(account.id) } catch (_: MailError) { null }
+            if (connected.none { it === account }) {
+                turn.inboxFirst = null
+                return
+            }
+            val wait = (saved?.retryAfter ?: 0L) - host.now()
+            if (saved == null || wait > 0) turn.inboxFirst = null
+            if (wait > 0) {
+                turn.blockedUntil = host.elapsed() + wait
+                health = health + (account.id to Health("rateLimited", saved, health[account.id]?.incomplete == true))
+                return
+            }
+        }
+        val inbox = turn.inboxFirst?.takeIf { it.login === account }
+        turn.inboxFirst = null
         turn.requested = false
         val started = host.elapsed()
         val startedAt = host.now()
@@ -282,10 +322,16 @@ internal class Sync(
                     try { reread(account.id) } catch (_: MailError) { /* Read again at the end of the pass. */ }
                 }
             }
+            // A tap during an older page starts a fresh pass, never a second priority page.
+            if (page > 1 && turn.inboxFirst != null) break
             turn.reconnected = false
             try {
                 // Mail can go out or a draft can be refused before the rest of the sync fails.
-                val part = try { host.auth.refresh(engine, account) } finally { changed() }
+                turn.checkingInbox = inbox != null && page == 1
+                val part = try { host.auth.refresh(engine, account, inboxFirst = turn.checkingInbox) } finally {
+                    turn.checkingInbox = false
+                    changed()
+                }
                 result = part
                 if (!part.more || part.resumeAt != null) break
             } catch (e: CancellationException) {
@@ -299,13 +345,17 @@ internal class Sync(
         if (connected.none { it.id == account.id }) return
         val status = try { engine.status(account.id) } catch (_: MailError) { null }
         if (connected.none { it.id == account.id }) return
-        // Retry a stale connection failure once, even if there was no mail waiting to go out.
-        val again = turn.requested || (turn.reconnected && online == true && problem in connectionFailures)
-        turn.failures = if (problem == null || again) 0 else turn.failures + 1
         val now = host.elapsed()
         val wall = host.now()
         val retry = ((status?.retryAfter ?: 0) - wall).coerceAtLeast(0)
         val resumeAt = result?.resumeAt
+        if (retry > 0 || resumeAt != null) turn.inboxFirst = null
+        else if (inbox?.manual == true && result == null && problem in connectionFailures)
+            turn.interruptedInbox = account
+        // Retry a stale connection failure once, even if there was no mail waiting to go out.
+        val again = turn.requested || turn.inboxFirst != null ||
+            (turn.reconnected && online == true && problem in connectionFailures)
+        turn.failures = if (problem == null || again) 0 else turn.failures + 1
         turn.readAfter = if (resumeAt == null) 0L else now + (resumeAt - wall).coerceAtLeast(1)
         if (problem == null) turn.lastSuccess = now
         val pause = when {

@@ -98,6 +98,9 @@ internal class Engine internal constructor(
     private val cancels = CoroutineScope(SupervisorJob() + io)
     /** Visible windows listen here. They sync this store themselves, so background work only asks them to do it now. */
     val windows = MutableSharedFlow<Unit>()
+    /** Windows share the open store. Recreating one is not another cold launch. */
+    private val launchRefresh = AtomicBoolean(true)
+    fun claimLaunchRefresh() = launchRefresh.getAndSet(false)
     /** A send edit finished after its window closed. A replacement may have read the old ticket. */
     val outboxEdited = MutableSharedFlow<String>()
     val deliveryWakes = DeliveryWakes(this)
@@ -556,8 +559,9 @@ internal class Engine internal constructor(
             throw MailError("wrongAccount")
         device?.invalidate(it.id)
     }
-    suspend fun sync(id: String, token: String) = request<SyncResult>("sync", refresh, syncAccount = id) {
+    suspend fun sync(id: String, token: String, inboxFirst: Boolean = false) = request<SyncResult>("sync", refresh, syncAccount = id) {
         account(id); put("token", token)
+        if (inboxFirst) put("inboxFirst", true)
     }
     /** Several pages in one call, so that Outlook gets to the inbox among its folders. */
     suspend fun backgroundSync(id: String, token: String) = request<SyncResult>("backgroundSync", refresh, syncAccount = id) {

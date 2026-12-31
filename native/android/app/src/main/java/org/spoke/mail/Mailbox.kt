@@ -595,7 +595,7 @@ internal class Mailbox(
         window = PAGE; loadedPage = null; selected = null; listProblem = null; reload(wait)
     }
 
-    fun refresh() { reload(); sync.refresh() }
+    fun refresh() { reload(); sync.refresh(filter) }
 
     var pendingReminder: ReminderTap? = null; private set
     private var resolvingTap: Job? = null
@@ -2318,7 +2318,7 @@ internal class Mailbox(
             scheduleWake()
             if (!keepPlace) choose(account.id, Folder.inbox)
             loadSearches()
-            if (keepPlace) sync.refreshAccount(account) else sync.refresh()
+            if (keepPlace) sync.refreshAccount(account, manual = false) else sync.refresh(manual = false)
         } catch (e: CancellationException) { throw e }
         catch (_: Exception) {
             // Enrollment already committed. Retry opening the store, never

@@ -1,5 +1,6 @@
 package org.spoke.mail
 
+import androidx.compose.material3.SnackbarHostState
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -21,6 +22,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.*
 import org.junit.Test
@@ -50,6 +52,184 @@ class SyncTest {
             override val networkAvailable = states
         }
 
+    private fun FakeEngine.priorities(id: String) = operations("sync")
+        .filter { it["accountId"] == JsonPrimitive(id) }.map { it["inboxFirst"] }
+
+    @Test fun openingAndPullingDuringAnOutlookImportPrioritizeOnePageEach() = runTest {
+        val host = testHost()
+        val office = host.addOutlook()
+        host.fake.sync = { SyncResult(more = true, changed = 1) }
+        val runner = Sync(host, host.engine, { host.fake.accounts }) {}
+        val visible = launch { runner.run() }
+        runCurrent()
+        advanceTimeBy(5_000)
+        runner.refresh(); runner.refresh(); runCurrent()
+        advance(Sync.MORE)
+        val first = listOf(JsonPrimitive(true), null, null)
+        assertEquals(first + first + listOf(null, null, null), host.fake.priorities(office.id))
+        assertFalse(runner.refreshing)
+        visible.cancelAndJoin()
+    }
+
+    @Test fun aTapDuringHistoryStartsOneFreshPassAndDoesNotMarkTheNextHistoryPage() = runTest {
+        val host = testHost()
+        val office = host.addOutlook()
+        val runner = Sync(host, host.engine, { host.fake.accounts }) {}
+        var pages = 0
+        host.fake.sync = {
+            if (++pages == 2) {
+                runner.refreshAccount(office)
+                runner.refreshAccount(office)
+            }
+            SyncResult(more = true, changed = 1)
+        }
+        val visible = launch { runner.run() }
+        runCurrent()
+        val first = JsonPrimitive(true)
+        assertEquals(listOf(first, null, first, null, null), host.fake.priorities(office.id))
+        assertTrue(runner.refreshingAccounts.isEmpty())
+        visible.cancelAndJoin()
+    }
+
+    @Test fun filteredAndAccountRefreshStayWithTheRequestedOutlookLogin() = runTest {
+        val host = testHost()
+        val office = host.addOutlook()
+        val other = office.copy(id = "other", email = "other@example.org")
+        host.ledger.microsoft.secrets[other.id] = "test-other"
+        host.microsoft.kept += "test-other"
+        host.fake.accounts += listOf(other, account)
+        val vm = Mailbox(host, host.engine, host.scope, Settings(sample = false), host.fake.accounts) {}
+        val visible = launch { vm.foreground() }
+        runCurrent()
+        vm.narrow(office.id)
+        val snackbar = SnackbarHostState()
+        assertTrue(CommandSession(vm, snackbar).perform(MailCommand.Refresh, vm, snackbar) { fail() })
+        runCurrent()
+        vm.sync.refreshAccount(other); runCurrent()
+        vm.narrow(account.id); vm.refresh(); runCurrent()
+        vm.narrow(null); vm.refresh(); runCurrent()
+        val first = JsonPrimitive(true)
+        assertEquals(listOf(first, first, null, first), host.fake.priorities(office.id))
+        assertEquals(listOf(first, null, first, null, first), host.fake.priorities(other.id))
+        assertEquals(listOf(null, null, null, null), host.fake.priorities(account.id))
+        visible.cancelAndJoin()
+    }
+
+    @Test fun providerAndReadHoldsCannotMovePriorityToTheAutomaticRetry() = runTest {
+        val host = testHost()
+        val office = host.addOutlook()
+        host.fake.retryAfter = NOW + 10
+        host.fake.sync = {
+            if (host.now() < NOW + 30) SyncResult(true, 0, incomplete = true, resumeAt = NOW + 30)
+            else SyncResult(false, 0)
+        }
+        val runner = Sync(host, host.engine, { host.fake.accounts }) {}
+        val visible = launch { runner.run() }
+        runCurrent()
+        assertFalse(runner.canRefresh(office))
+        runner.refresh(); runner.refreshAccount(office); advance(9)
+        assertTrue(host.fake.operations("sync").isEmpty())
+        advance(1)
+        runner.refresh(); runner.refreshAccount(office); advance(19)
+        assertEquals(listOf(null), host.fake.priorities(office.id))
+        advance(1)
+        runner.refreshAccount(office); runCurrent()
+        assertEquals(listOf(null, null, JsonPrimitive(true)), host.fake.priorities(office.id))
+        visible.cancelAndJoin()
+    }
+
+    @Test fun deliveryReconnectBackgroundAndOtherProvidersNeverRequestInboxPriority() = runTest {
+        val network = MutableStateFlow(false)
+        val host = withNetwork(network)
+        val office = host.addOutlook()
+        val runner = Sync(host, host.engine, { host.fake.accounts }) {}
+        val visible = launch { runner.run() }
+        runCurrent()
+        runner.expect(office.id, NOW + 2); advance(3)
+        network.value = true; runCurrent()
+        host.catchUp(sample = false); runCurrent()
+        assertEquals(listOf(JsonPrimitive(true), null, null, null), host.fake.priorities(office.id))
+        visible.cancelAndJoin()
+        host.fake.accounts += account
+        host.auth.refresh(host.engine, account, inboxFirst = true)
+        host.auth.refresh(host.engine, host.atServers(), inboxFirst = true)
+        host.auth.refresh(host.engine, office, background = true, inboxFirst = true)
+        host.auth.checkReplies(host.engine, office) { true }
+        host.auth.refresh(host.engine, office.copy(email = "old@example.org"), inboxFirst = true)
+        assertEquals(1, host.fake.calls.count { "inboxFirst" in it })
+    }
+
+    @Test fun aManualCheckInterruptedByReconnectKeepsPriorityForOneRetry() = runTest {
+        val network = MutableStateFlow(true)
+        val host = withNetwork(network)
+        val office = host.addOutlook()
+        val runner = Sync(host, host.engine, { host.fake.accounts }) {}
+        val visible = launch { runner.run() }
+        runCurrent()
+        val pending = CompletableDeferred<Unit>()
+        host.microsoft.beforeSilent = { pending.await() }
+        var attempts = 0
+        host.fake.sync = {
+            if (++attempts == 1) throw MailError("offline")
+            SyncResult(more = attempts == 2, changed = 1)
+        }
+        runner.refresh(); runCurrent()
+        network.value = false; runCurrent()
+        network.value = true; runCurrent()
+        pending.complete(Unit); runCurrent()
+        val first = JsonPrimitive(true)
+        assertEquals(listOf(first, first, first, null), host.fake.priorities(office.id))
+        assertNull(runner.health.getValue(office.id).problem)
+        assertFalse(runner.refreshing)
+        advance(15)
+        assertEquals(listOf(first, first, first, null, null), host.fake.priorities(office.id))
+        visible.cancelAndJoin()
+    }
+
+    @Test fun anInterruptedInboxCheckCannotFollowAChangedLoginOrOutliveAHold() = runTest {
+        val network = MutableStateFlow(true)
+        val host = withNetwork(network)
+        val office = host.addOutlook()
+        val runner = Sync(host, host.engine, { host.fake.accounts }) {}
+        val visible = launch { runner.run() }
+        runCurrent()
+        val first = JsonPrimitive(true)
+        fun offline(hold: Long? = null) {
+            network.value = false; runCurrent()
+            host.fake.sync = { host.fake.retryAfter = hold; throw MailError("offline") }
+            runner.refresh(); runCurrent()
+            host.fake.sync = { SyncResult(false, 0) }
+        }
+        offline()
+        host.fake.accounts[0] = office.copy()
+        network.value = true; runCurrent()
+        assertEquals(listOf(first, first, null), host.fake.priorities(office.id))
+        offline(hold = NOW + 30)
+        network.value = true; advance(29)
+        assertEquals(listOf(first, first, null, first), host.fake.priorities(office.id))
+        advance(1)
+        assertEquals(listOf(first, first, null, first, null), host.fake.priorities(office.id))
+        visible.cancelAndJoin()
+    }
+
+    @Test fun aSecondOfflineFailureReturnsToOrdinaryBackoff() = runTest {
+        val network = MutableStateFlow(true)
+        val host = withNetwork(network)
+        val office = host.addOutlook()
+        val runner = Sync(host, host.engine, { host.fake.accounts }) {}
+        val visible = launch { runner.run() }
+        runCurrent()
+        network.value = false; runCurrent()
+        host.fake.sync = { throw MailError("offline") }
+        runner.refreshAccount(office); runCurrent()
+        network.value = true; runCurrent()
+        advance(Sync.IDLE - 1)
+        assertEquals(List(3) { JsonPrimitive(true) }, host.fake.priorities(office.id))
+        advance(1)
+        assertEquals(List(3) { JsonPrimitive(true) } + listOf(null), host.fake.priorities(office.id))
+        visible.cancelAndJoin()
+    }
+
     @Test fun outlookRefreshesAtLaunchWhileOpenAndOnReturnWithoutDuplicatingTheLaunch() = runTest {
         val host = testHost()
         host.addOutlook()
@@ -69,8 +249,14 @@ class SyncTest {
         visible = launch { runner.run() }
         runCurrent()
         assertEquals(listOf(0L, 15L, 30L, 36L, 56L), starts)
+        assertEquals(listOf(JsonPrimitive(true), null, null, null, null), host.fake.priorities("office"))
         assertNull(host.microsoft.asked)
         visible.cancelAndJoin()
+        val another = launch { Sync(host, host.engine, { host.fake.accounts }) {}.run() }
+        runCurrent()
+        assertEquals(6, starts.size)
+        assertNull(host.fake.priorities("office").last())
+        another.cancelAndJoin()
     }
 
     @Test fun queuedImportYieldsToTheNextMailboxAndManualRefreshStartsWithTheSelection() = runTest {
@@ -209,7 +395,8 @@ class SyncTest {
             host.fake.retryAfter = NOW + 30
             host.microsoft.beforeSilent = {
                 starts += host.now() - NOW
-                if (starts.size == 2) {
+                // A saved hold prevents even silent sign-in until the deadline.
+                if (starts.size == 1) {
                     interrupted.await()
                     throw failure
                 }
@@ -225,7 +412,7 @@ class SyncTest {
             scope.backgroundScope.launch { runner.run() }
             scope.advance(1)
             network.value = false; scope.advance(29)
-            assertEquals(listOf(0L, 30L), starts)
+            assertEquals(listOf(30L), starts)
             scope.advance(1)
             network.value = true; scope.runCurrent()
             beforeResult(); scope.runCurrent()
@@ -242,7 +429,7 @@ class SyncTest {
         mail.reconnect()
         advance(5)
         assertEquals(listOf("first" to 31L, "second" to 36L), mail.delivered)
-        assertEquals(listOf(0L, 30L, 31L, 36L), starts)
+        assertEquals(listOf(30L, 31L, 36L), starts)
         assertEquals(listOf(unknown), mail.host.fake.outbox.values.toList())
         assertTrue(mail.host.fake.operations("retry").isEmpty())
     }
@@ -258,7 +445,7 @@ class SyncTest {
         assertTrue(mail.delivered.isEmpty())
         advance(2)
         assertEquals(listOf("new" to 50L), mail.delivered)
-        assertEquals(listOf(0L, 30L, 31L, 46L, 50L), starts)
+        assertEquals(listOf(30L, 31L, 46L, 50L), starts)
         assertNull(mail.runner.health.getValue(mail.office.id).problem)
     }
 
@@ -267,13 +454,13 @@ class SyncTest {
         val unknown = mail.store("unconfirmed", 0, "uncertain")
         mail.reconnect(CancellationException("provider cancelled"))
         advance(14)
-        assertEquals(listOf(0L, 30L, 31L), starts)
+        assertEquals(listOf(30L, 31L), starts)
         assertNull(mail.runner.health.getValue(mail.office.id).problem)
         assertEquals(listOf(unknown), mail.host.fake.outbox.values.toList())
         assertTrue(mail.host.fake.operations("retry").isEmpty())
         assertTrue(mail.delivered.isEmpty())
         advance(1)
-        assertEquals(listOf(0L, 30L, 31L, 46L), starts)
+        assertEquals(listOf(30L, 31L, 46L), starts)
     }
 
     @Test fun aRenewedProviderHoldStillAppliesAfterReconnecting() = runTest {
@@ -281,10 +468,10 @@ class SyncTest {
         mail.store("queued", 10)
         mail.reconnect { mail.host.fake.retryAfter = NOW + 60 }
         advance(28)
-        assertEquals(listOf(0L, 30L), starts)
+        assertEquals(listOf(30L), starts)
         assertTrue(mail.delivered.isEmpty())
         advance(1)
-        assertEquals(listOf(0L, 30L, 60L), starts)
+        assertEquals(listOf(30L, 60L), starts)
         assertEquals(listOf("queued" to 60L), mail.delivered)
     }
 
@@ -293,10 +480,10 @@ class SyncTest {
         val queued = mail.store("queued", 10)
         mail.reconnect { mail.network.value = false }
         advance(20)
-        assertEquals(listOf(0L, 30L), starts)
+        assertEquals(listOf(30L), starts)
         assertEquals(queued, mail.host.fake.outbox[queued.draftId])
         mail.network.value = true; runCurrent()
-        assertEquals(listOf(0L, 30L, 51L), starts)
+        assertEquals(listOf(30L, 51L), starts)
         assertEquals(listOf("queued" to 51L), mail.delivered)
     }
 
@@ -304,10 +491,10 @@ class SyncTest {
         val mail = InterruptedOutlook(this)
         mail.reconnect { mail.host.fake.sync = { throw MailError("offline") } }
         advance(59)
-        assertEquals(listOf(0L, 30L, 31L), starts)
+        assertEquals(listOf(30L, 31L), starts)
         assertEquals("offline", mail.runner.health.getValue(mail.office.id).refreshProblem)
         advance(1)
-        assertEquals(listOf(0L, 30L, 31L, 91L), starts)
+        assertEquals(listOf(30L, 31L, 91L), starts)
     }
 
     @Test fun aNewWakeDuringDeliveryCannotBeMistakenForTheOldFallback() = runTest {

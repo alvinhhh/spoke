@@ -200,7 +200,8 @@ internal class Authorization(
         }
 
     /** Sends what is due and fetches new mail. With [background], one call fetches several pages in a short time. */
-    suspend fun refresh(engine: Engine, account: Account, background: Boolean = false): SyncResult = lock.withLock(account.id) {
+    suspend fun refresh(engine: Engine, account: Account, background: Boolean = false,
+                        inboxFirst: Boolean = false): SyncResult = lock.withLock(account.id) {
         val current = connected(engine, account)
         val id = current.id
         if (current.provider.standard) {
@@ -208,7 +209,11 @@ internal class Authorization(
             try { engine.syncStandard(id, credentials, background) } catch (e: MailError) {
                 throw when (e.code) { "unauthorized" -> MailError("appPassword"); "denied" -> MailError("serverDenied"); else -> e }
             }
-        } else withToken(current) { token -> if (background) engine.backgroundSync(id, token) else engine.sync(id, token) }
+        } else withToken(current) { token ->
+            if (background) engine.backgroundSync(id, token)
+            else engine.sync(id, token, inboxFirst = inboxFirst && current.provider == Provider.graph &&
+                account.provider == current.provider && account.email == current.email)
+        }
     }
     suspend fun checkReplies(engine: Engine, account: Account, needed: suspend () -> Boolean) =
         receive(engine, account, needed) { engine.checkReplies(account, it) }

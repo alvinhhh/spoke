@@ -33,6 +33,7 @@ import kotlinx.coroutines.test.currentTime
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -169,7 +170,8 @@ class ForegroundRefreshTest {
         assertTrue(latest.incomplete)
         release()
         assertEquals(latest, sync.health[office.id])
-        assertEquals(2, fake.operations("status").size)
+        // The chooser, the startup hold check, and the result of the sync.
+        assertEquals(3, fake.operations("status").size)
         visible.cancelAndJoin()
     }
 
@@ -206,21 +208,24 @@ class ForegroundRefreshTest {
         val fake = host.withOutlookSecond()
         val office = fake.accounts.single { it.id == "work" }
         val sync = Sync(host, host.engine, { listOf(office) }) {}
-        fake.sync = { throw MailError("offline") }
-        fake.loseReply += "status"
+        fake.sync = {
+            fake.loseReply += "status"
+            throw MailError("offline")
+        }
         val visible = backgroundScope.launch { sync.run() }
         runCurrent()
         assertNull(sync.health.getValue(office.id).status)
+        val reads = fake.operations("status").size
         fake.inboxCheckedAt[office.id] = NOW - 60
         sync.readMissingStatus(office)
         assertEquals("offline", sync.health.getValue(office.id).refreshProblem)
         fake.inboxCheckedAt[office.id] = NOW
         sync.readMissingStatus(office)
         assertEquals(NOW - 60, sync.health.getValue(office.id).status?.inboxCheckedAt)
-        assertEquals(2, fake.operations("status").size)
+        assertEquals(reads + 1, fake.operations("status").size)
         sync.reread(office.id)
         assertEquals(NOW, sync.health.getValue(office.id).status?.inboxCheckedAt)
-        assertEquals(3, fake.operations("status").size)
+        assertEquals(reads + 2, fake.operations("status").size)
         visible.cancelAndJoin()
     }
 
@@ -1009,6 +1014,33 @@ class ForegroundRefreshScreenTest {
             body = "The new paper sample arrived.", at = NOW)
     }
 
+    @Test fun pullAndToolbarRefreshCheckNewOutlookMailWhileHistoryIsImporting() {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        val fake = host.withOutlookSecond()
+        fake.accounts.removeAll { it.id != "work" }
+        val news = fake.longInbox()
+        val first = JsonPrimitive(true)
+        var waiting = false
+        fake.sync = {
+            val arrived = waiting && fake.operations("sync").last()["inboxFirst"] == first
+            if (arrived) { fake.deliver(news); waiting = false }
+            SyncResult(more = true, changed = if (arrived) 1 else 0, incomplete = true)
+        }
+        ActivityScenario.launch(MainActivity::class.java).use {
+            val row = rule.onNode(hasText(news.subject, substring = true) and hasClickAction())
+            row.assertDoesNotExist()
+            waiting = true
+            rule.onNode(hasScrollToIndexAction()).performTouchInput { swipeDown() }
+            rule.waitForIdle()
+            ShadowLooper.idleMainLooper(500, TimeUnit.MILLISECONDS)
+            row.assertIsDisplayed()
+            rule.onNodeWithContentDescription("More").performClick()
+            rule.onNodeWithText("Refresh").performClick()
+            rule.waitForIdle()
+            assertEquals(List(3) { listOf(first, null, null) }.flatten(), fake.operations("sync").map { it["inboxFirst"] })
+        }
+    }
+
     @Test fun aClearedInboxWaitsForOutlookAndCanRecoverWithoutChangingMailboxes() {
         val host = (RuntimeEnvironment.getApplication() as TestApp).host
         val fake = host.withOutlookSecond()
@@ -1093,6 +1125,7 @@ class ForegroundRefreshScreenTest {
             rule.onNodeWithText("Refresh").assertDoesNotExist()
             rule.onNodeWithText("Inbox clear").assertDoesNotExist()
             assertEquals(listOf("work"), pulls.drop(2))
+            assertEquals(JsonPrimitive(true), fake.operations("sync").last()["inboxFirst"])
             activity.onActivity { assertNull(ViewModelProvider(it, Shell.Factory)[Shell::class.java].mailbox!!.filter) }
         }
     }

@@ -177,12 +177,27 @@ internal sealed partial class Workspace
     private string? RefreshStatus(Account account) => pump.PausedUntil(account.Id) is DateTimeOffset until
         ? $"Paused until {until.ToLocalTime():t}" : pump.CheckingMailbox(account) ? "Checking…" : null;
 
-    private void AddMailboxRefresh(MenuFlyout menu)
+    private void AddMailboxActions(MenuFlyout menu)
     {
         if (sample) return;
+        Task Reconnect(Account target)
+        {
+            CloseSidebarOverlays();
+            return FindAddress(() => SignInAgain(target));
+        }
+
         var items = new List<MenuFlyoutItem>();
+        var reconnect = new List<MenuFlyoutItem>();
         foreach (var account in accounts.Where(a => !a.Sample))
         {
+            if (pump.MailboxSignIn(account, Reconnect) is { } signIn)
+            {
+                var action = Choice("Sign in again\n" + account.Email, () => signIn(pump, accounts));
+                action.Height = double.NaN;
+                AutomationProperties.SetName(action, "Sign in to " + account.Email + " again");
+                ToolTipService.SetToolTip(action, action.Text);
+                reconnect.Add(action);
+            }
             var item = Choice(account.Email, RefreshMailbox(account));
             var status = RefreshStatus(account);
             AutomationProperties.SetName(item, "Refresh " + account.Email);
@@ -197,6 +212,7 @@ internal sealed partial class Workspace
         }
         if (items.Count == 0) return;
         menu.Items.Add(new MenuFlyoutSeparator());
+        foreach (var action in reconnect) menu.Items.Add(action);
         menu.Items.Add(Submenu("Refresh account", [.. items]));
     }
 
@@ -382,7 +398,7 @@ internal sealed partial class Workspace
         folders.Items.Add(MailboxRadio(null, "mailbox", chosen == null, () => ShowMailbox(null)));
         foreach (var account in accounts)
             folders.Items.Add(MailboxRadio(account, "mailbox", chosen == account.Id, () => ShowMailbox(account.Id)));
-        AddMailboxRefresh(folders);
+        AddMailboxActions(folders);
     }
 
     private static MenuFlyoutSubItem Submenu(string label, MenuFlyoutItem[] items)

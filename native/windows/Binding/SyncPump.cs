@@ -63,19 +63,32 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     private static bool NeedsSignIn(Account account, string? problem) =>
         account.Kind != null && problem is "unauthorized" or "denied" or "smtpLogin" or "addressChanged";
 
+    private static (string? Issue, bool SignIn) MailboxIssue(Account account, Lane lane, long now)
+    {
+        if (lane.LastStatus?.AddressChange?.Fits(account, now) == true) return ("Review address in Settings", false);
+        if (NeedsSignIn(account, lane.Problem))
+            return (lane.Problem == "smtpLogin" ? "Sign in again to send mail" : "Sign in again", true);
+        return (lane.Problem == "offline" || lane.LastStatus?.Offline == true ? "Offline" : null, false);
+    }
+
     // A failed attempt can change the warning but is never a new Inbox check.
     public string? MailboxNote(Account account)
     {
         if (account.Sample || CurrentLane(account) is not { } lane) return null;
         long now = clock.GetUtcNow().ToUnixTimeSeconds();
-        var status = lane.LastStatus;
-        var synced = status?.LastSyncNote(account, now, CultureInfo.CurrentCulture);
-        string? issue = null;
-        if (status?.AddressChange?.Fits(account, now) == true) issue = "Review address in Settings";
-        else if (NeedsSignIn(account, lane.Problem))
-            issue = lane.Problem == "smtpLogin" ? "Sign in again to send mail" : "Sign in again";
-        else if (lane.Problem == "offline" || status?.Offline == true) issue = "Offline";
+        var synced = lane.LastStatus?.LastSyncNote(account, now, CultureInfo.CurrentCulture);
+        var issue = MailboxIssue(account, lane, now).Issue;
         return issue == null ? synced : synced == null ? issue : issue + "\n" + synced;
+    }
+
+    // An open menu can outlive a sync, the account or the store that supplied it.
+    public Func<SyncPump, Account[], Task>? MailboxSignIn(Account account, Func<Account, Task> signIn)
+    {
+        bool Needed() => !account.Sample && CurrentLane(account) is { } lane &&
+            MailboxIssue(account, lane, clock.GetUtcNow().ToUnixTimeSeconds()).SignIn;
+        if (!Needed()) return null;
+        return (current, accounts) => current == this && accounts.Any(a => ReferenceEquals(a, account)) && Needed()
+            ? signIn(account) : Task.CompletedTask;
     }
 
     // Keep the original mailbox and pump with an open Settings row. A different

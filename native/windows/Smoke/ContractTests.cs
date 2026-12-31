@@ -30,7 +30,7 @@ internal static class ContractTests
         ("grouped result pages", GroupedPages), ("list updates in place", InPlace), ("row place after Done and Undo", RowPlace),
         ("mailbox labels", Labels),
         ("last completed mailbox sync", LastCompletedSync),
-        ("account menu sync details", MailboxNotes),
+        ("account menu sync details", MailboxNotes), ("account menu sign-in", MailboxSignIn),
         ("sync progress without focus", SyncProgress), ("sync back-off", SyncBackOff), ("provider rate limit", RateLimit),
         ("open mailbox settings after reconnect", SettingsReconnect),
         ("Gmail read budget", SyncReadBudget), ("one delivery schedule per tick", SyncDeliverySchedule),
@@ -1614,6 +1614,63 @@ internal static class ContractTests
         clock.Now += 60;
         await Tick(replacement);
         That(pump.MailboxNote(replacement) == null, "A failed status read cannot recover the previous mailbox's check");
+    }
+
+    private static async Task MailboxSignIn()
+    {
+        var imap = new Account("i", "imap", "sam@archive.example", "Sam", [], "", false);
+        Account[] accounts = [Home, Work, imap, Sample];
+        var status = new MailStatus(0, false, false, false, 0, null);
+        string? problem = "unauthorized";
+        var engine = new Recorder(new Script()
+            .On("sync", r => Field<string>(r, "accountId") == Home.Id ? throw new MailException("offline")
+                : problem != null ? throw new MailException(problem) : new SyncPage(false, 0))
+            .On("syncStandard", _ => new SyncPage(false, 0, OutgoingError: "smtpLogin"))
+            .On("status", _ => status));
+        await using var mail = new Mail(engine);
+        var pump = new SyncPump(mail, (_, _) => Task.FromResult("fixture"), new Clock(Start));
+        Task Tick() => pump.Run(accounts, () => Task.CompletedTask, default);
+        var targets = new List<Account>();
+        Task SignIn(Account target)
+        {
+            targets.Add(target);
+            return Task.CompletedTask;
+        }
+
+        await Tick();
+        engine.Clear();
+        var outlook = pump.MailboxSignIn(Work, SignIn) ?? throw new InvalidOperationException("Missing Outlook sign-in");
+        var outgoing = pump.MailboxSignIn(imap, SignIn) ?? throw new InvalidOperationException("Missing SMTP sign-in");
+        That(pump.MailboxSignIn(Home, SignIn) == null && pump.MailboxSignIn(Sample, SignIn) == null &&
+            pump.MailboxSignIn(Work with { }, SignIn) == null && targets.Count == 0 && engine.Calls.Length == 0,
+            "Opening the picker does nothing. Offline, sample and replacement rows have no sign-in action");
+
+        await outlook(pump, [Home, imap]);
+        await outlook(pump, [Home, Work with { }]);
+        await outlook(pump, [Work with { Email = "other@work.example" }]);
+        await outlook(pump, [Work with { Provider = "gmail" }]);
+        await outlook(new Provider().Pump, accounts);
+        That(targets.Count == 0, "A removed account, reused ID, new account instance or another store invalidates the command");
+        await outlook(pump, accounts);
+        await outgoing(pump, accounts);
+        That(targets.Count == 2 && ReferenceEquals(targets[0], Work) && ReferenceEquals(targets[1], imap),
+            "Each explicit command passes only its original account to sign-in");
+
+        problem = "addressChanged";
+        status = status with { AddressChange = new(Work.Id, Work.Email, "new@work.example", "review", Start + 60) };
+        pump.Request();
+        await Tick();
+        await outlook(pump, accounts);
+        That(targets.Count == 2 && pump.Problem(Work.Id) == "addressChanged" && pump.MailboxSignIn(Work, SignIn) == null &&
+            pump.MailboxNote(Work) == "Review address in Settings", "An address review takes priority over signing in again");
+
+        problem = null;
+        status = status with { AddressChange = null };
+        pump.Request();
+        await Tick();
+        await outlook(pump, accounts);
+        That(targets.Count == 2 && pump.Problem(Work.Id) == null && pump.MailboxSignIn(Work, SignIn) == null,
+            "A successful background check retires the command even in an open menu");
     }
 
     private static async Task SettingsReconnect()

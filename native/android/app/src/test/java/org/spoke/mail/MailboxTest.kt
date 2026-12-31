@@ -1569,9 +1569,11 @@ class MailboxTest {
         assertTrue(host.fake.operations("mailboxOverview").all { it["includePreview"] == JsonPrimitive(false) })
         vm.show(Place.Drafts); runCurrent()
         val rows = vm.shownDrafts.associateBy { it.id }
-        assertEquals("Work, Pat, Cc, Proofs, First idea, Tuesday", rows.getValue("d1").spokenLabel("Work", "Tuesday"))
+        assertEquals("From Work, To Pat, Cc, Proofs, First idea, Tuesday", rows.getValue("d1").spokenLabel("Work", "Tuesday"))
         val row = rows.getValue("d2")
-        assertEquals("Work, Pat, Cc, Bcc, Proofs, Second idea, Tuesday", row.spokenLabel("Work", "Tuesday"))
+        assertEquals("From Work, To Pat, Cc, Bcc, Proofs, Second idea, Tuesday", row.spokenLabel("Work", "Tuesday"))
+        assertEquals("No recipient, Proofs, Second idea, Tuesday", row.copy(to = "", hasCc = false,
+            hasBcc = false).spokenLabel("", "Tuesday"))
         assertEquals("Bcc, No subject, Tuesday, Has files", row.copy(to = "", subject = "", hasCc = false,
             preview = null, hasAttachments = true).spokenLabel(null, "Tuesday"))
         assertTrue(host.fake.operations("openDraft").isEmpty())

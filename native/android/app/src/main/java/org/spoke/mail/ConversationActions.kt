@@ -48,12 +48,12 @@ internal val ReplyAllIcon: ImageVector by lazy {
 }
 
 @Composable private fun ThreadActionButton(restore: Boolean, modifier: Modifier = Modifier,
-                                          subject: String? = null, enabled: Boolean = true, onClick: () -> Unit) {
+                                          subject: String? = null, onClick: () -> Unit) {
     val label = if (restore) "Move to Inbox" else "Done"
     val description = if (subject == null) label else "$label: ${subject.ifBlank { "No subject" }}"
     Hint(label, modifier) {
         // Sizing the tooltip alone leaves the clickable icon smaller than 48 dp.
-        IconButton(onClick = onClick, enabled = enabled, modifier = Modifier.size(48.dp)) {
+        IconButton(onClick = onClick, modifier = Modifier.size(48.dp)) {
             Icon(if (restore) Icons.Outlined.Email else Icons.Outlined.Check, description, Modifier.size(22.dp))
         }
     }
@@ -111,14 +111,11 @@ internal class ReaderActions(private val vm: Mailbox, private val key: ThreadKey
     }
 }
 
-/** Keep the text column steady while selecting, with a separate target from opening the row. */
-@Composable internal fun InboxRowDone(vm: Mailbox, row: Row, modifier: Modifier = Modifier) {
-    val target = Target.One(row.key)
-    val restore = vm.canRestoreToInbox(row.key)
-    if (!row.isInInbox && !restore) return
+/** Keep the text column steady while selecting in Done. Inbox rows need no trailing control. */
+@Composable internal fun RestoreInboxRow(vm: Mailbox, row: Row, modifier: Modifier = Modifier) {
     Box(modifier.size(48.dp)) {
-        if (vm.selected == null) ThreadActionButton(restore, subject = row.subject, enabled = restore || vm.canDone(target)) {
-            vm.rowAction(row, if (restore) Mutation.move("inbox") else Mutation.archive)
+        if (vm.selected == null) ThreadActionButton(restore = true, subject = row.subject) {
+            vm.rowAction(row, Mutation.move("inbox"))
         }
     }
 }

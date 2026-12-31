@@ -21,7 +21,8 @@ internal enum class InboxPreview(val lines: Int, val title: String) {
         fun restored(value: String?, compact: Boolean?): InboxPreview =
             entries.find { it.name == value } ?: when (compact) {
                 true -> None
-                else -> One
+                false -> One
+                null -> Two
             }
     }
 }
@@ -37,7 +38,7 @@ internal enum class UndoSend(val seconds: Int) {
 }
 
 internal data class Settings(
-    val sample: Boolean = false, val preview: InboxPreview = InboxPreview.One,
+    val sample: Boolean = false, val preview: InboxPreview = InboxPreview.Two,
     val left: Swipe = Swipe.Archive, val right: Swipe = Swipe.Read,
     val undoSend: UndoSend = UndoSend.Ten,
     val markReadOnOpen: Boolean = true,

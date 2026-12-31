@@ -925,7 +925,7 @@ internal fun composerLayout(available: Dp, suggestion: Dp, delivery: Dp, later: 
     val review = editor.review
     if (editor.assist != Assist.Asking && review == null) return
     Column(Modifier.fillMaxWidth().padding(horizontal = Edge, vertical = 16.dp)) {
-        if (review != null) ReviewView(editor, review, clock, vm.now(), comparison, compare, conversation)
+        if (review != null) ReviewView(vm, editor, review, clock, comparison, compare, conversation)
         else {
             val reply = editor.draft.threadId != null
             OutlinedTextField(editor.instruction, { editor.instruction = it }, Modifier.fillMaxWidth(),
@@ -943,7 +943,7 @@ internal fun composerLayout(available: Dp, suggestion: Dp, delivery: Dp, later: 
     HorizontalDivider(Modifier.padding(horizontal = Edge))
 }
 
-@Composable private fun ReviewView(editor: Editor, review: Review, clock: Clock, now: Long,
+@Composable private fun ReviewView(vm: Mailbox, editor: Editor, review: Review, clock: Clock,
                                    comparison: Comparison?, compare: () -> Unit, conversation: () -> Unit) {
     val own = review.own.isNotBlank()
     OutlinedTextField(review.text, editor::editSuggestion, Modifier.fillMaxWidth(), readOnly = review.stale != null || editor.busy,
@@ -965,8 +965,32 @@ internal fun composerLayout(available: Dp, suggestion: Dp, delivery: Dp, later: 
             Text("Checking changes…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         } else DraftWarnings(review.warnings)
     }
-    Sources(review.sources, clock, now, conversation.takeIf { editor.draft.threadId != null })
+    // A replacement suggestion can cite the very same messages. Close the old dialog in that case.
+    key(review) {
+        Sources(review.sources, clock, vm.now(), conversation.takeIf { editor.draft.threadId != null }) { message ->
+            if (vm.editor === editor && editor.review === review && editor.account.id == editor.draft.accountId) {
+                review.suggestionFor(editor.draft, message)?.let { SuggestedReplyPreview(it) }
+            }
+        }
+    }
     if (own && review.stale == null) {
         TextButton(onClick = compare, Flush) { Text(if (comparison != null) "Hide changes" else "Show changes") }
+    }
+}
+
+internal fun Review.suggestionFor(draft: Draft, message: Message): String? {
+    if (stale != null || draft.accountId != message.accountId || draft.threadId != message.threadId ||
+        message !in sources) return null
+    return text.takeIf { it.isNotBlank() }
+}
+
+@Composable private fun SuggestedReplyPreview(text: String) {
+    Column(Modifier.fillMaxWidth().heightIn(max = 160.dp)) {
+        Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text("Suggested reply", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
+            MessageText(AnnotatedString(text))
+        }
+        HorizontalDivider(Modifier.padding(vertical = 8.dp))
     }
 }

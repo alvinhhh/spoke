@@ -617,7 +617,10 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
     }
     val settings = vm.settings
     val canDone = vm.canDone(target)
-    fun allowed(swipe: Swipe) = if (swipe == Swipe.Archive && !canDone) Swipe.Off else swipe
+    val canRestore = vm.canRestoreToInbox(row.key)
+    // Keep recognizing drags during selection. Otherwise a sideways drag can end as a tap
+    // and deselect the row. With no enabled direction it never moves or acts on mail.
+    fun allowed(swipe: Swipe) = if (selecting || swipe == Swipe.Archive && !canDone) Swipe.Off else swipe
     fun swipe(value: SwipeToDismissBoxValue) = when (value) {
         SwipeToDismissBoxValue.StartToEnd -> allowed(settings.right)
         SwipeToDismissBoxValue.EndToStart -> allowed(settings.left)
@@ -631,7 +634,7 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
         match?.takeIf { it.earlier && it.folder != "drafts" }?.let { clock.earlier(it.at, row.at, now) }
     }
     SwipeToDismissBox(state, enableDismissFromStartToEnd = allowed(settings.right) != Swipe.Off, modifier = modifier,
-        enableDismissFromEndToStart = allowed(settings.left) != Swipe.Off, gesturesEnabled = !selecting,
+        enableDismissFromEndToStart = allowed(settings.left) != Swipe.Off,
         onDismiss = { value ->
             if (!resetting) {
                 resetting = true
@@ -664,7 +667,7 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
                     if (!selecting && canDone) CustomAccessibilityAction("Done") {
                         vm.rowAction(row, Mutation.archive)
                     } else null,
-                    if (!selecting && vm.canRestoreToInbox(row.key)) CustomAccessibilityAction("Move to Inbox") {
+                    if (!selecting && canRestore) CustomAccessibilityAction("Move to Inbox") {
                         vm.rowAction(row, Mutation.move("inbox"))
                     } else null,
                     if (!selecting) CustomAccessibilityAction("Move to Trash") { vm.rowAction(row, Mutation.trash) } else null,
@@ -675,7 +678,7 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
                         vm.rowAction(row, Mutation.star(!row.starred))
                     } else null,
                 )
-            }.padding(start = ListEdge, end = 8.dp)) {
+            }.padding(start = ListEdge, end = if (canRestore) 8.dp else ListEdge)) {
             val item = row.followUp
             val sender = row.listSender
             Box(Modifier.padding(top = 12.dp, end = 12.dp).size(InitialSize), contentAlignment = Alignment.Center) {
@@ -702,8 +705,8 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
                     latestTime = item == null && row.labelsLatest(match), queuedReply = queuedReply, related = row.related)
                 if (item != null) FollowUpLine(vm, row.key, item, clock, inList = true)
             }
-            CompositionLocalProvider(LocalContentColor provides colors.onSurfaceVariant) {
-                InboxRowDone(vm, row, Modifier.align(Alignment.CenterVertically).padding(start = 4.dp))
+            if (canRestore) CompositionLocalProvider(LocalContentColor provides colors.onSurfaceVariant) {
+                RestoreInboxRow(vm, row, Modifier.align(Alignment.CenterVertically).padding(start = 4.dp))
             }
         }
     }
@@ -737,9 +740,10 @@ internal fun SearchMatch.preview(ink: Color) = buildAnnotatedString {
         Swipe.Star -> Icons.Outlined.Star to if (row.starred) "Remove star" else "Star"
         Swipe.Off -> return
     }
-    HStack(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainerHighest).padding(horizontal = Edge), verticalAlignment = Alignment.CenterVertically,
+    HStack(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainerHighest).padding(horizontal = ListEdge), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp, if (start) Alignment.Start else Alignment.End)) {
-        Icon(icon, null)
+        // Keep the whole word visible before a right swipe commits at large text sizes.
+        if (swipe != Swipe.Archive || LocalDensity.current.fontScale < 1.3f) Icon(icon, null)
         Text(text, style = MaterialTheme.typography.labelLarge)
     }
 }
@@ -785,26 +789,24 @@ private class Filters(vm: Mailbox) {
             Overflow(filters.items, "Add a filter", Symbols.Filter)
         }
     }
-    val edit = vm.senderEdit
-    // The field takes the place of the filters, so it stays above the keyboard on a short screen.
-    if (edit != null) SenderField(vm, edit)
-    else if (vm.terms.isNotEmpty()) {
-        HStack(Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = ListEdge), Arrangement.spacedBy(8.dp)) {
-            val senders = vm.searchTokens.senders
-            if (senders.isEmpty()) SenderFilter(vm, null)
-            senders.forEach { SenderFilter(vm, it) }
-            for (flag in SearchFlag.entries) {
-                val active = flag in vm.searchTokens
-                val action = when {
-                    active -> "Remove filter"
-                    flag == SearchFlag.Related -> "Include similar wording from mail on this device"
-                    else -> "Apply filter"
-                }
-                FilterOption(flag.title, active, Modifier.semantics { onClick(action, null) }) { vm.toggleSearch(flag) }
-            }
-        }
-    }
+    // Keep the active field above the keyboard even when the filters scroll away.
+    vm.senderEdit?.let { SenderField(vm, it) }
     Spacer(Modifier.height(8.dp))
+}
+
+@Composable private fun QuickFilters(vm: Mailbox) {
+    val senders = vm.searchTokens.senders
+    if (senders.isEmpty()) SenderFilter(vm, null)
+    senders.forEach { SenderFilter(vm, it) }
+    for (flag in SearchFlag.entries) {
+        val active = flag in vm.searchTokens
+        val action = when {
+            active -> "Remove filter"
+            flag == SearchFlag.Related -> "Include similar wording from mail on this device"
+            else -> "Apply filter"
+        }
+        FilterOption(flag.title, active, Modifier.semantics { onClick(action, null) }) { vm.toggleSearch(flag) }
+    }
 }
 
 /** Opens the From field. It is a button, because one tap neither applies nor removes the filter. */
@@ -873,14 +875,25 @@ private class Filters(vm: Mailbox) {
 
 @Composable private fun SearchTools(vm: Mailbox) {
     var naming by remember { mutableStateOf(false) }
-    FlowRow(CellInset, itemVerticalAlignment = Alignment.CenterVertically) {
-        if (vm.listProblem == null && vm.searches.none { it.query == vm.terms }) TextButton(onClick = { naming = true }) { Text("Save search") }
+    val colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)
+    // Wrap whole filters and scroll them with the results. A fixed, multi-line header can
+    // leave no room for mail when the keyboard is up or text is enlarged.
+    FlowRow(Modifier.fillMaxWidth().padding(horizontal = ListEdge), horizontalArrangement = Arrangement.spacedBy(8.dp),
+        itemVerticalAlignment = Alignment.CenterVertically) {
+        if (vm.searching && vm.selected == null && vm.senderEdit == null) QuickFilters(vm)
+        if (vm.listProblem == null && vm.searches.none { it.query == vm.terms }) {
+            TextButton(onClick = { naming = true }, colors = colors) {
+                Icon(Icons.Outlined.Add, null, Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Save search")
+            }
+        }
         val busy = vm.searchingProvider
         val action = if (busy) "Searching online…" else vm.providerAction
         if (action != null) {
             // Keep the same focus target while waiting. searchProvider also
             // rejects repeat activation from a keyboard or accessibility service.
-            TextButton(onClick = vm::searchProvider, modifier = Modifier.semantics {
+            TextButton(onClick = vm::searchProvider, colors = colors, modifier = Modifier.semantics {
                 liveRegion = LiveRegionMode.Polite
                 if (busy) disabled()
             }) { Text(action) }

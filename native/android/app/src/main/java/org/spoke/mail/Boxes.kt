@@ -89,11 +89,12 @@ internal val DraftRow.copies get() = when {
     hasBcc -> "Bcc"
     else -> null
 }
-internal val DraftRow.recipient get() = to.ifBlank { copies ?: "No recipient" }
+internal val DraftRow.recipient get() = if (to.isBlank()) copies ?: "No recipient" else "To $to"
 internal val DraftRow.title get() = subject.ifBlank { "No subject" }
 
 internal fun DraftRow.spokenLabel(account: String?, time: String) = listOfNotNull(
-    account, recipient, copies?.takeIf { to.isNotBlank() }, title, preview, time, "Has files".takeIf { hasAttachments },
+    account?.takeIf { it.isNotBlank() }?.let { "From $it" }, recipient, copies?.takeIf { to.isNotBlank() },
+    title, preview, time, "Has files".takeIf { hasAttachments },
 ).joinToString(", ")
 
 private fun draftKey(accountId: String, id: String): Any = arrayListOf(accountId, id)

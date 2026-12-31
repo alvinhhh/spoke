@@ -64,7 +64,7 @@ class ConversationTest {
     private fun header(sender: String, state: String) = rule.onNode(hasText(sender) and hasClickAction() and hasStateDescription(state))
     private val reply get() = rule.onNode(hasText("Reply") and hasClickAction())
     private val replyToLatest get() = rule.onNode(hasText("Reply to latest") and hasClickAction())
-    private val openDraft get() = rule.onNodeWithText("Open draft")
+    private val openDraft get() = rule.onNodeWithText("Continue draft")
     private val goToLatest get() = rule.onNodeWithContentDescription("Go to latest message")
     private val backToMatch get() = rule.onNodeWithContentDescription("Back to earlier match")
     private fun arrive(change: FakeEngine.() -> Unit) {
@@ -85,18 +85,19 @@ class ConversationTest {
         assertEquals(JsonPrimitive("quote"), request["threadId"])
     }
 
-    @Test fun threadDraftIsSeparateFromTheReplyAndItsAccount() {
+    @Test fun continuingADraftNamesTheMailboxAndLeavesReplyAvailable() {
         val alias = "print@northwind.example"
         open {
             accounts.replaceAll { if (it.id == key.accountId) it.copy(aliases = listOf(alias)) else it }
             deliver(thread(key).last().copy(to = listOf(alias)))
             drafts["held"] = Draft("held", key.accountId, key.threadId, to = "other@example.org")
         }
-        reply.assertIsDisplayed().assertTextEquals("Reply", "Work").assert(!hasContentDescription("Reply", substring = true))
+        reply.assertIsDisplayed().assertTextEquals("Reply").assert(!hasContentDescription("Reply", substring = true))
         rule.onNodeWithText("Reply all").assertDoesNotExist()
         rule.onNodeWithText("Account: Work").assertDoesNotExist()
-        openDraft.assertIsDisplayed().assertHasClickAction().assertIsEnabled()
-        rule.onNodeWithText("Saved draft").assertDoesNotExist()
+        openDraft.assertIsDisplayed().assertHasClickAction().assertIsEnabled().assertTextEquals("Continue draft", "Work")
+        rule.onNodeWithText("Open draft").assertDoesNotExist()
+        rule.onNodeWithText("other@example.org", substring = true).assertDoesNotExist()
         reply.performClick()
         rule.waitForIdle()
         val request = fake.operations("beginReply").single()

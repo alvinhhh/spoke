@@ -118,7 +118,11 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val fontScale = LocalDensity.current.fontScale
     val accountName = vm.listAccountName(accountId)
-    val account = if (vm.filter == null && vm.accounts.size > 1) accountName else ""
+    val account = when {
+        vm.filter != null || vm.accounts.size < 2 || accountName.isBlank() -> ""
+        vm.place == Place.Drafts -> "From $accountName"
+        else -> accountName
+    }
     val accountDescription = listOfNotNull(accountName.takeIf { it.isNotBlank() },
         vm.account(accountId)?.email?.takeIf { it.isNotBlank() && it != accountName }).joinToString(", ").ifBlank { accountId }
     // TalkBack can prefer a single icon description over all the text in a merged row.
@@ -142,8 +146,12 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
     BoxWithConstraints(entry.fillMaxWidth().heightIn(min = height).padding(vertical = if (mail) 10.dp else 6.dp),
         contentAlignment = Alignment.CenterStart) {
         // Measure the text column after reserving the sender initial or checkbox.
-        val stack = mail && (fontScale >= 1.3f || maxWidth < 228.dp * fontScale || '@' in account)
+        val stack = mail && (fontScale >= 1.3f || maxWidth < 256.dp * fontScale || '@' in account)
         val lines = if (stack || fontScale >= 1.5f) 2 else 1
+        // At large type the time can force only the bold, unread sender onto a second
+        // line. Give the name the full width so reading a message keeps its place.
+        val timeBelow = mail && fontScale >= 1.5f && time.isNotEmpty()
+        val timeText = if (latestTime) "Latest $time" else time
         val timeStyle = type.bodySmall.copy(fontFeatureSettings = "tnum", fontWeight = if (unread) FontWeight.Medium else FontWeight.Normal)
         val senderStyle = type.titleMedium.copy(lineHeight = if (mail) 22.sp else type.titleMedium.lineHeight,
             fontWeight = if (unread) FontWeight.SemiBold else FontWeight.Normal)
@@ -151,7 +159,10 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
             fontWeight = if (unread) FontWeight.Medium else FontWeight.Normal) else type.bodyMedium
         val accountBySender = mail && !stack && account.isNotBlank()
         val ink = LocalPalette.current.accountInk(vm.account(accountId)?.provider)
-        val accountStyle = type.bodySmall
+        val accountStyle = type.labelMedium
+        // Shared domains use the full address. Two addresses can look identical in the
+        // fraction of a line left beside a draft subject or a scheduled send time.
+        val accountBelow = !mail && account.isNotBlank() && ('@' in account || fontScale >= 1.3f)
         val queued = @Composable { Icon(Symbols.Snooze, null, Modifier.size(15.dp), tint = quiet) }
         Column {
             HStack(horizontalArrangement = gap) {
@@ -170,7 +181,7 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
                             style = accountStyle, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
-                if (time.isNotEmpty()) Text(if (latestTime) "Latest $time" else time, Modifier.maxShare(0.4f).alignByBaseline(), quiet,
+                if (!timeBelow && time.isNotEmpty()) Text(timeText, Modifier.maxShare(0.4f).alignByBaseline(), quiet,
                     style = timeStyle, maxLines = lines, overflow = TextOverflow.Ellipsis)
             }
             val snippet = @Composable {
@@ -189,17 +200,27 @@ internal fun Modifier.maxShare(share: Float) = layout { measurable, constraints 
                 Text(detail, style = subjectStyle, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 snippet()
             }
-            HStack(Modifier.fillMaxWidth(), gap, Alignment.CenterVertically) {
-                // A send time must stay whole beside the account, even in a narrow window.
-                if (!stack) Rest(detail, subjectStyle, lines = if (vm.place == Place.Outbox) Int.MAX_VALUE else lines)
+            val status = @Composable {
                 if (queuedReply && !stack) queued()
                 if (files) Icon(Symbols.Attach, null, Modifier.size(15.dp), tint = quiet)
                 if (starred) Icon(Icons.Default.Star, null, Modifier.size(16.dp), tint = LocalPalette.current.star)
                 if (hasDraft) Text("Draft", color = MaterialTheme.colorScheme.primary, style = type.labelMedium, fontWeight = FontWeight.SemiBold)
-                if (!accountBySender && account.isNotBlank()) Text(account, if (stack) Modifier else Modifier.maxShare(0.28f), ink,
-                    style = accountStyle, maxLines = if (stack) 2 else 1, overflow = TextOverflow.Ellipsis)
+                if (!accountBySender && !accountBelow && account.isNotBlank()) Text(account,
+                    if (stack) Modifier else Modifier.maxShare(if (vm.place == Place.Drafts) 0.42f else 0.28f), ink,
+                    style = accountStyle, maxLines = if (stack) Int.MAX_VALUE else 1, overflow = TextOverflow.Ellipsis)
+            }
+            if (timeBelow) {
+                FlowRow(Modifier.fillMaxWidth(), Arrangement.SpaceBetween, itemVerticalAlignment = Alignment.CenterVertically) {
+                    HStack(horizontalArrangement = gap, verticalAlignment = Alignment.CenterVertically) { status() }
+                    Text(timeText, Modifier.padding(start = 6.dp), quiet, style = timeStyle)
+                }
+            } else HStack(Modifier.fillMaxWidth(), gap, Alignment.CenterVertically) {
+                // A send time must stay whole beside the account, even in a narrow window.
+                if (!stack) Rest(detail, subjectStyle, lines = if (vm.place == Place.Outbox) Int.MAX_VALUE else lines)
+                status()
             }
             if (!stack) snippet()
+            if (accountBelow) Text(account, color = ink, style = accountStyle)
         }
     }
 }

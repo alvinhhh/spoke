@@ -649,7 +649,7 @@ class ScreenTest {
     }
 
     @Test fun restoresPreviewPreferenceWithoutExposingHiddenSnippetsOnUpgrade() {
-        assertEquals(InboxPreview.One, InboxPreview.restored(null, null))
+        assertEquals(InboxPreview.Two, InboxPreview.restored(null, null))
         assertEquals(InboxPreview.One, InboxPreview.restored(null, false))
         assertEquals(InboxPreview.None, InboxPreview.restored(null, true))
         assertEquals(InboxPreview.None, InboxPreview.restored("unknown", true))
@@ -734,7 +734,7 @@ class ScreenTest {
         start()
         val preview = hasText("The new quote is USD 650", substring = true)
         fun named() { quote.assert(hasText("Work")); weekend.assert(hasText("Personal")) }
-        assertEquals(InboxPreview.One, host.settings.preview)
+        assertEquals(InboxPreview.Two, host.settings.preview)
         named(); quote.assert(preview)
         touch("More"); tap("Message preview"); tap("1 line")
         assertEquals(InboxPreview.One, host.settings.preview)
@@ -745,6 +745,70 @@ class ScreenTest {
         touch("More"); tap("Message preview"); tap("2 lines")
         assertEquals(InboxPreview.Two, host.settings.preview)
         named(); quote.assert(preview)
+    }
+
+    // Compose exposes the entire string to accessibility even when it draws only the first few words.
+    private fun visibleLines(text: String): List<String> {
+        val results = mutableListOf<TextLayoutResult>()
+        rule.onNodeWithText(text, useUnmergedTree = true).assertIsDisplayed()
+            .performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(results) }
+        val layout = results.single()
+        return List(layout.lineCount) { line ->
+            text.substring(layout.getLineStart(line), layout.getLineEnd(line, visibleEnd = true))
+        }
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-420dpi")
+    @Test fun defaultPreviewShowsTheCorrectedAmountOnANarrowPhone() {
+        // The store already removes the standalone greeting from the sample message.
+        val preview = "A correction to my earlier note. The new quote is USD 650 for all 400 copies, including delivery."
+        start {
+            val mail = Row("work", "quote", "Maya Patel", "Revised quote for the print run", preview, NOW,
+                true, true, 2, true, "important", "", "inbox")
+            fake.answers["list"] = Json.encodeToJsonElement(Page(listOf(mail), false, false, false, 1))
+        }
+        val lines = visibleLines(preview)
+        assertEquals(2, lines.size)
+        assertTrue(lines.joinToString(" ").contains("USD 650"))
+        touch("More"); tap("Message preview"); tap("1 line")
+        assertEquals(1, visibleLines(preview).size)
+        touch("More"); tap("Message preview"); tap("None")
+        quote.assert(hasText(preview).not()).assert(hasContentDescription("USD 650", substring = true).not())
+    }
+
+    @Config(qualifiers = "w360dp-h800dp-420dpi")
+    @Test fun sameDomainMailboxesStayDistinctInInboxSearchDraftsAndReply() {
+        val work = "alex.projects.work@northwind.example"
+        val home = "alex.projects.home@northwind.example"
+        fun address(id: String) = if (id == "work") work else home
+        start {
+            fake.install()
+            fake.accounts.replaceAll { it.copy(email = address(it.id)) }
+            fake.messages.removeAll { it.threadId != "quote" && it.threadId != "weekend" }
+            fake.messages.replaceAll { it.copy(to = listOf(address(it.accountId))) }
+            for (account in fake.accounts) fake.drafts[account.id] = Draft(account.id, account.id,
+                to = "maya@paper.example", subject = "Proofs", body = "Please confirm delivery.", revision = 1)
+        }
+        fun bothVisible(prefix: String = "") {
+            for (mailbox in listOf(work, home)) {
+                val label = prefix + mailbox
+                assertEquals(label, visibleLines(label).joinToString(""))
+            }
+        }
+        bothVisible()
+        touch("Search")
+        rule.onNode(hasSetTextAction()).performTextInput("Maya Patel")
+        idle(500)
+        bothVisible()
+        back()
+        tap("Inbox"); tap("Drafts")
+        bothVisible("From ")
+        row("From $home, To maya@paper.example, Proofs").performClick()
+        shown("From $home")
+        back()
+        tap("Drafts"); tap("Inbox")
+        quote.performClick(); tap("Reply")
+        shown("From $work")
     }
 
     @Test fun allAccountsKeepsMailboxLabelsBeforeDuringAndAfterSearch() {
@@ -865,6 +929,40 @@ class ScreenTest {
 
     private fun chip(text: String) = rule.onNode(hasText(text) and hasClickAction() and !hasSetTextAction())
     private val searchField get() = rule.onNode(hasSetTextAction() and !hasContentDescription("From"))
+
+    @Config(qualifiers = "w320dp-h640dp-420dpi")
+    @Test fun searchFiltersFitThePhoneWithoutScrollingSideways() {
+        start()
+        touch("Search")
+        searchField.performTextInput("quote")
+        idle(500)
+        val screen = rule.onRoot().getBoundsInRoot()
+        fun checkFilters() {
+            for (name in listOf("From", "Related", "Unread", "Starred", "Has files")) {
+                val bounds = chip(name).assertIsDisplayed().getUnclippedBoundsInRoot()
+                assertTrue("$name extends off screen at $bounds", bounds.left >= screen.left && bounds.right <= screen.right)
+            }
+        }
+        checkFilters()
+        quote.assertIsDisplayed()
+        chip("Has files").performClick().assertIsSelected()
+        checkFilters()
+        searchField.assertTextContains("has:attachment", substring = true)
+    }
+
+    @Config(qualifiers = "w320dp-h360dp-420dpi")
+    @Test fun largeSearchFiltersScrollAwayToLeaveRoomForResults() {
+        RuntimeEnvironment.setFontScale(2f)
+        start()
+        touch("Search")
+        searchField.performTextInput("quote")
+        idle(500)
+        chip("From").assertIsDisplayed()
+        chip("Has files").performScrollTo().assertIsDisplayed()
+        mailList.performScrollToNode(hasText("Revised quote for the print run"))
+        quote.assertIsDisplayed()
+        searchField.assertIsDisplayed()
+    }
 
     @Test fun aSenderIsAddedEditedAndRemovedBesideTheQuickFilters() {
         start()
@@ -1526,10 +1624,10 @@ class ScreenTest {
             fake.drafts["two"] = first.copy(id = "two", body = "Please confirm delivery.", bcc = "private@paper.example")
         }
         tap("Inbox"); tap("Drafts")
-        val first = row("Work, maya@paper.example, Proofs, Hold until Friday?").assertIsDisplayed()
+        val first = row("From Work, To maya@paper.example, Proofs, Hold until Friday?").assertIsDisplayed()
         assertEquals(1, first.fetchSemanticsNode().config[SemanticsProperties.Text].size)
         rule.onNode(hasText("private@paper.example", substring = true)).assertDoesNotExist()
-        row("Work, maya@paper.example, Bcc, Proofs, Please confirm delivery.").assertIsDisplayed().performClick()
+        row("From Work, To maya@paper.example, Bcc, Proofs, Please confirm delivery.").assertIsDisplayed().performClick()
         field("Message").assertTextContains("Please confirm delivery.")
     }
 
@@ -1697,7 +1795,7 @@ class ScreenTest {
         tap("Inbox"); tap("Drafts")
         val problem = "The provider’s draft is missing. This copy is saved on this device."
         rule.onNode(hasText(problem)).assertIsDisplayed().assertHasNoClickAction()
-        row("Work, maya@paper.example, Proofs").assertIsDisplayed().performClick()
+        row("From Work, To maya@paper.example, Proofs").assertIsDisplayed().performClick()
         shown(problem)
         // It can have gone out from another device, so sending asks first and Sent is one step away.
         field("Message").performTextInput("Ready")

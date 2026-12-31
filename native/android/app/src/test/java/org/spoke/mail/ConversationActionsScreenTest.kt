@@ -3,6 +3,8 @@ package org.spoke.mail
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -158,9 +160,20 @@ class ConversationActionsScreenTest {
         row().assertIsDisplayed()
     }
 
-    @Test fun rowDoneArchivesWithoutOpeningAndKeepsUndo() {
+    @Test fun swipeRevealsDoneWithoutAButtonAndArchivesOnlyOnCommit() {
         start()
-        rowDone().assertIsDisplayed().performTouchInput { click() }
+        rowDone().assertDoesNotExist()
+        button("Done").assertDoesNotExist()
+        row().performTouchInput {
+            down(center)
+            moveBy(Offset(-width * 0.28f, 0f), 200)
+        }
+        rule.onNodeWithText("Done").assertIsDisplayed().assertHasNoClickAction()
+        row().performTouchInput { cancel() }
+        rule.waitForIdle()
+        rule.onNodeWithText("Done").assertDoesNotExist()
+        assertTrue(fake.operations("mutate").isEmpty())
+        row().performTouchInput { swipeLeft() }
         rule.waitForIdle()
         assertArchivedOnlyThisThread()
         assertTrue(fake.operations("thread").isEmpty())
@@ -169,14 +182,42 @@ class ConversationActionsScreenTest {
         button("Undo").assertIsDisplayed().performTouchInput { click() }
         rule.waitForIdle()
         assertTrue(fake.thread(key).all { it.folder == "inbox" })
-        rowDone().assertIsDisplayed()
+        row().assertIsDisplayed()
+        rowDone().assertDoesNotExist()
+        // A tap at the trailing edge opens the conversation just like a tap on its subject.
+        row().performTouchInput { click(Offset(width * 0.92f, center.y)) }
+        rule.runOnIdle { assertEquals(key, vm.opened) }
+        assertEquals(1, archiveRequests().size)
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    @Test fun doneFollowsTheChosenSwipeDirection() {
+        RuntimeEnvironment.setFontScale(2f)
+        host.settings = host.settings.copy(left = Swipe.Off, right = Swipe.Archive)
+        start()
+        row().performTouchInput { swipeLeft() }
+        rule.waitForIdle()
+        assertTrue(fake.operations("mutate").isEmpty())
+        row().performTouchInput {
+            down(center)
+            moveBy(Offset(width * 0.34f, 0f), 250)
+        }
+        val hint = rule.onNodeWithText("Done").assertIsDisplayed().assertHasNoClickAction().getBoundsInRoot()
+        assertTrue("Done must be clear of the moving row", hint.right <= row().getBoundsInRoot().left)
+        row().performTouchInput { cancel() }
+        rule.waitForIdle()
+        assertTrue(fake.operations("mutate").isEmpty())
+        row().performTouchInput { swipeRight() }
+        rule.waitForIdle()
+        assertArchivedOnlyThisThread()
+        assertTrue(fake.operations("thread").isEmpty())
     }
 
     @Test fun sentLatestInboxConversationKeepsRowAccessibilityAndReaderDone() {
         start {
             deliver(thread(key).last().copy(id = "latest-sent", at = NOW + 1, folder = "sent"))
         }
-        rowDone().assertIsDisplayed()
+        rowDone().assertDoesNotExist()
         assertTrue(row().fetchSemanticsNode().config[SemanticsActions.CustomActions].any { it.label == "Done" })
         row().performClick()
         rule.waitForIdle()
@@ -408,9 +449,8 @@ class ConversationActionsScreenTest {
         assertTrue(fake.thread(twin).none { it.starred })
     }
 
-    @Test fun explicitNonInboxMembershipBlocksCapturedRowDoneAccessibilityAndSwipe() {
+    @Test fun explicitNonInboxMembershipBlocksCapturedDoneActionAndSwipe() {
         start()
-        val stale = rowDone().fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
         val accessibility = row().fetchSemanticsNode().config[SemanticsActions.CustomActions].single { it.label == "Done" }.action
         rule.runOnIdle {
             val page = vm.page!!
@@ -421,10 +461,7 @@ class ConversationActionsScreenTest {
         }
         rule.waitForIdle()
         rowDone().assertDoesNotExist()
-        rule.runOnIdle {
-            stale()
-            assertFalse(accessibility())
-        }
+        rule.runOnIdle { assertFalse(accessibility()) }
         row().performTouchInput { swipeLeft() }
         rule.waitForIdle()
         assertTrue(archiveRequests().isEmpty())
@@ -433,9 +470,9 @@ class ConversationActionsScreenTest {
         done().assertDoesNotExist()
     }
 
-    @Test fun selectingKeepsTheTextColumnSteadyAndBlocksACapturedDoneTap() {
+    @Test fun selectingKeepsTheTextColumnSteadyAndBlocksDoneGestures() {
         start()
-        val stale = rowDone().fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+        val stale = row().fetchSemanticsNode().config[SemanticsActions.CustomActions].single { it.label == "Done" }.action
         val title = rule.onNodeWithText(subject, useUnmergedTree = true)
         val before = title.getBoundsInRoot()
         row().performTouchInput { longClick() }
@@ -444,7 +481,8 @@ class ConversationActionsScreenTest {
         val after = title.getBoundsInRoot()
         assertEquals(before.left, after.left)
         assertEquals(before.right, after.right)
-        rule.runOnIdle { stale() }
+        rule.runOnIdle { assertFalse(stale()) }
+        row().performTouchInput { swipeLeft() }
         rule.waitForIdle()
         assertTrue(archiveRequests().isEmpty())
         rule.runOnIdle { assertEquals(setOf(key), vm.selected) }
@@ -454,8 +492,8 @@ class ConversationActionsScreenTest {
     @Test fun largeTypeActionsWrapWithinThePhoneAndKeepTouchTargets() {
         RuntimeEnvironment.setFontScale(2f)
         start { deliver(thread(key).last().copy(cc = listOf("copy@example.org"), canReplyAll = true)) }
-        val rowTarget = rowDone().assertIsDisplayed().getBoundsInRoot()
-        assertTrue(rowTarget.width >= 48.dp && rowTarget.height >= 48.dp)
+        rowDone().assertDoesNotExist()
+        row().assertHeightIsAtLeast(48.dp)
         row().performClick()
         rule.waitForIdle()
         val root = rule.onRoot().getBoundsInRoot()
@@ -536,9 +574,9 @@ class ConversationActionsScreenTest {
         rule.onNodeWithContentDescription("Hide recipients").performTouchInput { click() }
         route.assertDoesNotExist()
         text.assertIsDisplayed()
-        button("Reply to latest").assertIsDisplayed().assertHeightIsAtLeast(48.dp)
-        assertLabelFits("Reply to latest")
-        for (label in listOf("Reply all to latest", "Forward latest", "Open draft")) {
+        button("Continue draft").assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+        assertLabelFits("Continue draft")
+        for (label in listOf("Reply to latest", "Reply all to latest", "Forward latest")) {
             rule.onNodeWithContentDescription(label).assertIsDisplayed().assertHasClickAction()
                 .assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
         }
@@ -564,7 +602,35 @@ class ConversationActionsScreenTest {
         rule.onNodeWithContentDescription("Show recipients").assertDoesNotExist()
     }
 
-    @Test fun anExistingDraftKeepsItsOwnActionAndContents() {
+    @OptIn(ExperimentalTestApi::class)
+    @Test fun enterOnContinueDraftOpensOnlyTheSavedReplyWithoutPreviewingIt() {
+        val held = Draft("held", key.accountId, key.threadId, to = "maya@paper.example", subject = "Unsent subject",
+            body = "Unsent draft", revision = 3)
+        open {
+            deliver(thread(key).last().copy(cc = listOf("copy@example.org"), canReplyAll = true))
+            drafts[held.id] = held
+        }
+        val resume = button("Continue draft").assertIsDisplayed().assertIsEnabled().assertHeightIsAtLeast(48.dp)
+        val primary = resume.getBoundsInRoot()
+        for (label in listOf("Reply", "Reply all", "Forward")) {
+            val other = button(label).assertIsDisplayed().assertIsEnabled().getBoundsInRoot()
+            assertTrue("Continue draft should precede $label", primary.bottom <= other.top || primary.right <= other.left)
+        }
+        for (privateText in listOf(held.subject, held.body)) {
+            rule.onNode(hasText(privateText, substring = true) or hasContentDescription(privateText, substring = true))
+                .assertDoesNotExist()
+        }
+        assertTrue(fake.operations("threadDraftRows").isEmpty())
+        activity.onActivity { it.window.decorView.requestFocusFromTouch() }
+        resume.performSemanticsAction(SemanticsActions.RequestFocus) { assertTrue(it()) }
+        resume.assertIsFocused().performKeyInput { pressKey(Key.Enter) }
+        rule.runOnIdle { assertEquals(held, vm.editor!!.draft) }
+        assertEquals(JsonPrimitive(false), fake.operations("threadDraftRows").single()["includePreview"])
+        assertEquals(JsonPrimitive(held.id), fake.operations("openThreadDraft").single()["draftId"])
+        for (op in listOf("beginReply", "compose", "save", "queue")) assertTrue(fake.operations(op).isEmpty())
+    }
+
+    @Test fun continuingADraftReviewsChangedRecipientsBeforeEditing() {
         val held = Draft("held", key.accountId, key.threadId, to = "saved@example.org", body = "Unsent draft", revision = 3)
         open {
             drafts[held.id] = held
@@ -572,7 +638,7 @@ class ConversationActionsScreenTest {
         }
         button("Reply").assertIsDisplayed()
         button("Forward").assertIsDisplayed()
-        button("Open draft").assertIsDisplayed().assertIsEnabled().performTouchInput { click() }
+        button("Continue draft").assertIsDisplayed().assertIsEnabled().performTouchInput { click() }
         rule.waitForIdle()
         rule.onNodeWithText("Check saved recipients").assertIsDisplayed()
         rule.onNodeWithText("The saved recipients differ from a new reply.").assertIsDisplayed()

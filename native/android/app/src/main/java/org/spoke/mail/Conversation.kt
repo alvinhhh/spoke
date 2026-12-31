@@ -560,36 +560,44 @@ private class QueuedReplyLines(val recipient: String?, val sender: String?, val 
 @Composable private fun ReplyBar(vm: Mailbox, account: Account, latest: Message?, labels: ReplyLabels,
                                   actions: ReaderActions, draftVisit: ThreadVisit?, name: String, compact: Boolean,
                                   modifier: Modifier) {
-    val inside = name.isNotEmpty() && labels.reply.length + name.length <= 21 && LocalDensity.current.fontScale < 1.5f
+    val primary = if (draftVisit == null) labels.reply else "Continue draft"
+    val enabled = latest != null && !vm.openingThreadDraft
+    val inside = name.isNotEmpty() && primary.length + name.length <= 21 && LocalDensity.current.fontScale < 1.5f
     val layout = Arrangement.spacedBy(8.dp, if (compact) Alignment.CenterHorizontally else Alignment.Start)
     ActionBar(layout, modifier) {
         if (name.isNotEmpty() && !inside && !compact) Text("Account: $name", Modifier.fillMaxWidth().padding(horizontal = Edge - 12.dp),
             MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelLarge)
-        FilledTonalButton(enabled = latest != null, onClick = { actions.reply(Mode.reply) },
+        FilledTonalButton(
+            enabled = enabled,
+            onClick = {
+                if (draftVisit == null) actions.reply(Mode.reply)
+                else if (actions.current()) vm.openThreadDraft(draftVisit)
+            },
             modifier = Modifier.padding(start = if (compact) 0.dp else Edge - 12.dp).heightIn(min = 48.dp),
             contentPadding = PaddingValues(horizontal = 12.dp)) {
-            Icon(Symbols.Reply, null, Modifier.size(18.dp)); Text(labels.reply, Modifier.padding(start = 8.dp))
+            Icon(if (draftVisit == null) Symbols.Reply else Icons.Outlined.Edit, null, Modifier.size(18.dp))
+            Text(primary, Modifier.padding(start = 8.dp))
             if (inside) {
                 Text("·", Modifier.padding(horizontal = 6.dp).clearAndSetSemantics {})
                 Text(name)
             }
         }
         val others: @Composable () -> Unit = {
-            if (latest?.hasAdditionalReplyRecipients(account) == true) ReplyAction(ReplyAllIcon, labels.replyAll, compact) {
+            if (draftVisit != null) ReplyAction(Symbols.Reply, labels.reply, compact, enabled) {
+                actions.reply(Mode.reply)
+            }
+            if (latest?.hasAdditionalReplyRecipients(account) == true) ReplyAction(ReplyAllIcon, labels.replyAll, compact, enabled) {
                 actions.reply(Mode.replyAll)
             }
-            ReplyAction(Icons.AutoMirrored.Outlined.ArrowForward, labels.forward, compact, latest != null) {
+            ReplyAction(Icons.AutoMirrored.Outlined.ArrowForward, labels.forward, compact, enabled) {
                 actions.reply(Mode.forward)
             }
-            if (draftVisit != null) ReplyAction(Icons.Outlined.Edit, "Open draft", compact, latest != null && !vm.openingThreadDraft) {
-                vm.openThreadDraft(draftVisit)
-            }
         }
-        if (compact) FlowRow(horizontalArrangement = layout) { others() } else others()
+        if (compact || draftVisit != null) FlowRow(horizontalArrangement = layout) { others() } else others()
     }
 }
 
-@Composable private fun ReplyAction(icon: ImageVector, title: String, compact: Boolean, enabled: Boolean = true,
+@Composable private fun ReplyAction(icon: ImageVector, title: String, compact: Boolean, enabled: Boolean,
                                      onClick: () -> Unit) {
     if (compact) {
         Hint(title) {
@@ -932,7 +940,13 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
 }
 
 /** The messages a suggestion came from, so it can be checked against them. */
-@Composable internal fun Sources(sources: List<Message>, clock: Clock, now: Long, conversation: (() -> Unit)? = null) {
+@Composable internal fun Sources(
+    sources: List<Message>,
+    clock: Clock,
+    now: Long,
+    conversation: (() -> Unit)? = null,
+    preview: (@Composable (Message) -> Unit)? = null,
+) {
     var shown by remember(sources) { mutableStateOf<Message?>(null) }
     val colors = MaterialTheme.colorScheme
     if (sources.isNotEmpty()) FlowRow(itemVerticalAlignment = Alignment.CenterVertically) {
@@ -946,10 +960,18 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
     }
     shown?.let { message ->
         AlertDialog(onDismissRequest = { shown = null }, title = { Text(message.sender) }, text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(clock.full(message.at), style = MaterialTheme.typography.bodySmall)
-                MessageText(AnnotatedString(message.body.trim()))
-                message.attachments.forEach { Text(safeFileName(it.name), style = MaterialTheme.typography.bodyMedium) }
+            Column {
+                if (preview != null) {
+                    // Keep the message reachable when large text leaves little room in the dialog.
+                    BoxWithConstraints {
+                        Box(Modifier.heightIn(max = maxHeight / 2)) { preview(message) }
+                    }
+                }
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(clock.full(message.at), style = MaterialTheme.typography.bodySmall)
+                    MessageText(AnnotatedString(message.body.trim()))
+                    message.attachments.forEach { Text(safeFileName(it.name), style = MaterialTheme.typography.bodyMedium) }
+                }
             }
         }, dismissButton = {
             if (conversation != null) TextButton(onClick = { shown = null; conversation() }) { Text("Conversation") }

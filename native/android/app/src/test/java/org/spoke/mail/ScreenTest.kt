@@ -1957,17 +1957,18 @@ class ScreenTest {
     @Test fun outboxTellsWaitingMailFromScheduledMail() {
         start {
             fake.install()
-            for ((id, due) in listOf("late" to NOW - 3600, "planned" to NOW + 7200)) {
+            for ((id, due) in listOf("late" to NOW - 3600, "waiting" to NOW, "planned" to NOW + 7200)) {
                 fake.drafts[id] = Draft(id, "work", to = "maya@paper.example", subject = id, revision = 1)
                 fake.outbox[id] = Outbox("work", id, id, due, "queued", "send-1")
             }
         }
-        tap("Inbox"); rule.onNode(hasText("Outbox") and hasClickAction()).assert(hasText("2")).performClick()
+        tap("Inbox"); rule.onNode(hasText("Outbox") and hasClickAction()).assert(hasText("3")).performClick()
+        shown("Overdue · ")
         shown("Waiting to send")
         rule.onAllNodesWithText("Sends ", substring = true).assertCountEquals(1)
         touch("Cancel and edit, planned")
         assertEquals("planned", fake.operations("cancelSend").single().getValue("draftId").jsonPrimitive.content)
-        assertEquals(setOf("late"), fake.outbox.keys)
+        assertEquals(setOf("late", "waiting"), fake.outbox.keys)
         field("Subject").assertTextContains("planned")
     }
 
@@ -2119,14 +2120,14 @@ class ScreenTest {
         quote.performClick()
         shown("The new quote is USD 650")
         rule.onNode(hasText("2 replies in Outbox") and hasClickAction()).assertIsDisplayed().assertIsNotFocused()
-            .assert(hasText("To: review@paper.example") and hasText("Waiting to send · Due ", substring = true))
+            .assert(hasText("To: review@paper.example") and hasText("Overdue · ", substring = true))
             .assert(hasText("Sends ", substring = true) and hasText(" · Done after sending", substring = true))
         assertEquals(before, reads())
         tap("2 replies in Outbox")
         rule.onNodeWithText("To: review@paper.example").assertIsDisplayed()
         rule.onNodeWithContentDescription("Cancel and edit, Planned").assertIsDisplayed()
         rule.onAllNodesWithText("Done after sending", substring = true).assertCountEquals(1)
-        shown("Waiting to send · Due ")
+        shown("Overdue · ")
         assertTrue(fake.operations("cancelSend").isEmpty())
     }
 

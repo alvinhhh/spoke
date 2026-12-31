@@ -216,11 +216,24 @@ internal val Outbox.fromLine: String? get() = addressLine("From", fromPreview)
 
 internal const val SIGN_IN_TO_SEND = "Sign in again to send"
 
+// The displayed send time has minute precision. Don't label a send late during that minute.
+private fun Outbox.overdue(now: Long, clock: Clock) = due / 60 < now / 60 && clock.mailDate(due) != null
+
+// An offline refresh can mask a separate outgoing sign-in error. Check both before describing a retry.
+private val retryableSendProblems = setOf(null, "offline", "rateLimited", "smtpUnavailable")
+private fun Mailbox.hasAutomaticRetry(item: Outbox): Boolean {
+    if (item.needsSignIn || boxProblem != null) return false
+    val health = sync.health[item.accountId] ?: return false
+    val status = health.status ?: return false
+    return status.nextSendAt != null && health.problem in retryableSendProblems && status.outgoingError in retryableSendProblems
+}
+
 internal fun Outbox.status(now: Long, clock: Clock, uncertain: Boolean) = if (uncertain) "Delivery not confirmed" else when (state) {
     "queued" -> {
         val prefix = when {
             needsSignIn -> "$SIGN_IN_TO_SEND · Due "
             due > now -> "Sends "
+            overdue(now, clock) -> "Overdue · "
             else -> "Waiting to send · Due "
         }
         prefix + clock.full(due) + if (doneAfterSend) " · Done after sending" else ""
@@ -286,6 +299,9 @@ private val Outbox.actionLabel: String
     val ready = vm.canChangeSend(item)
     val needsWake = vm.needsDeliveryWake(item)
     if (needsWake) Problem("Keep Spoke open to send.")
+    else if (vm.place == Place.Outbox && ready && item.overdue(vm.minute, clock) && vm.hasAutomaticRetry(item)) {
+        Text("Spoke retries automatically. Don’t resend.", style = MaterialTheme.typography.bodyMedium)
+    }
     FlowRow(Flush) {
         TextButton(onClick = { if (current()) choosing = vm.now() }, Modifier.semantics { contentDescription = "Change time, $label" }, ready) {
             Text("Change time")

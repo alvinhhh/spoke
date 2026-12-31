@@ -1083,6 +1083,15 @@ internal static class ContractTests
         var plain = ready with { ThreadId = null };
         That(Waiting(ready) == "Reply queued · soon" && Waiting(plain) == "Scheduled for soon" && Waiting(plain, plain.Due) == "Waiting to send",
             "Without the flag the open message reads as before");
+        long late = ready.Due + 15 * 60;
+        That(ready.OverdueLabel(ready.Due + 59) == null && ready.OverdueLabel(ready.Due + 60) == "Reply overdue" &&
+            held.OverdueLabel(late) == null && new[] { "sending", "uncertain", "failed", "submitted" }
+                .All(state => (ready with { State = state }).OverdueLabel(late) == null),
+            "Only queued mail waiting a minute or more without a sign-in hold is overdue");
+        That(Waiting(ready, late) == "Reply overdue · soon. Spoke retries automatically while open and online." &&
+            Waiting(plain, late) == "Overdue · soon. Spoke retries automatically while open and online." &&
+            Waiting(held, late) == "Sign in again to send · Reply queued for soon",
+            "Overdue mail keeps the chosen time and explains whether sign-in is needed");
         That(Waiting(held) == "Sign in again to send · Reply queued for soon" &&
             Waiting(held with { ThreadId = null }, held.Due) == "Sign in again to send · Queued for soon", "The chosen time stays next to what holds it up");
 

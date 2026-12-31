@@ -338,7 +338,7 @@ class QueuedReplyBannerTest {
         assertEquals(8, lines.size)
         assertEquals("To: review@paper.example", lines[1])
         assertEquals("From: reviewer@paper.example", lines[2])
-        assertTrue(lines[3].startsWith("Waiting to send · Due "))
+        assertTrue(lines[3].startsWith("Overdue · "))
         assertTrue(lines[4].startsWith("Sends "))
         assertEquals("To: Maya Patel <maya@paper.example>", lines[5])
         assertEquals("From: Proofs <proofs@paper.example>", lines[6])

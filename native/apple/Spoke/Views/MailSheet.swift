@@ -215,21 +215,20 @@ struct MailSheet: View {
                     #else
                     queueList
                     #endif
-                    if model.visibleOutbox.contains(where: { $0.state == "queued" }) {
+                    if model.visibleOutbox.contains(where: { $0.state == "queued" && !$0.waitingForSignIn }) {
                         ComposerRule()
                         VStack(alignment: .leading, spacing: 6) {
                             #if os(iOS)
-                            if model.refreshSchedule.failedDeadline != nil, !model.isSample,
-                               model.visibleOutbox.contains(where: { $0.state == "queued" && !$0.waitingForSignIn }) {
+                            if model.refreshSchedule.failedDeadline != nil, !model.isSample {
                                 Text("iOS didn’t schedule a background check. Keep Spoke open and online to send.")
                                 Button("Retry scheduling") {
                                     Task { await model.scheduleRefresh(sendAt: await model.nextQueuedSend()) }
                                 }
                             } else {
-                                Text(MailQueue.schedulingNote).foregroundStyle(MailColor.secondary)
+                                Text(MailQueue.outboxNote).foregroundStyle(MailColor.secondary)
                             }
                             #else
-                            Text(MailQueue.schedulingNote).foregroundStyle(MailColor.secondary)
+                            Text(MailQueue.outboxNote).foregroundStyle(MailColor.secondary)
                             #endif
                         }
                         .font(.callout)

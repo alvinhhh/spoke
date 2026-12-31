@@ -335,8 +335,10 @@ extension Date {
 struct MailQueue: Decodable, Equatable, Identifiable, Sendable {
     #if os(macOS)
     static let schedulingNote = "Keep this Mac awake and online with Spoke running. You can close the window."
+    static let outboxNote = "Spoke retries queued mail automatically when this Mac is awake and online. You can close the window. Quitting pauses delivery."
     #else
     static let schedulingNote = "iOS may delay background sends. For time-sensitive mail, keep Spoke open and online."
+    static let outboxNote = "Spoke retries queued mail automatically when open and online. iOS may delay background sends."
     #endif
 
     let draftId, accountId, subject, state, ticket: String
@@ -358,6 +360,9 @@ struct MailQueue: Decodable, Equatable, Identifiable, Sendable {
     func queuedLabel(at now: Date, reply: Bool = false) -> String {
         let time = date.deliveryTime(relativeTo: now)
         if waitingForSignIn { return "Sign in again to send · \(time)" }
+        if state == "queued", now.timeIntervalSince(date) >= 60 {
+            return reply ? "Reply overdue · \(time)" : "Overdue · \(time)"
+        }
         if date <= now { return "Waiting to send · \(time)" }
         return reply ? "Reply scheduled · \(time)" : "Scheduled · \(time)"
     }

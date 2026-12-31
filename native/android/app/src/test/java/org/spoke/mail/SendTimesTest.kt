@@ -4,6 +4,7 @@ import java.time.LocalDate
 import java.time.LocalTime
 import java.time.ZoneId
 import java.time.ZonedDateTime
+import java.util.Locale
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -14,6 +15,15 @@ class SendTimesTest {
     private fun seconds(text: String) = at(text).toEpochSecond()
     // A Tuesday morning.
     private val now = at("2026-12-15T10:05:00-05:00")
+
+    @Test fun returningAtEightFifteenKeepsTheOriginalEightOClockDeadline() {
+        val clock = Clock(zone, Locale.US, false) { if (it == "hm") "h:mm a" else "EEE, MMM d, yyyy" }
+        val due = seconds("2026-12-15T08:00:00-05:00")
+        val reply = Outbox("work", "proof", "Print proof", due, "queued", "send-1", "quote")
+        assertEquals("Sends Tue, Dec 15, 2026, 8:00 AM", reply.status(due - 60, clock, false))
+        assertEquals("Waiting to send · Due Tue, Dec 15, 2026, 8:00 AM", reply.status(due + 59, clock, false))
+        assertEquals("Overdue · Tue, Dec 15, 2026, 8:00 AM", reply.status(due + 15 * 60, clock, false))
+    }
 
     @Test fun aMessageStillAheadMovesOnFromItsOwnTime() {
         val due = at("2026-12-18T14:20:30-05:00")

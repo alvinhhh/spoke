@@ -153,6 +153,7 @@ internal class HeldPlace(private val list: LazyListState) {
     if (vm.place != Place.Mail && !choosingSender)
         MailKeys(vm, messages, commands, chooseSender = { choosingSender = true }) { false }
     val floatingCompose = showCompose && !split
+    val inOutbox = vm.place == Place.Outbox
     val listPadding = PaddingValues(bottom = if (floatingCompose) ComposeSize + 32.dp else 0.dp)
     val listPane = if (split) modifier.semantics { paneTitle = "Message list" } else modifier
     Scaffold(listPane, topBar = {
@@ -166,9 +167,11 @@ internal class HeldPlace(private val list: LazyListState) {
         }
     }, bottomBar = {
         if (selecting) SelectionActions(vm)
+        // A long warning must leave the Outbox's retry and cancel controls reachable.
+        else if (inOutbox && messages.currentSnackbarData != null) SnackbarHost(messages, Modifier.navigationBarsPadding())
     }, floatingActionButton = {
         if (floatingCompose) ComposeButton(vm, choosingSender, floating = true) { choosingSender = it }
-    }, snackbarHost = { SnackbarHost(messages) }) { padding ->
+    }, snackbarHost = { if (!inOutbox) SnackbarHost(messages) }) { padding ->
         PullToRefreshBox(vm.sync.refreshing, vm::refresh,
             Modifier.padding(padding).consumeWindowInsets(padding).imePadding().fillMaxSize()) {
             if (starting) SearchStart(vm, filters)

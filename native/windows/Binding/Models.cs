@@ -115,9 +115,15 @@ public sealed record Outgoing(string AccountId, string DraftId, string Subject, 
     // The note goes first, so a long address can't push it out of a narrow row.
     [JsonIgnore] public string RowDetail => Joined(FilingNote, ToLine, FromLine);
 
+    // Give the normal delivery attempt its first minute before showing a delay.
+    public string? OverdueLabel(long now) => State == "queued" && !NeedsSignIn && Due <= now - 60
+        ? IsQueuedReply ? "Reply overdue" : "Overdue"
+        : null;
+
     // The chosen time is kept, but nothing leaves at that time until somebody signs in.
     public string WaitingText(Func<long, string> when, long now) =>
         AwaitsSignIn ? $"{SignInNote} · {(IsQueuedReply ? "Reply queued" : "Queued")} for {when(Due)}"
+        : OverdueLabel(now) is { } late ? $"{late} · {when(Due)}. Spoke retries automatically while open and online."
         : IsQueuedReply ? $"Reply queued · {when(Due)}"
         : Due > now ? $"Scheduled for {when(Due)}" : "Waiting to send";
     public string QueuedNotice(bool scheduled, bool done, Func<long, string> when) =>

@@ -858,6 +858,98 @@ final class SendUndoNavigationTests: XCTestCase {
         XCTAssertEqual(modes, [.inboxFirst, .inboxFirst, .foreground])
     }
 
+    func testReconnectAfterAnOfflineRefreshRetriesJustTheRequestedInbox() async throws {
+        let mail = try await outlookInbox()
+        var pages = [String: [Workspace.PageMode]]()
+        let pull: Workspace.MailPull = { _, account, mode, _ in
+            pages[account.id, default: []].append(mode)
+            if account.id == "work", pages[account.id]?.count == 2 {
+                throw MailFailure(code: "offline")
+            }
+            return ProviderResult(more: false, changed: 0, incomplete: false)
+        }
+        mail.refresh(intent: .automatic, pull: pull)
+        try await ready { !mail.syncing }
+        mail.refresh(only: ["work"], pull: pull)
+        try await ready { !mail.syncing }
+        XCTAssertNotNil(mail.syncIssues["work"])
+        XCTAssertEqual(pages["work"], [.foreground, .inboxFirst])
+
+        // Wi-Fi comes back after the failed pull has finished. The next automatic
+        // page must still check the Inbox, even if history is already in progress.
+        mail.refresh(intent: .automatic, pull: pull)
+        try await ready { !mail.syncing }
+        XCTAssertNil(mail.syncIssues["work"])
+        mail.refresh(intent: .automatic, pull: pull)
+        try await ready { !mail.syncing }
+        XCTAssertEqual(pages["work"], [.foreground, .inboxFirst, .inboxFirst, .foreground])
+        XCTAssertEqual(pages["personal"], [.foreground, .foreground, .foreground])
+    }
+
+    func testFailedAlertDoesNotForgetAnInterruptedOutlookInboxCheck() async throws {
+        let mail = try await outlookInbox()
+        let account = try XCTUnwrap(mail.accounts.first)
+        var recovery = SyncRecovery()
+        let now = Date.now
+        recovery.failed(account, code: "offline", retryAfter: nil, at: now, inboxFirst: true)
+        // A reminder checks for replies while the same mailbox is still offline.
+        recovery.failed(account, code: "offline", retryAfter: nil, at: now.addingTimeInterval(1))
+        XCTAssertTrue(recovery.retryInbox(account))
+        XCTAssertEqual(recovery.due([account], at: now.addingTimeInterval(2), background: true, returning: true), [account.id])
+        recovery.succeeded(account, more: false, resumeAt: nil, at: now.addingTimeInterval(3))
+        recovery.failed(account, code: "offline", retryAfter: nil, at: now.addingTimeInterval(4))
+        XCTAssertFalse(recovery.retryInbox(account))
+    }
+
+    func testReconnectDuringABackgroundInboxRetryKeepsItsBudgetAndChecksOnlyOnceMore() async throws {
+        let mail = try await outlookInbox()
+        let account = try XCTUnwrap(mail.accounts.first)
+        mail.accounts = [account]
+        mail.refresh { _, _, _, _ in throw MailFailure(code: "offline") }
+        try await ready { !mail.syncing }
+        var modes = [Workspace.PageMode]()
+        var release = false
+        defer { release = true }
+        mail.refresh(background: true, intent: .automatic) { _, _, mode, _ in
+            modes.append(mode)
+            if modes.count == 1 {
+                while !release { try await Task.sleep(for: .milliseconds(10)) }
+                throw MailFailure(code: "offline")
+            }
+            return ProviderResult(more: false, changed: 0, incomplete: false)
+        }
+        try await ready { modes.count == 1 }
+        mail.checkForMail(background: true, returning: true)
+        release = true
+        try await ready { !mail.syncing }
+        XCTAssertEqual(modes, [.backgroundInboxFirst, .backgroundInboxFirst])
+        XCTAssertNil(mail.syncIssues[account.id])
+    }
+
+    func testOfflineRefreshDoesNotUpgradeBackgroundWorkOrFollowAReplacementLogin() async throws {
+        let mail = try await outlookInbox()
+        let outlook = try XCTUnwrap(mail.accounts.first { $0.id == "work" })
+        let original = try XCTUnwrap(mail.accounts.first { $0.id == "personal" })
+        mail.refresh { _, _, _, _ in throw MailFailure(code: "offline") }
+        try await ready { !mail.syncing }
+        let replacement = MailAccount(id: original.id, provider: .graph, email: "new@example.test",
+                                      name: "", aliases: [], signature: "", sample: false)
+        mail.accounts = [outlook, replacement]
+        var pages = [String: [Workspace.PageMode]]()
+        let pull: Workspace.MailPull = { _, account, mode, _ in
+            pages[account.id, default: []].append(mode)
+            return ProviderResult(more: false, changed: 0, incomplete: false)
+        }
+        mail.refresh(background: true, only: [outlook.id], intent: .automatic, pull: pull)
+        try await ready { !mail.syncing }
+        mail.refresh(intent: .automatic, pull: pull)
+        try await ready { !mail.syncing }
+        XCTAssertEqual(pages[outlook.id], [.backgroundInboxFirst, .foreground])
+        XCTAssertEqual(pages[replacement.id], [.foreground])
+        XCTAssertTrue(Workspace.PageMode.backgroundInboxFirst.usesBackgroundBudget)
+        XCTAssertTrue(Workspace.PageMode.backgroundInboxFirst.checksInboxFirst)
+    }
+
     func testReconnectingDuringAStalledCheckRetriesOnlyAnOfflineFailure() async throws {
         for failure in ["offline", "unauthorized", "rateLimited", "uncertain", "success"] {
             let (mail, _) = try await inbox()

@@ -1735,7 +1735,7 @@ final class AccountAccessTests: XCTestCase {
         XCTAssertEqual(token, "ana.4")
     }
 
-    func testInboxFirstIsEncodedOnlyForAnExplicitForegroundGraphPage() async throws {
+    func testRequestedInboxKeepsTheGraphPageOnItsOriginalTransport() async throws {
         let access = try launch()
         let outlook = try await signIn(access, "ana")
         let gmail = try await signIn(access, "gus")
@@ -1751,7 +1751,7 @@ final class AccountAccessTests: XCTestCase {
             ["op": "sync", "accountId": gmail.id, "token": "gus.2"]
         ])
         XCTAssertEqual(desk.requests("backgroundSync"), [
-            ["op": "backgroundSync", "accountId": outlook.id, "token": "ana.1"]
+            ["op": "backgroundSync", "accountId": outlook.id, "token": "ana.1", "inboxFirst": true]
         ])
         XCTAssertEqual(desk.requests("syncStandard"), [
             ["op": "syncStandard", "accountId": imap.id, "appPassword": "app-password", "background": false]

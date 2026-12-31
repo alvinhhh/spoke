@@ -232,7 +232,7 @@ final class AccountAccess {
         let request = account.provider.isStandard
             ? MailRequest(op: "syncStandard", accountId: account.id, background: background)
             : MailRequest(op: background ? "backgroundSync" : "sync", accountId: account.id,
-                          inboxFirst: account.provider == .graph && !background && inboxFirst ? true : nil)
+                          inboxFirst: account.provider == .graph && inboxFirst ? true : nil)
         return try await update(account, request, engine, isCurrent: isCurrent)
     }
 

@@ -120,6 +120,7 @@ pub(super) enum SyncMode {
     /// First page of a launch or an explicit refresh.
     InboxFirst,
     Background,
+    BackgroundInboxFirst,
     ReceiveOnly,
 }
 
@@ -150,8 +151,10 @@ impl Slot {
 #[derive(Clone, Copy)]
 enum Poll {
     Foreground(i64),
-    InboxFirst,
-    /// The only page of a background check that also pushes local changes.
+    InboxFirst {
+        background: bool,
+    },
+    /// The first page of an ordinary background check.
     Wake,
     Continue(Slot),
     ReceiveOnly(Slot),
@@ -159,7 +162,10 @@ enum Poll {
 
 impl Poll {
     fn foreground(self) -> bool {
-        matches!(self, Self::Foreground(_) | Self::InboxFirst)
+        matches!(
+            self,
+            Self::Foreground(_) | Self::InboxFirst { background: false }
+        )
     }
 }
 
@@ -170,7 +176,7 @@ impl SyncState {
 
     fn front_due(&self, poll: Poll) -> bool {
         let clock = match poll {
-            Poll::InboxFirst => return true,
+            Poll::InboxFirst { .. } => return true,
             Poll::Foreground(t) => t,
             _ => now(),
         };
@@ -178,7 +184,7 @@ impl SyncState {
     }
 
     fn reads_front(&self, poll: Poll) -> bool {
-        matches!(poll, Poll::InboxFirst)
+        matches!(poll, Poll::InboxFirst { .. })
             || self
                 .inbox_scan
                 .as_ref()
@@ -197,7 +203,7 @@ impl SyncState {
         let clock = match poll {
             // Check the newest mail even if the last automatic poll was recent.
             // The next ordinary page still owes the import its saved continuation.
-            Poll::InboxFirst => return self.importing_inbox(),
+            Poll::InboxFirst { .. } => return self.importing_inbox(),
             Poll::Foreground(clock) => clock,
             Poll::Wake
             | Poll::ReceiveOnly(Slot::Inbox | Slot::Live | Slot::AfterRotation)
@@ -244,7 +250,7 @@ impl SyncState {
                                 .saturating_add(3600)
                                 .max(self.retry_discovery))
             }
-            Poll::InboxFirst | Poll::Wake | Poll::ReceiveOnly(Slot::Inbox) => false,
+            Poll::InboxFirst { .. } | Poll::Wake | Poll::ReceiveOnly(Slot::Inbox) => false,
             Poll::Continue(slot) | Poll::ReceiveOnly(slot) => {
                 self.discovered == 0 || matches!(slot, Slot::AfterRotation | Slot::Spare)
             }
@@ -254,7 +260,7 @@ impl SyncState {
     fn index(&self, poll: Poll) -> usize {
         let turn = self.turn % self.streams.len().max(1);
         let slot = match poll {
-            Poll::InboxFirst | Poll::Wake => Slot::Inbox,
+            Poll::InboxFirst { .. } | Poll::Wake => Slot::Inbox,
             Poll::Continue(slot) | Poll::ReceiveOnly(slot) => slot,
             Poll::Foreground(time) if self.inbox_due(time) => Slot::Inbox,
             Poll::Foreground(_) => Slot::Rotation,
@@ -846,6 +852,11 @@ impl Engine {
             let (poll, failures) = if result["more"] == true {
                 let poll = match (page, mode) {
                     (_, SyncMode::ReceiveOnly) => Poll::ReceiveOnly(Slot::of(page)),
+                    // A reconnect can resume a requested Inbox check while the app
+                    // is inactive. Keep the wake deadline and ordinary continuation pages.
+                    (0, SyncMode::BackgroundInboxFirst) if a.provider == Provider::Graph => {
+                        Poll::InboxFirst { background: true }
+                    }
                     (0, _) => Poll::Wake,
                     _ => Poll::Continue(Slot::of(page)),
                 };
@@ -891,7 +902,7 @@ impl Engine {
             && account.provider == Provider::Graph
             && query.is_none()
         {
-            Poll::InboxFirst
+            Poll::InboxFirst { background: false }
         } else {
             Poll::Foreground(now())
         };
@@ -935,7 +946,11 @@ impl Engine {
                 m.get::<bool>("reconcileYield")? == Some(true),
             )
         };
-        if (poll.foreground() || matches!(poll, Poll::Wake)) && !cursor.read_first {
+        if matches!(
+            poll,
+            Poll::Foreground(_) | Poll::InboxFirst { .. } | Poll::Wake
+        ) && !cursor.read_first
+        {
             self.push(id, client, cancel, Some(&mut cursor))?;
         }
         check(cancel)?;
@@ -1137,7 +1152,7 @@ impl Engine {
             && matches!(
                 poll,
                 Poll::Foreground(_)
-                    | Poll::InboxFirst
+                    | Poll::InboxFirst { .. }
                     | Poll::Wake
                     | Poll::ReceiveOnly(Slot::Inbox)
             )

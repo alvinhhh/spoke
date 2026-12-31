@@ -359,6 +359,8 @@ pub enum Request {
     BackgroundSync {
         account_id: String,
         token: String,
+        #[serde(default)]
+        inbox_first: bool,
     },
     LoadMessage {
         account_id: String,

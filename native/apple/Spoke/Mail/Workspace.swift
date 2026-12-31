@@ -2992,7 +2992,8 @@ extension Workspace {
         syncRecovery.succeeded(account, more: data.more, resumeAt: data.resumeAt, at: now)
     }
 
-    func syncFailed(_ account: MailAccount, _ error: Error, status: MailStatus? = nil, now: Date = .now) {
+    func syncFailed(_ account: MailAccount, _ error: Error, status: MailStatus? = nil, now: Date = .now,
+                    inboxFirst: Bool = false) {
         guard isCurrent(account) else { return }
         let failure = error as? MailFailure
         // The limit ends by itself. A problem with sending may need the user, so it stays visible.
@@ -3000,7 +3001,7 @@ extension Workspace {
         let outgoing = failure?.code == "rateLimited" ? status?.outgoingError : nil
         syncIssues[account.id] = outgoing.flatMap { MailFailure(code: $0).errorDescription }
             ?? failure?.errorDescription ?? "Couldn’t refresh this account. Try again."
-        syncRecovery.failed(account, code: failure?.code, retryAfter: status?.retryAfter, at: now)
+        syncRecovery.failed(account, code: failure?.code, retryAfter: status?.retryAfter, at: now, inboxFirst: inboxFirst)
     }
 
     /// An alert's check also shows that a provider limit is over.
@@ -3140,7 +3141,12 @@ extension Workspace {
         case inboxes(Set<String>)
     }
 
-    enum PageMode: Equatable, Sendable { case background, foreground, inboxFirst }
+    enum PageMode: Equatable, Sendable {
+        case background, foreground, inboxFirst, backgroundInboxFirst
+
+        var usesBackgroundBudget: Bool { self == .background || self == .backgroundInboxFirst }
+        var checksInboxFirst: Bool { self == .inboxFirst || self == .backgroundInboxFirst }
+    }
     typealias MailPull = @MainActor (AccountAccess, MailAccount, PageMode, MailEngine) async throws -> ProviderResult
 
     func refresh(
@@ -3185,7 +3191,7 @@ extension Workspace {
             initial.insert(initial.remove(at: selected), at: 0)
         }
         let pull: MailPull = pull ?? { [self] access, account, mode, engine in
-            try await access.sync(account, background: mode == .background, inboxFirst: mode == .inboxFirst,
+            try await access.sync(account, background: mode.usesBackgroundBudget, inboxFirst: mode.checksInboxFirst,
                                   engine: engine) {
                 self.engine === engine && self.isCurrent(account) && !Task.isCancelled
             }
@@ -3281,12 +3287,19 @@ extension Workspace {
                 while running.count < 4, !waiting.isEmpty {
                     let account = waiting.removeFirst()
                     guard isCurrent(account), !running.contains(account.id) else { continue }
-                    let inboxFirst = pendingInboxChecks.removeValue(forKey: account.id) == RefreshTarget(account)
+                    let requested = pendingInboxChecks.removeValue(forKey: account.id) == RefreshTarget(account)
                     guard !pausedByProvider().contains(account.id) else {
                         refreshingMailboxes.remove(account.id)
                         continue
                     }
-                    let mode: PageMode = inboxFirst ? .inboxFirst : (background ? .background : .foreground)
+                    let mode: PageMode
+                    if requested {
+                        mode = .inboxFirst
+                    } else if syncRecovery.retryInbox(account) {
+                        mode = background ? .backgroundInboxFirst : .inboxFirst
+                    } else {
+                        mode = background ? .background : .foreground
+                    }
                     running.insert(account.id)
                     alerts?.beginChecking(account.id)
                     group.addTask { [access] in
@@ -3373,7 +3386,7 @@ extension Workspace {
                     alertSync.finished(account.id, failure: code)
                     let status = code == "rateLimited" ? await syncStatus(account, engine: engine) : nil
                     guard !Task.isCancelled else { continue }
-                    syncFailed(account, error, status: status)
+                    syncFailed(account, error, status: status, inboxFirst: mode.checksInboxFirst)
                     if code == "unauthorized" || status?.outgoingError == "smtpLogin" {
                         await refreshQueuedSignIn(account, engine: engine, required: true)
                     }

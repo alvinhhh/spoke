@@ -504,10 +504,18 @@ impl Engine {
                     SyncMode::Foreground
                 },
             ),
-            BackgroundSync { account_id, token } => (
+            BackgroundSync {
+                account_id,
+                token,
+                inbox_first,
+            } => (
                 account_id,
                 ReplyAccess::Provider { token },
-                SyncMode::Background,
+                if inbox_first {
+                    SyncMode::BackgroundInboxFirst
+                } else {
+                    SyncMode::Background
+                },
             ),
             SyncStandard {
                 account_id,

@@ -186,6 +186,77 @@ class SyncTest {
         visible.cancelAndJoin()
     }
 
+    @Test fun reconnectAfterAnOfflineLaunchChecksRecentInboxMail() = runTest {
+        checkLateReconnect(launch = true, credentials = false)
+    }
+
+    @Test fun reconnectAfterAnOfflineLaunchSignInChecksRecentInboxMail() = runTest {
+        checkLateReconnect(launch = true, credentials = true)
+    }
+
+    @Test fun reconnectAfterAnOfflineManualRefreshChecksRecentInboxMail() = runTest {
+        checkLateReconnect(launch = false, credentials = false)
+    }
+
+    @Test fun reconnectAfterAnOfflineManualSignInChecksRecentInboxMail() = runTest {
+        checkLateReconnect(launch = false, credentials = true)
+    }
+
+    private suspend fun TestScope.checkLateReconnect(launch: Boolean, credentials: Boolean) {
+        val network = MutableStateFlow(!launch)
+        val host = withNetwork(network)
+        val office = host.addOutlook()
+        val first = JsonPrimitive(true)
+        host.fake.inboxCheckedAt[office.id] = NOW - 5
+        host.microsoft.beforeSilent = { if (credentials && !network.value) throw MailError("offline") }
+        host.fake.sync = { id ->
+            if (!network.value) throw MailError("offline")
+            if (host.fake.priorities(id).last() == first) host.fake.inboxCheckedAt[id] = host.now()
+            SyncResult(false, 0)
+        }
+        val runner = Sync(host, host.engine, { host.fake.accounts }) {}
+        val visible = backgroundScope.launch { runner.run() }
+        runCurrent()
+        if (!launch) {
+            advance(5)
+            network.value = false; runCurrent()
+            runner.refresh(); runCurrent()
+        }
+        // Restore connectivity only after the failing pass has published its final status.
+        val failed = runner.health.getValue(office.id)
+        assertEquals("offline", failed.refreshProblem)
+        assertEquals(host.now() - 5, failed.status?.inboxCheckedAt)
+        assertFalse(runner.refreshing)
+        val before = buildList {
+            if (!launch) add(first) // Successful launch before the manual refresh.
+            if (!credentials) add(first) // The offline request reached the engine.
+        }
+        assertEquals(before, host.fake.priorities(office.id))
+        network.value = true; runCurrent()
+        assertEquals(before + first, host.fake.priorities(office.id))
+        assertEquals(host.now(), runner.health.getValue(office.id).status?.inboxCheckedAt)
+        advance(15)
+        assertEquals(before + listOf(first, null), host.fake.priorities(office.id))
+        visible.cancelAndJoin()
+    }
+
+    @Test fun reconnectDoesNotRetryRefusedOutlookCredentialsOrCarryPriorityPastTheFailure() = runTest {
+        val network = MutableStateFlow(false)
+        val host = withNetwork(network)
+        val office = host.addOutlook()
+        host.microsoft.beforeSilent = { throw MailError("unauthorized") }
+        val runner = Sync(host, host.engine, { host.fake.accounts }) {}
+        val visible = backgroundScope.launch { runner.run() }
+        runCurrent()
+        assertEquals("unauthorized", runner.health.getValue(office.id).refreshProblem)
+        host.microsoft.beforeSilent = {}
+        network.value = true; advance(Sync.IDLE - 1)
+        assertTrue(host.fake.operations("sync").isEmpty())
+        advance(1)
+        assertEquals(listOf(null), host.fake.priorities(office.id))
+        visible.cancelAndJoin()
+    }
+
     @Test fun anInterruptedInboxCheckCannotFollowAChangedLoginOrOutliveAHold() = runTest {
         val network = MutableStateFlow(true)
         val host = withNetwork(network)

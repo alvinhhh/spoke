@@ -70,7 +70,7 @@ internal class Sync(
         const val PAGES = 3
         private val connectionFailures = setOf("offline", "cancelled")
     }
-    private class InboxCheck(val login: Account, val manual: Boolean)
+    private class InboxCheck(val login: Account, val retryOnReconnect: Boolean)
 
     /** [mail] holds the times at which queued mail goes out. */
     private class Turn {
@@ -121,11 +121,11 @@ internal class Sync(
         health = health + (id to (health[id] ?: Health()).copy(status = latest))
     }
 
-    private fun requestInbox(account: Account, manual: Boolean = true) {
+    private fun requestInbox(account: Account, retryOnReconnect: Boolean = true) {
         if (account.provider != Provider.graph) return
         val turn = turn(account.id)
-        if (turn.readsAllowedAt <= host.elapsed() && (manual || turn.inboxFirst == null))
-            turn.inboxFirst = InboxCheck(account, manual)
+        if (turn.readsAllowedAt <= host.elapsed() && (retryOnReconnect || turn.inboxFirst == null))
+            turn.inboxFirst = InboxCheck(account, retryOnReconnect)
     }
 
     fun refresh(filter: String? = null, manual: Boolean = true) {
@@ -223,7 +223,7 @@ internal class Sync(
 
     suspend fun run(preferred: () -> String? = { null }) = coroutineScope {
         val opened = host.elapsed()
-        if (engine.claimLaunchRefresh()) connected.forEach { requestInbox(it, manual = false) }
+        if (engine.claimLaunchRefresh()) connected.forEach { requestInbox(it) }
         turns.values.forEach { if (it.failures == 0 && it.readAfter <= opened) it.due = 0 }
         checkingOnOpen = connected.filter { (turns[it.id]?.next ?: 0L) <= opened }.mapTo(mutableSetOf()) { it.id }
         launch(start = CoroutineStart.UNDISPATCHED) { engine.windows.collect { hurry() } }
@@ -277,9 +277,9 @@ internal class Sync(
 
     private suspend fun pass(account: Account, window: Window) {
         val turn = turn(account.id)
-        // Reuse the normal reconnect retry. Remembering a tap never schedules another attempt.
+        // Launch and manual checks can use the existing reconnect retry once.
         if (turn.interruptedInbox === account && turn.reconnected && online == true)
-            requestInbox(account, manual = false)
+            requestInbox(account, retryOnReconnect = false)
         turn.interruptedInbox = null
         // A provider hold can predate launch or come from another window during a disconnect.
         if (turn.inboxFirst?.login === account) {
@@ -350,7 +350,7 @@ internal class Sync(
         val retry = ((status?.retryAfter ?: 0) - wall).coerceAtLeast(0)
         val resumeAt = result?.resumeAt
         if (retry > 0 || resumeAt != null) turn.inboxFirst = null
-        else if (inbox?.manual == true && result == null && problem in connectionFailures)
+        else if (inbox?.retryOnReconnect == true && result == null && problem in connectionFailures)
             turn.interruptedInbox = account
         // Retry a stale connection failure once, even if there was no mail waiting to go out.
         val again = turn.requested || turn.inboxFirst != null ||

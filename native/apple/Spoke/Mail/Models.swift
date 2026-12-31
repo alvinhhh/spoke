@@ -574,8 +574,16 @@ struct SyncRecovery {
         let completed: Date
         enum Outcome { case success, offline, failed }
         let outcome: Outcome
+        var retryInbox = false
     }
     private var checks = [String: Check]()
+
+    // Remember what failed without scheduling another page until the network
+    // returns or the normal retry becomes due.
+    func retryInbox(_ account: MailAccount) -> Bool {
+        guard account.provider == .graph, let check = checks[account.id], check.email == account.email else { return false }
+        return check.retryInbox
+    }
 
     /// A successful catch-up in one account shouldn't postpone the others.
     /// A send deadline and an explicit refresh have their own paths.
@@ -629,8 +637,13 @@ struct SyncRecovery {
         }
     }
 
-    mutating func failed(_ account: MailAccount, code: String?, retryAfter: Int64?, at now: Date) {
-        checks[account.id] = Check(email: account.email, completed: now, outcome: code == "offline" ? .offline : .failed)
+    mutating func failed(_ account: MailAccount, code: String?, retryAfter: Int64?, at now: Date, inboxFirst: Bool = false) {
+        let offline = code == "offline"
+        // A follow-up can check for replies before the next full Inbox pull.
+        // Another offline result must not consume the pending request.
+        let retry = offline && (inboxFirst || retryInbox(account))
+        checks[account.id] = Check(email: account.email, completed: now, outcome: offline ? .offline : .failed,
+                                   retryInbox: retry)
         switch code {
         case "rateLimited": wait(account, until: retryAfter, reason: .provider, at: now)
         // Only the user can resolve these.

@@ -1018,6 +1018,50 @@ fn explicit_inbox_refresh_finds_mail_five_seconds_after_import_and_keeps_history
 }
 
 #[test]
+fn a_background_retry_checks_the_requested_inbox_before_resuming_history() {
+    let old = mail("known", DESK, "Checked just before going offline", "Old");
+    let new = mail("reconnected", DESK, "Back online", "New");
+    let f = Fixture::new(&[INBOX], &[&old, &new]);
+    let history = skip(INBOX, "import");
+    f.expect([get(
+        listing(INBOX),
+        partial(&[old.state()], history.clone()),
+    )]);
+    assert_eq!(f.sync().unwrap()["more"], true);
+    let before = now() - 5;
+    f.tune(|state| {
+        state.last_inbox_check = before;
+        state.inbox_checked_at = Some(before);
+        state.resume_import = true;
+    });
+    f.expect([
+        get(
+            listing(INBOX),
+            partial(
+                &[new.state(), old.state(), history_row()],
+                skip(INBOX, "front"),
+            ),
+        ),
+        get(history, complete(&[], delta(INBOX, "end"))),
+    ]);
+    let command = serde_json::from_value(json!({
+        "op":"backgroundSync", "accountId":f.account.id, "token":"fixture", "inboxFirst":true
+    }))
+    .unwrap();
+    f.engine()
+        .dispatch(command, Arc::default(), |id, _, mode, cancel| {
+            assert_eq!(id, f.account.id);
+            assert!(mode == SyncMode::BackgroundInboxFirst);
+            f.background(mode, cancel, Instant::now() + Duration::from_secs(20))
+        })
+        .unwrap();
+    f.done();
+    assert_eq!(f.places("Back online"), ["inbox"]);
+    assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "end")));
+    assert_eq!(f.mailbox(|m| m.count()).unwrap(), 2);
+}
+
+#[test]
 fn explicit_inbox_refresh_borrows_a_live_turn_without_skipping_the_next_folder() {
     let new = mail("fresh", DESK, "Arrived today", "Five seconds later.");
     let f = Fixture::new(&[INBOX, ARCHIVE, FILINGS], &[&new]);

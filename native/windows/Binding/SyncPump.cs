@@ -32,7 +32,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     private long revision;
     private HashSet<string> awaited = [];
     private string? requestedFirst;
-    private CancellationTokenSource? checking;
+    private (Lane Lane, CancellationTokenSource Limit)? checking;
     private TaskCompletionSource<bool>? wake;
 
     public TimeSpan Interval { get; set; } = TimeSpan.FromMinutes(1);
@@ -133,15 +133,42 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
     public void Request(string? firstAccountId)
     {
         requestedFirst = firstAccountId;
-        foreach (var lane in lanes.Values)
-        {
-            lane.Requested = true;
-            lane.RegularFrom = null;
-            (lane.Next, lane.Retry, lane.Failures) = (default, default, 0);
-        }
+        foreach (var lane in lanes.Values) RequestPull(lane);
         // Whoever asked for mail does not wait for an alert.
-        checking?.Cancel();
+        checking?.Limit.Cancel();
         wake?.TrySetResult(false);
+    }
+
+    // F5 requests all mailboxes. An account action leaves other deadlines and reply checks alone.
+    public bool CheckingMailbox(Account account)
+    {
+        // Saving a signature reloads the account objects. Progress still belongs to
+        // the same address, but never to a different mailbox that reused this ID.
+        if (account.Sample || PausedUntil(account.Id) != null ||
+            !lanes.TryGetValue(account.Id, out var lane) || lane.StatusOwner is not { } owner ||
+            owner.Provider != account.Provider || owner.Email != account.Email) return false;
+        // A receive-only follow-up can be interrupted by a full refresh.
+        return lane.Requested || (lane.Pulling && lane.Completed == 0 && checking?.Lane != lane);
+    }
+
+    public bool RequestMailbox(Account account)
+    {
+        if (account.Sample || PausedUntil(account.Id) != null) return false;
+        if (!lanes.TryGetValue(account.Id, out var lane)) lanes[account.Id] = lane = new();
+        if (lane.Pulling && checking?.Lane != lane) return false;
+        lane.StatusOwner ??= account;
+        requestedFirst = account.Id;
+        RequestPull(lane);
+        if (checking is { } check && check.Lane == lane) check.Limit.Cancel();
+        wake?.TrySetResult(false);
+        return true;
+    }
+
+    private static void RequestPull(Lane lane)
+    {
+        lane.Requested = true;
+        lane.RegularFrom = null;
+        (lane.Next, lane.Retry, lane.Failures) = (default, default, 0);
     }
 
     public async Task Run(Account[] accounts, Func<Task> changed, CancellationToken ct)
@@ -165,6 +192,10 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
             // queue together across awaits, but never lock them during a pull.
             using var selection = new SemaphoreSlim(1, 1);
             HashSet<string> assigned = [];
+            // One worker checks follow-ups. Keep the other free for new mail or a due send
+            // even when several alerts are waiting for replies.
+            bool checkingReplies = false;
+            HashSet<string> deferredChecks = [];
             // StandardPage holds accountChanges from password lookup through the
             // native call. Leave the second slot free for an independent mailbox.
             bool standardBusy = false;
@@ -254,6 +285,13 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                             if (now < lane.Blocked) continue;
                             var checkOnly = now < lane.Next && (now < lane.Retry || !await MailDue(account.Id, now)) && !lane.Requested;
                             if (checkOnly && !awaited.Contains(account.Id)) continue;
+                            if (checkOnly && checkingReplies)
+                            {
+                                deferredChecks.Add(account.Id);
+                                continue;
+                            }
+                            deferredChecks.Remove(account.Id);
+                            if (checkOnly) checkingReplies = true;
                             // A replacement can reuse the ID. Keep provider delays, but never
                             // fall back to the previous mailbox if the new status read fails.
                             if (!ReferenceEquals(lane.StatusOwner, account))
@@ -283,9 +321,6 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                 }
             }
 
-            // Only one check can own Request's cancellation handle. A slow check
-            // must still leave the other worker free to select a regular pull.
-            using var checks = new SemaphoreSlim(1, 1);
             async Task Drain()
             {
                 try
@@ -298,12 +333,17 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
                             ct.ThrowIfCancellationRequested();
                             if (checkOnly)
                             {
-                                await checks.WaitAsync(ct);
                                 try
                                 {
                                     if (!lane.Requested && !await CheckReplies(account, lane, Changed, ct)) continue;
                                 }
-                                finally { checks.Release(); }
+                                finally
+                                {
+                                    checkingReplies = false;
+                                    pending.UnionWith(deferredChecks);
+                                    deferredChecks.Clear();
+                                    wake?.TrySetResult(false);
+                                }
                             }
                             lane.Checked = false;
                             lane.Requested = false;
@@ -356,7 +396,7 @@ public sealed class SyncPump(Mail mail, Func<Account, CancellationToken, Task<st
         if (!awaited.Contains(account.Id) || lane.Checked || lane.Completed == 0 || lane.Failures > 0 ||
             now - lane.LastAttempt < Recent || lane.Next - now < Near) return false;
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        checking = limit;
+        checking = (lane, limit);
         try
         {
             // The follow-up may have been answered, dismissed or turned off since.

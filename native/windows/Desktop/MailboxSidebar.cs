@@ -249,6 +249,7 @@ internal sealed partial class Workspace
             choices.Items.Add(new MenuFlyoutSeparator());
         }
         foreach (var account in accounts) Add(account);
+        AddMailboxRefresh(choices);
 
         void Add(Account? account)
         {

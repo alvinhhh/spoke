@@ -303,6 +303,8 @@ internal sealed partial class Workspace
         }
 
         var access = new List<UIElement>();
+        Button? refresh = account.Sample ? null : Action("Refresh", RefreshMailbox(account), quiet: true);
+        if (refresh != null) access.Add(refresh);
         Button? signIn = account.Sample || account.Kind == null ? null
             : Action("Sign in again", "Sign in to " + account.Email + " again", () =>
                 connection.IsCurrent(pump, accounts) ? FindAddress(() => SignInAgain(account)) : Task.CompletedTask);
@@ -314,7 +316,11 @@ internal sealed partial class Workspace
         if (change != null) urgent.Children.Add(AddressReview(account, change));
         // Keep the same button in the tree even if it has keyboard focus when sync finishes.
         if (signedOut) urgent.Children.Add(Line(signInNeeded, signIn!));
-        else if (signIn != null) access.AddRange([signInNeeded, signIn]);
+        else if (signIn != null)
+        {
+            access.Add(signInNeeded);
+            access.Add(signIn);
+        }
         if (state.LostEdits > 0)
             urgent.Children.Add(Setting(state.LostEdits == 1 ? "One change couldn’t be verified" : $"{state.LostEdits} changes couldn’t be verified",
                 state.LostEdits == 1 ? "The message moved or disappeared." : "Messages moved or disappeared.",
@@ -399,7 +405,17 @@ internal sealed partial class Workspace
         AutomationProperties.SetHeadingLevel(row, AutomationHeadingLevel.Level3);
         if (!account.Sample) updates.Add(account.Id, () =>
         {
-            if (connection.Read(pump, accounts) is not { } next || next == status) return;
+            if (connection.Read(pump, accounts) is not { } next) return;
+            if (refresh != null)
+            {
+                var progress = RefreshStatus(account);
+                refresh.Content = progress ?? "Refresh";
+                refresh.AllowFocusWhenDisabled = true;
+                refresh.IsEnabled = progress == null;
+                AutomationProperties.SetName(refresh, "Refresh " + account.Email +
+                    (progress == null ? "" : ", " + progress));
+            }
+            if (next == status) return;
             status = next;
             summary.Text = Summary(next.State, next.Note);
             summary.FontWeight = change != null || next.State.Failed > 0 || next.State.LostEdits > 0 || next.NeedsSignIn

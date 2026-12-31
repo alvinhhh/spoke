@@ -45,7 +45,12 @@ For a deadline that has to hold while the device is off, schedule the message in
 
 Open **Settings → Accounts** to check a mailbox. **Inbox checked** records the last successful check for new mail, even while Spoke is downloading older messages. **Last synced** shows the last completed sync if no Inbox time is available. A failed check leaves the previous time in place.
 
-On Mac, iPhone and Android, choose **Refresh** to check one account. On Windows, press **F5** to check the selected mailbox first.
+To check one mailbox without switching inboxes, open the account switcher.
+
+- On Mac, hover over the address and click **Refresh**. With the keyboard, choose the address with the arrow keys, press Tab, then Return.
+- On iPhone, press and hold the address and choose **Refresh**.
+- On Windows, choose **Refresh account** and the address. **F5** checks all accounts, starting with the selected mailbox.
+- On Android, choose **Refresh** in **Accounts**.
 
 Spoke checks connected accounts on launch. These are typical intervals after a successful check. A slow network, a provider's rate limit or a sign-in error can delay the next check.
 

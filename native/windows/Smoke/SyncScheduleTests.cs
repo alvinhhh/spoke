@@ -1,3 +1,4 @@
+using System.Threading.Channels;
 using static Spoke.Smoke.Expect;
 
 namespace Spoke.Smoke;
@@ -11,6 +12,10 @@ internal static class SyncScheduleTests
         await SuspendedMailbox(outlook, gmail, duringSync: false);
         await SuspendedMailbox(outlook, gmail, duringSync: true);
         await SelectedRefresh(gmail, outlook);
+        await RefreshOneMailbox(gmail, outlook);
+        await RefreshDuringFollowUp(gmail, outlook, refresh: outlook);
+        await RefreshDuringFollowUp(gmail, outlook, refresh: gmail);
+        await RefreshDuringFollowUp(gmail, outlook, refresh: null);
         await RefreshWhileBlocked(gmail, outlook);
         await PasswordQueue(outlook);
         await CancelBoth(outlook, gmail);
@@ -207,16 +212,80 @@ internal static class SyncScheduleTests
         That(reads.SequenceEqual([first.Id, second.Id, outlook.Id]), "Unified refresh checks all mailboxes in order");
     }
 
+    private static async Task RefreshOneMailbox(Account gmail, Account outlook)
+    {
+        var clock = new Clock(1_800_000_000);
+        var sample = gmail with { Id = "sample", Sample = true };
+        long? retryAfter = null;
+        var engine = new Recorder(new Script()
+            .On("sync", _ => new SyncPage(false, 0))
+            .On("deliverySchedule", _ => new Dictionary<string, long>())
+            .On("status", request => new MailStatus(0, false, false, false, 0,
+                request.GetProperty("accountId").GetString() == outlook.Id ? retryAfter : null)));
+        await using var mail = new Mail(engine);
+        List<string> reads = [], checks = [];
+        var pump = new SyncPump(mail, (account, _) =>
+        {
+            reads.Add(account.Id);
+            return Task.FromResult("fictional");
+        }, clock);
+        pump.MailboxChecked += checks.Add;
+        Task Run() => pump.Run([gmail, sample, outlook], () => Task.CompletedTask, default);
+        await Run();
+        reads.Clear();
+        checks.Clear();
+
+        clock.Now += 10;
+        retryAfter = clock.Now + 65;
+        outlook = outlook with { Signature = "Regards" };
+        That(pump.RequestMailbox(outlook) && pump.CheckingMailbox(outlook) && !pump.CheckingMailbox(gmail),
+            "Refresh shows progress even after saving a signature");
+        That(!pump.CheckingMailbox(outlook with { Email = "other@example.net" }) &&
+            !pump.CheckingMailbox(outlook with { Provider = "gmail" }), "A replacement account does not inherit progress");
+        await Run();
+        That(!pump.CheckingMailbox(outlook), "Completing a refresh clears its progress");
+        That(reads.SequenceEqual([outlook.Id]) && checks.SequenceEqual([outlook.Id]),
+            "Refreshing Outlook checks only Outlook and reports completion even without new mail");
+        reads.Clear();
+        retryAfter = null;
+        That(!pump.RequestMailbox(sample) && !pump.RequestMailbox(outlook) && !pump.CheckingMailbox(outlook),
+            "Sample mail and provider pauses stay idle");
+        await Run();
+        That(reads.Count == 0, "A sample and a paused mailbox cannot trigger a credential read");
+        clock.Now += 50;
+        await Run();
+        That(reads.SequenceEqual([gmail.Id]), "Gmail keeps its original refresh deadline");
+        clock.Now += 15;
+        await Run();
+        That(reads.SequenceEqual([gmail.Id, outlook.Id]), "Outlook resumes at the provider deadline");
+        retryAfter = clock.Now + 70;
+        pump.RequestMailbox(outlook);
+        await Run();
+        reads.Clear();
+        pump.Request();
+        await Run();
+        That(!pump.CheckingMailbox(outlook) && pump.PausedUntil(outlook.Id) != null &&
+            reads.SequenceEqual([gmail.Id]), "Refresh all leaves a paused mailbox idle, including in Settings");
+        retryAfter = null;
+        clock.Now += 70;
+        await Run();
+        That(pump.PausedUntil(outlook.Id) == null && reads.Count(id => id == outlook.Id) == 1,
+            "The queued refresh runs once when the pause ends");
+    }
+
     // Advance only when the idle worker has finished its previous turn and
     // armed its next timer. A real timeout bounds a missing wake-up.
     private sealed class PumpClock : TimeProvider
     {
         private DateTimeOffset now = DateTimeOffset.FromUnixTimeSeconds(1_800_000_000);
-        private TaskCompletionSource<Action> armed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        // A manual refresh can wake and re-arm a worker before the test has
+        // consumed its previous wake-up.
+        private readonly Channel<Action> armed = Channel.CreateUnbounded<Action>();
         public override DateTimeOffset GetUtcNow() => now;
+        public void Advance(int seconds) => now += TimeSpan.FromSeconds(seconds);
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
         {
-            armed.SetResult(() =>
+            armed.Writer.TryWrite(() =>
             {
                 now += dueTime;
                 callback(state);
@@ -224,12 +293,68 @@ internal static class SyncScheduleTests
             return base.CreateTimer(callback, state, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         }
 
-        public async Task<Action> Idle()
+        public Task<Action> Idle() => armed.Reader.ReadAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    private static async Task RefreshDuringFollowUp(Account gmail, Account outlook, Account? refresh)
+    {
+        var clock = new PumpClock();
+        Account[] accounts = [gmail, outlook];
+        ReminderAlert[] mailboxes = [
+            new(gmail.Id, true, new string('a', 32), new string('1', 32), true),
+            new(outlook.Id, true, new string('b', 32), new string('2', 32), true)
+        ];
+        var engine = new Recorder(new Script()
+            .On("accounts", _ => accounts)
+            .On("reminderAlerts", _ => new { mailboxes })
+            .On("sync", _ => new SyncPage(false, 0))
+            .On("checkReplies", _ => new SyncPage(false, 0))
+            .On("deliverySchedule", _ => new Dictionary<string, long>())
+            .On("status", _ => new MailStatus(0, false, false, false, 0, null)));
+        await using var mail = new Mail(engine);
+        var release = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool checking = false;
+        int blocked = 0;
+        var pump = new SyncPump(mail, (account, ct) =>
         {
-            var tick = await armed.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            armed = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            return tick;
+            if (!checking || account.Id != gmail.Id || blocked > 0) return Task.FromResult("fictional");
+            blocked++;
+            return release.Task.WaitAsync(ct);
+        }, clock) { Interval = TimeSpan.FromMinutes(5) };
+        Task Run() => pump.Run(accounts, () => Task.CompletedTask, default);
+        await Run();
+        checking = true;
+        clock.Advance(100);
+        pump.AwaitReplies([gmail.Id, outlook.Id]);
+        var run = Run();
+        try
+        {
+            await clock.Idle();
+            That(blocked == 1, "The first follow-up is waiting for Gmail");
+            That(!pump.CheckingMailbox(gmail), "A follow-up check must not disable a manual refresh");
+            if (refresh == gmail)
+            {
+                That(pump.RequestMailbox(gmail), "A manual refresh can interrupt the mailbox's own reply check");
+                await run.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            else if (refresh == outlook)
+            {
+                That(pump.RequestMailbox(outlook), "Outlook can refresh during a Gmail follow-up");
+                await clock.Idle();
+                That(!run.IsCompleted && engine.Count("sync") == 3 && engine.Count("checkReplies") == 0 &&
+                    !pump.CheckingMailbox(outlook), "An Outlook refresh stays independent of the Gmail sign-in");
+            }
         }
+        finally
+        {
+            release.TrySetResult("fictional");
+            await run.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        That(engine.Count("checkReplies") == (refresh == null ? 2 : 1) && engine.Count("sync") == (refresh == null ? 2 : 3),
+            "Each mailbox receives one reply check or one full refresh");
+        if (refresh != null)
+            That(engine.Calls.Last(c => c.Op == "sync").Request.GetProperty("accountId").GetString() == refresh.Id,
+                "Only the requested mailbox gets another pull");
     }
 
     private static async Task RefreshWhileBlocked(Account slow, Account outlook)
@@ -265,9 +390,13 @@ internal static class SyncScheduleTests
             await clock.Idle();
             That(changes == 3, "A newly due send wakes Outlook before the next ordinary refresh");
             due = null;
+            pump.RequestMailbox(outlook);
+            await clock.Idle();
+            That(changes == 4 && blocked == 1 && !run.IsCompleted,
+                "A single Outlook request wakes the idle worker while Gmail is still signing in");
             pump.Request();
             await clock.Idle();
-            That(changes == 4 && pump.Revision == 4 && blocked == 1 && !run.IsCompleted &&
+            That(changes == 5 && pump.Revision == 5 && blocked == 1 && !run.IsCompleted &&
                 engine.Calls.Where(c => c.Op == "sync").All(c => c.Request.GetProperty("accountId").GetString() == outlook.Id),
                 "Manual refresh reaches Outlook immediately and never duplicates the blocked sign-in");
         }
@@ -276,7 +405,7 @@ internal static class SyncScheduleTests
             release.TrySetResult("gmail token");
             await run.WaitAsync(TimeSpan.FromSeconds(5));
         }
-        That(changes == 5 && blocked == 1 && !pump.Running && !pump.Syncing,
+        That(changes == 6 && blocked == 1 && !pump.Running && !pump.Syncing,
             "The last pull ends the run without waiting for another tick");
     }
 

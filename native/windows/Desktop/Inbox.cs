@@ -161,6 +161,45 @@ internal sealed partial class Workspace
         return item;
     }
 
+    private Func<Task> RefreshMailbox(Account account)
+    {
+        var owner = pump;
+        return Do(() =>
+        {
+            if (sample || owner != pump || !accounts.Any(a => ReferenceEquals(a, account))) return;
+            if (!owner.RequestMailbox(account)) return;
+            if (!MailShown) refreshMailboxSettings?.Invoke(account.Id);
+            // Each row updates on MailboxChecked, even if another mailbox is still waiting.
+            _ = Run(Sync);
+        });
+    }
+
+    private string? RefreshStatus(Account account) => pump.PausedUntil(account.Id) is DateTimeOffset until
+        ? $"Paused until {until.ToLocalTime():t}" : pump.CheckingMailbox(account) ? "Checking…" : null;
+
+    private void AddMailboxRefresh(MenuFlyout menu)
+    {
+        if (sample) return;
+        var items = new List<MenuFlyoutItem>();
+        foreach (var account in accounts.Where(a => !a.Sample))
+        {
+            var item = Choice(account.Email, RefreshMailbox(account));
+            var status = RefreshStatus(account);
+            AutomationProperties.SetName(item, "Refresh " + account.Email);
+            if (status != null)
+            {
+                item.Text = account.Email + "\n" + status;
+                item.Height = double.NaN;
+                item.IsEnabled = false;
+                AutomationProperties.SetHelpText(item, status);
+            }
+            items.Add(item);
+        }
+        if (items.Count == 0) return;
+        menu.Items.Add(new MenuFlyoutSeparator());
+        menu.Items.Add(Submenu("Refresh account", [.. items]));
+    }
+
     private void BuildToolbar()
     {
         var arrow = Theme.Icon("\uE70D");
@@ -343,6 +382,7 @@ internal sealed partial class Workspace
         folders.Items.Add(MailboxRadio(null, "mailbox", chosen == null, () => ShowMailbox(null)));
         foreach (var account in accounts)
             folders.Items.Add(MailboxRadio(account, "mailbox", chosen == account.Id, () => ShowMailbox(account.Id)));
+        AddMailboxRefresh(folders);
     }
 
     private static MenuFlyoutSubItem Submenu(string label, MenuFlyoutItem[] items)

@@ -401,6 +401,7 @@ struct DesktopAccountChooser: View {
         .frame(width: 320)
         .frame(maxHeight: 400)
         .presentationBackground(MailColor.raised)
+        .onChange(of: model.accounts.map(\.id)) { cursor = nil }
         .onExitCommand { dismiss() }
         .accessibilityAction(.escape) { dismiss() }
     }
@@ -468,7 +469,7 @@ struct DesktopAccountChooser: View {
             .padding(.horizontal, 10).padding(.vertical, 7)
         }
         .buttonStyle(SidebarButton(radius: 8))
-        .background(selected ? MailColor.wash : Color.clear, in: shape)
+        .background((cursor ?? current) == target ? MailColor.wash : Color.clear, in: shape)
         .focusable(false)
         .overlay {
             if cursor == target {

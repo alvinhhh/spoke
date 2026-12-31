@@ -509,14 +509,17 @@ final class ReaderActionFlowTests: XCTestCase {
     }
 
     func testReplacedReplySourceExpiresMenuPaletteAndSenderPicker() async throws {
-        try await withInbox { mail, _ in
+        try await withInbox { mail, engine in
             let row = try XCTUnwrap(mail.rows.first { $0.threadId == "quote" && $0.accountId == "work" })
             let account = try XCTUnwrap(mail.accounts.first { $0.id == row.accountId })
             mail.markReadOnOpen = false
-            mail.open(row.id)
-            try await ready { mail.messages.last?.id == "q2" }
+            // q2 can already be visible from a prefetch. Finish the read before
+            // replacing its version so it can't undo the simulated change.
+            let full: [MailMessage] = try await engine.call(.init(op: "thread", accountId: row.accountId, threadId: row.threadId))
+            let generation = try XCTUnwrap(mail.beginThreadRead(row.id, showMobile: false))
+            mail.finishThreadRead(.success(full), for: row.id, generation: generation)
+            XCTAssertEqual(mail.messages.last?.id, "q2")
             mail.readSelection()
-            let full = mail.messages
             mail.messages[full.count - 1].composeVersion = "previous"
             let menu = ReaderActions(row, in: mail)
             XCTAssertTrue(menu.enabled)
@@ -531,6 +534,16 @@ final class ReaderActionFlowTests: XCTestCase {
             }
             XCTAssertEqual(done.resolve(in: mail), .archive)
 
+            // A refresh while addresses are loading must dismiss the request.
+            mail.messages[full.count - 1].composeVersion = "previous"
+            mail.chooseAddress(.forward)
+            XCTAssertTrue(mail.working)
+            mail.messages = full
+            try await ready { !mail.working }
+            XCTAssertNil(mail.sheet)
+            XCTAssertNil(mail.editor)
+
+            // It can also arrive after the picker is on screen.
             mail.messages[full.count - 1].composeVersion = "previous"
             mail.chooseAddress(.forward)
             try await ready { !mail.working }

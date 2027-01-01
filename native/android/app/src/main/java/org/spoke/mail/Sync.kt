@@ -328,8 +328,10 @@ internal class Sync(
                 if (connected.none { it.id == account.id }) return
                 // Do not keep importing older pages while another mailbox is ready for its first.
                 if (connected.any { it.id !in window.running && turn(it.id).next <= host.elapsed() }) break
-                // A fresh Inbox check can be saved before a long history page starts.
-                if (showingAccounts() && !account.provider.standard) {
+                // Outlook polls and requested refreshes can save an Inbox check on the first page.
+                // Keep the account chooser current even if older mail takes a while to download.
+                val updateChooser = page == 2 && (account.provider == Provider.graph || account.id in refreshingAccounts)
+                if (!account.provider.standard && (showingAccounts() || updateChooser)) {
                     try { reread(account.id) } catch (_: MailError) { /* Read again at the end of the pass. */ }
                 }
             }

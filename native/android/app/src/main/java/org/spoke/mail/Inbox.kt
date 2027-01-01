@@ -697,12 +697,14 @@ private fun Account.switcherProvider(name: String): String? {
         "rateLimited" -> "Provider limit reached"
         else -> "Couldn’t refresh Inbox"
     }
-    if (provider == null && stamp == null && warning == null) return
+    val refreshing = account.id in vm.sync.refreshingAccounts || account.id in vm.sync.checkingOnOpen
+    if (provider == null && stamp == null && warning == null && !refreshing) return
     val style = MaterialTheme.typography.bodySmall
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (provider != null) Text(provider, Modifier.clearAndSetSemantics { stateDescription = provider },
             color = MaterialTheme.colorScheme.onSurfaceVariant, style = style)
         if (warning != null) Text(warning, color = MaterialTheme.colorScheme.error, style = style)
+        if (refreshing) Text("Refreshing…", color = MaterialTheme.colorScheme.onSurfaceVariant, style = style)
         if (stamp != null) Text(stamp, color = MaterialTheme.colorScheme.onSurfaceVariant, style = style)
     }
 }

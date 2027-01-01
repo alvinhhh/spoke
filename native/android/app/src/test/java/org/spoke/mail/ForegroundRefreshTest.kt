@@ -257,6 +257,33 @@ class ForegroundRefreshTest {
         visible.cancelAndJoin()
     }
 
+    @Test fun anOutlookPollShowsTheSavedInboxCheckBeforeHistoryFinishes() = runTest {
+        val host = testHost()
+        val fake = host.withOutlookSecond()
+        val history = CompletableDeferred<Unit>()
+        val opening = CompletableDeferred<Unit>()
+        host.google.beforeSilent = { opening.await() }
+        var pulls = 0
+        host.microsoft.beforeSilent = { if (pulls == 2) history.await() }
+        fake.sync = { id ->
+            assertEquals("work", id)
+            fake.inboxCheckedAt[id] = host.now()
+            SyncResult(more = ++pulls == 2, changed = 0)
+        }
+        val sync = Sync(host, host.engine, { fake.accounts }) {}
+        val visible = backgroundScope.launch { sync.run() }
+        runCurrent()
+        assertEquals(NOW, sync.health.getValue("work").status?.inboxCheckedAt)
+        advanceTimeBy(15_000); runCurrent()
+        assertEquals(2, pulls)
+        assertEquals(NOW + 15, sync.health.getValue("work").status?.inboxCheckedAt)
+        assertEquals(setOf("personal"), sync.checkingOnOpen)
+        assertTrue(sync.refreshingAccounts.isEmpty())
+        history.complete(Unit); runCurrent()
+        assertEquals(3, pulls)
+        visible.cancelAndJoin()
+    }
+
     @Test fun aMissedProgressReadDoesNotInterruptTheHistoryImport() = runTest {
         val host = testHost()
         val fake = host.withOutlookSecond()
@@ -916,6 +943,58 @@ class ForegroundRefreshScreenTest {
         }
     }
 
+    @Test fun leavingSearchKeepsTheLatestInboxCheckAndTheOtherAccountsRefreshVisible() {
+        val host = (RuntimeEnvironment.getApplication() as TestApp).host
+        val fake = host.withOutlookSecond()
+        fake.inboxCheckedAt["personal"] = NOW - 7200
+        fake.inboxCheckedAt["work"] = NOW - 3600
+        val waiting = CompletableDeferred<Unit>()
+        val history = CompletableDeferred<Unit>()
+        var pulls = 0
+        host.microsoft.beforeSilent = { if (pulls == 2) history.await() }
+        fake.sync = { id ->
+            if (id == "work" && ++pulls == 2) {
+                fake.inboxCheckedAt[id] = NOW
+                SyncResult(more = true, changed = 0, incomplete = true)
+            } else SyncResult(false, 0)
+        }
+        ActivityScenario.launch(MainActivity::class.java).use { activity ->
+            val sheet = hasAnyAncestor(isDialog())
+            val office = rule.onNode(sheet and hasText("alex@northwind.example") and hasClickAction())
+            val home = rule.onNode(sheet and hasText("alex@harbor.example") and hasClickAction())
+            fun checked() = office.fetchSemanticsNode().config[SemanticsProperties.Text]
+                .single { it.text.startsWith("Inbox checked ") }.text
+            val switcher = rule.onNodeWithContentDescription("Switch account")
+            switcher.performClick()
+            office.performClick()
+            rule.onNodeWithContentDescription("Search").performClick()
+            val scope = rule.onNodeWithContentDescription("Search accounts")
+            scope.performClick()
+            home.performClick()
+            scope.assert(hasStateDescription("Harbor")).performClick()
+            val previous = checked()
+            host.google.beforeSilent = { waiting.await() }
+            rule.onNodeWithContentDescription("Refresh Harbor").performClick()
+            rule.onNodeWithContentDescription("Refresh Northwind").performClick()
+            rule.onNodeWithContentDescription("Refreshing Northwind").assertIsNotEnabled()
+            home.assertIsSelected()
+            val current = checked()
+            assertNotEquals(previous, current)
+            rule.onNode(sheet and SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss))
+                .performSemanticsAction(SemanticsActions.Dismiss)
+            rule.onNodeWithContentDescription("Close search").performClick()
+            switcher.assert(hasStateDescription("Northwind")).performClick()
+            office.assertIsSelected().assert(hasText(current))
+            home.assertIsNotSelected().assert(hasText("Refreshing…"))
+            activity.onActivity { history.complete(Unit) }
+            office.assert(hasText(current)).assert(hasText("Refreshing…").not())
+            assertEquals(3, pulls)
+            home.assert(hasText("Refreshing…"))
+            activity.onActivity { waiting.complete(Unit) }
+            home.assert(hasText("Refreshing…").not())
+        }
+    }
+
     @Test fun aStalledSignInStillShowsTheSavedCheckWithoutAnotherProviderRequest() {
         val host = (RuntimeEnvironment.getApplication() as TestApp).host
         val fake = host.withOutlookSecond()
@@ -934,13 +1013,14 @@ class ForegroundRefreshScreenTest {
             rule.onNodeWithContentDescription("Switch account").performClick()
             val office = rule.onNode(hasText("alex@northwind.example") and hasClickAction())
             office.assert(hasText("Inbox checked ", substring = true)).assert(hasText("Offline").not())
+                .assert(hasText("Refreshing…"))
             val stamp = office.fetchSemanticsNode().config[SemanticsProperties.Text]
                 .single { it.text.startsWith("Inbox checked ") }.text
             assertEquals(reads + 1, fake.operations("status").size)
             assertEquals(pulls, fake.operations("sync").size)
             assertEquals(1, attempts)
             activity.onActivity { opening.complete(Unit) }
-            office.assert(hasText("Offline")).assert(hasText(stamp))
+            office.assert(hasText("Offline")).assert(hasText(stamp)).assert(hasText("Refreshing…").not())
             assertEquals(1, attempts)
         }
     }
@@ -957,7 +1037,7 @@ class ForegroundRefreshScreenTest {
             val reads = fake.operations("status").size
             rule.onNodeWithContentDescription("Accounts").performClick()
             val office = rule.onNode(hasText("alex@northwind.example") and hasClickAction())
-            office.assertIsSelected().assertTextEquals("Northwind", "alex@northwind.example")
+            office.assertIsSelected().assertTextEquals("Northwind", "alex@northwind.example", "Refreshing…")
             assertEquals(reads + 1, fake.operations("status").size)
             assertTrue(fake.operations("sync").isEmpty())
             fake.inboxCheckedAt["work"] = NOW

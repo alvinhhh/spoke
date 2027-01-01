@@ -1380,6 +1380,7 @@ impl<'a> Thread<'a> {
             images_scanned: false,
             receipt_requested: false,
             auto_submitted: false,
+            sent_with: None,
             remote_images: 0,
             suspected_trackers: 0,
             at,

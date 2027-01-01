@@ -1224,6 +1224,7 @@ internal sealed partial class Workspace
         yield return ReaderMetadata("To " + string.Join(", ", message.To));
         if (message.Cc.Length > 0) yield return ReaderMetadata("Cc " + string.Join(", ", message.Cc));
         if (message.Bcc is { Length: > 0 } hidden) yield return ReaderMetadata("Bcc " + string.Join(", ", hidden));
+        foreach (var note in message.SourceNotes()) yield return ReaderMetadata(note);
         var set = row.Pictures = composer == null && message.ReaderPictures() is { } layout ? new LetterPictures(layout) : null;
         var notice = message.PrivacyNotice();
         if (notice.Length > 0)

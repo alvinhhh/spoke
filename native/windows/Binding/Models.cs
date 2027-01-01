@@ -56,6 +56,11 @@ public sealed record Message(string AccountId, string Id, string ThreadId, strin
     // False for mail stored before Spoke noted where its pictures go.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public bool ImagesScanned { get; init; }
+    // Both come from the sender's own headers and are unverified. See MessageSource.
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull), JsonConverter(typeof(SendingAppConverter))]
+    public SendingApp? SentWith { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AutoSubmitted { get; init; }
     public override string ToString() => "Message(<redacted>)";
 
     public AttachmentVersion? FileAt(int index) =>

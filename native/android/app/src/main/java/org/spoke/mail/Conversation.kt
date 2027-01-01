@@ -751,7 +751,10 @@ internal fun Message.visibleBody(visibleEnd: Int, hit: SearchHighlight?, tint: C
                             Text(message.route(), color = quiet, style = style)
                         }
                     }
-                    if (!expanded) HStack(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (expanded) {
+                        message.reportedMailApp?.let { Text("Reported mail app · $it", Modifier.fillMaxWidth(), color = quiet, style = type.bodySmall) }
+                        if (message.autoSubmitted == true) Text("Automated message", Modifier.fillMaxWidth(), color = quiet, style = type.bodySmall)
+                    } else HStack(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         val preview = remember(text) { text.take(400).replace(Regex("\\s+"), " ").trim() }
                         Rest(if (partial) "This message could not be read completely." else preview, type.bodyMedium, color = quiet,
                             lines = if (scale >= 1.5f) 2 else 1)

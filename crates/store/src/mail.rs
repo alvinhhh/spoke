@@ -65,6 +65,10 @@ impl ReaderMessage {
     /// Keep this local to the reader so a summary needs no second copy of the body.
     pub fn content_version(mail: &Message) -> Result<String> {
         let mut hash = Sha256::new();
+        // Leave cached versions of messages without an app declaration intact.
+        if let Some(app) = mail.sent_with {
+            hash.update(json(&app)?);
+        }
         hash.update(json(&(
             &mail.account_id,
             &mail.thread_id,
@@ -223,6 +227,9 @@ pub(crate) fn insert(
     // Even a message with an empty body may have had Auto-Submitted.
     if placeholder && prior.is_some_and(|m| m.auto_submitted) {
         mail.auto_submitted = true;
+    }
+    if placeholder && mail.sent_with.is_none() {
+        mail.sent_with = prior.and_then(|m| m.sent_with);
     }
     // After the first placeholder, only retained_content can distinguish
     // a complete empty message from one whose headers never arrived.
@@ -1201,7 +1208,11 @@ mod checkpoint_tests {
             "ambiguous",
             "queued",
             "other_generation",
+            "app_added",
+            "app_missing",
+            "app_changed",
         ] {
+            use spoke_model::SendingApp::{Claude, Codex};
             let dir = tempfile::tempdir().unwrap();
             let mut store = mailbox(&dir, true);
             let m = store.mailbox_mut("work").unwrap();
@@ -1215,6 +1226,7 @@ mod checkpoint_tests {
                 unread: true,
                 body: "old text".into(),
                 at: 1700000000,
+                sent_with: matches!(case, "app_missing" | "app_changed").then_some(Codex),
                 attachments: vec![Attachment {
                     name: "invoice.txt".into(),
                     mime: "text/plain".into(),
@@ -1239,6 +1251,9 @@ mod checkpoint_tests {
                 ..old
             };
             match case {
+                "app_added" => incoming.sent_with = Some(Codex),
+                "app_missing" => incoming.sent_with = None,
+                "app_changed" => incoming.sent_with = Some(Claude),
                 "body" => incoming.body = "revised text".into(),
                 "bytes" => incoming.attachments[0].data = STANDARD.encode(b"USD 800"),
                 "missing" => {
@@ -1272,15 +1287,21 @@ mod checkpoint_tests {
             let mut reopened = Store::open(dir.path(), &[71; 32]).unwrap();
             let m = reopened.mailbox_mut("work").unwrap();
             let expected = match case {
-                "copy" => 1,
+                "copy" | "app_added" | "app_missing" => 1,
                 "ambiguous" => 3,
                 _ => 2,
             };
             assert_eq!(m.count().unwrap(), expected, "{case}");
             assert!(!m.message("new").unwrap().unread);
-            if case != "copy" {
+            if expected > 1 {
                 assert_eq!(m.message("old").unwrap().body, "old text", "{case}");
             }
+            let app = match case {
+                "app_added" | "app_missing" => Some(Codex),
+                "app_changed" => Some(Claude),
+                _ => None,
+            };
+            assert_eq!(m.message("new").unwrap().sent_with, app, "{case}");
             if case == "queued" {
                 assert_eq!(m.take_pending().unwrap().unwrap().uid, "old");
             }

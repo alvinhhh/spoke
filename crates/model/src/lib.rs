@@ -77,6 +77,18 @@ impl std::fmt::Debug for ImageSource {
     }
 }
 
+/// Mail apps recognized from X-Mailer or User-Agent. Other values are not kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SendingApp {
+    Claude,
+    ChatGpt,
+    Codex,
+    AppleMail,
+    Outlook,
+    Thunderbird,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Message {
@@ -114,6 +126,10 @@ pub struct Message {
     /// RFC 3834. Automatic mail stays visible, but does not answer a follow-up.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub auto_submitted: bool,
+    /// The app named by the sender's own mail headers. It is unverified and says
+    /// nothing about who wrote the message. Absent in older cached messages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sent_with: Option<SendingApp>,
     pub revision: String,
 }
 

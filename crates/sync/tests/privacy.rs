@@ -1,6 +1,6 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use mail_parser::MessageParser;
-use spoke_model::{Account, Attachment, Draft, Message, Provider};
+use spoke_model::{Account, Attachment, Draft, Message, Provider, SendingApp};
 use spoke_sync::{DeliveryOptions, Error, outgoing, outgoing_with_options, parse_mime};
 
 #[test]
@@ -26,6 +26,138 @@ fn auto_submission_uses_only_the_outer_header_and_handles_extensions() {
     }
     let nested = b"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\nAuto-Submitted: auto-replied\r\n\r\nText\r\n--x--\r\n";
     assert!(!parse_mime(nested).unwrap().auto_submitted);
+}
+
+#[test]
+fn sending_app_needs_one_exact_outer_declaration() {
+    use SendingApp::*;
+    for (fields, expected) in [
+        ("X-Mailer: Claude", Some(Claude)),
+        ("x-mailer: claude/1.2.3", Some(Claude)),
+        ("User-Agent: ChatGPT 1.2025.3", Some(ChatGpt)),
+        ("USER-AGENT:\tCODEX/0.9", Some(Codex)),
+        ("X-Mailer: Apple Mail (2.3774.300.61.1.2)", Some(AppleMail)),
+        ("X-Mailer: iPhone Mail (21E236)", Some(AppleMail)),
+        ("X-Mailer: iPad Mail (21E236)", Some(AppleMail)),
+        ("X-Mailer: Microsoft Outlook 16.0", Some(Outlook)),
+        (
+            "X-Mailer: Microsoft Outlook, Build 10.0.2616",
+            Some(Outlook),
+        ),
+        ("X-Mailer: Microsoft Office Outlook 12.0", Some(Outlook)),
+        (
+            "User-Agent: Microsoft-MacOutlook/16.78.23092801",
+            Some(Outlook),
+        ),
+        ("User-Agent: Mozilla Thunderbird", Some(Thunderbird)),
+        (
+            "User-Agent: Mozilla/5.0 (X11; Linux x86_64; rv:102.0) Gecko/20100101\r\n Thunderbird/102.4.0",
+            Some(Thunderbird),
+        ),
+        // Unsupported apps, longer names and anything beyond a version.
+        ("X-Mailer: Example Mailer 3.1", None),
+        ("X-Mailer: Microsoft Outlook Express 6.00.2900.2180", None),
+        ("X-Mailer: Claudette", None),
+        ("X-Mailer: Claude for Example", None),
+        ("X-Mailer: Claude/", None),
+        ("X-Mailer: Claude/latest", None),
+        ("X-Mailer: Claude/1.0 Codex/1.0", None),
+        ("X-Mailer: not Claude", None),
+        ("X-Mailer: \"Claude\"", None),
+        ("X-Mailer: (Claude)", None),
+        ("X-Mailer: =?utf-8?q?Claude?=", None),
+        ("X-Mailer: <b>Claude</b>", None),
+        ("X-Mailer: Cl\u{430}ude", None),
+        ("X-Mailer: Claude\u{202e}", None),
+        ("X-Mailer: Microsoft\0Outlook", None),
+        ("X-Mailer:", None),
+        (
+            "User-Agent: Mozilla/5.0 (X11) Gecko/20100101 Firefox/102.0",
+            None,
+        ),
+        // Repeated or conflicting declarations.
+        ("X-Mailer: Claude\r\nX-Mailer: Claude", None),
+        ("X-Mailer: Claude\r\nUser-Agent: Codex", None),
+        ("X-Mailer: Claude\r\nUser-Agent: Example/1.0", None),
+        ("X-Mailer:\r\nUser-Agent: Claude", None),
+        // Names elsewhere in the header are not declarations.
+        ("Subject: X-Mailer: Claude", None),
+        ("Sender: Claude <claude@example.test>", None),
+        ("X-Mailer-Version: Claude", None),
+        ("X-Original-User-Agent: Claude", None),
+    ] {
+        let raw = format!(
+            "From: Codex <chatgpt@example.test>\r\n{fields}\r\n\r\nX-Mailer: Claude\r\n\r\nSent with ChatGPT"
+        );
+        let message = parse_mime(raw.as_bytes()).unwrap();
+        assert_eq!(message.sent_with, expected, "{fields}");
+        assert!(!message.auto_submitted, "{fields}");
+    }
+    for (length, expected) in [(32, Some(Claude)), (33, None), (4096, None)] {
+        let raw = format!("X-Mailer: Claude/{}\r\n\r\nText", "1".repeat(length));
+        assert_eq!(parse_mime(raw.as_bytes()).unwrap().sent_with, expected);
+    }
+}
+
+#[test]
+fn sending_app_ignores_parts_and_attached_messages() {
+    let forwarded = |outer: &str| {
+        let raw = format!(
+            "{outer}Content-Type: multipart/mixed; boundary=x\r\n\r\n\
+             --x\r\nX-Mailer: Claude\r\n\r\n> User-Agent: Codex\r\n\
+             --x\r\nContent-Type: message/rfc822\r\nContent-Disposition: attachment; filename=old.eml\r\n\r\n\
+             From: a@example.test\r\nX-Mailer: ChatGPT\r\n\r\nOriginal\r\n\
+             --x\r\nContent-Type: text/plain; name=\"Claude.txt\"\r\nContent-Disposition: attachment\r\n\r\n\
+             X-Mailer: Claude\r\n--x--\r\n"
+        );
+        let message = parse_mime(raw.as_bytes()).unwrap();
+        assert_eq!(message.attachments.len(), 2);
+        message.sent_with
+    };
+    assert_eq!(forwarded(""), None);
+    assert_eq!(
+        forwarded("X-Mailer: Apple Mail (2.1)\r\n"),
+        Some(SendingApp::AppleMail)
+    );
+}
+
+#[test]
+fn sending_app_is_separate_from_automatic_mail_and_has_stable_names() {
+    use SendingApp::*;
+    for automatic in [false, true] {
+        let field = if automatic {
+            "Auto-Submitted: auto-generated\r\n"
+        } else {
+            ""
+        };
+        let raw = format!("X-Mailer: Claude\r\n{field}\r\nText");
+        let message = parse_mime(raw.as_bytes()).unwrap();
+        assert_eq!(message.sent_with, Some(Claude));
+        assert_eq!(message.auto_submitted, automatic);
+    }
+    for (app, name) in [
+        (Claude, "claude"),
+        (ChatGpt, "chatGpt"),
+        (Codex, "codex"),
+        (AppleMail, "appleMail"),
+        (Outlook, "outlook"),
+        (Thunderbird, "thunderbird"),
+    ] {
+        let message = Message {
+            sent_with: Some(app),
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&message).unwrap();
+        assert_eq!(wire["sentWith"], name);
+        assert_eq!(serde_json::from_value::<Message>(wire).unwrap(), message);
+    }
+    // Mail cached before the field existed.
+    let wire = serde_json::to_value(Message::default()).unwrap();
+    assert!(wire.get("sentWith").is_none());
+    assert_eq!(
+        serde_json::from_value::<Message>(wire).unwrap().sent_with,
+        None
+    );
 }
 
 fn html(body: &str) -> Message {
@@ -228,6 +360,7 @@ fn pixel_opt_in_adds_only_one_image_to_an_escaped_alternative() {
         let options = DeliveryOptions {
             request_receipt,
             pixel_url: Some(pixel()),
+            ..Default::default()
         };
         let raw = outgoing_with_options(&account, &draft, Some(&parent), ID, &options).unwrap();
         let parsed = MessageParser::default().parse(&raw).unwrap();
@@ -260,6 +393,7 @@ fn limits_escaped_html_growth_before_serialization() {
     let options = DeliveryOptions {
         request_receipt: false,
         pixel_url: Some(pixel()),
+        ..Default::default()
     };
     assert_eq!(
         outgoing_with_options(&account, &draft, None, ID, &options),
@@ -297,6 +431,7 @@ fn refuses_noncanonical_and_injected_pixel_urls_and_receipt_addresses() {
         let options = DeliveryOptions {
             request_receipt: true,
             pixel_url: Some(invalid),
+            ..Default::default()
         };
         assert_eq!(
             outgoing_with_options(&account, &draft, None, ID, &options),
@@ -307,6 +442,7 @@ fn refuses_noncanonical_and_injected_pixel_urls_and_receipt_addresses() {
     let options = DeliveryOptions {
         request_receipt: true,
         pixel_url: None,
+        ..Default::default()
     };
     assert_eq!(
         outgoing_with_options(&account, &draft, None, ID, &options),

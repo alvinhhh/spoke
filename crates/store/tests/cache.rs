@@ -1,5 +1,5 @@
 //! Security, recovery and partial provider messages, all synthetic.
-use spoke_model::{Account, Message, Mutation, Page};
+use spoke_model::{Account, Message, Mutation, Page, SendingApp};
 use spoke_store::{Error, Store, View};
 use std::{fs, sync::Arc};
 
@@ -335,6 +335,48 @@ fn repeated_placeholders_keep_empty_message_headers_until_uid_reuse() {
         assert_eq!(cached.internet_id, metadata.internet_id);
         assert_eq!(cached.subject, subject);
         assert!(cached.to.is_empty());
+    }
+}
+
+#[test]
+fn placeholders_keep_or_add_the_sending_app_until_complete_mail_arrives() {
+    use SendingApp::{Claude, Outlook};
+    for (cached, listed, expected) in [
+        (Some(Claude), None, Some(Claude)),
+        (None, Some(Outlook), Some(Outlook)),
+        (None, None, None),
+    ] {
+        let (_dir, mut store) = fixture();
+        let work = store.mailbox_mut("work").unwrap();
+        let mut original = message("q2");
+        original.sent_with = cached;
+        work.apply(&page(original.clone()), None).unwrap();
+
+        let mut partial = original.clone();
+        partial.labels.push("spoke:body-unavailable".into());
+        partial.body.clear();
+        partial.sent_with = listed;
+        for revision in ["flags", "more-flags"] {
+            partial.revision = revision.into();
+            work.apply(&page(partial.clone()), None).unwrap();
+            let current = work.message("q2").unwrap();
+            assert_eq!(current.sent_with, expected);
+            assert_eq!(current.body, original.body);
+            partial.sent_with = None;
+        }
+
+        // Another message under the same ID inherits nothing.
+        let mut reused = partial.clone();
+        reused.internet_id = "replacement@test.invalid".into();
+        work.apply(&page(reused), None).unwrap();
+        assert_eq!(work.message("q2").unwrap().sent_with, None);
+
+        // Complete mail is read again in full, so its own headers decide.
+        for app in [Some(Outlook), None] {
+            original.sent_with = app;
+            work.apply(&page(original.clone()), None).unwrap();
+            assert_eq!(work.message("q2").unwrap().sent_with, app);
+        }
     }
 }
 

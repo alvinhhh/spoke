@@ -693,6 +693,37 @@ class ConversationTest {
         }
     }
 
+    @Test fun reportedAppAndAutomationAppearOnlyOnTheirOwnExpandedMessage() {
+        open {
+            val (earlier, latest) = thread(key)
+            deliver(earlier.copy(senderName = "Updates", sentWith = "Unknown Mailer/9", autoSubmitted = true))
+            deliver(latest.copy(senderName = "Riley", sentWith = "chatGpt", autoSubmitted = false))
+        }
+        val app = "Reported mail app · ChatGPT"
+        header("Riley", "Expanded").assert(hasText(app)).assert(!hasText("Automated message")).performClick()
+        rule.onNodeWithText(app).assertDoesNotExist()
+        rule.onNodeWithText("Automated message").assertDoesNotExist()
+        header("Updates", "Collapsed").performClick()
+        header("Updates", "Expanded").assert(hasText("Automated message"))
+        rule.onNodeWithText("Unknown Mailer", substring = true).assertDoesNotExist()
+        rule.onNodeWithText("Reported mail app", substring = true).assertDoesNotExist()
+        header("Riley", "Collapsed").performClick()
+        header("Riley", "Expanded").assert(hasText(app))
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    @Test fun reportedAppAndAutomationStayReadableWhenRecipientsAreFolded() {
+        RuntimeEnvironment.setFontScale(2f)
+        open { deliver(thread(key).last().copy(sentWith = "thunderbird", autoSubmitted = true)) }
+        val app = rule.onNodeWithText("Reported mail app · Thunderbird", useUnmergedTree = true)
+        app.performScrollTo().assertIsDisplayed()
+        rule.onNodeWithText("Automated message", useUnmergedTree = true).performScrollTo().assertIsDisplayed()
+        rule.onNodeWithContentDescription("Show recipients").performScrollTo().performClick()
+        app.performScrollTo().assertIsDisplayed()
+        rule.onNodeWithText("The new quote is USD 650", substring = true).performScrollTo().assertIsDisplayed()
+        reply.assertIsEnabled()
+    }
+
     @Test fun earlierUnreadMailSaysSoWhileCollapsed() {
         keepUnreadOnOpen()
         open { add(-1, unread = true) }

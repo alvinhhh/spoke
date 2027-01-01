@@ -265,6 +265,8 @@ fn same(db: &Connection, a: &Message, b: &Message) -> Result<bool> {
         || a.bcc != b.bcc
         || a.in_reply_to != b.in_reply_to
         || a.auto_submitted != b.auto_submitted
+        // A copy cached before this field existed has no value to compare.
+        || (a.sent_with.is_some() && b.sent_with.is_some() && a.sent_with != b.sent_with)
         || a.references != b.references
         || a.subject != b.subject
         || a.body != b.body
@@ -361,6 +363,7 @@ pub(super) fn merge(db: &Connection, old: &str, new: &str) -> Result<()> {
     // Only the message headers identify the copy. A parent received in
     // between the two copies can make the same headers thread differently.
     let previous_thread = std::mem::replace(&mut b.thread_id, a.thread_id);
+    b.sent_with = b.sent_with.or(a.sent_with);
     if previous_thread != b.thread_id {
         db.execute(
             "UPDATE messages SET tid=?1 WHERE uid=?2",

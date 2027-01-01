@@ -113,8 +113,19 @@ internal val Account.usesGmailSenders get() = !sample && provider == Provider.gm
     /** What a reply or forward would copy. Only the newest message has it, and its flags never change it. */
     val composeVersion: String? = null,
     val contentVersion: String? = null,
+    private val sentWith: String? = null, val autoSubmitted: Boolean? = null,
 ) {
     override fun toString() = "Message(<redacted>)"
+    /** Only the app reported by this message's own headers. Unknown values have no display name. */
+    internal val reportedMailApp get() = when (sentWith) {
+        "claude" -> "Claude"
+        "chatGpt" -> "ChatGPT"
+        "codex" -> "Codex"
+        "appleMail" -> "Apple Mail"
+        "outlook" -> "Outlook"
+        "thunderbird" -> "Thunderbird"
+        else -> null
+    }
     internal val composeSource get() = ComposeSource(id, composeVersion)
     val isUnsent: Boolean get() = folder.equals("drafts", true) || folder.equals("outbox", true)
     val sender get() = senderName.ifBlank { from }

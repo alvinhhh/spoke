@@ -845,6 +845,9 @@ impl<T: Transport> Client<T> {
                 .unwrap_or_default(),
             subject: text(&v["subject"]),
             auto_submitted,
+            sent_with: v["internetMessageHeaders"]
+                .as_array()
+                .and_then(|fields| crate::mime::listed_sending_app(fields)),
             in_reply_to: ids.in_reply_to,
             references: ids.references,
             ..Default::default()

@@ -2,14 +2,15 @@
 //! Every part stays a slice of the message, so files keep their exact bytes and
 //! nesting never repeats work over the rest of the message.
 use super::{
-    MAX_ATTACHMENTS, MAX_HEADER, RECEIPT, bare_id, filename, html, media_type, newlines, recipients,
+    MAX_ATTACHMENTS, MAX_HEADER, RECEIPT, SENDING_APP, bare_id, filename, html, media_type,
+    newlines, recipients, sending_app,
 };
 use crate::{Error, Result};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use mail_parser::{
     Message as Headers, MessageParser, MimeHeaders, decoders::charsets::map::charset_decoder,
 };
-use spoke_model::Attachment;
+use spoke_model::{Attachment, SendingApp};
 use std::borrow::Cow;
 
 const MAX_DEPTH: usize = 32;
@@ -39,6 +40,7 @@ pub(super) struct Entity<'a> {
     pub headers: Headers<'static>,
     pub receipt_requested: bool,
     pub auto_submitted: bool,
+    pub sent_with: Option<SendingApp>,
     body: &'a [u8],
     duplicate_id: bool,
 }
@@ -60,7 +62,7 @@ impl<'a> Entity<'a> {
 
     fn read(raw: &'a [u8], single: &[&[(&str, usize)]], lists: &[&str]) -> Result<Self> {
         let (head, body) = split(raw);
-        let (block, receipt_requested, auto_submitted, duplicate_id) =
+        let (block, receipt_requested, auto_submitted, sent_with, duplicate_id) =
             relevant(head, single, lists);
         let headers = MessageParser::new()
             .parse_headers(&block)
@@ -71,6 +73,7 @@ impl<'a> Entity<'a> {
             body,
             receipt_requested,
             auto_submitted,
+            sent_with,
             duplicate_id,
         })
     }
@@ -139,7 +142,7 @@ fn relevant(
     head: &[u8],
     single: &[&[(&str, usize)]],
     lists: &[&str],
-) -> (Vec<u8>, bool, bool, bool) {
+) -> (Vec<u8>, bool, bool, Option<SendingApp>, bool) {
     // The header reader returns nothing for an empty block.
     let mut block = b"MIME-Version: 1.0\r\n".to_vec();
     let mut add = |name: &str, value: &[u8], limit: usize| {
@@ -151,6 +154,7 @@ fn relevant(
     let mut found: Vec<(&str, usize, &[u8])> = Vec::new();
     let mut receipt: Option<&[u8]> = None;
     let mut automatic = false;
+    let mut app: Option<&[u8]> = None;
     let mut duplicate_id = false;
     let mut room = MAX_RECIPIENTS;
     let mut rest = head;
@@ -167,6 +171,9 @@ fn relevant(
         let known = |wanted: &str| name.eq_ignore_ascii_case(wanted.as_bytes());
         if !lists.is_empty() && known("Auto-Submitted") {
             automatic |= super::automatic(value);
+        } else if !lists.is_empty() && SENDING_APP.iter().any(|f| known(f)) {
+            // Several declarations are ambiguous, even if they agree.
+            app = Some(if app.is_none() { value } else { b"" });
         } else if !lists.is_empty() && known(RECEIPT) {
             // RFC 8098 allows one request in the message header. Never retain
             // a return address or treat the request as permission to reply.
@@ -193,6 +200,7 @@ fn relevant(
         block,
         receipt.is_some_and(valid_request),
         automatic,
+        app.and_then(sending_app),
         duplicate_id,
     )
 }

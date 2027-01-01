@@ -136,6 +136,30 @@ class EngineTest {
         assertEquals(2, fake.ids.size)
     }
 
+    @Test fun threadAcceptsOnlyKnownReportedAppNamesAndReadsAutomationIndependently() = runBlocking {
+        val key = ThreadKey("work", "quote")
+        val message = FakeEngine().install().readerThread(key).last().copy(body = "Forwarded text\nX-Mailer: Claude")
+        val legacy = Json.encodeToJsonElement(message).jsonObject
+        var reply = legacy
+        val engine = Engine(Fake { ok("[$reply]") }, 1)
+        try {
+            val old = engine.thread(key).single()
+            assertNull(old.reportedMailApp)
+            assertFalse(old.autoSubmitted == true)
+            for ((wire, name) in listOf("claude" to "Claude", "chatGpt" to "ChatGPT", "codex" to "Codex",
+                "appleMail" to "Apple Mail", "outlook" to "Outlook", "thunderbird" to "Thunderbird",
+                "ChatGPT" to null, "Other app/4" to null, null to null)) {
+                for (automatic in listOf(true, false)) {
+                    reply = JsonObject(legacy + mapOf("sentWith" to JsonPrimitive(wire), "autoSubmitted" to JsonPrimitive(automatic)))
+                    val decoded = engine.thread(key).single()
+                    assertEquals(name, decoded.reportedMailApp)
+                    assertEquals(automatic, decoded.autoSubmitted)
+                    assertEquals(message.body, decoded.body)
+                }
+            }
+        } finally { engine.close() }
+    }
+
     @Test fun exactWireFieldsAndOpaqueIds() = runBlocking {
         val key = ThreadKey("a:b", "c:🌻")
         val fake = Fake { request ->

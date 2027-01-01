@@ -20,8 +20,10 @@ const FOLDERS: [(&str, &str); 5] = [
     ("SENT", "sent"),
 ];
 /// Enough to list, search and thread a message without its content.
-const ENVELOPE: [&str; 11] = [
+const ENVELOPE: [&str; 13] = [
     "Auto-Submitted",
+    "X-Mailer",
+    "User-Agent",
     "From",
     "To",
     "Cc",
@@ -138,7 +140,10 @@ fn envelope(message: &Value) -> Result<Message> {
         }
     }
     head.push_str("\r\n");
-    Ok(parse_mime(head.as_bytes()).unwrap_or_default())
+    Ok(Message {
+        sent_with: mime::listed_sending_app(array(&message["payload"], "headers")?),
+        ..parse_mime(head.as_bytes()).unwrap_or_default()
+    })
 }
 
 fn identified(message: &Value, id: &str) -> Result<bool> {

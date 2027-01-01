@@ -4,7 +4,8 @@ use mail_builder::{
     MessageBuilder, encoders::base64::base64_encode_mime, headers::raw::Raw, mime::MimePart,
 };
 use mail_parser::{Addr, Address};
-use spoke_model::{Account, Attachment, Draft, Message};
+use serde_json::Value;
+use spoke_model::{Account, Attachment, Draft, Message, SendingApp};
 use url::Url;
 
 mod html;
@@ -16,6 +17,22 @@ const MAX_HEADER: usize = 8192;
 const MAX_ID: usize = 900;
 const MAX_REFERENCES: usize = 16 * 1024;
 const RECEIPT: &str = "Disposition-Notification-To";
+const SENDING_APP: [&str; 2] = ["X-Mailer", "User-Agent"];
+const MAX_SENDING_APP: usize = 256;
+/// Complete product names in lowercase. Only a version may follow one.
+const APPS: [(&str, SendingApp); 11] = [
+    ("claude", SendingApp::Claude),
+    ("chatgpt", SendingApp::ChatGpt),
+    ("codex", SendingApp::Codex),
+    ("apple mail", SendingApp::AppleMail),
+    ("iphone mail", SendingApp::AppleMail),
+    ("ipad mail", SendingApp::AppleMail),
+    ("microsoft outlook", SendingApp::Outlook),
+    ("microsoft office outlook", SendingApp::Outlook),
+    ("microsoft-macoutlook", SendingApp::Outlook),
+    ("mozilla thunderbird", SendingApp::Thunderbird),
+    ("thunderbird", SendingApp::Thunderbird),
+];
 
 /// RFC 3834 also permits extension keywords. Only "no" indicates a manual
 /// submission. Ignore parameters and never infer this from subject text.
@@ -41,6 +58,75 @@ pub(super) fn automatic(value: &[u8]) -> bool {
         }
     }
     false
+}
+
+/// Reads the only X-Mailer or User-Agent field of a message. Senders choose this
+/// text freely, so anything except a known app and its version is ignored.
+fn sending_app(value: &[u8]) -> Option<SendingApp> {
+    if value.len() > MAX_SENDING_APP {
+        return None;
+    }
+    let mut lines = std::str::from_utf8(value).ok()?.trim_ascii().lines();
+    let mut text = lines.next()?.trim_ascii_end().to_ascii_lowercase();
+    for line in lines {
+        // A line that is not folded would be another field.
+        if !line.starts_with([' ', '\t']) {
+            return None;
+        }
+        text.push(' ');
+        text.push_str(&line.trim_ascii().to_ascii_lowercase());
+    }
+    if !text.bytes().all(|b| matches!(b, b' '..=b'~')) {
+        return None;
+    }
+    if thunderbird(&text) {
+        return Some(SendingApp::Thunderbird);
+    }
+    APPS.iter()
+        .find(|(name, _)| text.strip_prefix(name).is_some_and(version_suffix))
+        .map(|&(_, app)| app)
+}
+
+/// Accepts "", "/1.2", " 1.2", " (1.2)" and ", build 1.2".
+fn version_suffix(rest: &str) -> bool {
+    rest.is_empty()
+        || rest
+            .strip_prefix(" (")
+            .and_then(|s| s.strip_suffix(')'))
+            .or_else(|| rest.strip_prefix(", build "))
+            .or_else(|| rest.strip_prefix(['/', ' ']))
+            .is_some_and(version)
+}
+
+fn version(s: &str) -> bool {
+    s.len() <= 32
+        && s.starts_with(|c: char| c.is_ascii_digit())
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.')
+}
+
+/// Mozilla/5.0 (platform) Gecko/20100101 Thunderbird/102.4.0
+fn thunderbird(text: &str) -> bool {
+    text.strip_prefix("mozilla/5.0 (")
+        .and_then(|s| s.split_once(") gecko/"))
+        .and_then(|(platform, s)| Some((platform, s.split_once(" thunderbird/")?)))
+        .is_some_and(|(platform, (gecko, release))| {
+            !platform.contains(['(', ')', '"']) && version(gecko) && version(release)
+        })
+}
+
+/// Gmail and Graph list header fields in the same form. Read the original values,
+/// because replacing a control could turn unsafe text into a known name.
+pub(super) fn listed_sending_app(fields: &[Value]) -> Option<SendingApp> {
+    let mut found = fields.iter().filter(|field| {
+        field["name"]
+            .as_str()
+            .is_some_and(|name| SENDING_APP.iter().any(|f| name.eq_ignore_ascii_case(f)))
+    });
+    let field = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    sending_app(field["value"].as_str()?.as_bytes())
 }
 
 /// Text output for native plain-text controls. Never pass it to an HTML renderer.
@@ -129,6 +215,7 @@ pub fn parse_mime(raw: &[u8]) -> Result<Message> {
     let (body, body_runs, body_images) = body.finish();
     let receipt_requested = mail.receipt_requested;
     let auto_submitted = mail.auto_submitted;
+    let sent_with = mail.sent_with;
     let mail = &mail.headers;
     let from = mail.from().and_then(|a| a.first());
     let reply_to = mail.reply_to().and_then(|a| a.first());
@@ -164,6 +251,7 @@ pub fn parse_mime(raw: &[u8]) -> Result<Message> {
         suspected_trackers: images.suspected,
         receipt_requested,
         auto_submitted,
+        sent_with,
         ..Default::default()
     })
 }

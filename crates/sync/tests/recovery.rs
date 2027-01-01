@@ -3,7 +3,9 @@ mod support;
 
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Value, json};
-use spoke_model::{Message, Mutation, Page, Provider, Provider::Gmail, Provider::Graph};
+use spoke_model::{
+    Message, Mutation, Page, Provider, Provider::Gmail, Provider::Graph, SendingApp,
+};
 use spoke_sync::{
     BODY_UNAVAILABLE, Client, Coverage, Error, Method, Request, Response, Result, Transport,
     body_unavailable,
@@ -198,6 +200,80 @@ fn an_unreadable_graph_message_does_not_stop_sync_or_search() {
                 .iter()
                 .any(|fields| fields.split(',').any(|f| f == "internetMessageHeaders"))
         );
+    }
+}
+
+#[test]
+fn placeholders_name_the_sending_app_only_from_one_safe_declaration() {
+    let field = |name: &str, value: &str| json!({"name":name,"value":value});
+    for (fields, expected) in [
+        (
+            vec![field("x-MAILER", "Microsoft Outlook 16.0")],
+            Some(SendingApp::Outlook),
+        ),
+        (
+            vec![field("User-Agent", "Claude/1.0")],
+            Some(SendingApp::Claude),
+        ),
+        (
+            vec![field(
+                "User-Agent",
+                "Mozilla/5.0 (X11; Linux x86_64) Gecko/20100101\r\n Thunderbird/102.4.0",
+            )],
+            Some(SendingApp::Thunderbird),
+        ),
+        (vec![], None),
+        (vec![field("Subject", "X-Mailer: Claude")], None),
+        (vec![field("X-Mailer", "Example Mailer")], None),
+        (vec![field("X-Mailer", "Microsoft\0Outlook")], None),
+        (vec![field("X-Mailer", "Microsoft\nOutlook")], None),
+        (
+            vec![field("X-Mailer", "Claude\r\nAuto-Submitted: auto-replied")],
+            None,
+        ),
+        (
+            vec![field("X-Mailer", "Claude"), field("X-Mailer", "Claude")],
+            None,
+        ),
+        (
+            vec![field("X-Mailer", "Claude"), field("User-Agent", "Codex")],
+            None,
+        ),
+        (
+            vec![
+                field("X-Mailer", "Claude"),
+                json!({"name":"X-Mailer","value":null}),
+            ],
+            None,
+        ),
+    ] {
+        for provider in BOTH {
+            let refused = Err(Error::TooLarge);
+            let replies = if provider == Gmail {
+                let item = json!({"id":"bad","threadId":"thread","historyId":"9","internalDate":"5000",
+                    "labelIds":["INBOX"],"payload":{"headers":fields}});
+                vec![ok(json!({"messages":[{"id":"bad"}]})), refused, ok(item)]
+            } else {
+                vec![
+                    ok(json!({"value":[item("bad","In")]})),
+                    ok(json!({"id":"In"})),
+                    refused,
+                    ok(json!({"id":"bad","internetMessageHeaders":fields})),
+                ]
+            };
+            let (client, script) = Script::client(provider, replies);
+            let page = client.search("subject", None, 10).unwrap();
+            let message = &page.messages[0];
+            assert!(body_unavailable(message));
+            assert_eq!(message.sent_with, expected, "{provider:?} {fields:?}");
+            assert!(!message.auto_submitted);
+            let requests = script.done();
+            if provider == Gmail {
+                let wanted = queries(&requests[2], "metadataHeaders");
+                assert!(wanted.contains(&"X-Mailer".into()));
+                assert!(wanted.contains(&"User-Agent".into()));
+            }
+        }
     }
 }
 

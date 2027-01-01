@@ -198,6 +198,30 @@ struct PictureLayout: Codable, Equatable, Sendable {
     let items: [Item]
 }
 
+/// The app named by the sender's own mail headers. It is unverified and says
+/// nothing about who wrote the message.
+enum SendingApp: String, Codable, Sendable {
+    case claude, chatGpt, codex, appleMail, outlook, thunderbird, unknown
+
+    /// A name this version does not know must not make the message unreadable.
+    init(from decoder: Decoder) throws {
+        let name = try? decoder.singleValueContainer().decode(String.self)
+        self = name.flatMap(Self.init(rawValue:)) ?? .unknown
+    }
+
+    var name: String? {
+        switch self {
+        case .claude: "Claude"
+        case .chatGpt: "ChatGPT"
+        case .codex: "Codex"
+        case .appleMail: "Apple Mail"
+        case .outlook: "Outlook"
+        case .thunderbird: "Thunderbird"
+        case .unknown: nil
+        }
+    }
+}
+
 struct MailMessage: Codable, Equatable, Identifiable, Sendable {
     let id, accountId, threadId, internetId, inReplyTo: String
     let references: [String]
@@ -254,6 +278,15 @@ struct MailMessage: Codable, Equatable, Identifiable, Sendable {
         }
     }
     var receiptRequested: Bool? = nil
+    var sentWith: SendingApp? = nil
+    var autoSubmitted: Bool? = nil
+    /// Lines for message details. The app and automatic mail are separate facts.
+    var originLabels: [String] {
+        var labels = [String]()
+        if let app = sentWith?.name { labels.append("Reported mail app · " + app) }
+        if autoSubmitted == true { labels.append("Automated message") }
+        return labels
+    }
     var canReplyAll: Bool? = nil
     var composeVersion: String? = nil
     var contentVersion: String? = nil

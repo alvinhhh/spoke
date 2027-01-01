@@ -1479,6 +1479,7 @@ struct MessageCard: View {
                     Text("To  \(record.to.joined(separator: ", "))").mailAddressLayout()
                     if !record.cc.isEmpty { Text("Cc  \(record.cc.joined(separator: ", "))").mailAddressLayout() }
                     Text(record.date.formatted(date: .complete, time: .shortened))
+                    ForEach(record.originLabels, id: \.self) { Text(verbatim: $0) }
                 }.font(.callout).foregroundStyle(MailColor.secondary).textSelection(.enabled)
             }
             if record.labels.contains("spoke:body-unavailable") {

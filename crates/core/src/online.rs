@@ -106,6 +106,7 @@ struct FolderPage {
     index: usize,
     next_turn: usize,
     listings: ListingSchedule,
+    recovery: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -116,6 +117,10 @@ struct SyncState {
     turn: usize,
     #[serde(default)]
     listings: ListingSchedule,
+    /// A folder request was interrupted before its page could commit.
+    /// Give another listing one turn, keeping both provider tokens intact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    interrupted: Option<usize>,
     discovered: i64,
     #[serde(default)]
     retry_discovery: i64,
@@ -260,6 +265,9 @@ impl SyncState {
     }
 
     fn check_head(&self, poll: Poll) -> bool {
+        if self.recovery_listing(poll).is_some() {
+            return false;
+        }
         let clock = match poll {
             // Check the newest mail even if the last automatic poll was recent.
             // The next ordinary page still owes the Inbox its saved continuation.
@@ -277,7 +285,10 @@ impl SyncState {
         };
         // An interrupted burst can stay active for many turns. Let an
         // overdue folder listing run in its usual slot between batches.
-        if self.inbox_scan.is_some() && self.discovery_due(clock) && self.discover_before(poll) {
+        if (self.inbox_scan.is_some() || self.interrupted == Some(0))
+            && self.discovery_due(clock)
+            && self.discover_before(poll)
+        {
             return false;
         }
         (self.inbox_due(clock) || (self.inbox_scan.is_some() && self.inbox_failures(poll) == 0))
@@ -304,24 +315,51 @@ impl SyncState {
     // first, even when the previous retry time expired while the device slept.
     fn discover_before(&self, poll: Poll) -> bool {
         match poll {
+            // Even the very first Inbox request can be interrupted. A
+            // folder walk can open another way to make progress next time.
+            Poll::Foreground(_) | Poll::Wake if self.interrupted == Some(0) => true,
             Poll::Foreground(clock) => {
                 // A second account can take longer than the Inbox interval.
                 // Once we checked Inbox after discovery came due, let it proceed.
-                // While catching up across multiple Inbox batches, pair
-                // discovery with the older page we already owe the import.
-                (!self.resume_import || self.inbox_scan.is_some())
-                    && (!self.inbox_due(clock)
-                        || self.last_inbox_check
-                            > self
-                                .discovered
-                                .saturating_add(3600)
-                                .max(self.retry_discovery))
+                // Discovery and the saved listing page can share a call.
+                // A long Inbox import must not hide other folders until it ends.
+                !self.inbox_due(clock)
+                    || self.last_inbox_check
+                        > self
+                            .discovered
+                            .saturating_add(3600)
+                            .max(self.retry_discovery)
             }
             Poll::InboxFirst { .. } | Poll::Wake | Poll::ReceiveOnly(Slot::Inbox) => false,
             Poll::Continue(slot) | Poll::ReceiveOnly(slot) => {
                 self.discovered == 0 || matches!(slot, Slot::AfterRotation | Slot::Spare)
             }
         }
+    }
+
+    fn other_listing(&self, interrupted: usize, clock: i64) -> Option<usize> {
+        let count = self.streams.len();
+        let start = self.listings.turn % count.max(1);
+        (start..count).chain(0..start).find(|&i| {
+            let s = &self.streams[i];
+            i != interrupted
+                && s.cursor.is_none()
+                && s.retry_after <= clock
+                && (s.failures == 0 || s.retry_listing)
+        })
+    }
+
+    fn recovery_listing(&self, poll: Poll) -> Option<usize> {
+        let interrupted = self.interrupted?;
+        let clock = match poll {
+            Poll::Foreground(time) => time,
+            // An interruption outside Inbox must not displace the first
+            // Inbox check. Give the next live slot to a different listing.
+            Poll::Wake if interrupted == 0 => now(),
+            Poll::Continue(Slot::Live) if interrupted != 0 => now(),
+            _ => return None,
+        };
+        self.other_listing(interrupted, clock)
     }
 
     // A background check can start before the client evaluates its alert.
@@ -357,6 +395,14 @@ impl SyncState {
         let mut listings = self.listings;
         let slot = match poll {
             Poll::InboxFirst { .. } | Poll::Wake => Slot::Inbox,
+            // A recovery listing can take the first page of a wake. Check
+            // the interrupted Inbox delta before resuming a long folder pass.
+            Poll::Continue(Slot::Live)
+                if self.streams[0].pending_since.is_some()
+                    && self.streams[0].retry_after <= clock =>
+            {
+                Slot::Inbox
+            }
             Poll::Continue(slot) | Poll::ReceiveOnly(slot) => slot,
             // A slow front read may already have consumed the full interval.
             // Give the saved rotation a page even if Inbox is due again.
@@ -371,12 +417,17 @@ impl SyncState {
         // A full wake has three live slots across its boundary (6, 7, 1).
         // Bound shorter wakes too, even if they never reach a fixed rotation slot.
         let limit = if poll.foreground() { 2 } else { 3 };
-        let priority = match slot {
-            Slot::Inbox => self
+        let recovery = self.recovery_listing(poll);
+        let priority = match (slot, recovery) {
+            (_, Some(i)) => {
+                listings.turn = (i + 1) % count;
+                Some(i)
+            }
+            (Slot::Inbox, _) => self
                 .streams
                 .iter()
                 .position(|s| s.folder == "inbox" && s.retry_after <= clock),
-            Slot::Live | Slot::AfterRotation if listings.borrowed < limit => {
+            (Slot::Live | Slot::AfterRotation, _) if listings.borrowed < limit => {
                 let live = self.live(turn, clock);
                 let start = listings.turn % count;
                 let listing = (start..count)
@@ -403,7 +454,7 @@ impl SyncState {
                     live
                 }
             }
-            Slot::Spare => self.stale_folder(),
+            (Slot::Spare, _) => self.stale_folder(),
             _ => None,
         };
         let index = priority.unwrap_or(regular);
@@ -420,7 +471,7 @@ impl SyncState {
         if index == regular {
             listings.borrowed = 0;
         } else if matches!(slot, Slot::Live | Slot::AfterRotation) {
-            listings.borrowed += 1;
+            listings.borrowed = listings.borrowed.saturating_add(1);
         }
         // A borrowed page never advances the interrupted folder pass.
         let next_turn = if index == regular && wrapped.is_none() {
@@ -432,6 +483,7 @@ impl SyncState {
             index,
             next_turn,
             listings,
+            recovery: recovery.is_some(),
         })
     }
 
@@ -1463,7 +1515,7 @@ impl Engine {
             // A continuation already used this wake for mail. Reserving the
             // next one as well would repeatedly skip the outgoing queue.
             cursor.retry_discovery = now() + 300;
-            cursor.read_first = poll.foreground();
+            cursor.read_first = poll.foreground() || matches!(poll, Poll::Wake);
             self.lock()?.store.mailbox(id)?.set("sync", &cursor)?;
             let folders = match client.folders() {
                 Ok(folders) => {
@@ -1514,6 +1566,7 @@ impl Engine {
             index: i,
             next_turn,
             listings,
+            recovery,
         } = cursor.index(poll, self.lock()?.store.mailbox(id)?)?;
         // A continuation may have only a fraction of a second left. It can
         // finish a history page but mustn't use up the next full attempt.
@@ -1531,10 +1584,44 @@ impl Engine {
         // can outlast every wake. Leave its token and the regular turn intact.
         // Save a return to the regular turn too. If that read times out on
         // every wake, other folders still get their next borrowed attempts.
-        let reserved = listings != cursor.listings;
-        cursor.listings = listings;
-        if resume || reserved {
+        let interrupted = cursor.interrupted.take();
+        if let Some(last) = interrupted
+            && last != i
+            && let Some(feed) = cursor.streams.get_mut(last)
+            && feed.cursor.is_some()
+            && feed.next.is_none()
+        {
+            // The older page cannot certify the interrupted delta check.
+            // A broken feed is still owed a turn but cannot hold a reminder.
+            let since = if feed.failures == 0 { now() } else { 0 };
+            feed.pending_since.get_or_insert(since);
+        }
+        let first_listing =
+            graph && cursor.streams[i].cursor.is_none() && cursor.streams[i].next.is_none();
+        let clock = now();
+        // An extra listing has already moved the list of candidates on.
+        // Only an interrupted regular listing can monopolize that slot.
+        let regular_listing = cursor.streams[i].cursor.is_none() && listings.borrowed == 0;
+        let reserve = graph
+            && !recovery
+            && (regular_listing
+                || matches!(
+                    poll,
+                    Poll::Foreground(_)
+                        | Poll::InboxFirst { .. }
+                        | Poll::Wake
+                        | Poll::ReceiveOnly(Slot::Inbox)
+                ))
+            && ((i == 0 && cursor.discovery_due(clock))
+                || cursor.other_listing(i, clock).is_some());
+        // A recovery attempt spends the handoff, even if it too times out.
+        if resume || reserve || interrupted.is_some() || listings != cursor.listings {
+            cursor.listings = listings;
+            cursor.interrupted = reserve.then_some(i);
             self.lock()?.store.mailbox(id)?.set("sync", &cursor)?;
+            // Committing the leading Inbox page still leaves the next
+            // slot for a listing that was interrupted on an earlier wake.
+            cursor.interrupted = interrupted.filter(|&last| !recovery && i == 0 && last != 0);
         }
         let reading_history = cursor.reading_history(poll);
         if !reading_history && !graph && cursor.streams[i].next.is_none() {
@@ -1584,7 +1671,6 @@ impl Engine {
         };
         let inbox_delta = graph && stream.folder == "inbox" && stream.cursor.is_some();
         let mut added = HashSet::new();
-        let first_listing = graph && stream.cursor.is_none() && stream.next.is_none();
         let fetched = if let Some(anchor) = stream.cursor.as_deref() {
             if graph && stream.folder == "inbox" {
                 client.graph_inbox_changes_cached(anchor, stream.next.as_deref(), limit, &|ids| {
@@ -1749,6 +1835,9 @@ impl Engine {
                         && matches!(e, Remote::Server | Remote::Offline);
                     stream.failures = stream.failures.saturating_add(1);
                     cursor.turn = next_turn;
+                    if reserve && e == Remote::Offline {
+                        cursor.interrupted = Some(i);
+                    }
                     m.set("sync", &cursor)?;
                     if graph
                         && cursor.streams.len() > 1

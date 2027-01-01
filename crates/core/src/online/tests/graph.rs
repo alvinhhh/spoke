@@ -2546,6 +2546,34 @@ fn widely_spaced_foreground_pages_check_inbox_then_find_folders() {
 }
 
 #[test]
+fn slow_foreground_checks_discover_folders_before_inbox_finishes_listing() {
+    let mut f = Fixture::new(&[INBOX, ARCHIVE], &[]);
+    f.expect([get(listing(INBOX), partial(&[], skip(INBOX, "older")))]);
+    assert_eq!(f.sync().unwrap()["more"], true);
+    let start = f.server().calls.len();
+    f.expect([
+        get(listing(INBOX), complete(&[], delta(INBOX, "front"))),
+        get(skip(INBOX, "older"), partial(&[], skip(INBOX, "more"))),
+    ]);
+    for _ in 0..2 {
+        sleep_between_checks(&mut f);
+        assert_eq!(f.sync().unwrap()["more"], true);
+    }
+    f.done();
+    assert_eq!(
+        f.server().calls[start..]
+            .iter()
+            .filter(|c| c.path() == "mailFolders")
+            .count(),
+        1
+    );
+    f.tune(|s| {
+        assert!(s.streams.iter().any(|feed| feed.folder == "archive"));
+        assert_eq!(s.streams[0].next, Some(skip(INBOX, "more")));
+    });
+}
+
+#[test]
 fn sparse_background_wakes_check_inbox_and_archive_before_retrying_discovery() {
     let f = Fixture::new(&[INBOX, ARCHIVE], &[]);
     f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[])]);
@@ -2784,6 +2812,502 @@ fn a_paused_inbox_yields_slow_foreground_pages_to_archive() {
         f.done();
         assert_eq!(f.cursor("archive"), Some(delta(ARCHIVE, "2")));
     }
+}
+
+// The public commands must still refuse a request after reopening the
+// mailbox. Advance the stored deadline only after testing that boundary.
+fn resume_after_throttle(f: &mut Fixture) {
+    let until = f.status()["retryAfter"].as_i64().unwrap();
+    assert!(until > now());
+    f.restart();
+    assert_eq!(
+        f.ask(json!({"op":"sync","token":""})),
+        Err(Error::RateLimited)
+    );
+    assert_eq!(f.status()["retryAfter"], until);
+    f.mailbox(|m| m.set("retryAfter", &(now() - 1))).unwrap();
+}
+
+#[test]
+fn interrupted_initial_inbox_does_not_prevent_folder_discovery() {
+    for limited in [true, false] {
+        let mut f = Fixture::new(&[INBOX, ARCHIVE], &[]);
+        if limited {
+            f.expect([throttled(Method::GET, listing(INBOX))]);
+            assert_eq!(f.sync(), Err(Error::RateLimited));
+            resume_after_throttle(&mut f);
+        } else {
+            f.expect([step(Method::GET, listing(INBOX), Err(Remote::WindowClosed))]);
+            assert_eq!(f.check(SyncMode::Background).unwrap()["more"], true);
+            f.restart();
+        }
+        f.done();
+        assert!(f.status()["inboxCheckedAt"].is_null());
+        f.expect([holds(ARCHIVE, &[]), holds(INBOX, &[])]);
+        if limited {
+            assert_eq!(f.sync().unwrap()["more"], true);
+            assert!(f.status()["inboxCheckedAt"].is_null());
+            assert_eq!(f.cursor("archive"), Some(delta(ARCHIVE, "1")));
+            f.settle();
+        } else {
+            f.check(SyncMode::Background).unwrap();
+        }
+        f.done();
+        assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "1")));
+        assert_eq!(f.status()["historyPending"], false);
+    }
+}
+
+#[test]
+fn interrupted_background_inbox_shares_the_next_wake_with_an_older_listing() {
+    for error in [Remote::WindowClosed, Remote::Offline] {
+        let mut f = Fixture::new(&[INBOX, ARCHIVE], &[]);
+        f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[])]);
+        f.settle();
+        f.tune(|s| {
+            s.turn = 0;
+            s.streams[1].cursor = None;
+            s.streams[1].next = Some(skip(ARCHIVE, "older"));
+        });
+        let start = f.server().calls.len();
+        f.expect([step(Method::GET, delta(INBOX, "1"), Err(error))]);
+        let result = f.check(SyncMode::Background);
+        if error == Remote::WindowClosed {
+            assert_eq!(result.unwrap()["more"], true);
+        } else {
+            assert_eq!(result, Err(Error::Offline));
+        }
+        f.done();
+        sleep_between_checks(&mut f);
+        f.expect([
+            get(skip(ARCHIVE, "older"), complete(&[], delta(ARCHIVE, "2"))),
+            news(INBOX, "1", &[], "2"),
+        ]);
+        f.check(SyncMode::Background).unwrap();
+        f.done();
+        assert_eq!(
+            &f.feeds(start)[..3],
+            [delta(INBOX, "1"), skip(ARCHIVE, "older"), delta(INBOX, "1")]
+        );
+        assert_eq!(f.status()["historyPending"], false);
+    }
+}
+
+#[test]
+fn a_recovery_page_returns_to_inbox_before_continuing_a_long_folder_pass() {
+    for cutoff in [Remote::WindowClosed, Remote::Offline] {
+        let mut f = parallel_listings();
+        if cutoff == Remote::WindowClosed {
+            f.tune(|s| s.turn = 1);
+        }
+        f.expect([step(Method::GET, delta(INBOX, "1"), Err(cutoff))]);
+        let result = f.check(SyncMode::Background);
+        if cutoff == Remote::Offline {
+            assert_eq!(result, Err(Error::Offline));
+        } else {
+            assert_eq!(result.unwrap()["more"], true);
+        }
+        f.done();
+        sleep_between_checks(&mut f);
+        let letter = mail("arrival", DESK, "New arrival", "Ready for pickup.");
+        f.know(&letter);
+        let start = f.server().calls.len();
+        f.expect([
+            get(skip(ARCHIVE, "a"), complete(&[], delta(ARCHIVE, "2"))),
+            news(INBOX, "1", &[letter.state()], "2"),
+            get(skip(SENT, "a"), complete(&[], delta(SENT, "2"))),
+        ]);
+        f.check(SyncMode::Background).unwrap();
+        f.done();
+        assert_eq!(
+            &f.feeds(start)[..2],
+            [skip(ARCHIVE, "a"), delta(INBOX, "1")]
+        );
+        assert_eq!(f.places("arrival"), ["inbox"]);
+    }
+}
+
+#[test]
+fn a_second_interruption_returns_the_wake_to_inbox() {
+    for archive in [listing(ARCHIVE), skip(ARCHIVE, "saved")] {
+        let mut f = Fixture::new(&[INBOX, ARCHIVE], &[]);
+        f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[])]);
+        f.settle();
+        f.tune(|sync| {
+            sync.turn = 0;
+            sync.streams[1].cursor = None;
+            sync.streams[1].next = (archive != listing(ARCHIVE)).then(|| archive.clone());
+        });
+        let start = f.server().calls.len();
+        for target in [delta(INBOX, "1"), archive.clone()] {
+            f.expect([step(Method::GET, target, Err(Remote::WindowClosed))]);
+            assert_eq!(f.check(SyncMode::Background).unwrap()["more"], true);
+            f.done();
+            sleep_between_checks(&mut f);
+        }
+        f.expect([
+            news(INBOX, "1", &[], "2"),
+            get(&archive, complete(&[], delta(ARCHIVE, "2"))),
+        ]);
+        f.check(SyncMode::Background).unwrap();
+        f.done();
+        let visits = f.server().calls[start..]
+            .iter()
+            .filter(|call| call.target() == delta(INBOX, "1") || call.target() == archive)
+            .map(|call| call.target().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            visits,
+            [
+                delta(INBOX, "1"),
+                archive.clone(),
+                delta(INBOX, "1"),
+                archive
+            ]
+        );
+        assert_eq!(f.status()["historyPending"], false);
+    }
+}
+
+#[test]
+fn an_interrupted_folder_walk_gives_the_next_sparse_wake_back_to_inbox() {
+    for new in [true, false] {
+        let mut f = Fixture::new(&[INBOX, ARCHIVE], &[]);
+        let inbox = if new {
+            listing(INBOX)
+        } else {
+            f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[])]);
+            f.settle();
+            f.tune(|s| s.discovered -= 4000);
+            delta(INBOX, "1")
+        };
+        for target in [inbox.clone(), "mailFolders".to_owned(), inbox.clone()] {
+            let start = f.server().calls.len();
+            f.expect([step(Method::GET, &target, Err(Remote::WindowClosed))]);
+            assert_eq!(f.check(SyncMode::Background).unwrap()["more"], true);
+            f.done();
+            let first = f.server().calls[start..]
+                .iter()
+                .find(|c| c.target() == inbox || c.path() == "mailFolders")
+                .map(|c| c.target().to_owned());
+            assert_eq!(first.as_ref(), Some(&target));
+            sleep_between_checks(&mut f);
+            f.tune(|s| s.retry_discovery = (s.retry_discovery - 4000).max(0));
+        }
+    }
+}
+
+#[test]
+fn interrupted_listings_alternate_with_inbox_across_short_wakes() {
+    let mut f = parallel_listings();
+    let checked = f.status()["inboxCheckedAt"].clone();
+    assert!(!checked.is_null());
+    for target in [
+        delta(INBOX, "1"),
+        skip(ARCHIVE, "a"),
+        delta(INBOX, "1"),
+        skip(SENT, "a"),
+        delta(INBOX, "1"),
+    ] {
+        f.expect([step(Method::GET, target, Err(Remote::WindowClosed))]);
+        assert_eq!(f.check(SyncMode::Background).unwrap()["more"], true);
+        f.done();
+        sleep_between_checks(&mut f);
+        assert_eq!(f.status()["inboxCheckedAt"], checked);
+    }
+}
+
+#[test]
+fn an_interrupted_first_archive_page_leaves_the_next_wake_to_inbox_then_sent() {
+    let mut f = Fixture::new(&[INBOX, ARCHIVE, SENT], &[]);
+    f.expect([INBOX, ARCHIVE, SENT].map(|folder| holds(folder, &[])));
+    f.settle();
+    f.tune(|s| {
+        s.turn = 1;
+        // The next live slot must repay Archive before borrowing for Sent.
+        s.listings.borrowed = 3;
+        s.streams[1].cursor = None;
+        s.streams[1].checked_at = None;
+        s.streams[2].cursor = None;
+        s.streams[2].next = Some(skip(SENT, "a"));
+    });
+
+    f.expect([
+        news(INBOX, "1", &[], "2"),
+        step(Method::GET, listing(ARCHIVE), Err(Remote::WindowClosed)),
+    ]);
+    assert_eq!(f.check(SyncMode::Background).unwrap()["more"], true);
+    f.done();
+    sleep_between_checks(&mut f);
+
+    let start = f.server().calls.len();
+    f.expect([
+        get(skip(SENT, "a"), partial(&[], skip(SENT, "b"))),
+        step(Method::GET, listing(ARCHIVE), Err(Remote::WindowClosed)),
+    ]);
+    assert_eq!(f.check(SyncMode::Background).unwrap()["more"], true);
+    f.done();
+    assert_eq!(f.feeds(start), [delta(INBOX, "2"), skip(SENT, "a")]);
+    f.tune(|s| assert_eq!(s.streams[2].next, Some(skip(SENT, "b"))));
+}
+
+#[test]
+fn repeated_archive_continuation_timeouts_leave_a_turn_for_unstarted_sent() {
+    let mut f = Fixture::new(&[INBOX, ARCHIVE, SENT], &[]);
+    f.expect([INBOX, ARCHIVE, SENT].map(|folder| holds(folder, &[])));
+    f.settle();
+    f.tune(|s| {
+        s.turn = 1;
+        s.streams[1].cursor = None;
+        s.streams[1].next = Some(skip(ARCHIVE, "saved"));
+        s.streams[2].cursor = None;
+        s.streams[2].checked_at = None;
+    });
+
+    let cutoff = || {
+        step(
+            Method::GET,
+            skip(ARCHIVE, "saved"),
+            Err(Remote::WindowClosed),
+        )
+    };
+    f.expect([news(INBOX, "1", &[], "2"), cutoff()]);
+    assert_eq!(f.check(SyncMode::Background).unwrap()["more"], true);
+    f.done();
+    sleep_between_checks(&mut f);
+
+    f.expect([holds(SENT, &[]), cutoff()]);
+    assert_eq!(f.check(SyncMode::Background).unwrap()["more"], true);
+    f.done();
+    assert_eq!(f.cursor("sent"), Some(delta(SENT, "1")));
+    f.tune(|s| {
+        assert!(s.streams[1].cursor.is_none());
+        assert_eq!(s.streams[1].next, Some(skip(ARCHIVE, "saved")));
+    });
+}
+
+#[test]
+fn refresh_checks_new_mail_with_an_interrupted_inbox_or_archive() {
+    for folder in [INBOX, ARCHIVE] {
+        let mut f = parallel_listings();
+        let target = if folder == INBOX {
+            delta(INBOX, "1")
+        } else {
+            f.tune(|s| {
+                s.turn = s.streams.len() - 2;
+                s.listings.resume_after_inbox = true;
+            });
+            skip(ARCHIVE, "a")
+        };
+        f.expect([step(Method::GET, target, Err(Remote::WindowClosed))]);
+        assert_eq!(f.sync(), Err(Error::Cancelled));
+        f.done();
+        sleep_between_checks(&mut f);
+
+        let fresh = mail("fresh", DESK, "Delivery notice", "Your delivery is ready.");
+        f.know(&fresh);
+        f.expect([news(INBOX, "1", &[fresh.state()], "2")]);
+        let mut client =
+            Client::with_transport_bound(f.account.clone(), Wire(f.server.clone()), SUBJECT)
+                .unwrap();
+        f.engine()
+            .foreground_page(
+                &f.account,
+                &mut client,
+                None,
+                &Arc::default(),
+                SyncMode::InboxFirst,
+            )
+            .unwrap();
+        f.done();
+        assert_eq!(f.places("Delivery"), ["inbox"]);
+        f.tune(|s| {
+            for folder in [ARCHIVE, SENT] {
+                assert!(
+                    s.streams
+                        .iter()
+                        .any(|stream| stream.next == Some(skip(folder, "a")))
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn a_short_reply_check_cannot_cancel_the_next_import_attempt() {
+    let mut f = parallel_listings();
+    for mode in [SyncMode::Background, SyncMode::ReceiveOnly] {
+        f.expect([step(
+            Method::GET,
+            delta(INBOX, "1"),
+            Err(Remote::WindowClosed),
+        )]);
+        assert_eq!(f.check(mode).unwrap()["more"], true);
+        f.done();
+        sleep_between_checks(&mut f);
+    }
+    let start = f.server().calls.len();
+    f.expect([
+        get(skip(ARCHIVE, "a"), complete(&[], delta(ARCHIVE, "2"))),
+        get(skip(SENT, "a"), complete(&[], delta(SENT, "2"))),
+    ]);
+    f.check(SyncMode::Background).unwrap();
+    assert_eq!(f.feeds(start).first(), Some(&skip(ARCHIVE, "a")));
+    f.done();
+    assert!(f.writes().is_empty());
+}
+
+#[test]
+fn an_explicit_inbox_check_still_leads_when_an_older_listing_is_owed() {
+    let mut f = Fixture::new(&[INBOX, ARCHIVE], &[]);
+    f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[])]);
+    f.settle();
+    f.tune(|s| {
+        s.turn = 0;
+        s.streams[1].cursor = None;
+        s.streams[1].next = Some(skip(ARCHIVE, "pending"));
+    });
+    f.expect([throttled(Method::GET, delta(INBOX, "1"))]);
+    assert_eq!(f.sync(), Err(Error::RateLimited));
+    resume_after_throttle(&mut f);
+    f.expect([
+        news(INBOX, "1", &[], "2"),
+        get(skip(ARCHIVE, "pending"), complete(&[], delta(ARCHIVE, "2"))),
+    ]);
+    let start = f.server().calls.len();
+    f.check(SyncMode::BackgroundInboxFirst).unwrap();
+    f.done();
+    assert_eq!(
+        &f.feeds(start)[..2],
+        [delta(INBOX, "1"), skip(ARCHIVE, "pending")]
+    );
+    assert_eq!(f.status()["historyPending"], false);
+}
+
+#[test]
+fn a_quiet_archive_does_not_delay_the_next_inbox_check_after_a_throttle() {
+    for overdue in [false, true] {
+        let mut f = Fixture::new(&[INBOX, ARCHIVE], &[]);
+        f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[])]);
+        f.settle();
+        f.tune(|s| {
+            s.turn = 0;
+            if overdue {
+                s.discovered -= 7200;
+                s.last_inbox_check = s.discovered;
+            }
+        });
+        f.expect([throttled(Method::GET, delta(INBOX, "1"))]);
+        assert_eq!(f.sync(), Err(Error::RateLimited));
+        resume_after_throttle(&mut f);
+        sleep_between_checks(&mut f);
+        let start = f.server().calls.len();
+        f.expect([news(INBOX, "1", &[], "2")]);
+        f.sync().unwrap();
+        f.done();
+        assert_eq!(f.feeds(start), [delta(INBOX, "1")]);
+        assert_eq!(
+            f.server().calls[start..]
+                .iter()
+                .any(|c| c.path() == "mailFolders"),
+            overdue
+        );
+    }
+}
+
+#[test]
+fn interrupted_archive_shares_the_rotation_with_an_unstarted_sent_folder() {
+    let mut f = Fixture::new(&[INBOX, ARCHIVE, SENT], &[]);
+    f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[]), holds(SENT, &[])]);
+    f.settle();
+    f.tune(|s| {
+        s.turn = 1;
+        s.listings.resume_after_inbox = true;
+        for stream in &mut s.streams[1..] {
+            stream.cursor = None;
+            stream.checked_at = None;
+        }
+    });
+    f.expect([throttled(Method::GET, listing(ARCHIVE))]);
+    assert_eq!(f.sync(), Err(Error::RateLimited));
+    resume_after_throttle(&mut f);
+    sleep_between_checks(&mut f);
+    f.expect([holds(SENT, &[]), holds(ARCHIVE, &[])]);
+    assert_eq!(f.sync().unwrap()["more"], true);
+    assert_eq!(f.cursor("sent"), Some(delta(SENT, "1")));
+    assert!(f.cursor("archive").is_none());
+    f.settle();
+    f.done();
+    assert_eq!(f.status()["historyPending"], false);
+}
+
+#[test]
+fn a_throttled_first_turn_inbox_yields_the_next_foreground_page() {
+    let mut f = Fixture::new(&[INBOX, ARCHIVE, SENT], &[]);
+    f.expect([INBOX, ARCHIVE, SENT].map(|folder| holds(folder, &[])));
+    f.settle();
+    f.tune(|s| {
+        s.turn = 0;
+        for (stream, folder) in s.streams[1..].iter_mut().zip([ARCHIVE, SENT]) {
+            stream.cursor = None;
+            stream.next = Some(skip(folder, "older"));
+        }
+    });
+    for folder in [ARCHIVE, SENT] {
+        sleep_between_checks(&mut f);
+        f.expect([throttled(Method::GET, delta(INBOX, "1"))]);
+        assert_eq!(f.sync(), Err(Error::RateLimited));
+        assert_eq!(f.cursor("inbox"), Some(delta(INBOX, "1")));
+        resume_after_throttle(&mut f);
+        sleep_between_checks(&mut f);
+        let start = f.server().calls.len();
+        f.expect([get(
+            skip(folder, "older"),
+            complete(&[], delta(folder, "2")),
+        )]);
+        f.sync().unwrap();
+        assert_eq!(f.feeds(start), [skip(folder, "older")]);
+        f.done();
+    }
+    sleep_between_checks(&mut f);
+    let start = f.server().calls.len();
+    f.sync().unwrap();
+    assert_eq!(f.feeds(start), [delta(INBOX, "1")]);
+    f.settle();
+    assert_eq!(f.status()["historyPending"], false);
+}
+
+#[test]
+fn an_interrupted_first_turn_inbox_listing_yields_without_losing_its_link() {
+    let mut f = Fixture::new(&[INBOX, ARCHIVE], &[]);
+    f.expect([holds(INBOX, &[]), holds(ARCHIVE, &[])]);
+    f.settle();
+    f.tune(|s| {
+        s.turn = 0;
+        s.resume_import = true;
+        s.streams[0].cursor = None;
+        s.streams[0].next = Some(skip(INBOX, "older"));
+        s.streams[1].cursor = None;
+        s.streams[1].next = Some(skip(ARCHIVE, "older"));
+    });
+    sleep_between_checks(&mut f);
+    f.expect([step(
+        Method::GET,
+        skip(INBOX, "older"),
+        Err(Remote::WindowClosed),
+    )]);
+    assert_eq!(f.sync(), Err(Error::Cancelled));
+    f.done();
+    sleep_between_checks(&mut f);
+    let start = f.server().calls.len();
+    f.expect([get(
+        skip(ARCHIVE, "older"),
+        complete(&[], delta(ARCHIVE, "2")),
+    )]);
+    f.sync().unwrap();
+    assert_eq!(f.feeds(start), [skip(ARCHIVE, "older")]);
+    f.done();
+    f.tune(|s| assert_eq!(s.streams[0].next, Some(skip(INBOX, "older"))));
 }
 
 #[test]

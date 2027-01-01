@@ -65,7 +65,8 @@ internal fun Clock.inboxSections(rows: List<Row>, now: Long) = rows.groupBy { ro
     if (row.related) "Related · $date" else date
 }
 
-internal class MailPosition(val key: Any?, val index: Int, val offset: Int)
+internal class MailPosition(val key: Any?, val index: Int, val offset: Int,
+                            val listing: Any? = null, val seenThrough: Long? = null)
 
 /** Keep the reader's place across arrivals, opening a thread and Undo. */
 internal class HeldPlace(private val list: LazyListState) {
@@ -93,30 +94,40 @@ internal class HeldPlace(private val list: LazyListState) {
     private fun spot() = list.layoutInfo.visibleItemsInfo.find { it.index == list.firstVisibleItemIndex }
         ?.let { Spot(it.key, list.firstVisibleItemScrollOffset) }
 
-    fun position() = MailPosition(spot()?.key, list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset)
+    fun position() = MailPosition(spot()?.key, list.firstVisibleItemIndex, list.firstVisibleItemScrollOffset, listing, seenThrough)
 
-    fun restore(position: MailPosition, items: List<Any>, lead: Int) {
+    private fun restore(position: MailPosition, items: List<Any>, lead: Int): Int {
         // New mail and sync notices can move the original row while searching.
         val index = items.indexOf(position.key)
         val target = if (index < 0 || (position.index == 0 && position.offset == 0)) position.index else lead + index
         list.requestScrollToItem(target, position.offset)
+        return target
     }
 
     /** Call before the list lays out [next], which follows [lead] other items. Returns whether it went back to a row. */
-    fun update(listing: Any, next: List<Any>, lead: Int, inboxHead: Row?, pastHeading: Boolean): Boolean {
+    fun update(listing: Any, next: List<Any>, lead: Int, inboxHead: Row?, pastHeading: Boolean,
+               returning: MailPosition? = null): Boolean {
         val before = items
         val sameList = this.listing == listing
         this.listing = listing
         items = next
+        // Search results have their own scroll position. Compare arrivals with the Inbox we left.
+        val target = returning?.let { restore(it, next, lead) }
+        val belowTop = target?.let { it > lead } ?: pastHeading
+        val seen = if (returning?.listing == listing) returning.seenThrough else seenThrough.takeIf { sameList }
         // A history page or Undo can change the first key without bringing newer mail.
-        val seen = seenThrough.takeIf { sameList }
-        if (pastHeading && seen != null && inboxHead?.folder == "inbox" && inboxHead.at > seen) {
+        if (belowTop && seen != null && inboxHead?.folder == "inbox" && inboxHead.at > seen) {
+            seenThrough = seen
             newMailIndex = lead // Jump past any sync notices to the first section.
         } else {
             newMailIndex = null
             seenThrough = inboxHead?.at?.let { maxOf(it, seen ?: it) }
         }
-        if (!sameList || next.isEmpty()) { gaps.clear(); return false }
+        if (!sameList || next.isEmpty()) {
+            gaps.clear()
+            return target != null
+        }
+        if (target != null) return true
         if (before == next) return false
         val spot = spot() ?: return false
         if (gaps.lastOrNull()?.let { (it.settled ?: it.spot) != spot } == true) gaps.clear()
@@ -233,11 +244,10 @@ internal class HeldPlace(private val list: LazyListState) {
     val first = head?.key
     val previous = remember { arrayOf(first) }
     SideEffect {
-        val restored = held.update(listing, items, lead, inboxHead, pastHeading)
         // Loading placeholders cannot scroll to a row on a later page.
         val returning = if (page != null) vm.takeReturnPosition() else null
-        if (returning != null) held.restore(returning, items, lead)
-        else if (!restored && previous[0] != first && !list.canScrollBackward) list.requestScrollToItem(0)
+        val restored = held.update(listing, items, lead, inboxHead, pastHeading, returning)
+        if (!restored && previous[0] != first && !list.canScrollBackward) list.requestScrollToItem(0)
         previous[0] = first
     }
     val focus = LocalFocusManager.current

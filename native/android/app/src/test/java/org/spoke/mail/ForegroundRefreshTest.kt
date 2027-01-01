@@ -5,6 +5,7 @@ import android.net.NetworkCapabilities
 import android.text.format.DateFormat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
@@ -521,6 +522,121 @@ class ForegroundRefreshTest {
         assertEquals(1, host.fake.operations("thread").size)
         assertTrue(host.fake.operations("list").isEmpty())
         resumed.cancelAndJoin()
+    }
+
+    @Test fun savedSearchBackFindsNewMailAboveTheRestoredInboxRow() = runTest {
+        for (origin in listOf(null, "work", "personal")) checkSavedSearchReturn(origin, back = true)
+    }
+
+    @Test fun savedSearchInboxCommandShowsArrivalsFromTheTop() = runTest {
+        for (origin in listOf(null, "work", "personal")) checkSavedSearchReturn(origin, back = false)
+    }
+
+    @Test fun savedSearchReturnStaysQuietWithoutArrivalsOrAtTheTop() = runTest {
+        checkSavedSearchReturn("work", back = true, arrival = false)
+        checkSavedSearchReturn(null, back = true, scrolled = false)
+    }
+
+    private suspend fun TestScope.checkSavedSearchReturn(origin: String?, back: Boolean,
+                                                         arrival: Boolean = true, scrolled: Boolean = true) {
+        val host = testHost()
+        val fake = host.withOutlookSecond()
+        val receiver = origin ?: "work"
+        val bookmark = if (receiver == "work") "personal" else "work"
+        val mail = fake.messages.first().copy(accountId = receiver, folder = "inbox", unread = true)
+        fake.messages.clear()
+        repeat(20) { i -> fake.messages += mail.copy(id = "m$i", threadId = "t$i", at = NOW - 60 - i) }
+        fake.messages += mail.copy(accountId = bookmark, id = "plan", threadId = "plan", subject = "Plan", folder = "archive")
+        host.engine.saveSearch(bookmark, "Plan", "plan")
+        val vm = Mailbox(host, host.engine, host.scope, host.settings.copy(markReadOnOpen = false), fake.accounts.toList()) {}
+        vm.choose(origin, Folder.inbox)
+        val visible = backgroundScope.launch { vm.foreground() }
+        advanceTimeBy(500); runCurrent()
+        val list = if (scrolled) LazyListState(7, 19) else LazyListState()
+        val held = HeldPlace(list)
+        // Keep one notice ahead of the section. The jump should land on the section, not the notice.
+        fun display() {
+            val rows = vm.page!!.rows
+            val keys = listOf("Today") + rows.map { it.key }
+            held.update(vm.listing, keys, 1, rows.firstOrNull()?.takeUnless { vm.searching },
+                list.firstVisibleItemIndex > 1, vm.takeReturnPosition())
+        }
+        display()
+        val anchor = vm.page!!.rows[5].key
+        vm.openSearch()
+        vm.rememberSearchPosition {
+            // No layout in this host test, so supply the visible row's key.
+            val p = held.position()
+            MailPosition(anchor.takeIf { scrolled }, p.index, p.offset, p.listing, p.seenThrough)
+        }
+        vm.run(vm.searches.single()); runCurrent()
+        list.requestScrollToItem(0); display()
+        val hit = vm.page!!.rows.single()
+        vm.open(hit); runCurrent()
+        var checked = false
+        fake.sync = { id ->
+            val deliver = id == receiver && !checked && arrival
+            if (id == receiver) checked = true
+            if (deliver) fake.deliver(mail.copy(id = "new", threadId = "arrival", at = host.now()))
+            SyncResult(false, if (deliver) 1 else 0)
+        }
+        advanceTimeBy(if (receiver == "work") 16_000 else 61_000); runCurrent()
+        assertTrue(checked)
+        assertEquals(hit.key, vm.opened)
+        assertEquals(bookmark, vm.filter)
+        assertEquals(listOf(hit.key), vm.page!!.rows.map { it.key })
+        if (back) {
+            vm.back(); runCurrent()
+            assertTrue(vm.searching)
+            assertEquals(bookmark, vm.filter)
+            vm.back()
+        } else vm.chooseFolder(Folder.inbox)
+        runCurrent(); display()
+        assertEquals(origin to Folder.inbox, vm.filter to vm.folder)
+        assertFalse(vm.searching)
+        assertNull(vm.opened)
+        assertTrue(fake.operations("remoteSearch").isEmpty())
+        val rows = vm.page!!.rows
+        if (arrival) {
+            assertEquals(ThreadKey(receiver, "arrival"), rows.first().key)
+            assertTrue(rows.first().unread)
+        }
+        if (back && scrolled) {
+            assertEquals(anchor, rows[list.firstVisibleItemIndex - 2].key)
+            assertEquals(19, list.firstVisibleItemScrollOffset)
+        } else assertEquals(0, list.firstVisibleItemIndex)
+        display()
+        if (arrival && back && scrolled) {
+            assertNotNull(held.jumpToNewMail)
+            held.jumpToNewMail!!.invoke()
+            assertEquals(1, list.firstVisibleItemIndex)
+            assertEquals(0, list.firstVisibleItemScrollOffset)
+            display()
+        }
+        assertNull(held.jumpToNewMail)
+        visible.cancelAndJoin()
+    }
+
+    @Test fun savedSearchReturnNeverTreatsUndoOrAnotherInboxAsAnArrival() = runTest {
+        val vm = open(testHost())
+        val held = HeldPlace(LazyListState(2, 10))
+        fun display(returning: MailPosition? = null) {
+            val rows = vm.page!!.rows
+            held.update(vm.listing, rows.map { it.key }, 0, rows.first(), true, returning)
+        }
+        display()
+        val original = vm.page!!.rows.first()
+        vm.act(Target.One(original.key), Mutation.archive); runCurrent()
+        display()
+        val position = held.position()
+        held.update("search", emptyList(), 1, null, false)
+        display(position)
+        vm.notice!!.perform(); runCurrent()
+        display()
+        assertEquals(original.key, vm.page!!.rows.first().key)
+        assertNull(held.jumpToNewMail)
+        held.update("other inbox", listOf(original.key), 0, original.copy(at = NOW + 1), true, position)
+        assertNull(held.jumpToNewMail)
     }
 
     @Test fun switchingAccountsDuringASyncRefreshKeepsOnlyTheNewSearchAndReader() = runTest {

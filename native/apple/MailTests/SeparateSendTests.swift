@@ -464,7 +464,11 @@ final class SeparateSendTests: XCTestCase {
         XCTAssertEqual(saved.newComposition, true)
         try await mail.present(saved)
         XCTAssertEqual(mail.editor?.isNew, true)
+        XCTAssertFalse(mail.drafts.contains { $0.id == saved.id })
         mail.closeEditor(saved.id)
+        // Closing starts a refresh. Wait for it to publish the draft before
+        // checking for idle, or the read can still own the cache at restart.
+        try await ready { mail.drafts.contains { $0.id == saved.id } }
         try await settle(mail)
         await engine.shutdown()
 

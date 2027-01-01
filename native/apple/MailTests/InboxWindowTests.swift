@@ -2358,8 +2358,17 @@ final class InboxWindowTests: XCTestCase {
         await mail.engine?.shutdown()
     }
 
-    private func splitInbox(_ mail: Workspace, report: @escaping @MainActor ([String: CGRect]) -> Void = { _ in }) -> NSWindow {
-        let host = NSHostingView(rootView: MailList().environment(mail)
+    // Measure the actual row in the clip view, independently of the lazy stack's
+    // predicted content offset and the position remembered by the workspace.
+    private struct RowMarker: NSViewRepresentable {
+        let report: (NSView) -> Void
+        func makeNSView(context: Context) -> NSView { NSView() }
+        func updateNSView(_ view: NSView, context: Context) { report(view) }
+    }
+
+    private func splitInbox(_ mail: Workspace, marker: (key: MailKey, view: AnyView)? = nil,
+                            report: @escaping @MainActor ([String: CGRect]) -> Void = { _ in }) -> NSWindow {
+        let host = NSHostingView(rootView: MailList(rowMarker: marker).environment(mail)
             .coordinateSpace(name: "contentWindow")
             .onPreferenceChange(DesktopControlBounds.self) { frames in
                 MainActor.assumeIsolated { report(frames) }
@@ -2645,11 +2654,15 @@ final class InboxWindowTests: XCTestCase {
     }
 
     func testSplitListReturnsToTheArrivalAfterSearchingOneAccount() async throws {
-        try await checkSplitArrival(anotherAtTop: true, searchBetweenJumps: true)
+        try await checkSplitArrival(anotherAtTop: true, search: .empty)
     }
 
     func testSplitListRestoresAnArrivalWhenInboxTakesTimeToLoad() async throws {
-        try await checkSplitArrival(anotherAtTop: true, searchBetweenJumps: true, waitForInbox: true)
+        try await checkSplitArrival(anotherAtTop: true, search: .delayed)
+    }
+
+    func testSplitInboxReturnsToNewMailAfterScrollingThroughSearchResults() async throws {
+        try await checkSplitArrival(anotherAtTop: true, search: .matches)
     }
 
     func testSplitInboxNeedsNoJumpWhenAllRemainingMessagesFitAfterSearch() async throws {
@@ -2717,6 +2730,27 @@ final class InboxWindowTests: XCTestCase {
         XCTAssertFalse(edge.atTop)
         edge.observe(.top)
         XCTAssertTrue(edge.atTop)
+    }
+
+    func testReturningToNewMailIgnoresProvisionalRows() {
+        var rows = staggeredMail()
+        rows[29].accountId = "studio"
+        var arrivals = InboxArrivals()
+        arrivals.update(accountId: nil, rows: rows.filter { $0.id != rows[29].id }, atTop: false)
+        arrivals.update(accountId: nil, rows: rows, atTop: false)
+        XCTAssertTrue(arrivals.contains(rows[29].id))
+
+        // The first estimate can land on either side of the saved row.
+        var edge = MailList.SplitEdge(restoring: rows[34].id)
+        edge.observe(.scrolled)
+        for index in [26, 40, 34] {
+            if edge.reached(rows[index].id, index: index) {
+                XCTAssertEqual(index, 34)
+                arrivals.reached(index)
+            }
+        }
+        XCTAssertNil(edge.restoring)
+        XCTAssertEqual(arrivals.target(visibleRows: 6)?.key, rows[29].id)
     }
 
     func testReturningRowCanArriveBeforeTheListReportsScrolling() {
@@ -2790,8 +2824,9 @@ final class InboxWindowTests: XCTestCase {
         }
     }
 
-    private func checkSplitArrival(anotherAtTop: Bool, searchBetweenJumps: Bool = false,
-                                   waitForInbox: Bool = false) async throws {
+    private enum SplitSearch { case empty, delayed, matches }
+
+    private func checkSplitArrival(anotherAtTop: Bool, search: SplitSearch? = nil) async throws {
         let mail = Workspace()
         let rows = staggeredMail()
         mail.accounts = [searchAccount("work", .gmail), searchAccount("personal", .graph)]
@@ -2799,7 +2834,9 @@ final class InboxWindowTests: XCTestCase {
         mail.loading = false
         mail.selection = rows[90].id
         var controls: [String: CGRect] = [:]
-        let window = splitInbox(mail) { controls = $0 }
+        weak var personal: NSView?
+        let marker = AnyView(RowMarker { personal = $0 })
+        let window = splitInbox(mail, marker: (rows[34].id, marker)) { controls = $0 }
         defer { window.close() }
         let host = try XCTUnwrap(window.contentView)
         try await ready(waitingFor: "the split list to show an older conversation") {
@@ -2808,6 +2845,10 @@ final class InboxWindowTests: XCTestCase {
         }
         var scroll = try XCTUnwrap(splitScroll(host))
         let previous = scroll.documentVisibleRect.minY
+        // With nothing selected, entering search won't trigger a selection change.
+        if search == .matches { mail.selection = nil }
+        let selection = search == .matches ? nil : rows[90].id
+        XCTAssertEqual(mail.selection, selection)
         mail.rows = rows
         try await ready(waitingFor: "a personal arrival in split view") {
             host.layoutSubtreeIfNeeded()
@@ -2815,33 +2856,62 @@ final class InboxWindowTests: XCTestCase {
         }
         let button = try XCTUnwrap(controls["inbox.newMail"])
         try window.clickContent(button.midX, button.midY)
-        try await ready(waitingFor: "a jump to Personal without going to the start of Work") {
+        func personalY() -> CGFloat? {
+            guard let personal, personal.window === window, let clip = personal.enclosingScrollView?.contentView,
+                  personal.bounds.height > 0 else { return nil }
+            return personal.convert(personal.bounds, to: clip).minY - clip.bounds.minY
+        }
+        func personalVisible() -> Bool { personalY().map { abs($0) <= 1 } ?? false }
+        try await ready(waitingFor: "a jump to Personal at the top of the list (row y \(String(describing: personalY())), list y \(scroll.documentVisibleRect.minY))") {
             host.layoutSubtreeIfNeeded()
             return scroll.documentVisibleRect.minY < previous / 2 && scroll.documentVisibleRect.minY > 500 &&
-                (controls["inbox.newMail"] != nil) == anotherAtTop
+                personalVisible() && (controls["inbox.newMail"] != nil) == anotherAtTop
         }
-        XCTAssertEqual(mail.selection, rows[90].id)
+        XCTAssertEqual(mail.selection, selection)
         XCTAssertTrue(mail.rows[34].unread)
-        if searchBetweenJumps {
-            try await searchBetweenArrivals(mail, in: host, removing: scroll, waitForInbox: waitForInbox)
+        if let search {
+            if search == .matches {
+                // A pasted query can replace the page without removing the scroll view.
+                mail.search("Print")
+                mail.rows = Array(rows.dropFirst(12))
+                func matchState() -> String {
+                    "y \(scroll.documentVisibleRect.minY), mounted \(scroll.window === window), new mail \(controls["inbox.newMail"] != nil)"
+                }
+                try await ready(waitingFor: "the first search match (\(matchState()))") {
+                    host.layoutSubtreeIfNeeded()
+                    return scroll.window === window && scroll.documentVisibleRect.minY <= 1 &&
+                        controls["inbox.newMail"] == nil
+                }
+                scroll.pageDown(nil)
+                try await ready(waitingFor: "a later page of search matches (\(matchState()))") {
+                    host.layoutSubtreeIfNeeded()
+                    return scroll.documentVisibleRect.minY > scroll.bounds.height * 0.8
+                }
+                mail.closeSearch()
+                mail.rows = rows
+            } else {
+                try await searchBetweenArrivals(mail, in: host, removing: scroll, waitForInbox: search == .delayed)
+            }
             func inboxState() -> String {
                 let y = splitScroll(host)?.documentVisibleRect.minY ?? -1
                 let place = mail.inboxPlace
                 let index = rows.firstIndex { $0.id == place?.key } ?? -1
                 let pending = place?.arrivals.contains(rows[0].id) == true
                 let button = controls["inbox.newMail"]?.isEmpty == false
-                return "y \(y), previous \(previous), row \(index), top \(place?.atTop == true), pending \(pending), button \(button)"
+                let measured = String(describing: personalY())
+                return "y \(y), previous \(previous), row \(index), Personal y \(measured), top \(place?.atTop == true), pending \(pending), button \(button)"
             }
             try await ready(waitingFor: "the original split inbox and its next arrival (\(inboxState()))") {
                 host.layoutSubtreeIfNeeded()
                 let y = self.splitScroll(host)?.documentVisibleRect.minY ?? 0
                 return y > 500 && y < previous / 2 && mail.inboxPlace?.key == rows[34].id &&
-                    controls["inbox.newMail"]?.isEmpty == false
+                    personalVisible() && controls["inbox.newMail"]?.isEmpty == false
             }
             scroll = try XCTUnwrap(splitScroll(host))
+            XCTAssertTrue(personalVisible())
             XCTAssertEqual(mail.inboxPlace?.key, rows[34].id)
             XCTAssertTrue(mail.inboxPlace?.arrivals.contains(rows[0].id) == true)
-            XCTAssertEqual(mail.selection, rows[90].id)
+            XCTAssertEqual(mail.selection, selection)
         }
         if anotherAtTop {
             let next = try XCTUnwrap(controls["inbox.newMail"])
@@ -2852,11 +2922,11 @@ final class InboxWindowTests: XCTestCase {
                 host.layoutSubtreeIfNeeded()
                 return scroll.documentVisibleRect.minY < 1 && controls["inbox.newMail"] == nil
             }
-            XCTAssertEqual(mail.selection, rows[90].id)
+            XCTAssertEqual(mail.selection, selection)
             XCTAssertTrue(mail.rows[0].unread)
-            if searchBetweenJumps {
+            if let search {
                 try await searchBetweenArrivals(mail, in: host, removing: scroll, afterLastJump: true,
-                                                 waitForInbox: waitForInbox)
+                                                 waitForInbox: search == .delayed)
             }
         }
     }

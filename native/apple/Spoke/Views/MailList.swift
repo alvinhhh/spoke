@@ -191,6 +191,9 @@ struct MailList: View {
     @State private var arrivals = InboxArrivals()
     @State private var quickActions = SplitActionLayout.none
     @State private var lastArchiveClick: TimeInterval?
+    #if SPOKE_TEST_HOST
+    var rowMarker: (key: MailKey, view: AnyView)?
+    #endif
     #endif
 
     var body: some View {
@@ -248,6 +251,7 @@ struct MailList: View {
             if splitEdge.reportedTop { splitPosition = first.map(InboxEntry.ID.heading) }
         }
         .onChange(of: model.selection, initial: true) {
+            splitEdge.restoring = nil
             guard let key = model.selection else {
                 splitPosition = nil
                 return
@@ -268,6 +272,7 @@ struct MailList: View {
             // SwiftUI reports the top of a new scroll view before it restores the target.
             let atTop = splitEdge.atTop
             let moved = arrivals.update(accountId: inbox.accountId, rows: inbox.rows, atTop: atTop)
+            if let target = splitEdge.restoring, moved.contains(target) { splitEdge.restoring = nil }
             if let key = splitAnchor.key, !moved.contains(key), !arrivals.contains(key),
                let index = inbox.rows.firstIndex(where: { $0.id == key }) {
                 arrivals.reached(index)
@@ -280,7 +285,7 @@ struct MailList: View {
     @ViewBuilder
     private func inboxViewport<Rows: View>(@ViewBuilder rows: () -> Rows) -> some View {
         #if os(macOS)
-        let restoring = if case .conversation(let key) = splitPosition { key != model.selection } else { false }
+        let restoring = splitEdge.restoring != nil
         let lastSelected = !restoring && model.rows.count > 1 && model.rows.last?.id == model.selection
         // Mounting a long List inside the resizable split view can reenter
         // AppKit's row delegate while it is still measuring the first page.
@@ -300,9 +305,12 @@ struct MailList: View {
         }
         if #available(macOS 15.0, *) {
             viewport.modifier(SplitScroll(target: splitPosition, lastSelected: lastSelected, more: model.more,
-                                          restoring: restoring))
+                                          restoring: $splitEdge.restoring))
         } else {
             viewport.scrollPosition(id: $splitPosition, anchor: restoring ? .top : lastSelected ? .bottom : nil)
+                .onChange(of: splitPosition) { _, current in
+                    if let key = splitEdge.restoring, current != .conversation(key) { splitEdge.restoring = nil }
+                }
         }
         #else
         List(content: rows)
@@ -358,7 +366,8 @@ struct MailList: View {
                     entryView(entry, row: page[entry.index], query: pageQuery, accountLabels: labels)
                         .onGeometryChange(for: Int?.self) { proxy in
                             let rect = proxy.frame(in: .scrollView)
-                            guard rect.minY <= 0, rect.maxY > 0, rect.height > 0 else { return nil }
+                            // The scroll view can round a row's origin to a physical pixel.
+                            guard rect.minY <= 1, rect.maxY > 1, rect.height > 0 else { return nil }
                             return Int((proxy.bounds(of: .scrollView)?.height ?? 0) / rect.height)
                         } action: { capacity in
                             if let capacity, case .conversation(let key) = entry.id, model.showingInbox {
@@ -382,22 +391,18 @@ struct MailList: View {
                 if arrivals.pending && !splitEdge.reportedTop {
                     NewMailButton {
                         guard let next = arrivals.target(visibleRows: splitAnchor.visibleRows) else { return }
-                        splitEdge.restoring = nil
+                        splitEdge.restoring = next.index > 0 ? next.key : nil
                         // Search can replace this list before SwiftUI reports
                         // the destination row's frame. Remember the jump now.
                         splitAnchor.key = next.key
                         if next.index > 0 { arrivals.reached(next.index) }
                         model.inboxPlace = .init(key: next.key, offset: 0, arrivals: arrivals, atTop: next.index == 0)
-                        if next.index > 0 {
-                            scroll.scrollTo(InboxEntry.ID.conversation(next.key), anchor: .top)
-                            return
-                        }
-                        let top = InboxEntry.ID.heading(next.key)
-                        if splitPosition == top {
+                        let target: InboxEntry.ID = next.index > 0 ? .conversation(next.key) : .heading(next.key)
+                        if splitPosition == target {
                             // A manual scroll can leave the last requested target unchanged.
-                            scroll.scrollTo(top, anchor: .top)
+                            scroll.scrollTo(target, anchor: .top)
                         } else {
-                            splitPosition = top
+                            splitPosition = target
                         }
                     }
                     .padding(.bottom, NewMailButton.inset)
@@ -412,8 +417,17 @@ struct MailList: View {
                 if let key = model.benchmarkVictim { scroll.scrollTo(InboxEntry.ID.conversation(key), anchor: .center) }
             }
             #endif
+            #if os(macOS)
+            .onChange(of: model.query) {
+                // A pasted query can replace the rows in one pass. Start with
+                // the first heading and leave the return to the Inbox observer.
+                guard !model.showingInbox else { return }
+                let first = model.rows.first.map { InboxEntry.ID.heading($0.id) }
+                if let first, splitPosition == first { scroll.scrollTo(first, anchor: .top) }
+                else { splitPosition = first }
+            }
+            #elseif os(iOS)
             .onChange(of: model.query) { if let key = model.rows.first?.id { scroll.scrollTo(InboxEntry.ID.conversation(key), anchor: .top) } }
-            #if os(iOS)
             .contentMargins(.bottom, MobileInboxMetrics.composeClearance, for: .scrollContent)
             .overlay(alignment: .bottom) {
                 if model.newMailAbove && !searchOpen && !model.selecting && model.marked.isEmpty {
@@ -576,6 +590,11 @@ struct MailList: View {
             activateSplitRow(row, command: $0)
         })
         .modifier(SplitInboxRowSurface(selected: selected || checked))
+        #if SPOKE_TEST_HOST
+        .background {
+            if let rowMarker, rowMarker.key == row.id { rowMarker.view.allowsHitTesting(false) }
+        }
+        #endif
         .padding(.horizontal, InboxRowInsets.splitMargin)
         #endif
         .contextMenu {
@@ -616,8 +635,9 @@ struct MailList: View {
         }
 
         mutating func reached(_ key: MailKey, index: Int) -> Bool {
-            // A short last page may not allow top alignment.
-            guard restoring == key || (!reportedTop && index > 0) else { return false }
+            // A first estimate can land on either side of the requested row.
+            // Counting it as visited would discard arrivals on the way back.
+            guard restoring == key else { return false }
             // The restored row can reach the upper edge before the stack
             // reports the scroll. Its initial position must not clear new mail.
             if index > 0 { position = .scrolled }
@@ -856,21 +876,27 @@ private struct SplitScroll: ViewModifier {
     let target: InboxEntry.ID?
     let lastSelected: Bool
     let more: Bool
-    let restoring: Bool
+    @Binding var restoring: MailKey?
     @State private var position = ScrollPosition(idType: InboxEntry.ID.self)
 
     func body(content: Content) -> some View {
         content
             .scrollPosition($position)
             .defaultScrollAnchor(lastSelected && !more ? .bottom : nil, for: .initialOffset)
-            // The lazy stack first lays out an estimate. Follow revisions to the
-            // end of the list, but leave the viewport alone after a manual scroll.
+            // The lazy stack estimates row heights before measuring the new page.
+            // Keep the requested conversation in place as those estimates change.
             .onScrollGeometryChange(for: CGFloat.self) { geometry in
                 geometry.contentSize.height - geometry.containerSize.height
-            } action: { _, _ in
-                guard lastSelected, !more, !position.isPositionedByUser,
-                      case .conversation? = target else { return }
-                position.scrollTo(edge: .bottom)
+            } action: { old, new in
+                guard !position.isPositionedByUser, let target, case .conversation(let key) = target else { return }
+                if restoring == key, abs(new - old) >= 1 {
+                    position.scrollTo(id: target, anchor: .top)
+                } else if lastSelected && !more {
+                    position.scrollTo(edge: .bottom)
+                }
+            }
+            .onChange(of: position.isPositionedByUser) { _, manual in
+                if manual { restoring = nil }
             }
             .onChange(of: target, initial: true) {
                 guard let target else {
@@ -883,8 +909,8 @@ private struct SplitScroll: ViewModifier {
                     position.scrollTo(edge: .top)
                 case .conversation where lastSelected && !more:
                     position.scrollTo(edge: .bottom)
-                case .conversation:
-                    position.scrollTo(id: target, anchor: restoring ? .top : lastSelected ? .bottom : nil)
+                case .conversation(let key):
+                    position.scrollTo(id: target, anchor: restoring == key ? .top : lastSelected ? .bottom : nil)
                 }
             }
     }

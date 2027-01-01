@@ -95,7 +95,7 @@ class DeliveryTrackingTest {
         withTimeout(20_000) {
             val sync = launch(Dispatchers.Default) { engine.sync("work", "token") }
             withContext(Dispatchers.IO) { check(syncing.await(10, TimeUnit.SECONDS)) }
-            val seen = engine.tracking.defaults(account)
+            val seen = engine.tracking.defaults(account).settings
             val change = launch(Dispatchers.Default) { engine.tracking.configure(account, seen, seen.copy(receipt = true)) }
             while (count("status") < 2) delay(5)
             engine.tracking.choose(account, engine.compose("work", Mode.new).id, seen.copy(receipt = true))
@@ -105,12 +105,60 @@ class DeliveryTrackingTest {
             assertFalse(change.isCompleted)
             release.countDown()
             sync.join(); change.join()
-            assertTrue(engine.tracking.defaults(account).receipt)
+            assertTrue(engine.tracking.defaults(account).settings.receipt)
         }
         engine.close()
     }
 
     // Settings of a mailbox
+
+    @Test fun onlyTheExactOfferFromANonSampleMailboxIsAvailable() = runTest {
+        val sample = setup()
+        sample.tracking.hostedOrigins["work"] = HOSTED_SERVICE
+        assertNull(sample.client.defaults(sample.account).hostedOrigin)
+        val it = setup(sample = false)
+        val reply = Json.encodeToJsonElement(TrackingSettings("work", false, pixel = false, receipt = false)).jsonObject
+        assertNull(it.client.defaults(it.account).hostedOrigin)
+        for (bad in listOf(JsonNull, JsonPrimitive(""), JsonPrimitive("http://spoke-open.alvinhua.ng"),
+            JsonPrimitive("$HOSTED_SERVICE.example.org"), JsonPrimitive("$HOSTED_SERVICE/"), JsonPrimitive(42))) {
+            it.fake.answers["tracking"] = JsonObject(reply + ("hostedOrigin" to bad))
+            val status = it.client.defaults(it.account)
+            assertNull(status.hostedOrigin)
+            assertNull(status.settings.origin)
+            assertFalse(status.settings.pixel)
+        }
+        it.fake.answers.clear()
+        val page = it.window(); runCurrent()
+        assertNull(page.hostedOrigin)
+        it.tracking.hostedOrigins["work"] = HOSTED_SERVICE
+        page.load(); runCurrent()
+        assertEquals(HOSTED_SERVICE, page.hostedOrigin)
+        it.tracking.hostedOrigins.clear()
+        page.load(); runCurrent()
+        assertNull(page.hostedOrigin)
+        assertTrue(it.calls("configure").isEmpty())
+    }
+
+    @Test fun serviceOfferNeverTravelsWithReceiptsDraftOptionsOrRestoredDelivery() = runTest {
+        val it = setup(sample = false)
+        val engine = it.host.engine
+        it.tracking.hostedOrigins["work"] = HOSTED_SERVICE
+        val seen = it.client.defaults(it.account).settings
+        val saved = it.client.configure(it.account, seen, seen.copy(receipt = true))
+        assertEquals(HOSTED_SERVICE, saved.hostedOrigin)
+        assertEquals(FakeTracking.Saved(receipt = true), it.tracking.defaults["work"])
+        val draft = engine.save(engine.compose("work", Mode.new).copy(subject = "Only a draft", revision = 1))
+        val expected = Json.parseToJsonElement("""{"accountId":"work","sample":false,"origin":null,"pixel":false,"receipt":true}""")
+        // Even an unexpected offer in a draft reply must stay out of its saved options.
+        it.fake.answers["tracking"] = JsonObject(expected.jsonObject + ("hostedOrigin" to JsonPrimitive(HOSTED_SERVICE)))
+        val choice = it.client.choice(it.account, draft.id)
+        it.fake.answers.remove("tracking")
+        assertEquals(saved.settings, it.client.choose(it.account, draft.id, choice))
+        engine.discard("work", draft.id, draft.revision)
+        engine.recoverDraft(draft, it.account.email, "restore-proof", restoreDelivery = choice, undoDiscard = true)
+        assertEquals(expected, it.fake.operations("recoverDraft").single()["restoreDelivery"])
+        assertTrue(it.fake.calls.none { call -> "hostedOrigin" in call || HOSTED_SERVICE in call.toString() })
+    }
 
     @Test fun sampleOpensUseConfirmedLocalConfigurationAndKeepReceiptsIndependent() = runTest {
         val it = setup()

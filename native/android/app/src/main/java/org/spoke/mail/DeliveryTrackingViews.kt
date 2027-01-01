@@ -10,13 +10,16 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.input.TextFieldLineLimits
 import androidx.compose.foundation.text.input.rememberTextFieldState
+import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -130,11 +133,13 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
 @Composable private fun ServiceSheet(state: MailboxTracking, close: () -> Unit) {
     val current = state.settings ?: return
     val known = current.origin
+    val hosted = state.hostedOrigin.takeIf { state.unread == null }
     val address = rememberTextFieldState(known ?: SCHEME)
     // What the switch was set to, with the address that was shown then.
     var choice by rememberSaveable { mutableStateOf<Pair<String, Boolean>?>(null) }
     var leaving by remember { mutableStateOf(false) }
     val typed = address.text.trim().toString()
+    val usingSpoke = typed == hosted
     val ready = state.saving == null
     val filled = typed.isNotEmpty() && typed != SCHEME
     // Off unless it was chosen for exactly this address. Only the saved service starts with what it has.
@@ -142,13 +147,27 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
     Sheet(close, "Image service") {
         Column(Modifier.widthIn(max = 420.dp).fillMaxWidth().padding(horizontal = Edge), Arrangement.spacedBy(12.dp)) {
             Heading(state.account.email)
-            Text("Tracking image loads needs a service that you run or trust. Spoke does not include one.")
+            if (hosted != null && !usingSpoke) {
+                val focus = LocalFocusManager.current
+                TextButton(onClick = {
+                    focus.clearFocus()
+                    address.setTextAndPlaceCursorAtEnd(hosted)
+                    choice = hosted to false
+                    state.forgetProblem()
+                }, Flush.heightIn(min = 48.dp), ready) { Text("Use Spoke") }
+            }
             OutlinedTextField(address, Modifier.fillMaxWidth(), enabled = ready, label = { Text("Service address") },
-                supportingText = { Text("HTTPS, without a path") }, lineLimits = TextFieldLineLimits.SingleLine,
-                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Uri))
+                supportingText = if (usingSpoke) null else ({ Text("HTTPS, without a path") }),
+                lineLimits = if (usingSpoke) TextFieldLineLimits.MultiLine(maxHeightInLines = 4) else TextFieldLineLimits.SingleLine,
+                keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Uri, imeAction = ImeAction.Done))
             TrackingSwitch("Track image loads in new messages", pixel, ready && filled, inset = 0.dp) { choice = typed to it }
-            TrackingNote("The service can see when an image is requested and from which network address, including requests from this device. " +
-                "Spoke sends it no account, message text or recipient address.")
+            if (usingSpoke) {
+                TrackingNote("Spoke’s image service receives a random ID, load times and a client type such as phone or proxy. " +
+                    "It sees each request’s network address. New image links last up to 365 days.")
+            } else {
+                TrackingNote("The service can see when an image is requested and from which network address, including requests from this device. " +
+                    "Spoke sends it no account, message text or recipient address.")
+            }
             if (known != null) TrackingNote("A changed address starts with tracking off, and messages waiting to be sent go out without an image.")
             val live = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
             if (state.slow) TrackingNote("Saving…", live)
@@ -161,7 +180,7 @@ private fun serviceName(origin: String) = origin.removePrefix(SCHEME)
         }
     }
     if (leaving && known != null) Confirm("Disconnect ${serviceName(known)}?",
-        "New messages and messages waiting to be sent go out without an image. Images in mail you already sent stay active for up to 14 days. " +
+        "New messages and messages waiting to be sent go out without an image. Images in mail you already sent stay active until they expire. " +
             "You can still stop them under Tracked messages.", "Disconnect", { leaving = false }) { state.disconnect(close) }
 }
 

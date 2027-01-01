@@ -60,7 +60,9 @@ class DeliveryTrackingScreenTest {
     }
 
     @Test fun samplesUseOneToggleWithoutAServiceFormAndKeepReceiptsIndependent() {
+        tracking.hostedOrigins["work"] = HOSTED_SERVICE
         start(); open("Nothing tracked")
+        gone("Use Spoke")
         switch("Show sample opens").assertIsOff().assertHeightIsAtLeast(48.dp)
         gone("Image service"); gone("Service address"); gone("Connect"); gone("Tracked messages")
         switch("Request read receipts").performClick().assertIsOn()
@@ -82,6 +84,7 @@ class DeliveryTrackingScreenTest {
         shown("New messages from alex@northwind.example")
         gone("Track image loads")
         button("Image service").assert(hasText("Not set up")).performClick()
+        gone("Use Spoke")
         // Who learns what is said before anything is stored.
         shown("The service can see when an image is requested")
         // There is no address to choose it for yet.
@@ -106,6 +109,56 @@ class DeliveryTrackingScreenTest {
         reach("Results change only when you check them.")
         back()
         line("Image loads and read receipts").assertIsDisplayed()
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    @Test fun spokeFillsOnlyTheAddressAndNeedsBothAnImageChoiceAndConfirmation() {
+        RuntimeEnvironment.setFontScale(2f)
+        tracking.hostedOrigins["work"] = HOSTED_SERVICE
+        start(sample = false); open("Nothing tracked")
+        button("Image service").performScrollTo().performClick()
+        address.assertTextContains("https://")
+        choice.assertIsOff().assertIsNotEnabled()
+        button("Connect").assertIsNotEnabled()
+        button("Use Spoke").performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp).performClick()
+        address.assertTextContains(HOSTED_SERVICE)
+        choice.performScrollTo().assertIsDisplayed().assertIsOff().performClick().assertIsOn()
+        rule.onNodeWithText("random ID", substring = true).performScrollTo().assertIsDisplayed()
+            .assert(hasText("load times", substring = true) and hasText("client type such as phone or proxy", substring = true)
+                and hasText("network address", substring = true) and hasText("365 days", substring = true))
+        button("Cancel").performScrollTo().performClick()
+        assertTrue(asked("configure").isEmpty())
+        button("Image service").assert(hasText("Not set up")).performClick()
+        button("Use Spoke").performScrollTo().performClick()
+        choice.performScrollTo().assertIsOff().performClick()
+        assertTrue(asked("configure").isEmpty())
+        button("Connect").performScrollTo().assertIsDisplayed().performClick()
+        assertEquals(Json.parseToJsonElement("""{"op":"tracking","accountId":"work","action":"configure",
+            "origin":"$HOSTED_SERVICE","pixel":true,"receipt":false,"confirmed":true}"""), asked("configure").single())
+        switch("Track image loads").assertIsOn()
+        switch("Request read receipts").assertIsOff()
+        assertTrue(asked("refresh").isEmpty() && asked("revoke").isEmpty())
+        assertTrue(fake.operations("openActivity").none { it["refresh"] == JsonPrimitive(true) })
+    }
+
+    @Test fun switchingToSpokeKeepsReceiptsAndRevokesOldImagesAtTheirOriginalService() {
+        tracking.hostedOrigins["work"] = HOSTED_SERVICE
+        tracking.connect("work", receipt = true)
+        val old = tracking.image("a", "Proofs")
+        tracking.images["work"] = listOf(old)
+        start(sample = false); open("Image loads and read receipts"); tap("Image service")
+        choice.assertIsOn()
+        button("Use Spoke").performClick()
+        choice.assertIsOff()
+        address.assertTextContains(HOSTED_SERVICE)
+        assertTrue(asked("configure").isEmpty())
+        button("Save").performScrollTo().performClick()
+        assertEquals(FakeTracking.Saved(HOSTED_SERVICE, receipt = true), tracking.defaults["work"])
+        switch("Track image loads").assertIsOff()
+        switch("Request read receipts").assertIsOn()
+        reach("Stop tracking"); tap("Stop tracking"); confirm("Stop tracking")
+        assertEquals(JsonPrimitive(old.origin), asked("revoke").single()["origin"])
+        assertTrue(asked("refresh").isEmpty())
     }
 
     @Test fun trackingChosenForAnAddressDoesNotCarryOverToAnother() {
@@ -186,7 +239,7 @@ class DeliveryTrackingScreenTest {
         start(sample = false); open("Image loads and read receipts"); tap("Image service")
         button("Disconnect").performScrollTo().performClick()
         shown("Disconnect images.example.org?")
-        shown("Images in mail you already sent stay active for up to 14 days.")
+        shown("Images in mail you already sent stay active until they expire.")
         assertTrue(asked("configure").isEmpty())
         confirm("Disconnect")
         assertEquals(JsonNull, asked("configure").single()["origin"])

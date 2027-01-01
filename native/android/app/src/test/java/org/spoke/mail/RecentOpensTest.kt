@@ -35,6 +35,27 @@ class RecentOpensTest {
         } finally { engine.close() }
     }
 
+    @Test fun optionalSourceUsesOnlyRecognizedCategoriesAndKeepsOlderLoads() = runTest {
+        val host = testHost()
+        val wire = Json.encodeToJsonElement(row()).jsonObject
+        val expected = mapOf(
+            "phone" to "Possibly a phone", "tablet" to "Possibly a tablet", "computer" to "Possibly a computer",
+            "proxy" to "Possibly an image proxy", "scanner" to "Possibly a scanner", "agent" to "Possibly an AI agent",
+        )
+        for (value in expected.keys + listOf("unknown", "Example Client/9.0", null)) {
+            val reply = JsonObject(wire + ("lastLoadSource" to JsonPrimitive(value)))
+            host.fake.answers["openActivity"] = buildJsonObject {
+                put("accountId", "work"); put("enabled", true); put("partial", false)
+                putJsonArray("rows") { add(reply) }
+            }
+            val load = host.engine.openActivity("work").rows.single()
+            assertEquals(expected[value], load.lastLoadSource?.note)
+            assertEquals(row(), load.copy(lastLoadSource = null))
+        }
+        assertNull(Json.decodeFromJsonElement<OpenActivityRow>(wire).lastLoadSource)
+        host.engine.close()
+    }
+
     @Test fun mismatchedResponseScopesAndRowsAreRejected() = runTest {
         val host = testHost()
         for (answer in listOf(OpenActivity(null, true, false, emptyList()), OpenActivity("work", true, false, listOf(row("home"))))) {

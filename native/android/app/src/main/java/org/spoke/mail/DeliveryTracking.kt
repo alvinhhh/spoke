@@ -78,38 +78,49 @@ internal class DeliveryTracking(private val engine: Engine) {
     }
     private val changing = Mutex()
 
-    private suspend inline fun <reified T> ask(account: Account, command: TrackingCommand): T {
-        val answer = engine.track(account.id, command)
-        return try { wire.decodeFromJsonElement<T>(answer) } catch (_: IllegalArgumentException) { throw MailError("internal") }
-    }
-    private suspend fun settings(account: Account, command: TrackingCommand) = ask<TrackingSettings>(account, command).also {
+    private inline fun <reified T> JsonElement.decode(): T =
+        try { wire.decodeFromJsonElement<T>(this) } catch (_: IllegalArgumentException) { throw MailError("internal") }
+    private fun JsonElement.settingsFor(account: Account) = decode<TrackingSettings>().also {
         if (it.accountId != account.id || it.sample != account.sample) throw MailError("wrongAccount")
     }
 
+    /** Only mailbox replies can offer a service. Drafts and restoreDelivery carry just the chosen settings. */
+    data class Defaults(val settings: TrackingSettings, val hostedOrigin: String?)
+    private suspend fun mailbox(account: Account, command: TrackingCommand): Defaults {
+        val reply = engine.track(account.id, command)
+        val settings = reply.settingsFor(account)
+        val hosted = (reply.jsonObject["hostedOrigin"] as? JsonPrimitive)?.contentOrNull
+            ?.takeIf { !account.sample && it == "https://spoke-open.alvinhua.ng" }
+        return Defaults(settings, hosted)
+    }
+
     /** What new mail in this mailbox starts with. */
-    suspend fun defaults(account: Account) = settings(account, TrackingCommand.Status())
-    suspend fun choice(account: Account, draftId: String) = settings(account, TrackingCommand.Status(draftId))
+    suspend fun defaults(account: Account) = mailbox(account, TrackingCommand.Status())
+    suspend fun choice(account: Account, draftId: String) =
+        engine.track(account.id, TrackingCommand.Status(draftId)).settingsFor(account)
 
     /**
      * Call only for something a person just chose. [seen] is what they were looking at. If that is out of date nothing changes,
      * because an old window could otherwise bring back a service that was removed.
      */
     suspend fun configure(account: Account, seen: TrackingSettings, wanted: TrackingSettings) = changing.withLock {
-        if (defaults(account) != seen) throw MailError("conflict")
-        settings(account, TrackingCommand.Configure(wanted.origin, wanted.pixel, wanted.receipt, confirmed = true)).also {
+        if (defaults(account).settings != seen) throw MailError("conflict")
+        mailbox(account, TrackingCommand.Configure(wanted.origin, wanted.pixel, wanted.receipt, confirmed = true)).also {
             // The engine has its own way of writing an address.
-            if (it != wanted.copy(origin = it.origin) || (it.origin == null) != (wanted.origin == null)) throw MailError("internal")
+            val saved = it.settings
+            if (saved != wanted.copy(origin = saved.origin) || (saved.origin == null) != (wanted.origin == null)) throw MailError("internal")
         }
     }
 
     /** Refused with `conflict` if the mailbox has another service by now, or the draft can no longer be edited. */
     suspend fun choose(account: Account, draftId: String, wanted: TrackingSettings) =
-        settings(account, TrackingCommand.Choose(draftId, wanted.origin, wanted.pixel, wanted.receipt)).also {
+        engine.track(account.id, TrackingCommand.Choose(draftId, wanted.origin, wanted.pixel, wanted.receipt)).settingsFor(account).also {
             if (it != wanted) throw MailError("internal")
         }
 
     /** What this device has recorded, newest first and a [PAGE] at a time. Contacts no service. */
-    suspend fun images(account: Account, offset: Int = 0) = ask<List<TrackedImage>>(account, TrackingCommand.Events(offset))
+    suspend fun images(account: Account, offset: Int = 0) =
+        engine.track(account.id, TrackingCommand.Events(offset)).decode<List<TrackedImage>>()
     /** Whether mail from this mailbox can still lead to requests at an image service. */
     suspend fun anyLive(account: Account): Boolean {
         var offset = 0
@@ -127,7 +138,7 @@ internal class DeliveryTracking(private val engine: Engine) {
     private suspend fun contact(account: Account, image: TrackedImage, command: TrackingCommand): TrackedImage {
         // Nothing in sample mail may lead to a request.
         if (account.sample) throw MailError("denied")
-        return ask<TrackedImage>(account, command).also {
+        return engine.track(account.id, command).decode<TrackedImage>().also {
             if (it.eventId != image.eventId || it.origin != image.origin) throw MailError("internal")
         }
     }
@@ -194,7 +205,7 @@ internal class DraftTracking(
         try {
             val saved = try { client.choose(account, draftId, wanted) } catch (e: MailError) {
                 if (e.code != "conflict") throw e
-                val now = client.defaults(account)
+                val now = client.defaults(account).settings
                 if (now.origin == wanted.origin) throw e
                 // Never track through a service that was not on screen.
                 client.choose(account, draftId, wanted.copy(origin = now.origin, pixel = false))
@@ -223,7 +234,9 @@ internal class MailboxTracking(
     class Failure(val code: String, val stop: Boolean)
 
     /** What the engine last said. */
-    var settings by mutableStateOf<TrackingSettings?>(null); private set
+    private var defaults by mutableStateOf<DeliveryTracking.Defaults?>(null)
+    val settings get() = defaults?.settings
+    val hostedOrigin get() = defaults?.hostedOrigin
     /** What is being stored, to show in place of [settings]. */
     var saving by mutableStateOf<TrackingSettings?>(null); private set
     /** Set when storing takes noticeably long. The engine finishes a sync first. */
@@ -252,7 +265,7 @@ internal class MailboxTracking(
         reader = scope.launch {
             unread = attempt {
                 val previous = settings
-                settings = client.defaults(account)
+                defaults = client.defaults(account)
                 if (previous != null && previous != settings) settingsChanged()
             }
             unlisted = attempt { list() }
@@ -299,7 +312,7 @@ internal class MailboxTracking(
         // A choice that was made is stored even if the window closes.
         host.scope.launch {
             val timer = launch { delay(400); slow = true }
-            try { settings = client.configure(account, seen, wanted); settingsChanged(); done() }
+            try { defaults = client.configure(account, seen, wanted); settingsChanged(); done() }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { unsaved = e.code }
             finally { timer.cancel(); slow = false; saving = null; load() }

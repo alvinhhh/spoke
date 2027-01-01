@@ -2,11 +2,14 @@ package org.spoke.mail
 
 import kotlinx.serialization.json.*
 
+internal const val HOSTED_SERVICE = "https://spoke-open.alvinhua.ng"
+
 /** The engine's tracking command in memory. It follows docs/tracking.md. A service only exists as far as a test scripts it. */
 internal class FakeTracking(private val engine: FakeEngine) {
     data class Saved(val origin: String? = null, val pixel: Boolean = false, val receipt: Boolean = false)
 
     val defaults = mutableMapOf<String, Saved>()
+    val hostedOrigins = mutableMapOf<String, String>()
     /** The service and the receipt request chosen for a draft, by account and draft. */
     val choices = mutableMapOf<Pair<String, String>, Pair<String?, Boolean>>()
     /** What each queued message was captured with. */
@@ -54,7 +57,11 @@ internal class FakeTracking(private val engine: FakeEngine) {
         if (!known.containsAll(request.keys - setOf("op", "accountId", "action"))) throw MailError("invalid")
         val account = engine.accounts.find { it.id == request.text("accountId") } ?: throw MailError("unavailable")
         val id = account.id
-        fun settings(draft: String? = null) = codec.encodeToJsonElement(resolve(id, draft).run { TrackingSettings(id, account.sample, origin, pixel, receipt) })
+        fun settings(draft: String? = null): JsonElement {
+            val reply = codec.encodeToJsonElement(resolve(id, draft).run { TrackingSettings(id, account.sample, origin, pixel, receipt) })
+            val offer = hostedOrigins[id]?.takeIf { draft == null } ?: return reply
+            return JsonObject(reply.jsonObject + ("hostedOrigin" to JsonPrimitive(offer)))
+        }
         return when (action) {
             "status" -> { if (request.maybe("draftId") in gone) throw MailError("unavailable"); settings(request.maybe("draftId")) }
             "configure" -> {

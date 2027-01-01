@@ -2,11 +2,33 @@ package org.spoke.mail
 
 import androidx.compose.runtime.*
 import kotlinx.coroutines.*
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
+import kotlinx.serialization.encoding.Decoder
+import kotlinx.serialization.encoding.Encoder
+
+/** A hint about the client that fetched the image. An unfamiliar category must not hide the load or become UI text. */
+@Serializable(with = ImageLoadSource.Wire::class)
+internal enum class ImageLoadSource(val note: String?) {
+    unknown(null), phone("Possibly a phone"), tablet("Possibly a tablet"), computer("Possibly a computer"),
+    proxy("Possibly an image proxy"), scanner("Possibly a scanner"), agent("Possibly an AI agent");
+
+    object Wire : KSerializer<ImageLoadSource> {
+        override val descriptor = PrimitiveSerialDescriptor("ImageLoadSource", PrimitiveKind.STRING)
+        override fun serialize(encoder: Encoder, value: ImageLoadSource) = encoder.encodeString(value.name)
+        override fun deserialize(decoder: Decoder): ImageLoadSource {
+            val name = decoder.decodeString()
+            return entries.firstOrNull { it.name == name } ?: unknown
+        }
+    }
+}
 
 @Serializable internal data class OpenActivityRow(
     val accountId: String, val eventId: String, val recipient: String?, val recipientCount: Int,
     val subject: String, val firstLoadAt: Long, val lastLoadAt: Long, val sample: Boolean, val threadId: String? = null,
+    val lastLoadSource: ImageLoadSource? = null,
 ) {
     init {
         require(accountId.isNotBlank() && eventId.isNotBlank() && recipientCount >= 0)

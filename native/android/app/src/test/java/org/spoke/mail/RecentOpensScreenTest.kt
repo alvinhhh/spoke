@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.unit.dp
@@ -94,6 +95,28 @@ class RecentOpensScreenTest {
         button("Contact").performClick()
         button("Opens").performClick()
         assertEquals(3, refreshed().size)
+    }
+
+    @Config(qualifiers = "w320dp-h640dp-mdpi")
+    @Test fun latestSourceFollowsRefreshAndKeepsTheFullSpokenTimeAtLargeText() {
+        RuntimeEnvironment.setFontScale(2f)
+        start()
+        rule.onNodeWithContentDescription("More").performClick()
+        button("Recent opens").performClick()
+        val latest = rule.onNodeWithText("Latest image load", substring = true, useUnmergedTree = true)
+        val time = latest.fetchSemanticsNode().config[SemanticsProperties.ContentDescription].single()
+        fun refresh(source: ImageLoadSource) {
+            fake.openActivity.rows[0] = fake.openActivity.rows.single().copy(lastLoadSource = source)
+            rule.onNodeWithContentDescription("Refresh recent opens").performScrollTo().performClick()
+        }
+        refresh(ImageLoadSource.agent)
+        latest.performScrollTo().assertIsDisplayed().assert(hasText("Possibly an AI agent", substring = true))
+            .assertContentDescriptionEquals("$time. Possibly an AI agent")
+        rule.onNodeWithContentDescription("Show image load details").performScrollTo().performClick()
+        rule.onNodeWithText("First image load", substring = true, useUnmergedTree = true)
+            .performScrollTo().assertIsDisplayed().assert(!hasText("Possibly", substring = true))
+        refresh(ImageLoadSource.unknown)
+        latest.assertContentDescriptionEquals(time).assert(!hasText("Possibly", substring = true))
     }
 
     @Test fun phoneMenuOpensTheSameHistoryAndDismissesWithoutChangingTheMailbox() {

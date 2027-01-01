@@ -69,6 +69,7 @@ import androidx.compose.ui.unit.dp
     val type = MaterialTheme.typography
     val quiet = MaterialTheme.colorScheme.onSurfaceVariant
     val last = clock.sent(row.lastLoadAt, vm.minute)
+    val source = row.lastLoadSource?.note
     val linked = !row.threadId.isNullOrBlank()
     Column(Modifier.fillMaxWidth().clickable(role = Role.Button,
         onClickLabel = if (linked) "Open conversation" else if (details) "Hide image load details" else "Show image load details",
@@ -89,8 +90,9 @@ import androidx.compose.ui.unit.dp
         }
         Text(row.subject.ifBlank { "No subject" }, style = type.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
         HStack(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("Latest image load $last", Modifier.weight(1f).semantics { contentDescription = "Latest image load ${clock.full(row.lastLoadAt)}" },
-                color = quiet, style = type.bodySmall)
+            Text("Latest image load $last" + source?.let { "\n$it" }.orEmpty(), Modifier.weight(1f).semantics {
+                contentDescription = "Latest image load ${clock.full(row.lastLoadAt)}" + source?.let { ". $it" }.orEmpty()
+            }, color = quiet, style = type.bodySmall)
             IconTarget(if (details) Icons.Outlined.KeyboardArrowUp else Icons.Outlined.KeyboardArrowDown,
                 if (details) "Hide image load details" else "Show image load details") { details = !details }
         }

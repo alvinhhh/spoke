@@ -112,7 +112,7 @@ struct MailboxSidebar: View {
                 if moreExpanded || model.folderBadges.outbox > 0 || model.sheet == .outbox { outbox }
                 if moreExpanded || isCurrent(.trash) { mailbox(.trash) }
             }
-            if !model.savedSearches.isEmpty {
+            if !model.savedSearches.isEmpty || model.savedSearchNeedsRefresh {
                 if rail { savedMenu } else { saved }
             }
         }
@@ -231,14 +231,12 @@ struct MailboxSidebar: View {
     // MARK: Saved searches
 
     private var savedMenu: some View {
-        let names = model.savedSearches.keys.sorted()
-        let current = names.first { isSavedSearch(model.savedSearches[$0] ?? "") }
+        let current = model.savedSearches.first { isSavedSearch($0) }.map { model.savedSearchTitle($0) }
         return Menu {
-            ForEach(names, id: \.self) { name in
-                let filter = model.savedSearches[name] ?? ""
-                Toggle(isOn: Binding(get: { isSavedSearch(filter) }, set: { if $0 { openSavedSearch(filter) } })) {
-                    Text(verbatim: name)
-                }
+            ForEach(model.savedSearches) { search in
+                Toggle(isOn: Binding(get: { isSavedSearch(search) }, set: { if $0 { openSavedSearch(search) } })) {
+                    Text(verbatim: model.savedSearchTitle(search))
+                }.disabled(model.savedSearchNeedsRefresh)
             }
             Divider()
             Button("Edit saved searches…") { model.sheet = .saved }
@@ -252,14 +250,15 @@ struct MailboxSidebar: View {
         .accessibilityIdentifier("sidebar.saved")
     }
 
-    private func isSavedSearch(_ filter: String) -> Bool {
-        !model.inDrafts && !filter.isEmpty && model.folder == .all && model.query == filter
+    private func isSavedSearch(_ search: SavedSearch) -> Bool {
+        !model.inDrafts && model.folder == .all && model.query == search.query
+            && (search.accountId == model.accountId || model.accounts.count == 1)
     }
 
-    private func openSavedSearch(_ filter: String) {
+    private func openSavedSearch(_ search: SavedSearch) {
         endSearchEditing()
         if model.sheet == .drafts { model.sheet = nil }
-        model.openSavedSearch(filter)
+        model.openSavedSearch(search)
     }
 
     private var saved: some View {
@@ -277,11 +276,15 @@ struct MailboxSidebar: View {
                 .help("Edit saved searches").accessibilityLabel("Edit saved searches")
             }
             .padding(.leading, 8).padding(.trailing, 2)
-            ForEach(model.savedSearches.keys.sorted(), id: \.self) { name in
-                let filter = model.savedSearches[name] ?? ""
-                row(name, icon: isLabel(filter) ? "tag" : "bookmark", selected: isSavedSearch(filter), help: filter) {
-                    openSavedSearch(filter)
-                }
+            ForEach(model.savedSearches) { search in
+                let title = model.savedSearchTitle(search)
+                row(title, icon: isLabel(search.query) ? "tag" : "bookmark",
+                    selected: isSavedSearch(search), help: "\(title)\n\(search.query)") {
+                    openSavedSearch(search)
+                }.disabled(model.savedSearchNeedsRefresh)
+            }
+            if model.savedSearchNeedsRefresh {
+                Button("Retry saved searches") { Task { await model.reloadSavedSearches() } }
             }
         }
     }

@@ -66,3 +66,34 @@ fn same_name_different_queries_stay_separate_across_edits() {
     change(all, "quote", true).unwrap();
     assert_eq!(read(), json!([]));
 }
+
+#[test]
+fn overview_includes_mailbox_choices_only_on_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = Engine::open(dir.path(), &[42; 32]).unwrap();
+    let run = |input| call(&app, input).unwrap();
+    run(json!({"op":"sample"}));
+    for id in ["personal", "work"] {
+        run(json!({"op":"saveSearch","accountId":id,"name":"Invoices","query":"invoice"}));
+    }
+    run(json!({"op":"saveSearch","accountId":"work","name":"Quotes","query":"quote"}));
+
+    let legacy = run(json!({"op":"mailboxOverview"}));
+    assert_eq!(legacy["searches"], json!({}));
+    assert!(legacy.get("savedSearches").is_none());
+    let both = run(json!({"op":"mailboxOverview","includeSavedSearches":true}));
+    let choices = run(json!({"op":"savedSearches"}));
+    assert_eq!(both["savedSearches"], choices);
+    assert_eq!(both["searches"], json!({}));
+    for id in ["personal", "work"] {
+        let args = json!({"op":"mailboxOverview","includeSavedSearches":true,"accountId":id});
+        let scoped = run(args);
+        let before = run(json!({"op":"mailboxOverview","accountId":id}));
+        assert_eq!(scoped["searches"], before["searches"]);
+        assert!(before.get("savedSearches").is_none());
+        assert_eq!(
+            scoped["savedSearches"],
+            run(json!({"op":"savedSearches","accountId":id}))
+        );
+    }
+}

@@ -746,7 +746,7 @@ struct DesktopMail: View {
             }
             if hasSearch && !model.accounts.isEmpty { searchAccount }
             if !model.query.isEmpty || model.filteringSearch {
-                if model.accountId != nil && !model.query.isEmpty {
+                if !model.query.isEmpty {
                     Button { model.sheet = .saved } label: { Image(systemName: "bookmark") }
                         .buttonStyle(.plain).accessibilityLabel("Save search")
                 }

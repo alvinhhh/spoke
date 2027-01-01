@@ -426,11 +426,37 @@ struct FolderBadges: Decodable, Equatable, Sendable {
     static let empty = FolderBadges(drafts: 0, outbox: 0, blocked: false)
 }
 
+// Retain identity across identical reads. A button from an old account list
+// must not open or remove a newly connected mailbox's search.
+final class SavedSearch: Decodable, Sendable, Identifiable, Equatable {
+    let name, query: String
+    let accountIds: [String]
+    var accountId: String? { accountIds.count == 1 ? accountIds[0] : nil }
+
+    static func validate(_ rows: [SavedSearch], allowed: Set<String>) throws {
+        var seen: [Data: Set<String>] = [:]
+        for row in rows {
+            let owners = Set(row.accountIds)
+            let key = Data(row.name.utf8)
+            guard !owners.isEmpty, owners.count == row.accountIds.count,
+                  owners == allowed || (owners.count == 1 && owners.isSubset(of: allowed)),
+                  seen[key, default: []].isDisjoint(with: owners) else { throw MailFailure(code: "wrongAccount") }
+            seen[key, default: []].formUnion(owners)
+        }
+    }
+
+    static func == (lhs: SavedSearch, rhs: SavedSearch) -> Bool {
+        lhs.accountIds == rhs.accountIds && lhs.name.utf8.elementsEqual(rhs.name.utf8)
+            && lhs.query.utf8.elementsEqual(rhs.query.utf8)
+    }
+}
+
 struct MailboxOverview: Decodable, Sendable {
     let drafts: DraftPage
     let outbox: [MailQueue]
     let delivery: [String: DeliveryIssues]
     let searches: [String: String]
+    var savedSearches: [SavedSearch]? = nil
 
     func validate(scope: String?, accounts: [String], previews: Bool) throws {
         let allowed = Set(scope.map { [$0] } ?? accounts)
@@ -442,6 +468,7 @@ struct MailboxOverview: Decodable, Sendable {
               }),
               outbox.allSatisfy({ allowed.contains($0.accountId) }),
               scope != nil || searches.isEmpty else { throw MailFailure(code: "wrongAccount") }
+        try SavedSearch.validate(savedSearches ?? [], allowed: allowed)
     }
 }
 
@@ -880,6 +907,7 @@ struct MailRequest: Encodable, Sendable {
     var index, limit, offset: Int?
     var fileVersion: String?
     var includePreview: Bool?
+    var includeSavedSearches: Bool?
     var keys: [MailKey]?
     var messages: [ViewedMessage]?
     var action: MailAction?
@@ -910,6 +938,8 @@ struct MailRequest: Encodable, Sendable {
     /// Only for `queue` or `queueAndDone`, after the user chose to send a missing draft.
     var acknowledgeMissing: Bool?
     var undoSeconds: Int?
+    var accountIds: [String]?
+    var remove: Bool?
 }
 struct MailFailure: LocalizedError, Equatable, Sendable {
     let code: String

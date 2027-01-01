@@ -39,6 +39,23 @@ pub(super) struct Overview {
     delivery: BTreeMap<String, DeliveryIssues>,
     outbox: Vec<Outbox>,
     searches: BTreeMap<String, String>,
+    #[serde(rename = "savedSearches", skip_serializing_if = "Option::is_none")]
+    saved_searches: Option<Vec<saved_searches::SavedSearch>>,
+}
+
+impl Overview {
+    pub(super) fn include_saved_searches(
+        &mut self,
+        state: &State,
+        account: Option<&str>,
+        cancel: &Cancel,
+    ) -> Result<()> {
+        self.saved_searches = Some(match account {
+            Some(id) => saved_searches::rows(vec![(id, self.searches.clone())]),
+            None => state.saved_searches(None, cancel)?,
+        });
+        Ok(())
+    }
 }
 
 impl DraftPage {
@@ -154,6 +171,7 @@ impl State {
             delivery,
             outbox,
             searches,
+            saved_searches: None,
         })
     }
 }

@@ -5426,6 +5426,70 @@ final class InboxWindowTests: XCTestCase {
         window.sendEvent(event)
     }
 
+    func testOpeningSavedSearchDoesNotSendItsTermsToAnotherMailbox() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        try await engine.perform(.init(op: "saveSearch", accountId: "work", query: "800", name: "Invoices"))
+        try await engine.perform(.init(op: "saveSearch", accountId: "personal", query: "renewal", name: "Invoices"))
+        var calls: [String] = []
+        mail.readProviderPage = { account, _, request in
+            calls.append(account.id)
+            XCTAssertEqual(request.query, "800")
+            throw MailFailure(code: "offline")
+        }
+        mail.accounts = [searchAccount("work", .graph), searchAccount("personal", .gmail)]
+        try await mail.loadSideLists()
+        let choice = try XCTUnwrap(mail.savedSearches.first { $0.accountId == "work" })
+        let before = mail.selection
+        try await mail.loadSideLists()
+        mail.openSavedSearch(choice)
+        try await ready { !mail.fetching && !mail.rows.isEmpty }
+        XCTAssertEqual(mail.accountId, "work")
+        XCTAssertEqual(mail.query, "800")
+        XCTAssertEqual(mail.onlineControls, [.search])
+        XCTAssertTrue(calls.isEmpty)
+        mail.remoteSearch()
+        try await ready { mail.providerSearch == .interrupted }
+        XCTAssertEqual(calls, ["work"])
+        mail.closeSearch()
+        try await ready { !mail.fetching && mail.selection == before }
+        XCTAssertEqual(mail.folder, .inbox)
+        XCTAssertNil(mail.accountId)
+        XCTAssertTrue(mail.query.isEmpty)
+        await engine.shutdown()
+    }
+
+    func testSavedSearchRejectsAConflictAndATapFromAnOldMailbox() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let mail = try await sample(directory)
+        let engine = try XCTUnwrap(mail.engine)
+        try await engine.perform(.init(op: "saveSearch", accountId: "work", query: "800", name: "Invoices"))
+        try await mail.loadSideLists()
+        let stale = try XCTUnwrap(mail.savedSearches.first)
+        try await engine.perform(.init(op: "saveSearch", accountId: "work", query: "Maya", name: "Invoices"))
+        do {
+            _ = try await mail.removeSavedSearch(stale)
+            XCTFail("An old button removed a replacement")
+        } catch let failure as MailFailure { XCTAssertEqual(failure.code, "conflict") }
+        XCTAssertEqual(mail.savedSearches.map(\.query), ["Maya"])
+        do {
+            try await mail.saveSearch(name: "Invoices", filter: "800", revision: mail.savedSearchRevision)
+            XCTFail("A different query replaced a saved search")
+        } catch let failure as MailFailure { XCTAssertEqual(failure.code, "conflict") }
+        XCTAssertEqual(mail.savedSearches.map(\.accountIds), [["work"]])
+        let choice = try XCTUnwrap(mail.savedSearches.first)
+        mail.accounts[0] = searchAccount("work", .graph)
+        XCTAssertTrue(mail.savedSearches.isEmpty)
+        try await mail.loadSideLists()
+        mail.openSavedSearch(choice)
+        XCTAssertTrue(mail.query.isEmpty)
+        XCTAssertNil(mail.accountId)
+        await engine.shutdown()
+    }
+
     func testSearchAccountPickerPreservesTheQueryAndWaitsForAnExplicitOnlineSearch() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }

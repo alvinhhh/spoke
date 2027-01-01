@@ -99,7 +99,7 @@ struct MobileInboxHeader: View {
                     .onSubmit { search = false }
                 if !model.accounts.isEmpty {
                     HStack(spacing: 0) {
-                        if model.accountId != nil && !model.query.isEmpty {
+                        if !model.query.isEmpty {
                             Button { model.sheet = .saved } label: { Image(systemName: "bookmark").touchTarget() }
                                 .buttonStyle(.plain).accessibilityLabel("Save search")
                         }
@@ -316,7 +316,7 @@ private struct MobileInboxTitle: View {
                 Button("Refresh") { model.reload(); model.refresh() }
                 Menu("Message preview") { PreviewLengthPicker().pickerStyle(.inline) }
                 Button("Commands") { model.sheet = .commands }
-                if model.accountId != nil { Button("Saved searches") { model.sheet = .saved } }
+                Button("Saved searches") { model.sheet = .saved }
                 Button("Settings") { model.sheet = .options }
             } label: { Image(systemName: "ellipsis").touchTarget() }
                 .buttonStyle(.plain).accessibilityLabel("Inbox options")

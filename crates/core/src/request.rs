@@ -206,6 +206,8 @@ pub enum Request {
         account_id: Option<String>,
         draft_account_id: Option<String>,
         #[serde(default)]
+        include_saved_searches: bool,
+        #[serde(default)]
         include_preview: bool,
         limit: Option<usize>,
         offset: Option<usize>,

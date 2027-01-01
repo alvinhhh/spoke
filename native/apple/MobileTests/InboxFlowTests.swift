@@ -1786,6 +1786,220 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testSavedSearchFromAllAccountsKeepsTheOriginalInboxAndScrollPosition() async throws {
+        try await withInbox { mail, _ in
+            mail.loading = false
+            mail.showsSplitReader = true
+            let engine = try XCTUnwrap(mail.engine)
+            try await engine.perform(.init(op: "saveSearch", accountId: "work", query: "800", name: "Quotes"))
+            try await engine.perform(.init(op: "saveSearch", accountId: "personal", query: "renewal", name: "Quotes"))
+            try await mail.loadSideLists()
+            let work = try XCTUnwrap(mail.savedSearches.first { $0.accountId == "work" })
+            XCTAssertEqual(Set(mail.savedSearches.map { mail.savedSearchTitle($0) }), ["Quotes · Work", "Quotes · Personal"])
+            mail.open(quote)
+            try await settle(mail)
+            mail.firstVisible = renewal
+            mail.sheet = .saved
+            mail.openSavedSearch(work)
+            try await settle(mail)
+            XCTAssertNil(mail.sheet)
+            XCTAssertEqual(mail.query, "800")
+            XCTAssertEqual(mail.accountId, "work")
+            XCTAssertNil(mail.folderAccountId)
+            try await mail.loadSideLists()
+            XCTAssertEqual(Set(mail.savedSearches.map { mail.savedSearchTitle($0) }), ["Quotes · Work", "Quotes · Personal"])
+            XCTAssertTrue(mail.rows.contains { $0.id == quote })
+            XCTAssertTrue(mail.rows.allSatisfy { $0.accountId == "work" })
+
+            try await mail.saveSearch(name: "Offers", filter: "Maya", revision: mail.savedSearchRevision)
+            XCTAssertEqual(mail.savedSearches.first { $0.name == "Offers" }?.accountIds, ["work"])
+            mail.openSavedSearch(try XCTUnwrap(mail.savedSearches.first { $0.accountId == "personal" }))
+            try await settle(mail)
+            XCTAssertEqual(mail.query, "renewal")
+            XCTAssertEqual(mail.accountId, "personal")
+            XCTAssertEqual(mail.savedSearchScope, "All accounts")
+            XCTAssertEqual(mail.searchScope, "Personal")
+            XCTAssertTrue(mail.rows.allSatisfy { $0.accountId == "personal" })
+
+            try await engine.perform(.init(op: "editSavedSearch", query: "is:unread", name: "Unread",
+                                           accountIds: ["personal", "work"], remove: false))
+            await mail.reloadSavedSearches()
+            let all = try XCTUnwrap(mail.savedSearches.first { $0.name == "Unread" })
+            XCTAssertEqual(Set(all.accountIds), ["work", "personal"])
+            mail.openSavedSearch(all)
+            try await settle(mail)
+            XCTAssertEqual(mail.query, "is:unread")
+            XCTAssertNil(mail.accountId)
+            mail.closeSearch()
+            try await settle(mail)
+            XCTAssertNil(mail.accountId)
+            XCTAssertEqual(mail.folder, .inbox)
+            XCTAssertEqual(mail.selection, quote)
+            XCTAssertEqual(mail.restoreScroll, renewal)
+        }
+    }
+
+    func testSavedSearchCanReloadWhenTheOutboxCountFails() async throws {
+        try await withInbox { mail, _ in
+            mail.loading = false
+            try await mail.saveSearch(name: "Invoices", filter: "invoice", revision: mail.savedSearchRevision)
+            mail.search("invoice")
+            mail.chooseSearchAccount("work")
+            try await settle(mail)
+            try await mail.loadSideLists()
+            let read = mail.readSavedSearches
+            mail.readSavedSearches = { _, _ in throw MailFailure(code: "storage") }
+            await mail.reloadSavedSearches()
+            XCTAssertTrue(mail.savedSearchNeedsRefresh)
+            mail.readSavedSearches = read
+            var requested = false
+            try await mail.loadSideLists(
+                atLaunch: false, readOverview: { try await $0.call($1) }, readBadges: { _, _ in
+                    requested = true
+                    throw MailFailure(code: "storage")
+                })
+            XCTAssertTrue(requested)
+            XCTAssertFalse(mail.savedSearchNeedsRefresh)
+            XCTAssertEqual(Set(try XCTUnwrap(mail.savedSearches.first).accountIds), ["work", "personal"])
+        }
+    }
+
+    func testSavedSearchKeepsKnownRowsWhenAnEditAndReadbackFail() async throws {
+        try await withInbox { mail, _ in
+            mail.loading = false
+            let revision = mail.savedSearchRevision
+            try await mail.saveSearch(name: "Invoices", filter: "invoice", revision: revision)
+            let known = try XCTUnwrap(mail.savedSearches.first)
+            let read = mail.readSavedSearches
+            var writes = 0, reads = 0
+            mail.writeSavedSearch = { _, _ in writes += 1; throw MailFailure(code: "storage") }
+            mail.readSavedSearches = { _, _ in reads += 1; throw MailFailure(code: "storage") }
+            do {
+                try await mail.saveSearch(name: "Quotes", filter: "800", revision: revision)
+                XCTFail("The write failed")
+            } catch let failure as MailFailure { XCTAssertEqual(failure.code, "storage") }
+            XCTAssertEqual(writes, 1)
+            XCTAssertEqual(reads, 1)
+            XCTAssertEqual(mail.savedSearches, [known])
+            XCTAssertTrue(mail.savedSearchNeedsRefresh)
+            mail.openSavedSearch(known)
+            XCTAssertTrue(mail.query.isEmpty)
+            mail.readSavedSearches = read
+            await mail.reloadSavedSearches()
+            XCTAssertFalse(mail.savedSearchNeedsRefresh)
+            XCTAssertEqual(mail.savedSearches, [known])
+            XCTAssertEqual(writes, 1)
+            mail.openSavedSearch(known)
+            XCTAssertTrue(mail.query.isEmpty, "The row from the failed read is no longer current")
+            mail.openSavedSearch(try XCTUnwrap(mail.savedSearches.first))
+            try await settle(mail)
+            XCTAssertEqual(mail.query, "invoice")
+        }
+    }
+
+    func testSavedSearchRejectsMissingRepeatedAndPartialOwners() throws {
+        func validate(_ owners: [[String]]) throws {
+            let data = try JSONSerialization.data(withJSONObject: owners.map {
+                ["name": "Invoices", "query": "invoice", "accountIds": $0] as [String: Any]
+            })
+            let rows = try JSONDecoder().decode([SavedSearch].self, from: data)
+            try SavedSearch.validate(rows, allowed: ["a", "b", "c"])
+        }
+        XCTAssertNoThrow(try validate([["a"], ["b"]]))
+        XCTAssertNoThrow(try validate([["a", "b", "c"]]))
+        for owners in [[[]], [["a", "a"]], [["a"], ["a"]], [["a", "b"]], [["d"]], [["a", "b", "c"], ["a"]]] {
+            XCTAssertThrowsError(try validate(owners))
+        }
+    }
+
+    func testUndoRestoresOnlyMissingCopiesAfterAPartialRemoval() async throws {
+        try await withInbox { mail, _ in
+            mail.loading = false
+            try await mail.saveSearch(name: "Invoices", filter: "invoice", revision: mail.savedSearchRevision)
+            let shared = try XCTUnwrap(mail.savedSearches.first)
+            let write = mail.writeSavedSearch
+            mail.writeSavedSearch = { engine, request in
+                XCTAssertEqual(Set(request.accountIds ?? []), ["work", "personal"])
+                XCTAssertEqual(request.remove, true)
+                try await engine.perform(.init(op: "editSavedSearch", query: request.query, name: request.name,
+                                               accountIds: ["personal"], remove: true))
+                throw MailFailure(code: "storage")
+            }
+            let undo = try? await mail.removeSavedSearch(shared)
+            XCTAssertEqual(mail.savedSearches.map(\.accountIds), [["work"]])
+            mail.writeSavedSearch = write
+            let recovery = try XCTUnwrap(undo)
+            XCTAssertEqual(recovery.result, .partial)
+            try await mail.restoreSavedSearch(recovery)
+            XCTAssertEqual(mail.savedSearches, [shared])
+        }
+    }
+
+    func testRemovalWithLostConfirmationCanBeUndoneWithoutReplacingAnotherFilter() async throws {
+        try await withInbox { mail, _ in
+            mail.loading = false
+            try await mail.saveSearch(name: "Invoices", filter: "invoice", revision: mail.savedSearchRevision)
+            let shared = try XCTUnwrap(mail.savedSearches.first)
+            let write = mail.writeSavedSearch
+            let read = mail.readSavedSearches
+            mail.writeSavedSearch = { engine, request in
+                try await write(engine, request)
+                throw MailFailure(code: "storage")
+            }
+            mail.readSavedSearches = { _, _ in throw MailFailure(code: "storage") }
+            let undo = try await mail.removeSavedSearch(shared)
+            XCTAssertEqual(undo.result, .unknown)
+            XCTAssertTrue(mail.savedSearchNeedsRefresh)
+            XCTAssertEqual(mail.savedSearches, [shared])
+            mail.readSavedSearches = read
+            mail.writeSavedSearch = write
+            await mail.reloadSavedSearches()
+            XCTAssertTrue(mail.savedSearches.isEmpty)
+            let engine = try XCTUnwrap(mail.engine)
+            try await engine.perform(.init(op: "saveSearch", accountId: "work", query: "new", name: shared.name))
+            do {
+                try await mail.restoreSavedSearch(undo)
+                XCTFail("A newer filter should block Undo")
+            } catch let failure as MailFailure { XCTAssertEqual(failure.code, "conflict") }
+            XCTAssertEqual(mail.savedSearches.map(\.query), ["new"])
+            XCTAssertEqual(mail.savedSearches.map(\.accountIds), [["work"]])
+        }
+    }
+
+    func testSavedSearchUndoUsesOnlyTheOriginalMailboxesAndRejectsStaleRows() async throws {
+        try await withInbox { mail, _ in
+            mail.loading = false
+            let revision = mail.savedSearchRevision
+            try await mail.saveSearch(name: "Invoices", filter: "invoice", revision: revision)
+            let shared = try XCTUnwrap(mail.savedSearches.first)
+            XCTAssertEqual(Set(shared.accountIds), ["work", "personal"])
+            let undo = try await mail.removeSavedSearch(shared)
+            XCTAssertTrue(mail.savedSearches.isEmpty)
+            try await mail.restoreSavedSearch(undo)
+            XCTAssertEqual(mail.savedSearches, [shared])
+            mail.openSavedSearch(shared)
+            XCTAssertTrue(mail.query.isEmpty)
+            do {
+                _ = try await mail.removeSavedSearch(shared)
+                XCTFail("A removed row referred to a new copy")
+            } catch let failure as MailFailure { XCTAssertEqual(failure.code, "conflict") }
+            let current = try XCTUnwrap(mail.savedSearches.first)
+            let second = try await mail.removeSavedSearch(current)
+            mail.navigate(.inbox, account: "work")
+            try await settle(mail)
+            do {
+                try await mail.restoreSavedSearch(second)
+                XCTFail("Restored into a different mailbox selection")
+            } catch let failure as MailFailure { XCTAssertEqual(failure.code, "wrongAccount") }
+            do {
+                try await mail.saveSearch(name: "New", filter: "800", revision: revision)
+                XCTFail("An old form saved into the new account")
+            } catch let failure as MailFailure { XCTAssertEqual(failure.code, "wrongAccount") }
+            try await mail.loadSideLists()
+            XCTAssertTrue(mail.savedSearches.isEmpty)
+        }
+    }
+
     func testFolderAndSavedSearchKeepTheMailboxChosenBeforeSearching() async throws {
         try await withInbox { mail, _ in
             mail.loading = false
@@ -1795,7 +2009,8 @@ final class InboxFlowTests: XCTestCase {
             mail.firstVisible = renewal
             mail.search("Maya")
             mail.chooseSearchAccount("work")
-            mail.openSavedSearch("800")
+            try await mail.saveSearch(name: "Quotes", filter: "800", revision: mail.savedSearchRevision)
+            mail.openSavedSearch(try XCTUnwrap(mail.savedSearches.first))
             try await settle(mail)
             XCTAssertNil(mail.folderAccountId)
             XCTAssertEqual(mail.query, "800")

@@ -544,13 +544,18 @@ struct Sidebar: View {
                         ForEach([MailView.important, .needsReply, .waiting, .newsletters]) { item in location(item) }
                     } label: { header("Groups") }
                     .padding(.top, 10)
-                    if !model.savedSearches.isEmpty {
+                    if !model.savedSearches.isEmpty || model.savedSearchNeedsRefresh {
                         header("Saved searches").padding(.top, 10)
-                        ForEach(model.savedSearches.keys.sorted(), id: \.self) { name in
-                            nav(name, icon: "bookmark") {
-                                if let filter = model.savedSearches[name] { model.openSavedSearch(filter) }
-                                if isModal { dismiss() }
+                        if model.savedSearchNeedsRefresh {
+                            nav("Retry saved searches", icon: "arrow.clockwise") {
+                                Task { await model.reloadSavedSearches() }
                             }
+                        }
+                        ForEach(model.savedSearches) { search in
+                            nav(model.savedSearchTitle(search), icon: "bookmark") {
+                                model.openSavedSearch(search)
+                                if isModal { dismiss() }
+                            }.disabled(model.savedSearchNeedsRefresh)
                         }
                     }
                 }.padding(.horizontal, 12).padding(.vertical, 14)

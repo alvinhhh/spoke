@@ -58,7 +58,7 @@ All requests have an op field. Fields listed with ? are optional. A unit respons
 | identity | accountId, draft | The sending address bound to this draft. Confirm it belongs to the account before enabling Send. |
 | save | draft:Draft, expectedRevision?:Long | Persisted Draft. Increment revision on every edit. |
 | recoverDraft | draft:Draft, sender:String, recoveryId?:String, restoreDelivery?:Selection, undoDiscard?:Bool | Save a separate unscheduled copy and return the persisted Draft. |
-| mailboxOverview | accountId?, draftAccountId?, limit?, offset?, includePreview?:Bool | {drafts:DraftPage,delivery:Map<AccountId,DeliveryIssues>,outbox:Outbox[],searches:Map<String,String>} |
+| mailboxOverview | accountId?, draftAccountId?, limit?, offset?, includePreview?:Bool, includeSavedSearches?:Bool | {drafts:DraftPage,delivery:Map<AccountId,DeliveryIssues>,outbox:Outbox[],searches:Map<String,String>,savedSearches?:[{name,query,accountIds}]} |
 | draftRows | accountId?, limit?, offset?, includePreview?:Bool | {rows:DraftRow[],more:Bool} |
 | draftCc | accountId, draftId, expectedRevision | {accountId, draftId, revision, ccPreview} |
 | openDraft | accountId, draftId | Draft |
@@ -204,7 +204,7 @@ A Gmail or Microsoft provider profile can return `addressChanged` for the origin
 
 Queued messages stop for review. Uncertain attempts remain on hold until reconciled. The old address is excluded from reply-all recipients on older correspondence. It gives no current send-as rights. For a self-copy from a previous identity with no matching Sent evidence, the composer leaves recipients empty for manual addressing. A new owner of that address receives a separate encrypted mailbox.
 
-`mailboxOverview` reads the first draft page, delivery warnings and queue together. An `accountId` restricts the entire response to that mailbox. Saved searches are empty in the unified view. Use `draftAccountId` to narrow just the drafts while reading a unified queue. The two IDs must agree when both are present. The page has the same limits and preview rules as `draftRows`. Use `draftRows` to continue paging.
+`mailboxOverview` reads the first draft page, delivery warnings and queue together. An `accountId` restricts the entire response to that mailbox. The legacy `searches` map stays empty in the unified view. Set `includeSavedSearches` to get the same mailbox choices as `savedSearches` in this read. Use `draftAccountId` to narrow just the drafts while reading a unified queue. The two IDs must agree when both are present. The page has the same limits and preview rules as `draftRows`. Use `draftRows` to continue paging.
 
 `savedSearches` returns one choice per mailbox when copies match only part of the selection. Use each choice’s `accountIds` for opening, searching online and removing it. Discard the choices on an account change. `editSavedSearch` checks every copy before writing. Saving an identical copy leaves it alone. Removal requires the same name and query in each target. Reload after a storage error because mailboxes commit separately.
 

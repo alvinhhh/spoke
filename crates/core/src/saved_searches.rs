@@ -11,7 +11,7 @@ pub(super) struct SavedSearch {
     account_ids: Vec<String>,
 }
 
-fn rows(searches: Vec<(&str, Searches)>) -> Vec<SavedSearch> {
+pub(super) fn rows(searches: Vec<(&str, Searches)>) -> Vec<SavedSearch> {
     let count = searches.len();
     let mut grouped = BTreeMap::<(String, String), Vec<String>>::new();
     for (id, entries) in searches {

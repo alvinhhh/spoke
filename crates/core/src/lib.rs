@@ -1036,18 +1036,23 @@ impl Engine {
             MailboxOverview {
                 account_id,
                 draft_account_id,
+                include_saved_searches,
                 include_preview,
                 limit,
                 offset,
             } => {
-                return value(&state.overview(
+                let mut overview = state.overview(
                     account_id.as_deref(),
                     draft_account_id.as_deref(),
                     include_preview,
                     limit,
                     offset,
                     &cancel,
-                )?);
+                )?;
+                if include_saved_searches {
+                    overview.include_saved_searches(&state, account_id.as_deref(), &cancel)?;
+                }
+                return value(&overview);
             }
             DraftRows {
                 account_id,

@@ -619,31 +619,113 @@ struct SavedSearches: View {
     @Environment(Workspace.self) private var model
     @State private var name = ""
     @State private var filter = ""
+    @State private var saving = false
+    @State private var issue: String?
+    @State private var removed: Workspace.RemovedSearch?
+    @State private var savedIn: String?
+
+    private func receipt(_ undo: Workspace.RemovedSearch) -> String {
+        switch undo.result {
+        case .removed: "Removed \(model.savedSearchTitle(undo.search))"
+        case .partial: "Removed \(undo.search.name) from some accounts."
+        case .unknown: "Couldn’t confirm removal of \(undo.search.name)."
+        }
+    }
+
     var body: some View {
+        let revision = model.savedSearchRevision
+        let title = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = filter.trimmingCharacters(in: .whitespacesAndNewlines)
         SheetFrame("Saved searches", done: { model.sheet = nil }) {
             Form {
-                Section(model.searchScope) {
+                if model.savedSearchNeedsRefresh {
+                    Section {
+                        Text("Couldn’t refresh saved searches.")
+                        Button("Retry") {
+                            edit(conflict: "Try again.") { await model.reloadSavedSearches() }
+                        }
+                    }
+                }
+                Section("Save in \(model.searchScope)") {
                     TextField("Name", text: $name)
                     TextField("Search filters", text: $filter)
-                    Button("Save") { save(name, filter) }.disabled(name.isEmpty || filter.isEmpty)
-                }
-                ForEach(model.savedSearches.keys.sorted(), id: \.self) { key in
-                    HStack {
-                        Button(key) {
-                            if let filter = model.savedSearches[key] { model.openSavedSearch(filter) }
-                            model.sheet = nil
+                    if title.utf8.count > 120 {
+                        Text("Shorten the name.").foregroundStyle(.secondary)
+                    }
+                    Button("Save") {
+                        edit(conflict: "Name in use. Choose another name.") {
+                            try await model.saveSearch(name: title, filter: query, revision: revision)
+                            if model.accountId != model.folderAccountId { savedIn = model.searchScope }
+                            name = ""
+                            removed = nil
                         }
+                    }
+                    .disabled(title.isEmpty || title.utf8.count > 120 || query.isEmpty)
+                    if let savedIn { Text("Saved in \(savedIn)").foregroundStyle(.secondary) }
+                }
+                .disabled(model.savedSearchNeedsRefresh)
+                if let issue { Text(issue).foregroundStyle(.secondary) }
+                if let undo = removed {
+                    HStack {
+                        Text(verbatim: receipt(undo))
                         Spacer()
-                        Button("Remove", role: .destructive) { save(key, nil) }
+                        Button("Undo") {
+                            edit(conflict: "A different search now uses that name.") {
+                                try await model.restoreSavedSearch(undo)
+                                removed = nil
+                            }
+                        }.disabled(model.savedSearchNeedsRefresh)
                     }.buttonStyle(.borderless)
                 }
-            }.formStyle(.grouped)
-        }.onAppear { filter = model.query }
+                if !model.savedSearches.isEmpty {
+                    Section(model.savedSearchScope) { savedRows }
+                        .disabled(model.savedSearchNeedsRefresh)
+                }
+            }.formStyle(.grouped).disabled(saving)
+        }
+        .onAppear { filter = model.query }
+        .onChange(of: revision) { removed = nil; issue = nil; savedIn = nil; name = ""; filter = model.query }
     }
-    private func save(_ name: String, _ query: String?) {
+
+    private var savedRows: some View {
+        ForEach(model.savedSearches) { search in
+            let title = model.savedSearchTitle(search)
+            HStack {
+                Button { model.openSavedSearch(search) } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(verbatim: title)
+                        if search.name != search.query {
+                            Text(verbatim: search.query).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Spacer()
+                Button("Remove", role: .destructive) {
+                    edit(conflict: "This saved search changed. Check the list and try again.") {
+                        removed = try await model.removeSavedSearch(search)
+                    }
+                }
+                .accessibilityLabel(Text("Remove \(title)"))
+            }.buttonStyle(.borderless)
+        }
+    }
+
+    private func edit(conflict: String, _ action: @escaping @MainActor () async throws -> Void) {
+        guard !saving else { return }
+        issue = nil
+        savedIn = nil
+        saving = true
+        let revision = model.savedSearchRevision
         Task {
-            do { try await model.saveSearch(name: name, filter: query); self.name = "" }
-            catch { model.show(error) }
+            defer {
+                saving = false
+                if revision != model.savedSearchRevision { removed = nil; issue = nil; savedIn = nil }
+            }
+            do { try await action() }
+            catch let failure as MailFailure where failure.code == "conflict" { issue = conflict }
+            catch let failure as MailFailure where failure.code == "invalid" { issue = "Check the name and search filters." }
+            catch let failure as MailFailure where failure.code == "storage" { issue = "Couldn’t confirm the change. Check the list before trying again." }
+            catch { issue = error.localizedDescription }
         }
     }
 }

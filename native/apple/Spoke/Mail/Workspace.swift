@@ -97,6 +97,7 @@ final class Workspace {
     var engine: MailEngine? {
         didSet {
             if engine !== oldValue {
+                invalidateSavedSearches()
                 lastChecks.removeAll()
                 readerImageChanges.removeAll()
                 resetReadVisit()
@@ -128,6 +129,7 @@ final class Workspace {
     var accounts: [MailAccount] = [] {
         didSet {
             syncRecovery.keep(accounts)
+            if accounts.count != oldValue.count || !oldValue.allSatisfy({ isCurrent($0) }) { invalidateSavedSearches() }
             if let account = searchOrigin?.account, !isCurrent(account) { forgetSearchOrigin() }
             if accounts != oldValue, searchOrigin?.account == nil, searchOrigin != nil {
                 searchOrigin?.badges = .empty
@@ -179,6 +181,7 @@ final class Workspace {
     var accountId: String? {
         didSet {
             guard accountId != oldValue else { return }
+            invalidateSavedSearches(keepFolder: true)
             if sheet == .outbox { outboxLoad = .loading }
             resetOnlineSearch()
             invalidateDraftVisit()
@@ -745,7 +748,31 @@ final class Workspace {
     var serverAccount: MailAccount?
     var setupAccount: String?
     var labelContext: LabelContext?
-    var savedSearches: [String: String] = [:]
+    @ObservationIgnored var writeSavedSearch: @MainActor (MailEngine, MailRequest) async throws -> Void = {
+        try await $0.perform($1)
+    }
+    @ObservationIgnored var readSavedSearches: @MainActor (MailEngine, MailRequest) async throws -> [SavedSearch] = {
+        try await $0.call($1)
+    }
+
+    private struct SearchList {
+        let account: String?
+        let rows: [SavedSearch]
+        var needsRefresh = false
+    }
+    private var savedList: SearchList?
+    var savedSearches: [SavedSearch] { savedList?.account == folderAccountId ? savedList?.rows ?? [] : [] }
+    var savedSearchNeedsRefresh: Bool { savedList?.account == folderAccountId && savedList?.needsRefresh == true }
+    private(set) var savedSearchRevision: UInt64 = 0
+    @ObservationIgnored private var savedRead: UInt64 = 0
+
+    private func invalidateSavedSearches(keepFolder: Bool = false) {
+        // A temporary filter changes where Save writes, not the folders or
+        // bookmarks from which the user started searching.
+        if !keepFolder || savedList?.account != folderAccountId { savedList = nil }
+        savedRead &+= 1
+        savedSearchRevision &+= 1
+    }
     var sourceID: String?
     var searchFocus = false
     var editingSearch = false
@@ -1422,6 +1449,11 @@ final class Workspace {
     func chooseSearchAccount(_ id: String?) {
         guard canChooseSearchAccount, id != accountId,
               id == nil || accounts.contains(where: { $0.id == id }) else { return }
+        rememberSearchOrigin()
+        replaceSearch(query, account: id)
+    }
+
+    private func rememberSearchOrigin() {
         if !filteringSearch {
             if query.isEmpty { rememberSearchPosition() }
             searchOrigin = SearchOrigin(account: selectedAccount, folder: folder, dueOnly: dueOnly,
@@ -1431,7 +1463,6 @@ final class Workspace {
             searchOrigin?.badges = latest
             searchOrigin?.moreDrafts = moreDrafts
         }
-        replaceSearch(query, account: id)
     }
 
     private func forgetSearchOrigin() {
@@ -1450,7 +1481,6 @@ final class Workspace {
         moreDrafts = false
         outbox = []
         delivery = [:]
-        savedSearches = [:]
         accountId = id
     }
 
@@ -1472,16 +1502,25 @@ final class Workspace {
         sheet = destination
     }
 
-    func openSavedSearch(_ filter: String) {
-        guard !filter.isEmpty else { return }
-        if filteringSearch {
-            folder = .all
-            dueOnly = false
-            resetOnlineSearch()
-            replaceSearch(filter, account: accountId)
-        } else {
-            navigate(.all, account: accountId, search: filter)
-        }
+    var savedSearchScope: String {
+        accounts.first { $0.id == folderAccountId }.map(mailboxName) ?? "All accounts"
+    }
+
+    func savedSearchTitle(_ search: SavedSearch) -> String {
+        guard folderAccountId == nil, let id = search.accountId, accounts.count > 1,
+              let owner = accounts.first(where: { $0.id == id }) else { return search.name }
+        return "\(search.name) · \(mailboxName(owner))"
+    }
+
+    func openSavedSearch(_ search: SavedSearch) {
+        guard canChangeAccount, !savedSearchNeedsRefresh, savedSearches.contains(where: { $0 === search }),
+              !search.query.isEmpty else { return }
+        if sheet == .saved { sheet = nil }
+        rememberSearchOrigin()
+        folder = .all
+        dueOnly = false
+        resetOnlineSearch()
+        replaceSearch(search.query, account: search.accountId)
     }
 
     func navigate(_ view: MailView, account: String?, search: String = "", dueOnly: Bool = false,
@@ -2853,8 +2892,11 @@ extension Workspace {
 
         // The overview and draftRows both default to 100 and accept at most 200.
         let target = previews ? max(100, drafts.count, draftLocation?.loaded ?? 0) : 100
+        let savedAccount = folderAccountId
+        let searchRead = savedRead
         let request = MailRequest(
-            op: "mailboxOverview", accountId: mailbox, limit: min(target, 200), includePreview: previews
+            op: "mailboxOverview", accountId: mailbox, limit: min(target, 200), includePreview: previews,
+            includeSavedSearches: mailbox == savedAccount
         )
         let overview: MailboxOverview
         do {
@@ -2892,20 +2934,25 @@ extension Workspace {
         if delivery != overview.delivery { delivery = overview.delivery }
         let queued = overview.outbox.sorted { $0.due < $1.due }
         if queued != outbox { outbox = queued }
-        savedSearches = scope == nil ? [:] : overview.searches
+        if mailbox == savedAccount, folderAccountId == savedAccount, searchRead == savedRead,
+           let choices = overview.savedSearches {
+            applySavedSearches(choices, account: savedAccount)
+        }
         applied = true
 
         // Folder links stay in the original mailbox. Refresh their badges
         // without fetching another mailbox's drafts or delivery details.
         let owner = folderAccountId
-        if searchOrigin != nil, owner != mailbox {
-            // A failed count refresh must not turn a successful save or send into an error.
-            guard let badges = try? await readBadges(engine, .init(op: "folderBadges", accountId: owner)),
-                  current(), !Task.isCancelled, searchOrigin != nil, folderAccountId == owner else { return }
-            if searchOrigin?.badges != badges || searchOrigin?.moreDrafts == true {
-                searchOrigin?.badges = badges
-                searchOrigin?.moreDrafts = false
-            }
+        if searchOrigin != nil, owner != mailbox,
+           let badges = try? await readBadges(engine, .init(op: "folderBadges", accountId: owner)),
+           current(), !Task.isCancelled, searchOrigin != nil, folderAccountId == owner,
+           searchOrigin?.badges != badges || searchOrigin?.moreDrafts == true {
+            searchOrigin?.badges = badges
+            searchOrigin?.moreDrafts = false
+        }
+        if mailbox != savedAccount, folderAccountId == savedAccount, current(), !Task.isCancelled, searchRead == savedRead,
+           savedList == nil || savedList?.account != savedAccount || savedSearchNeedsRefresh {
+            await reloadSavedSearches()
         }
     }
 
@@ -3663,10 +3710,84 @@ extension Workspace {
         }
     }
 
-    func saveSearch(name: String, filter: String?) async throws {
-        guard let engine, let id = accountId else { throw MailFailure(code: "wrongAccount") }
-        try await engine.perform(.init(op: "saveSearch", accountId: id, query: filter, name: name))
-        try await loadSideLists()
+    struct RemovedSearch {
+        enum Result { case removed, partial, unknown }
+        let search: SavedSearch
+        fileprivate let revision: UInt64
+        var result: Result = .removed
+    }
+
+    func saveSearch(name: String, filter: String, revision: UInt64) async throws {
+        guard revision == savedSearchRevision else { throw MailFailure(code: "wrongAccount") }
+        let ids = accounts.map(\.id).filter { accountId == nil || $0 == accountId }
+        guard !ids.isEmpty else { throw MailFailure(code: "wrongAccount") }
+        try await editSavedSearch(name: name, filter: filter, ids: ids, remove: false)
+    }
+
+    func removeSavedSearch(_ search: SavedSearch) async throws -> RemovedSearch {
+        guard !savedSearchNeedsRefresh, savedSearches.contains(where: { $0 === search }) else {
+            throw MailFailure(code: "conflict")
+        }
+        var undo = RemovedSearch(search: search, revision: savedSearchRevision)
+        do {
+            try await editSavedSearch(name: search.name, filter: search.query, ids: search.accountIds, remove: true)
+        } catch let failure as MailFailure where failure.code == "storage" {
+            guard undo.revision == savedSearchRevision else { throw failure }
+            if savedSearchNeedsRefresh {
+                undo.result = .unknown
+            } else {
+                // Removing a shared search can succeed in just one database.
+                // Undo skips unchanged copies and refuses to replace a newer query.
+                let remaining = Set(savedSearches.filter {
+                    $0.name == search.name && $0.query == search.query
+                }.flatMap(\.accountIds)).intersection(search.accountIds)
+                guard remaining.count < search.accountIds.count else { throw failure }
+                if !remaining.isEmpty { undo.result = .partial }
+            }
+        }
+        return undo
+    }
+
+    func restoreSavedSearch(_ undo: RemovedSearch) async throws {
+        guard undo.revision == savedSearchRevision else { throw MailFailure(code: "wrongAccount") }
+        let row = undo.search
+        try await editSavedSearch(name: row.name, filter: row.query, ids: row.accountIds, remove: false)
+    }
+
+    private func applySavedSearches(_ rows: [SavedSearch], account: String?) {
+        if savedList == nil || savedList?.account != account || savedSearchNeedsRefresh || savedSearches != rows {
+            savedList = SearchList(account: account, rows: rows)
+        }
+    }
+
+    func reloadSavedSearches() async {
+        guard let engine else { return }
+        let owner = folderAccountId
+        savedRead &+= 1
+        let ticket = savedRead
+        func current() -> Bool { engine === self.engine && ticket == savedRead && owner == folderAccountId }
+        do {
+            let rows = try await readSavedSearches(engine, .init(op: "savedSearches", accountId: owner))
+            guard current() else { return }
+            try SavedSearch.validate(rows, allowed: Set(owner.map { [$0] } ?? accounts.map(\.id)))
+            applySavedSearches(rows, account: owner)
+        } catch {
+            guard current() else { return }
+            savedList = SearchList(account: owner, rows: savedSearches, needsRefresh: true)
+        }
+    }
+
+    private func editSavedSearch(name: String, filter: String, ids: [String], remove: Bool) async throws {
+        guard let engine, !savedSearchNeedsRefresh else { throw MailFailure(code: "storage") }
+        savedRead &+= 1
+        do {
+            try await writeSavedSearch(engine, .init(op: "editSavedSearch", query: filter, name: name,
+                                                     accountIds: ids, remove: remove))
+        } catch {
+            if self.engine === engine { await reloadSavedSearches() }
+            throw error
+        }
+        if self.engine === engine { await reloadSavedSearches() }
     }
 
     func classify(_ category: String?, key: MailKey) {

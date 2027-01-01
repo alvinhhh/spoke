@@ -1860,6 +1860,86 @@ final class InboxFlowTests: XCTestCase {
         }
     }
 
+    func testJumpToNewMailUsesTheMailboxThatReceivedIt() async throws {
+        try await withInbox { mail, _ in
+            var head = try XCTUnwrap(mail.rows.first)
+            head.accountId = "work"
+            head.at = 120
+            var message = head
+            message.accountId = "personal"
+            message.at = 105
+            message.unread = true
+            var previous = message
+            previous.threadId = "last-seen"
+            previous.at = 90
+            var anchor = head
+            anchor.at = 80
+            anchor.threadId = "reading"
+            mail.rows = []
+            mail.rows = [head, previous, anchor]
+            mail.trackVisibleRow(anchor.id, offset: -27)
+            mail.rows = [head, message, previous, anchor]
+            XCTAssertTrue(mail.newMailAbove)
+            XCTAssertEqual(mail.restoreScroll, anchor.id)
+            XCTAssertEqual(mail.restoreOffset, -27)
+            mail.restoreScroll = nil
+            mail.showNewMail()
+            XCTAssertEqual(mail.restoreScroll, message.id)
+            mail.restoreScroll = nil
+            mail.trackVisibleRow(message.id, offset: 0)
+            XCTAssertFalse(mail.newMailAbove)
+            XCTAssertTrue(mail.rows[1].unread)
+            XCTAssertNil(mail.selection)
+
+            mail.trackVisibleRow(anchor.id, offset: -27)
+            mail.rows.remove(at: 1)
+            mail.rows.insert(message, at: 1)
+            XCTAssertFalse(mail.newMailAbove, "Undo is not an arrival")
+            mail.trackVisibleRow(head.id, offset: 0)
+            message.at += 1
+            mail.rows[1] = message
+            XCTAssertFalse(mail.newMailAbove, "The new row is already in view")
+        }
+    }
+
+    func testFirstMessageForAnUnseenAccountCanArriveBelowAnotherAccount() async throws {
+        try await withInbox { mail, _ in
+            var work = try XCTUnwrap(mail.rows.first)
+            work.accountId = "work"
+            work.at = 120
+            var reading = work
+            reading.threadId = "reading"
+            reading.at = 80
+            var personal = work
+            personal.accountId = "personal"
+            personal.at = 105
+            mail.rows = []
+            mail.rows = [work, reading]
+            mail.trackVisibleRow(reading.id, offset: -8)
+            mail.rows = [work, personal, reading]
+            XCTAssertTrue(mail.newMailAbove)
+            XCTAssertEqual(mail.restoreScroll, reading.id)
+            mail.showNewMail()
+            XCTAssertEqual(mail.restoreScroll, personal.id)
+        }
+    }
+
+    func testSentReplyPreservesTheReadingPositionWithoutAnAlert() async throws {
+        try await withInbox { mail, _ in
+            let inbox = mail.rows
+            var sent = try XCTUnwrap(inbox.last)
+            mail.trackVisibleRow(sent.id, offset: -40)
+            sent.at = try XCTUnwrap(inbox.first?.at) + 60
+            sent.count += 1
+            sent.inInbox = true
+            sent.folder = "sent"
+            mail.rows = [sent] + inbox.dropLast()
+            XCTAssertFalse(mail.newMailAbove)
+            XCTAssertEqual(mail.restoreScroll, inbox.dropLast().last?.id)
+            XCTAssertNil(mail.selection)
+        }
+    }
+
     func testReplyInTheLeadingClippedThreadDoesNotAcknowledgeNewMail() async throws {
         try await withInbox { mail, _ in
             let inbox = mail.rows

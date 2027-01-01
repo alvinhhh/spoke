@@ -343,7 +343,7 @@ private struct InboxViewport: NSViewRepresentable {
     let query: String
     let locale: Locale
     let now: Date
-    var newestInboxDate: Int64? { folder == .inbox && query.isEmpty ? rows.first?.at : nil }
+    var showingInbox: Bool { folder == .inbox && query.isEmpty }
     #if SPOKE_BENCHMARK
     let victim: MailKey?
     #endif
@@ -473,7 +473,7 @@ struct InboxLayout {
     /// Preserve the first surviving conversation's position. A reader at the
     /// top should see incoming mail immediately. A scrolled reader should not
     /// lose their place when the density or search results change.
-    func anchoredTop(from old: InboxLayout, in rect: CGRect, ignoringNewerThan cutoff: Int64? = nil) -> CGFloat? {
+    func anchoredTop(from old: InboxLayout, in rect: CGRect, excluding arrivals: Set<MailKey> = []) -> CGFloat? {
         guard rect.minY > 0 else { return nil }
         var offsets = [MailKey: CGFloat]()
         func adjusted(_ y: CGFloat, at index: Int) -> CGFloat {
@@ -489,7 +489,7 @@ struct InboxLayout {
                 let offset = y < 0 ? y / old.height(of: index) : y
                 // Most updates leave the first visible row at the same index.
                 if offsets.isEmpty, days.indices.contains(day), days[day].rows.indices.contains(index),
-                   days[day].rows[index].id == key {
+                   days[day].rows[index].id == key, !arrivals.contains(key) {
                     return origin(of: index, day: day) - adjusted(offset, at: index)
                 }
                 offsets[key] = offset
@@ -504,7 +504,7 @@ struct InboxLayout {
             for index in group.rows.indices {
                 guard let offset = offsets[group.rows[index].id], offset < (best?.offset ?? .infinity) else { continue }
                 // A reply can take the anchor itself to the top. Stay with its neighbours.
-                if let cutoff, group.rows[index].at > cutoff { continue }
+                if arrivals.contains(group.rows[index].id) { continue }
                 best = (offset, origin(of: index, day: day) - adjusted(offset, at: index))
                 if offset == firstOffset { return best?.top }
             }
@@ -659,7 +659,6 @@ private final class InboxScroll: NSScrollView {
     }
 
     func show(_ page: InboxViewport) {
-        arrivals.update(accountId: page.accountId, newestAt: page.newestInboxDate, atTop: contentView.bounds.minY <= 0)
         self.page = page
         renderedBounds = nil
         refresh()
@@ -681,7 +680,13 @@ private final class InboxScroll: NSScrollView {
         }
         guard let columns else { return }
         // Midnight changes the headings. A due follow-up can also move between groups.
-        let rowsChanged = previous?.rows != page.rows || previous?.now != page.now
+        let changed = previous?.rows != page.rows
+        var moved = Set<MailKey>()
+        if changed || previous?.accountId != page.accountId || previous?.showingInbox != page.showingInbox {
+            moved = arrivals.update(accountId: page.accountId, rows: page.showingInbox ? page.rows : [],
+                                    atTop: contentView.bounds.minY <= 0)
+        }
+        let rowsChanged = changed || previous?.now != page.now
         let layout: InboxLayout
         if !rowsChanged, previous?.compact == page.compact, let old = displayedLayout {
             layout = old
@@ -701,15 +706,15 @@ private final class InboxScroll: NSScrollView {
             reveal = layout.reveal(index, in: contentView.bounds)
         } else if let old = displayedLayout, previous?.accountId == page.accountId,
                   rowsChanged || old.rowHeight != layout.rowHeight || priorBounds.height > contentView.bounds.height {
-            let cutoff = arrivals.pending ? previous?.newestInboxDate : nil
-            reveal = layout.anchoredTop(from: old, in: priorBounds, ignoringNewerThan: cutoff)
+            let promoted = moved.union(arrivals.keys)
+            reveal = layout.anchoredTop(from: old, in: priorBounds, excluding: promoted)
             // Keep new arrivals in sight at the top. Otherwise move the anchor
             // only as far as needed to keep a fully visible selection in view.
             if priorBounds.minY > 0 || previous?.rows.first?.id == page.rows.first?.id,
                let selection = page.selection, let frame = rows[selection]?.frame,
                frame.minY >= priorBounds.minY + old.heading, frame.maxY <= priorBounds.maxY,
                let index = page.rows.firstIndex(where: { $0.id == selection }),
-               cutoff.map({ page.rows[index].at <= $0 }) ?? true,
+               !promoted.contains(selection),
                let day = layout.days.firstIndex(where: { $0.rows.indices.contains(index) }) {
                 let y = layout.origin(of: index, day: day)
                 let bottom = y + layout.height(of: index) - contentView.bounds.height
@@ -724,8 +729,11 @@ private final class InboxScroll: NSScrollView {
         displayedLayout = layout
         let rect = contentView.bounds
         renderedBounds = rect
-        if arrivals.pending && rect.minY <= 0 {
-            arrivals.update(accountId: page.accountId, newestAt: page.newestInboxDate, atTop: true)
+        if arrivals.pending {
+            let day = layout.day(at: rect.minY)
+            if layout.days.indices.contains(day) {
+                arrivals.reached(layout.visibleRows(day: day, in: rect).lowerBound)
+            }
         }
         render(page, layout: layout, columns: columns, rect: rect, footerHeight: footerHeight)
     }
@@ -813,8 +821,11 @@ private final class InboxScroll: NSScrollView {
         if arrivals.pending && page.enabled {
             // Pin the same host as the clip moves. Scrolling never invalidates the SwiftUI page.
             let button = newMail ?? NSHostingView(rootView: NewMailButton { [weak self] in
-                guard let self, !self.isHiddenOrHasHiddenAncestor else { return }
-                self.contentView.scroll(to: .zero)
+                guard let self, !self.isHiddenOrHasHiddenAncestor,
+                      let layout = self.displayedLayout, let target = self.arrivals.target,
+                      let day = layout.days.firstIndex(where: { $0.rows.indices.contains(target.index) }) else { return }
+                let y = layout.origin(of: target.index, day: day) - layout.heading
+                self.contentView.scroll(to: NSPoint(x: 0, y: y))
                 self.reflectScrolledClipView(self.contentView)
             })
             if newMail == nil {

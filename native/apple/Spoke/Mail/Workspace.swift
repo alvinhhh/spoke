@@ -204,7 +204,7 @@ final class Workspace {
         didSet {
             updateSelectedRow()
             #if os(iOS)
-            updateInboxPosition(previous: oldValue.first)
+            updateInboxPosition(previous: oldValue)
             #endif
         }
     }
@@ -1043,37 +1043,51 @@ final class Workspace {
     private var showingInbox: Bool { folder == .inbox && query.isEmpty && !filteringSearch }
     var newMailAbove: Bool { showingInbox && arrivals.pending && !rows.isEmpty }
 
-    func trackVisibleRow(_ key: MailKey, offset: CGFloat) {
+    func trackVisibleRow(_ key: MailKey, offset: CGFloat, index: Int? = nil) {
         guard restoreScroll == nil else { return }
         firstVisible = key
         visibleOffset = offset
-        if key == rows.first?.id, newMailAbove {
-            arrivals.update(accountId: accountId, newestAt: rows.first?.at, atTop: true)
-        }
+        guard newMailAbove, let index = index ?? rows.firstIndex(where: { $0.id == key }),
+              rows.indices.contains(index), rows[index].id == key, arrivals.reachedAny(index) else { return }
+        arrivals.reached(index)
     }
 
     func showNewMail() {
         guard newMailAbove else { return }
         restoreOffset = 0
-        restoreScroll = rows.first?.id
+        restoreScroll = arrivals.target?.key
     }
 
-    private func updateInboxPosition(previous: MailRow?) {
+    func revealingArrival(_ key: MailKey) -> Bool {
+        newMailAbove && restoreOffset == 0 && key == arrivals.target?.key
+    }
+
+    private func updateInboxPosition(previous: [MailRow]) {
         guard showingInbox else { return }
         // Search clears its results before the original Inbox finishes loading.
         let returning = previousPageSize > 0
         if returning && rows.isEmpty { return }
         let visible = returning ? previousSearchFocus?.id : firstVisible
-        let head = rows.first
         // A reply can promote the row we were reading. Only the previous
         // list tells us whether we were already at the top before a refresh.
-        let atTop = visible == nil || visible == (returning ? head?.id : previous?.id)
-        arrivals.update(accountId: accountId, newestAt: head?.at, atTop: atTop)
-        guard !returning, arrivals.pending, let visible, let previous, let head,
-              head.at > previous.at, head.id != previous.id, head.id != visible,
-              rows.contains(where: { $0.id == visible }) else { return }
-        restoreOffset = visibleOffset
-        restoreScroll = visible
+        let atTop = visible == nil || (!returning && visible == previous.first?.id)
+        let moved = arrivals.update(accountId: accountId, rows: rows, atTop: atTop)
+        guard arrivals.pending || !moved.isEmpty, let visible,
+              let index = rows.firstIndex(where: { $0.id == visible }) else { return }
+        if moved.contains(visible) {
+            // A reply moved this conversation. Hold its old neighbour instead.
+            guard !returning, let old = previous.firstIndex(where: { $0.id == visible }) else { return }
+            let survivors = Set(rows.lazy.map(\.id)).subtracting(moved)
+            let neighbor = previous.dropFirst(old + 1).first { survivors.contains($0.id) }
+                ?? previous.prefix(old).reversed().first { survivors.contains($0.id) }
+            restoreOffset = 0
+            restoreScroll = neighbor?.id
+        } else {
+            if !arrivals.keys.contains(visible) { arrivals.reached(index) }
+            guard !returning, !moved.isEmpty, rows.prefix(index).contains(where: { moved.contains($0.id) }) else { return }
+            restoreOffset = visibleOffset
+            restoreScroll = visible
+        }
     }
     #endif
     @ObservationIgnored private(set) lazy var access: AccountAccess = {

@@ -2493,32 +2493,108 @@ final class InboxWindowTests: XCTestCase {
 
     func testNewMailTracksArrivalsWithinOneInbox() {
         var arrivals = InboxArrivals()
-        func update(_ date: Int64?, _ expected: Bool, account: String? = nil, atTop: Bool = false,
+        let template = splitRows()[0]
+        func update(_ times: [Int64], _ expected: Bool, account: String? = nil, atTop: Bool = false,
                     line: UInt = #line) {
-            arrivals.update(accountId: account, newestAt: date, atTop: atTop)
+            let rows = times.map { value in
+                var row = template
+                row.at = value
+                row.threadId = String(value)
+                return row
+            }
+            arrivals.update(accountId: account, rows: rows, atTop: atTop)
             XCTAssertEqual(arrivals.pending, expected, line: line)
         }
-        update(100, false)
-        update(90, false)
-        update(100, false) // undo
-        update(110, true)
-        update(120, true)
-        update(110, true)
-        update(100, false) // both new rows filed
-        update(130, true)
-        update(200, false, account: "work")
-        update(201, true, account: "work")
-        update(nil, false, account: "work") // search
-        update(205, false, account: "work")
-        update(215, true, account: "work")
-        update(215, false, account: "work", atTop: true)
-        update(215, false, account: "work")
+        update([100, 90], false)
+        update([90], false)
+        update([100, 90], false) // undo
+        update([110, 100], true)
+        update([120, 110, 100], true)
+        update([110, 100], true)
+        update([100], false) // both new rows filed
+        update([130, 100], true)
+        update([200], false, account: "work")
+        update([201, 200], true, account: "work")
+        update([], false, account: "work") // search
+        update([205], false, account: "work")
+        update([215, 205], true, account: "work")
+        update([215, 205], false, account: "work", atTop: true)
+        update([215, 205], false, account: "work")
+    }
+
+    // Work has the newest mail overall. Personal first appears on a later screen.
+    private func staggeredMail() -> [MailRow] {
+        splitRows().enumerated().map { index, original in
+            var row = original
+            row.accountId = index < 34 ? "work" : "personal"
+            row.threadId = "order-\(index)"
+            return row
+        }
+    }
+
+    func testFirstArrivalFromAMailboxWithoutLoadedRows() {
+        var arrivals = InboxArrivals()
+        let rows = staggeredMail()
+        let original = [rows[0], rows[1], rows[2]]
+        var incoming = rows[34]
+        incoming.at = rows[0].at - 1
+        arrivals.update(accountId: nil, rows: original, atTop: false)
+        arrivals.update(accountId: nil, rows: [original[0], incoming] + original.dropFirst(), atTop: false)
+        XCTAssertEqual(arrivals.target?.key, incoming.id)
+
+        arrivals = InboxArrivals()
+        arrivals.update(accountId: nil, rows: original, atTop: false)
+        arrivals.update(accountId: nil, rows: original + [rows[34]], atTop: false)
+        XCTAssertFalse(arrivals.pending, "Paging into an older account is quiet")
+    }
+
+    func testTableKeepsTheNeighbourWhenASentReplyMovesSelection() async throws {
+        try await checkTableArrival(staggeredMail(), at: 34, sentReply: true)
+    }
+
+    func testTableRevealsNewMailFromTheSecondAccount() async throws {
+        try await checkTableArrival(staggeredMail(), at: 34)
+    }
+
+    func testSplitListRevealsNewMailFromTheSecondAccount() async throws {
+        let mail = Workspace()
+        let rows = staggeredMail()
+        mail.rows = rows.filter { $0.id != rows[34].id }
+        mail.loading = false
+        mail.selection = rows[90].id
+        var controls: [String: CGRect] = [:]
+        let window = splitInbox(mail) { controls = $0 }
+        defer { window.close() }
+        let host = try XCTUnwrap(window.contentView)
+        try await ready(waitingFor: "the split list to show an older conversation") {
+            host.layoutSubtreeIfNeeded()
+            return (self.splitScroll(host)?.documentVisibleRect.minY ?? 0) > host.bounds.height * 3
+        }
+        let scroll = try XCTUnwrap(splitScroll(host))
+        let previous = scroll.documentVisibleRect.minY
+        mail.rows = rows
+        try await ready(waitingFor: "a personal arrival in split view") {
+            host.layoutSubtreeIfNeeded()
+            return controls["inbox.newMail"]?.isEmpty == false
+        }
+        let button = try XCTUnwrap(controls["inbox.newMail"])
+        try window.clickContent(button.midX, button.midY)
+        try await ready(waitingFor: "a jump to Personal without going to the start of Work") {
+            host.layoutSubtreeIfNeeded()
+            return scroll.documentVisibleRect.minY < previous / 2 && scroll.documentVisibleRect.minY > 500 &&
+                controls["inbox.newMail"] == nil
+        }
+        XCTAssertEqual(mail.selection, rows[90].id)
+        XCTAssertTrue(mail.rows[34].unread)
     }
 
     func testTableRevealsNewMailWithoutOpeningIt() async throws {
+        try await checkTableArrival(splitRows(), at: 0)
+    }
+
+    private func checkTableArrival(_ rows: [MailRow], at index: Int, sentReply: Bool = false) async throws {
         let mail = Workspace()
-        let rows = splitRows()
-        mail.rows = Array(rows.dropFirst())
+        mail.rows = rows.filter { $0.id != rows[index].id }
         mail.loading = false
         mail.selection = rows[90].id
         let content = NSHostingView(rootView: ConversationTable(compact: true).environment(mail))
@@ -2540,6 +2616,27 @@ final class InboxWindowTests: XCTestCase {
         }
         XCTAssertGreaterThan(scroll.documentVisibleRect.minY, 500)
         XCTAssertNil(arrivalButton())
+        if sentReply {
+            var sent = rows[90]
+            sent.at = rows[0].at + 1
+            sent.inInbox = true
+            sent.folder = "sent"
+            sent.count += 1
+            let neighbor = try XCTUnwrap(line(for: rows[89].id, in: content))
+            let y = neighbor.convert(NSPoint.zero, to: scroll.contentView).y - scroll.documentVisibleRect.minY
+            mail.rows = [sent] + mail.rows.filter { $0.id != sent.id }
+            try await ready(waitingFor: "the sent reply to move") {
+                content.layoutSubtreeIfNeeded()
+                return self.line(for: sent.id, in: content) == nil || self.line(for: rows[0].id, in: content) != nil
+            }
+            XCTAssertNil(arrivalButton())
+            XCTAssertGreaterThan(scroll.documentVisibleRect.minY, 500)
+            let after = try XCTUnwrap(line(for: rows[89].id, in: content))
+            XCTAssertEqual(after.convert(NSPoint.zero, to: scroll.contentView).y - scroll.documentVisibleRect.minY,
+                           y, accuracy: 1)
+            XCTAssertEqual(mail.selection, sent.id)
+            return
+        }
         mail.rows = rows
         try await ready(waitingFor: "New mail in table view") {
             content.layoutSubtreeIfNeeded()
@@ -2549,12 +2646,14 @@ final class InboxWindowTests: XCTestCase {
         let button = try XCTUnwrap(arrivalButton())
         let point = content.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), from: button)
         try window.clickContent(point.x, content.isFlipped ? point.y : content.bounds.height - point.y)
-        try await ready(waitingFor: "first row in table") {
+        try await ready(waitingFor: "the new message in table view") {
             content.layoutSubtreeIfNeeded()
-            return scroll.documentVisibleRect.minY <= 1 && self.line(for: rows[0].id, in: content) != nil && arrivalButton() == nil
+            return self.line(for: rows[index].id, in: content) != nil && arrivalButton() == nil
         }
+        if index == 0 { XCTAssertLessThanOrEqual(scroll.documentVisibleRect.minY, 1) }
+        else { XCTAssertGreaterThan(scroll.documentVisibleRect.minY, 500) }
         XCTAssertEqual(mail.selection, rows[90].id)
-        XCTAssertTrue(mail.rows[0].unread)
+        XCTAssertTrue(mail.rows[index].unread)
     }
 
     func testSplitListStartsAtTheFirstSearchResultBeforeSelection() async throws {

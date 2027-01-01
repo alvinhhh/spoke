@@ -187,6 +187,7 @@ struct MailList: View {
     #elseif os(macOS)
     @State private var splitPosition: InboxEntry.ID?
     @State private var splitAtTop = true
+    @State private var splitAnchor = SplitAnchor()
     @State private var arrivals = InboxArrivals()
     @State private var quickActions = SplitActionLayout.none
     @State private var lastArchiveClick: TimeInterval?
@@ -241,7 +242,11 @@ struct MailList: View {
         }
         #elseif os(macOS)
         .onChange(of: splitInbox, initial: true) { _, inbox in
-            arrivals.update(accountId: inbox.accountId, newestAt: inbox.newestAt, atTop: inbox.atTop)
+            let moved = arrivals.update(accountId: inbox.accountId, rows: inbox.rows, atTop: inbox.atTop)
+            if arrivals.pending, let key = splitAnchor.key, !moved.contains(key), !arrivals.keys.contains(key),
+               let index = inbox.rows.firstIndex(where: { $0.id == key }) {
+                arrivals.reached(index)
+            }
         }
         #endif
     }
@@ -291,7 +296,7 @@ struct MailList: View {
                                     InboxPlacement.offset(row: proxy.frame(in: .global), list: listBounds,
                                                           first: entry.index == 0)
                                 } action: { offset in
-                                    if let offset { model.trackVisibleRow(row.id, offset: offset) }
+                                    if let offset { model.trackVisibleRow(row.id, offset: offset, index: entry.index) }
                                 }
                                 .background {
                                     if entry.index == 0 || placement?.key == row.id {
@@ -317,6 +322,15 @@ struct MailList: View {
                 #else
                 ForEach(InboxEntry.items(page, now: now)) { entry in
                     entryView(entry, row: page[entry.index], query: pageQuery, accountLabels: labels)
+                        .onGeometryChange(for: Bool.self) { proxy in
+                            let rect = proxy.frame(in: .scrollView)
+                            return rect.minY <= 0 && rect.maxY > 0
+                        } action: { leading in
+                            if leading, case .conversation(let key) = entry.id {
+                                splitAnchor.key = key
+                                if arrivals.reachedAny(entry.index) { arrivals.reached(entry.index) }
+                            }
+                        }
                 }
                 #endif
                 if model.more {
@@ -329,8 +343,13 @@ struct MailList: View {
             .overlay(alignment: .top) {
                 if arrivals.pending && !splitAtTop {
                     NewMailButton {
-                        guard let first = model.rows.first else { return }
-                        let top = InboxEntry.ID.heading(first.id)
+                        guard let next = arrivals.target else { return }
+                        if next.index > 0 {
+                            scroll.scrollTo(InboxEntry.ID.conversation(next.key), anchor: .top)
+                            arrivals.reached(next.index)
+                            return
+                        }
+                        let top = InboxEntry.ID.heading(next.key)
                         if splitPosition == top {
                             // A manual scroll can leave the last requested target unchanged.
                             scroll.scrollTo(top, anchor: .top)
@@ -379,7 +398,7 @@ struct MailList: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("New mail")
-                    .accessibilityHint("Scroll to the top of the Inbox")
+                    .accessibilityHint("Scroll to the new message")
                     .accessibilityIdentifier("inbox.newMail")
                     .padding(.horizontal, MobileInboxMetrics.composeClearance)
                     .padding(.bottom, MobileInboxMetrics.margin + 6)
@@ -389,7 +408,7 @@ struct MailList: View {
                 if let key = model.restoreScroll {
                     model.restoreScroll = nil
                     // An explicit jump to new mail wins. A refresh must not interrupt a swipe.
-                    guard key == model.rows.first?.id || !inboxScroll.moving else {
+                    guard model.revealingArrival(key) || !inboxScroll.moving else {
                         placement = nil
                         return
                     }
@@ -547,15 +566,18 @@ struct MailList: View {
     }
 
     #if os(macOS)
+    // Scrolling only needs to update the anchor, not redraw the Inbox.
+    private final class SplitAnchor { var key: MailKey? }
+
     private struct SplitInbox: Equatable {
         let accountId: String?
-        let newestAt: Int64?
+        let rows: [MailRow]
         let atTop: Bool
     }
 
     private var splitInbox: SplitInbox {
         let inbox = model.folder == .inbox && model.query.isEmpty
-        return SplitInbox(accountId: model.accountId, newestAt: inbox ? model.rows.first?.at : nil, atTop: splitAtTop)
+        return SplitInbox(accountId: model.accountId, rows: inbox ? model.rows : [], atTop: splitAtTop)
     }
 
     private func activateSplitRow(_ row: MailRow, command: SwipeCommand? = nil) {
@@ -648,28 +670,63 @@ private struct InboxRowGuide: UIViewRepresentable {
 #endif
 
 struct InboxArrivals {
+    struct Arrival {
+        let key: MailKey
+        let index: Int
+        let at: Int64
+    }
+
     private var accountId: String?
-    private var newest: Int64?
-    private var pendingAfter: Int64?
+    // A sent reply can move a conversation without being an incoming message.
+    private struct Source: Hashable {
+        let accountId: String
+        let incoming: Bool
+    }
+    private var newest = [Source: Int64]()
+    private var oldest: Int64?
+    private var waiting = [Arrival]()
 
-    var pending: Bool { pendingAfter != nil }
+    var pending: Bool { !waiting.isEmpty }
+    var target: Arrival? { waiting.first }
+    var keys: Set<MailKey> { Set(waiting.lazy.map(\.key)) }
+    func reachedAny(_ index: Int) -> Bool { waiting.last.map { $0.index >= index } ?? false }
 
-    mutating func update(accountId: String?, newestAt: Int64?, atTop: Bool) {
-        guard self.accountId == accountId, let previous = newest, let newestAt else {
+    // Return the conversations to skip when preserving the scroll position.
+    // Only incoming messages belong in the New mail shortcut.
+    @discardableResult
+    mutating func update(accountId: String?, rows: [MailRow], atTop: Bool) -> Set<MailKey> {
+        if rows.isEmpty || self.accountId != accountId {
             self.accountId = accountId
-            newest = newestAt
-            pendingAfter = nil
-            return
+            newest.removeAll()
+            oldest = nil
+            waiting.removeAll()
         }
-        // Keep the highest timestamp across removals so undo isn't an arrival.
-        newest = max(previous, newestAt)
-        if atTop {
-            pendingAfter = nil
-        } else if newestAt > previous {
-            pendingAfter = pendingAfter ?? previous
-        } else if let pendingAfter, newestAt <= pendingAfter {
-            self.pendingAfter = nil
+        let earlier = Dictionary(waiting.lazy.map { ($0.key, $0.at) }, uniquingKeysWith: max)
+        waiting.removeAll(keepingCapacity: true)
+        var moved = Set<MailKey>()
+        var updated = newest
+        for (index, row) in rows.enumerated() {
+            let source = Source(accountId: row.accountId, incoming: row.folder == "inbox")
+            // Removal and Undo never lower a mailbox's last seen time.
+            if row.at > (updated[source] ?? .min) { updated[source] = row.at }
+            guard !atTop else { continue }
+            // Mailboxes absent from the last page may deliver within it. Merely
+            // loading older history cannot insert a row above its old end.
+            if let previous = newest[source] ?? oldest, row.at > previous {
+                moved.insert(row.id)
+            } else if earlier.isEmpty || earlier[row.id].map({ row.at >= $0 }) != true {
+                continue
+            }
+            if source.incoming { waiting.append(Arrival(key: row.id, index: index, at: row.at)) }
         }
+        newest = updated
+        oldest = rows.last?.at
+        return moved
+    }
+
+    // Keep the rows above the reader when they reach a later arrival first.
+    mutating func reached(_ index: Int) {
+        while let last = waiting.last, last.index >= index { waiting.removeLast() }
     }
 }
 
@@ -692,7 +749,7 @@ struct NewMailButton: View {
         .keyboardShortcut(.upArrow, modifiers: [.control, .command])
         .help("Scroll to new mail  ⌃⌘↑")
         .accessibilityLabel("New mail")
-        .accessibilityHint("Scroll to the top of the Inbox")
+        .accessibilityHint("Scroll to the new message")
         .desktopIdentifier("inbox.newMail")
     }
 }

@@ -425,7 +425,7 @@ fn connected_loopback_requires_both_confirmations_and_exact_review() {
     let empty = app.run(json!({"action":"status"})).unwrap();
     assert_eq!(empty["eligible"], true);
     assert_eq!(empty["enabled"], false);
-    assert_eq!(empty["localOnly"], true);
+    assert_eq!(empty["localOnly"], false);
     assert_eq!(empty["sampleOnly"], false);
     let endpoint = json!({"provider":"openaiCompatible","baseUrl":"http://LOCALHOST:11434"});
     let inspected = app
@@ -464,7 +464,7 @@ fn connected_loopback_requires_both_confirmations_and_exact_review() {
     assert_eq!(status["endpointId"], inspected["endpointId"]);
     assert_eq!(status["eligible"], true);
     assert_eq!(status["enabled"], true);
-    assert_eq!(status["localOnly"], true);
+    assert_eq!(status["localOnly"], false);
     assert_eq!(status["sampleOnly"], false);
     let draft = app.reply();
     for field in ["confirmCloud", "confirmBilling"] {
@@ -498,7 +498,82 @@ fn connected_loopback_requires_both_confirmations_and_exact_review() {
 }
 
 #[test]
-fn gmail_cannot_use_general_cloud_candidates_or_saved_routes() {
+fn gmail_allows_direct_providers_only_after_each_review() {
+    for provider in ["openai", "anthropic"] {
+        let app = App::new();
+        app.connect_work(Provider::Gmail);
+        let mut choose = setup();
+        choose["endpoint"]["provider"] = provider.into();
+        let saved = app.run(choose).unwrap();
+        assert_eq!(saved["enabled"], true);
+        assert_eq!(saved["loopback"], false);
+        assert_eq!(saved["gmailDirectOnly"], true);
+        let draft = app.reply();
+        for missing in [
+            None,
+            Some("confirmNoTraining"),
+            Some("confirmCloud"),
+            Some("confirmBilling"),
+        ] {
+            let review = app.preview(&draft);
+            let mut request = submit(&review, &draft);
+            if let Some(field) = missing {
+                request["confirmNoTraining"] = true.into();
+                request[field] = false.into();
+            }
+            assert_eq!(app.run(request.clone()), Err(Error::Denied));
+            request["confirmNoTraining"] = true.into();
+            assert_eq!(app.run(request), Err(Error::Unavailable));
+        }
+        let review = app.preview(&draft);
+        let mut request = submit(&review, &draft);
+        request["confirmNoTraining"] = true.into();
+        let script = Script {
+            approved: Some(&review),
+            answer: Some(Ok("Thanks for confirming.")),
+            ..Default::default()
+        };
+        let answer = app.with(request.clone(), &script).unwrap();
+        assert!(script.called.get());
+        assert_eq!(app.run(request), Err(Error::Unavailable));
+        let revised = app.run(accept(&answer, &draft)).unwrap();
+        assert_eq!(revised["body"], answer["text"]);
+        let next = app.preview(&draft);
+        assert_eq!(app.run(submit(&next, &draft)), Err(Error::Denied));
+    }
+}
+
+#[test]
+fn gmail_does_not_trust_a_provider_name_or_address_alone() {
+    let app = App::new();
+    app.connect_work(Provider::Gmail);
+    for (provider, base, compatible) in [
+        ("openai", "https://api.openai.com/v1", "openaiCompatible"),
+        (
+            "anthropic",
+            "https://api.anthropic.com/v1",
+            "anthropicCompatible",
+        ),
+    ] {
+        let mut choice = setup();
+        choice["endpoint"]["provider"] = provider.into();
+        choice["endpoint"]["baseUrl"] = "https://relay.example/v1".into();
+        assert_eq!(app.run(choice.clone()), Err(Error::Invalid));
+        choice["endpoint"]["baseUrl"] = base.into();
+        choice["endpoint"]["provider"] = compatible.into();
+        assert_eq!(app.run(choice.clone()), Err(Error::Denied));
+        assert_eq!(
+            app.run(json!({"action":"status"})).unwrap()["enabled"],
+            false
+        );
+        choice["endpoint"]["provider"] = provider.into();
+        assert_eq!(app.run(choice).unwrap()["enabled"], true);
+        app.run(json!({"action":"disconnect"})).unwrap();
+    }
+}
+
+#[test]
+fn gmail_rejects_unlisted_cloud_candidates_and_mismatched_saved_routes() {
     let app = App::new();
     let saved = app.run(setup()).unwrap();
     assert_eq!(saved["sampleOnly"], true);
@@ -511,7 +586,7 @@ fn gmail_cannot_use_general_cloud_candidates_or_saved_routes() {
     let status = app.run(json!({"action":"status"})).unwrap();
     assert_eq!(status["eligible"], false);
     assert_eq!(status["enabled"], false);
-    assert_eq!(status["localOnly"], true);
+    assert_eq!(status["localOnly"], false);
     assert_eq!(app.run(submit(&preview, &second)), Err(Error::Denied));
     assert_eq!(app.run(accept(&proposal, &draft)), Err(Error::Denied));
     let request =

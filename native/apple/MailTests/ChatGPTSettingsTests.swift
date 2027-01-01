@@ -300,7 +300,7 @@ final class ChatGPTSettingsTests: XCTestCase {
     }
 
     func testConnectedPlansCanSignInButCannotRunASampleConversation() async {
-        for provider in [MailProvider.graph, .imap, .pop3] {
+        for provider in [MailProvider.gmail, .graph, .imap, .pop3] {
             let page = await open(sample: false, provider: provider)
             XCTAssertTrue(page.needsSignIn)
             desk.signIn()
@@ -312,10 +312,10 @@ final class ChatGPTSettingsTests: XCTestCase {
             XCTAssertNil(page.review)
             desk.status = "notConnected"
         }
-        XCTAssertEqual(desk.actions, Array(repeating: .status, count: 6))
+        XCTAssertEqual(desk.actions, Array(repeating: .status, count: 8))
     }
 
-    func testGmailAndAnUnsignedCopyGetNoFurther() async {
+    func testOlderEngineAndUnsignedCopyDoNotOpenSignIn() async {
         desk.status = "unavailable"
         desk.unavailable = ["reason": "localOnly", "pending": [String]()]
         let real = await open(sample: false, provider: .gmail)

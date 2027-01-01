@@ -348,7 +348,7 @@ final class HandoffSessionTests: XCTestCase {
         XCTAssertEqual(desk.commands.last, .init(action: .consent, accountId: "work", enabled: false))
     }
 
-    func testGmailNewMessagesAndQueuedRepliesCannotBeHandedOff() async throws {
+    func testNewMessagesAndQueuedRepliesCannotBeHandedOff() async throws {
         _ = try await reply()
         let (engine, sample) = (editor.engine, editor.account)
         let real = MailAccount(id: "work", provider: .gmail, email: sample.email, name: "", aliases: [], signature: "", sample: false)
@@ -357,7 +357,7 @@ final class HandoffSessionTests: XCTestCase {
             change(session)
             return session
         }
-        for session in [session(real, editor.draft), session(sample, ComposeDraft(id: "new", accountId: "work")),
+        for session in [session(real, ComposeDraft(id: "new", accountId: "work")), session(sample, ComposeDraft(id: "new", accountId: "work")),
                         session(sample, editor.draft) { $0.busy = true },
                         session(sample, editor.draft) { $0.status.outbox = .queued(until: .distantFuture) }] {
             let handoff = HandoffSession(editor: session, host: desk.host())
@@ -372,15 +372,23 @@ final class HandoffSessionTests: XCTestCase {
 
     func testRequestContainsOnlyTheCodeAndInstructionsWhileWaitingForOneRead() async throws {
         let code = "A-d9_e0FUH1EsmwA12w2ZQ"
-        for provider in [MailProvider.graph, .imap, .pop3] {
+        for provider in [MailProvider.gmail, .graph, .imap, .pop3] {
             let handoff = try await reply(saying: "My unsent text", connected: provider)
             desk.changes[.preview] = ["readCode": code]
             try await go(to: .preview, handoff)
             handoff.copyRequest()
             XCTAssertTrue(desk.copied.isEmpty)
             let preview = try await shown(handoff)
-            handoff.approve(preview)
+            if provider == .gmail {
+                handoff.approve(preview)
+                XCTAssertNil(handoff.step)
+                XCTAssertEqual(handoff.page, .preview(preview))
+                XCTAssertFalse(desk.actions.contains(.approve))
+            }
+            handoff.approve(preview, noTraining: provider == .gmail)
             await wait { if case .open = handoff.page { true } else { false } }
+            let approved = try XCTUnwrap(desk.commands.last { $0.action == .approve })
+            XCTAssertEqual(approved.confirmNoTraining, provider == .gmail ? true : nil)
             XCTAssertTrue(desk.copied.isEmpty)
             handoff.copyRequest()
             let request = try XCTUnwrap(desk.copied.first)

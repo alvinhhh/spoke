@@ -44,6 +44,8 @@ pub enum Command {
     Approve {
         account_id: String,
         preview_id: u64,
+        #[serde(default)]
+        confirm_no_training: bool,
     },
     /// Get the returned text, to show beside the user's draft.
     Take {
@@ -96,29 +98,20 @@ struct Connection {
 }
 
 impl Consent {
-    fn for_mailbox(m: &Mailbox) -> Option<Self> {
-        let connected = match (m.account.sample, m.account.provider) {
-            (true, _) => None,
-            (false, Provider::Gmail) => return None,
-            (false, provider @ (Provider::Graph | Provider::Imap | Provider::Pop3)) => {
-                Some(Connection {
-                    provider,
-                    generation: m.generation.clone(),
-                })
-            }
-        };
-        Some(Self {
+    fn for_mailbox(m: &Mailbox) -> Self {
+        Self {
             account_id: m.account.id.clone(),
             sample_only: m.account.sample,
-            connected,
-        })
+            connected: (!m.account.sample).then(|| Connection {
+                provider: m.account.provider,
+                generation: m.generation.clone(),
+            }),
+        }
     }
 }
 
 fn allowed(m: &Mailbox) -> Result<bool> {
-    let Some(expected) = Consent::for_mailbox(m) else {
-        return Ok(false);
-    };
+    let expected = Consent::for_mailbox(m);
     Ok(m.get::<Consent>(CONSENT)?.as_ref() == Some(&expected))
 }
 
@@ -210,7 +203,8 @@ impl Service {
             Command::Approve {
                 account_id,
                 preview_id,
-            } => self.approve(engine, &account_id, preview_id, cancel),
+                confirm_no_training,
+            } => self.approve(engine, &account_id, preview_id, confirm_no_training, cancel),
             Command::Take {
                 account_id,
                 draft_id,
@@ -287,10 +281,8 @@ impl Service {
         if !enabled {
             m.clear(CONSENT)?;
             self.forget(account_id);
-        } else if let Some(consent) = Consent::for_mailbox(m) {
-            m.set(CONSENT, &consent)?;
         } else {
-            return Err(Error::Unavailable);
+            m.set(CONSENT, &Consent::for_mailbox(m))?;
         }
         drop(state);
         self.status(engine, account_id)
@@ -301,6 +293,7 @@ impl Service {
         engine: &Engine,
         account_id: &str,
         preview_id: u64,
+        confirm_no_training: bool,
         cancel: &Cancel,
     ) -> Result<Value> {
         let shown = self.pending().preview.clone();
@@ -311,6 +304,11 @@ impl Service {
             return Err(Error::WrongAccount);
         }
         let live = records(&*engine.lock()?, account_id, &target.draft_id)?;
+        if let Err(error) = crate::endpoint::confirm_processing(&live.account, confirm_no_training)
+        {
+            self.pending().preview.take_if(|(id, _)| *id == preview_id);
+            return Err(error);
+        }
         check(cancel)?;
         // Hold no lock here. This may wait for the last approval's thread, which may in turn wait
         // for the mailboxes.

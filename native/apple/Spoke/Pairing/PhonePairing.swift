@@ -52,7 +52,7 @@ final class PhonePairing: PairingUser {
     init(center: PairingCenter, accounts: [MailAccount], camera: @escaping @MainActor () async -> Camera) {
         self.center = center
         self.camera = camera
-        mailboxes = accounts.filter { !Endpoint.localOnly($0) }
+        mailboxes = accounts.filter { !$0.isConnectedGmail }
     }
 
     private var client: PairingClient { center.client }

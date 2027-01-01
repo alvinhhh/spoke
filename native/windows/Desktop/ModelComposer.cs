@@ -334,7 +334,8 @@ internal sealed partial class Workspace
         AddInputs(content, run, preview.Instructions, preview.Prompt,
             SourceLimits(preview.Sources.Length, preview.Omitted, preview.Withheld, preview.Shortened), preview.ExpiresAt);
         var approval = await ApproveModel(account, preview.Loopback,
-            $"Send the instructions and prompt above to {ServiceName(preview.Endpoint)}", "Review model request", "Send once", content);
+            $"Send the instructions and prompt above to {ServiceName(preview.Endpoint)}", "Review model request", "Send once", content,
+            gmailNotice: "Use an API account with data sharing for training off. Spoke can’t check that setting.");
         if (approval == null || !run.Current(preview.ExpiresAt)) return;
 
         await SubmitModel(run, "Waiting for the model. Editing cancels this request.",
@@ -394,7 +395,8 @@ internal sealed partial class Workspace
             SourceLimits(preview.Sources.Length, preview.Omitted, preview.Withheld, preview.Shortened), preview.ExpiresAt);
         content.Children.Add(Theme.Text("Don’t share children’s personal data."));
         var approval = await ApproveModel(account, false, "Send the instructions and prompt above to OpenAI", "Review ChatGPT request",
-            "Send once", content, charges: "Use my ChatGPT plan, which may charge credits");
+            "Send once", content, charges: "Use my ChatGPT plan, which may charge credits",
+            gmailNotice: "In ChatGPT Data Controls, turn off “Improve the model for everyone”. Don’t submit this conversation as feedback. Spoke can’t check that setting.");
         if (approval == null || !run.Current(preview.ExpiresAt)) return;
 
         await SubmitModel(run, "Waiting for ChatGPT. Editing cancels this request.",

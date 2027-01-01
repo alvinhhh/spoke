@@ -7,16 +7,13 @@ import kotlinx.coroutines.*
 internal fun Throwable.endpointProblem(account: Account) = when (code) {
     "invalid" -> if (account.sample) "Check the service address, model and input. Use fictional text only."
         else "Check the service address, model and input."
-    "endpointOff" -> if (account.localEndpointsOnly) "Choose a local model in Settings first."
-        else "Choose a model provider in Settings first."
-    "endpointKey", "unauthorized" -> if (account.localEndpointsOnly) "Check the local service key in Settings."
-        else "Check the API key in Settings under Model providers."
+    "endpointOff" -> "Choose a model provider in Settings first."
+    "endpointKey", "unauthorized" -> "Check the API key in Settings under Model providers."
     "endpointVault" -> "Couldn’t replace the saved key. Reopen settings before trying again."
-    "offline" -> if (account.localEndpointsOnly) "Check that the service is running on this device."
-        else "Couldn’t reach the provider. Check the address and connection."
+    "offline" -> "Couldn’t reach the provider. Check the address and connection."
     "denied" -> when {
         account.sample -> "Access denied. Check the sample mailbox and provider permissions."
-        account.localEndpointsOnly -> "Gmail requires a local model at a loopback address such as 127.0.0.1 or [::1]."
+        account.gmailDirectOnly -> "For Gmail, choose OpenAI, Anthropic or a server on this device."
         else -> "Check the provider and permissions. A server on this device must run the model locally."
     }
     "rateLimited" -> "Provider limit reached. Try again later."

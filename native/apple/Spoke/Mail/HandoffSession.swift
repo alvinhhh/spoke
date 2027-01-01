@@ -18,6 +18,7 @@ enum Handoff {
         var draftId: String?
         var revision: Int64?
         var previewId: Int64?
+        var confirmNoTraining: Bool?
         var proposalId: String?
         var body: String?
     }
@@ -261,7 +262,6 @@ final class HandoffSession {
     }
 
     private var obstacle: String? {
-        if Endpoint.localOnly(account) { return "Use a local model for Gmail." }
         if editor.draft.threadId == nil { return "This works only for a reply." }
         if editor.busy || editor.inOutbox { return "This message is on its way out. Cancel sending it first." }
         return nil
@@ -375,8 +375,8 @@ final class HandoffSession {
     }
 
     /// Opens the text the user just read to one session. Only the button below it calls this.
-    func approve(_ preview: Handoff.Preview) {
-        guard page == .preview(preview), step == nil else { return }
+    func approve(_ preview: Handoff.Preview, noTraining: Bool = false) {
+        guard page == .preview(preview), step == nil, !account.isConnectedGmail || noTraining else { return }
         run(.opening) { [self] in
             // App Nap could otherwise keep the session waiting for too long.
             let rest = host.stayAwake()
@@ -384,7 +384,8 @@ final class HandoffSession {
             try verify()
             var status: Handoff.Status
             do {
-                status = try await watch(.init(action: .approve, accountId: account.id, previewId: preview.id))
+                status = try await watch(.init(action: .approve, accountId: account.id, previewId: preview.id,
+                                               confirmNoTraining: account.isConnectedGmail ? noTraining : nil))
                 wasOpen = true
             } catch {
                 // Rust says "cancelled" if it was open for a moment.

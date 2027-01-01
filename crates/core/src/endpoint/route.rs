@@ -43,16 +43,18 @@ impl Route {
         Ok(())
     }
 
-    fn local_only(m: &Mailbox) -> bool {
-        // Gmail requires a personalized model. A general API URL cannot establish that.
-        !m.account.sample && m.account.provider == Provider::Gmail
-    }
-
     fn eligible(&self, m: &Mailbox) -> bool {
         if self.endpoint.local() || m.account.sample {
             self.cloud_for.is_none()
         } else {
-            !Self::local_only(m) && self.cloud_for == Some(m.account.provider)
+            // A compatible URL can forward mail anywhere. For Gmail, only the
+            // built-in services with fixed, validated API origins are available.
+            self.cloud_for == Some(m.account.provider)
+                && (m.account.provider != Provider::Gmail
+                    || matches!(
+                        self.endpoint.provider,
+                        inference::Provider::Openai | inference::Provider::Anthropic
+                    ))
         }
     }
 
@@ -100,7 +102,8 @@ impl Route {
         Ok(json!({
             "eligible": eligible,
             "sampleOnly": m.account.sample || !eligible,
-            "localOnly": Self::local_only(m),
+            "localOnly": false,
+            "gmailDirectOnly": !m.account.sample && m.account.provider == Provider::Gmail,
             "enabled": eligible && saved.as_ref().is_some_and(|s| s.eligible(m) && Some(&s.endpoint) == shown.map(|r| &r.endpoint)),
             "endpoint": shown.map(|r| &r.endpoint),
             "endpointId": shown.map(|r| &r.endpoint_id),

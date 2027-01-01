@@ -306,7 +306,7 @@ struct ModelServerControls: View {
     @State private var reads = 0
     @State private var start: Endpoint.Start?
 
-    static func title(for account: MailAccount) -> String { Endpoint.localOnly(account) ? "Local model server" : "Model provider" }
+    static func title(for account: MailAccount) -> String { "Model provider" }
 
     private var client: EndpointClient? {
         model.engine.map { EndpointClient(account: account, engine: $0, keys: model.access.endpointKeys) }
@@ -338,7 +338,7 @@ struct ModelServerControls: View {
                 Text(verbatim: "\(route.target.provider.title) · \(route.target.model)").fontWeight(.medium)
                 Text(verbatim: route.target.baseUrl).font(.callout.monospaced())
                 if saved.isUsable {
-                    details("In the composer, choose Writing tools, then \(Endpoint.localOnly(account) ? "Ask a local model" : "Ask a model").")
+                    details("In the composer, choose Writing tools, then Ask a model.")
                     details(route.loopback ? EndpointSummary.localWarning : "Requests leave this device.")
                 } else {
                     ComposerNotice(symbol: "exclamationmark.triangle", text: Endpoint.unusable, isProblem: true)

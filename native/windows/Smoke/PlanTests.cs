@@ -9,7 +9,7 @@ internal static class PlanTests
 {
     public static readonly (string Name, Func<Task> Run)[] All =
     [
-        ("ChatGPT plan writing only for Outlook, IMAP and POP3", Mailboxes),
+        ("ChatGPT plan writing for Gmail, Outlook, IMAP and POP3", Mailboxes),
         ("ChatGPT plan requests carry no key or other route", Commands),
         ("ChatGPT plan preview stays bound to its draft, model and account", Bound),
         ("ChatGPT plan sends only what was approved", Approval),
@@ -96,7 +96,7 @@ internal static class PlanTests
 
     private static async Task Mailboxes()
     {
-        foreach (var kind in new[] { "graph", "imap", "pop3" })
+        foreach (var kind in new[] { "graph", "imap", "pop3", "gmail" })
         {
             var account = Real with { Id = kind, Provider = kind };
             var server = new Server { Owner = account };
@@ -105,6 +105,16 @@ internal static class PlanTests
             var client = mail.ChatGpt(account);
             That(server.Requests.Count == 0, "Nothing is asked before the user does");
             That((await Ask(client, Original with { AccountId = kind })).AccountId == kind, "Preview for " + kind);
+            if (kind == "gmail")
+            {
+                var draft = Original with { AccountId = kind };
+                var request = await Ask(client, draft);
+                await Fails("denied", () => client.SubmitPlan(draft, request, Yes, default));
+                That(server.Count("submitPlan") == 0, "A Gmail request needs the extra confirmation");
+                await client.SubmitPlan(draft, request, Yes with { NoTraining = true }, default);
+                using var sent = JsonDocument.Parse(server.Sent("submitPlan"));
+                That(sent.RootElement.GetProperty("confirmNoTraining").GetBoolean(), "Gmail approval travels with this request");
+            }
             // The built-in examples have no place here.
             await Fails("denied", () => client.Preview(ChatGptExample.VenueBooking, ChatGptGoal.Accept, "model-a"));
             await Fails("denied", () => client.Approve(new("p", Later, ChatGptExample.VenueBooking, ChatGptGoal.Accept, "model-a", "OpenAI", "", "",
@@ -118,7 +128,7 @@ internal static class PlanTests
             await Fails("internal", () => client.Status());
         }
 
-        foreach (var provider in new[] { "gmail", "future", "" })
+        foreach (var provider in new[] { "future", "" })
         {
             var account = Real with { Provider = provider };
             var server = new Server();

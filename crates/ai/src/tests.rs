@@ -1762,11 +1762,12 @@ fn mcp_read_code_belongs_to_one_connected_scope() {
         };
         mcp::Scope::new(&current, &account.email, None)
     };
-    assert_eq!(
-        scope(false, Provider::Gmail).err(),
-        Some(Error::Unavailable)
-    );
-    for provider in [Provider::Graph, Provider::Imap, Provider::Pop3] {
+    for provider in [
+        Provider::Gmail,
+        Provider::Graph,
+        Provider::Imap,
+        Provider::Pop3,
+    ] {
         let sample = scope(true, provider).unwrap();
         assert_eq!(sample.read_code(), None);
         let approved = scope(false, provider).unwrap();

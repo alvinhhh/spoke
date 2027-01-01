@@ -115,7 +115,9 @@ The **Sent with Spoke** link is on by default. Turn it off in **Delivery** on Ma
 
 Spoke shows embedded images offline. For [remote images](docs/privacy.md#remote-content-and-read-receipts), choose **Load images once** or save an exception in the message. Remove exceptions in the mailbox's **Images** settings.
 
-Writing tools are optional. Choose an [on-device model](docs/device-model.md) or [local server](docs/endpoints.md#use-a-local-model) for each mailbox. For Outlook, IMAP and POP3, use a [cloud provider](docs/endpoints.md#use-a-cloud-provider) with an API key or an eligible [ChatGPT plan](docs/chatgpt-api.md) on Mac and Windows. Mac and Windows also support [reply drafts with Claude Code](docs/handoff-api.md). On iOS and Android, those accounts can use a [paired computer](docs/pairing.md) to draft replies. Review the text and destination before each request.
+Writing tools are optional. Choose an [on-device model](docs/device-model.md), [local server](docs/endpoints.md#use-a-local-model) or [cloud provider](docs/endpoints.md#use-a-cloud-provider) for each mailbox. On Mac and Windows, you can also use a [ChatGPT plan](docs/chatgpt-api.md) or [draft a reply with Claude Code](docs/handoff-api.md). Review the destination and text before sharing. On iOS and Android, Outlook, IMAP and POP3 can also use a [paired computer](docs/pairing.md).
+
+**Gmail in source builds.** You can approve one request at a time using ChatGPT, Claude Code or a direct OpenAI or Anthropic API key. [Check the account’s data controls](docs/endpoints.md#gmail) first. Spoke v1.0.2 keeps Gmail writing local.
 
 ## Development
 

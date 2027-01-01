@@ -353,7 +353,7 @@ fn a_sample_goes_from_sign_in_to_editable_text() {
 }
 
 #[test]
-fn a_gmail_mailbox_reaches_neither_the_plan_store_nor_the_network() {
+fn gmail_can_check_status_but_cannot_send_through_the_sample_commands() {
     let mut app = App::new();
     app.engine = None;
     {
@@ -366,30 +366,17 @@ fn a_gmail_mailbox_reaches_neither_the_plan_store_nor_the_network() {
         store.register(account).unwrap();
     }
     app.restart();
-    let actions = [
-        json!({"action":"status"}),
-        json!({"action":"unlock"}),
-        json!({"action":"connect"}),
-        json!({"action":"models"}),
-        json!({"action":"verify","model":"model-a","consent":true}),
+    let state = app.call("status", json!({"accountId":"real"}));
+    assert_eq!(state["status"], "notConnected");
+    for mut action in [
         json!({"action":"preview","thread":"venueBooking","goal":"accept","model":"model-a"}),
         json!({"action":"approve","previewId":"preview_1"}),
-        json!({"action":"disconnect"}),
-        json!({"action":"forget"}),
-    ];
-    for mut action in actions {
+    ] {
         action["accountId"] = "real".into();
-        let state = app.call("status", action.clone());
-        assert_eq!(state["status"], "unavailable", "{action}");
-        assert_eq!(state["unavailable"]["reason"], "localOnly");
-        assert_eq!(state["unavailable"]["pending"], json!([]));
+        action["op"] = "chatgpt".into();
+        assert_eq!(app.engine().execute(request(action)), Err(Error::Denied));
     }
-    assert_eq!(app.wallet.calls.load(Ordering::SeqCst), 0);
     assert!(app.world.api.server().seen.is_empty());
-    // Removing it doesn't need the credential store either.
-    app.wallet.lock(true);
-    let remove = json!({"op":"remove","accountId":"real"});
-    assert_eq!(app.engine().execute(request(remove)), Ok(Value::Null));
 }
 
 #[test]

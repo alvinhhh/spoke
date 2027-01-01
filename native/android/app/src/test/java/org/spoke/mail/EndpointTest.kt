@@ -42,8 +42,8 @@ private class EndpointBridge(private val fake: FakeEngine) : Bridge by fake {
         calls += input
         val id = input.field("accountId")
         val account = fake.accounts.single { it.id == id }
-        val localOnly = !account.sample && account.provider == Provider.gmail
-        val off = EndpointStatus(true, account.sample, false, loopback = false, localOnly = localOnly)
+        val gmail = !account.sample && account.provider == Provider.gmail
+        val off = EndpointStatus(true, account.sample, false, loopback = false, localOnly = false, gmailDirectOnly = gmail)
         val current = saved[id] ?: off
         fun draft() = codec.decodeFromJsonElement<Draft>(input.getValue("draft"))
         val data = when (input.action) {
@@ -55,6 +55,8 @@ private class EndpointBridge(private val fake: FakeEngine) : Bridge by fake {
                 }
                 val endpoint = inputRoute.copy(baseUrl = base.ifEmpty {
                     when (inputRoute.provider) {
+                        ModelProvider.openai -> if (gmail) "https://api.openai.com/v1" else "https://openai.example/v1"
+                        ModelProvider.anthropic -> if (gmail) "https://api.anthropic.com/v1" else "https://anthropic.example/v1"
                         ModelProvider.ollama -> "http://127.0.0.1:11434/v1"
                         ModelProvider.lmStudio -> "http://127.0.0.1:1234/v1"
                         else -> "https://${inputRoute.provider.name}.example/v1"
@@ -63,8 +65,9 @@ private class EndpointBridge(private val fake: FakeEngine) : Bridge by fake {
                 val name = "$generation-$id-${endpoint.provider.name}-${endpoint.baseUrl.hashCode()}"
                 val host = java.net.URI(endpoint.baseUrl).host
                 val loopback = host.startsWith("127.") || host == "[::1]"
-                val route = EndpointStatus(!localOnly || loopback, account.sample,
-                    input.action == "setup" || (current.enabled && endpoint == current.endpoint), endpoint, name, loopback, localOnly)
+                val direct = endpoint.provider in listOf(ModelProvider.openai, ModelProvider.anthropic)
+                val route = EndpointStatus(!gmail || loopback || direct, account.sample,
+                    input.action == "setup" || (current.enabled && endpoint == current.endpoint), endpoint, name, loopback, localOnly = false, gmailDirectOnly = gmail)
                 if (input.action == "setup") saved[id] = route
                 codec.encodeToJsonElement(adjust(route))
             }
@@ -301,7 +304,7 @@ class EndpointTest {
         assertNotNull(writer.problem)
         assertEquals(listOf("status"), f.calls.map { it.action })
         val saved = f.configure(key = null, endpoint = localEndpoint)
-        assertTrue(saved.localOnly && saved.eligible && saved.loopback && !saved.sampleOnly)
+        assertTrue(saved.gmailDirectOnly && !saved.localOnly && saved.eligible && saved.loopback && !saved.sampleOnly)
         f.bridge.sources = correction
         writer.prepare(); runCurrent()
         val request = checkNotNull(writer.preview)
@@ -322,14 +325,44 @@ class EndpointTest {
         assertTrue(f.fake.operations("save").isEmpty())
     }
 
-    @Test fun gmailRejectsRemoteHostsCloudProvidersAndCloudModels() = runTest {
+    @Test fun gmailNeedsANewConfirmationBeforeSendingToEitherDirectApi() = runTest {
+        for (provider in listOf(ModelProvider.openai, ModelProvider.anthropic)) {
+            val f = Fixture(this, sample = false)
+            val route = f.configure(endpoint = Endpoint(provider, "model"))
+            assertTrue(route.gmailDirectOnly && !route.localOnly && !route.loopback)
+            val preview = f.client.preview(f.account, f.draft, WritingTask.shorten, "")
+            f.keys.unreadable += f.keys.ids()
+            val before = f.calls.toList()
+            for (approval in incompleteApprovals.map { it.copy(confirmNoTraining = true) } + approvedEndpoint) {
+                assertEquals("denied", runCatching { f.client.submit(f.account, preview, f.draft, approval) }.exceptionOrNull()?.code)
+            }
+            assertEquals(before, f.calls)
+            val confirmed = approvedEndpoint.copy(confirmNoTraining = true)
+            for (bad in listOf(route.copy(gmailDirectOnly = false),
+                route.copy(endpoint = checkNotNull(route.endpoint).copy(baseUrl = "https://proxy.example/v1")))) {
+                f.bridge.adjust = { bad }
+                assertEquals("denied", runCatching { f.client.submit(f.account, preview, f.draft, confirmed) }.exceptionOrNull()?.code)
+            }
+            f.bridge.adjust = { it }
+            f.keys.unreadable.clear()
+            val result = f.client.submit(f.account, preview, f.draft, confirmed)
+            assertEquals("Proposed", result.message)
+            val sent = f.calls.single { it.action == "submit" }
+            assertEquals(true, sent.getValue("confirmNoTraining").jsonPrimitive.boolean)
+            assertFalse(f.calls.any { it.action != "submit" && "confirmNoTraining" in it })
+            assertEquals("Original", f.editor.draft.body)
+        }
+    }
+
+    @Test fun gmailRejectsUnlistedCloudProvidersRemoteCustomHostsAndForwardedLocalModels() = runTest {
         val f = Fixture(this, sample = false)
         val invalid = listOf("https://mail.example/v1", "http://localhost.example:1234", "https://127.0.0.1.example",
             "https://10.0.2.2", "https://192.168.1.1", "https://[::2]", "https://127.0.0.1@other.example",
             "https://other.example@127.0.0.1", "http://127.1", "http://127.0.0.256", "http://127.0.0.1:0",
             "https://127.0.0.1?token=value").map { localEndpoint.copy(baseUrl = it) } +
             listOf(localEndpoint.copy(model = "model:cLoUd"), localEndpoint.copy(model = "model-CLOUD:latest"),
-                Endpoint(ModelProvider.openai, "model"), localEndpoint.copy(provider = ModelProvider.anthropic))
+                Endpoint(ModelProvider.gemini, "model"), Endpoint(ModelProvider.openai, "model", "https://proxy.example/v1"),
+                localEndpoint.copy(provider = ModelProvider.anthropic))
         for (candidate in invalid) {
             assertEquals("denied", runCatching { f.client.inspect(f.account, candidate) }.exceptionOrNull()?.code)
         }
@@ -363,21 +396,22 @@ class EndpointTest {
     @Test fun providerMatrixKeepsSyntheticAndGmailPoliciesSeparateFromConnectedCloudMailboxes() = runTest {
         for (provider in Provider.entries) for (sample in listOf(true, false)) {
             val f = Fixture(this, sample = sample, provider = provider)
-            val localOnly = !sample && provider == Provider.gmail
+            val gmail = !sample && provider == Provider.gmail
             val off = f.client.status(f.account)
-            assertEquals(EndpointStatus(true, sample, false, loopback = false, localOnly = localOnly), off)
+            assertEquals(EndpointStatus(true, sample, false, loopback = false, localOnly = false, gmailDirectOnly = gmail), off)
             for (modelProvider in ModelProvider.entries) {
                 val candidate = if (modelProvider.custom) remoteEndpoint.copy(provider = modelProvider)
                     else Endpoint(modelProvider, "text")
                 val local = modelProvider == ModelProvider.ollama || modelProvider == ModelProvider.lmStudio
-                if (localOnly && !local) {
+                if (gmail && !local && modelProvider !in listOf(ModelProvider.openai, ModelProvider.anthropic)) {
                     assertEquals("denied", runCatching { f.client.inspect(f.account, candidate) }.exceptionOrNull()?.code)
                 } else {
                     val route = f.client.inspect(f.account, candidate)
                     assertTrue(route.eligible && !route.enabled)
                     assertEquals(local, route.loopback)
                     assertEquals(sample, route.sampleOnly)
-                    assertEquals(localOnly, route.localOnly)
+                    assertEquals(gmail, route.gmailDirectOnly)
+                    assertFalse(route.localOnly)
                 }
             }
             assertEquals(off, f.client.selection(f.account))
@@ -385,7 +419,7 @@ class EndpointTest {
             assertTrue(f.keys.ids().isEmpty())
             val local = f.configure(key = null, endpoint = localEndpoint.copy(baseUrl = "https://127.0.0.1:1234/v1"))
             assertTrue(local.enabled && local.loopback)
-            assertEquals(localOnly, local.localOnly)
+            assertEquals(gmail, local.gmailDirectOnly)
             assertEquals(sample, local.sampleOnly)
             f.bridge.models = listOf("text", "text:cloud", "other-CLOUD:latest")
             assertEquals(listOf("text"), f.client.discover(f.account, local, null, approvedEndpoint))
@@ -562,7 +596,7 @@ class EndpointTest {
         val request = f.client.preview(f.account, f.draft, WritingTask.shorten, "")
         f.keys.unreadable += f.keys.ids()
         for (bad in listOf(route.copy(eligible = false), route.copy(sampleOnly = true),
-            route.copy(localOnly = false), route.copy(loopback = false),
+            route.copy(gmailDirectOnly = false), route.copy(localOnly = true), route.copy(loopback = false),
             route.copy(endpoint = localEndpoint.copy(baseUrl = "https://remote.example/v1")),
             route.copy(endpoint = localEndpoint.copy(model = "text:cloud")))) {
             f.bridge.adjust = { bad }
@@ -688,7 +722,7 @@ class EndpointTest {
         for (sample in listOf(true, false)) for (provider in Provider.entries) {
             val f = Fixture(this, threadId = "quote", sample = sample, provider = provider)
             f.bridge.sources = correction
-            f.configure(endpoint = if (f.account.localEndpointsOnly) localEndpoint else remoteEndpoint)
+            f.configure(endpoint = if (f.account.gmailDirectOnly) localEndpoint else remoteEndpoint)
             runCurrent()
             f.editor.startWriting()
             val writer = checkNotNull(f.editor.writer)

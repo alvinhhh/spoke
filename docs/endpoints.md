@@ -6,7 +6,7 @@ to share text with a model.
 
 ## Use a cloud provider
 
-1. In Settings, choose the Outlook, IMAP or POP3 mailbox and open **Model provider**.
+1. In Settings, choose the mailbox and open **Model provider**.
    On Android, select the mailbox under **Model providers**.
 2. Choose the service. Enter a model name or request a model list. Check the address
    before entering an API key. Listing models contacts the service without sending mail.
@@ -17,12 +17,36 @@ to share text with a model.
    Only the sender can send the message.
 
 An API key can incur charges even if you pay for a chat subscription. Spoke never
-switches to a paid API on its own. For Gmail, see [model restrictions](registration.md#cloud-ai).
+switches to a paid API on its own. For Gmail, see [Gmail](#gmail).
 
 An endpoint has a `provider`, a `baseUrl` and a `model`. The built-in providers are
 `openai`, `anthropic`, `gemini`, `mistral`, `xai`, `deepseek`, `ollama` and `lmStudio`.
 Omit the base for a built-in provider. For `openaiCompatible` or `anthropicCompatible`, supply
 the API prefix. A bare origin defaults to `/v1`. Remote bases require HTTPS.
+
+## Gmail
+
+Spoke v1.0.2 keeps Gmail writing local. In source builds you can choose OpenAI or Anthropic
+with an API key. On Mac and Windows you can also sign in with a ChatGPT plan or hand a
+reply to Claude Code. Each option starts off. The mail connection gives the model no Gmail
+password, token, mailbox search or permission to send.
+
+Use an account for yourself or your organization. Keep model training and feedback
+sharing off. Spoke cannot verify settings in another service. If you cannot confirm the
+settings, use an on-device model.
+
+- **ChatGPT**. In Settings → Data Controls, turn off **Improve the model for everyone**.
+  Check [OpenAI’s training and feedback controls](https://help.openai.com/en/articles/5722486-how-your-data-is-used-to-improve-model-performance).
+- **Claude Code**. Use a private session connected directly to Anthropic. Check
+  [Claude’s model improvement and history settings](https://code.claude.com/docs/en/data-usage).
+  Keep other tools out of this session. Review the excerpts, then copy the one-time request.
+- **API key**. Use the built-in OpenAI or Anthropic option. Check the organization’s
+  data-sharing settings. Spoke refuses remote custom URLs for Gmail.
+- **Local server**. Use a model on this device and disable forwarding in the server.
+
+Check the preview each time. For a cloud request, confirm the provider will keep that text
+out of training. Do not submit the conversation as feedback. The provider may still retain
+service logs. [What is shared](privacy.md) · [Google review](registration.md#cloud-ai)
 
 ## Use a local model
 
@@ -38,8 +62,11 @@ settings and turn off forwarding before use.
 
 ## Setup and vault access
 
-1. Call `status` before setup. `localOnly` is true for connected Gmail accounts. Outlook,
-   IMAP and POP3 return `localOnly: false` and `sampleOnly: false` for eligible routes.
+1. Call `status` before setup. Connected Gmail returns `gmailDirectOnly: true`.
+   For a remote request require the built-in `openai` at `https://api.openai.com/v1`
+   or `anthropic` at `https://api.anthropic.com/v1`. A local server still needs a
+   numeric loopback address. Other accounts return `gmailDirectOnly: false`.
+   Older engines can return `localOnly: true`. Never upgrade that answer to cloud access.
    A saved remote address without approval for this mailbox’s provider returns
    `eligible: false`, `enabled: false` and `sampleOnly: true`. Show it only for removal
    or replacement. Require a fresh key and approval to enable it. Test mailboxes always
@@ -73,11 +100,11 @@ zeroizing string. Hosts must also manage their own buffers and serialized copies
 
 ## ChatGPT plan
 
-On Mac and Windows, [sign in with ChatGPT](chatgpt-api.md) for the chosen Outlook, IMAP or POP3 account and verify a model. This path works independently of any saved API key or server.
+On Mac and Windows, [sign in with ChatGPT](chatgpt-api.md) for the chosen mailbox and verify a model. This path works independently of any saved API key or server.
 
 1. Call `endpoint` with `action: "previewPlan"`, `accountId`, the verified `model` slug, `draft`, `task` and optional `instruction`. The result has the same draft, text, expiry and source fields as `preview` below. Instead of `endpoint`, `endpointId` and `loopback`, it contains `service: "chatgpt"`, `model`, `identity` (a label and connection tag) and `cost`. Reject an unexpected account, model, connection tag or destination.
 2. Show the mailbox, ChatGPT identity, OpenAI as the destination, model, cost and both text inputs. Ask separately for permission to share the text and use the plan. Do not send children’s personal information.
-3. After both approvals, call `submitPlan` with `accountId`, `requestId`, the unchanged `draft`, `confirmCloud: true` and `confirmBilling: true`. Pass no API key or server fields. Submit within three minutes of the preview. Each approval works once. You have fifteen minutes to review a returned suggestion. A failed request requires a fresh review.
+3. For connected Gmail, also ask for the [training confirmation](#gmail) and pass `confirmNoTraining: true` on that request only. After approval, call `submitPlan` with `accountId`, `requestId`, the unchanged `draft`, `confirmCloud: true` and `confirmBilling: true`. Pass no API key or server fields. Submit within three minutes of the preview. Each approval works once. You have fifteen minutes to review a returned suggestion. A failed request requires a fresh review.
 4. Handle `check` and `cancel` as below. An edit, replacement request, changed source, pause or sign-out invalidates the earlier approval. No draft request is retried automatically.
 
 ## One proposed change
@@ -96,7 +123,9 @@ On Mac and Windows, [sign in with ChatGPT](chatgpt-api.md) for the chosen Outloo
    The preview also returns `sourceIds`, `omitted`, `withheld`, `shortened`, `requestId`,
    `endpointId` and `expiresAt` in Unix seconds. The source IDs stay local.
 3. After fresh approval call `submit` with the two IDs, current `draft`, both confirmations
-   and the matching key. The approval lasts three minutes and takes one attempt. Any change
+   and the matching key. For connected Gmail with `loopback: false`, require a fresh
+   [training confirmation](#gmail) and include `confirmNoTraining: true` on `submit` only.
+   A missing confirmation consumes the preview. The approval lasts three minutes and takes one attempt. Any change
    to the selection, draft, sending identity or source revisions requires a new preview.
    The engine releases the mailbox lock during the single blocking request and checks again
    when the response arrives.

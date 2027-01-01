@@ -463,7 +463,8 @@ final class ChatGPTPage {
 
     private func ask(_ command: ChatGPT.Command) async throws -> ChatGPT.State {
         try Task.checkCancellation()
-        guard account.sample || account.allowsChatGPTPlan || command.action == .status else {
+        guard command.action == .status || ((account.sample || account.allowsChatGPTPlan)
+            && state?.unavailable?.reason != "localOnly") else {
             throw MailFailure(code: "unavailable")
         }
         var command = command
@@ -804,8 +805,8 @@ private struct ConnectionSection: View {
     }
 
     @ViewBuilder private func reasons(_ unavailable: ChatGPT.State.Unavailable?) -> some View {
-        if Endpoint.localOnly(page.account) || unavailable?.reason == "localOnly" {
-            paragraph("Gmail uses on-device models.")
+        if unavailable?.reason == "localOnly" {
+            paragraph("This version of Spoke only supports local writing for this account.")
         } else if unavailable?.reason == "unsupportedPlatform" {
             paragraph("Spoke can’t store a ChatGPT sign-in on this Mac.")
         } else if page.problem == nil {
@@ -825,6 +826,9 @@ private struct ConnectionSection: View {
                 if page.account.allowsChatGPTPlan {
                     Text(verbatim: page.account.email).font(.headline)
                     paragraph("OpenAI processes the text you approve. Requests count toward your ChatGPT plan and may use credits. Don’t share children’s personal information.")
+                    if page.account.isConnectedGmail {
+                        paragraph("Before sharing Gmail text, turn off “Improve the model for everyone” in ChatGPT Data Controls.")
+                    }
                     HStack(spacing: 16) {
                         Link("Spoke privacy", destination: HelpPages.privacy)
                         Link("OpenAI privacy", destination: URL(string: "https://openai.com/policies/privacy-policy/")!)

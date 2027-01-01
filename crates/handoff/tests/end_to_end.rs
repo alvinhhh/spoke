@@ -222,7 +222,7 @@ fn an_approval_never_moves_to_another_kind_of_mailbox() {
         ("sample to connected", with_sample(imap()), imap()),
         ("connected to sample", imap(), with_sample(imap())),
         ("other provider", imap(), connected(Provider::Graph)),
-        ("refused provider", imap(), connected(Provider::Gmail)),
+        ("different provider", imap(), connected(Provider::Gmail)),
         ("other owner", imap(), owner()),
     ] {
         let preview = host.preview(&before, None).unwrap();

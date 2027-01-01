@@ -4,7 +4,7 @@ using System.Text.Json.Serialization;
 namespace Spoke;
 
 // The chatgpt op. docs/chatgpt-api.md explains every field. It takes no text of any kind. A sample mailbox sends only conversations
-// built into the engine. Outlook, IMAP and POP3 write with the plan through the endpoint op, after approval of each request.
+// built into the engine. Connected mailboxes use the endpoint op after the user reviews and approves each request.
 public enum ChatGptExample { VenueBooking, InvoiceQuestion, HostileRequest }
 public enum ChatGptGoal { Accept, Decline, AskForDetails }
 public enum ChatGptStatus { Unavailable, NotConnected, Locked, Unreadable, SignedOut, PlanAccessMissing, Ready }
@@ -103,7 +103,6 @@ public sealed record ChatGptConnect(ChatGptState State, Uri? Page)
 
 public sealed partial class Mail
 {
-    // Rust refuses Gmail and unknown providers whatever is sent. They don't get this far either.
     public ChatGptClient ChatGpt(Account account) => ChatGptClient.Offered(account) ? new(this, account) : throw new MailException("denied");
 
     // Every call stays off the edit and sync lanes, because even reading the state can wait for the credential store.
@@ -111,13 +110,15 @@ public sealed partial class Mail
     {
         private readonly Mail mail;
         private readonly string accountId;
-        internal ChatGptClient(Mail mail, Account account) => (this.mail, accountId, Sample) = (mail, account.Id, account.Sample);
+        private readonly bool gmail;
+        internal ChatGptClient(Mail mail, Account account) =>
+            (this.mail, accountId, Sample, gmail) = (mail, account.Id, account.Sample, ModelEndpoint.GmailDirectOnly(account));
 
         // A sample mailbox has only the built-in examples, and a connected one only its own drafts.
         public bool Sample { get; }
         public static bool Offered(Account account) => account.Sample || Writes(account);
         // The same mailboxes that can use a cloud service.
-        public static bool Writes(Account account) => !account.Sample && !ModelEndpoint.LocalOnly(account);
+        public static bool Writes(Account account) => !account.Sample && account.Kind != null;
 
         private sealed record SignInPage(string? Url);
         private sealed record PageReply(SignInPage? SignIn);
@@ -271,7 +272,7 @@ public sealed partial class Mail
         public async Task<ModelProposal> SubmitPlan(Draft draft, PlanPreview preview, ModelApproval approval, CancellationToken ct)
         {
             Require(!Sample, "denied");
-            approval.Require();
+            approval.Require(gmail);
             Require(draft.AccountId == accountId && preview.Fits(draft) && preview.ExpiresAt > DateTimeOffset.UtcNow.ToUnixTimeSeconds(), "conflict");
             await Confirm(preview.Identity, preview.Model, ct).ConfigureAwait(false);
             try
@@ -279,6 +280,7 @@ public sealed partial class Mail
                 var proposal = await Send<ModelProposal>(new
                 {
                     op = "endpoint", accountId, action = "submitPlan", preview.RequestId, draft,
+                    confirmNoTraining = gmail ? (bool?)approval.NoTraining : null,
                     confirmCloud = approval.Cloud, confirmBilling = approval.Billing
                 }, ct, sensitive: true).ConfigureAwait(false);
                 Require(proposal is { ProposalId.Length: > 0, Message: not null, Text: not null, SourceIds: not null, Warnings: not null });

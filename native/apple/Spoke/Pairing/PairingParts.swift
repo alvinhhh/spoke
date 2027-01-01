@@ -20,7 +20,7 @@ struct PairingVisibility: ViewModifier {
         // The Mac uses only the text approved on the phone.
         let canPair = true
         #else
-        let canPair = model.accounts.contains { !Endpoint.localOnly($0) }
+        let canPair = model.accounts.contains { !$0.isConnectedGmail }
         #endif
         let request = Request(center: center.map(ObjectIdentifier.init),
                               canPair: canPair,

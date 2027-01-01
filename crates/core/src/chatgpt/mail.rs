@@ -11,7 +11,7 @@ pub(crate) fn supported(m: &Mailbox) -> bool {
     !m.account.sample
         && matches!(
             m.account.provider,
-            Provider::Graph | Provider::Imap | Provider::Pop3
+            Provider::Gmail | Provider::Graph | Provider::Imap | Provider::Pop3
         )
 }
 

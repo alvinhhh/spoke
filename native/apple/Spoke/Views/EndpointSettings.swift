@@ -214,10 +214,9 @@ final class EndpointSetup {
             return
         }
         switch (operation, (error as? MailFailure)?.code) {
-        case (.inspect, "invalid") where client.isLocalOnly:
-            notice = .init(text: provider.isCustom
-                ? "Check the address and model ID. Use a server on this Mac, such as http://127.0.0.1:8080/v1. Omit credentials and query parameters."
-                : "Check the model ID. Cloud models can’t be used.")
+        case (.inspect, "invalid") where client.isGmail && provider.isCustom,
+             (.inspect, "denied") where client.isGmail && provider.isCustom:
+            notice = .init(text: "Use a local server on this Mac, or choose OpenAI or Anthropic from the provider list.")
         case (.inspect, "invalid") where provider.isCustom:
             let fields = model.trimmed.isEmpty ? "Check the address." : "Check the address and model ID."
             notice = .init(text: fields + " Use HTTPS, or HTTP for a local server on this device. Omit credentials and query parameters.")
@@ -250,7 +249,7 @@ struct EndpointSettings: View {
     init(setup: EndpointSetup) { _setup = State(initialValue: setup) }
 
     var body: some View {
-        SheetFrame(setup.client.isLocalOnly ? "Local model server" : "Model provider", done: { dismiss() }) {
+        SheetFrame("Model provider", done: { dismiss() }) {
             Form {
                 if let review = setup.review {
                     approval(review)
@@ -319,7 +318,7 @@ struct EndpointSettings: View {
                 ForEach(setup.client.providers) { Text($0.title).tag($0) }
             }
             if setup.provider.isCustom {
-                TextField("Base URL", text: $setup.address, prompt: Text(verbatim: setup.client.isLocalOnly ? "http://127.0.0.1:8080/v1" : "https://example.com/v1"))
+                TextField("Base URL", text: $setup.address, prompt: Text(verbatim: setup.client.isGmail ? "http://127.0.0.1:8080/v1" : "https://example.com/v1"))
                     .plainInput(isAddress: true)
                     .focused($focus, equals: .address)
             }

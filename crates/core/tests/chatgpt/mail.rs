@@ -77,7 +77,12 @@ fn execute(app: &App, input: Value) -> Result<Value, Error> {
 
 #[test]
 fn mail_plan_uses_only_the_exact_excerpt_and_leaves_application_to_the_user() {
-    for provider in [Provider::Graph, Provider::Imap, Provider::Pop3] {
+    for provider in [
+        Provider::Gmail,
+        Provider::Graph,
+        Provider::Imap,
+        Provider::Pop3,
+    ] {
         let (app, draft) = connected(provider);
         assert_eq!(execute(&app, preview(&draft)), Err(Error::Unauthorized));
         app.sign_in();
@@ -98,7 +103,10 @@ fn mail_plan_uses_only_the_exact_excerpt_and_leaves_application_to_the_user() {
             assert!(!review.to_string().contains(excluded));
         }
         app.world.reply(answer("Thursday works for me."));
-        let send = submit(&review, &draft);
+        let mut send = submit(&review, &draft);
+        if provider == Provider::Gmail {
+            send["confirmNoTraining"] = true.into();
+        }
         let proposal = execute(&app, send.clone()).unwrap();
         assert_eq!(proposal["message"], "Thursday works for me.");
         let sent = app
@@ -327,11 +335,21 @@ fn plan_tickets_do_not_survive_a_restart_pause_or_sign_out() {
 }
 
 #[test]
-fn gmail_and_fictional_accounts_cannot_use_connected_plan_writing() {
+fn gmail_requires_private_use_for_each_plan_request_and_rejects_sample_routes() {
     let (app, draft) = connected(Provider::Gmail);
-    assert_eq!(execute(&app, preview(&draft)), Err(Error::Denied));
-    assert_eq!(app.wallet.calls.load(Ordering::SeqCst), 0);
-    assert!(app.world.api.server().seen.is_empty());
+    app.sign_in();
+    app.check_model();
+    for explicit in [false, true] {
+        let review = execute(&app, preview(&draft)).unwrap();
+        let mut send = submit(&review, &draft);
+        if explicit {
+            send["confirmNoTraining"] = false.into();
+        }
+        assert_eq!(execute(&app, send.clone()), Err(Error::Denied));
+        send["confirmNoTraining"] = true.into();
+        assert_eq!(execute(&app, send), Err(Error::Unavailable));
+        assert_eq!(app.sent(), 1);
+    }
     let sample = App::ready();
     assert_eq!(execute(&sample, preview(&draft)), Err(Error::Denied));
     assert_eq!(sample.sent(), 1);

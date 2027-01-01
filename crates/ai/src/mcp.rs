@@ -4,7 +4,6 @@
 use super::*;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde_json::{Map, Value, json};
-use spoke_model::Provider;
 use std::io::{BufRead, Read, Write};
 
 /// Longest shared text and longest returned draft, in characters.
@@ -107,14 +106,10 @@ impl Scope {
     /// end up in a reply to the person it was about. Unsent drafts, spam, trash and attachments
     /// stay out. `only` can narrow the result to chosen messages. It never adds any.
     ///
-    /// Gmail is refused unless it is a sample. Every other connected mailbox gets a new read code.
+    /// Each connected mailbox preview gets a new read code.
     pub fn new(live: &Current<'_>, sender: &str, only: Option<&[String]>) -> Result<Self> {
         let snapshot = check_scope(live)?;
-        let code = match (live.account.sample, live.account.provider) {
-            (true, _) => None,
-            (false, Provider::Gmail) => return Err(Error::Unavailable),
-            (false, Provider::Graph | Provider::Imap | Provider::Pop3) => Some(random_token()),
-        };
+        let code = (!live.account.sample).then(random_token);
         let to = addresses(&live.draft.to)?;
         if to.is_empty() || !own_address(live.account, sender) {
             return Err(Error::Scope);

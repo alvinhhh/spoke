@@ -3,8 +3,8 @@
 Lends one approved conversation to a Claude Code session the user runs themselves, and brings back
 proposed text for review. Spoke never starts Claude Code, signs in to it or sees its credentials.
 
-Outlook, IMAP and POP3 require consent per mailbox and approval per reply. Connected Gmail
-accounts use local models. See [setup and app commands](../../docs/handoff-api.md).
+Each mailbox requires consent and each reply requires approval. Gmail also requires
+confirmation that the session excludes mail from training. See [setup and app commands](../../docs/handoff-api.md).
 
 ## Flow
 

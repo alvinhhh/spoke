@@ -139,9 +139,9 @@ The [Microsoft API terms](https://learn.microsoft.com/en-us/legal/microsoft-apis
 
 ## Cloud AI
 
-Outlook, IMAP and POP3 can use a [cloud model](endpoints.md#use-a-cloud-provider) with a separate API key. Mac and Windows also support [ChatGPT plan sign-in](chatgpt-api.md). Each mailbox starts with sharing off. Users review the destination and text for each request. Spoke never uses mail for model training.
+Each mailbox can use a [cloud model](endpoints.md#use-a-cloud-provider) with a separate API key. Mac and Windows also support [ChatGPT plan sign-in](chatgpt-api.md). Each mailbox starts with sharing off. Users review the destination and text for each request. Spoke never uses mail for model training.
 
-- **Gmail.** Google’s [FAQ](https://support.google.com/cloud/answer/13463817) allows models running on the device or tailored exclusively to a user or organization. Spoke can’t establish that from a cloud API address. Use an on-device model or a local server with forwarding off. The [Workspace user data policy](https://developers.google.com/workspace/workspace-api-user-data-developer-policy) also restricts transfers and training.
+- **Gmail.** Google’s [FAQ](https://support.google.com/cloud/answer/13463817) allows models running on the device or tailored exclusively to a user or organization. The v1.0.2 release uses local writing only for Gmail. Source builds add [reviewed requests](endpoints.md#gmail) to the OpenAI and Anthropic APIs and, on desktop, ChatGPT and Claude Code. The sender confirms training is off for each request. Spoke cannot verify an outside account’s settings. That confirmation alone does not establish that Google considers the use personalized. The [Workspace user data policy](https://developers.google.com/workspace/workspace-api-user-data-developer-policy) also restricts transfers and training.
 - **Outlook.** [Microsoft API terms, sections 3(c) and 5](https://learn.microsoft.com/en-us/legal/microsoft-apis/terms-of-use) require specific customer permission for additional uses. Approval to sync a mailbox does not cover processing by a model. Spoke requests that permission separately.
 
 ### Workspace access and optional writing tools
@@ -155,9 +155,23 @@ Spoke fetches mail for a local inbox and search index. Models cannot issue provi
 When adding a provider or preparing a release:
 
 1. Record its retention, human access and training terms for the exact account type and interface.
-2. Keep Gmail local. Before proposing a cloud option for Gmail, check its eligibility and assessment requirements with Google.
+2. Before releasing the Gmail change, update the existing Google verification submission and demo. Separate the released local flow from the proposed external providers. Include the data and controls below and confirm assessment requirements with Google.
 3. Ask for permission in the app, for each mailbox, naming the company that receives the mail. Apple's [guideline 5.1.2](https://developer.apple.com/app-store/review/guidelines/) requires disclosure and explicit permission for third-party AI.
 4. Update the privacy policy and every store declaration.
+
+### Gmail writing review
+
+The proposed change uses the mailbox content already available to Spoke. It adds no Google scope. A user chooses a particular draft or reply and reviews the exact text before each request. No background request, sending authority, Google token or attachment file is passed to the writing provider.
+
+| User choice | What leaves the device | Who handles the request |
+| --- | --- | --- |
+| API key | Approved instructions and text, which can include the subject, draft and selected excerpts | OpenAI or Anthropic at its built-in API address |
+| ChatGPT on Mac or Windows | Approved instructions and text and the selected model | OpenAI under the user's ChatGPT plan |
+| Claude Code on Mac or Windows | One local session can read an approved subject and reduced excerpts once, for up to five minutes | The user's Claude Code session sends text to its configured provider. Gmail instructions require direct Anthropic use with training off. |
+
+Show the separate consent, the ability to cancel, the proposal review and how to disconnect. Record provider retention, logs, user feedback and Claude Code history. A canceled request cannot retrieve text already shared. The app rejects custom remote URLs and phone-to-computer writing for Gmail. A local program can still forward text, so disclose the need to disable forwarding.
+
+An agent that chooses what to retrieve from Gmail would have a different data flow. Use the [Google Gmail MCP server](https://developers.google.com/workspace/gmail/api/guides/configure-mcp-server) with an agent-specific OAuth client for such an integration. Do not reuse the mail client's token. Spoke's [Claude Code connector](handoff-api.md) only returns reviewed text and accepts a proposed reply.
 
 ## Privacy policy
 

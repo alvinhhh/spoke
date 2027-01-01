@@ -259,10 +259,7 @@ fn a_preview_names_everyone_involved() {
 #[test]
 fn anything_unclear_is_refused() {
     type Case = (&'static str, Refusal, fn(&mut Live));
-    let cases: [Case; 17] = [
-        ("real mailbox", Refusal::Unavailable, |l| {
-            l.account.sample = false
-        }),
+    let cases: [Case; 16] = [
         ("route off", Refusal::Scope, |l| {
             l.settings.route = Route::Disabled
         }),
@@ -306,11 +303,8 @@ fn anything_unclear_is_refused() {
     ];
     for (what, refusal, edit) in cases {
         let refusal = Some(refusal.into());
-        for provider in [None, Some(Provider::Imap)] {
+        for provider in [None, Some(Provider::Imap), Some(Provider::Gmail)] {
             let mut live = provider.map_or_else(sample, connected);
-            if what == "real mailbox" {
-                live.account.provider = Provider::Gmail;
-            }
             edit(&mut live);
             assert_eq!(preview(&live).err(), refusal, "{what}");
         }

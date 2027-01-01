@@ -198,7 +198,7 @@ internal static class HandoffTests
             var form = await Form.Open(desk.Mail, draft);
             await Fails(code, () => Task.FromResult(desk.Mail.Handoff(account, form.Session)));
         }
-        await Refuses("unavailable", Work with { Sample = false, Provider = "gmail" }, Reply);
+        await Refuses("unavailable", Work with { Sample = false, Provider = "" }, Reply);
         await Refuses("unavailable", Work with { Sample = false, Provider = "unknown" }, Reply);
         await Refuses("unavailable", Work with { Sample = false }, Reply with { ThreadId = null });
         await Refuses("unavailable", Work, Reply with { ThreadId = null });
@@ -209,7 +209,7 @@ internal static class HandoffTests
 
     private static async Task Connected()
     {
-        foreach (var provider in new[] { "graph", "imap", "pop3" })
+        foreach (var provider in new[] { "graph", "imap", "pop3", "gmail" })
         {
             await using var desk = new Desk { Enabled = false };
             var (form, handoff) = await desk.Write("Private draft", Work with { Provider = provider, Sample = false });
@@ -220,6 +220,12 @@ internal static class HandoffTests
             var preview = await handoff.Preview(default);
             That(!handoff.CanCopyRequest && handoff.Request == null && !desk.IsOpen, "No request before approval");
             That(!Wire.Encode(preview).Contains(Code) && preview.ToString() == "HandoffPreview", "The editor and logs get no code");
+            bool gmail = provider == "gmail";
+            if (gmail)
+            {
+                await Fails("denied", () => handoff.Share(preview, _ => { }, default));
+                That(!desk.Actions.Contains("approve") && !handoff.CanCopyRequest, "Never share without the Gmail confirmation");
+            }
             var opening = desk.Hold("approve");
             var phases = new List<HandoffPhase>();
             var sharing = handoff.Share(preview, status =>
@@ -238,11 +244,14 @@ internal static class HandoffTests
                     That(!handoff.CanCopyRequest && handoff.Request == null, "No request after a read");
                     if (status.Phase == HandoffPhase.Read) desk.SessionReturns();
                 }
-            }, default);
+            }, default, noTraining: gmail);
             await opening.Reached;
             That(!handoff.CanCopyRequest && handoff.Request == null, "Wait for approval to succeed");
             opening.Release();
             var proposal = await sharing;
+            var approved = desk.Engine.Calls.Single(c => c.Op == "handoff" && c.Request.GetProperty("action").GetString() == "approve");
+            That(approved.Request.TryGetProperty("confirmNoTraining", out var confirm) == gmail &&
+                (!gmail || confirm.GetBoolean()), "Only Gmail requires a training confirmation");
             That(phases.SequenceEqual([HandoffPhase.Waiting, HandoffPhase.Read, HandoffPhase.Proposed]), "One read and draft");
             That(form.Session.Current.Body == "Private draft" + Signed && proposal.Message == Returned, "Unchanged before review");
             That(!desk.Engine.Calls.Any(c => c.Request.GetRawText().Contains(Code)), "Never echo the code to the engine");
@@ -254,12 +263,12 @@ internal static class HandoffTests
                 phases.Add(status.Phase);
                 if (status.Phase == HandoffPhase.Waiting) desk.SessionReturns();
                 else That(handoff.Request == null, "Hide the request before taking the draft");
-            }, default);
+            }, default, noTraining: gmail);
             That(phases.SequenceEqual([HandoffPhase.Waiting, HandoffPhase.Proposed]), "Read and returned between polls");
             await Over(desk, handoff, HandoffOutcome.Read, provider);
 
             using var stop = new CancellationTokenSource();
-            await Canceled(handoff.Share(await handoff.Preview(default), _ => stop.Cancel(), stop.Token));
+            await Canceled(handoff.Share(await handoff.Preview(default), _ => stop.Cancel(), stop.Token, noTraining: gmail));
             That(handoff.Request == null, "Stopping removes the request");
             await Over(desk, handoff, HandoffOutcome.NotShared, "Stopped before a read");
         }

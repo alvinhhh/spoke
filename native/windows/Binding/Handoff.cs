@@ -65,7 +65,7 @@ public sealed partial class Mail
 
         internal TimeSpan Interval { get; init; } = TimeSpan.FromSeconds(1);
 
-        public static bool Offered(Account account, Draft draft) => draft.ThreadId != null && !ModelEndpoint.LocalOnly(account);
+        public static bool Offered(Account account, Draft draft) => draft.ThreadId != null && (account.Sample || account.Kind != null);
 
         // Only available between approval and the first read of a connected conversation.
         public bool CanCopyRequest => waitingCode != null;
@@ -151,15 +151,16 @@ public sealed partial class Mail
         }
 
         // Opens the preview that the user accepted to one session, and returns its draft. Canceling only stops the wait, so call End too.
-        public async Task<HandoffProposal> Share(HandoffPreview accepted, Action<HandoffStatus> show, CancellationToken ct)
+        public async Task<HandoffProposal> Share(HandoffPreview accepted, Action<HandoffStatus> show, CancellationToken ct, bool noTraining = false)
         {
             if (accepted != preview) throw new MailException("handoffStale");
+            if (ModelEndpoint.GmailDirectOnly(account) && !noTraining) throw new MailException("denied");
             // It works once, even if that fails.
             var codeToRead = readCode;
             readCode = null;
             preview = null;
             Verify(ct);
-            var status = await Watch(Open(accepted.Id), code => code switch
+            var status = await Watch(Open(accepted.Id, noTraining), code => code switch
             {
                 "unavailable" => "handoffBusy", "conflict" => "handoffStale", _ => "handoffLost"
             }, ct);
@@ -199,11 +200,15 @@ public sealed partial class Mail
             return proposal = returned;
         }
 
-        private async Task<HandoffStatus> Open(long previewId)
+        private async Task<HandoffStatus> Open(long previewId, bool noTraining)
         {
             try
             {
-                var status = await Ask(new { op = "handoff", accountId = account.Id, action = "approve", previewId });
+                var status = await Ask(new
+                {
+                    op = "handoff", accountId = account.Id, action = "approve", previewId,
+                    confirmNoTraining = ModelEndpoint.GmailDirectOnly(account) ? (bool?)noTraining : null
+                });
                 opened = true;
                 return status;
             }

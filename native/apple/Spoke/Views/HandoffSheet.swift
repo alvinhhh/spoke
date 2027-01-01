@@ -22,7 +22,7 @@ struct HandoffSheet: View {
             case .unavailable(let reason): Text(reason).foregroundStyle(MailColor.secondary).padding(margin)
             case .off: ConsentPage(handoff: handoff)
             case .ready: ReadyPage(handoff: handoff)
-            case .preview(let preview): PreviewPage(handoff: handoff, preview: preview)
+            case .preview(let preview): PreviewPage(handoff: handoff, preview: preview).id(preview.id)
             case .open(let status): OpenPage(handoff: handoff, status: status)
             case .review(let proposal): ReviewPage(handoff: handoff, proposal: proposal)
             case .unsaved, .done: SavingPage(handoff: handoff)
@@ -145,6 +145,7 @@ private struct ReadyPage: View {
 private struct PreviewPage: View {
     let handoff: HandoffSession
     let preview: Handoff.Preview
+    @State private var noTraining = false
 
     var body: some View {
         PageLayout {
@@ -161,10 +162,16 @@ private struct PreviewPage: View {
             DisclosureGroup("Excluded from the request") { rest }
             DisclosureGroup("Processing and storage") { Disclosures().padding(.top, 8) }
         } footer: {
-            note("Claude Code sends this text to its provider, usually Anthropic. Plan or API charges may apply. Chat history can remain on this Mac.")
+            if handoff.account.isConnectedGmail {
+                note("Use a private Claude Code session with Anthropic. Turn off model improvement and don’t send feedback. Spoke can’t check these settings. Charges may apply.")
+                Toggle("This session keeps Gmail text out of training", isOn: $noTraining)
+            } else {
+                note("Claude Code sends this text to its provider, usually Anthropic. Plan or API charges may apply. Chat history can remain on this Mac.")
+            }
             HStack(spacing: 12) {
                 // No shortcut, so that nobody shares by pressing Return.
-                PrimaryButton("Share once") { handoff.approve(preview) }.disabled(handoff.step != nil)
+                PrimaryButton("Share once") { handoff.approve(preview, noTraining: noTraining) }
+                    .disabled(handoff.step != nil || (handoff.account.isConnectedGmail && !noTraining))
                 Button("Don’t share", action: handoff.stop).disabled(handoff.step != nil && handoff.step != .opening)
                 Busy(handoff.step)
             }

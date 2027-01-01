@@ -340,7 +340,7 @@ final class EditorSession: Identifiable {
             }
         }
         #if os(iOS)
-        if !Endpoint.localOnly(account), draft.threadId != nil, let pairing, pairing.allowsSetup {
+        if !account.isConnectedGmail, draft.threadId != nil, let pairing, pairing.allowsSetup {
             pairedWriter = PairedWriter(account: account, center: pairing, save: { [weak self] in
                 guard let self else { throw CancellationError() }
                 try await self.flush()
@@ -1076,7 +1076,7 @@ struct ComposeHost: View {
     #endif
     private var offerHandoff: (() -> Void)? {
         #if os(macOS)
-        if !Endpoint.localOnly(session.account), session.draft.threadId != nil, !session.busy, !session.inOutbox {
+        if session.draft.threadId != nil, !session.busy, !session.inOutbox {
             return { handoff = true }
         }
         #endif

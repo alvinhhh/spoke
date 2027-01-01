@@ -41,15 +41,24 @@ private const val localApproval = "I’ve checked that forwarding is off and acc
 }
 
 /** A new, unchecked approval for each operation. */
-@Composable private fun Approval(processing: String, action: String, enabled: Boolean, approve: (EndpointApproval) -> Unit) {
-    var approval by remember { mutableStateOf(EndpointApproval(false, false)) }
+@Composable private fun Approval(
+    processing: String, action: String, enabled: Boolean, needsNoTraining: Boolean = false,
+    approve: (EndpointApproval) -> Unit,
+) {
+    var approval by remember(needsNoTraining) { mutableStateOf(EndpointApproval(false, false)) }
     ApprovalCheck(processing, approval.confirmCloud, enabled) {
         approval = approval.copy(confirmCloud = it)
     }
     ApprovalCheck("Accept any provider charges", approval.confirmBilling, enabled) {
         approval = approval.copy(confirmBilling = it)
     }
-    MainButton(action, enabled = enabled && approval.complete) {
+    if (needsNoTraining) {
+        Detail("Use a private API account with data sharing for training off. Spoke can’t check that setting.")
+        ApprovalCheck("This account keeps Gmail text out of training", approval.confirmNoTraining, enabled) {
+            approval = approval.copy(confirmNoTraining = it)
+        }
+    }
+    MainButton(action, enabled = enabled && approval.complete && (!needsNoTraining || approval.confirmNoTraining)) {
         val accepted = approval
         approval = EndpointApproval(false, false)
         approve(accepted)
@@ -84,7 +93,7 @@ private const val localApproval = "I’ve checked that forwarding is off and acc
     val label = when {
         status == null -> "Checking…"
         !status.eligible -> "Blocked. Replace or disconnect."
-        !status.enabled || status.endpoint == null -> if (account.localEndpointsOnly) "Off · Local only" else "Off"
+        !status.enabled || status.endpoint == null -> "Off"
         else -> "${status.endpoint.provider.title} · ${status.endpoint.model}"
     }
     Line(account.email, detail = failure ?: label, trailing = {
@@ -95,10 +104,9 @@ private const val localApproval = "I’ve checked that forwarding is off and acc
 
 @Composable private fun EndpointForm(client: Endpoints, account: Account, saved: EndpointStatus, close: () -> Unit) {
     val scope = rememberCoroutineScope()
-    val providers = ModelProvider.entries.filter { !account.localEndpointsOnly || it.supportsLocal }
+    val providers = ModelProvider.entries.filter { !account.gmailDirectOnly || it.supportsLocal || it.gmailApiBase != null }
     val selected = saved.endpoint.takeIf { saved.enabled }
-    var provider by remember { mutableStateOf(selected?.provider ?:
-        if (account.localEndpointsOnly) ModelProvider.openaiCompatible else ModelProvider.openai) }
+    var provider by remember { mutableStateOf(selected?.provider ?: ModelProvider.openai) }
     var choosing by remember { mutableStateOf(false) }
     var base by remember { mutableStateOf(TextFieldState(selected?.baseUrl.orEmpty())) }
     var model by remember { mutableStateOf(TextFieldState(selected?.model.orEmpty())) }
@@ -152,14 +160,14 @@ private const val localApproval = "I’ve checked that forwarding is off and acc
                         Detail("Blocked · ${it.provider.title} · ${it.model}")
                         Detail(it.baseUrl)
                     }
-                    if (account.localEndpointsOnly) Detail("Gmail supports local models only. $localService")
+                    if (account.gmailDirectOnly) Detail("For Gmail, use OpenAI or Anthropic with training off, or a local model with forwarding off.")
                     Line("Provider", inset = 0.dp, detail = provider.title, onClick = if (busy) null else ({
                         focus.clearFocus()
                         choosing = true
                     }))
                     if (provider.custom) OutlinedTextField(base, Modifier.fillMaxWidth().focusRequester(urlFocus), enabled = !busy,
                         label = { Text("API base URL") }, supportingText = {
-                            Text(if (account.localEndpointsOnly) "Use loopback, such as http://127.0.0.1:8080/v1. Leave credentials out."
+                            Text(if (account.gmailDirectOnly) "Use loopback, such as http://127.0.0.1:8080/v1. Leave credentials out."
                                 else "Use HTTPS outside loopback. Leave credentials out.")
                         },
                         lineLimits = TextFieldLineLimits.SingleLine, keyboardOptions = KeyboardOptions(
@@ -252,7 +260,8 @@ private const val localApproval = "I’ve checked that forwarding is off and acc
                         key(preview.requestId, editor.account, editor.from, editor.draft, writer.currentEndpoint) {
                             val processing = if (preview.loopback) localApproval
                                 else "Share these instructions and prompt with this cloud service"
-                            Approval(processing, "Request suggestion", true, writer::submit)
+                            Approval(processing, "Request suggestion", true,
+                                needsNoTraining = editor.account.gmailDirectOnly && !preview.loopback, approve = writer::submit)
                         }
                         TextButton(onClick = writer::restart) { Text("Edit instructions") }
                     }
@@ -271,7 +280,7 @@ private const val localApproval = "I’ve checked that forwarding is off and acc
     val ready = writer.step == WriterStep.Task
     Heading(editor.account.email)
     if (editor.account.sample) Detail(fictional)
-    else if (editor.account.localEndpointsOnly || writer.currentEndpoint?.loopback == true) Detail(localService)
+    else if (writer.currentEndpoint?.loopback == true) Detail(localService)
     Line("Task", inset = 0.dp, detail = task.title) { if (ready) choosing = true }
     if (choosing) Choice("Task", WritingTask.entries.map { it to it.title }, task, dismiss = { choosing = false }) { writer.task = it }
     val required = task == WritingTask.changeTone || task == WritingTask.translate

@@ -41,10 +41,10 @@ internal sealed partial class Workspace
                 if (setup && !await ShowHandoffSetup(open.Account, handoff, command, problem)) return;
                 var preview = await handoff.Preview(source.Token);
                 if (!Here()) return;
-                var choice = await ShowHandoffPreview(preview);
+                var (choice, noTraining) = await ShowHandoffPreview(open.Account, preview);
                 if (choice == ContentDialogResult.Secondary) continue;
                 if (choice == ContentDialogResult.None || !Here()) return;
-                if (await WaitForHandoff(handoff, preview, source.Token) is not HandoffProposal proposal) ended = Stopped;
+                if (await WaitForHandoff(handoff, preview, source.Token, noTraining) is not HandoffProposal proposal) ended = Stopped;
                 else if (Here()) await ReviewHandoff(open, handoff, preview, proposal, source.Token);
                 return;
             }
@@ -202,7 +202,7 @@ internal sealed partial class Workspace
     }
 
     // Everything a session would get, and what stays here. Sharing is never the default button.
-    private Task<ContentDialogResult> ShowHandoffPreview(HandoffPreview preview)
+    private async Task<(ContentDialogResult Choice, bool NoTraining)> ShowHandoffPreview(Account account, HandoffPreview preview)
     {
         var stays = Column(8);
         if (preview.Omitted > 0)
@@ -218,16 +218,28 @@ internal sealed partial class Workspace
             Theme.Text("What the session gets", Theme.Strong), SharedText(preview.Shared),
             Theme.Text("Check for passwords and private details before sharing."),
             Theme.Text("What stays in Spoke", Theme.Strong), stays, Theme.Text("Before you share", Theme.Strong), HandoffFacts());
-        return Show(new()
+        var gmail = ModelEndpoint.GmailDirectOnly(account);
+        var content = Column(8, page, Theme.Text(gmail
+            ? "Use Claude Code with Anthropic in a private session with training off. Don’t send feedback. Spoke can’t check these settings."
+            : "Claude Code sends this text to Anthropic or your configured provider and can keep it in local chat history."),
+            Theme.Text("One session can read this text once within five minutes."));
+        var dialog = new ContentDialog
         {
             Title = "Review what will be shared", PrimaryButtonText = "Share once", SecondaryButtonText = "Setup…", CloseButtonText = "Don’t share",
-            DefaultButton = ContentDialogButton.Close, Content = Column(8, page, Theme.Text("Claude Code sends this text to Anthropic " +
-                "or your configured provider and can keep it in local chat history. One session can read it once within five minutes."))
-        });
+            DefaultButton = ContentDialogButton.Close, IsPrimaryButtonEnabled = !gmail, Content = content
+        };
+        CheckBox? noTraining = null;
+        if (gmail)
+        {
+            noTraining = TrainingConfirmation();
+            noTraining.Click += (_, _) => dialog.IsPrimaryButtonEnabled = noTraining.IsChecked == true;
+            content.Children.Add(noTraining);
+        }
+        return (await Show(dialog), noTraining?.IsChecked == true);
     }
 
     // Opens the text to one session as soon as this shows, and waits for the draft. Null means that it was stopped.
-    private async Task<HandoffProposal?> WaitForHandoff(Mail.DraftHandoff handoff, HandoffPreview preview, CancellationToken ct)
+    private async Task<HandoffProposal?> WaitForHandoff(Mail.DraftHandoff handoff, HandoffPreview preview, CancellationToken ct, bool noTraining)
     {
         TextBlock state = Theme.Text("Opening…", Theme.Strong), left = Theme.Text("", Theme.Secondary);
         AutomationProperties.SetLiveSetting(state, AutomationLiveSetting.Polite);
@@ -276,7 +288,7 @@ internal sealed partial class Workspace
         };
         window.Opened += async (_, _) =>
         {
-            sharing = handoff.Share(preview, Report, stop.Token);
+            sharing = handoff.Share(preview, Report, stop.Token, noTraining);
             try { await sharing; } catch (Exception) { } // Handled after the dialog closes.
             if (!closed) window.Hide();
         };

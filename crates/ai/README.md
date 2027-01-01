@@ -50,7 +50,7 @@ The [plan app-server guide](https://developers.openai.com/siwc/token-sharing-ope
 
 [Claude Code MCP](https://code.claude.com/docs/en/mcp) supports a local stdio server. [Anthropic's authentication restrictions](https://code.claude.com/docs/en/legal-and-compliance) rule out routing requests through users' consumer credentials. There is no automated Claude invocation or Claude.ai sign-in. The intended user initiates a handoff inside their own unmodified Claude Code session. Its other capabilities are outside this connector's control.
 
-The [desktop connector](../handoff/README.md) exposes two [MCP tools](https://modelcontextprotocol.io/specification/2025-11-25/server/tools). `read_approved_context` returns one approved plain text conversation. For connected Outlook, IMAP and POP3 accounts the caller must provide the code from the current request. `return_proposed_draft` accepts one reply with the matching handoff ID. The host rechecks consent, mailbox, sender, message revisions and draft. The channel closes on completion, revocation or a five-minute timeout. Gmail stays local.
+The [desktop connector](../handoff/README.md) exposes two [MCP tools](https://modelcontextprotocol.io/specification/2025-11-25/server/tools). `read_approved_context` returns one approved plain text conversation. For connected accounts the caller must provide the code from the current request. `return_proposed_draft` accepts one reply with the matching handoff ID. The host rechecks consent, mailbox, sender, message revisions and draft. The channel closes on completion, revocation or a five-minute timeout. A Gmail handoff requires an additional training confirmation for each preview.
 
 ### Release requirements
 

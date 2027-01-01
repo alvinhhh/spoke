@@ -13,7 +13,8 @@ internal static class EndpointTests
         ("endpoint review, unsaved changes and cancellation", Review),
         ("model sources stay bound to the approved request", Sources),
         ("connected mail reaches a model server on this PC", Connected),
-        ("Gmail refuses other providers, addresses and cloud models", LocalOnly),
+        ("Gmail refuses custom remote providers, misleading addresses and forwarded models", GmailLimits),
+        ("Gmail checks the exact API and each reviewed request", GmailApproval),
         ("blocked saved endpoints can be disconnected or replaced locally", BlockedRoute),
         ("each mail provider has its own model destinations", Providers),
         ("connected cloud endpoints need setup and approval", ConnectedCloud),
@@ -29,8 +30,8 @@ internal static class EndpointTests
     private static readonly Account Google = Real with { Id = "google", Provider = "gmail" };
     private static readonly ModelEndpoint Local = new("ollama", null, "small");
     private const string LocalBase = "http://127.0.0.1:11434/v1";
-    private static readonly EndpointStatus GoogleOff = new(true, false, true, false, null, null, false);
-    private static readonly EndpointStatus RealOff = GoogleOff with { LocalOnly = false };
+    private static readonly EndpointStatus GoogleOff = new(true, false, false, false, null, null, false, true);
+    private static readonly EndpointStatus RealOff = GoogleOff with { GmailDirectOnly = false };
     private static readonly ModelApproval Yes = new(true, true);
     private static readonly Draft Original = new("draft", Work.Id, null, "", "", "", "Example", "Original", [], null, null, 1);
     private static long Later => DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 90;
@@ -39,7 +40,6 @@ internal static class EndpointTests
     {
         public EndpointStatus Saved = Off;
         public string Generation = "a";
-        // As the engine answers: Gmail needs loopback, any other mailbox can use any server.
         public Account Owner = Work;
         public string? Key = "synthetic-key";
         public string[] Models = ["one", "two"];
@@ -53,12 +53,13 @@ internal static class EndpointTests
         private EndpointStatus Route(ModelEndpoint target, bool enabled)
         {
             var address = target.Provider == "ollama" ? LocalBase : target.BaseUrl!.Replace("//localhost", "//127.0.0.1");
-            bool loopback = address.StartsWith("http://127.0.0.1"), localOnly = Owner.Provider == "gmail", eligible = !localOnly || loopback;
+            bool loopback = address.StartsWith("http://127.0.0.1"), gmail = !Owner.Sample && Owner.Provider == "gmail";
+            bool eligible = !gmail || loopback || target.Provider is "openai" or "anthropic";
             var id = Generation + address;
             // Only the canonical form of a local server differs from what was asked for.
             if (loopback) target = target with { BaseUrl = address };
-            return OnRoute(new(eligible, Owner.Sample || !eligible, localOnly,
-                eligible && (enabled || Saved.Enabled && target == Saved.Endpoint && id == Saved.EndpointId), target, id, loopback));
+            return OnRoute(new(eligible, Owner.Sample || !eligible, false,
+                eligible && (enabled || Saved.Enabled && target == Saved.Endpoint && id == Saved.EndpointId), target, id, loopback, gmail));
         }
         private object? Endpoint(JsonElement request)
         {
@@ -66,6 +67,9 @@ internal static class EndpointTests
             var action = request.GetProperty("action").GetString();
             That(request.GetProperty("accountId").GetString() == Owner.Id, "Mailbox");
             bool network = action is "submit" or "discover";
+            bool reviewed = action == "submit" && !Saved.Loopback && !Owner.Sample && Owner.Provider == "gmail";
+            That(request.TryGetProperty("confirmNoTraining", out var permission) == reviewed &&
+                (!reviewed || permission.GetBoolean()), "Only a reviewed Gmail cloud request carries the training confirmation");
             if (network || action == "setup")
                 That(request.GetProperty("confirmCloud").GetBoolean() && request.GetProperty("confirmBilling").GetBoolean(), "Both permissions");
             if (network)
@@ -338,12 +342,12 @@ internal static class EndpointTests
         That(provider.Submissions == 2, "Nothing is sent after disconnecting");
     });
 
-    private static Task LocalOnly() => StandIn.WithVault(async (_, vault) =>
+    private static Task GmailLimits() => StandIn.WithVault(async (_, vault) =>
     {
         var provider = new Server { Owner = Google, Saved = GoogleOff };
         await using var mail = new Mail(provider.Engine);
         var client = mail.Models(Google, vault);
-        foreach (var id in new[] { "openai", "anthropic", "gemini", "mistral", "xai", "deepseek", "unknown" })
+        foreach (var id in new[] { "gemini", "mistral", "xai", "deepseek", "unknown" })
             await Fails("denied", () => client.Inspect(new(id, null, "small")));
         foreach (var model in new[] { "large:120b-cloud", "small:cloud", "small:CLOUD" })
             await Fails("cloudModel", () => client.Inspect(Local with { Model = model }));
@@ -357,7 +361,7 @@ internal static class EndpointTests
             provider.OnRoute = status => status with { Endpoint = status.Endpoint! with { BaseUrl = address } };
             await Fails("denied", () => client.Inspect(Local));
             // Not even one that is saved already.
-            provider.Saved = new(true, false, true, true, Local with { BaseUrl = address }, "id", true);
+            provider.Saved = new(true, false, false, true, Local with { BaseUrl = address }, "id", true, true);
             await Fails("denied", () => client.Status());
         }
         foreach (var address in new[] { LocalBase, "http://127.0.0.2:8080/v1", "http://[::1]:8080/v1", "https://127.0.0.1/v1" })
@@ -369,7 +373,7 @@ internal static class EndpointTests
         // The engine and the kind of mailbox have to agree, in both directions.
         foreach (var change in new Func<EndpointStatus, EndpointStatus>[]
         {
-            s => s with { Eligible = false }, s => s with { SampleOnly = true }, s => s with { LocalOnly = false }, s => s with { Loopback = false }
+            s => s with { Eligible = false }, s => s with { SampleOnly = true }, s => s with { LocalOnly = true }, s => s with { GmailDirectOnly = false }, s => s with { Loopback = false }
         })
         {
             provider.OnRoute = change;
@@ -387,9 +391,31 @@ internal static class EndpointTests
         That(provider is { Setups: 0, Lists: 0, Submissions: 0 }, "Nothing was saved or sent");
     });
 
+    private static Task GmailApproval() => StandIn.WithVault(async (_, vault) =>
+    {
+        var provider = new Server { Owner = Google, Saved = GoogleOff };
+        await using var mail = new Mail(provider.Engine);
+        var client = mail.Models(Google, vault);
+        var draft = Original with { AccountId = Google.Id };
+        foreach (var (service, url) in new[] { ("openai", "https://api.openai.com/v1"), ("anthropic", "https://api.anthropic.com/v1") })
+        {
+            var api = new ModelEndpoint(service, url, "small");
+            foreach (var other in new[] { "https://example.invalid/v1", url + "/proxy", "http://127.0.0.1/v1" })
+                await Fails("denied", () => client.Inspect(api with { BaseUrl = other }));
+            var target = await client.Inspect(api);
+            await client.Setup(await client.Status(), target, "synthetic-key"u8.ToArray(), Yes);
+            var preview = await client.Preview(draft, await client.Status(), ModelTask.Write, "Example", default);
+            var before = provider.Calls;
+            await Fails("denied", () => client.Submit(draft, preview, Yes, default));
+            That(provider.Calls == before, "Missing confirmation stops before loading a key or contacting the engine");
+            await client.Submit(draft, preview, Yes with { NoTraining = true }, default);
+        }
+        That(provider.Submissions == 2, "One approved request per service");
+    });
+
     private static Task BlockedRoute() => StandIn.WithVault(async (_, vault) =>
     {
-        var blocked = new EndpointStatus(false, true, true, false, Remote, "old", false);
+        var blocked = new EndpointStatus(false, true, false, false, Remote, "old", false, true);
         var provider = new Server { Owner = Google, Saved = blocked, Key = null };
         await using var mail = new Mail(provider.Engine);
         var client = mail.Models(Google, vault);
@@ -426,7 +452,7 @@ internal static class EndpointTests
         foreach (var kind in new[] { "graph", "imap", "pop3" })
         {
             var account = Real with { Id = kind, Provider = kind };
-            That(!ModelEndpoint.LocalOnly(account) && ModelEndpoint.ProvidersFor(account).ToHashSet().SetEquals([.. local, .. named]), "Every provider");
+            That(!ModelEndpoint.GmailDirectOnly(account) && ModelEndpoint.ProvidersFor(account).ToHashSet().SetEquals([.. local, .. named]), "Every provider");
             var server = new Server { Owner = account, Saved = RealOff };
             await using var opened = new Mail(server.Engine);
             var models = opened.Models(account, vault);
@@ -444,11 +470,12 @@ internal static class EndpointTests
             That(server is { Setups: 0, Lists: 0, Submissions: 0 }, "Reviewing saves and sends nothing");
         }
 
-        That(ModelEndpoint.LocalOnly(Google) && ModelEndpoint.ProvidersFor(Google).SequenceEqual(local), "Gmail stays on this PC");
-        That(!ModelEndpoint.LocalOnly(Work) && ModelEndpoint.ProvidersFor(Work).Length == 10, "Sample mail can use any provider");
+        That(ModelEndpoint.GmailDirectOnly(Google) && ModelEndpoint.ProvidersFor(Google).ToHashSet().SetEquals(["openai", "anthropic", .. local]),
+            "Gmail can also use the two direct providers");
+        That(!ModelEndpoint.GmailDirectOnly(Work) && ModelEndpoint.ProvidersFor(Work).Length == 10, "Sample mail can use any provider");
         // The answer for each kind of mailbox is refused alike, so no guess can enable one.
         var unknown = Real with { Provider = "future" };
-        That(ModelEndpoint.LocalOnly(unknown) && ModelEndpoint.ProvidersFor(unknown).Length == 0, "Nothing for an unknown provider");
+        That(ModelEndpoint.ProvidersFor(unknown).Length == 0, "Nothing for an unknown provider");
         var provider = new Server { Owner = unknown };
         await using var mail = new Mail(provider.Engine);
         var client = mail.Models(unknown, vault);

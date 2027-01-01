@@ -1,6 +1,6 @@
 //! Lends one approved conversation to a Claude Code session the user runs themselves, and
 //! brings back proposed text for review. It never starts Claude Code, signs in or sends mail.
-//! Connected Gmail mailboxes are refused.
+//! The app checks consent for the connected mailbox before opening the channel.
 //!
 //! The app embeds [`Host`]. Claude Code starts the `spoke-handoff` program, which speaks MCP on
 //! stdio and reaches the host over a channel only this OS user can open. README.md covers the
@@ -30,7 +30,7 @@ pub const TTL: Duration = Duration::from_secs(300);
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Error {
-    /// `Unavailable` for a connected Gmail mailbox, `Empty` if nothing may be shared,
+    /// `Empty` if nothing may be shared,
     /// `Limited` if it is too long, `Stale` if anything changed since the preview.
     #[error(transparent)]
     Refused(#[from] spoke_ai::Error),

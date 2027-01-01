@@ -226,11 +226,17 @@ struct EndpointPanel: View {
         } else if let route = preview.route {
             EndpointApproval(consent: $writer.consent, loopback: route.loopback)
         }
+        if writer.client.needsNoTraining(preview) {
+            note(preview.plan != nil
+                ? "In ChatGPT Data Controls, turn off “Improve the model for everyone”. Don’t submit this conversation as feedback. Spoke can’t check that setting."
+                : "Use a private API account with data sharing for training off. Spoke can’t check that setting.")
+            Toggle("This account keeps Gmail text out of training", isOn: $writer.consent.noTraining)
+        }
         WrappingLayout(spacing: 8) {
             // No shortcut, so that nobody sends a request by pressing Return.
             Button("Request suggestion", action: writer.submit)
                 .buttonStyle(.borderedProminent).tint(ComposerStyle.accentFill)
-                .disabled(!writer.consent.isComplete || !canEdit)
+                .disabled(!writer.client.approved(preview, writer.consent) || !canEdit)
             Button("Back", action: writer.stop).buttonStyle(.bordered)
         }
         .largeTouch()
@@ -369,15 +375,16 @@ struct EndpointPanel: View {
 struct EndpointSummary: View {
     static func caution(for account: MailAccount) -> String {
         if account.sample { return "Use made-up text only. Don’t enter real mail, passwords or other private details." }
-        if Endpoint.localOnly(account) { return "Use a local model with cloud forwarding off. Spoke can’t verify that setting." }
+        if account.isConnectedGmail { return "Keep training off for cloud requests and forwarding off for local models." }
         return "Review the provider and the text before each request."
     }
 
     static func introduction(for account: MailAccount) -> String {
-        if Endpoint.localOnly(account) { return "For Gmail, use Ollama, LM Studio or another local server with cloud forwarding off." }
         #if os(macOS)
+        if account.isConnectedGmail { return "Use an OpenAI or Anthropic API key, or run a model on this Mac." }
         return "Use a provider API key or a model on this Mac."
         #else
+        if account.isConnectedGmail { return "Use an OpenAI or Anthropic API key for writing suggestions." }
         return "Use a provider API key for writing suggestions."
         #endif
     }
@@ -421,7 +428,7 @@ struct EndpointApproval: View {
 }
 
 extension EndpointWriter {
-    var title: String { usesPlan ? "Ask ChatGPT" : client.isLocalOnly ? "Ask a local model" : "Ask a model" }
+    var title: String { usesPlan ? "Ask ChatGPT" : "Ask a model" }
     var menuTitle: String { isOpen ? "Hide suggestion panel" : title }
 }
 

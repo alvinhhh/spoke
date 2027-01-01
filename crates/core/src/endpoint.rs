@@ -10,7 +10,7 @@ use route::{Backend, Network, Route};
 use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use spoke_model::Draft;
+use spoke_model::{Account, Draft, Provider};
 use spoke_sync::inference::Endpoint;
 use zeroize::Zeroizing;
 
@@ -18,6 +18,15 @@ mod pending;
 mod route;
 #[cfg(test)]
 mod tests;
+
+// The user confirms the external account's data settings for this review.
+// Mailbox setup, earlier approvals and an absent flag never provide this consent.
+pub(crate) fn confirm_processing(account: &Account, confirm_no_training: bool) -> Result<()> {
+    if !account.sample && account.provider == Provider::Gmail && !confirm_no_training {
+        return Err(Error::Denied);
+    }
+    Ok(())
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -67,6 +76,8 @@ enum Action {
         api_key: Zeroizing<String>,
         confirm_cloud: bool,
         confirm_billing: bool,
+        #[serde(default)]
+        confirm_no_training: bool,
     },
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     PreviewPlan {
@@ -81,6 +92,8 @@ enum Action {
         draft: Draft,
         confirm_cloud: bool,
         confirm_billing: bool,
+        #[serde(default)]
+        confirm_no_training: bool,
     },
     Check {
         proposal_id: String,
@@ -225,6 +238,7 @@ impl Service {
                 api_key,
                 confirm_cloud,
                 confirm_billing,
+                confirm_no_training,
             } => {
                 let mut ticket = self.spend(&account_id, &request_id)?;
                 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -234,6 +248,9 @@ impl Service {
                 let route = Route::selected(m)?;
                 route.confirm(m, confirm_cloud, confirm_billing)?;
                 route.verify(&endpoint_id)?;
+                if !route.endpoint.local() {
+                    confirm_processing(&m.account, confirm_no_training)?;
+                }
                 let (order, prompt) = start(&mut ticket, m, &draft, &route, cancel)?;
                 self.pending.add(ticket);
                 drop(state);
@@ -280,11 +297,13 @@ impl Service {
                 draft,
                 confirm_cloud,
                 confirm_billing,
+                confirm_no_training,
             } => {
                 let mut ticket = self.spend(&account_id, &request_id)?;
                 if !confirm_cloud || !confirm_billing {
                     return Err(Error::Denied);
                 }
+                confirm_processing(&m.account, confirm_no_training)?;
                 let plan = ticket.plan.as_mut().ok_or(Error::Denied)?;
                 let route = plan.route.clone();
                 route.verify(m)?;

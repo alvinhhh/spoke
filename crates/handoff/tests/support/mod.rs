@@ -20,7 +20,12 @@ use std::{
 };
 
 /// Connected mailboxes that may use the handoff.
-pub const CONNECTED: [Provider; 3] = [Provider::Graph, Provider::Imap, Provider::Pop3];
+pub const CONNECTED: [Provider; 4] = [
+    Provider::Gmail,
+    Provider::Graph,
+    Provider::Imap,
+    Provider::Pop3,
+];
 
 /// A host on its own channel that cleans up after the test.
 pub struct TestHost {

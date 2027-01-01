@@ -1,12 +1,11 @@
 import Foundation
 
 extension MailAccount {
+    var isConnectedGmail: Bool { !sample && provider == .gmail }
+
     var allowsChatGPTPlan: Bool {
         #if os(macOS)
-        switch provider {
-        case .graph, .imap, .pop3: !sample
-        case .gmail: false
-        }
+        !sample
         #else
         false
         #endif
@@ -17,10 +16,6 @@ extension MailAccount {
 
 /// The `endpoint` op. `docs/endpoints.md` explains every field.
 enum Endpoint {
-    static func localOnly(_ account: MailAccount) -> Bool {
-        !account.sample && account.provider == .gmail
-    }
-
     enum Provider: String, Codable, CaseIterable, Identifiable, Sendable {
         case openai, anthropic, gemini, mistral, xai, deepseek, ollama, lmStudio, openaiCompatible, anthropicCompatible
 
@@ -43,7 +38,13 @@ enum Endpoint {
         var isCustom: Bool { self == .openaiCompatible || self == .anthropicCompatible }
 
         static func choices(for account: MailAccount) -> [Self] {
-            if Endpoint.localOnly(account) { return [.ollama, .lmStudio, .openaiCompatible, .anthropicCompatible] }
+            if account.isConnectedGmail {
+                #if os(macOS)
+                return [.openai, .anthropic, .ollama, .lmStudio, .openaiCompatible, .anthropicCompatible]
+                #else
+                return [.openai, .anthropic]
+                #endif
+            }
             #if os(iOS)
             if !account.sample { return allCases.filter { $0 != .ollama && $0 != .lmStudio } }
             #endif
@@ -62,13 +63,12 @@ enum Endpoint {
 
     static func starts(for account: MailAccount, isSetUp: Bool) -> [Start] {
         if isSetUp { return [Start(title: "Change or disconnect…", provider: nil)] }
-        if !account.sample && !localOnly(account) {
+        if !account.sample {
             return [Start(title: "Set up a provider…", provider: .openai)]
         }
         return [
             Start(title: "Set up Ollama…", provider: .ollama), Start(title: "Set up LM Studio…", provider: .lmStudio),
-            account.sample ? Start(title: "Other provider…", provider: .openai)
-                : Start(title: "Other local server…", provider: .openaiCompatible),
+            Start(title: "Other provider…", provider: .openai),
         ]
     }
 
@@ -113,6 +113,15 @@ enum Endpoint {
             return !Self.isLoopback(target.baseUrl)
         }
 
+        // Match the exact API origin and prefix before reading a credential.
+        var isDirectAPI: Bool {
+            switch target.provider {
+            case .openai: target.baseUrl == "https://api.openai.com/v1"
+            case .anthropic: target.baseUrl == "https://api.anthropic.com/v1"
+            default: false
+            }
+        }
+
         /// The engine's canonical form has a numeric address, so no name is ever looked up.
         private static func isLoopback(_ address: String) -> Bool {
             guard let url = URLComponents(string: address), url.scheme == "http" || url.scheme == "https",
@@ -138,6 +147,7 @@ enum Endpoint {
     struct Consent: Equatable, Sendable {
         var cloud = false
         var charges = false
+        var noTraining = false
         var isComplete: Bool { cloud && charges }
     }
 
@@ -145,6 +155,7 @@ enum Endpoint {
         let eligible, sampleOnly, enabled, loopback: Bool
         /// Whether the provider restricts this mailbox to models running on this device.
         var localOnly: Bool?
+        var gmailDirectOnly: Bool?
         let endpoint: Target?
         let endpointId: String?
     }
@@ -236,7 +247,7 @@ enum Endpoint {
         var draft: ComposeDraft?
         var task: SuggestionAction?
         var instruction, message: String?
-        var confirmCloud, confirmBilling: Bool?
+        var confirmCloud, confirmBilling, confirmNoTraining: Bool?
         var apiKey: String?
     }
 
@@ -357,16 +368,15 @@ struct EndpointClient {
         self.keys = keys
     }
 
-    /// The phone does not host a local model server for Gmail.
     static func isOffered(for account: MailAccount) -> Bool {
-        #if os(macOS)
-        return true
-        #else
-        return !Endpoint.localOnly(account)
-        #endif
+        !Endpoint.Provider.choices(for: account).isEmpty
     }
 
-    var isLocalOnly: Bool { Endpoint.localOnly(account) }
+    var isGmail: Bool { account.isConnectedGmail }
+    func needsNoTraining(_ preview: Endpoint.Preview) -> Bool { isGmail && preview.route?.loopback != true }
+    func approved(_ preview: Endpoint.Preview, _ consent: Endpoint.Consent) -> Bool {
+        consent.isComplete && (!needsNoTraining(preview) || consent.noTraining)
+    }
     var providers: [Endpoint.Provider] { Endpoint.Provider.choices(for: account) }
 
     /// Changes whenever the engine may have dropped a request of this mailbox because of an endpoint.
@@ -504,7 +514,7 @@ struct EndpointClient {
 
     /// Sends the previewed request, once. The engine spends the approval even if this fails.
     func submit(_ preview: Endpoint.Preview, draft: ComposeDraft, consent: Endpoint.Consent) async throws -> Endpoint.Proposal {
-        try require(consent)
+        guard approved(preview, consent) else { throw MailFailure(code: "denied") }
         guard preview.fits(draft, of: account) else { throw MailFailure(code: "conflict") }
         let key: String?
         if let route = preview.route {
@@ -523,6 +533,7 @@ struct EndpointClient {
             $0.draft = draft
             $0.apiKey = key
             $0.approve(consent)
+            if needsNoTraining(preview) { $0.confirmNoTraining = consent.noTraining }
         }
         guard proposal.revision == draft.revision, proposal.sourceIds == preview.sourceIds else {
             throw MailFailure(code: "conflict")
@@ -558,7 +569,7 @@ struct EndpointClient {
 
     private func permit(_ target: Endpoint.Target) throws {
         guard providers.contains(target.provider) else { throw MailFailure(code: "denied") }
-        if isLocalOnly && Endpoint.isCloudModel(target.model) { throw Endpoint.Failure.cloudModel }
+        if isGmail && target.provider != .openai && target.provider != .anthropic && Endpoint.isCloudModel(target.model) { throw Endpoint.Failure.cloudModel }
     }
 
     private func slot(_ route: Endpoint.Route) -> KeyVault.EndpointSlot {
@@ -583,7 +594,7 @@ struct EndpointClient {
     private func route(of status: Endpoint.Status, inspecting: Bool = false) throws -> Endpoint.Route? {
         guard let route = try anyRoute(of: status) else { return nil }
         guard status.eligible, inspecting || status.enabled, route.matchesDestination,
-              !isLocalOnly || route.loopback else { throw MailFailure(code: "denied") }
+              !isGmail || route.loopback || route.isDirectAPI else { throw MailFailure(code: "denied") }
         try permit(route.target)
         if route.loopback && Endpoint.isCloudModel(route.target.model) { throw Endpoint.Failure.cloudModel }
         return route
@@ -599,7 +610,7 @@ struct EndpointClient {
         let stale = !account.sample && !status.eligible && !status.enabled && !status.loopback && status.endpoint != nil
         guard status.eligible || stale, status.sampleOnly == (account.sample || stale),
               account.sample || status.localOnly != nil,
-              (status.localOnly ?? false) == isLocalOnly else { throw MailFailure(code: "denied") }
+              status.localOnly != true, (status.gmailDirectOnly ?? false) == isGmail else { throw MailFailure(code: "denied") }
         guard let target = status.endpoint, let id = status.endpointId else {
             guard status.endpoint == nil, status.endpointId == nil, !status.enabled else { throw MailFailure(code: "conflict") }
             return nil

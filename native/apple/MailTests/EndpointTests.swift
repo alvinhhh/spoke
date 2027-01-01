@@ -573,11 +573,11 @@ final class EndpointTests: XCTestCase {
         try vault.store(Data("b".utf8), for: .init(accountId: real.id, endpointId: "old"))
         let target = Endpoint.Target(provider: .ollama, baseUrl: "http://127.0.0.1:11434/v1", model: "m")
         wire.instead = ["accounts": [real], "status": Endpoint.Status(
-            eligible: true, sampleOnly: false, enabled: true, loopback: true, localOnly: true, endpoint: target, endpointId: "local")]
+            eligible: true, sampleOnly: false, enabled: true, loopback: true, localOnly: false, gmailDirectOnly: true, endpoint: target, endpointId: "local")]
         try await keys.reconcile(engine: wire)
         XCTAssertEqual(keychain.keys, used)
         wire.instead["status"] = Endpoint.Status(
-            eligible: true, sampleOnly: false, enabled: false, loopback: false, localOnly: true, endpoint: nil, endpointId: nil)
+            eligible: true, sampleOnly: false, enabled: false, loopback: false, localOnly: false, gmailDirectOnly: true, endpoint: nil, endpointId: nil)
         try await keys.reconcile(engine: wire)
         XCTAssertEqual(keychain.keys, [])
     }
@@ -591,9 +591,9 @@ final class EndpointTests: XCTestCase {
         try vault.store(Data("b".utf8), for: .init(accountId: "work", endpointId: "remote"))
         try vault.store(Data("c".utf8), for: .init(accountId: "personal", endpointId: "old"))
         try vault.store(Data("d".utf8), for: .init(accountId: "gone", endpointId: "local"))
-        let blocked = Endpoint.Status(eligible: false, sampleOnly: true, enabled: false, loopback: false, localOnly: true,
+        let blocked = Endpoint.Status(eligible: false, sampleOnly: true, enabled: false, loopback: false, localOnly: false, gmailDirectOnly: true,
                                       endpoint: Self.remote, endpointId: "remote")
-        let local = Endpoint.Status(eligible: true, sampleOnly: false, enabled: true, loopback: true, localOnly: true,
+        let local = Endpoint.Status(eligible: true, sampleOnly: false, enabled: true, loopback: true, localOnly: false, gmailDirectOnly: true,
                                     endpoint: .init(provider: .ollama, baseUrl: "http://127.0.0.1:11434/v1", model: "m"), endpointId: "local")
         wire.instead["accounts"] = accounts
         wire.during["status"] = { [unowned self] in
@@ -1468,7 +1468,7 @@ final class EndpointSourceTests: XCTestCase {
         script.answers["submitPlan"] = script.answers["submit"]
         writer = EndpointWriter(client: client, draft: { [unowned self] in draft })
         writer.open(plan: true)
-        if provider != .gmail { await wait { writer.isLoaded } }
+        await wait { writer.isLoaded }
     }
 
     func testConnectedPlanApprovalDoesNotUseTheAPIKeyOrChangeTheDraft() async throws {
@@ -1519,11 +1519,24 @@ final class EndpointSourceTests: XCTestCase {
         XCTAssertTrue(script.sent("submitPlan").isEmpty)
     }
 
-    func testGmailAndPausedOrUntestedPlansNeverFallBack() async {
-        let sent = script.sent.count
+    func testGmailPlanRequiresANewTrainingChoiceForThePreview() async throws {
         await openPlan(.gmail)
-        XCTAssertFalse(writer.isOpen)
-        XCTAssertEqual(script.sent.count, sent)
+        writer.prepare()
+        await wait { writer.step == .preview }
+        writer.consent = Self.approved
+        writer.submit()
+        XCTAssertEqual(writer.step, .preview)
+        XCTAssertTrue(script.sent("submitPlan").isEmpty)
+        writer.consent.noTraining = true
+        writer.submit()
+        await wait { writer.step == .review }
+        XCTAssertEqual(script.sent("submitPlan").count, 1)
+        XCTAssertEqual(script.sent("submitPlan").first?["confirmNoTraining"] as? Bool, true)
+        XCTAssertEqual(writer.consent, .init())
+        XCTAssertTrue(script.sent("submit").isEmpty)
+    }
+
+    func testPausedOrUntestedPlansNeverFallBack() async {
         await openPlan(verified: false)
         writer.prepare()
         XCTAssertNil(writer.planChoice)
@@ -1736,7 +1749,7 @@ final class ConnectedEndpointTests: XCTestCase {
     /// Answers as for a connected mailbox, with an endpoint if there is an address.
     private func answer(_ action: String, _ provider: String = "ollama", at address: String? = nil, model: String = "m",
                         changing fields: JSON = [:]) {
-        var status: JSON = ["eligible": true, "sampleOnly": false, "localOnly": true, "enabled": address != nil, "loopback": address != nil]
+        var status: JSON = ["eligible": true, "sampleOnly": false, "localOnly": false, "gmailDirectOnly": true, "enabled": address != nil, "loopback": address != nil]
         if let address {
             status["endpoint"] = ["provider": provider, "baseUrl": address, "model": model]
             status["endpointId"] = "e"
@@ -1763,12 +1776,12 @@ final class ConnectedEndpointTests: XCTestCase {
 
     func testCloudWritingRequiresTheSelectedMailboxKeyAndEachApproval() async throws {
         let url = "https://api.openai.com/v1"
-        for service: MailProvider in [.graph, .imap, .pop3] {
+        for service: MailProvider in [.gmail, .graph, .imap, .pop3] {
             let user = makeClient(sample: false, provider: service)
             XCTAssertTrue(EndpointClient.isOffered(for: user.account))
-            XCTAssertEqual(user.providers, Endpoint.Provider.allCases)
+            if service != .gmail { XCTAssertEqual(user.providers, Endpoint.Provider.allCases) }
             XCTAssertEqual(Endpoint.starts(for: user.account, isSetUp: false).map(\.provider), [.openai])
-            let remote: JSON = ["localOnly": false, "loopback": false]
+            let remote: JSON = ["gmailDirectOnly": service == .gmail, "loopback": false]
             answer("status", changing: remote)
             answer("inspect", "openai", at: url, changing: remote.merging(["enabled": false]) { $1 })
             let route = try await user.inspect(.init(provider: .openai, model: "m"))
@@ -1795,7 +1808,7 @@ final class ConnectedEndpointTests: XCTestCase {
             XCTAssertEqual(preview.route, route)
             XCTAssertNil(script.sent("preview").last?["apiKey"])
             let submits = script.sent("submit").count
-            for consent in declined {
+            for consent in declined + (service == .gmail ? [Self.approved] : []) {
                 let rejected = await failure { try await user.submit(preview, draft: draft, consent: consent) }
                 XCTAssertEqual(rejected, "denied")
             }
@@ -1804,7 +1817,9 @@ final class ConnectedEndpointTests: XCTestCase {
                 "proposalId": "p", "message": "Hello!", "text": "Hello!", "sourceIds": [], "revision": draft.revision,
                 "expiresAt": Int(Date().timeIntervalSince1970) + 900, "warnings": [],
             ]
-            let proposal = try await user.submit(preview, draft: draft, consent: Self.approved)
+            let approved = Endpoint.Consent(cloud: true, charges: true, noTraining: service == .gmail)
+            let proposal = try await user.submit(preview, draft: draft, consent: approved)
+            XCTAssertEqual(script.sent("submit").last?["confirmNoTraining"] as? Bool, service == .gmail ? true : nil)
             XCTAssertEqual(proposal.message, "Hello!")
             XCTAssertEqual(script.sent("submit").count, submits + 1)
             XCTAssertEqual(script.sent("submit").last?["apiKey"] as? String, "fixture")
@@ -1816,18 +1831,18 @@ final class ConnectedEndpointTests: XCTestCase {
         let user = makeClient(sample: false, provider: .graph)
         let url = "https://models.example/v1"
         for fields: JSON in [["sampleOnly": true], ["localOnly": NSNull()], ["localOnly": true], ["loopback": true], ["enabled": false]] {
-            let remote: JSON = ["localOnly": false, "loopback": false]
+            let remote: JSON = ["gmailDirectOnly": false, "loopback": false]
             answer("status", "openaiCompatible", at: url, changing: remote.merging(fields) { $1 })
             let result = await failure { try await user.current() }
             XCTAssertEqual(result, "denied", "\(fields)")
         }
         for bad in ["http://models.example/v1", "https://user@models.example/v1", "https://localhost/v1", "https://127.0.0.1/v1"] {
-            answer("status", "openaiCompatible", at: bad, changing: ["localOnly": false, "loopback": false])
+            answer("status", "openaiCompatible", at: bad, changing: ["gmailDirectOnly": false, "loopback": false])
             let result = await failure { try await user.current() }
             XCTAssertEqual(result, "denied", bad)
         }
         answerWithABlockedRoute()
-        script.answers["status"]?["localOnly"] = false
+        script.answers["status"]?["gmailDirectOnly"] = false
         let stale = try await user.saved()
         XCTAssertEqual(stale?.isUsable, false)
         let current = await failure { try await user.current() }
@@ -1837,13 +1852,13 @@ final class ConnectedEndpointTests: XCTestCase {
 
     func testLocalModelsStayLocalWhenTheMailboxAlsoAllowsCloud() async throws {
         let user = makeClient(sample: false, provider: .pop3)
-        answer("inspect", at: Self.local, model: "", changing: ["localOnly": false])
-        answer("status", at: Self.local, changing: ["localOnly": false])
+        answer("inspect", at: Self.local, model: "", changing: ["gmailDirectOnly": false])
+        answer("status", at: Self.local, changing: ["gmailDirectOnly": false])
         let route = try await user.inspect(.init(provider: .ollama))
         script.answers["discover"] = ["endpointId": "e", "models": ["local", "large:cloud", "large-cloud"]]
         let models = try await user.models(at: route, key: nil, consent: Self.approved)
         XCTAssertEqual(models, ["local"])
-        answer("status", at: Self.local, model: "other:cloud", changing: ["localOnly": false])
+        answer("status", at: Self.local, model: "other:cloud", changing: ["gmailDirectOnly": false])
         let result = await failure { try await user.current() }
         XCTAssertEqual(result, "cloudModel")
     }
@@ -1870,7 +1885,17 @@ final class ConnectedEndpointTests: XCTestCase {
         }
     }
 
-    func testCloudProvidersAndModelsNeverReachTheEngine() async throws {
+    func testGmailRefusesAnUnexpectedAPIAddressEvenIfReportedEligible() async {
+        for (provider, url) in [("openai", "https://api.openai.com/v1"), ("anthropic", "https://api.anthropic.com/v1")] {
+            for address in [url, url + "/proxy", "https://models.example/v1"] {
+                answer("status", provider, at: address, changing: ["loopback": false])
+                let result = await failure { try await self.client.current() }
+                XCTAssertEqual(result, address == url ? "none" : "denied")
+            }
+        }
+    }
+
+    func testUnlistedProvidersAndForwardedModelsNeverReachTheEngine() async throws {
         for provider in Endpoint.Provider.allCases where !client.providers.contains(provider) {
             let result = await failure { try await self.client.inspect(.init(provider: provider, model: "m")) }
             XCTAssertEqual(result, "denied", provider.rawValue)
@@ -1890,7 +1915,8 @@ final class ConnectedEndpointTests: XCTestCase {
     }
 
     func testTheEngineMustAgreeOnTheKindOfMailbox() async {
-        for fields: JSON in [["eligible": false], ["sampleOnly": true], ["localOnly": false], ["localOnly": NSNull()]] {
+        for fields: JSON in [["eligible": false], ["sampleOnly": true], ["localOnly": true], ["localOnly": NSNull()],
+                             ["gmailDirectOnly": false], ["gmailDirectOnly": NSNull()]] {
             answer("status", changing: fields)
             let result = await failure { try await self.client.current() }
             XCTAssertEqual(result, "denied", "\(fields)")
@@ -1899,14 +1925,14 @@ final class ConnectedEndpointTests: XCTestCase {
         answer("status")
         let mistaken = await failure { try await sample.current() }
         XCTAssertEqual(mistaken, "denied")
-        answer("status", changing: ["sampleOnly": true, "localOnly": false])
+        answer("status", changing: ["sampleOnly": true, "gmailDirectOnly": false])
         let right = await failure { try await sample.current() }
         XCTAssertEqual(right, "none")
     }
 
     /// A cloud route that was saved while the mailbox was a sample, as the engine reports it now.
     private func answerWithABlockedRoute() {
-        answer("status", "openai", at: "https://api.openai.com/v1",
+        answer("status", "gemini", at: "https://generativelanguage.googleapis.com/v1beta/openai",
                changing: ["eligible": false, "sampleOnly": true, "enabled": false, "loopback": false])
     }
 
@@ -1924,7 +1950,7 @@ final class ConnectedEndpointTests: XCTestCase {
         let saved = try await client.saved()
         let route = try XCTUnwrap(saved?.route)
         XCTAssertEqual(saved?.isUsable, false)
-        XCTAssertEqual(route.target.provider, .openai)
+        XCTAssertEqual(route.target.provider, .gemini)
         let hasKey = try await client.hasKey(for: route)
         XCTAssertFalse(hasKey)
         let results = [
@@ -1942,7 +1968,7 @@ final class ConnectedEndpointTests: XCTestCase {
         let mistaken = try await client.saved()
         XCTAssertEqual(mistaken?.isUsable, false)
         // An answer that contradicts itself, or means another kind of mailbox, is still refused.
-        for fields: JSON in [["sampleOnly": false], ["localOnly": false], ["enabled": true]] {
+        for fields: JSON in [["sampleOnly": false], ["gmailDirectOnly": false], ["enabled": true]] {
             answerWithABlockedRoute()
             script.answers["status"]!.merge(fields) { $1 }
             let result = await failure { try await self.client.saved() }
@@ -1954,7 +1980,7 @@ final class ConnectedEndpointTests: XCTestCase {
         answerWithABlockedRoute()
         let setup = await openSettings()
         XCTAssertEqual(setup.saved?.isUsable, false)
-        XCTAssertEqual(setup.provider, .ollama, "Not a provider that this mailbox can’t choose")
+        XCTAssertEqual(setup.provider, .openai)
         XCTAssertEqual(setup.model, "")
         answer("disconnect")
         script.during["disconnect"] = { self.answer("status") }
@@ -1968,6 +1994,7 @@ final class ConnectedEndpointTests: XCTestCase {
     func testABlockedRouteCanBeReplaced() async throws {
         answerWithABlockedRoute()
         let setup = await openSettings()
+        setup.choose(.ollama)
         answer("inspect", at: Self.local, changing: ["enabled": false])
         answer("setup", at: Self.local)
         setup.model = "m"
@@ -2000,22 +2027,23 @@ final class ConnectedEndpointTests: XCTestCase {
         XCTAssertEqual(script.sent("setup").count, 1)
     }
 
-    func testSettingsStartWithTheChosenLocalServer() async {
-        XCTAssertEqual(client.providers, [.ollama, .lmStudio, .openaiCompatible, .anthropicCompatible])
-        for (requested, expected) in [(nil, Endpoint.Provider.ollama), (.lmStudio, .lmStudio), (.openai, .ollama)] as [(Endpoint.Provider?, Endpoint.Provider)] {
+    func testSettingsOfferDirectProvidersAndLocalServers() async {
+        XCTAssertEqual(client.providers, [.openai, .anthropic, .ollama, .lmStudio, .openaiCompatible, .anthropicCompatible])
+        for (requested, expected) in [(nil, Endpoint.Provider.openai), (.lmStudio, .lmStudio), (.anthropic, .anthropic), (.gemini, .openai)] as [(Endpoint.Provider?, Endpoint.Provider)] {
             let setup = EndpointSetup(client: client, provider: requested)
             setup.load()
             await wait { setup.isLoaded && !setup.isBusy }
             XCTAssertEqual(setup.provider, expected)
-            setup.choose(.anthropic)
+            setup.choose(.gemini)
             XCTAssertEqual(setup.provider, expected)
+            setup.choose(.ollama)
             setup.model = "gpt-oss:120b-cloud"
             setup.startReview(.save)
             await wait { setup.notice != nil }
             XCTAssertNil(setup.review)
         }
         let account = client.account
-        XCTAssertEqual(Endpoint.starts(for: account, isSetUp: false).map(\.provider), [.ollama, .lmStudio, .openaiCompatible])
+        XCTAssertEqual(Endpoint.starts(for: account, isSetUp: false).map(\.provider), [.openai])
         XCTAssertEqual(Endpoint.starts(for: account, isSetUp: true).map(\.provider), [nil])
     }
 }

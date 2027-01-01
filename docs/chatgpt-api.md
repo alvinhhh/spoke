@@ -1,10 +1,10 @@
 # ChatGPT plan interface
 
-Open a draft in an Outlook, IMAP or POP3 mailbox. On Mac, choose **Writing tools → Ask ChatGPT**. On Windows, choose **Ask ChatGPT** from the composer’s More menu or the command palette.
+Open a draft in a Gmail, Outlook, IMAP or POP3 mailbox. On Mac, choose **Writing tools → Ask ChatGPT**. On Windows, choose **Ask ChatGPT** from the composer’s More menu or the command palette.
 
 Sign in, grant plan access and test a model in ChatGPT settings. The test uses the fixed text shown there. Test once per session. For each suggestion, check the text, model and account, then approve sharing and plan use. You can edit the result or discard it. Sending mail is a separate action.
 
-Spoke connects directly to OpenAI. This option uses your ChatGPT plan, including credits if enabled. It never switches to an API key. Each mailbox has its own connection. [Gmail uses local models only](registration.md#cloud-ai).
+Spoke connects directly to OpenAI. This option uses your ChatGPT plan, including credits if enabled. It never switches to an API key. Each mailbox has its own connection. For Gmail in source builds, [turn off training](endpoints.md#gmail) and confirm that choice for each request. Version 1.0.2 supports local writing only for Gmail.
 
 The op exists on macOS, Windows and Linux. Linux answers `unavailable`, because Spoke has no protected credential store there. iOS and Android have no such op. The separate [mobile browser test](mobile-authorization.md) checks local redirects without requesting a grant.
 
@@ -55,7 +55,7 @@ Every request is `{"op":"chatgpt","accountId":…,"action":…}` with the fields
 | Field | Values |
 |---|---|
 | status | unavailable, notConnected, locked, unreadable, signedOut, planAccessMissing, ready |
-| unavailable.reason | localOnly (Gmail), unsupportedPlatform |
+| unavailable.reason | localOnly (older engines), unsupportedPlatform |
 | signIn.phase | starting, waiting, completed, failed, cancelled |
 | draft.phase | running, completed, failed, cancelled |
 | usage.state | ready, paused, capReached, limitReached, notEligible, waitUntil |

@@ -301,9 +301,9 @@ internal static class ChatGptTests
     {
         await using var desk = new Desk();
         // PlanTests covers the connected mailboxes that can use a plan.
-        foreach (var provider in new[] { "gmail", "sample", "future" })
+        foreach (var provider in new[] { "sample", "future" })
             await Fails("denied", () => { desk.Mail.ChatGpt(Work with { Sample = false, Provider = provider }); return Task.CompletedTask; });
-        That(desk.Engine.Calls.Length == 0, "Gmail and unknown providers reach nothing");
+        That(desk.Engine.Calls.Length == 0, "Unknown providers reach nothing");
 
         var client = desk.Mail.ChatGpt(Work);
         async Task Refused(string code, Action broken)

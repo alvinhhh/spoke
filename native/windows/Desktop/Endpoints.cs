@@ -21,15 +21,13 @@ internal sealed partial class Workspace
     private static string ServiceName(ModelEndpoint endpoint) => endpoint.Provider is "openaiCompatible" or "anthropicCompatible"
         ? new Uri(endpoint.BaseUrl!).Authority : ProviderName(endpoint);
 
-    private static string ModelServer(Account account) => ModelEndpoint.LocalOnly(account) ? "Local model server" : "Model provider";
-    private static string AskModelLabel(Account account) => ModelEndpoint.LocalOnly(account) ? "Ask a local model" : "Ask a model";
+    private static string ModelServer(Account account) => "Model provider";
+    private static string AskModelLabel(Account account) => "Ask a model";
 
     private static string ModelError(Exception problem, Account account) => problem is MailException e ? e.Code switch
     {
         "cloudModel" => "This is a cloud model. Choose one that runs on this PC.",
-        "denied" when ModelEndpoint.LocalOnly(account) => "This mailbox can use only a model server on this PC. Check it in Settings.",
         "denied" when !account.Sample => "The model request was refused. Check the provider and API key in Settings.",
-        "offline" when ModelEndpoint.LocalOnly(account) => "Couldn’t reach the model server. Check that it is running on this PC.",
         "unauthorized" => "Check the provider’s API key in Settings.",
         "invalid" => "Check the model, API base and text length. A model can also return unusable text.",
         "conflict" or "changed" => "The draft, conversation or model provider changed, or the review expired. Start a new preview.",
@@ -75,7 +73,7 @@ internal sealed partial class Workspace
     // Each dialog starts unchecked, including for loopback. Only a deliberate primary action grants approval.
     // Share says what a server outside this PC receives from a connected mailbox.
     private async Task<ModelApproval?> ApproveModel(Account account, bool loopback, string share, string title, string action,
-        StackPanel content, CancellationToken session = default, string charges = "Accept possible charges")
+        StackPanel content, CancellationToken session = default, string charges = "Accept possible charges", string? gmailNotice = null)
     {
         var permission = Theme.Text(account.Sample ? "Allow possible cloud processing"
             : loopback ? "The model runs on this PC with cloud forwarding off" : share);
@@ -86,6 +84,13 @@ internal sealed partial class Workspace
         var billing = new CheckBox { Content = cost };
         content.Children.Add(cloud);
         content.Children.Add(billing);
+        CheckBox? noTraining = null;
+        if (gmailNotice != null && !loopback && ModelEndpoint.GmailDirectOnly(account))
+        {
+            noTraining = TrainingConfirmation();
+            content.Children.Add(Theme.Text(gmailNotice));
+            content.Children.Add(noTraining);
+        }
         var form = new ContentDialog
         {
             Title = title, Content = ModelPage(content), PrimaryButtonText = action, IsPrimaryButtonEnabled = false,
@@ -93,9 +98,18 @@ internal sealed partial class Workspace
         };
         cloud.Click += Change;
         billing.Click += Change;
-        void Change(object sender, RoutedEventArgs args) => form.IsPrimaryButtonEnabled = cloud.IsChecked == true && billing.IsChecked == true;
+        if (noTraining != null) noTraining.Click += Change;
+        void Change(object sender, RoutedEventArgs args) => form.IsPrimaryButtonEnabled =
+            cloud.IsChecked == true && billing.IsChecked == true && (noTraining == null || noTraining.IsChecked == true);
         if (await ShowModelDialog(form, session) != ContentDialogResult.Primary || closing || session.IsCancellationRequested) return null;
-        return new(cloud.IsChecked == true, billing.IsChecked == true);
+        return new(cloud.IsChecked == true, billing.IsChecked == true, noTraining?.IsChecked == true);
+    }
+
+    private static CheckBox TrainingConfirmation()
+    {
+        var label = Theme.Text("This account keeps Gmail text out of training");
+        label.TextWrapping = TextWrapping.Wrap;
+        return new CheckBox { Content = label };
     }
 
     private readonly QuerySlot endpointSettings = new();
@@ -103,15 +117,14 @@ internal sealed partial class Workspace
     {
         var owner = mail;
         var client = owner.Models(account, vault);
-        bool localOnly = ModelEndpoint.LocalOnly(account);
-        var summary = account.Sample ? "Off" : localOnly ? "Write with Ollama, LM Studio or another server on this PC."
+        bool gmail = ModelEndpoint.GmailDirectOnly(account);
+        var summary = account.Sample ? "Off" : gmail ? "Off. Use OpenAI, Anthropic or a model on this PC."
             : "Off. Write with a cloud service or a server on this PC.";
         var title = ModelServer(account);
         try
         {
             var saved = await client.Status();
-            if (!saved.Eligible) summary = localOnly ? "Blocked. Choose a server on this PC or disconnect."
-                : "Set up this provider again or disconnect it.";
+            if (!saved.Eligible) summary = "Set up this provider again or disconnect it.";
             else if (saved.Endpoint is ModelEndpoint endpoint)
                 summary = $"{ProviderName(endpoint)} · {endpoint.Model}\n{endpoint.BaseUrl}";
         }
@@ -153,7 +166,7 @@ internal sealed partial class Workspace
         var saved = await client.Status(session);
         var selected = saved.Enabled ? saved.Endpoint : null;
         var title = ModelServer(account);
-        bool localOnly = ModelEndpoint.LocalOnly(account);
+        bool gmail = ModelEndpoint.GmailDirectOnly(account);
         var allowed = ModelEndpoint.ProvidersFor(account);
         (string Id, string Label)[] providers = [.. ModelProviders.Where(p => allowed.Contains(p.Id))];
         // Start with a server on this PC for real mail.
@@ -167,7 +180,7 @@ internal sealed partial class Workspace
                 HorizontalAlignment = HorizontalAlignment.Stretch
             };
             var url = Input("API base URL");
-            if (!account.Sample) url.PlaceholderText = localOnly ? "http://127.0.0.1:8080/v1" : "https://models.example.com/v1";
+            if (!account.Sample) url.PlaceholderText = gmail ? "http://127.0.0.1:8080/v1" : "https://models.example.com/v1";
             var model = Input("Model ID");
             var note = DialogNote();
             model.IsSpellCheckEnabled = url.IsSpellCheckEnabled = false;
@@ -185,7 +198,7 @@ internal sealed partial class Workspace
             };
             var content = Column(10, Theme.Text(account.Email), Theme.Text(account.Sample
                 ? "Use fictional sample mail only. Enter API keys on the next screen."
-                : localOnly ? "Use a model that runs on this PC, with cloud forwarding off in the server. Spoke can’t check this."
+                : gmail ? "Use OpenAI or Anthropic with training off. Custom servers must run on this PC with forwarding off."
                 : "Cloud services receive the mail text you approve. For a server on this PC, turn off cloud forwarding. Spoke can’t check this."),
                 provider, url, model, note);
             var form = new ContentDialog
@@ -223,9 +236,9 @@ internal sealed partial class Workspace
                 {
                     if (!current()) return;
                     Say(note, e is not MailException problem ? Explain(e) : problem.Code == "cloudModel" ? ModelError(problem, account)
-                        : !localOnly ? Custom() ? "Check the model ID and API base. Remote servers require HTTPS." : "Check the model ID."
+                        : !gmail ? Custom() ? "Check the model ID and API base. Remote servers require HTTPS." : "Check the model ID."
                         : Custom() ? "Check the model ID and API base. Use a server on this PC, such as http://127.0.0.1:8080/v1."
-                        : "Check the model ID. Use a model that runs on this PC.", InfoBarSeverity.Error);
+                        : "Check the model ID.", InfoBarSeverity.Error);
                     (Custom() ? url : model).Focus(FocusState.Programmatic);
                 }
             }
@@ -249,7 +262,7 @@ internal sealed partial class Workspace
                 {
                     Title = $"Disconnect {title.ToLowerInvariant()}?", PrimaryButtonText = "Disconnect", CloseButtonText = "Cancel",
                     DefaultButton = ContentDialogButton.Close, Content = Column(8, ModelAddress(account, saved.Endpoint!),
-                        Theme.Text($"Remove this {(localOnly ? "server" : "provider")} and its saved key from this mailbox?"))
+                        Theme.Text("Remove this provider and its saved key from this mailbox?"))
                 };
                 if (await ShowModelDialog(confirm, session) != ContentDialogResult.Primary || !current()) return false;
                 await (modelChange = client.Disconnect(saved));
@@ -261,7 +274,7 @@ internal sealed partial class Workspace
             review.Children.Add(Theme.Text(listing
                 ? "Request model names once. No mail is sent. A key entered here is used only for this request."
                 : account.Sample ? "Save this provider and key for sample mail. Each request needs separate approval."
-                : $"Save this {(localOnly ? "server" : "provider")} for this mailbox only. Each request needs separate approval."));
+                : "Save this provider for this mailbox only. Each request needs separate approval."));
             var same = saved.Enabled && saved.EndpointId == target.EndpointId;
             var password = new PasswordBox { Header = same ? "API key (blank uses the saved key, if any)" :
                 target.Loopback ? "API key (optional)" : "API key" };

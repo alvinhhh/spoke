@@ -1,6 +1,6 @@
 # Claude Code handoff
 
-In a reply on Mac or Windows, choose **Hand off reply**. This works with Outlook, IMAP and POP3. For Gmail, choose a [local model](endpoints.md#use-a-local-model).
+In a reply on Mac or Windows, choose **Hand off reply**. This works with Outlook, IMAP and POP3. Source builds also support Gmail with [training turned off](endpoints.md#gmail). Use a private Claude Code session connected to Anthropic. Spoke cannot inspect its settings.
 
 1. Turn it on for this mailbox. Run the setup command once in an empty folder and start your own Claude Code session there. Disable other tools in that session.
 2. Check the excerpts in **Preview**. Claude Code can send them to its provider, keep a local copy and use your plan or API credits.
@@ -8,6 +8,21 @@ In a reply on Mac or Windows, choose **Hand off reply**. This works with Outlook
 4. Review the proposed text in Spoke. You can edit it or discard it. Only you can send the reply.
 
 **Stop** cancels access before the first read. To disconnect, turn off the feature for that mailbox and run `claude mcp remove spoke` in the setup folder. Spoke never runs Claude Code or handles its sign-in credentials. See the [connector](../crates/handoff/README.md) for build and protocol details.
+
+## Optional direct Gmail access
+
+Spoke’s reply flow above needs no Google sign-in in Claude Code. For mailbox search outside Spoke, Google offers a [Gmail MCP server](https://developers.google.com/workspace/gmail/api/guides/configure-mcp-server). This gives the session access to read mail beyond a single preview. Spoke cannot limit or revoke that access. Keep it in a separate folder and session.
+
+1. Follow Google’s setup for a separate AI-powered OAuth client. Use a web client and register `http://localhost:8732/callback`. Do not reuse Spoke’s client or credentials.
+2. In a new folder, replace `CLIENT_ID` with that client’s ID. This example requests read-only mail access. Enter the secret only at the masked prompt. See [Claude Code’s OAuth settings](https://code.claude.com/docs/en/mcp#restrict-oauth-scopes).
+
+```sh
+claude mcp add-json --scope local gmail-read '{"type":"http","url":"https://gmailmcp.googleapis.com/mcp/v1","oauth":{"clientId":"CLIENT_ID","callbackPort":8732,"scopes":"https://www.googleapis.com/auth/gmail.readonly"}}' --client-secret
+claude mcp login gmail-read
+```
+
+3. Check the permissions on Google’s screen. Cancel if it asks to modify or send email. A work or school administrator may restrict access.
+4. To disconnect, run `claude mcp logout gmail-read` and `claude mcp remove --scope local gmail-read` in the same folder. Remove the grant from [Google Account connections](https://myaccount.google.com/connections).
 
 ## App interface
 
@@ -21,7 +36,7 @@ Every request is `{"op":"handoff","action":…}` and follows [bindings.md](bindi
 | consent | accountId, enabled:Bool | Status. Saves or withdraws the user's choice for one mailbox registration. No other command changes it, and it changes no other AI setting. |
 | status | accountId | Status. Another account's handoff shows as `idle`. |
 | preview | accountId, draftId, revision:Long, messageIds?:String[] | Preview. `revision` is the draft on screen, which must be saved. `messageIds` narrows what is shared. |
-| approve | accountId, previewId:Long | Status. Opens the latest preview to a session for five minutes, and drops text from an earlier handoff. |
+| approve | accountId, previewId:Long, confirmNoTraining?:Bool | Status. Opens the latest preview to a session for five minutes, and drops text from an earlier handoff. |
 | take | accountId, draftId | Proposal. Asking again gives the same one. |
 | check | accountId, proposalId, body:String | Draft. The saved draft with only `body` replaced and `revision` raised by one. It is not saved. |
 | revoke | accountId | Status. Drops the preview, the approval and any returned text. Consent stays. |
@@ -46,7 +61,7 @@ A Proposal is {proposalId:String,text:String,message:String,sourceIds:String[],r
 
 1. Save `consent` for the selected mailbox. Show the `setup` command once.
 2. In a reply, save the draft and call `preview` with its revision. Show the exact `shared` text, sender and recipients. Keep `readCode` in memory, separate from the display and out of logs.
-3. When the user accepts, call `approve`. Allow **Copy request** only while waiting for the first read. The connected mailbox requires a fresh 22-character base64url code in `read_approved_context({code})`. Test fixtures omit the code. Ask for `status` about once a second while the phase is `waiting` or `read`. On macOS, hold a `ProcessInfo` activity meanwhile, or App Nap may delay the answer to the session.
+3. When the user accepts, call `approve`. For a connected Gmail account require the training confirmation and include `confirmNoTraining: true` for that preview only. Allow **Copy request** only while waiting for the first read. The connected mailbox requires a fresh 22-character base64url code in `read_approved_context({code})`. Test fixtures omit the code. Ask for `status` about once a second while the phase is `waiting` or `read`. On macOS, hold a `ProcessInfo` activity meanwhile, or App Nap may delay the answer to the session.
 4. When the phase is `proposed`, call `take` and show the result beside the user's draft. Use `message` if the editor keeps the signature and quoted mail apart, otherwise `text`.
 5. When the user accepts it, edited or not, call `check` with the complete new body. Apply the returned draft as an edit and save it with `save`.
 6. Call `revoke` when the review closes, whether or not the text was used.
@@ -61,10 +76,10 @@ A Proposal is {proposalId:String,text:String,message:String,sourceIds:String[],r
 
 | Code | Meaning |
 |---|---|
-| denied | Consent is off for this account. |
+| denied | Consent is off or the Gmail training confirmation is missing. |
 | conflict | The draft is not saved at that revision or is in the outbox, or something changed since the preview. Start again with `preview`. |
 | invalid | The draft has no valid recipient, a chosen message can't be shared, the conversation is too long to share, the new body is empty, or a shell could misread the connector path. |
-| unavailable | For `consent`, Spoke keeps connected Gmail accounts on local models. For `preview`, nothing in the conversation may be shared. For `approve`, another handoff is open, here or in another copy of Spoke, or the private channel can't be opened. For `take` and `check`, there is no such text. |
+| unavailable | For `preview`, nothing in the conversation may be shared. For `approve`, another handoff is open, here or in another copy of Spoke, or the private channel can't be opened. For `take` and `check`, there is no such text. |
 | wrongAccount | The account is gone, or the preview belongs to another one. |
 | cancelled | The handoff was ended while it was being approved. |
 

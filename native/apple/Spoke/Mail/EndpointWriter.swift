@@ -189,10 +189,10 @@ final class EndpointWriter {
         }
     }
 
-    /// Sends the request on screen, once. It needs both approvals, and uses them up.
+    /// Sends the request on screen, once. It consumes this review's approvals.
     func submit() {
         let given = consent
-        guard step == .preview, given.isComplete, let preview, let basis else { return }
+        guard step == .preview, let preview, client.approved(preview, given), let basis else { return }
         do { try verify() } catch { return fail(error) }
         consent = .init()
         wait(until: nil)

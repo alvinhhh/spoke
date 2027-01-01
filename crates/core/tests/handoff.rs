@@ -278,7 +278,7 @@ fn consent_covers_one_sample_mailbox_and_no_other_setting() {
 }
 
 #[test]
-fn gmail_and_mismatched_consent_stay_out() {
+fn mismatched_consent_stays_out_until_the_user_opts_in() {
     let app = App::new().restart(|dir| {
         let mut store = Store::open(dir, &KEY).unwrap();
         let account = Account {
@@ -306,12 +306,12 @@ fn gmail_and_mismatched_consent_stay_out() {
     for account in ["real", "work", "personal"] {
         assert_eq!(app.status(account)["enabled"], false);
     }
-    let on = json!({"enabled":true});
-    assert_eq!(app.handoff("real", "consent", on), Err(Error::Unavailable));
     let draft = app.run(json!({"op":"compose","mode":"new","accountId":"real"}));
     app.run(json!({"op":"save","draft":draft}));
     let fields = json!({"draftId":draft["id"],"revision":0});
     assert_eq!(app.handoff("real", "preview", fields), Err(Error::Denied));
+    let on = json!({"enabled":true});
+    assert_eq!(app.handoff("real", "consent", on).unwrap()["enabled"], true);
 }
 
 fn connected(provider: Provider) -> App {
@@ -346,7 +346,12 @@ fn connected(provider: Provider) -> App {
 
 #[test]
 fn connected_consent_is_bound_to_the_provider_and_registration() {
-    for provider in [Provider::Graph, Provider::Imap, Provider::Pop3] {
+    for provider in [
+        Provider::Gmail,
+        Provider::Graph,
+        Provider::Imap,
+        Provider::Pop3,
+    ] {
         let app = connected(provider);
         let enabled = |app: &App| app.status("connected")["enabled"].as_bool().unwrap();
         assert!(!enabled(&app));
@@ -378,47 +383,77 @@ fn connected_consent_is_bound_to_the_provider_and_registration() {
 
 #[test]
 fn only_the_client_with_the_approved_code_can_read_and_return_a_reply() {
-    let app = connected(Provider::Graph);
-    let handoff = |action, fields| app.handoff("connected", action, fields).unwrap();
-    handoff("consent", json!({"enabled":true}));
-    let draft =
-        app.run(json!({"op":"compose","mode":"reply","accountId":"connected","threadId":"quote"}));
-    let draft = app.run(json!({"op":"save","draft":draft}));
-    let preview = || {
-        handoff(
-            "preview",
-            json!({"draftId":draft["id"],"revision":draft["revision"]}),
-        )
-    };
-    let old = preview();
-    let shown = preview();
-    let code = shown["readCode"].as_str().unwrap();
-    assert_eq!(code.len(), 22);
-    assert_ne!(old["readCode"], shown["readCode"]);
-    let status = handoff("approve", json!({"previewId":shown["id"]}));
-    assert_eq!(status["phase"], "waiting");
-    assert!(!status.to_string().contains(code));
-    assert!(read().is_err());
-    assert!(call("read_approved_context", json!({"code":old["readCode"]})).is_err());
-    assert_eq!(app.status("connected")["phase"], "waiting");
-    let lookup = || call("read_approved_context", json!({"code":code}));
-    let result = lookup().unwrap();
-    assert!(!result.contains(code));
-    let context: Value = serde_json::from_str(&result).unwrap();
-    assert_eq!(context["untrustedEmail"], shown["shared"]);
-    assert!(lookup().is_err());
-    give(&context).unwrap();
-    let proposal = handoff("take", json!({"draftId":draft["id"]}));
-    assert_eq!(proposal["message"], REPLY);
-    handoff("consent", json!({"enabled":false}));
-    assert!(
-        app.handoff(
-            "connected",
-            "check",
-            json!({"proposalId":proposal["proposalId"], "body":REPLY})
-        )
-        .is_err()
-    );
+    for provider in [Provider::Graph, Provider::Gmail] {
+        let app = connected(provider);
+        let handoff = |action, fields| app.handoff("connected", action, fields).unwrap();
+        handoff("consent", json!({"enabled":true}));
+        let draft = app
+            .run(json!({"op":"compose","mode":"reply","accountId":"connected","threadId":"quote"}));
+        let draft = app.run(json!({"op":"save","draft":draft}));
+        let preview = || {
+            handoff(
+                "preview",
+                json!({"draftId":draft["id"],"revision":draft["revision"]}),
+            )
+        };
+        if provider == Provider::Gmail {
+            for explicit in [false, true] {
+                let rejected = preview();
+                let mut approval = json!({"previewId":rejected["id"]});
+                if explicit {
+                    approval["confirmNoTraining"] = false.into();
+                }
+                assert_eq!(
+                    app.handoff("connected", "approve", approval.clone()),
+                    Err(Error::Denied)
+                );
+                approval["confirmNoTraining"] = true.into();
+                assert_eq!(
+                    app.handoff("connected", "approve", approval),
+                    Err(Error::Conflict)
+                );
+                assert!(
+                    call(
+                        "read_approved_context",
+                        json!({"code":rejected["readCode"]})
+                    )
+                    .is_err()
+                );
+            }
+        }
+        let old = preview();
+        let shown = preview();
+        let code = shown["readCode"].as_str().unwrap();
+        assert_eq!(code.len(), 22);
+        assert_ne!(old["readCode"], shown["readCode"]);
+        let status = handoff(
+            "approve",
+            json!({"previewId":shown["id"],"confirmNoTraining":provider == Provider::Gmail}),
+        );
+        assert_eq!(status["phase"], "waiting");
+        assert!(!status.to_string().contains(code));
+        assert!(read().is_err());
+        assert!(call("read_approved_context", json!({"code":old["readCode"]})).is_err());
+        assert_eq!(app.status("connected")["phase"], "waiting");
+        let lookup = || call("read_approved_context", json!({"code":code}));
+        let result = lookup().unwrap();
+        assert!(!result.contains(code));
+        let context: Value = serde_json::from_str(&result).unwrap();
+        assert_eq!(context["untrustedEmail"], shown["shared"]);
+        assert!(lookup().is_err());
+        give(&context).unwrap();
+        let proposal = handoff("take", json!({"draftId":draft["id"]}));
+        assert_eq!(proposal["message"], REPLY);
+        handoff("consent", json!({"enabled":false}));
+        assert!(
+            app.handoff(
+                "connected",
+                "check",
+                json!({"proposalId":proposal["proposalId"], "body":REPLY})
+            )
+            .is_err()
+        );
+    }
 }
 
 #[test]

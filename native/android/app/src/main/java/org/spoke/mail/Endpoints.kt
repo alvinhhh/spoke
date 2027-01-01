@@ -15,12 +15,14 @@ internal enum class ModelProvider(val title: String, val custom: Boolean = false
     openaiCompatible("OpenAI compatible", true), anthropicCompatible("Anthropic compatible", true);
 
     val supportsLocal get() = custom || this == ollama || this == lmStudio
+    val gmailApiBase get() = when (this) {
+        openai -> "https://api.openai.com/v1"
+        anthropic -> "https://api.anthropic.com/v1"
+        else -> null
+    }
 }
 
-internal val Account.localEndpointsOnly get() = !sample && when (provider) {
-    Provider.gmail -> true
-    Provider.graph, Provider.imap, Provider.pop3 -> false
-}
+internal val Account.gmailDirectOnly get() = !sample && provider == Provider.gmail
 
 // Rust converts localhost to 127.0.0.1 before review. A saved local route must use a literal IP.
 private fun isLoopback(base: String, input: Boolean): Boolean {
@@ -50,6 +52,11 @@ private fun String.cloudModel() = contains(":cloud", ignoreCase = true) || conta
         return local
     }
 
+    fun isDirectApi(input: Boolean = false): Boolean {
+        val address = provider.gmailApiBase ?: return false
+        return baseUrl == address || (input && baseUrl.isEmpty())
+    }
+
     // An unvalidated input may contain credentials.
     override fun toString() = provider.title
 }
@@ -57,6 +64,7 @@ private fun String.cloudModel() = contains(":cloud", ignoreCase = true) || conta
 @Serializable internal data class EndpointStatus(
     val eligible: Boolean, val sampleOnly: Boolean, val enabled: Boolean,
     val endpoint: Endpoint? = null, val endpointId: String? = null, val loopback: Boolean, val localOnly: Boolean,
+    val gmailDirectOnly: Boolean = false,
 ) {
     fun selected() = endpoint?.takeIf { eligible && enabled && !endpointId.isNullOrBlank() } ?: throw MailError("endpointOff")
 
@@ -95,7 +103,9 @@ internal enum class WritingTask(val title: String) {
 
 @Serializable private class ModelList(val endpointId: String, val models: List<String>)
 
-internal data class EndpointApproval(val confirmCloud: Boolean, val confirmBilling: Boolean) {
+internal data class EndpointApproval(
+    val confirmCloud: Boolean, val confirmBilling: Boolean, val confirmNoTraining: Boolean = false,
+) {
     val complete get() = confirmCloud && confirmBilling
     fun requireComplete() { if (!complete) throw MailError("denied") }
 }
@@ -129,17 +139,17 @@ internal class Endpoints(private val engine: Engine, private val keys: Shelf, pr
         })
     }
     private fun EndpointStatus.verified(account: Account): EndpointStatus {
-        if (!eligible || sampleOnly != account.sample || localOnly != account.localEndpointsOnly) throw MailError("denied")
+        if (!eligible || sampleOnly != account.sample || localOnly || gmailDirectOnly != account.gmailDirectOnly) throw MailError("denied")
         requireMatch((endpoint != null) == (endpointId != null))
         if (endpoint == null) requireMatch(!enabled && !loopback)
         else {
             requireMatch(!endpointId.isNullOrBlank() && (!enabled || endpoint.model.isNotBlank()))
-            if (loopback != endpoint.isLocal() || (localOnly && !loopback)) throw MailError("denied")
+            if (loopback != endpoint.isLocal() || (gmailDirectOnly && !loopback && !endpoint.isDirectApi())) throw MailError("denied")
         }
         return this
     }
     fun selection(account: Account) = selections[account.id]?.takeIf {
-        it.sampleOnly == account.sample && it.localOnly == account.localEndpointsOnly
+        it.sampleOnly == account.sample && !it.localOnly && it.gmailDirectOnly == account.gmailDirectOnly
     }
     suspend fun status(account: Account) = access.withLock { readStatus(account) }
     private suspend fun readStatus(account: Account): EndpointStatus {
@@ -147,7 +157,7 @@ internal class Endpoints(private val engine: Engine, private val keys: Shelf, pr
         if (!saved.eligible) selections.remove(account.id)
         // A blocked saved route can be compared for replacement or removal, never selected.
         if (!account.sample && !saved.eligible && !saved.enabled && saved.sampleOnly &&
-            saved.localOnly == account.localEndpointsOnly && !saved.loopback && saved.endpoint != null &&
+            !saved.localOnly && saved.gmailDirectOnly == account.gmailDirectOnly && !saved.loopback && saved.endpoint != null &&
             !saved.endpoint.isLocal() && !saved.endpointId.isNullOrBlank()) {
             return saved
         }
@@ -155,7 +165,7 @@ internal class Endpoints(private val engine: Engine, private val keys: Shelf, pr
     }
     suspend fun inspect(account: Account, endpoint: Endpoint): EndpointStatus {
         val local = endpoint.isLocal(input = true)
-        if (account.localEndpointsOnly && !local) throw MailError("denied")
+        if (account.gmailDirectOnly && !local && !endpoint.isDirectApi(input = true)) throw MailError("denied")
         return call<EndpointStatus>(account, "inspect") { target(endpoint) }.verified(account).also {
             requireMatch(it.endpoint?.provider == endpoint.provider && it.endpoint.model == endpoint.model && it.loopback == local)
         }
@@ -272,6 +282,8 @@ internal class Endpoints(private val engine: Engine, private val keys: Shelf, pr
 
     suspend fun submit(account: Account, preview: RequestPreview, draft: Draft, approval: EndpointApproval) = withContext(io) {
         approval.requireComplete()
+        val needsNoTraining = account.gmailDirectOnly && !preview.loopback
+        if (needsNoTraining && !approval.confirmNoTraining) throw MailError("denied")
         requireMatch(draft.accountId == account.id && preview.matches(draft))
         val key = access.withLock {
             val route = readStatus(account)
@@ -280,6 +292,7 @@ internal class Endpoints(private val engine: Engine, private val keys: Shelf, pr
         }
         call<EndpointProposal>(account, "submit") {
             put("endpointId", preview.endpointId); put("requestId", preview.requestId); confirm(approval)
+            if (needsNoTraining) put("confirmNoTraining", approval.confirmNoTraining)
             put("draft", codec.encodeToJsonElement(draft))
             if (key != null) put("apiKey", key)
         }.also { requireMatch(it.revision == draft.revision && it.sourceIds == preview.sourceIds) }
